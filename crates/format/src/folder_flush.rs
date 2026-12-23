@@ -6,18 +6,19 @@
 //! [`FLUSH_WAIT`] for it at most.
 
 use std::collections::BTreeMap;
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// How long a write waits for the flush of its folder.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
-/// Flushes one folder.
-type Flush = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+/// Flushes one folder. `false` when its path named another folder by the time it was opened, and
+/// that one was flushed.
+type Flush = Arc<dyn Fn() -> io::Result<bool> + Send + Sync>;
 
 /// Which folder a flush is for: the folder itself, by its device and inode, whatever path leads to
 /// it. A folder put where another was is another folder.
@@ -34,7 +35,7 @@ impl From<&Metadata> for FolderId {
 }
 
 /// The folders with a flush that was given up on, until such a flush answers. Each holds the flush
-/// of the last write that went without one, which runs after that answer.
+/// of the last write that went without one. The folder is flushed for that write after that answer.
 type Silent = BTreeMap<FolderId, Option<Flush>>;
 
 static SILENT: Mutex<Silent> = Mutex::new(BTreeMap::new());
@@ -43,61 +44,105 @@ fn silent() -> MutexGuard<'static, Silent> {
     SILENT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Runs `flush`, which flushes `folder`, and returns its answer when it comes within
+/// Flushes `folder`, which `open` opens, and returns the answer when it comes within
 /// [`FLUSH_WAIT`].
 ///
 /// Past that time this is `Ok` although the folder is not known to be flushed: the files in it are
 /// whole, but a power failure or system crash can still undo a rename or creation the folder has
 /// not stored. The flush is left running. Until it answers, further calls for the same folder
-/// return `Ok` at once without starting another, and the `flush` of the last of them runs after it
-/// answers. Late answers are not reported.
+/// return `Ok` at once without starting another. After it answers, the folder is flushed again for
+/// the last of them, through the handle that is already open: a folder that was renamed or replaced
+/// meanwhile is still the one that is flushed. Where the first flush failed, opened another folder
+/// or was already closing it when it was given up on, the `open` of the last call is used instead.
+/// Late answers are not reported.
 ///
-/// Where the system starts no thread, `flush` runs on the calling thread, for as long as it takes.
-pub(crate) fn flush_folder(folder: FolderId, flush: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> io::Result<()> {
+/// Where `open` gives another folder, one put in place of `folder` since the write, that one is
+/// flushed and this is `Ok`: no path to `folder` is known any more.
+///
+/// Where the system starts no thread, the folder is flushed on the calling thread, for as long as
+/// that takes.
+pub(crate) fn flush_folder(folder: FolderId, open: impl Fn() -> io::Result<File> + Send + Sync + 'static) -> io::Result<()> {
     #[cfg(test)]
     if let Some((wait, injected)) = tests::INJECTED.with_borrow(Clone::clone) {
         return flush_within(folder, wait, injected);
     }
-    flush_within(folder, FLUSH_WAIT, Arc::new(flush))
+    flush_within(folder, FLUSH_WAIT, Arc::new(flush_opened(folder, open)))
 }
 
-/// [`flush_folder`], waiting `wait` at most.
+/// A flush of `folder`, which `open` opens. Once `open` has given that folder, each further run
+/// flushes it through the same handle.
+fn flush_opened(folder: FolderId, open: impl Fn() -> io::Result<File>) -> impl Fn() -> io::Result<bool> {
+    let opened = OnceLock::new();
+    move || {
+        // Looked up again for a handle that is already open: after its volume was removed by force,
+        // the flush alone may still report success.
+        let reaches = |handle: &File| io::Result::Ok(FolderId::from(&handle.metadata()?) == folder);
+        if let Some(handle) = opened.get() {
+            rustix::fs::fsync(handle)?;
+            return reaches(handle);
+        }
+        let handle = open()?;
+        let same = reaches(&handle)?;
+        rustix::fs::fsync(&handle)?;
+        if same {
+            opened.get_or_init(|| handle);
+        }
+        Ok(same)
+    }
+}
+
+/// [`flush_folder`] with `flush`, waiting `wait` at most.
 fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<()> {
-    // The flush this one replaces is dropped after the lock is freed: it can hold a handle to the
-    // silent folder, and closing that must not hold writes to other folders.
-    let replaced = silent().get_mut(&folder).map(|next| next.replace(flush.clone()));
-    if replaced.is_some() {
-        return Ok(());
+    {
+        let mut silent = silent();
+        if let Some(next) = silent.get_mut(&folder) {
+            // The flush this one replaces is dropped after the lock is freed: it can hold a handle
+            // to the silent folder, and closing that must not hold writes to other folders.
+            let replaced = next.replace(flush);
+            drop(silent);
+            drop(replaced);
+            return Ok(());
+        }
     }
     let (answer, answered) = mpsc::channel();
-    let started = start({
-        let flush = flush.clone();
-        move || {
-            let result = flush();
-            // Sent under the lock, so an answer is either received or finds its folder in `SILENT`.
-            let given_up = {
-                let _silent = silent();
-                answer.send(result).is_err()
-            };
-            if given_up {
-                while let Some(flush) = settle(folder) {
-                    // Nobody waits for this answer.
-                    let _ = flush();
+    // The flush is handed over whole: it holds the folder open once it has run, and closing the
+    // folder can take as long as opening it, so no part of it may be left on the calling thread.
+    let (hand_over, handed) = mpsc::channel::<Flush>();
+    let started = start(move || {
+        let Ok(flush) = handed.recv() else { return };
+        let result = flush();
+        // Kept only for writes that go without a flush. Otherwise the folder is closed before the
+        // answer: a write waits for that too, and leaves nothing open on the volume.
+        let given_up = silent().contains_key(&folder);
+        let mut kept = (given_up && matches!(result, Ok(true))).then_some(flush);
+        // Sent under the lock, so an answer is either received or finds its folder in `SILENT`.
+        let given_up = {
+            let _silent = silent();
+            answer.send(result).is_err()
+        };
+        if given_up {
+            while let Some(next) = settle(folder) {
+                // A flush that worked holds the folder open and reaches it wherever it is now.
+                // Nobody waits for these answers.
+                if !kept.as_ref().is_some_and(|flush| matches!(flush(), Ok(true))) {
+                    kept = matches!(next(), Ok(true)).then_some(next);
                 }
             }
         }
     });
     if started.is_err() {
-        return flush();
+        return flush().map(drop);
     }
+    // The thread waits for this. Were it gone, the wait below would report it.
+    let _ = hand_over.send(flush);
     match answered.recv_timeout(wait) {
-        Ok(result) => result,
+        Ok(result) => result.map(drop),
         Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the folder flush stopped")),
         Err(RecvTimeoutError::Timeout) => {
             let mut silent = silent();
             // The answer may have come between the timeout and the lock.
             if let Ok(result) = answered.try_recv() {
-                return result;
+                return result.map(drop);
             }
             silent.entry(folder).or_default();
             // Dropped under the lock: the flush then finds nobody waiting and settles its entry.
@@ -120,9 +165,9 @@ fn start(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
 }
 
 /// Called when a flush of `folder` that was given up on has answered. When writes went without a
-/// flush meanwhile, this is the flush to run for them, and the folder stays in [`SILENT`] until
-/// that has answered. Otherwise the folder is taken off: it answers again, even when another flush
-/// of it that was given up on never does.
+/// flush meanwhile, this is the flush of the last of them, and the folder stays in [`SILENT`] until
+/// it has been flushed for them. Otherwise the folder is taken off: it answers again, even when
+/// another flush of it that was given up on never does.
 fn settle(folder: FolderId) -> Option<Flush> {
     let mut silent = silent();
     let next = silent.get_mut(&folder)?.take();
@@ -178,10 +223,15 @@ mod tests {
         }
     }
 
+    /// `flush` as a flush that reaches its folder.
+    fn reaching(flush: impl Fn() -> io::Result<()> + Send + Sync + 'static) -> Flush {
+        Arc::new(move || flush().map(|()| true))
+    }
+
     /// Runs `work` with `flush` in place of every folder flush, waiting `wait` for each.
     fn with_flush<T>(wait: Duration, flush: impl Fn() -> io::Result<()> + Send + Sync + 'static, work: impl FnOnce() -> T) -> T {
         let _reset = Reset;
-        INJECTED.set(Some((wait, Arc::new(flush))));
+        INJECTED.set(Some((wait, reaching(flush))));
         STARTED.set(0);
         work()
     }
@@ -195,6 +245,16 @@ mod tests {
         (release, runs, move || {
             counted.fetch_add(1, Ordering::SeqCst);
             let _ = gate.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(())
+        })
+    }
+
+    /// A flush that works at once, and how often it was run.
+    fn counted() -> (Arc<AtomicUsize>, impl Fn() -> io::Result<()> + Send + Sync + 'static) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        (runs, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -238,21 +298,74 @@ mod tests {
         // Another folder is still flushed, and its error reported.
         let error = with_flush(Duration::MAX, denied, || write_atomic(&other.join("doc.vectorcraft"), b"x")).unwrap_err();
         assert!(put_in_place(&error), "{error}");
-        // Once the flush answers, the flush of the last write that did not start one runs too, and
-        // the next write flushes the folder itself.
-        let last = Arc::new(AtomicUsize::new(0));
-        let counted = last.clone();
-        let flush = move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        };
+        // Once the flush answers, it runs once more for the writes that did not start one, in place
+        // of their own, and the next write flushes the folder itself.
+        let (last, flush) = counted();
         with_flush(Duration::ZERO, flush, || write_atomic(&path, b"last")).unwrap();
         drop(release);
         wait_until_settled(&dir);
-        assert_eq!((runs.load(Ordering::SeqCst), last.load(Ordering::SeqCst)), (1, 1));
+        assert_eq!((runs.load(Ordering::SeqCst), last.load(Ordering::SeqCst)), (2, 0));
         let error = with_flush(Duration::MAX, denied, || write_atomic(&path, b"fourth")).unwrap_err();
         assert!(put_in_place(&error), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), b"fourth");
+    }
+
+    #[test]
+    fn a_late_error_is_followed_by_the_flush_of_the_last_write() {
+        let dir = TempDir::new("flush-late-error");
+        let path = dir.join("doc.txt");
+        let (release, runs, answer) = blocked();
+        with_flush(Duration::ZERO, move || answer().and_then(|()| denied()), || write_atomic(&path, b"first")).unwrap();
+        let (last, flush) = counted();
+        with_flush(Duration::MAX, flush, || write_atomic(&path, b"last")).unwrap();
+        drop(release);
+        wait_until_settled(&dir);
+        assert_eq!((runs.load(Ordering::SeqCst), last.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    #[test]
+    fn the_last_write_flushes_a_folder_the_answered_flush_did_not_reach() {
+        let dir = TempDir::new("flush-missed");
+        let folder = id(&dir);
+        let (release, runs, answer) = blocked();
+        flush_within(folder, Duration::ZERO, Arc::new(move || answer().map(|()| false))).unwrap();
+        let (last, flush) = counted();
+        flush_within(folder, Duration::MAX, reaching(flush)).unwrap();
+        drop(release);
+        wait_until_settled(&dir);
+        assert_eq!((runs.load(Ordering::SeqCst), last.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    /// A flush that runs again flushes the folder it opened, not the one its path names by then.
+    #[test]
+    fn a_flush_opens_its_folder_once() {
+        let root = TempDir::new("flush-opened");
+        let (here, moved) = (root.join("here"), root.join("moved"));
+        std::fs::create_dir(&here).unwrap();
+        let opens = Cell::new(0);
+        let flush = flush_opened(id(&here), || {
+            opens.set(opens.get() + 1);
+            File::open(&here)
+        });
+        assert!(flush().unwrap());
+        std::fs::rename(&here, &moved).unwrap();
+        std::fs::create_dir(&here).unwrap();
+        assert!(flush().unwrap(), "the folder now at its path was flushed instead");
+        assert_eq!(opens.get(), 1);
+    }
+
+    /// A folder opened by its path after another took its place is not kept for the next run.
+    #[test]
+    fn a_flush_of_another_folder_does_not_stand_in_for_its_own() {
+        let root = TempDir::new("flush-other");
+        let (here, other) = (root.join("here"), root.join("other"));
+        std::fs::create_dir(&here).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let path = RefCell::new(other);
+        let flush = flush_opened(id(&here), || File::open(&*path.borrow()));
+        assert!(!flush().unwrap());
+        path.replace(here);
+        assert!(flush().unwrap());
     }
 
     #[test]
@@ -307,7 +420,7 @@ mod tests {
         let (release_first, _, first) = blocked();
         let (_release_second, _, second) = blocked();
         with_flush(Duration::ZERO, first, || {
-            WHILE_RUNNING.set(Some(Box::new(move || flush_within(folder, Duration::ZERO, Arc::new(second)).unwrap())));
+            WHILE_RUNNING.set(Some(Box::new(move || flush_within(folder, Duration::ZERO, reaching(second)).unwrap())));
             write_atomic(&path, b"first").unwrap();
             assert_eq!(STARTED.get(), 2);
         });
@@ -331,18 +444,37 @@ mod tests {
         let dir = TempDir::new("flush-replaced");
         let folder = id(&dir);
         let (release, _, flush) = blocked();
-        flush_within(folder, Duration::ZERO, Arc::new(flush)).unwrap();
+        flush_within(folder, Duration::ZERO, reaching(flush)).unwrap();
         let dropped = Arc::new(AtomicUsize::new(0));
         let held = Held(dropped.clone());
         let skipped = move || {
             let _ = &held;
             Ok(())
         };
-        flush_within(folder, Duration::ZERO, Arc::new(skipped)).unwrap();
-        flush_within(folder, Duration::ZERO, Arc::new(|| Ok(()))).unwrap();
+        flush_within(folder, Duration::ZERO, reaching(skipped)).unwrap();
+        flush_within(folder, Duration::ZERO, reaching(|| Ok(()))).unwrap();
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         drop(release);
         wait_until_settled(&dir);
+    }
+
+    /// Whoever drops a flush last closes the folder it opened, which can take forever. The write
+    /// waiting for it must not be the one.
+    #[test]
+    fn a_running_flush_is_held_by_its_own_thread_only() {
+        let dir = TempDir::new("flush-held");
+        let itself = Arc::new(OnceLock::new());
+        let holders = Arc::new(AtomicUsize::new(0));
+        let flush = reaching({
+            let (itself, holders) = (itself.clone(), holders.clone());
+            move || {
+                holders.store(itself.get().map_or(0, std::sync::Weak::strong_count), Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        assert!(itself.set(Arc::downgrade(&flush)).is_ok());
+        flush_within(id(&dir), Duration::MAX, flush).unwrap();
+        assert_eq!(holders.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -389,10 +521,10 @@ mod tests {
                 started.send(()).unwrap();
                 flush()
             };
-            flush_within(folder, Duration::MAX, Arc::new(flush))
+            flush_within(folder, Duration::MAX, reaching(flush))
         });
         running.recv().unwrap();
-        let second = flush_within(folder, Duration::MAX, Arc::new(denied));
+        let second = flush_within(folder, Duration::MAX, reaching(denied));
         drop(release);
         first.join().unwrap().unwrap();
         assert_eq!(second.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
@@ -402,12 +534,7 @@ mod tests {
     fn a_folder_is_flushed_on_the_calling_thread_when_no_thread_starts() {
         let dir = TempDir::new("flush-no-thread");
         let path = dir.join("doc.txt");
-        let runs = Arc::new(AtomicUsize::new(0));
-        let counted = runs.clone();
-        let flush = move || {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        };
+        let (runs, flush) = counted();
         with_flush(Duration::ZERO, flush, || {
             NO_THREADS.set(true);
             write_atomic(&path, b"new")

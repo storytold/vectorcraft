@@ -179,8 +179,7 @@ fn write_checked_in(
         let flushed = dir.try_clone().map(File::from).and_then(|dir| {
             flush_folder((&dir.metadata()?).into(), move || {
                 // Opened for reading here: the folder handle above may allow name lookups only.
-                let folder = rustix::fs::openat(&dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
-                rustix::fs::fsync(&folder).map_err(io::Error::from)
+                Ok(File::from(rustix::fs::openat(&dir, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?))
             })
         });
         flushed.map_err(|error| io::Error::new(error.kind(), WrittenError { path: now(&name), error }))
@@ -804,7 +803,7 @@ pub fn sync_parent(path: &Path) -> io::Result<()> {
     let folder = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
     // Looked up by its path only, as the write into it just did: opening it is what may not answer.
     let id = (&std::fs::metadata(&folder)?).into();
-    flush_folder(id, move || rustix::fs::fsync(&File::open(&folder)?).map_err(io::Error::from))
+    flush_folder(id, move || File::open(&folder))
 }
 
 /// `Err` wrapping [`vectorcraft_doc::cancel::Cancelled`] when the work running on this thread has
