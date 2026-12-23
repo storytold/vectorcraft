@@ -3280,7 +3280,7 @@ effects are written without the art of the template sublayers inside it, and tha
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page. The page of the art's bounds
 (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without template layers, so
-template art outside those bounds is left out of the file. Horizontal Japanese type stays text: it is
+template objects outside those bounds are left out of the file unless they are in a group that touches them. Horizontal Japanese type stays text: it is
 written in the `83pv-RKSJ-H` encoding, under the font's PostScript name with `-83pv-RKSJ-H` after it, and a character
 that only Windows-1252 has (é, €) is set in the font's plain name inside it. An installed font must have kana and the
 type's Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
