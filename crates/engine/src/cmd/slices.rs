@@ -690,8 +690,12 @@ fn set_rect(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
     let r = rect_param(p, C)?;
     let d = &s.doc()?.doc;
-    if d.slice(id).is_none() {
+    let Some(slice) = d.slice(id) else {
         return Err(bad(C, if d.is_slice(id) { format!("{id} is an object slice: it follows its object") } else { format!("{id} is not a slice") }));
+    };
+    // The rectangle it has already records no undo step.
+    if slice.rect == r {
+        return Ok(json!({ "id": id.0 }));
     }
     s.edit("Resize Slice", |d, _| {
         if let Some(sl) = d.slice_mut(id) {
@@ -708,6 +712,10 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     let v = craft_geom::Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
     if !(v.x.is_finite() && v.y.is_finite()) {
         return Err(bad(C, "dx and dy must be numbers"));
+    }
+    // A move that ends where it began records no undo step.
+    if v == craft_geom::Vec2::ZERO {
+        return Ok(json!({ "ids": ids_json(&targets) }));
     }
     s.edit("Move Slice", |d, _| {
         for id in &targets {

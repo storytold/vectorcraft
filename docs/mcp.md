@@ -15389,8 +15389,8 @@ Guides change where a snapped point lands:
   in a symbol's art scale only with both Scale Strokes & Effects and Scale Strokes in Symbol Instances on.
 - `snapToSlices` (off by default): with Smart Guides on, points, moves, resizes, artboards and ruler guides also snap to
   the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; a moved or resized artboard
-  snaps to the whole slice). A slice resized with the Slice Selection tool snaps to the other slices; a moved slice does
-  not snap. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
+  snaps to the whole slice). A slice moved or resized with the Slice Selection tool snaps to the other slices, and slices
+  moved together snap to the ones that stay. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
   is dragged and not when it is clicked. An object slice adds no target of its own, since its object is one already.
   Hidden slices (`view.slices.hide`) are left out; locked ones are not. With `snapActiveArtboardOnly` on, only slices
   drawn touching the active artboard count, and with `snapIsolatedGroupOnly` on, none does in isolation mode; a dragged
@@ -17759,8 +17759,9 @@ restore the selection that was cleared. While the slices are locked or hidden, a
 The Slice tool (`slice`, Shift+K) and the Slice Selection tool (`sliceSelection`) reduce to commands:
 `object.slice.create {x, y, width, height}` (the Slice tool's drag; it snaps as drawn points do, then to ruler guides),
 `object.slice.select {slices?, toggle?}`, `object.slice.move {slices?, dx, dy}` (an object slice moves its object),
-`object.slice.setRect {id, x, y, width, height}` (user slices) and `object.slice.delete {slices?}`. Slice ids are user
-slice ids and the ids of objects with an object slice. `object.slice.select` with `slices` left out or null deselects
+`object.slice.setRect {id, x, y, width, height}` (user slices) and `object.slice.delete {slices?}`. A drag with the Slice
+Selection tool snaps; the commands put the slices exactly where their params say. A move by 0 and a rectangle the slice
+already has record no undo step. Slice ids are user slice ids and the ids of objects with an object slice. `object.slice.select` with `slices` left out or null deselects
 the slices.
 
 ```json

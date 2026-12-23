@@ -215,7 +215,7 @@ impl PointSnap {
 
     /// [`Self::scaling`] for a handle of user slice `id`, which is no target of its own resize.
     pub(crate) fn scaling_slice(cx: &ToolContext, id: NodeId, targets: impl FnOnce() -> Targets) -> Self {
-        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t.with_slices(cx, Some(id)))
+        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t.with_slices(cx, &[id]))
     }
 
     /// [`Self::scaling`] onto `targets` alone, without the slices Snap to Slices adds.
@@ -250,7 +250,7 @@ impl PointSnap {
     }
 
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
-        Self::for_op_with(cx, op, targets, |t| t.with_slices(cx, None))
+        Self::for_op_with(cx, op, targets, |t| t.with_slices(cx, &[]))
     }
 
     /// [`Self::for_op`] with `add_slices` adding the user slices to the Smart Guides targets.

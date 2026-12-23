@@ -594,6 +594,34 @@ fn slice_commands_check_their_params() {
     assert_eq!(run(&mut s, "object.slice.select", json!({}))["selected"], json!([]));
 }
 
+/// A slice moved or resized to where it already is, by a command or by a drag that comes back to
+/// where it began, records no undo step.
+#[test]
+fn a_slice_left_where_it_was_records_no_undo_step() {
+    use vectorcraft_tools::{PointerEvent, PointerKind as K};
+    let mut s = session();
+    let r = [10.0, 10.0, 100.0, 50.0];
+    let id = user_slice(&mut s, r);
+    run(&mut s, "object.slice.select", json!({"slices": [id]}));
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo(&s);
+    assert_eq!(run(&mut s, "object.slice.move", json!({"dx": 0, "dy": 0}))["ids"], json!([id]));
+    assert_eq!(run(&mut s, "object.slice.setRect", json!({"id": id, "x": 10, "y": 10, "width": 100, "height": 50}))["id"], id);
+    assert_eq!(undo(&s), n, "commands");
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, ..Default::default() };
+    s.select_tool("sliceSelection", view).unwrap();
+    // A move pressed inside the slice, and a resize by its bottom-right handle.
+    for (x, y) in [(30.0, 30.0), (110.0, 60.0)] {
+        for (k, dx) in [(K::Down, 0.0), (K::Drag, 20.0), (K::Drag, 0.0), (K::Up, 0.0)] {
+            s.pointer(&PointerEvent::new(k, x + dx, y), view).unwrap();
+        }
+        assert_eq!(rect_of(&mut s, id), r);
+        assert_eq!(undo(&s), n, "a drag from ({x}, {y})");
+    }
+    run(&mut s, "object.slice.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!(undo(&s), n + 1, "a real move is a step");
+}
+
 #[test]
 fn invalid_slice_toggle_flags_do_not_change_state_or_selection() {
     for (command, params) in [
