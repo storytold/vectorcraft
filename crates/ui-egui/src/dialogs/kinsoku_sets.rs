@@ -311,10 +311,11 @@ impl KinsokuDialog {
         self.keys.position(key).ok_or_else(|| "no such Kinsoku set".into())
     }
 
-    /// Takes set `i` out; a Based On naming it falls back to Hard.
+    /// Takes set `i` out with its key; a Based On naming it falls back to Hard.
     fn delete(&mut self, i: usize) -> Result<(), String> {
         self.commit();
         let mut list = self.require_list()?;
+        self.list_keys();
         let picked = self.index(list.len());
         if i >= list.len() {
             return Err("no such Kinsoku set".into());
@@ -322,6 +323,7 @@ impl KinsokuDialog {
         if self.base == name_of(&list.remove(i)) {
             self.base = "hard".into();
         }
+        self.keys.removed_at(i);
         self.selected = if i < picked { picked - 1 } else { picked };
         self.sets = json!(list);
         self.load();

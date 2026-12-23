@@ -213,6 +213,25 @@ fn a_row_of_the_set_list_stands_for_its_set_while_two_sets_have_one_name() {
     assert_eq!(dialog(&app, |d| (d.list().len(), d.cats[0].clone())), (1, "、".into()), "the first set stays");
 }
 
+/// Of two sets with one name, the one left after the first is deleted keeps its own key, so a prompt opened for it still
+/// finds it, and a prompt opened for the deleted one is refused.
+#[test]
+fn a_set_keeps_its_key_when_another_of_the_same_name_is_deleted() {
+    let mut app = app();
+    let sets: Vec<Value> = [("Alpha", "、"), ("Beta", "。")].iter().map(|(name, start)| json!({"name": name, "cannotStart": start})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    open(&mut app).unwrap();
+    set(&app, "selected", json!(1));
+    set(&app, "name", json!("Alpha"));
+    dialog(&app, |d| {
+        let [first, second] = d.keys.keys().collect::<Vec<_>>()[..] else { panic!("a key each") };
+        d.delete(0).unwrap();
+        assert_eq!(d.set_at(second), Ok(0), "the second set is left");
+        assert_eq!(d.set_at(first), Err("no such Kinsoku set".into()), "the first set is gone");
+        assert_eq!(d.cats[0], "。");
+    });
+}
+
 #[test]
 fn empty_kinsoku_list_shows_none_in_the_preset_picker() {
     let mut fixture = craft::ui::testing::Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));

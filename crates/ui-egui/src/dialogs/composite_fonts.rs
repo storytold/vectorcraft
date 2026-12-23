@@ -165,8 +165,6 @@ impl CompositeUnits {
 enum SetAction {
     /// A new set named so, based on the set picked.
     New(String),
-    /// Take the set picked out.
-    Delete,
     /// Add the characters typed, or the character of the code typed, to the set picked.
     AddChars,
     /// Take the character picked out of the set picked.
@@ -441,8 +439,7 @@ fn export_name(name: &str) -> String {
 /// font the row names by its key in `keys`.
 fn files<'a>(fonts: &'a [CompositeFont], keys: &'a PresetKeys) -> PresetFiles<'a, u64> {
     PresetFiles::new(PURPOSE, tl!("Composite fonts"), EXTS).replace(true).export(move |key: Option<&u64>| {
-        let name = keys.name(*key?)?;
-        let font = fonts.iter().find(|f| f.name == name)?;
+        let font = fonts.get(keys.position(*key?)?)?;
         let bytes = file_bytes(std::slice::from_ref(font)).ok()?;
         Some(PresetExport::new(export_name(&font.name), bytes))
     })
@@ -521,10 +518,33 @@ impl CompositeFontsDialog {
 
     /// Delete: take the font picked out and pick the one that takes its place.
     fn delete_font(&mut self) {
-        if self.selected < self.fonts.len() {
-            self.fonts.remove(self.selected);
-        }
+        self.remove_font(self.selected);
         self.select(self.selected);
+    }
+
+    /// Take font `i` out with its key; another font of its name keeps its own.
+    fn remove_font(&mut self, i: usize) {
+        if i < self.fonts.len() {
+            self.list_fonts();
+            self.font_keys.removed_at(i);
+            self.fonts.remove(i);
+        }
+    }
+
+    /// Delete: take the custom set picked out and pick the one that takes its place.
+    fn delete_set(&mut self) {
+        self.remove_set(self.set_index());
+        self.select_set(self.set_index());
+    }
+
+    /// Take custom set `i` of the font picked out with its key; another set of its name keeps its own.
+    fn remove_set(&mut self, i: usize) {
+        if let Some(keys) = self.list_sets() {
+            keys.removed_at(i);
+        }
+        if let Some(f) = self.fonts.get_mut(self.selected).filter(|f| i < f.custom.len()) {
+            f.custom.remove(i);
+        }
     }
 
     /// The index of the font `key` of the Composite Font row; `None` once the font is gone.
@@ -618,7 +638,7 @@ impl CompositeFontsDialog {
                 Some(i) if i == self.selected => self.delete_font(),
                 // Another font of the open list: the one picked stays picked.
                 Some(i) => {
-                    self.fonts.remove(i);
+                    self.remove_font(i);
                     self.selected -= usize::from(i < self.selected);
                 }
                 None => {}
@@ -681,17 +701,15 @@ impl CompositeFontsDialog {
             NamedPresetEvent::Delete(key) => {
                 let picked = self.set_index();
                 match self.set_at(key) {
-                    Some(i) if i == picked => self.edit_sets(SetAction::Delete),
+                    Some(i) if i == picked => self.delete_set(),
                     // Another set of the open list: the one picked stays picked.
                     Some(i) => {
-                        if let Some(f) = self.fonts.get_mut(self.selected) {
-                            f.custom.remove(i);
-                        }
+                        self.remove_set(i);
                         self.set = picked - usize::from(i < picked);
-                        Ok(())
                     }
-                    None => Ok(()),
+                    None => {}
                 }
+                Ok(())
             }
             _ => Ok(()),
         };
@@ -714,12 +732,6 @@ impl CompositeFontsDialog {
                 s.name = name;
                 f.custom.push(s);
                 Some(f.custom.len() - 1)
-            }
-            SetAction::Delete => {
-                if k < f.custom.len() {
-                    f.custom.remove(k);
-                }
-                Some(k.min(f.custom.len().saturating_sub(1)))
             }
             SetAction::AddChars => {
                 let set = f.custom.get_mut(k).ok_or("no character set")?;

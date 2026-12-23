@@ -65,6 +65,13 @@ impl PresetKeys {
     pub(crate) fn removed(&mut self, name: &str) {
         self.0.retain(|(_, listed)| listed != name);
     }
+
+    /// The preset listed at `i` was deleted: another one of its name keeps its own key.
+    pub(crate) fn removed_at(&mut self, i: usize) {
+        if i < self.0.len() {
+            self.0.remove(i);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -97,5 +104,9 @@ mod tests {
         keys.renamed_at(1, "Beta");
         keys.list(["Alpha", "Beta"].into_iter());
         assert_eq!((keys.position(first), keys.position(second)), (Some(0), Some(1)), "the second one was renamed");
+        keys.renamed_at(1, "Alpha");
+        keys.removed_at(0);
+        keys.list(["Alpha"].into_iter());
+        assert_eq!((keys.position(first), keys.position(second)), (None, Some(0)), "the first one was deleted");
     }
 }

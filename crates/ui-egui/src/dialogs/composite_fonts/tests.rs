@@ -520,7 +520,7 @@ fn custom_character_sets_are_edited_in_the_dialog() {
     let list = sets(&mut app);
     assert_eq!(list.iter().map(|s| (s.name.as_str(), s.characters.as_str())).collect::<Vec<_>>(), [("Letters", "Aあ"), ("Character Set 1", "Aあ")]);
     assert_eq!(dialog(&mut app, |d| d.set), 1);
-    edit(&mut app, SetAction::Delete).unwrap();
+    dialog(&mut app, CompositeFontsDialog::delete_set);
     assert_eq!(sets(&mut app).len(), 1);
     assert_eq!(dialog(&mut app, |d| d.json_fields()).unwrap()["setName"], "Letters");
     dialog(&mut app, |d| d.name_font(0, "UI Composite Sets".into())).unwrap();
@@ -947,6 +947,41 @@ fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
     p.close_preset_list("Kept");
     p.type_into("Name", "Lost");
     assert_eq!(sets(&p), ("Kept".into(), gone), "the set of the prompt is gone");
+}
+
+/// Of two fonts or sets with one name, which the `name` and `setName` fields take and OK refuses, the one left after the
+/// first is deleted keeps its own key, whichever is picked: a prompt opened for it renames it, and a prompt opened for
+/// the deleted one is refused.
+#[test]
+fn a_font_and_a_set_keep_their_keys_when_another_of_the_same_name_is_deleted() {
+    for picked in [0, 1] {
+        let mut app = app();
+        open(&mut app).unwrap();
+        dialog(&mut app, |d| {
+            d.new_font("Alpha".into());
+            for name in ["Marks", "Kana"] {
+                d.edit_sets(SetAction::New(name.into())).unwrap();
+            }
+            d.name_set(1, "Marks".into()).unwrap();
+            let [first, second] = d.list_sets().unwrap().keys().collect::<Vec<_>>()[..] else { panic!("a key each") };
+            d.select_set(picked);
+            d.set_event(NamedPresetEvent::Delete(first));
+            assert_eq!(d.rename_set(first, "Lost".into()), Err("no such character set".into()), "set {picked} picked");
+            assert_eq!(d.rename_set(second, "Kept".into()), Ok(()), "set {picked} picked");
+            assert_eq!(d.font().unwrap().custom.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+
+            d.new_font("Beta".into());
+            d.name_font(1, "Alpha".into()).unwrap();
+            let [first, second] = d.font_keys.keys().collect::<Vec<_>>()[..] else { panic!("a key each") };
+            d.select(picked);
+            d.font_event(NamedPresetEvent::Delete(first));
+            d.rename_font(second, "Kept".into());
+            assert_eq!(d.refusal, None, "font {picked} picked");
+            assert_eq!(d.fonts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Kept"]);
+            d.rename_font(first, "Lost".into());
+            assert_eq!(d.refusal.as_deref(), Some("no such composite font"), "font {picked} picked");
+        });
+    }
 }
 
 /// With Custom on, the dialog draws the set's characters and its buttons.
