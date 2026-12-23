@@ -900,6 +900,68 @@ fn masks_in_a_shared_definition_are_not_those_of_the_art_beside_it() {
     }
 }
 
+/// A 60×60 page whose top half is an object painted with a pattern, in a knockout group. The tile,
+/// repeated from the top and from half way down, holds a plain group: a translucent red square with
+/// a translucent blue one over its right half.
+fn knockout_over_a_pattern() -> Document {
+    let mut d = Document::new(60.0, 60.0);
+    let translucent = |d: &mut Document, r: Rect, rgb: [u8; 3]| {
+        let mut n = rect(d, r, rgb);
+        n.opacity = 0.5;
+        std::sync::Arc::new(n)
+    };
+    let squares =
+        vec![translucent(&mut d, Rect::new(10.0, 5.0, 40.0, 25.0), [255, 0, 0]), translucent(&mut d, Rect::new(25.0, 5.0, 55.0, 25.0), [0, 0, 255])];
+    let squares = Node::group(d.alloc_id(), squares);
+    let tile = Rect::new(0.0, 0.0, 60.0, 30.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", vec![squares.into()]) });
+    let tiled = patterned(&mut d, tile);
+    let mut group = Node::group(d.alloc_id(), vec![tiled.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    d
+}
+
+fn patterned(d: &mut Document, r: Rect) -> Node {
+    let mut n = rect(d, r, [0; 3]);
+    n.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Squares"));
+    n
+}
+
+/// Where the squares of [`knockout_over_a_pattern`]'s tile overlap at `y`, the blue one shows the
+/// red one, in the SVG as on the canvas.
+#[track_caller]
+fn assert_squares_show_through(d: &Document, y: u32) {
+    let svg = export(d, &ExportOptions::default());
+    let (file, canvas) = (resvg_render(&svg, 60, 60), render_artboard(d));
+    assert!(!within(canvas.over_white(32, y), canvas.over_white(48, y), 40), "the canvas shows the red square through the blue one");
+    for x in [17, 32, 48] {
+        assert!(
+            within(file.over_white(x, y), canvas.over_white(x, y), 3),
+            "at ({x}, {y}): {:?} vs {:?}\n{svg}",
+            file.over_white(x, y),
+            canvas.over_white(x, y)
+        );
+    }
+}
+
+/// A pattern's tile is a picture of its own: a knockout group around the object that it paints
+/// doesn't knock out the art of a plain group in the tile.
+#[test]
+fn a_knockout_group_leaves_the_groups_in_a_pattern_tile_alone() {
+    assert_squares_show_through(&knockout_over_a_pattern(), 15);
+}
+
+/// The pattern is written once, for the object in the knockout group, and shared with one outside.
+#[test]
+fn a_pattern_shared_with_a_knockout_group_draws_whole_outside_it() {
+    let mut d = knockout_over_a_pattern();
+    let outside = patterned(&mut d, Rect::new(0.0, 30.0, 60.0, 60.0));
+    add(&mut d, outside);
+    assert_eq!(export(&d, &ExportOptions::default()).matches("<pattern ").count(), 1, "the objects share the pattern");
+    assert_squares_show_through(&d, 45);
+}
+
 /// The knockout shape of a nested knockout group covers what the group paints: where the outer
 /// squares pass under it, only the group itself shows, at its own opacity, as on the canvas.
 #[test]
