@@ -1312,7 +1312,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             // Compared in the form the document stores them in.
             let attrs = super::textstyles::stored_style_attrs(doc, para, &attrs).unwrap_or(attrs);
             // The document's style of that name when it is the same; else a new one.
-            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| a == attrs);
+            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| super::textstyles::same_style(para, &a, &attrs));
             let style = if same { name } else { unique(&name, |n| super::textstyles::style_attrs(doc, para, n).is_some()) };
             let prefix = if para { "paraStyle" } else { "charStyle" };
             in_one_step(s, |s| {
@@ -1504,7 +1504,7 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     // Compared in the form the document stores them in.
     let attrs = super::textstyles::stored_style_attrs(doc, false, &attrs).unwrap_or(attrs);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
-    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs) {
+    if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| super::textstyles::same_style(false, &a, &attrs)) {
         return Ok(json!({ "style": name, "existing": true }));
     }
     let style = unique(&name, |n| super::textstyles::style_attrs(doc, false, n).is_some());

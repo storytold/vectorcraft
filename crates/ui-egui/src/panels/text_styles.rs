@@ -217,7 +217,7 @@ fn current(app: &VectorcraftApp, kind: Kind) -> Option<Option<String>> {
 fn has_overrides(app: &VectorcraftApp, kind: Kind, attrs: &Map<String, Value>) -> bool {
     let found = std::cell::Cell::new(false);
     let differs = |m: Map<String, Value>| {
-        let different = attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+        let different = attrs.iter().any(|(k, v)| m.get(k).is_none_or(|own| !textstyles::same_attr(own, v)));
         found.set(different);
         different
     };

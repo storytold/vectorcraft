@@ -920,7 +920,7 @@ fn library_stops_unlinked_from_their_swatch_keep_no_process_plates() {
 
 /// A library style is compared with the document's in the form the document stores it in, so a
 /// style whose file writes a size as a whole number is reused, by Add to Character Styles and by a
-/// click alike.
+/// click alike, also where the document's own file wrote it so.
 #[test]
 fn a_library_style_is_reused_whatever_form_its_file_writes_it_in() {
     let data = json!({"name": "Kept", "charStyles": [{"name": "Whole", "attrs": {"size": 31}}], "paraStyles": [{"name": "Para", "attrs": {"left_indent": 4}}]});
@@ -932,6 +932,16 @@ fn a_library_style_is_reused_whatever_form_its_file_writes_it_in() {
     let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body", "size": 9}))["id"].clone();
     run(&mut s, "select.set", json!({"ids": [t]}));
     for (kind, item) in [("charStyle", "Whole"), ("paraStyle", "Para"), ("paraStyle", "Para")] {
+        assert_eq!(run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}))["style"], item);
+    }
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.char_styles[0].attrs.insert("size".into(), json!(31));
+    d.para_styles.iter_mut().filter(|p| p.name == "Para").for_each(|p| {
+        p.attrs.insert("left_indent".into(), json!(4));
+    });
+    let r = run(&mut s, "library.addToCharacterStyles", json!({"library": lib, "item": "Whole"}));
+    assert_eq!((r["style"].as_str(), r["existing"].as_bool()), (Some("Whole"), Some(true)));
+    for (kind, item) in [("charStyle", "Whole"), ("paraStyle", "Para")] {
         assert_eq!(run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}))["style"], item);
     }
     let d = &s.doc().unwrap().doc;

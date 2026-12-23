@@ -20,10 +20,10 @@
 //!   style does not set. Setting one redefines the style: text in the style takes the new value
 //!   where it had the style's old one and keeps its other changes.
 //! - A style's `fillColor` and `strokeColor` take and give the color objects a text range's do. A
-//!   style that sets no color reads `undefined` and leaves the text's own; one set to a `NoColor`
-//!   takes the paint away. A `strokeColor` that gives the style another color also gives a
-//!   style whose `strokeWeight` is not set, or is 0, the Normal style's weight, or 1 point where
-//!   that is 0 too.
+//!   style that sets no color reads `undefined` and leaves the text's own, or the Normal style's
+//!   where `applyTo` clears overrides; one set to a `NoColor` takes the paint away. A `strokeColor`
+//!   that gives the style another color also gives a style whose `strokeWeight` is not set, or is
+//!   0, the Normal style's weight, or 1 point where that is 0 too.
 //! - `applyTo(text, clearingOverrides)` takes a text range, a text frame, or the characters, words
 //!   or paragraphs of one, in the style's document. A character style styles exactly that text and
 //!   changes nothing on an empty range; a paragraph style styles every paragraph the text touches.

@@ -362,6 +362,23 @@ fn style_colors_and_stroke_weight_redefine_the_text_in_the_style() {
     assert_eq!((paints(&s, id), char_names(&s)), (before, Vec::<String>::new()));
 }
 
+/// The text in a style follows a new stroke weight also where the style's file stored the old one as
+/// a whole number.
+#[test]
+fn a_stroke_weight_stored_as_a_whole_number_is_the_weight_of_the_text() {
+    let (mut s, id) = doc_with("Hello");
+    run(&mut s, &format!("{DOC} var x = cs.add('X'); x.characterAttributes.strokeWeight = 2; x.applyTo(tf.textRange);")).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles[0].attrs.insert("stroke_width".into(), json!(2));
+    let set = |s: &mut Session, w: f64| {
+        log(s, &format!("{DOC} var a = cs.getByName('X').characterAttributes; a.strokeWeight = {w}; vc.log(a.strokeWeight);"))
+    };
+    let steps = undo_steps(&s);
+    assert_eq!(set(&mut s, 2.0), [json!(2)]);
+    assert_eq!(undo_steps(&s), steps, "the weight the style has");
+    assert_eq!(set(&mut s, 5.0), [json!(5)]);
+    assert_eq!(paints(&s, id)[0].3, 5.0);
+}
+
 /// The Normal style takes a color too, and the text in no other style follows it.
 #[test]
 fn the_normal_style_takes_a_color() {
@@ -371,7 +388,8 @@ fn the_normal_style_takes_a_color() {
     assert_eq!(paints(&s, id)[0].1, Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
 }
 
-/// A style that sets no color leaves the text's own; one set to a `NoColor` takes it away.
+/// A style that sets no color leaves the text's own, or gives it the Normal style's with
+/// `clearingOverrides`; one set to a `NoColor` takes it away.
 #[test]
 fn a_style_without_a_color_keeps_the_text_color_and_a_no_color_takes_it_away() {
     let (mut s, id) = doc_with("Hello");
@@ -387,6 +405,14 @@ fn a_style_without_a_color_keeps_the_text_color_and_a_no_color_takes_it_away() {
     assert_eq!(out, [json!(["RGBColor", "RGBColor"]), json!(["NoColor", "NoColor", true, "NoColor", "NoColor"])]);
     let runs = paints(&s, id);
     assert_eq!((&runs[0].1, &runs[0].2), (&Paint::None, &Paint::None));
+    log(
+        &mut s,
+        &format!(
+            "{DOC}{COLORS} cs[0].characterAttributes.fillColor = rgb(0, 255, 0); var r = tf.textRange; r.fillColor = rgb(255, 0, 0);\
+             cs.getByName('Plain').applyTo(r, true);"
+        ),
+    );
+    assert_eq!(paints(&s, id)[0].1, Paint::solid(Color::rgb(0.0, 1.0, 0.0)), "the Normal style's color");
 }
 
 /// A stroke color on a style that sets no stroke weight gives it the Normal style's, so the text

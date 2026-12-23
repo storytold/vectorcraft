@@ -5824,18 +5824,19 @@ through `$`:
   An attribute a style does not set reads `undefined`, and setting one changes text in the style where it had the
   style's old value. A character style's `fillColor` and `strokeColor` take and give the color objects a text range's
   do; a `SpotColor`, `GradientColor` or `PatternColor` reads and cannot be assigned yet. A style that sets no color
-  leaves the color the text has, while one set to a `NoColor` takes the paint away. A `strokeColor` that gives the
-  style another color also gives a style whose `strokeWeight` is not set, or is 0, the Normal style's weight, or 1 pt
-  where that is 0 too. A style's sizes and `strokeWeight` are points at the type's own scale, so on type drawn at 200%
-  they read twice as large on the text range. `applyTo` takes a text range, a text frame or its characters, words or
-  paragraphs, in the style's document; a character style on an empty range inside text changes nothing, on empty text
-  it styles the text typed or set later, and a paragraph style styles every paragraph the text touches.
-  `clearingOverrides` left out is false. `applyTo` on a frame that is hidden or locked, in a hidden or locked layer or
-  group, or on a locked artboard throws `Cannot edit` with nothing changed. A range lists each style once, in the order
-  its text first uses it, the Normal style standing for text in no other style, and its lists cannot add or remove
-  styles. The Normal styles cannot be renamed or removed. A style object keeps naming its style after a rename made
-  through `name`; after the style is removed, renamed another way or its document closed or reverted, it throws
-  `Stale style`.
+  leaves the color the text has when `clearingOverrides` is false; when it is true, the text takes the Normal style's
+  color, or the default color where that style sets none. A style set to a `NoColor` takes the paint away. A
+  `strokeColor` that gives the style another color also gives a style whose `strokeWeight` is not set, or is 0, the
+  Normal style's weight, or 1 pt where that is 0 too. A style's sizes and `strokeWeight` are points at the type's own
+  scale, so on type drawn at 200% they read twice as large on the text range. `applyTo` takes a text range, a text
+  frame or its characters, words or paragraphs, in the style's document; a character style on an empty range inside
+  text changes nothing, on empty text it styles the text typed or set later, and a paragraph style styles every
+  paragraph the text touches. `clearingOverrides` left out is false. `applyTo` on a frame that is hidden or locked, in
+  a hidden or locked layer or group, or on a locked artboard throws `Cannot edit` with nothing changed. A range lists
+  each style once, in the order its text first uses it, the Normal style standing for text in no other style, and its
+  lists cannot add or remove styles. The Normal styles cannot be renamed or removed. A style object keeps naming its
+  style after a rename made through `name`; after the style is removed, renamed another way or its document closed or
+  reverted, it throws `Stale style`.
   One run names at most 4,096 styles. `ParagraphStyle.characterAttributes` throws an error that says it is not
   available yet.
 - Threaded type (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/,
