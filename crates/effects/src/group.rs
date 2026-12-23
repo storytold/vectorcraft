@@ -826,8 +826,12 @@ fn top_painting_fill(a: &Appearance) -> Option<&AppearanceItem> {
 
 /// Does `item` paint anything?
 pub fn paints(item: &AppearanceItem) -> bool {
-    item.visible()
-        && !item.paint().is_none()
+    item.visible() && paints_when_shown(item)
+}
+
+/// Does `item` paint anything ([`paints`]) when it is visible? A hidden fill or stroke can.
+pub fn paints_when_shown(item: &AppearanceItem) -> bool {
+    !item.paint().is_none()
         && match item {
             AppearanceItem::Stroke(s) => s.width > 0.0,
             AppearanceItem::Fill(_) => true,
@@ -924,9 +928,9 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 
 /// One of a container's own fills or strokes as art: `item` painting every shape of `shapes`, an
 /// unplaced gradient placed across `bounds` (the whole group). Several shapes share the item's
-/// opacity and blend mode as one layer, as one fill would. `None` when it paints nothing.
+/// opacity and blend mode as one layer, as one fill would. `None` when there are no shapes.
 fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
-    if !paints(item) || shapes.is_empty() {
+    if shapes.is_empty() {
         return None;
     }
     let mut ap = Appearance { items: vec![item.clone()], ..Default::default() };
@@ -1105,11 +1109,19 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
 /// whose result those paint, not there either: the art holds the shapes the group draws and is no
 /// Shaper group.
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    evaluate_container_rows(doc, n, paints)
+}
+
+/// [`evaluate_container`] that makes art of the own fills and strokes of `n` that `keep` picks, at
+/// their place in the paint order. A hidden one ([`paints_when_shown`]) makes paths whose one fill or
+/// stroke is hidden: they draw nothing, but count toward the effects budget and the bounds that the
+/// effects measure like the other paths.
+pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem) -> bool) -> Option<Node> {
     if !is_container(n) {
         return None;
     }
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
-        return Some(copied_container(doc, n, t));
+        return Some(copied_container(doc, n, t, keep));
     }
     let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n)?;
     if paint {
@@ -1120,8 +1132,9 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let shapes = member_shapes(doc, &m);
         drop_shaper_sources(&mut m);
         let bounds = crate::reshape::clip_bounds(&m);
-        let art =
-            |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
+        let art = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
+            items.iter().filter(|i| keep(i)).filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect()
+        };
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
         let at = usize::from(wrapped || m.clips());
@@ -1213,10 +1226,11 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// transparency and opacity mask of `n` and the raster effects from `t` on, which paint once around
 /// all the copies; a clip group's or clipping layer's copies each clip, and the art itself does not.
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
-/// and locked as their containers were.
-fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
+/// and locked as their containers were. `keep` picks the fills and strokes of `n` that become art
+/// ([`evaluate_container_rows`]).
+fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool) -> Node {
     let (mut m, guides, source) = copied_container_source(doc, n, t);
-    let mut piece = evaluate_container(doc, &source).unwrap_or_else(|| {
+    let mut piece = evaluate_container_rows(doc, &source, keep).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
         p
