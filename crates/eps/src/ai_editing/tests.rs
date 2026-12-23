@@ -10296,8 +10296,8 @@ fn a_filled_even_odd_object_keeps_its_style_and_its_rule() {
 }
 
 /// An object filled by the even-odd rule keeps the other appearances an art style holds: a geometry
-/// effect, a gradient fill with an effect, and several solid fills and strokes, on a path that crosses
-/// itself and on a compound path.
+/// effect, a gradient fill with an effect, several solid fills and strokes, and a brushed stroke, on a
+/// path of two nested squares and on a compound path.
 #[test]
 fn an_even_odd_object_keeps_every_appearance_a_style_holds() {
     let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
@@ -10307,6 +10307,8 @@ fn an_even_odd_object_keeps_every_appearance_a_style_holds() {
         AppearanceItem::Stroke(StrokeLayer::new(solid(Color::rgb(1.0, 0.0, 0.0)), 6.0)),
         AppearanceItem::Stroke(StrokeLayer::new(solid(Color::WHITE), 2.0)),
     ];
+    let mut brushed = Appearance::basic(black_fill(), solid(Color::rgb(1.0, 0.0, 0.0)), 2.0);
+    brushed.stroke_mut().unwrap().brush = Some("Nib".into());
     let looks = [
         (
             "Offset Path",
@@ -10314,10 +10316,12 @@ fn an_even_odd_object_keeps_every_appearance_a_style_holds() {
         ),
         ("a gradient", Appearance { effects: vec![drop_shadow()], ..Appearance::basic(graded, Paint::None, 0.0) }),
         ("a stack", Appearance { items: stack, ..Appearance::default() }),
+        ("a brush", brushed),
     ];
     for (what, ap) in looks {
         for compound in [false, true] {
             let mut doc = Document::new(200.0, 100.0);
+            vectorcraft_brush::store(&mut doc, &brush_library());
             let n = if compound {
                 ring(&mut doc, ap.clone())
             } else {
@@ -10327,7 +10331,7 @@ fn an_even_odd_object_keeps_every_appearance_a_style_holds() {
             };
             put(&mut doc, n);
             let out = export_ai_editing(&doc, &opts()).unwrap();
-            assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}, {compound}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS || w == writer::STROKES), "{what}, {compound}: {:?}", out.warnings);
             let p = shown(&out.program);
             assert!(p.contains("1 /Bool (UseEvenOdd)") && p.contains("\n1 (Anon 1) XW\n"), "{what}, {compound}: {p}");
             let back = read_back(&doc);
@@ -10436,16 +10440,25 @@ fn a_pathfinder_effect_is_live_only_with_options_the_reader_reads() {
     }
 }
 
-/// A group with Divide that has a member drawn by its stroke alone, in a nested group too, is written
-/// as its drawn look. With the member filled as well, or another operation, the effect stays live.
+/// A group with Divide or Outline that has a member drawn by its stroke alone, in a nested group too, is
+/// written as its drawn look. With the member filled as well, with the member hidden, or with another
+/// operation, the effect stays live.
 #[test]
-fn divide_with_a_member_drawn_by_its_stroke_alone_is_written_as_its_drawn_look() {
-    for (id, filled, nested, live) in [
-        ("pathfinder.divide", false, false, false),
-        ("pathfinder.divide", false, true, false),
-        ("pathfinder.divide", true, false, true),
-        ("pathfinder.intersect", false, false, true),
+fn divide_or_outline_with_a_member_drawn_by_its_stroke_alone_is_written_as_its_drawn_look() {
+    for (id, filled, nested, hidden, live) in [
+        ("pathfinder.divide", false, false, false, false),
+        ("pathfinder.divide", false, true, false, false),
+        ("pathfinder.divide", true, false, false, true),
+        ("pathfinder.divide", false, false, true, true),
+        ("pathfinder.divide", false, true, true, true),
+        ("pathfinder.outline", false, false, false, false),
+        ("pathfinder.outline", false, true, false, false),
+        ("pathfinder.outline", true, false, false, true),
+        ("pathfinder.outline", false, false, true, true),
+        ("pathfinder.outline", false, true, true, true),
+        ("pathfinder.intersect", false, false, false, true),
     ] {
+        let what = format!("{id}, filled {filled}, nested {nested}, hidden {hidden}");
         let (n, _, p) = read_one(|doc| {
             let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
             let fill = if filled { black_fill() } else { Paint::None };
@@ -10454,12 +10467,39 @@ fn divide_with_a_member_drawn_by_its_stroke_alone_is_written_as_its_drawn_look()
             if nested {
                 b = group(doc, vec![b], false);
             }
+            b.visible = !hidden;
             let mut g = group(doc, vec![a, b], false);
             g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
             g
         });
-        assert_eq!(p.contains("(Adobe Pathfinder)"), live, "{id}, {filled}, {nested}: {p}");
-        assert_eq!(n.appearance.effects.len(), usize::from(live), "{id}, {filled}, {nested}");
+        assert_eq!(p.contains("(Adobe Pathfinder)"), live, "{what}: {p}");
+        assert_eq!(n.appearance.effects.len(), usize::from(live), "{what}");
+        if live {
+            let shown: Vec<_> = n.children().unwrap().iter().map(|c| c.visible).collect();
+            assert_eq!(shown, [true, !hidden], "{what}");
+        }
+    }
+}
+
+/// Outline leaves edges with a stroke and no fill, so a group of filled squares with a Divide or an
+/// Outline after it is written as its drawn look. With Outline last or hidden, or with an operation
+/// that keeps unfilled art after it, the effects stay live.
+#[test]
+fn divide_or_outline_after_an_outline_is_written_as_its_drawn_look() {
+    for (first, shown, second, live) in [
+        ("pathfinder.outline", true, "pathfinder.divide", false),
+        ("pathfinder.outline", true, "pathfinder.outline", false),
+        ("pathfinder.outline", false, "pathfinder.divide", true),
+        ("pathfinder.outline", true, "pathfinder.add", true),
+        ("pathfinder.divide", true, "pathfinder.outline", true),
+    ] {
+        let mut effects = vec![fx(first, serde_json::json!({})), fx(second, serde_json::json!({}))];
+        effects[0].visible = shown;
+        let mut doc = Document::new(200.0, 100.0);
+        let g = squares_with(&mut doc, 0.0, effects);
+        put(&mut doc, g);
+        let p = String::from_utf8_lossy(&export_ai_editing(&doc, &opts()).unwrap().program).into_owned();
+        assert_eq!(p.matches("(Adobe Pathfinder)").count(), if live { 2 } else { 0 }, "{first} shown {shown}, {second}: {p}");
     }
 }
 

@@ -1096,13 +1096,22 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
         && same_appearance(&read.appearance, &g.appearance)
 }
 
-/// Is `n`, or an object in it, drawn by its strokes alone: a stroke that paints and no fill that does?
+/// Is `n`, or a shown object in it, drawn by its strokes alone: a stroke that paints and no fill that
+/// does? A hidden member takes no part in a Pathfinder effect.
 fn holds_stroked_art(n: &Node) -> bool {
     if let NodeKind::Group { children, .. } = &n.kind {
-        return children.iter().any(|c| holds_stroked_art(c));
+        return children.iter().any(|c| c.visible && holds_stroked_art(c));
     }
     let paints = |fill: bool| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) == fill && vectorcraft_effects::paints(i));
     paints(false) && !paints(true)
+}
+
+/// Does a visible Divide or Outline on group `n` take in art drawn by its strokes alone: a member
+/// ([`holds_stroked_art`]), or the edges that an Outline before it leaves?
+fn cuts_stroked_art(n: &Node) -> bool {
+    let cuts = |e: &Effect| matches!(e.id.as_str(), "pathfinder.divide" | "pathfinder.outline");
+    let visible = || n.appearance.effects.iter().filter(|e| e.visible);
+    visible().skip_while(|e| e.id != "pathfinder.outline").skip(1).any(cuts) || (visible().any(cuts) && holds_stroked_art(n))
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
@@ -1111,9 +1120,9 @@ fn holds_stroked_art(n: &Node) -> bool {
 /// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
-/// with Divide has no member drawn by its strokes alone: the filter's `ExtractUnpainted` is on, as
-/// the reader reads it, and an app that draws the effect again may leave out the pieces of a member
-/// with no fill. `parsed` holds the texts already parsed.
+/// with Divide or Outline gives them no art drawn by its strokes alone ([`cuts_stroked_art`]): the
+/// filter's `ExtractUnpainted` is on, as the reader reads it, and an app that draws the effect again
+/// may leave out the pieces of art with no fill. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     let own = n.appearance.fill().map(|f| &f.paint).filter(|p| matches!(p, Paint::Gradient(_)));
@@ -1124,7 +1133,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         || (!image && !(read.simple || read.stacked && solid_paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
-        || (n.appearance.effects.iter().any(|e| e.visible && e.id == "pathfinder.divide") && holds_stroked_art(n))
+        || (group && cuts_stroked_art(n))
         || !crate::import::parsed_moves_with(st, n)
     {
         return false;
