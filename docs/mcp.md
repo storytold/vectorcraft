@@ -11061,7 +11061,11 @@ reported, but not those in the opacity mask of an object that is at 0% opacity i
 an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
-changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The art that symbol
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The objects the command
+flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
+after all of them, and those around objects at 0% opacity that knock nothing out come last. A
+hidden clipping path of a group or layer with nothing visible in it takes nothing. The art that symbol
 instances make in the opacity masks of a placed file counts too,
 and so does that of the blends, envelopes and repeats there that hold symbols or geometry effects. The mask of an
 object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
