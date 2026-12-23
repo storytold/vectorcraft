@@ -26,7 +26,7 @@ use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field as FormField;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
-use craft::ui::pickers::ComboBox;
+use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
@@ -2911,6 +2911,9 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         f.synced.clone_from(&key);
     }
     let blocked_action = blocked.is_some();
+    // The selected characters the fields stand for: a value typed and not yet committed there is kept
+    // while they stay selected, and dropped when the selection moves to other text or a range.
+    let target = character_target(app, false);
     let mut buttons = RubyButtons {
         reading: !f.reading.trim().is_empty() && !blocked_action,
         remove: span.is_some() && blocked != Some(RubyBlocked::Many),
@@ -2931,58 +2934,60 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         if blocked == Some(RubyBlocked::OnPath) {
             dim_label(ui, tl!("Ruby is not drawn on type on a path."));
         }
+        // On type on a path nothing is applied, so the fields are disabled and show no offer.
         ruby_row(ui, tl!("Reading"), |ui, name| {
-            TextField::new(name.to_owned(), Bind::bound(&mut f.reading)).placeholder(tl!("Reading")).show(ui);
+            let field = TextField::new(name.to_owned(), Bind::bound(&mut f.reading)).placeholder(tl!("Reading")).enabled(!blocked_action);
+            field.edit_target(&target).show(ui);
         });
         // Options and reading are edited normally; below, a blocked section sends nothing but Remove.
 
         ruby_row(ui, tl!("Position"), |ui, name| {
-            let options = [Entry::new(tl!("Above").to_string(), tl!("Above")), Entry::new(tl!("Below").to_string(), tl!("Below"))];
-            let text = if f.position == "below" { tl!("Below") } else { tl!("Above") }.to_string();
-            let pick = ComboBox::new(name.to_owned(), Bind::given(text), &options).id_salt("ruby-position").show(ui);
-            if let Some(text) = pick.edit.events.committed() {
-                let value = if text.as_str() == tl!("Below") { "below" } else { "above" };
-                if f.position != value {
-                    f.position = value.into();
-                    // Every reading under the selection takes it; a selection without one takes it
-                    // when Apply writes the reading.
-                    if under.iter().any(|r| ruby_position_id(r.position) != value) {
-                        buttons.option = Some(RubyOption::Position(value));
-                    }
+            // A Select, not an editable ComboBox: only the stored values can be picked.
+            let options = [Entry::new("above".to_string(), tl!("Above")), Entry::new("below".to_string(), tl!("Below"))];
+            let pick = Select::new(name.to_owned(), Bind::given(f.position.clone()), &options).enabled(!blocked_action).show(ui);
+            let picked = pick.events.committed().cloned().filter(|value| *value != f.position);
+            if let Some(value) = picked {
+                // Every reading under the selection takes it; a selection without one takes it
+                // when Apply writes the reading.
+                if under.iter().any(|r| ruby_position_id(r.position) != value) {
+                    // One of the two stored values: `Select` offers nothing else.
+                    let option = match value.as_str() {
+                        "below" => RubyOption::Position("below"),
+                        _ => RubyOption::Position("above"),
+                    };
+                    buttons.option = Some(option);
                 }
+                f.position = value;
             }
         });
         ruby_row(ui, tl!("Align"), |ui, name| {
             let options = [
-                Entry::new(tl!("Start").to_string(), tl!("Start")),
-                Entry::new(tl!("Center").to_string(), tl!("Center")),
-                Entry::new(tl!("End").to_string(), tl!("End")),
+                Entry::new("start".to_string(), tl!("Start")),
+                Entry::new("center".to_string(), tl!("Center")),
+                Entry::new("end".to_string(), tl!("End")),
             ];
-            let text = tl!(match f.align.as_str() {
-                "start" => "Start",
-                "end" => "End",
-                _ => "Center",
-            })
-            .to_string();
-            let pick = ComboBox::new(name.to_owned(), Bind::given(text), &options).id_salt("ruby-align").show(ui);
-            if let Some(text) = pick.edit.events.committed() {
-                let value = if text.as_str() == tl!("Start") {
-                    "start"
-                } else if text.as_str() == tl!("End") {
-                    "end"
-                } else {
-                    "center"
-                };
-                if f.align != value {
-                    f.align = value.into();
-                    if under.iter().any(|r| ruby_align_id(r.align) != value) {
-                        buttons.option = Some(RubyOption::Align(value));
-                    }
+            let pick = Select::new(name.to_owned(), Bind::given(f.align.clone()), &options).enabled(!blocked_action).show(ui);
+            let picked = pick.events.committed().cloned().filter(|value| *value != f.align);
+            if let Some(value) = picked {
+                if under.iter().any(|r| ruby_align_id(r.align) != value) {
+                    let option = match value.as_str() {
+                        "start" => RubyOption::Align("start"),
+                        "end" => RubyOption::Align("end"),
+                        _ => RubyOption::Align("center"),
+                    };
+                    buttons.option = Some(option);
                 }
+                f.align = value;
             }
         });
         ruby_row(ui, tl!("Size"), |ui, name| {
-            let out = NumberField::new(name.to_owned(), Bind::given(Some(f.size))).range(1.0..=100.0).step(1.0).unit("%").show(ui);
+            let out = NumberField::new(name.to_owned(), Bind::given(Some(f.size)))
+                .range(1.0..=100.0)
+                .step(1.0)
+                .unit("%")
+                .enabled(!blocked_action)
+                .edit_target(&target)
+                .show(ui);
             // Scrubbing sets the value as it goes and commits at the release; typed, it commits on
             // Enter or focus loss. The committed size then goes to every reading under the
             // selection, unless they all have it.
@@ -2992,7 +2997,7 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                     buttons.option = Some(RubyOption::Size(f.size));
                 }
             }
-            let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).show(ui);
+            let on = Checkbox::new(Bind::given(f.overhang)).label(tl!("Overhang")).enabled(!blocked_action).show(ui);
             if let Some(&on) = on.events.committed() {
                 f.overhang = on;
                 if under.iter().any(|r| r.overhang != on) {

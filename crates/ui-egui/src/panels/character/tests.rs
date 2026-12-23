@@ -1618,8 +1618,6 @@ fn ruby_panel_typing_a_size_sets_it_on_the_reading() {
 #[test]
 fn ruby_panel_option_edits_do_not_merge_overlapping_readings() {
     use crate::tests::panel_harness::Panel;
-    use craft::behavior::PartKey;
-    use egui::Modifiers;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     app.session.prefs.show_east_asian_options = true;
@@ -1636,9 +1634,8 @@ fn ruby_panel_option_edits_do_not_merge_overlapping_readings() {
         _ => panic!("text"),
     };
     let mut panel = Panel::new(app, show);
-    // Open Position at its chevron, the part that toggles the list; the field's own text is its text
-    // part, which takes the caret instead.
-    panel.click_part("Position:", PartKey::new("chevron"), Modifiers::NONE);
+    // Open Position: a Select opens its list on a click on the field.
+    panel.click("Position:");
     // Pick Below: both readings take it, and both keep their own range and reading.
     panel.click_menu_item("Below");
     assert_eq!(
@@ -1647,7 +1644,7 @@ fn ruby_panel_option_edits_do_not_merge_overlapping_readings() {
         "the option reaches every reading and no reading merges with another"
     );
     // A second option, Align, does the same, and leaves the position just set alone.
-    panel.click_part("Align:", PartKey::new("chevron"), Modifiers::NONE);
+    panel.click("Align:");
     panel.click_menu_item("End");
     assert_eq!(aligns(&panel.app()), [RubyAlign::End, RubyAlign::End], "the option reaches every reading");
     assert_eq!(
@@ -1666,8 +1663,6 @@ fn ruby_panel_option_edits_do_not_merge_overlapping_readings() {
 #[test]
 fn ruby_panel_option_edits_keep_overlapping_readings_apart() {
     use crate::tests::panel_harness::Panel;
-    use craft::behavior::PartKey;
-    use egui::Modifiers;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
     app.session.prefs.show_east_asian_options = true;
@@ -1683,7 +1678,7 @@ fn ruby_panel_option_edits_keep_overlapping_readings_apart() {
     };
     assert_eq!(readings(&app).len(), 2, "two overlapping readings to start with");
     let mut panel = Panel::new(app, show);
-    panel.click_part("Position:", PartKey::new("chevron"), Modifiers::NONE);
+    panel.click("Position:");
     panel.click_menu_item("Below");
     assert_eq!(
         readings(&panel.app()),
@@ -4067,16 +4062,77 @@ fn ruby_draft_does_not_follow_a_revert() {
         let st = app.session.active().unwrap();
         (st.uid, st.reverts)
     };
-    // As File › Revert replaces the content: the same open document, one revert more.
-    panel.app().session.replace_document(0, Document::new(300.0, 200.0));
+    // As File › Revert replaces the content: the same open document, one revert more, and a text
+    // with the same id and length (a 6-byte text, so the range is the same as the draft's).
+    let mut replaced = Document::new(300.0, 200.0);
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 50.0), "漢字", CharStyle::default());
+    t.ruby.clear();
+    let node = vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(t)));
+    let layer = replaced.layers[0].id;
+    replaced.insert(Some(layer), 0, node).unwrap();
+    panel.app().session.replace_document(0, replaced);
     {
-        let mut app = panel.app();
-        let st = app.session.doc_mut().unwrap();
+        let app = panel.app();
+        let st = app.session.active().unwrap();
         assert_eq!((st.uid, st.reverts), (uid, reverts + 1), "same uid, one more revert");
+        let len = match st.doc.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) => t.plain_text().len(),
+            _ => panic!("the reverted document has a text with the same id"),
+        };
+        assert_eq!(len, 6, "and the same length");
     }
-    // The reverted document has no text: the section is gone and the draft with it.
+    panel.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+    // The reverted document's same-numbered text is selected: its fields are its own, so the draft
+    // from before the revert is gone.
     panel.frame();
-    assert!(!panel.shows("Ruby"), "no text in the reverted document");
+    assert!(panel.shows("Ruby"), "the section is drawn for the reverted document's text");
+    assert_eq!(panel.value("Reading:").as_deref(), Some(""), "the draft does not follow the revert");
+    assert!(!panel.enabled("Apply"), "nothing typed is left to apply");
+}
+
+/// A reading or size typed in the Ruby section and not yet applied belongs to the selected text:
+/// moving the selection to other text drops the draft, so Enter there applies nothing from the
+/// first text.
+#[test]
+fn an_unfinished_ruby_value_does_not_reach_other_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    for field in ["Reading:", "Size:"] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.prefs.show_east_asian_options = true;
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = NodeId(app.run("text.create", json!({"x": 20, "y": 40, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+        let b = NodeId(app.run("text.create", json!({"x": 20, "y": 140, "text": "かな", "size": 12})).unwrap()["id"].as_u64().unwrap());
+        for id in [a, b] {
+            let mut span = RubySpan::new(0, 6, "かんじ");
+            span.size_percent = 50.0;
+            if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).node_mut(id).map(|n| &mut n.kind) {
+                t.ruby = vec![span];
+            }
+        }
+        app.run("select.set", json!({"ids": [a.0]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        let ruby = |app: &VectorcraftApp, id: NodeId| match &app.session.active().unwrap().doc.node(id).unwrap().kind {
+            NodeKind::Text(t) => t.ruby.clone(),
+            _ => panic!("text"),
+        };
+        let before = ruby(&panel.app(), a);
+        // Typed, not applied: a draft in the fields.
+        panel.focus(field);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(if field == "Size:" { "40" } else { "あいう" });
+        // The selection moves to other text whose ruby has the same values, then Enter commits.
+        panel.app().run("select.set", json!({"ids": [b.0]})).unwrap();
+        panel.frame();
+        assert_eq!(
+            panel.value(field).as_deref(),
+            Some(if field == "Size:" { "50%" } else { "かんじ" }),
+            "{field}: the other text's fields are its own"
+        );
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        assert_eq!(ruby(&panel.app(), b), before, "{field}: the other text's ruby is untouched");
+        assert_eq!(ruby(&panel.app(), a), before, "{field}: the first text's ruby is untouched");
+    }
 }
 
 /// Type on a path: Apply is disabled with a short note, Remove stays available for a reading the
@@ -4103,6 +4159,9 @@ fn ruby_section_disables_apply_but_keeps_remove_on_type_on_a_path() {
     assert!(panel.shows("Ruby"), "the section is drawn for type on a path");
     assert!(panel.shows("Ruby is not drawn on type on a path."), "the note is shown");
     assert!(!panel.shows("applied"), "not shown as applied");
+    for name in ["Reading:", "Position:", "Align:", "Size:", "Overhang"] {
+        assert!(!panel.enabled(name), "`{name}` is disabled for type on a path");
+    }
     panel.type_into("Reading:", "かんじ");
     assert!(!panel.enabled("Apply"), "Apply is disabled for type on a path");
     assert!(!panel.enabled("Remove"), "Remove has nothing to take off");
