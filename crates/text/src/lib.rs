@@ -30,6 +30,7 @@ mod justify;
 mod kashida;
 mod kept;
 mod layout;
+pub mod letter_shapes;
 pub mod retype;
 mod shape;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,19 +59,23 @@ pub use file_font::{
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,
     FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
-    JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OutlineFormat, PlatformFontFiles,
-    RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, UnavailableFonts, UnloadedFile, WantedFont,
-    WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files,
-    set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
+    JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
+    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, UnavailableFonts,
+    UnloadedFile, WantedFont, WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
+    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
+    user_font_dirs, with_deep_stack,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
+pub use justify::is_format_control;
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
 use std::sync::Arc;
 pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 
 pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
-pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
+pub use layout::{
+    decorations, drawn, fit_first_line, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+};
 pub use shape::{
     aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, kinsoku_set_from, line_breaks, line_start_space,
     repeat_base, shaped_texts, spacing_scale,
@@ -360,10 +365,13 @@ pub struct LineInfo {
     /// The tracking after the line's last character (in `x1` and in its glyph's advance) that the
     /// line's alignment leaves out: the line is aligned as if it ended this much before `x1` (a
     /// centred line is centred and a right-aligned one, or the text after the last tab of
-    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway). 0
-    /// when spaces or a tab typed before a paragraph's end or a forced line break end the line,
-    /// when a hyphen ends it or its last character hangs, in justified lines and lines that push
-    /// characters in, in vertical and right-to-left lines, and in type on a path.
+    /// right-aligned area type, ends there; a left-aligned line starts where it would anyway).
+    /// When spaces typed before a paragraph's end or a forced line break end the line, they count
+    /// less the tracking after the last one (in area type, as far as the frame has room), so this
+    /// is that tracking less their width: usually negative, the line is aligned as if it ended past
+    /// `x1`. 0 when a tab is among those spaces, on a line of only spaces, when a hyphen ends the
+    /// line or its last character hangs, in justified lines and lines that push characters in, in
+    /// vertical and right-to-left lines, and in type on a path.
     pub trailing: f64,
     pub ascent: f64,
     pub descent: f64,
@@ -456,6 +464,10 @@ pub struct TextLayout {
     /// span between the brackets with what hangs outside them ([`Self::fit_scale`]'s first guess
     /// for Dynamic Text). `None` for other type and for a path with no length.
     pub path_fill: Option<(f64, f64)>,
+    /// Type on a path: how far along its path the first glyph starts, as the line is aligned (a
+    /// centred or right-aligned line without the tracking after its last character). `None` for
+    /// other type and for a path with no length.
+    pub path_start: Option<f64>,
     /// Inline graphics, in text order.
     pub inlines: Vec<InlineGlyph>,
     /// List markers, in text order.
@@ -482,6 +494,7 @@ impl Default for TextLayout {
             frames: Vec::new(),
             fit_scale: 1.0,
             path_fill: None,
+            path_start: None,
             inlines: Vec::new(),
             markers: Vec::new(),
             repeat_marks: Vec::new(),
