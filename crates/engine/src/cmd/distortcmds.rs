@@ -360,7 +360,7 @@ fn scale_width(v: f64, o: f64, n: f64) -> f64 {
 
 /// Whether `a` and `b` hold the same width points, each place and width within a rounding error
 /// (1e-9).
-pub(super) fn same_points(a: Option<&WidthProfile>, b: Option<&WidthProfile>) -> bool {
+fn same_points(a: Option<&WidthProfile>, b: Option<&WidthProfile>) -> bool {
     let near = |p: &(f64, f64, f64), q: &(f64, f64, f64)| (p.0 - q.0).abs() <= 1e-9 && (p.1 - q.1).abs() <= 1e-9 && (p.2 - q.2).abs() <= 1e-9;
     match (a, b) {
         (None, None) => true,

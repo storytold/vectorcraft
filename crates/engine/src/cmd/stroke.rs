@@ -841,6 +841,13 @@ pub(crate) fn flip_profile(p: &WidthProfile, along: bool) -> WidthProfile {
     WidthProfile { points: pts }
 }
 
+/// Whether `flipped`, from [`flip_profile`], has the width points of `p`: the same widths, at places
+/// that differ by no more than the rounding of `1 − t`.
+fn flips_to_itself(p: &WidthProfile, flipped: &WidthProfile) -> bool {
+    p.points.len() == flipped.points.len()
+        && p.points.iter().zip(&flipped.points).all(|(a, b)| (a.0 - b.0).abs() <= f64::EPSILON && (a.1, a.2) == (b.1, b.2))
+}
+
 /// Edit arrowheads, profiles, and brushes on the targeted stroke rows. Selected type paths use
 /// their own rows in one undo step, recording none when no row changes; explicit object targets
 /// and new-art defaults retain their usual routing.
@@ -890,8 +897,7 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let (Some(along), Some(pr)) = (flip, &st.profile) {
             let flipped = flip_profile(pr, along);
-            // A profile that reads the same flipped comes out within a rounding error of itself.
-            if !super::distortcmds::same_points(Some(&flipped), Some(pr)) {
+            if !flips_to_itself(pr, &flipped) {
                 st.set_width_profile(Some(flipped));
             }
         }

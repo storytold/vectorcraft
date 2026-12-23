@@ -8482,7 +8482,7 @@ already walks Image Trace. Short agent entry points:
   For Art and Pattern brushes, editing width points or applying a profile makes the art follow that profile.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
   Older strokes with an unused profile keep their appearance until the profile is edited or enabled.
-  Flipping a profile that reads the same both ways keeps the setting.
+  Flipping a profile keeps the setting when every width point lands on one with the same widths.
   A stroke inside the art tapers with the profile, its arrowheads with it, and dashes that stay dashes take one size.
   These strokes take one width instead, the profile's at the middle of their object: one with its own brush, a group's own
   stroke, and one under an effect that replaces its path (Offset Path, Outline Object, Outline Stroke, Convert to Shape,

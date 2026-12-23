@@ -806,8 +806,8 @@ fn taper_rows(n: &Node, out: &mut Appearance, f: &dyn Fn(Point) -> Point, taper:
 }
 
 /// One subpath of the art as a stroke that tapers reads it: points along it, closed back to the
-/// start, each with its share of the subpath's length in the art, its share where the bend puts it,
-/// and the width factor there.
+/// start, each with its share of the subpath's length where the bend puts it and the width factor
+/// there.
 struct TaperLine {
     points: Vec<TaperPoint>,
     closed: bool,
@@ -816,7 +816,6 @@ struct TaperLine {
 #[derive(Clone, Copy)]
 struct TaperPoint {
     p: Point,
-    source: f64,
     placed: f64,
     factor: f64,
 }
@@ -829,76 +828,72 @@ impl TaperLine {
             art.push(*art.first()?);
         }
         let mut points: Vec<TaperPoint> = vec![];
-        let mut last: Option<(Point, Point)> = None;
-        let (mut source, mut placed) = (0.0, 0.0);
+        let mut last: Option<Point> = None;
+        let mut placed = 0.0;
         for p in art {
             let (q, factor) = (f(p), taper(p));
             if !(q.is_finite() && factor.is_finite()) {
                 continue;
             }
-            if let Some((p0, q0)) = last {
-                source += p.distance(p0);
-                placed += q.distance(q0);
-            }
-            last = Some((p, q));
-            points.push(TaperPoint { p, source, placed, factor: factor.max(0.0) });
+            placed += last.map_or(0.0, |before| q.distance(before));
+            last = Some(q);
+            points.push(TaperPoint { p, placed, factor: factor.max(0.0) });
         }
         if points.len() < 2 {
             return None;
         }
         // A subpath of no length is a dot, drawn at the width where it starts.
         for point in &mut points {
-            point.source = if source > 1e-12 { point.source / source } else { 0.0 };
             point.placed = if placed > 1e-12 { point.placed / placed } else { 0.0 };
         }
         Some(Self { points, closed: sp.closed })
     }
 
-    /// The point at the share `source` of the subpath's length in the art.
-    fn at(&self, source: f64, taper: &dyn Fn(Point) -> f64) -> Option<TaperPoint> {
-        let i = self.points.partition_point(|q| q.source < source);
+    /// The point at the share `placed` of the subpath's length where the bend puts it.
+    fn at(&self, placed: f64, taper: &dyn Fn(Point) -> f64) -> Option<TaperPoint> {
+        let i = self.points.partition_point(|q| q.placed < placed);
         let (a, b) = (self.points.get(i.checked_sub(1)?)?, self.points.get(i)?);
-        let k = (source - a.source) / (b.source - a.source);
-        let p = a.p.lerp(b.p, k);
+        let p = a.p.lerp(b.p, (placed - a.placed) / (b.placed - a.placed));
         let factor = taper(p).max(0.0);
-        factor.is_finite().then_some(TaperPoint { p, source, placed: a.placed + (b.placed - a.placed) * k, factor })
+        factor.is_finite().then_some(TaperPoint { p, placed, factor })
     }
 
-    /// Make `st` as wide as `taper` along this subpath.
+    /// Make `st` as wide as `taper` along this subpath. A width profile that `st` has is read along
+    /// the bent path, as it is on a stroke that does not taper.
     fn widen(&self, st: &mut StrokeLayer, taper: &dyn Fn(Point) -> f64) {
         let (Some(first), Some(last)) = (self.points.first(), self.points.last()) else { return };
         let widest = self.points.iter().map(|q| q.factor).fold(0.0, f64::max);
-        // The profile is a share of the widest width, as what paints the stroke takes its box from
-        // the stroke's own width. The dashes scale by the mean width over the area painted, so
-        // stretches that paint little or nothing hardly count.
-        st.width *= widest;
+        let mut points = self.points.clone();
+        if let Some(own) = &st.profile {
+            let even = (1..TAPER_STEPS).map(|i| i as f64 / TAPER_STEPS as f64);
+            let marks = profile_marks(st, (1.0, self.closed), own).into_iter().chain(even).filter(|u| *u > 0.0 && *u < 1.0);
+            points.extend(marks.filter_map(|u| self.at(u, taper)));
+            points.sort_by(|a, b| a.placed.total_cmp(&b.placed));
+        }
+        // Each point with the factors of the stroke's own profile there.
+        let points: Vec<(TaperPoint, (f64, f64))> =
+            points.into_iter().map(|q| (q, st.profile.as_ref().map_or((1.0, 1.0), |own| profile_sides(st, self.closed, own, q.placed)))).collect();
+        // The dashes scale by the mean width over the area painted, so stretches that paint little or
+        // nothing hardly count. Between two points the taper and the own width run straight.
         let (mut area, mut square) = (0.0, 0.0);
-        for q in self.points.windows(2) {
-            let (run, a, b) = (q[1].placed - q[0].placed, q[0].factor, q[1].factor);
-            area += run * (a + b) / 2.0;
-            square += run * (a * a + a * b + b * b) / 3.0;
+        for w in points.windows(2) {
+            let [(q0, own0), (q1, own1)] = w else { continue };
+            let (run, a, b) = (q1.placed - q0.placed, q0.factor, q1.factor);
+            let (u, v) = ((own0.0 + own0.1).max(0.0) / 2.0, (own1.0 + own1.1).max(0.0) / 2.0);
+            area += run * (a * (2.0 * u + v) + b * (u + 2.0 * v)) / 6.0;
+            square += run * (u * (3.0 * a * a + 2.0 * a * b + b * b) + v * (a * a + 2.0 * a * b + 3.0 * b * b)) / 12.0;
         }
         if let Some(dash) = &mut st.dash {
             dash.scale(if area > 0.0 { square / area } else { widest });
         }
+        // The profile is a share of the widest width, as what paints the stroke takes its box from
+        // the stroke's own width.
+        st.width *= widest;
         if self.points.iter().all(|q| (q.factor - first.factor).abs() <= 1e-9 * widest) {
             return;
         }
-        let mut points = self.points.clone();
-        let own = st.profile.clone();
-        if let Some(own) = &own {
-            let even = (1..TAPER_STEPS).map(|i| i as f64 / TAPER_STEPS as f64);
-            let marks = profile_marks(st, (1.0, self.closed), own).into_iter().chain(even).filter(|u| *u > 0.0 && *u < 1.0);
-            points.extend(marks.filter_map(|u| self.at(u, taper)));
-            points.sort_by(|a, b| a.source.total_cmp(&b.source));
-        }
-        let samples: Vec<(f64, f64, f64)> = points
-            .iter()
-            .map(|q| {
-                let (left, right) = own.as_ref().map_or((1.0, 1.0), |own| profile_sides(st, self.closed, own, q.source));
-                (q.placed, left * q.factor / widest, right * q.factor / widest)
-            })
-            .collect();
+        let samples: Vec<(f64, f64, f64)> =
+            points.iter().map(|(q, (left, right))| (q.placed, left * q.factor / widest, right * q.factor / widest)).collect();
         st.profile = Some(profile_through(&samples));
         st.profile_start = 0.0;
         st.arrow_scale = (st.arrow_scale.0 * first.factor / widest, st.arrow_scale.1 * last.factor / widest);

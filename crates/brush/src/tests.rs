@@ -2758,6 +2758,32 @@ fn a_kept_stroke_reads_the_width_where_its_path_runs() {
     }
 }
 
+/// A width profile of a kept stroke's own is read along its path where the brush puts it, whether the
+/// brush stroke's profile is even or not. The brush makes the first side of this art ten times as long
+/// as the second, so half way along the art is not half way along the placed path.
+#[test]
+fn a_kept_stroke_reads_its_own_profile_along_the_bent_path() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.25, 0.25), (1.0, 0.25, 0.25)] };
+    let row = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, profile: Some(own), ..StrokeLayer::new(paint, 4.0) };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(row)], ..Appearance::default() };
+    let mut path = line(0.0, 0.0, 10.0, 0.0);
+    path.line_to((10.0, 10.0));
+    let art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), look);
+    let brush = art_brush(art, ArtScale::Stretch);
+    for end in [1.0, 1.02] {
+        let mut stroke = stroke(1.0);
+        stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, end, end)] }));
+        let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &line(0.0, 0.0, 100.0, 0.0), &stroke));
+        let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+        for (t, want) in [(0.25, 4.0), (0.49, 4.0), (0.51, 1.0), (0.75, 1.0)] {
+            let got = painted_width(st, t);
+            assert!(near(got, want, 0.15), "brush profile to {end}: {got} wide at {t}, not {want}");
+        }
+    }
+}
+
 /// The dashes of a stroke that art keeps scale by its mean width over the area it paints. Where the
 /// width steps at a corner that splits the art, the pieces either side take the width on their own
 /// side, arrowheads too.
@@ -2791,6 +2817,21 @@ fn a_kept_stroke_scales_its_dashes_and_takes_its_own_side_of_a_step() {
     // Along a width of 1 to 3 the mean of its square is 13/3, and its own mean 2.
     let k = 13.0 / 6.0;
     assert!(near(gap, 8.0 * k, 0.01) && near(offset, 2.0 * k, 0.01), "gaps of {gap} from {offset}, not of {k} times the art's");
+
+    // A profile of the stroke's own that paints only the second half, where the width runs from 2 to 3.
+    let mut half_hidden = brush.clone();
+    let BrushKind::Art(settings) = &mut half_hidden.kind else { panic!("art brush") };
+    for item in &mut settings.art.appearance.items {
+        let AppearanceItem::Stroke(st) = item else { continue };
+        st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    }
+    let mut widening = stroke(1.0);
+    widening.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)] }));
+    let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &half_hidden, &line(0.0, 0.0, 100.0, 0.0), &widening));
+    let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+    let (gap, offset) = dashes(st);
+    let k = 38.0 / 15.0;
+    assert!(near(gap, 8.0 * k, 0.01) && near(offset, 2.0 * k, 0.01), "half hidden: gaps of {gap} from {offset}, not of {k} times the art's");
 
     // Where most of the path paints nothing, the dashes suit the part that does.
     let out = draw(&line(0.0, 0.0, 100.0, 0.0), vec![(0.0, 0.0, 0.0), (0.45, 0.0, 0.0), (0.5, 1.0, 1.0), (0.55, 0.0, 0.0), (1.0, 0.0, 0.0)]);
