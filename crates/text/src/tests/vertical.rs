@@ -1532,15 +1532,12 @@ fn mojikumi_presets_space_the_characters_inside_a_line() {
                 assert!((got[1] - none[1] - extra).abs() < 0.011, "{m:?} {text}: {got:?} {none:?}");
             }
         }
-        // The paragraph's own Before Latin Text replaces the preset's on that side, digits too (a
-        // digit alone in vertical type is a tate-chu-yoko block, which takes no space).
-        if !vertical_type {
-            let mut own = full_width_type("一1二A三", Mojikumi::BetaGumi, false, None);
-            own.para.mojikumi_before_roman = Some(100);
-            let (got, none) = (rounded_advances(&layout(&db, &own)), adv("一1二A三", Mojikumi::None));
-            let extra: Vec<f64> = got.iter().zip(&none).map(|(got, none)| ((got - none) * 10.0).round() / 10.0).collect();
-            assert_eq!(extra, [2.0, 0.0, 2.0, 2.5, 0.0]);
-        }
+        // The paragraph's own Before Latin Text replaces the preset's on that side, digits too.
+        let mut own = full_width_type("一1二A三", Mojikumi::BetaGumi, vertical_type, None);
+        own.para.mojikumi_before_roman = Some(100);
+        let (got, none) = (rounded_advances(&layout(&db, &own)), adv("一1二A三", Mojikumi::None));
+        let extra: Vec<f64> = got.iter().zip(&none).map(|(got, none)| ((got - none) * 10.0).round() / 10.0).collect();
+        assert_eq!(extra, [2.0, 0.0, 2.0, 2.5, 0.0], "vertical {vertical_type}");
 
         let mut set = MojikumiSet::new("Editorial".into(), Mojikumi::TsumeGumi);
         set.set_spacing(MojikumiClass::Comma, MojikumiClass::Ideographic, MojikumiSpacing::new(0, 250, 500, 1).unwrap());
@@ -1568,6 +1565,41 @@ fn mojikumi_presets_measure_a_marks_space_in_its_own_em() {
     let mut scaled = full_width_type("一、二", either, false, None);
     scaled.para.justification = JustificationOptions { glyph_scaling: [80.0, 90.0, 100.0], ..JustificationOptions::default() };
     assert_eq!(rounded_advances(&layout(&db, &scaled)), [18.0; 3]);
+
+    // The space next to Latin text scales with the characters too: an eighth of 18 pt.
+    let latin = |m| {
+        let mut t = full_width_type("一A二", m, false, None);
+        t.para.justification = scaled.para.justification.clone();
+        rounded_advances(&layout(&db, &t))
+    };
+    let (got, none) = (latin(Mojikumi::BetaGumi), latin(Mojikumi::None));
+    assert!((got[0] - none[0] - 2.25).abs() < 0.011 && (got[1] - none[1] - 2.25).abs() < 0.011, "{got:?} {none:?}");
+}
+
+/// The space an opening bracket loses after another bracket or a middle dot comes off the bracket's
+/// own advance, and the bracket is drawn that much earlier: every mark keeps its ink inside its
+/// advance, where the caret and the selection are. A bracket that starts a line is flush.
+#[test]
+fn mojikumi_presets_take_the_space_before_a_bracket_off_the_bracket() {
+    use vectorcraft_doc::Mojikumi;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    for vertical_type in [false, true] {
+        for m in [Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, Mojikumi::BetaGumi] {
+            let at = format!("vertical {vertical_type} {m:?}");
+            let lay = |text: &str, m, measure| layout(&db, &full_width_type(text, m, vertical_type, measure));
+            let on = lay("「「一」」", m, None);
+            assert_eq!(rounded_advances(&on), [10.0, 10.0, 20.0, 10.0, 20.0], "{at}");
+            let off = lay("「「一」」", Mojikumi::None, None);
+            let along = |l: &TextLayout| {
+                let ink = l.glyphs[1].outline.bounding_box();
+                if vertical_type { ink.y0 } else { ink.x0 }
+            };
+            assert!((along(&off) - along(&on) - 20.0).abs() < 0.01, "{at}: the second bracket is drawn an em earlier");
+            assert_eq!(rounded_advances(&lay("一・「二", m, None)), [20.0, 15.0, 15.0, 20.0], "{at}");
+            assert_eq!(rounded_advances(&lay("一・「二", m, Some(41.0))), [20.0, 20.0, 10.0, 20.0], "{at}: on two lines");
+        }
+    }
 }
 
 /// The every-line composer counts the room a line spreads over its Japanese characters: two lines a

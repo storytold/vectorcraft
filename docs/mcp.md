@@ -20481,7 +20481,8 @@ bracket's, a comma's and a full stop's is after it; a middle dot (・) has a qua
   sets characters as None does.
 - **GyomatsuYakumonoZenkakuOrHankaku** keeps punctuation full width inside the line. A closing bracket, comma or full
   stop ending a line is set full width where the line has room for it and half width where it has not, an opening
-  bracket starting a line is set flush, and no space is added between Japanese and Latin text.
+  bracket starting a line is set flush, a middle dot ending a line keeps the quarter em after it, and no space is added
+  between Japanese and Latin text.
 - **TsumeGumi** sets punctuation half width without the space around it, as YakumonoHankaku does, with an eighth of an
   em after a full stop inside a line and no added space between Japanese and Latin text.
 - **BetaGumi** is GyomatsuYakumonoZenkakuOrHankaku with an eighth of an em between Japanese and Latin letters, and none

@@ -907,9 +907,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - the Mojikumi Settings dialog (commands define custom Mojikumi sets);
 
-- import and export of `.mjk` Mojikumi files;
-
-- the TsumeGumi and BetaGumi Mojikumi presets
+- import and export of `.mjk` Mojikumi files
 
 <a id="parity-area-type-advanced-cjk-spelling-touch-type-retype-basis"></a>
 

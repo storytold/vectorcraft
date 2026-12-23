@@ -56,7 +56,9 @@ fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool) -> f64 {
     if let Some(credit) = para.mojikumi_set.as_ref().and_then(|set| mojikumi::start_credit(set, glyph)) {
         return credit;
     }
-    if MojikumiRules::of(para.mojikumi).flush_start && glyph.lead <= 0.0 { punct_half(glyph, Punct::Opening).unwrap_or(0.0) } else { 0.0 }
+    // What is left of the bracket's own space: the character before it can have taken some of it off.
+    let half = MojikumiRules::of(para.mojikumi).flush_start.then(|| punct_half(glyph, Punct::Opening)).flatten();
+    half.map_or(0.0, |half| (half - glyph.lead.max(0.0)).max(0.0))
 }
 
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
@@ -367,7 +369,7 @@ fn prepare_paragraph<'a, 'text>(
         *w *= f.scale;
     }
     let mut custom_pairs = mojikumi::PairRules::of(para)
-        .map(|rules| mojikumi::space_pairs(rules, &mut sg, &compressed, &wakan))
+        .map(|rules| mojikumi::space_pairs(rules, &mut sg, &compressed, &wakan, &flex, rtl))
         .filter(|pairs| para.mojikumi_set.is_some() || pairs.iter().any(Option::is_some));
     // Threaded text: a first paragraph that continues from the frame before has its first
     // line, first-line indent and list marker there.

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, ParaStyle};
 
-use crate::justify::is_format_control;
+use crate::justify::{Flex, is_format_control};
 use crate::shape::{Punct, SGlyph, is_cjk, punct};
 
 use super::super::vertical::is_japanese_letter;
@@ -137,10 +137,11 @@ fn japanese(class: MojikumiClass) -> bool {
 
 /// The em the gap between two characters is measured in when it is the space of a mark, at the scale
 /// the mark is set at: a middle dot's, else that of the closing mark before the gap, else that of
-/// the opening bracket after it. `None` for a gap without a mark.
-fn mark_em(left: &SGlyph, right: &SGlyph) -> Option<f64> {
-    let dot = |glyph: &SGlyph| (glyph.ch == '・').then(|| dot_quarter(glyph).map_or(glyph.spacing_em, |quarter| quarter * 4.0));
-    let bracket = |glyph: &SGlyph, kind| (punct(glyph.ch) == Some(kind)).then(|| punct_half(glyph, kind).map_or(glyph.spacing_em, |half| half * 2.0));
+/// the opening bracket after it. `None` for a gap without a mark. `scale` is the Desired glyph scaling.
+fn mark_em(left: &SGlyph, right: &SGlyph, scale: f64) -> Option<f64> {
+    let em = |glyph: &SGlyph| glyph.spacing_em * scale;
+    let dot = |glyph: &SGlyph| (glyph.ch == '・').then(|| dot_quarter(glyph).map_or(em(glyph), |quarter| quarter * 4.0));
+    let bracket = |glyph: &SGlyph, kind| (punct(glyph.ch) == Some(kind)).then(|| punct_half(glyph, kind).map_or(em(glyph), |half| half * 2.0));
     dot(left).or_else(|| dot(right)).or_else(|| bracket(left, Punct::Closing)).or_else(|| bracket(right, Punct::Opening))
 }
 
@@ -180,33 +181,51 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
 
 /// Applies preferred spacing between two characters of one line. Returns each change in advance
 /// so it can be removed when those characters end up on different lines.
-pub(super) fn space_pairs(rules: PairRules<'_>, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
+///
+/// In a left-to-right paragraph (`rtl` false) a preset takes the space before an opening bracket off
+/// the bracket itself, once the space after the character before it is used up: each keeps its ink
+/// in its own advance. A bracket that starts a line is flush there with these presets.
+pub(super) fn space_pairs(
+    rules: PairRules<'_>,
+    sg: &mut [SGlyph],
+    compressed: &[bool],
+    wakan: &[f64],
+    flex: &[Flex],
+    rtl: bool,
+) -> Vec<Option<PairSpacing>> {
     let mut pairs = vec![None; sg.len()];
     for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
         let (left, right) = sg.split_at_mut(index + 1);
-        let (Some(left), Some(right)) = (left.last_mut(), right.first()) else { continue };
+        let (Some(left), Some(right)) = (left.last_mut(), right.first_mut()) else { continue };
         if left.byte == right.byte || left.keeps_next || left.level != right.level {
             continue;
         }
         let Some((spacing, preset)) = rules.spacing(left, right) else { continue };
-        let em = match mark_em(left, right).filter(|_| preset) {
+        // A preset's space scales with the Desired glyph scaling, as the space of a mark does.
+        let scale = flex.get(index).filter(|_| preset).map_or(1.0, |flex| flex.scale);
+        let em = match mark_em(left, right, scale).filter(|_| preset) {
             Some(em) => em,
-            None if is_cjk(right.ch) && !is_cjk(left.ch) => right.spacing_em,
-            None => left.spacing_em,
+            None if is_cjk(right.ch) && !is_cjk(left.ch) => right.spacing_em * scale,
+            None => left.spacing_em * scale,
         };
-        let existing =
-            trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + leading_space(right) + wakan.get(index).copied().unwrap_or(0.0);
+        let before_right = leading_space(right);
+        let after_left = trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + wakan.get(index).copied().unwrap_or(0.0);
+        let existing = after_left + before_right;
         let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
-        let rtl = left.level.is_rtl();
-        let available = if rtl { right.adv.min(left.adv) } else { left.adv }.max(0.0);
-        let delta = (desired - existing).max(-available);
-        if delta.is_finite() {
-            left.adv += delta;
-            let actual = existing + delta;
+        let rtl_pair = left.level.is_rtl();
+        let available = if rtl_pair { right.adv.min(left.adv) } else { left.adv }.max(0.0);
+        let own = if preset && !rtl && !rtl_pair { before_right.min(right.adv.max(0.0)) } else { 0.0 };
+        let from_right = (existing - desired - after_left).max(0.0).min(own);
+        let change = (desired - existing + from_right).max(-available);
+        if change.is_finite() && from_right.is_finite() {
+            left.adv += change;
+            right.adv -= from_right;
+            right.lead += from_right;
+            let actual = existing + change - from_right;
             *pair = Some(PairSpacing {
-                change: delta,
+                change,
                 stretch: (maximum - actual).max(0.0),
-                shrink: (actual - minimum).max(0.0).min((available + delta).max(0.0)),
+                shrink: (actual - minimum).max(0.0).min((available + change).max(0.0)),
                 priority: spacing.priority(),
                 preset,
             });
