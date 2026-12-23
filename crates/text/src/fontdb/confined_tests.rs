@@ -65,7 +65,7 @@ fn swapped(root: &TempDir, font: &[u8], swapped: Swapped) -> FontDb {
     let db = FontDb::with_font_dirs(vec![]);
     UserFontDirs::new(vec![picked.clone()], true).apply(&db.catalog);
     db.load_system_fonts();
-    assert_eq!(db.catalog().styles(FAMILY).len(), 1, "the scan finds the font in the folder");
+    assert!(!db.catalog().styles(FAMILY).is_empty(), "the scan finds the font in the folder");
     swap(root, swapped);
     assert!(picked.join("sub/Swap.ttf").is_file(), "the path leads to a font, outside after a swap");
     db
@@ -118,6 +118,18 @@ fn a_search_of_unloaded_faces_reads_no_font_from_outside_a_confined_folder() {
         let file = db.read_unloaded_faces(&listed, u64::MAX);
         let expected = if read { (1, font.len() as u64) } else { (0, 0) };
         assert_eq!((file.faces.len(), file.bytes), expected, "{swap:?}");
+    }
+}
+
+/// The axis ranges read to match a face in CSS.
+#[test]
+fn a_font_outside_a_confined_folder_gives_no_axis_ranges() {
+    for (swap, read) in [(Swapped::Nothing, true), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
+        let root = TempDir::new(&format!("axes-{swap:?}"));
+        let font = crate::test_fonts::variable_font_named(FAMILY, "ConfinedSwap-Regular", "Version 1.000").unwrap();
+        let db = swapped(&root, &font, swap);
+        let face = db.catalog().styles(FAMILY).into_iter().find(|f| f.variable).unwrap();
+        assert_eq!(!db.cataloged_axes(&face, u64::MAX).is_empty(), read, "{swap:?}");
     }
 }
 
