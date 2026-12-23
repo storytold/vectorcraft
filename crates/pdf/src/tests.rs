@@ -34,6 +34,7 @@ pub(crate) mod jpegimages;
 mod layers;
 mod links;
 pub(super) mod live_text;
+mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
