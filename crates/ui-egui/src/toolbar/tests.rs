@@ -1219,7 +1219,7 @@ fn the_task_bar_of_a_selected_connector_has_its_controls_in_place_of_a_paths_act
     let own = labels(&mut app);
     assert!(own.contains(&"Smart Connector") && !own.contains(&"Edit Path") && !own.contains(&"Simplify"), "{own:?}");
     let chips = offer(&mut app).unwrap().chips;
-    assert!(chips.contains(&Chip::Stroke) && !chips.contains(&Chip::Fill), "{chips:?}");
+    assert_eq!(chips, [Chip::Stroke], "the line's colour, and neither a fill nor Lock");
     app.run("select.set", json!({"ids": [left, wire]})).unwrap();
     assert!(!labels(&mut app).contains(&"Smart Connector"));
     app.run("select.set", json!({"ids": [wire]})).unwrap();

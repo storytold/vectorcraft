@@ -266,6 +266,29 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// `roots` and, after them, the label of each connector among them that is not among them or inside one of them
+/// already: a label is copied with its connector.
+pub(crate) fn with_labels(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let mut all = roots.to_vec();
+    if !doc.connectors {
+        return all;
+    }
+    let mut labels = Vec::new();
+    doc.walk(|node| {
+        if let Some(label) = node.extras().connector_label
+            && roots.contains(&label.connector)
+        {
+            labels.push(node.id);
+        }
+    });
+    for label in labels {
+        if !doc.ancestry(label).is_some_and(|up| up.iter().any(|id| roots.contains(id))) {
+            all.push(label);
+        }
+    }
+    all
+}
+
 /// The text object that labels connector `id`.
 fn label_of(doc: &Document, id: NodeId) -> Option<NodeId> {
     let mut found = None;
@@ -833,6 +856,71 @@ mod tests {
         assert!(session.active().unwrap().doc.node(label).is_none());
         session.execute("edit.undo", &json!({})).unwrap();
         assert!(session.active().unwrap().doc.node(label).is_some());
+    }
+
+    #[test]
+    fn a_duplicated_or_pasted_connector_is_a_connector_joined_to_the_copies_made_with_it() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}, "route": "rounded"});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        let copies = |session: &mut Session, ids: Value| {
+            session.execute("select.set", &json!({"ids": ids})).unwrap();
+            session.execute("edit.duplicate", &json!({})).unwrap();
+            session.active().unwrap().selection.objects.clone()
+        };
+        // Alone: the copy keeps its route but holds on to nothing.
+        let alone = copies(&mut session, json!([id]));
+        let copy = session.execute("connector.get", &json!({"id": alone[0].0})).unwrap();
+        assert_eq!((copy["route"].clone(), copy["start"].clone(), copy["end"].clone()), (json!("rounded"), Value::Null, Value::Null));
+        // With the objects it joins: the copy joins their copies.
+        let all = copies(&mut session, json!([left, right, id]));
+        let doc = &session.active().unwrap().doc;
+        let wire = all.iter().find_map(|id| doc.node(*id)?.extras().connector).unwrap();
+        let joined = [wire.start.unwrap().object, wire.end.unwrap().object];
+        assert!(joined.iter().all(|end| all.contains(end)), "{joined:?} among {all:?}");
+        // Copied and pasted, as duplicated.
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        session.execute("edit.copy", &json!({})).unwrap();
+        session.execute("edit.paste", &json!({})).unwrap();
+        let pasted = session.active().unwrap().selection.objects.clone();
+        let doc = &session.active().unwrap().doc;
+        assert!(pasted[0] != NodeId(id.as_u64().unwrap()) && doc.node(pasted[0]).unwrap().extras().connector.is_some());
+    }
+
+    #[test]
+    fn a_label_is_duplicated_and_pasted_with_its_connector_and_labels_the_copy() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let ends = json!({"start": {"object": left, "port": "right"}, "end": {"object": right, "port": "left"}});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        let label = session.execute("connector.label", &json!({"id": id})).unwrap()["id"].clone();
+        // The labels in the document, each with the connector it labels.
+        let labels = |session: &Session| {
+            let mut found = Vec::new();
+            session.active().unwrap().doc.walk(|node| found.extend(node.extras().connector_label.map(|label| (node.id.0, label.connector.0))));
+            found.sort_unstable();
+            found
+        };
+        let original = (label.as_u64().unwrap(), id.as_u64().unwrap());
+        assert_eq!(labels(&session), [original]);
+        for copy in ["edit.duplicate", "edit.paste"] {
+            let before = labels(&session);
+            session.execute("select.set", &json!({"ids": [id]})).unwrap();
+            if copy == "edit.paste" {
+                session.execute("edit.copy", &json!({})).unwrap();
+            }
+            session.execute(copy, &json!({})).unwrap();
+            let made: Vec<_> = labels(&session).into_iter().filter(|label| !before.contains(label)).collect();
+            let [(text, wire)] = made[..] else { panic!("{copy}: one more label, of the copy: {made:?}") };
+            let doc = &session.active().unwrap().doc;
+            assert!(wire != original.1 && doc.node(NodeId(wire)).unwrap().extras().connector.is_some(), "{copy}");
+            // Only the connector's copy is selected, and its label is on its line.
+            assert_eq!(session.active().unwrap().selection.objects, [NodeId(wire)], "{copy}");
+            let node = doc.node(NodeId(text)).unwrap();
+            let on_line = node.extras().connector_label.unwrap().center(doc.node(NodeId(wire)).unwrap().path_data().unwrap());
+            assert!(node.geometric_bounds().unwrap().center().distance(on_line) < 1e-6, "{copy}");
+        }
     }
 
     #[test]

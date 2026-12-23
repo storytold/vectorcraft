@@ -401,7 +401,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         (objects && connector.is_none(), Chip::Fill),
         (objects && !typing, Chip::Stroke),
         (objects && !typing && !shaping && colored && connector.is_none(), Chip::Recolor),
-        (objects && !typing && (!shaping || shape.is_some()), Chip::Lock),
+        // A connector follows the objects it joins, so the bar has no Lock for it.
+        (objects && !typing && (!shaping || shape.is_some()) && connector.is_none(), Chip::Lock),
     ]
     .into_iter()
     .filter_map(|(shown, chip)| shown.then_some(chip))

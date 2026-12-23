@@ -8,5 +8,8 @@
   that changes the route. A label found away from where it was put has been moved by hand and takes that place.
 - The label goes with its connector when the connector is deleted; a copy of the label alone is plain type; a label
   copied with its connector in a symbol or mask labels the copy.
-- Not done: the label is not selected, moved or duplicated together with its connector by the Selection tool, and
-  ordinary copy, paste and duplicate of a connector (which already drop the connector's links) do not bring the label.
+- Duplicate, Copy and Paste keep a connector a connector (its ends free unless the objects it joins are copied with
+  it) and take its label with it; the connector's copy is what is selected. The Contextual Task Bar of a connector
+  has no Lock.
+- Not done: the label is not selected or dragged together with its connector by the Selection tool; it follows the
+  route instead.

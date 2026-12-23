@@ -24107,7 +24107,9 @@ on a connector with the Selection tool makes the label where it was clicked and 
 connector that has its label has it selected). The label keeps its place along the route (a fraction of the route's
 length) and its distance from the line as the route changes; dragged, it takes the place on the route nearest to where
 it is put; turned, it stays turned. It is type like any other to edit and style, `connector.get` reports it as `label`,
-it is deleted with its connector, and a copy of it alone is plain type.
+it is deleted with its connector, and a copy of it alone is plain type. Duplicate and Copy take a connector's label
+with it, and leave the connector's copy selected. A duplicated or pasted connector is a connector: attached to the
+copies of the objects it joined that were copied with it, and free at an end whose object was not.
 
 The legs are kept as the connector's waypoints, one at each
 corner. A stored corner that an end has moved past (after its object moved) is kept but not drawn out to:
