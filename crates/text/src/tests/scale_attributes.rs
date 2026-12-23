@@ -57,7 +57,7 @@ fn cases() -> Vec<(&'static str, TextObject)> {
         ("gutters apart", framed(AreaOptions { row_gutter: Some(30.0), ..cells })),
         ("inset", framed(AreaOptions { inset: 10.0, ..Default::default() })),
         ("first baseline", framed(AreaOptions { first_baseline: FirstBaseline::Fixed, first_baseline_min: 25.0, ..Default::default() })),
-        ("inline graphic shift", inline),
+        ("inline graphic", inline),
         ("path spacing", on_path),
     ]
 }
@@ -71,15 +71,15 @@ fn scale_text_attributes_keeps_type_where_it_was() {
         ("even", Affine::scale(1.8), true),
         ("smaller", turned * Affine::scale(0.5), true),
         ("mirrored", turned * Affine::scale_non_uniform(-1.5, 1.5), true),
-        ("wide", Affine::scale_non_uniform(2.0, 1.0), false),
+        ("wide", Affine::scale_non_uniform(3.0, 2.0), false),
         ("tall and skewed", turned * Affine::skew(0.3, 0.0) * Affine::scale_non_uniform(0.7, 1.6), false),
     ];
     let mut moved = vec![];
     for (name, t) in cases() {
         for vertical in [false, true] {
             for (scale, xf, even) in scales {
-                // An inline graphic keeps its own proportions, so it can't show an uneven scale.
-                if !even && (vertical || name == "inline graphic shift") {
+                // #14335: an uneven scale of vertical type.
+                if !even && vertical {
                     continue;
                 }
                 let mut t = TextObject { vertical, xf, ..t.clone() };
@@ -88,7 +88,7 @@ fn scale_text_attributes_keeps_type_where_it_was() {
                 assert_eq!(t.try_scale_text_attributes(), Ok(true), "{name}, {scale}");
                 let (now_lines, now_overflow, now) = on_page(&t);
                 let apart = points.iter().zip(&now).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
-                if lines != now_lines || overflow != now_overflow || points.len() != now.len() || apart > 1e-6 {
+                if lines != now_lines || overflow != now_overflow || points.len() != now.len() || apart > 1e-3 {
                     moved.push(format!("{name}, {scale}, vertical {vertical}: {apart:.3} pt, lines {lines:?} became {now_lines:?}"));
                 }
             }

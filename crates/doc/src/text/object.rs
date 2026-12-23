@@ -71,7 +71,8 @@ impl TextObject {
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
     /// non-uniform scale of the path would move, and a uniform one keeps.
-    /// Area type with an inset does too: its one inset can't be two.
+    /// Area type with an inset and type with inline graphics do too: an inset is one value for four
+    /// sides, and an inline graphic keeps its own proportions.
     pub fn scale_text_attributes(&mut self) -> bool {
         matches!(self.try_scale_text_attributes(), Ok(true))
     }
@@ -103,7 +104,8 @@ impl TextObject {
             scale.horizontal = 1.0;
             sx = sy;
         }
-        if matches!(self.kind, TextKind::Area { .. }) && self.area.inset > 0.0 {
+        let inset = matches!(self.kind, TextKind::Area { .. }) && self.area.inset > 0.0;
+        if inset || self.runs.iter().any(|run| run.inline.is_some()) {
             scale.horizontal = 1.0;
             sx = sy;
         }
@@ -150,14 +152,14 @@ impl TextObject {
         }
         let across = scale.points * scale.horizontal;
         let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
-        // Implicit tab stops move only where a tab goes to one: other type keeps the standard grid,
-        // as new type of its size has it.
+        // A paragraph that only implicit tab stops would change keeps the standard grid when no tab
+        // goes to one, as new type of its size has it.
         let tabs = self.runs.iter().any(|run| run.text.contains('\t'));
         for para in self.para_styles_mut() {
-            let interval = para.default_tab_interval;
+            let before = para.clone();
             para.scale_lengths(along, between);
-            if interval.is_none() && !tabs && para.list.is_none() {
-                para.default_tab_interval = None;
+            if !tabs && para.list.is_none() && (ParaStyle { default_tab_interval: None, ..para.clone() }) == before {
+                *para = before;
             }
             para.keep_spacing_in_range();
         }
