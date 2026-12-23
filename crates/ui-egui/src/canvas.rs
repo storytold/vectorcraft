@@ -48,6 +48,7 @@ pub(crate) mod rulers;
 pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
+mod text_highlight;
 mod tool_adapter;
 pub(crate) mod value_box;
 mod widgets;
@@ -65,6 +66,7 @@ pub(crate) use raster::{TEST_STACK_BUDGET, assert_handed_over, clear_handed_over
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
+pub use text_highlight::InvertTriangles;
 pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, canvas_has_keys, in_gesture, pose_on_page, tool_enter, view_tool_held};
 pub use tool_adapter::{apply_requests, dispatch, mods};
 
@@ -557,6 +559,8 @@ fn show_body(
         find_shown_tool(app, ui.ctx(), space);
     }
     marks::show(app, ui, space, win, kind);
+    // Invert the artwork and page marks before painting the canvas controls.
+    let text_inversion = PaintSlot::reserve(&ui.painter().with_clip_rect(space.view.rect));
     if !presenting {
         crate::panels::tabs::stop_guide(app, ui, space);
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
@@ -623,7 +627,7 @@ fn show_body(
         if let Some(BodyTool { pass, advanced }) = tool {
             let (reply, overlays_at) = advanced.unwrap_or_else(|| tool_adapter::run(app, ui, pass));
             if let Some(view_info) = overlays_at {
-                tool_adapter::show_overlays(app, ui, space, view_info);
+                tool_adapter::show_overlays(app, ui, space, view_info, text_inversion);
                 hide_grid::show(app, ui, space, win, view_info);
             }
             out.reply = Some(reply);

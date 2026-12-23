@@ -814,11 +814,13 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
                 layer
             })?;
         } else {
-            let rows = d.remove_many(&ids)?;
-            if let Some(ch) = layer.children_mut() {
-                *ch = rows;
-            }
-            d.insert(holder, usize::MAX, layer)?;
+            d.keep_template_sources(&ids, |d| {
+                let rows = d.remove_many(&ids)?;
+                if let Some(ch) = layer.children_mut() {
+                    *ch = rows;
+                }
+                d.insert(holder, usize::MAX, layer)
+            })?;
         }
         sel.prune(d);
         sel.deselect_uneditable(d);
@@ -999,41 +1001,46 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let from: std::collections::HashMap<NodeId, Option<NodeId>> = ids.iter().map(|i| (*i, d.parent_of(*i))).collect();
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     let moved = s.edit(label, |d, sel| {
-        let nodes = if copy {
-            let mut nodes = vec![];
-            for id in &ids {
-                let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
-                // A copied layer's ruler guides are copied with it.
-                nodes.push(Arc::new(d.reid(&n)));
+        // A copy takes nothing from where it is.
+        let taken: &[NodeId] = if copy { &[] } else { &ids };
+        let out = d.keep_template_sources(taken, |d| -> Result<Vec<NodeId>> {
+            let nodes = if copy {
+                let mut nodes = vec![];
+                for id in &ids {
+                    let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
+                    // A copied layer's ruler guides are copied with it.
+                    nodes.push(Arc::new(d.reid(&n)));
+                }
+                nodes
+            } else {
+                d.remove_many(&ids)?
+            };
+            let count = d.children(parent).map_or(0, Vec::len);
+            let mut index = match anchor {
+                None => count,
+                Some(a) => {
+                    let (_, i, _) = d.position(a).ok_or(EngineError::NoNode(a))?;
+                    if place == Place::Above { i + 1 } else { i }
+                }
+            };
+            // The clipping path stays at the bottom of a clip group or a clipping layer.
+            if count > 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips) {
+                index = index.max(1);
             }
-            nodes
-        } else {
-            d.remove_many(&ids)?
-        };
-        let count = d.children(parent).map_or(0, Vec::len);
-        let mut index = match anchor {
-            None => count,
-            Some(a) => {
-                let (_, i, _) = d.position(a).ok_or(EngineError::NoNode(a))?;
-                if place == Place::Above { i + 1 } else { i }
+            let out: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+            let ch = d.children_mut(parent)?;
+            let index = index.min(ch.len());
+            ch.splice(index..index, nodes);
+            // A layer's ruler guides stay above its art, each in the order it now has.
+            ch.sort_by_key(|c| c.is_ruler_guide());
+            // Copied type whose layout caches `reid` dropped has them again.
+            if copy {
+                super::typecmd::refresh_bounds_of(d, &out);
             }
-        };
-        // The clipping path stays at the bottom of a clip group or a clipping layer.
-        if count > 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips) {
-            index = index.max(1);
-        }
-        let out: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
-        let ch = d.children_mut(parent)?;
-        let index = index.min(ch.len());
-        ch.splice(index..index, nodes);
-        // A layer's ruler guides stay above its art, each in the order it now has.
-        ch.sort_by_key(|c| c.is_ruler_guide());
-        // Copied type whose layout caches `reid` dropped has them again.
-        if copy {
-            super::typecmd::refresh_bounds_of(d, &out);
-        }
-        let placed: Vec<(NodeId, Option<NodeId>)> = out.iter().map(|o| (*o, from.get(o).copied().flatten())).collect();
-        super::intertwine::settle_members(d, &placed, &left)?;
+            let placed: Vec<(NodeId, Option<NodeId>)> = out.iter().map(|o| (*o, from.get(o).copied().flatten())).collect();
+            super::intertwine::settle_members(d, &placed, &left)?;
+            Ok(out)
+        })?;
         let out = live_paint.finish(d, sel, &out)?;
         sel.prune(d);
         sel.deselect_uneditable(d);
@@ -1097,7 +1104,7 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if live_paint.joins() { "Merge Live Paint" } else { "Reorder" };
     let left = super::intertwine::groups_of(d, &[id]);
     s.edit(label, |d, sel| {
-        d.move_node(id, parent, index)?;
+        d.keep_template_sources(&[id], |d| d.move_node(id, parent, index))?;
         if let Some((c, appearance)) = paint
             && let Some(n) = d.node_mut(c)
         {
