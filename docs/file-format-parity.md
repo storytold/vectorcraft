@@ -370,7 +370,8 @@ private editing data. VectorCraft:
   is read with the `H` or `V` CMap.
   Its type in a plain Chinese system font (SimSun, SimHei, Microsoft YaHei and their kin in GBK; MingLiU, DFKaiShu,
   Microsoft JhengHei, LiGothic and their kin in Big5) is read in that font's own encoding when the font's `TZ` gives no
-  encoding pairs and turns off the default encoding (#9375). Other fonts without a CMap in their name, and these fonts
+  encoding pairs and turns off the default encoding (#9375). A string with bytes that aren't valid in that encoding and
+  no character of it outside ASCII is read byte by byte. Other fonts without a CMap in their name, and these fonts
   without such a `TZ`, are read byte by byte.
   Its area type with several linked areas opens as threaded frames, one for each area with its own matrix,
   and the story flows through them.

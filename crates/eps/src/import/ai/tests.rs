@@ -6279,6 +6279,19 @@ fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
     assert_eq!(texts.iter().map(|t| (t.plain_text(), t.paragraph_count())).collect::<Vec<_>>(), [("中\n文".to_string(), 2)]);
 }
 
+/// The Traditional face of a family with a Simplified one is in Big5, and a font whose name only
+/// starts like a Chinese one decodes byte by byte. In a plain Chinese font, a string with bytes that
+/// aren't valid in its encoding keeps its Chinese characters, and decodes byte by byte when it has none.
+#[test]
+fn legacy_type_in_a_plain_chinese_font_keeps_strings_its_encoding_does_not_cover() {
+    let plain = |f: &str| format!("%AI3_BeginEncoding: _{f} {f}\n[/_{f}/{f} 0 0 0 TZ\n%AI3_EndEncoding TrueType\n");
+    let setup = ["STSongti-SC-Regular", "STSongti-TC-Regular", "DFKaiSho-W5", "SimSun"].map(plain).concat();
+    assert_eq!(legacy_chars(&setup, &["_STSongti-SC-Regular"], "\\326\\320\\316\\304"), ["中文"]);
+    assert_eq!(legacy_chars(&setup, &["_STSongti-TC-Regular", "_DFKaiSho-W5"], "\\244\\244\\244\\345"), ["中文", "¤¤¤å"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "caf\\351 1"), ["café 1"]);
+    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\351 1"), ["中\u{FFFD} 1"]);
+}
+
 /// Strings in a font with a Chinese name decode byte by byte unless its `TZ` leaves them in the
 /// font's own encoding: with `useDefault` 1, or with no `TZ`, they are in `TE`'s, and a face for
 /// characters outside GBK and Big5, or a name that ends in a CMap that isn't read, has another

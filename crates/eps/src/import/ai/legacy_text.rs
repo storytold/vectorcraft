@@ -342,8 +342,13 @@ impl TypeState {
             return cmap.decode(bytes);
         }
         if let Some(encoding) = self.multibyte {
-            // `\r` ends a paragraph, as below; it is one byte in GBK and Big5.
-            return encoding.decode_without_bom_handling(bytes).0.replace('\r', "\n");
+            let (text, errors) = encoding.decode_without_bom_handling(bytes);
+            // A string with bytes that aren't valid in the encoding and no character of it outside
+            // ASCII decodes byte by byte, below. Bytes that do make a pair are read as that character.
+            if !errors || text.chars().any(|c| !c.is_ascii() && c != char::REPLACEMENT_CHARACTER) {
+                // `\r` ends a paragraph, as below; it is one byte in GBK and Big5.
+                return text.replace('\r', "\n");
+            }
         }
         let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
         let (own, te) = own.map_or((None, true), |(_, e, te)| (Some(e.as_slice()), *te));
@@ -380,16 +385,17 @@ impl TypeState {
 /// ends in a CMap [`composite_font`] doesn't read (`SimSun-Identity-H`), whose codes are the CMap's.
 fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
     const GBK: [&str; 10] = ["simsun", "nsimsun", "simhei", "simkai", "kaiti", "simfang", "fangsong", "microsoftyahei", "dengxian", "stsong"];
-    const BIG5: [&str; 7] = ["mingliu", "pmingliu", "dfkai", "microsoftjhenghei", "ligothic", "lisung", "biaukai"];
+    // `STSongti-TC` is the Traditional face of a family whose other names start with a GBK one.
+    const BIG5: [&str; 9] = ["mingliu", "pmingliu", "dfkaishu", "dfkaisb", "microsoftjhenghei", "ligothic", "lisung", "biaukai", "stsongtitc"];
     let extension = |part: &str| part.eq_ignore_ascii_case("ExtB") || part.eq_ignore_ascii_case("ExtG");
     if name.split(|c: char| !c.is_ascii_alphanumeric()).any(extension) || name.ends_with("-H") || name.ends_with("-V") {
         return None;
     }
     let key: String = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
-    if GBK.iter().any(|f| key.starts_with(f)) {
-        Some(encoding_rs::GBK)
-    } else if BIG5.iter().any(|f| key.starts_with(f)) {
+    if BIG5.iter().any(|f| key.starts_with(f)) {
         Some(encoding_rs::BIG5)
+    } else if GBK.iter().any(|f| key.starts_with(f)) {
+        Some(encoding_rs::GBK)
     } else {
         None
     }
