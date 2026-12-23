@@ -257,6 +257,15 @@ enum BrushPlacement {
     Evaluated,
 }
 
+/// Can any of `pieces`, the brush art of a path ([`vectorcraft_brush::node_pieces`]), draw? The pieces
+/// of a stroke with an opacity or a blend mode of its own are in one group. They are looked at one by
+/// one: the stroke's opacity does not count, and the renderer draws a hidden one too.
+pub(in crate::cmd) fn brush_pieces_can_draw(doc: &Document, pieces: &[Node]) -> bool {
+    let draws = |piece: &Node| brush_art_can_draw(doc, piece, BrushPlacement::Stamped, 0, 0);
+    let grouped = |piece: &Node| piece.opacity < 1.0 || piece.blend != vectorcraft_color::BlendMode::Normal;
+    pieces.iter().any(|piece| draws(piece) || (grouped(piece) && piece.children().into_iter().flatten().any(|c| draws(c))))
+}
+
 /// Check for visible artwork without placing copies or bending paths. The renderer forces each
 /// brush piece's root to draw and respects visibility when it draws the piece's children.
 fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, inline_depth: u32, pattern_depth: u32) -> bool {

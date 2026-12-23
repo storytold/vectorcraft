@@ -1105,6 +1105,12 @@ fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
     Some(out)
 }
 
+/// Does a brushed stroke of `n`, a path or compound path, draw any brush art? One whose brush places
+/// no art along the path, or only art that paints nothing, does not.
+fn brush_draws(d: &Document, n: &Node) -> bool {
+    brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces))
+}
+
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects;
 
@@ -1150,9 +1156,10 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     let paths = evaluated.children().into_iter().flatten();
     // Does each copy of the shape's Transform effect carry the raster effects listed before it?
     let carried = effects::outer_effects(n).len() < n.appearance.effects.len();
+    // A brush that draws nothing on any of the paths is a silent one, as on a stroke without a paint.
     let mut nested_brush = false;
     for member in paths.clone().flat_map(|path| path.children().into_iter().flatten()) {
-        member.walk(&mut |leaf| nested_brush |= brush::has_brush(leaf));
+        member.walk(&mut |leaf| nested_brush = nested_brush || brush_draws(d, leaf));
     }
     if nested_brush && !carried {
         return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
