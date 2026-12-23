@@ -170,6 +170,26 @@ pub(super) fn svg_name<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     (n.is_element() && matches!(name.namespace(), None | Some(SVG_NS)) && ELEMENTS.contains(&name.name())).then(|| name.name())
 }
 
+/// Does usvg take `n` for a part of the element it stands in? It skips the elements it doesn't
+/// read with all they hold, and a `<style>` is part of the whole document.
+pub(super) fn is_part(n: &XNode) -> bool {
+    svg_name(*n).is_some_and(|name| name != "style")
+}
+
+/// The id `<use>` `u` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
+    let link = u
+        .attributes()
+        .find(|a| a.name() == "href" && a.namespace().is_none())
+        .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
+    Some(svgtypes::IRI::from_str(link.value()).ok()?.0)
+}
+
+/// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
+pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    ids.get(shown_id(u)?).copied()
+}
+
 #[cfg(test)]
 thread_local! {
     /// The selector tests the last measurement on this thread made as usvg matches the style
@@ -319,24 +339,15 @@ impl Cost {
     }
 }
 
-/// The id `<use>` `u` refers to, as usvg reads it.
-pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
-    let link = u
-        .attributes()
-        .find(|a| a.name() == "href" && a.namespace().is_none())
-        .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-    Some(svgtypes::IRI::from_str(link.value()).ok()?.0)
-}
-
 /// What a `<use>` shows: nothing, the element it refers to with all it holds, or only that
 /// element (a `<use>` whose own reference leads back to the `<use>` showing it).
-enum Shows<'a, 'i> {
+pub(super) enum Shows<'a, 'i> {
     Nothing,
     All(XNode<'a, 'i>),
     Bare(XNode<'a, 'i>),
 }
 
-struct Measure<'a, 'i> {
+pub(super) struct Measure<'a, 'i> {
     /// The first element of each id.
     ids: HashMap<&'a str, XNode<'a, 'i>>,
     sheet: simplecss::StyleSheet<'a>,
@@ -346,7 +357,7 @@ struct Measure<'a, 'i> {
     /// The selector tests the import's own cascade made ([`Measure::cascade`]).
     cascade_tests: Cell<u64>,
     /// The import's own style cascade of the same style sheets.
-    cascade: css::Styles,
+    pub(super) cascade: css::Styles,
     /// The elements that hold a `<use>` of themselves.
     holds_use_of_itself: HashSet<roxmltree::NodeId>,
     /// The `<use>`s of each element, by the element.
@@ -359,7 +370,7 @@ struct Measure<'a, 'i> {
 }
 
 impl<'a, 'i> Measure<'a, 'i> {
-    fn new(xml: &'a roxmltree::Document<'i>) -> Self {
+    pub(super) fn new(xml: &'a roxmltree::Document<'i>) -> Self {
         #[cfg(test)]
         USVG_TESTS.set((0, 0));
         let mut ids = HashMap::new();
@@ -400,12 +411,12 @@ impl<'a, 'i> Measure<'a, 'i> {
     }
 
     /// The element `<use>` `u` refers to, as usvg resolves it.
-    fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
-        self.ids.get(shown_id(u)?).copied()
+    pub(super) fn target(&self, u: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+        link_target(u, &self.ids)
     }
 
     /// What `<use>` `u` shows: see the module docs.
-    fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
+    pub(super) fn shows(&self, u: XNode<'a, 'i>) -> Shows<'a, 'i> {
         let Some(link) = self.target(u) else { return Shows::Nothing };
         if link == u || svg_name(link).is_none() {
             return Shows::Nothing;
@@ -608,7 +619,7 @@ fn walk<'a, 'i>(m: &mut Measure<'a, 'i>, xml: &'a roxmltree::Document<'i>, left:
                         Shows::Bare(link) => (vec![], Some(link)),
                         Shows::Nothing => (vec![], None),
                     },
-                    _ => (n.children().filter(|c| svg_name(*c).is_some_and(|name| name != "style")).collect(), None),
+                    _ => (n.children().filter(is_part).collect(), None),
                 };
                 stack.push(Step::Leave(n, parts.clone(), bare));
                 stack.extend(parts.into_iter().map(Step::Enter));

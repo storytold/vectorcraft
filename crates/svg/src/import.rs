@@ -56,10 +56,12 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod symbol_units;
 mod text;
+mod unused_symbols;
 mod variables;
 mod vector_effect;
 
@@ -80,6 +82,8 @@ struct Source<'t> {
     xml: roxmltree::Document<'t>,
     spent: budget::Cost,
     warnings: Vec<String>,
+    /// The XML as it was written, when its custom properties were worked out.
+    written: Option<roxmltree::Document<'t>>,
 }
 
 impl<'t> Source<'t> {
@@ -92,7 +96,7 @@ impl<'t> Source<'t> {
         }
         let xml = parse(svg)?;
         let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
-        Ok(Source { svg, scan, xml, spent, warnings: vec![] })
+        Ok(Source { svg, scan, xml, spent, warnings: vec![], written: None })
     }
 
     /// `svg` with its custom properties worked out ([`variables`]), its text then in `resolved`.
@@ -101,7 +105,7 @@ impl<'t> Source<'t> {
         *resolved = variables::resolve(svg, &source.scan.markers, &source.xml);
         match resolved {
             Some(variables::Resolved { svg, warnings }) => Ok(match Source::of(svg) {
-                Ok(resolved) => Source { warnings: std::mem::take(warnings), ..resolved },
+                Ok(resolved) => Source { warnings: std::mem::take(warnings), written: Some(source.xml), ..resolved },
                 Err(_) => Source { warnings: vec![variables::UNRESOLVED.into()], ..source },
             }),
             None => Ok(source),
@@ -184,11 +188,14 @@ pub(crate) fn import_finding(
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
     let mut resolved = None;
-    let Source { svg, scan, xml, spent, mut warnings } = Source::read(svg, &mut resolved)?;
+    let Source { svg, scan, xml, spent, mut warnings, written } = Source::read(svg, &mut resolved)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
+    // In the XML as written: the prepass's edits show the undisplayed objects, and HTML may be painted
+    // with a custom property.
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -202,6 +209,7 @@ pub(crate) fn import_finding(
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     warnings.extend(found.warnings);
+    warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
     // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
@@ -232,6 +240,7 @@ pub(crate) fn import_finding(
     // The file's own title, when it gives one, is the document's File Info title; the document's
     // name stays what `Document::new` gave it, for the caller to name after the file.
     doc.metadata.title = root_title(xml.root_element());
+    warnings.extend(unused_symbols::note(&xml));
     let mut im = Importer {
         doc,
         warnings,
@@ -266,6 +275,7 @@ pub(crate) fn import_finding(
         max_nodes,
         error: None,
         nested_svg_images: 0,
+        in_mask: false,
         wanted: wanted.clone(),
         found: HashMap::new(),
     };
@@ -508,6 +518,8 @@ struct Importer {
     error: Option<SvgError>,
     /// How many nested SVG images were converted so far.
     nested_svg_images: usize,
+    /// Whether the art being converted is a mask's.
+    in_mask: bool,
     /// The element ids whose objects [`import_finding`] looks for.
     wanted: HashSet<String>,
     /// The object made of each element `wanted` lists, by its id.

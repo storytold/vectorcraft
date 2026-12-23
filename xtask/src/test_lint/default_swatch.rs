@@ -30,8 +30,9 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use super::{
-    File, Hit, Rule, calls_at, closure_params_end, contains, enclosing_open, in_regions, inner_binding, is_assignment, is_ident, item_at, let_binding,
-    let_pattern_end, literals_in, loop_body, mask, matching, norm, norm_words, shadow_binding, skip_ws, split_args, statement_end, unescape, words,
+    File, Hit, Rule, calls_at, closure_params_end, contains, enclosing_open, in_regions, inner_binding, is_assignment, is_ident, item_at,
+    let_binding, let_pattern_end, literals_in, loop_body, mask, matching, norm, norm_words, shadow_binding, skip_ws, split_args, statement_end,
+    unescape, words,
 };
 
 type Span = (usize, usize);
@@ -149,7 +150,10 @@ impl Source<'_> {
                     continue;
                 }
                 let field = literals[i + 1..].iter().position(|(at, text)| {
-                    text == "name" && *at < end && enclosing_open(self.m, *at) == Some(brace) && norm(&self.m[*at..end]).trim_start_matches([' ', '"']).starts_with(':')
+                    text == "name"
+                        && *at < end
+                        && enclosing_open(self.m, *at) == Some(brace)
+                        && norm(&self.m[*at..end]).trim_start_matches([' ', '"']).starts_with(':')
                 });
                 let Some((key, _)) = field.and_then(|field| literals.get(i + 1 + field)) else { continue };
                 let Some(value) = split_args(self.m, brace + 1, end).into_iter().find(|&(from, to)| from <= *key && *key < to) else { continue };
@@ -169,8 +173,9 @@ impl Source<'_> {
                     if numbered || again.is_empty() || !self.keeps_palette((t.open, brace)) {
                         continue;
                     }
-                    let note =
-                        format!("`swatch.new` names the swatch \"{name} 2\", since a new document has a \"{name}\": the later \"{name}\" is the default one");
+                    let note = format!(
+                        "`swatch.new` names the swatch \"{name} 2\", since a new document has a \"{name}\": the later \"{name}\" is the default one"
+                    );
                     let mut hit = self.file.hit(name_at, Rule::DefaultSwatch, &t.name, note);
                     hit.gates.extend(again.into_iter().chain([*command, value.0]).map(|at| self.file.lines.of(at)));
                     hits.push(hit);
@@ -272,7 +277,9 @@ impl Source<'_> {
         calls_at(self.m, f.body.0, f.body.1).into_iter().any(|(at, name, method)| {
             let end = at + name.len();
             let path = at - self.m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
-            !method && (new(&norm(&self.m[path..end])) || matching(self.m, end).is_some_and(|close| path == at && self.gives_document((at, close + 1), fuel - 1)))
+            !method
+                && (new(&norm(&self.m[path..end]))
+                    || matching(self.m, end).is_some_and(|close| path == at && self.gives_document((at, close + 1), fuel - 1)))
         })
     }
 
@@ -389,7 +396,11 @@ impl Source<'_> {
         let Some(fuel) = fuel.checked_sub(1) else { return vec![] };
         let (from, to) = self.trimmed(span);
         // `"Orange".into()`, `String::from("Orange")`
-        let from = if norm(&m[from..to]).starts_with("String::from(") { (from..to).find(|&p| m[p] == b'(').map_or(from, |p| skip_ws(m, p + 1)) } else { from };
+        let from = if norm(&m[from..to]).starts_with("String::from(") {
+            (from..to).find(|&p| m[p] == b'(').map_or(from, |p| skip_ws(m, p + 1))
+        } else {
+            from
+        };
         if m.get(from) == Some(&b'"') {
             return self.literals((from, to)).into_iter().take(1).map(|(at, text)| (text, at)).collect();
         }
@@ -407,7 +418,8 @@ impl Source<'_> {
             && let Some(index) = self.parameter(f, name)
             && self.function(&f.name).is_some()
         {
-            let calls = calls_at(m, 0, m.len()).into_iter().filter(|(at, called, method)| !method && *called == f.name && *at > f.at + "fn".len() + 1);
+            let calls =
+                calls_at(m, 0, m.len()).into_iter().filter(|(at, called, method)| !method && *called == f.name && *at > f.at + "fn".len() + 1);
             let calls = calls.chain(calls_at(m, 0, f.at).into_iter().filter(|(_, called, method)| !method && *called == f.name));
             return calls.filter_map(|(at, called, _)| self.argument(at + called.len(), index)).flat_map(|arg| self.texts(arg, fuel)).collect();
         }
@@ -611,7 +623,8 @@ mod tests {
         for other in ["Bright Red", "Grays", "Brights", "K=50", "#ed1c24", "Brand"] {
             assert!(!names.contains(other), "{other} is not one");
         }
-        let changed = "fn base_swatches() -> V {\n    let s = vec![solid(\"Moss\", \"#334400\")];\n    let groups = vec![solid(\"Fern\", \"#00ff00\")];\n}\n";
+        let changed =
+            "fn base_swatches() -> V {\n    let s = vec![solid(\"Moss\", \"#334400\")];\n    let groups = vec![solid(\"Fern\", \"#00ff00\")];\n}\n";
         assert_eq!(names_in(changed, false).into_iter().collect::<Vec<_>>(), ["Moss"]);
         assert_eq!(names_in(changed, true).into_iter().collect::<Vec<_>>(), ["Fern", "Moss"]);
         assert!(taken_names().contains("Bright Red") && taken_names().contains("Grays") && taken_names().is_superset(names));
@@ -720,8 +733,10 @@ mod tests {
         let method = page.replace("prepare(&mut s);", "s.prepare();");
         assert!(hits(&format!("{test}{method}{}", prepare("s.doc_mut().unwrap().swatches.clear();"))).is_empty());
         // The function that makes the document runs the test's closure on it.
-        let made = "fn page(edit: impl FnOnce(&mut Document)) -> Document {\n    let mut d = Document::new(100.0, 100.0);\n    edit(&mut d);\n    d\n}\n";
-        let edited = |edit: &str| hits(&format!("{made}#[test]\nfn t() {{\n    let mut d = page(|d| {edit});\n    {}\n}}\n", push("\"Orange\".into()"))).len();
+        let made =
+            "fn page(edit: impl FnOnce(&mut Document)) -> Document {\n    let mut d = Document::new(100.0, 100.0);\n    edit(&mut d);\n    d\n}\n";
+        let edited =
+            |edit: &str| hits(&format!("{made}#[test]\nfn t() {{\n    let mut d = page(|d| {edit});\n    {}\n}}\n", push("\"Orange\".into()"))).len();
         assert_eq!((edited("d.title = None"), edited("d.swatches.clear()")), (1, 0));
     }
 

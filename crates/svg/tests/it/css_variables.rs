@@ -301,3 +301,13 @@ fn an_svg_whose_variables_cannot_be_written_opens_as_it_is() {
     let entity = format!(r#"<!DOCTYPE svg [<!ENTITY r "<path fill='var(--c)' d='M0 0h1v1z'/>">]>{entity}"#);
     assert_eq!(import_with_report(&entity).unwrap().1, [NOTE]);
 }
+
+/// HTML isn't imported, so its variables aren't worked out: a box painted with one is still reported.
+#[test]
+fn html_painted_with_a_variable_is_reported_as_left_out() {
+    let html = r#"<foreignObject width="40" height="40"><div xmlns="http://www.w3.org/1999/xhtml" class="box"/></foreignObject>"#;
+    let sheet = ":root{--c:red;--bg:blue}.box{height:20px;background:var(--bg)}";
+    let (color, warnings) = drawn(sheet, &format!(r#"{RECT} fill="var(--c)"/>{html}"#));
+    assert_eq!(color, "red");
+    assert!(warnings.len() == 1 && warnings[0].contains("foreignObject"), "{warnings:?}");
+}
