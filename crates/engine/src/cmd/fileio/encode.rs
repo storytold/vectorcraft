@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
@@ -1143,6 +1144,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
     let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
@@ -1159,6 +1161,11 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
         && !enc.warnings.iter().any(|note| note.as_str() == w)
+    {
+        enc.warnings.push(w.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::uncut_strokes_warning(uncut_before)
+        && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());
     }

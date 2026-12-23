@@ -828,8 +828,12 @@ fn render_pixels(
 }
 
 /// The warnings from drawing a raster image.
-fn raster_warnings(failed: u64, band_fallbacks: u64) -> Vec<&'static str> {
-    super::rasterfx::undecoded_warning(failed).into_iter().chain(super::rasterfx::rasterize_band_warning(band_fallbacks)).collect()
+fn raster_warnings(failed: u64, band_fallbacks: u64, uncut_before: u64) -> Vec<&'static str> {
+    super::rasterfx::undecoded_warning(failed)
+        .into_iter()
+        .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
+        .collect()
 }
 
 /// [`render_pixels`] as a PNG, with its width, height, and drawing warnings.
@@ -842,8 +846,9 @@ fn render_png(
 ) -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let img = render_pixels(doc, region, scale, opts, color)?;
-    Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, raster_warnings(failed, band_fallbacks)))
+    Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, raster_warnings(failed, band_fallbacks, uncut_before)))
 }
 
 /// `doc` over `region` as a CMYK image of its ink amounts (as CMYK exports draw them), with the
@@ -1034,6 +1039,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     let opts = raster.render_options(RasterFormat::Png);
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let img = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
     let png =
         |bytes: std::result::Result<Vec<u8>, String>| bytes.map(|b| vectorcraft_doc::ImageBlob::new("image/png", b)).map_err(EngineError::Other);
@@ -1047,7 +1053,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             (vectorcraft_doc::ImageBlob::new(mime, bytes), None)
         }
     };
-    let warnings = raster_warnings(failed, band_fallbacks);
+    let warnings = raster_warnings(failed, band_fallbacks, uncut_before);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
 }
