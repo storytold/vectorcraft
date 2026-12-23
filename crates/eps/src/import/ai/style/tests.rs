@@ -1070,7 +1070,7 @@ fn affine_corners_are_a_parallelogram_however_far_they_reach() {
     // GUARDS: a slant written in rounded decimals, in a frame of 33.333 pt, missed by a hair.
     let src = [[0.0, 0.0], [33.333, 0.0], [0.0, -33.333], [33.333, -33.333]];
     let slant = distort_effect_style("Adobe Free Distort", &corners(src, [[6.6667, 0.0], [40.0, 0.0], [0.0, -33.333], [33.333, -33.333]]));
-    assert!(slant.plain && slant.simple, "{slant:?}");
+    assert!(slant.plain && slant.simple && affine(&slant.effects[0].params), "{slant:?}");
     assert!(!affine(&json!({"corners": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]})));
     assert!(!affine(&json!({})));
 }

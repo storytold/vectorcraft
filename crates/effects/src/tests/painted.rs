@@ -313,6 +313,8 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("distort.roughen", json!({"points": "smooth"})),
         ("distort.roughen", json!({"points": "corner"})),
         ("distort.zigZag", json!({"points": "corner"})),
+        ("distort.freeDistort", json!({"version": 0})),
+        ("distort.freeDistort", json!({"version": 1})),
         ("distort.puckerBloat", json!({"amount": -200})),
         ("distort.puckerBloat", json!({"amount": 200})),
         ("adjust.temperatureTint", json!({"temperature": -100, "tint": 100})),
