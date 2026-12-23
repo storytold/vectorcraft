@@ -1120,11 +1120,46 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         grid.clipped = clipped;
         in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::Repeat(spec)))
     };
-    // A document placed 25 pt left of the artboard, whose art has a shadow of its own or not.
-    let placed = |by: f64| {
+    let brushed = {
+        let mut n = stroked(&mut Document::new(200.0, 100.0), line((0.0, 45.0), (10.0, 45.0)), Color::BLACK);
+        n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        n
+    };
+    // A chain of nine symbols, whose last has a square with a shadow. The first is placed far off the
+    // artboard, where the eighth is too deep to draw the ninth, and the eighth is placed near it.
+    let deep = {
+        let instance = |of: usize, x: f64| {
+            let kind = NodeKind::SymbolInstance { symbol: format!("s{of}"), xf: Affine::translate((x, 0.0)) };
+            Node::new(vectorcraft_doc::NodeId(901 + of as u64), kind)
+        };
+        let mut d = doc_with(|_| vec![instance(1, -1000.0), instance(8, 0.0)]);
+        for i in 1..10 {
+            let art = if i == 9 { square(-25.0, 20.0) } else { instance(i + 1, 0.0) };
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("s{i}"), art: Arc::new(art) });
+        }
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // Only the fill of the clipping path is near the artboard: a Transform effect moves its stroke away.
+    let moved_stroke = {
+        let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        let params = serde_json::json!({ "moveH": 100 });
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        paint.stroke_mut().unwrap().effects.push(effect);
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(205.0, 0.0, 245.0, 100.0), paint);
+            vec![clip, stroked(d, line((320.0, 50.0), (340.0, 50.0)), Color::BLACK)]
+        });
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(true);
+        shadow(layer, 10.0);
+        d
+    };
+    // A document placed 25 pt left of the artboard, whose box is 10 pt a side.
+    let placed = |what: &str, art: Node| {
         let placed = vectorcraft_doc::PlacedDocument {
             link: vectorcraft_doc::LinkInfo::new("/art/shadow.vectorcraft"),
-            key: format!("hpgl-placed-shadow-{by}"),
+            key: format!("hpgl-placed-{what}"),
             bounding: true,
             page_box: Default::default(),
             width: 10.0,
@@ -1132,7 +1167,7 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
             xf: Affine::translate((-35.0, 40.0)),
             placement: Default::default(),
         };
-        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(square(10.0, by))]);
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(art)]);
         let file = (Document::new(0.0, 0.0), art, Rect::new(0.0, 40.0, 10.0, 50.0));
         vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
         in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))))
@@ -1154,8 +1189,11 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         ("a blend between hidden keys with shadows", hidden_keys, true),
         ("a clipped Repeater of a square with a shadow", repeater(true), false),
         ("a Repeater of a square with a shadow", repeater(false), true),
-        ("a placed document whose art has a shadow", placed(20.0), true),
-        ("a placed document whose shadow is short", placed(1.0), false),
+        ("a placed document whose art has a shadow", placed("shadow", square(10.0, 20.0)), true),
+        ("a placed document whose shadow is short", placed("short shadow", square(10.0, 1.0)), false),
+        ("a placed document of a line with a brush", placed("brush", brushed), true),
+        ("a symbol first measured where it nests too deep", deep, true),
+        ("a layer whose clipping path has a stroke moved away from its fill", moved_stroke, true),
         ("a layer whose clipping path has a stroke, and a shadow on its fill", fill_and_stroke, false),
         ("a line with a shadow of its own under the layer's", shadowed_line, true),
         ("a line with a brush", brushed_line, true),
@@ -1199,6 +1237,39 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
         assert_warnings(&out, if warned { &[RASTER_FX] } else { &[] }, what);
     }
+}
+
+/// Measuring the shadows in nested instances that each change their art copies the art of up to 100,000
+/// objects. Past that, the art is measured as the symbols have it.
+#[test]
+fn measuring_shadows_in_changed_symbols_copies_a_limited_amount_of_art() {
+    let shadow = || vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 }),
+        visible: true,
+    };
+    let instance = |of: usize| {
+        let mut n = Node::new(vectorcraft_doc::NodeId(901), NodeKind::SymbolInstance { symbol: format!("s{of}"), xf: Affine::IDENTITY });
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+        n
+    };
+    let mut d = doc_with(|_| vec![instance(1)]);
+    for i in 1..9 {
+        let art = if i == 8 {
+            let mut n = filled(&mut Document::new(200.0, 100.0), rect(-35.0, 40.0, -25.0, 50.0), Color::BLACK);
+            n.appearance.effects.push(shadow());
+            n
+        } else {
+            Node::group(vectorcraft_doc::NodeId(900), (0..8).map(|_| Arc::new(instance(i + 1))).collect())
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: format!("s{i}"), art: Arc::new(art) });
+    }
+    Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow());
+    let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+    walk.node(&d.layers[0], false);
+    assert_eq!(walk.copies_left.get(), 0);
+    assert_eq!(walk.warnings, [RASTER_FX]);
+    assert!(walk.runs.is_empty());
 }
 
 /// Looking at whether the shadow of a stroke off the artboard draws, to measure how far a shadow around

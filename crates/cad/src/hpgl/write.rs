@@ -69,6 +69,19 @@ const MAX_MASK_POINTS: usize = if cfg!(test) { 10_000 } else { 10_000_000 };
 /// evaluation of live art may make ([`vectorcraft_doc::live::MAX_GENERATED`]).
 const MAX_GENERATED: u64 = if cfg!(test) { 1_000 } else { vectorcraft_doc::live::MAX_GENERATED as u64 };
 
+/// The names [`Walk::inner_effects_reach`] keeps the reach of a symbol's art under, by how many symbols
+/// deep it is measured.
+const REACH_AT_DEPTH: [&str; MAX_NEST as usize] = [
+    "raster effects reach",
+    "raster effects reach 1",
+    "raster effects reach 2",
+    "raster effects reach 3",
+    "raster effects reach 4",
+    "raster effects reach 5",
+    "raster effects reach 6",
+    "raster effects reach 7",
+];
+
 const TEXT_OUTLINES: &str = "type is plotted as its glyph outlines";
 const INLINE_GRAPHICS: &str = "inline graphics in type are left out";
 const IMAGES: &str = "placed images are left out: a pen draws only lines";
@@ -579,6 +592,9 @@ struct Walk<'a> {
     /// While a clipping path with a fill and a stroke is drawn whole: [`Walk::spread_warning`] has
     /// measured the two apart already.
     spread_asked: bool,
+    /// How many more objects may be copied to measure how far changed symbol art and placed documents
+    /// paint. The plot spends none of it.
+    copies_left: std::cell::Cell<usize>,
     /// What the walks of [`Walk::art_past_range`] have spent of limits of their own; the plot's while
     /// one runs. [`Walk::measured_effects_draw`] spends `look_left` of it too.
     range_walks: Spent,
@@ -627,6 +643,7 @@ impl<'a> Walk<'a> {
             spreads: vec![],
             fill_clip: None,
             spread_asked: false,
+            copies_left: std::cell::Cell::new(vectorcraft_effects::MAX_LOOKED_AT),
             range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
             range_walking: false,
             scratch: None,
@@ -816,6 +833,11 @@ impl<'a> Walk<'a> {
                 let frame = n.type_path_shape().and_then(|frame| self.painted_box(&frame, true));
                 characters.into_iter().chain(frame).reduce(|a, b| a.union(b))?
             }
+            // Measured by its art, whose brush art and hanging type can reach past the box.
+            NodeKind::PlacedDocument(p) if self.copies_left.get() > 0 => {
+                let art = self.placed_art(n, p);
+                if art.is_empty() { self.reach(n)? } else { art.iter().filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b))? }
+            }
             _ => {
                 // Effects paint around the type that hangs past the box too, so the two add up.
                 let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0);
@@ -853,6 +875,21 @@ impl<'a> Walk<'a> {
         first + chained_reach(&n.appearance.effects, b.inflate(first, first))
     }
 
+    /// The art that placed document `n` shows, to measure it: none past the limit on copied art.
+    fn placed_art(&self, n: &Node, placed: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
+        if self.copies_left.get() == 0 {
+            return vec![];
+        }
+        let art = placed.art_in(n, Some(self.doc));
+        art.iter().for_each(|art| self.charge_copy(art));
+        art
+    }
+
+    /// Take the objects of `art`, a copy made to measure it, off [`Walk::copies_left`].
+    fn charge_copy(&self, art: &Node) {
+        self.copies_left.set(self.copies_left.get().saturating_sub(art.count_with_masks().max(1)));
+    }
+
     /// How far the raster effects of the objects in symbol instance or live object `n` can paint past
     /// their art, `nest` symbols deep. An instance places its art without scaling its effects. Of a
     /// group or layer with a clipping path only the stroke and type frame of that path count, as the
@@ -869,22 +906,28 @@ impl<'a> Walk<'a> {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } if nest < MAX_NEST => {
                 let source = || self.doc.symbols.iter().find(|s| s.name == *symbol);
-                let reach = if n.extras().symbol_overrides.is_empty() {
-                    self.symbols.measured_width("raster effects reach", symbol, || source().map(|s| with_own(&s.art, nest + 1)))
+                // The instance's changes can show an object and the effects of its fill. Past the limit
+                // on copied art, the symbol's art stands for the changed art.
+                let changed = !n.extras().symbol_overrides.is_empty() && self.copies_left.get() > 0;
+                let reach = if changed {
+                    source().map(|s| {
+                        let art = vectorcraft_brush::instance_art(&s.art, n);
+                        self.charge_copy(&art);
+                        with_own(&art, nest + 1)
+                    })
                 } else {
-                    // The instance's changes can show an object and the effects of its fill.
-                    source().map(|s| with_own(&vectorcraft_brush::instance_art(&s.art, n), nest + 1))
+                    // Kept for each depth: art that nests too deep from here counts nothing.
+                    let kind = REACH_AT_DEPTH[nest as usize % REACH_AT_DEPTH.len()];
+                    self.symbols.measured_width(kind, symbol, || source().map(|s| with_own(&s.art, nest + 1)))
                 };
                 reach.unwrap_or(0.0)
             }
-            // Its copies can be scaled, and a clipped Repeater cuts what their effects paint.
-            NodeKind::Repeat(r) => {
-                let sources: Vec<f64> = r.repeated().iter().map(|c| shown(std::slice::from_ref(c)).map(|c| with_own(c, nest)).sum()).collect();
-                r.reach_of_copies(&self.symbols, &sources)
-            }
+            // A clipped Repeater cuts what the effects of its copies paint.
+            NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => 0.0,
+            NodeKind::Repeat(r) => shown(r.repeated()).map(|c| with_own(c, nest)).fold(0.0, f64::max),
             // The steps between hidden keys show, with the effects of the keys.
             NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest)).fold(0.0, f64::max),
-            NodeKind::PlacedDocument(p) if nest < MAX_NEST => p.art_in(n, Some(self.doc)).iter().map(|c| with_own(c, nest + 1)).fold(0.0, f64::max),
+            NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1)).fold(0.0, f64::max),
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
                 let ClipPaint { background, stroke, .. } =
@@ -1134,12 +1177,8 @@ impl<'a> Walk<'a> {
             let outer = std::mem::replace(&mut self.fill_clip, clip);
             if paint.stroke.is_none() {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty()
-                && !first.extras().clip_pieces
-                && !matches!(first.kind, NodeKind::Text(_))
-                && first.visible
-                && first.opacity > 0.0
-            {
+            } else if !self.spreads.is_empty() && !matches!(first.kind, NodeKind::Text(_)) && first.visible && first.opacity > 0.0 {
+                // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
             }
