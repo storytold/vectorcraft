@@ -203,7 +203,7 @@ fn write(
         instance_xf: Affine::IDENTITY,
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
-        group_scale: 1.0,
+        group_xf: Affine::IDENTITY,
         symbols: HashMap::new(),
         symbol_has_placements: HashMap::new(),
         symbol_lookup: doc.symbol_boxes(),
@@ -465,9 +465,9 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
-    /// The most the transform of the group that type is being written in stretches it in any
-    /// direction (1 outside such a group): images of gradients are sampled for that size.
-    group_scale: f64,
+    /// The transform of the group that type is being written in (the identity outside such a group):
+    /// images of gradients are sampled for the size it draws them at.
+    group_xf: Affine,
     /// What each symbol's instances can share, by name, appearance and applicable depth.
     symbols: HashMap<SymbolKey, SymbolDef>,
     /// Whether a modified definition can write another symbol and is therefore depth-sensitive.

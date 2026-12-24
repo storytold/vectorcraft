@@ -197,8 +197,14 @@ fn gradient_images_on_enlarged_type_are_sampled_for_the_shown_size() {
         for height in [120.0, 60.0] {
             let case = format!("contour {contour}, stroke {stroke}, {height} pt tall");
             let (tiny, full) = (shown(0.012, height, contour, stroke), shown(120.0, height, contour, stroke));
-            let (few, many) = (png_of(&tiny).width(), png_of(&full).width());
+            let (small, large) = (png_of(&tiny), png_of(&full));
+            let (few, many) = (small.width(), large.width());
             assert!(many > 120 && few.abs_diff(many) <= 2, "{case}: {few} pixels across, {many} at the shown size");
+            if !contour {
+                // The full size type is only shrunk downward, so its image has the pixels of 120 pt.
+                let down = f64::from(large.height()) * height / 120.0;
+                assert!((f64::from(small.height()) - down).abs() <= 2.0, "{case}: {} pixels down, not {down}", small.height());
+            }
             assert_similar(&render_artboard(&import(&full).unwrap()), &render_artboard(&import(&tiny).unwrap()), 40.0, 0.01);
         }
     }

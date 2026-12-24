@@ -321,7 +321,7 @@ impl Writer<'_> {
         let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
-        let saved_group_scale = std::mem::replace(&mut self.group_scale, 1.0);
+        let saved_group_xf = std::mem::replace(&mut self.group_xf, Affine::IDENTITY);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
         // The tile takes no part in a knockout group around the object.
@@ -348,7 +348,7 @@ impl Writer<'_> {
         self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
-        self.group_scale = saved_group_scale;
+        self.group_xf = saved_group_xf;
         self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
@@ -694,16 +694,16 @@ impl Writer<'_> {
             self.warn("diamond gradients are written as four linear gradients clipped to their shapes");
             None
         } else {
-            let enlarged = self.drawn_scale().max(1.0);
             let (rgba, cols, rows): (Vec<u8>, u16, u16) = if freeform {
-                let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()) * enlarged);
+                let (cols, rows) = grid_size(b, 2.0 * b.width().max(b.height()) * self.drawn_scale().max(1.0));
                 let field = g.freeform_on(b).model_field(spread_scale(b));
                 let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                 (field.display_grid(b, cols, rows).flat_map(|([r, g, bl], a)| [q(r), q(g), q(bl), q(a)]).collect(), cols, rows)
             } else {
                 let k = self.doc.raster_effects_ppi / 72.0;
-                let along = |len: f64| (len * k * enlarged).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
-                let (cols, rows) = (along(cover.width()), along(cover.height()));
+                let along = |len: f64, scale: f64| (len * k * scale.max(1.0)).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
+                let [across, down] = self.drawn_axis_scales();
+                let (cols, rows) = (along(cover.width(), across), along(cover.height(), down));
                 let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
                 (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows)
             };
@@ -864,9 +864,13 @@ impl Writer<'_> {
     /// How many times its own size the art being painted is drawn at, at most in any direction:
     /// through [`Self::xf`] and the transform of the group type is written in.
     fn drawn_scale(&self) -> f64 {
-        let scale = vectorcraft_doc::image_quad::max_stretch(self.xf) * self.group_scale;
-        // A turn stretches by a little more or less than 1.
-        if (scale - 1.0).abs() < 1e-9 { 1.0 } else { scale }
+        near_one(vectorcraft_doc::image_quad::max_stretch(self.group_xf * self.xf))
+    }
+
+    /// [`Self::drawn_scale`] of lengths along x and along y.
+    fn drawn_axis_scales(&self) -> [f64; 2] {
+        let [a, b, c, d, ..] = (self.group_xf * self.xf).as_coeffs();
+        [near_one(a.hypot(b)), near_one(c.hypot(d))]
     }
 
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
@@ -1180,6 +1184,11 @@ pub(super) fn pixel_gradient(p: &Paint, fill: bool) -> Option<&GradientPaint> {
         Paint::Gradient(g) if g.draws_as_pixels(fill) || matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond) => Some(g),
         _ => None,
     }
+}
+
+/// `scale`, or 1 where a turn makes it a little more or less than that.
+fn near_one(scale: f64) -> f64 {
+    if (scale - 1.0).abs() < 1e-9 { 1.0 } else { scale }
 }
 
 /// `a` as an SVG `matrix(…)` that reads back exactly, regardless of export precision. This
