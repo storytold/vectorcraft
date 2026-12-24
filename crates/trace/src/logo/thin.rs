@@ -477,12 +477,18 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         groups.iter().enumerate().position(|(j, (o, _))| !full && j != i && whole(*o))
     };
     let parts: Vec<Option<usize>> = (0..groups.len()).map(part_of).collect();
-    // The groups that are no part of another, each with its place in the order: that of its most common part.
-    let whole = |i: usize| (0..groups.len()).try_fold(i, |i, _| parts.get(i).copied().flatten().ok_or(i)).err();
+    // The group that group `i` is a part of in the end, or itself. Of strokes thinned by a light and a dark
+    // ground, each can be a part of the other: the most common one stands for them.
+    let whole = |i: usize| {
+        let next = |i: usize| parts.get(i).copied().flatten().unwrap_or(i);
+        let last = (0..groups.len()).fold(i, |i, _| next(i));
+        (0..groups.len()).fold((last, last), |(at, first), _| (next(at), first.min(next(at)))).1
+    };
+    // Each color with its place in the order: that of its most common part.
     let mut found: Vec<(usize, Rgb)> = Vec::new();
     for (i, &(color, _)) in groups.iter().enumerate() {
-        if whole(i) == Some(i) && found.iter().all(|(_, q)| dist2(*q, color) >= apart2) {
-            found.push(((0..i).find(|j| whole(*j) == Some(i)).unwrap_or(i), color));
+        if whole(i) == i && found.iter().all(|(_, q)| dist2(*q, color) >= apart2) {
+            found.push(((0..i).find(|j| whole(*j) == i).unwrap_or(i), color));
         }
     }
     found.sort_by_key(|(place, _)| *place);
@@ -559,7 +565,11 @@ fn joined(cores: &[Core], w: usize, h: usize, one2: f64) -> Vec<Core> {
 /// Whether the `i`th of a list is picked when one in `stride` is, in a scrambled order, so that strokes
 /// lying in step with the rows all get their share.
 fn one_in(stride: usize, i: usize) -> bool {
-    ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32).is_multiple_of(stride as u64)
+    // SplitMix64.
+    let z = (i as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)).is_multiple_of(stride as u64)
 }
 
 /// The colors `cores` gather around, each with its ground, most common first.
@@ -678,6 +688,41 @@ mod tests {
         });
         assert_eq!(thin_colours(&art, 60, 40, &[INK], 1), vec![navy]);
         assert_eq!(thin_colours(&art, 60, 40, &[INK], 8), vec![navy, green]);
+    }
+
+    /// Purple hairlines thinned by white and by black leave two colors, each of which can be a thinner part
+    /// of the other. The one that more of the lines have is found.
+    #[test]
+    fn strokes_thinned_by_a_light_and_a_dark_ground_keep_a_color() {
+        let (on_white, on_black) = ([163, 83, 171], [132, 53, 141]);
+        let found = |whites: &[usize], blacks: &[usize]| {
+            let art = image(|x, y| match y {
+                y if whites.contains(&y) && (5..55).contains(&x) => on_white,
+                y if blacks.contains(&y) && (5..55).contains(&x) => on_black,
+                0..20 => [255; 3],
+                _ => [0; 3],
+            });
+            thin_colours(&art, 60, 40, &[[0; 3]], 8)
+        };
+        assert_eq!(found(&[4, 9, 14], &[27, 33]), vec![on_white]);
+        assert_eq!(found(&[6, 13], &[24, 29, 34]), vec![on_black]);
+        assert_eq!(found(&[4, 9, 14], &[]), vec![on_white], "on white only");
+        assert_eq!(found(&[], &[24, 29, 34]), vec![on_black], "on black only");
+    }
+
+    /// Two to twelve strokes with a pixel in each of 60 rows are all picked from: none gets less than a
+    /// quarter of its share or twice as much.
+    #[test]
+    fn strokes_in_step_with_the_rows_are_all_picked_from() {
+        for stride in 2..6 {
+            for strokes in 2..13 {
+                let picks: Vec<usize> = (0..strokes).map(|s| (0..60).filter(|row| one_in(stride, row * strokes + s)).count()).collect();
+                let share = 60 / stride;
+                let (least, most) = (picks.iter().min(), picks.iter().max());
+                let even = least.is_some_and(|n| 4 * n >= share) && most.is_some_and(|n| *n < 2 * share);
+                assert!(even, "one in {stride} of {strokes} strokes: {picks:?}");
+            }
+        }
     }
 
     /// Only the pixels beside a stroke can hold its color in an uneven image, and not those close to a

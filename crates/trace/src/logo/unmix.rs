@@ -302,11 +302,12 @@ pub(crate) fn unmix_flat_areas(
     };
     let mut mixed: HashMap<[u32; 4], Weights> = HashMap::new();
     let mut joined: Vec<usize> = Vec::new();
-    for start in 0..to_mix.len() {
-        // The area is wider than a stroke, and than a pixel of an enlarged picture.
-        let wide = || around(start, 2).count() == 25 && around(start, 2).all(|j| in_flat_area(pix, width, height, j % width, j / width));
-        let away = away_at(start);
-        if to_mix.get(start) != Some(&true) || !(away || wide()) {
+    // The area is wider than a stroke, and than a pixel of an enlarged picture.
+    let wide = |i: usize| around(i, 2).count() == 25 && around(i, 2).all(|j| in_flat_area(pix, width, height, j % width, j / width));
+    // The wide areas with the pixels joined to them first, then each pixel that no stroke is beside.
+    let starts = [true, false].into_iter().flat_map(|areas| (0..width.saturating_mul(height)).map(move |i| (areas, i)));
+    for (areas, start) in starts {
+        if to_mix.get(start) != Some(&true) || !(if areas { wide(start) } else { away_at(start) }) {
             continue;
         }
         let Some(color) = pix.get(start) else { continue };
@@ -322,7 +323,7 @@ pub(crate) fn unmix_flat_areas(
                 }
             }
             set_weights(planes, i, mix, 1.0);
-            if away {
+            if !areas {
                 continue;
             }
             joined.extend(around(i, 1).filter(|&j| to_mix.get(j) == Some(&true) && pix.get(j).is_some_and(|q| distance(q, color) < PURE)));
@@ -908,6 +909,7 @@ mod tests {
         assert_eq!(red_left(12, [0.6, 0.0, 0.0, 0.6], None), [true; 3], "a translucent red");
         let tail: Vec<bool> = (0..600).map(|i| i / 30 == 2).collect();
         assert_eq!(red_left(4, blend, Some(&tail)), [false, true, false], "a stroke beside the tail only");
+        assert_eq!(red_left(12, blend, Some(&tail)), [false; 3], "a tail joined to a wide area");
     }
 
     #[test]

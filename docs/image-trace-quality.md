@@ -101,7 +101,7 @@ and 4.7% to 0.23% and 2.9%, colors of the art missing 0.47 to 0.30 per picture, 
 0.22 to 0.27. A median trace has 107 paths (was 101) and 1,144 points (was 1,074). On 1,956 pictures
 of other icons, logos and flags at 96 to 720 px, the mean color difference went from 0.99
 to 0.94, the pixels of a clearly wrong color from 1.8% to 1.2%, the colors missing from 0.47 to 0.34
-and the colors not in the art from 0.03 to 0.08. A trace takes about 5% to 8% more
+and the colors not in the art from 0.03 to 0.07. A trace takes about 5% to 8% more
 processor time. A thin outline in black or another dark color, beside white and a strong color, can be
 left out in a JPEG, or in a picture made smaller with a filter that sharpens, because a color that rings
 looks the same there. On small JPEGs and photos some pictures still gain a dark color that is not in the
