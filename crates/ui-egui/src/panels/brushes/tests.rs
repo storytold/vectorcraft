@@ -339,7 +339,7 @@ fn assert_delete_dialog(t: &Trial, message: &str) {
 }
 
 /// The Delete Brush question when a stroke uses one of the brushes.
-const IN_USE: &str = "Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?";
+const IN_USE: &str = "Strokes use one or more of these brushes. Expand those strokes or take the brushes off them, and delete the brushes?";
 
 /// Deleting several unused brushes asks one question about the selection, with no count in it.
 #[test]

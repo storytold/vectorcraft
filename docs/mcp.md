@@ -4428,7 +4428,7 @@ These commands refuse a string, a number or another value that is not true or fa
 and `text.createInPath`; `underline`, `strikethrough`, `allCaps`, `proportionalMetrics`, `tateChuYoko`, `standardVerticalRoman` and `noBreak`
 in `text.setRangeStyle` and `text.setFormat`, which also checks `hyphenate`, `hyphenateCapitalized` and
 `romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `independent`, `symmetric` and `proportional` in `text.setPathHandle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
-and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `overhang` and `optionsOnly` in `type.ruby`; `expandInstances` in `symbol.delete`; `alt` in
+and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `overhang` and `optionsOnly` in `type.ruby`; `expandStrokes` in `brush.delete`; `expandInstances` in `symbol.delete`; `alt` in
 `symbol.spray` and `symbol.adjust`; `usePressure`, `proportional` and `affectsDensity` in `symbol.adjust`; `spot` and `global` in `swatch.new` and `swatch.edit`; `unlink` in
 `swatch.delete`; `fromArtwork`, `toGlobal` and `includeTints` in `swatch.newGroup`; `global` and `selection` in
 `swatch.addUsedColors`; `visible` in `appearance.setItem`; `copy` in `appearance.transfer`; `reverse` and `append` in
@@ -8787,12 +8787,21 @@ already walks Image Trace. Short agent entry points:
   tiles that pattern editing's Cancel puts back) and graphic styles count, and so do the
   strokes in the art of a brush that is used. The art of a brush that is not used does not count, so a brush whose own
   art is the only art that paints with it is listed. The panel's Delete Brush asks Yes/No when every brush it deletes
-  is unused, and offers Remove Strokes or Cancel when one of them is in use. Renaming a brush updates its references
+  is unused, and offers Remove Strokes, Expand Strokes or Cancel when one of them is in use. Expand Strokes runs
+  `brush.delete` with `expandStrokes: true` (VectorCraft's own): each path, compound path or compound shape in the
+  layers and in opacity masks that a visible stroke paints with one of the brushes has its whole appearance expanded,
+  as `effect.expandAppearance` does, and then the brushes go, in one undo step. Expanding an object removes its hidden
+  fills and strokes, those with the deleted brushes included, and `plainStrokes` doesn't count them. Strokes that can't
+  be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes,
+  the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group,
+  Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs,
+  patterns and the art of other brushes) become plain strokes: the reply counts them in `plainStrokes` and has a
+  `warning`. When an object can't be expanded in full, the command fails and nothing changes. Renaming a brush updates its references
   in type path strokes and Shaper edits, and deleting it removes those references. F2 in the panel renames the brush
   with the keyboard cursor: in List View a field in its row runs `brush.options {name, newName}`, and in Thumbnail View,
   whose tiles show no names, Brush Options opens on it.
 - Brushes: `brush.list`, `brush.get {name}`, `brush.apply {name, ids?}`, `brush.new {type, name?, params?, ids?}`,
-  `brush.setCurrent {name}`, `brush.options {name, params?, newName?}`, `brush.delete {name} | {names}`,
+  `brush.setCurrent {name}`, `brush.options {name, params?, newName?}`, `brush.delete {name, expandStrokes?} | {names, expandStrokes?}`,
   `brush.duplicate {name, newName?} | {names}`, `brush.freehand {…path.freehand params, brush?}`,
   `object.expandBrush {ids?}`, `brush.objectOptions {ids?, params?, useWidthProfile?, reset?}`. `brush.apply`, `brush.remove`,
   `brush.objectOptions` and `object.expandBrush` change paths, compound paths and compound shapes. An object in a
@@ -16020,7 +16029,7 @@ inner side of the stroke stops at the center of the turn, so the lobe the stroke
 left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports draw the same outline: a plain
 stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
 lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
-Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
+Expand Compound Shape, Expand Brush Strokes, `brush.delete` with `expandStrokes`, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
 Stencil Bridges, Fix All Issues, the Pathfinder operations from Unite through Minus Back and Trap accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
 When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
 These commands report the fallback in `warning` alongside any existing warning.

@@ -972,6 +972,7 @@ pub const TRIM_PARAM_COMMANDS: &[&str] = &[
     "addon.cleanup.fix",
     "addon.cutting.bridges",
     "addon.cutting.weed",
+    "brush.delete",
     "effect.expandAppearance",
     "object.compoundShape.expand",
     "object.envelope.expand",

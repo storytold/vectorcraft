@@ -270,18 +270,23 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
 /// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
     s.edit(label, |d, _| {
-        for (from, to) in renames {
-            rename_brush_strokes(d, &mut lib, from, to.as_deref());
-            if brush::current(d).as_deref() == Some(from.as_str()) {
-                match to {
-                    Some(t) => d.unknown.insert(brush::CURRENT_KEY.into(), json!(t)),
-                    None => d.unknown.remove(brush::CURRENT_KEY),
-                };
-            }
-        }
-        brush::store(d, &lib);
+        store_library(d, &mut lib, renames);
         Ok(())
     })
+}
+
+/// Stores `lib` in `d` and applies `renames` to its strokes and its current brush.
+fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)]) {
+    for (from, to) in renames {
+        rename_brush_strokes(d, lib, from, to.as_deref());
+        if brush::current(d).as_deref() == Some(from.as_str()) {
+            match to {
+                Some(t) => d.unknown.insert(brush::CURRENT_KEY.into(), json!(t)),
+                None => d.unknown.remove(brush::CURRENT_KEY),
+            };
+        }
+    }
+    brush::store(d, lib);
 }
 
 pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -342,17 +347,56 @@ fn parse_brush(cmd: &str, v: Value) -> Result<Brush> {
     Brush::from_json(v).map_err(|e| bad(cmd, format!("invalid brush: {e}")))
 }
 
+/// The warning when Expand Strokes left strokes without their brush instead: type, clipping paths,
+/// live objects, styles, symbols and patterns can't hold brush art in place of a stroke.
+const STROKES_MADE_PLAIN: &str = "Some strokes that used the deleted brushes can't be expanded, so they became plain strokes";
+
 pub(super) fn brush_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.delete";
     let names = names_param(p, C)?;
+    let expand = switch_or(p, "expandStrokes", false, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
     if let Some(name) = names.iter().find(|n| !lib.iter().any(|b| &b.name == *n)) {
         return Err(bad(C, format!("no brush named `{name}`")));
     }
     lib.retain(|b| !names.contains(&b.name));
-    let renames: Vec<(String, Option<String>)> = names.into_iter().map(|n| (n, None)).collect();
-    save_library(s, "Delete Brush", lib, &renames)?;
-    ok()
+    let renames: Vec<(String, Option<String>)> = names.iter().map(|n| (n.clone(), None)).collect();
+    if !expand {
+        save_library(s, "Delete Brush", lib, &renames)?;
+        return ok();
+    }
+    super::super::pathops::with_trim_param(s, p, C, |s| expand_and_delete(s, &names, lib, &renames))
+}
+
+/// `brush.delete` of `names` with `expandStrokes`: `lib` is the library without them.
+fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<Value> {
+    // Each stroke expands with its own object's size and paint, so Global Edit gives the art of one
+    // member to no other, and a member that became brush art leaves it.
+    let mut global_edit = s.doc_mut()?.global_edit.take();
+    let before = global_edit.is_some().then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
+    // Pixels are drawn when an object with raster effects expands.
+    let (plain, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
+        s.edit("Delete Brush", |d, _| {
+            crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
+            let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();
+            store_library(d, &mut lib, renames);
+            Ok(plain)
+        })
+    });
+    let st = s.doc_mut()?;
+    if let (Some(ge), Some(before)) = (&mut global_edit, &before) {
+        ge.members.retain(|(id, _)| st.doc.node(*id).zip(before.node(*id)).is_some_and(|(now, was)| now.kind == was.kind));
+    }
+    st.global_edit = global_edit.filter(|ge| ge.members.len() > 1);
+    let plain = plain?;
+    if plain > 0 {
+        warnings.push(STROKES_MADE_PLAIN);
+    }
+    let mut out = json!({ "plainStrokes": plain });
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
+    }
+    Ok(out)
 }
 
 /// Moves the brushes in `name` or `names`, in that order, to index `to` among the brushes of their
