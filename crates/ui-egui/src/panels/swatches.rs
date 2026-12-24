@@ -7,7 +7,9 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::{EditEvent, IconId, Selection};
@@ -620,18 +622,21 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     let labels = localized_labels(&data);
     // Without a selection the swatch of the active paint is highlighted.
     let picked = model.names();
-    let base = if picked.is_empty() { active.into_iter().collect() } else { picked };
+    let base = if picked.is_empty() { active.into_iter().collect() } else { picked.clone() };
     let Some(st) = app.session.active() else {
         app.ui.swatches_panel = model;
         return;
     };
+    let sel_names: Vec<String> = picked.into_iter().filter(|n| n == REGISTRATION || index.name_taken(&st.doc, n)).collect();
     let revision = (st.uid, st.revision);
     let lit = highlighted(&st.doc, &index, &base);
     let doc = Arc::clone(&st.doc);
     let start = dnd::DragStart::of(st, Arc::clone(&index));
-    // The row menu, the drop rules and the drag payload read the document, its reverts and the drag start alone, so
-    // the browser's rows replay while this version holds.
-    let host = start.version(st.revision);
+    // The row menu, the drop rules and the drag payload read the document, its reverts, the drag start and (for
+    // Make Gradient) the panel's selected swatches, so the browser's rows replay while this version holds.
+    let mut host_hasher = DefaultHasher::new();
+    (start.version(st.revision), &sel_names).hash(&mut host_hasher);
+    let host = host_hasher.finish();
     let document = st.uid;
     let reverts = st.reverts;
     let folder = model.navigation.open.as_ref().map(|folder| folder.name.as_str());
@@ -665,7 +670,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                     SwatchKey::Swatch(name) => row_icons(shown_app, &index, name),
                     _ => vec![],
                 })
-                .row_items(|key| row_items(shown_app, &index, key))
+                .row_items(|key| row_items(shown_app, &index, &sel_names, key))
                 .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
                 .host_version(host)
@@ -917,24 +922,54 @@ fn activate(app: &mut VectorcraftApp, key: &SwatchKey) {
     }
 }
 
+/// Solid non-reserved swatch names that `Make Gradient` will turn into evenly spaced stops for row `key`.
+/// On a swatch row, uses the panel's selected swatches `sel` (in click order) when `key` is part of the selection;
+/// on a color group row, uses the group's solid swatches in order.
+fn gradient_targets(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String], key: &SwatchKey) -> Vec<String> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let is_solid = |name: &str| index.swatch(&st.doc, name).is_some_and(|s| !s.is_reserved() && s.paint.color().is_some());
+    let targets: Vec<String> = match key {
+        SwatchKey::Swatch(name) => {
+            if !sel.iter().any(|n| n == name) {
+                return vec![];
+            }
+            sel.iter().filter(|n| is_solid(n)).cloned().collect()
+        }
+        SwatchKey::Group(group) => {
+            index.groups(&st.doc, group).flat_map(|g| g.swatches.iter().map(|w| w.name.clone())).filter(|n| is_solid(n)).collect()
+        }
+        _ => return vec![],
+    };
+    if targets.len() >= 2 { targets } else { vec![] }
+}
+
 /// The row menu's items for `key`: item actions target the clicked swatch or color group, independently of the paint
-/// or other selected rows. A swatch or group can be deleted while its menu is open, so the document is asked each pass.
-/// `index` holds the active document's names.
-fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<Entry<String>> {
+/// or other selected rows (except `Make Gradient`, which uses the selected solid swatches `sel` when the clicked row is
+/// selected, or a color group's solid swatches). A swatch or group can be deleted while its menu is open, so the
+/// document is asked each pass. `index` holds the active document's names.
+fn row_items(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String], key: &SwatchKey) -> Vec<Entry<String>> {
+    let can_make_gradient = gradient_targets(app, index, sel, key).len() >= 2;
     let (items, enabled) = match key {
-        SwatchKey::Swatch(name) => (
-            vec![("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch")), ("delete", tl!("Delete Swatch"))],
-            app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved()),
-        ),
-        SwatchKey::Group(group) => (
-            vec![
-                ("editGroup", tl!("Edit or Apply Color Group…")),
+        SwatchKey::Swatch(name) => {
+            let mut items = vec![("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch"))];
+            if can_make_gradient {
+                items.push(("makeGradient", tl!("Make Gradient")));
+            }
+            items.push(("delete", tl!("Delete Swatch")));
+            (items, app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved()))
+        }
+        SwatchKey::Group(group) => {
+            let mut items = vec![("editGroup", tl!("Edit or Apply Color Group…"))];
+            if can_make_gradient {
+                items.push(("makeGradient", tl!("Make Gradient")));
+            }
+            items.extend([
                 ("groupOptions", tl!("Color Group Options…")),
                 ("ungroup", tl!("Ungroup Color Group")),
                 ("deleteGroup", tl!("Delete Swatch")),
-            ],
-            app.session.active().is_some_and(|st| index.is_group(&st.doc, group)),
-        ),
+            ]);
+            (items, app.session.active().is_some_and(|st| index.is_group(&st.doc, group)))
+        }
         _ => return vec![],
     };
     items.into_iter().map(|(id, label)| Entry::new(id.to_string(), label).enabled(enabled)).collect()
@@ -942,6 +977,16 @@ fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<
 
 /// Runs row menu item `command` on the clicked row `key`.
 fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
+    if command == "makeGradient" {
+        let targets = gradient_targets(app, &index_of(app), &selected(app), key);
+        if targets.len() >= 2 && app.run("swatch.makeGradient", json!({"names": targets})).is_ok() {
+            app.session.toast(vectorcraft_engine::cmd::toast::Toast::new(
+                tl!("Gradient added to the Swatches"),
+                vectorcraft_engine::cmd::toast::Level::Success,
+            ));
+        }
+        return;
+    }
     match (key, command) {
         (SwatchKey::Swatch(name), "options") => {
             app.run("ui.swatchOptions", json!({"name": name})).ok();

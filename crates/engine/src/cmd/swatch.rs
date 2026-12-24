@@ -100,6 +100,15 @@ pub fn specs() -> Vec<CommandSpec> {
             swatch_merge
         ),
         cmd!(
+            "swatch.makeGradient",
+            "Make Gradient",
+            ["Window", "Swatches"],
+            None,
+            "{names: [two or more solid-colour swatches, in stop order], name?: the new gradient swatch's name} create a linear gradient swatch with evenly spaced stops from the given solid-colour swatches (preserving global/spot links and tints), as one undo step → {name, stops}",
+            has_doc,
+            swatch_make_gradient
+        ),
+        cmd!(
             "swatch.ungroup",
             "Ungroup Color Group",
             ["Window", "Swatches"],
@@ -1410,6 +1419,49 @@ fn swatch_unused(s: &mut Session, _: &Value) -> Result<Value> {
     };
     let names: Vec<&str> = d.swatches_iter().filter(|w| !used(w)).map(|w| w.name.as_str()).collect();
     Ok(json!({ "names": names }))
+}
+
+fn swatch_make_gradient(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "swatch.makeGradient";
+    let mut seen: HashSet<String> = HashSet::new();
+    let names: Vec<String> = checked_swatch_names(p, "names", C)?.into_iter().filter(|n| seen.insert(n.clone())).collect();
+    if names.len() < 2 {
+        return Err(bad(C, "give two or more solid-colour swatches"));
+    }
+    let requested = name_param(p, "name", C)?;
+    let d = &s.doc()?.doc;
+    let by_name = swatches_by_name(d);
+    let mut stops = Vec::with_capacity(names.len());
+    let last = (names.len() - 1) as f32;
+    for (i, n) in names.iter().enumerate() {
+        let sw = by_name.get(n.as_str()).ok_or_else(|| bad(C, format!("no swatch `{n}`")))?;
+        if sw.is_reserved() {
+            return Err(bad(C, format!("`{n}` can't be used in a gradient")));
+        }
+        let color = sw.paint.color().ok_or_else(|| bad(C, format!("`{n}` isn't a solid colour")))?;
+        let offset = (i as f32 / last).clamp(0.0, 1.0);
+        let stop = if let Some((base, tint)) = sw.tint_of()
+            && let Some(base_sw) = by_name.get(base)
+            && let Some(base_color) = base_sw.paint.color()
+        {
+            let shown = d.linked_color(base_color, base_sw.spot).tinted(tint);
+            GradientStop { offset, color: shown, opacity: 1.0, midpoint: 0.5, swatch: Some(base.to_string()), tint, plates: None }
+        } else if sw.global {
+            let shown = d.linked_color(color, sw.spot);
+            GradientStop { offset, color: shown, opacity: 1.0, midpoint: 0.5, swatch: Some(sw.name.clone()), tint: 1.0, plates: None }
+        } else {
+            GradientStop::new(offset, color)
+        };
+        stops.push(stop);
+    }
+    let count = stops.len();
+    let paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let name = s.edit("Make Gradient", |d, _| {
+        let name = d.free_swatch_name(requested.as_deref().unwrap_or("New Gradient Swatch"));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: false, spot: false });
+        Ok(name)
+    })?;
+    Ok(json!({ "name": name, "stops": count }))
 }
 
 fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {

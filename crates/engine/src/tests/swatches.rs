@@ -2027,3 +2027,44 @@ fn swatch_delivery_tracks_commands_during_previews() {
         }
     }
 }
+
+#[test]
+fn make_gradient_from_swatches_creates_even_stops_and_preserves_links() {
+    use vectorcraft_color::{GradientKind, Paint};
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Plain Red", "color": "#ff0000"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Global Blue", "color": "#0000ff", "global": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Blue Tint", "swatch": "Global Blue", "tint": 40})).unwrap();
+
+    // Validation errors: fewer than 2, missing, reserved, non-solid.
+    assert!(s.execute("swatch.makeGradient", &json!({"names": ["Plain Red"]})).is_err());
+    assert!(s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "Missing"]})).is_err());
+    assert!(s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "[None]"]})).is_err());
+    assert!(s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "White, Black"]})).is_err());
+
+    let undo = s.doc().unwrap().history.undo.len();
+    let res = s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "Global Blue", "Blue Tint"], "name": "Tri"})).unwrap();
+    assert_eq!(res, json!({"name": "Tri", "stops": 3}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let sw = doc(&s).swatch("Tri").expect("created gradient swatch");
+    let Paint::Gradient(gp) = &sw.paint else { panic!("expected gradient paint, got {:?}", sw.paint) };
+    assert_eq!(gp.gradient.kind, GradientKind::Linear);
+    let stops = &gp.gradient.stops;
+    assert_eq!(stops.len(), 3);
+    assert!((stops[0].offset - 0.0).abs() < 1e-6 && stops[0].swatch.is_none());
+    assert!((stops[1].offset - 0.5).abs() < 1e-6 && stops[1].swatch.as_deref() == Some("Global Blue") && (stops[1].tint - 1.0).abs() < 1e-6);
+    assert!((stops[2].offset - 1.0).abs() < 1e-6 && stops[2].swatch.as_deref() == Some("Global Blue") && (stops[2].tint - 0.4).abs() < 1e-4);
+
+    // Omitting name assigns a unique default name.
+    let res2 = s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "Global Blue"]})).unwrap();
+    assert_eq!(res2["name"], "New Gradient Swatch");
+    assert_eq!(res2["stops"], 2);
+    let res3 = s.execute("swatch.makeGradient", &json!({"names": ["Global Blue", "Plain Red"]})).unwrap();
+    assert_eq!(res3["name"], "New Gradient Swatch 2");
+
+    // Undo removes the last created swatch cleanly.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(doc(&s).swatch("New Gradient Swatch 2").is_none());
+    assert!(doc(&s).swatch("Tri").is_some());
+}

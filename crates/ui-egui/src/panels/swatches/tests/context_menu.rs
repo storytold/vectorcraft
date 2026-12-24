@@ -11,13 +11,13 @@ const GROUP_ITEMS: [&str; 4] = ["editGroup", "groupOptions", "ungroup", "deleteG
 
 /// The row menu's item actions on swatch `name`, each with whether it is enabled.
 fn enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
-    let items = row_items(app, &index_of(app), &key_of(app, name));
+    let items = row_items(app, &index_of(app), &selected(app), &key_of(app, name));
     items.iter().filter_map(|e| e.value().filter(|id| ITEMS.contains(&id.as_str())).map(|id| (id.clone(), e.is_enabled()))).collect()
 }
 
 /// The row menu's item actions on color group `name`, each with whether it is enabled.
 fn group_enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
-    let items = row_items(app, &index_of(app), &SwatchKey::Group(name.into()));
+    let items = row_items(app, &index_of(app), &selected(app), &SwatchKey::Group(name.into()));
     items.iter().filter_map(|e| e.value().filter(|id| GROUP_ITEMS.contains(&id.as_str())).map(|id| (id.clone(), e.is_enabled()))).collect()
 }
 
@@ -133,4 +133,49 @@ fn a_swatch_deleted_while_its_menu_is_open_disables_actions() {
     let items = enabled(&app, "Red");
     assert_eq!(items.len(), ITEMS.len());
     assert!(items.iter().all(|(_, on)| !*on), "{items:?}");
+}
+
+#[test]
+fn make_gradient_from_selected_swatches_and_color_group() {
+    use vectorcraft_color::Paint;
+    let mut app = app();
+    let has_make_gradient = |app: &VectorcraftApp, key: &SwatchKey| {
+        row_items(app, &index_of(app), &selected(app), key).iter().any(|e| e.value().map(String::as_str) == Some("makeGradient"))
+    };
+
+    // One selected swatch does not offer Make Gradient.
+    select_rows(&mut app, &["Red"]);
+    assert!(!has_make_gradient(&app, &key_of(&app, "Red")));
+
+    // Two selected solid swatches offer Make Gradient on a selected row, not on an unselected row.
+    select_rows(&mut app, &["Red", "Black"]);
+    assert!(has_make_gradient(&app, &key_of(&app, "Red")));
+    assert!(has_make_gradient(&app, &key_of(&app, "Black")));
+    assert!(!has_make_gradient(&app, &key_of(&app, "White")));
+
+    let undo = undo_steps(&app);
+    menu(&mut app, "Black", "makeGradient");
+    assert_eq!(undo_steps(&app), undo + 1);
+    let toasts = app.session.take_toasts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].message, "Gradient added to the Swatches");
+    assert_eq!(toasts[0].level, vectorcraft_engine::cmd::toast::Level::Success);
+    let d = doc(&app);
+    let sw = d.swatch("New Gradient Swatch").expect("gradient swatch created");
+    let Paint::Gradient(gp) = &sw.paint else { panic!("expected gradient paint, got {:?}", sw.paint) };
+    assert_eq!(gp.gradient.stops.len(), 2);
+    assert_eq!(gp.gradient.stops[0].color, d.swatch("Red").unwrap().paint.color().unwrap());
+    assert_eq!(gp.gradient.stops[1].color, d.swatch("Black").unwrap().paint.color().unwrap());
+    drop(d);
+
+    // A color group with 2+ solid swatches offers Make Gradient and uses its swatches in order.
+    let group_key = SwatchKey::Group("Brights".into());
+    assert!(has_make_gradient(&app, &group_key));
+    let expected_count = doc(&app).swatch_groups.iter().find(|g| g.name == "Brights").unwrap().swatches.len();
+    assert!(expected_count >= 2);
+    menu_command(&mut app, &group_key, "makeGradient");
+    let d2 = doc(&app);
+    let sw2 = d2.swatch("New Gradient Swatch 2").expect("group gradient swatch created");
+    let Paint::Gradient(gp2) = &sw2.paint else { panic!("expected gradient paint, got {:?}", sw2.paint) };
+    assert_eq!(gp2.gradient.stops.len(), expected_count);
 }
