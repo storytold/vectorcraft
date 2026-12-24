@@ -18,7 +18,7 @@ craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vello_cpu = { workspace = true }
 # Filter types (Gaussian blur, drop shadow) are not re-exported by vello_cpu 0.2.
-vello_common = { version = "0.2", default-features = false }
+vello_common = { version = "0.5", default-features = false }
 # Hands a rendered pixmap's buffer over as bytes (`group::into_bytes`).
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 image = { workspace = true }
