@@ -284,7 +284,7 @@ fn a_mixed_selection_reaches_a_length_between_pixel_grid_crossings() {
 fn a_scaled_stroke_reaches_a_length_between_pixel_grid_crossings() {
     let mut s = session();
     rect(&mut s, 0.5, 0.5, 1.0, 2.0);
-    s.execute("paint.setStroke", &json!({"color": "#000000", "width": 1})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
     s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
     s.execute("object.setLength", &json!({"length": 20, "origin": [0, 1], "strokes": true})).unwrap();
     assert_length(&s, 20.0, "the pixel-aligned rectangle with a scaled stroke");
