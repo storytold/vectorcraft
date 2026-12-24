@@ -1036,7 +1036,7 @@ fn printed_strokes_warning(art: &Document, areas: &[Rect], before: u64) -> Optio
     if areas.is_empty() {
         return None;
     }
-    super::fileio::uncut_strokes_warning_over(art, areas, false, before).map(str::to_owned)
+    super::fileio::uncut_strokes_warning_over(art, areas, super::fileio::HiddenArtwork::Omitted, before).map(str::to_owned)
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't

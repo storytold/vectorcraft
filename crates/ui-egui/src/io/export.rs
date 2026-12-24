@@ -9,6 +9,7 @@ use super::save::{
     with_path, write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::background::Waits;
 use crate::file_asks::Owner;
 use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
@@ -777,9 +778,10 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
 /// and the files are encoded and written on the background thread ([`background`]): this returns
 /// `{background: true, status}` at once, with the progress dialog's Cancel, and the status bar
 /// reports the files once they are written and journals the completed export when its snapshot
-/// still matches. Before any file is written, it asks whether to replace
-/// those that are there, as a save asks ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`,
-/// or comes once the background thread gets to the export.
+/// still matches. The files of an export that runs at once, prepared the same way, are queued behind
+/// earlier jobs still in progress, except for a control client, which waits ([`background::queues`]).
+/// Before any file is written, it asks whether to replace those that are there, as a save asks
+/// ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`, or comes once the export gets its turn.
 pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
     export_files_then(app, id, params, None, None)
 }
@@ -816,12 +818,9 @@ pub(crate) fn export_files_then(
         && !folder.is_empty()
         && id != "assets.export3D";
     if id == "assets.export3D" && !folder.is_empty() && !is_web(app) {
-        background::wait_all(app);
         return write_mesh_export(app, params, folder, open_location, asking, then);
     }
     if !in_background && (folder.is_empty() || id == "assets.export3D") {
-        // Made at once, after the exports and saves started before it.
-        background::wait_all(app);
         let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
         let mut replaces = ReplaceAsk::replaces(&r);
         if hidden.is_some() {
@@ -834,9 +833,6 @@ pub(crate) fn export_files_then(
         let r = report_exported(app, r, &folder, hidden.as_deref(), open_location)?;
         return then.map_or(Ok(r), |then| then(app));
     }
-    if !in_background {
-        background::wait_all(app);
-    }
     let at = app.session.journal.len();
     let mut export = asking
         .checking(app, |app| app.session.prepare_screen_export(id, &params))
@@ -847,15 +843,29 @@ pub(crate) fn export_files_then(
     let recorded = take_back_step(app, at, id, None);
     let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
     let settings = export.take_settings();
-    write_prepared(
-        app,
-        Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0 })),
-        ExportTo { folder, hidden, open_location, enabled: in_background },
-        asking,
-        step,
-        then,
-        settings,
-    )
+    let label = export_label(&folder);
+    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0 }));
+    let to = ExportTo { folder, hidden, open_location, enabled: in_background };
+    let write = move |app: &mut VectorcraftApp| write_prepared(app, work, to, asking, step, then, settings);
+    if in_background { write(app) } else { write_in_turn(app, label, write) }
+}
+
+/// What the status bar shows for an export into `folder`.
+fn export_label(folder: &str) -> String {
+    format!("Exporting {}", fileio::file_name(folder))
+}
+
+/// Runs `write`, the writing of an export made at once and prepared from the document as it is now, after
+/// the exports and saves started before it.
+fn write_in_turn(
+    app: &mut VectorcraftApp,
+    label: String,
+    write: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    if background::queues(app, Waits::All) {
+        return background::queue(app, Waits::All, background::Kind::Export, label, write);
+    }
+    write(app)
 }
 
 /// Mesh-only exports use the same retained commit flow as the joint asset batch.
@@ -899,16 +909,18 @@ fn write_mesh_export(
         reply["files"] = json!(paths);
     }
     vectorcraft_engine::file_access::check_write(&folder)?;
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    batch.write(
-        app,
-        asking,
-        Box::new(move |app| {
-            let reply = report_exported(app, reply, &folder, None, open_location)?;
-            step.journal(app);
-            then.map_or(Ok(reply), |then| then(app))
-        }),
-    )
+    write_in_turn(app, export_label(&folder), move |app| {
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        batch.write(
+            app,
+            asking,
+            Box::new(move |app| {
+                let reply = report_exported(app, reply, &folder, None, open_location)?;
+                step.journal(app);
+                then.map_or(Ok(reply), |then| then(app))
+            }),
+        )
+    })
 }
 
 /// Where a prepared export goes.
@@ -1174,6 +1186,8 @@ pub(crate) struct JointAssets {
     folder: String,
     written: usize,
     snapshot: WriteSnapshot,
+    /// The assets removed while it waited for its turn in the queue, which are written too.
+    removed: Vec<u64>,
 }
 
 impl JointAssets {
@@ -1199,13 +1213,9 @@ impl JointAssets {
         // Before picture encoding, removed assets still invalidate the joint request.
         // An encoded batch owns its remaining output even if an asset is later removed.
         if self.export.is_some() {
-            let state = app.session.active().ok_or("no document")?;
-            for request in [&self.meshes, &self.pictures] {
-                for id in request["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
-                    if state.doc.asset(id).is_none() {
-                        return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
-                    }
-                }
+            app.session.active().ok_or("no document")?;
+            if let Some(id) = self.missing(app).into_iter().find(|id| !self.removed.contains(id)) {
+                return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
             }
         }
         let steps = WrittenStep::together(app, [("assets.export3D", self.meshes.clone()), ("assets.export", self.pictures.clone())], self.snapshot)?;
@@ -1302,6 +1312,19 @@ impl JointAssets {
         Ok(())
     }
 
+    /// The assets the request names that the document in front no longer has.
+    fn missing(&self, app: &VectorcraftApp) -> Vec<u64> {
+        let gone = |id: &u64| app.session.active().is_none_or(|state| state.doc.asset(*id).is_none());
+        let named = [&self.meshes, &self.pictures].into_iter().flat_map(|request| request["assets"].as_array().into_iter().flatten());
+        named.filter_map(Value::as_u64).filter(gone).collect()
+    }
+
+    /// Its turn in the queue came ([`background::queue`]): what was removed while it waited is still written.
+    pub(crate) fn after_waiting(mut self, app: &VectorcraftApp) -> Self {
+        self.removed = self.missing(app);
+        self
+    }
+
     pub(crate) fn ask(self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
         let note = committed_note(self.written);
         asking.ask_noting(
@@ -1355,6 +1378,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
         folder,
         written: 0,
         snapshot: WriteSnapshot::capture(app),
+        removed: Vec::new(),
     })
 }
 

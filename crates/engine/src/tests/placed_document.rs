@@ -3900,6 +3900,108 @@ fn flattening_a_reshaped_placed_document_keeps_its_links_to_swatches_that_agree(
     }
 }
 
+/// Art that a geometry effect or an envelope makes of a placed document takes the brushes of its
+/// file, also when the document has another brush of that name or none, in paths, symbols and
+/// pattern tiles. The colors of the brush link to swatches as the file's other art does.
+#[test]
+fn flattening_a_reshaped_placed_document_paints_its_strokes_with_the_brushes_of_its_file() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-reshaped-brushes");
+    let spot = |name: &str, c: Color| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true };
+    let (gold, mint) = (Color::rgb8(200, 160, 30), Color::rgb8(60, 200, 150));
+    let band = |art: Node| vectorcraft_brush::Brush {
+        name: "Band".into(),
+        kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush {
+            art,
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        }),
+    };
+    let kinds = ["path", "symbol", "tile"];
+    let made = ["own effect", "group effect", "envelope"];
+    // Whether the file is placed in another placed file, and whether the document has a "Band" too.
+    let places = [(false, true), (true, true), (true, false)];
+    for ((kind, made), (nested, same_name)) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| places.map(|p| (c, p))) {
+        let case = format!("{kind}, {made}, nested {nested}, brush of that name {same_name}");
+        let mut d = Document::new(100.0, 50.0);
+        d.swatches.extend([spot("Gold", gold), spot("Mint", mint)]);
+        // The brush is 40 pt across: gold along the first half of a stroke and mint along the other.
+        let halves = [("Gold", gold, 0.0), ("Mint", mint, 50.0)].map(|(name, color, x)| {
+            let paint = Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 40.0)), look))
+        });
+        let art = Node::group(d.alloc_id(), halves.to_vec());
+        vectorcraft_brush::store(&mut d, &[band(art)]);
+        let mut look_brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look_brushed.stroke_mut().unwrap().brush = Some("Band".into());
+        let mut art = Node::path(d.alloc_id(), shapes::line((0.0, 25.0).into(), (100.0, 25.0).into()), look_brushed);
+        if kind == "tile" {
+            let mut pattern = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(art)]);
+            pattern.tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+            d.patterns.push(pattern);
+            let paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look);
+        }
+        let mut src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, if kind == "symbol" { kind } else { "path" });
+        if nested {
+            let mut outer = session();
+            place(&mut outer, &src);
+            src = dir.file(&format!("outer-{kind}.vectorcraft"));
+            write(&src, &vectorcraft_format::save_file(&outer.doc().unwrap().doc));
+        }
+        let mut s = session();
+        // The document has a Mint of its own, of another color, and may have a red brush named as the
+        // file's.
+        let own = spot("Mint", Color::rgb8(0, 80, 0));
+        let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        host.swatches.push(own.clone());
+        if same_name {
+            let art = Node::path(host.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)), look(RED));
+            vectorcraft_brush::store(host, &[band(art)]);
+        }
+        let mut id = place(&mut s, &src).0;
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        // The live object or group around the placed document, if any.
+        let around = match made {
+            "group effect" => Some(("object.group", json!({}))),
+            "envelope" => Some(("object.envelope.makeWithWarp", json!({"style": "arch", "bend": 0}))),
+            _ => None,
+        };
+        if let Some((command, params)) = around {
+            id = s.execute(command, &params).unwrap()["id"].as_u64().unwrap();
+        }
+        if made.ends_with("effect") {
+            s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+        }
+        let over = see_through_rect(&mut s, 240.0);
+        s.execute("object.flattenTransparency", &json!({"ids": [id, over], "balance": 100})).unwrap();
+        // The colors meet at x 200, or at x 210 where the effect moves them, and reach from y 130
+        // to 170. The points are clear of the 1 pt line that a stroke without its brush draws.
+        let after = picture(&s);
+        let halves = (picture_at(&after, 180, 140), picture_at(&after, 225, 140));
+        assert!(near(halves.0, [200, 160, 30]) && near(halves.1, [60, 200, 150]), "{case}: {halves:?}");
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "{case}");
+        assert_eq!(doc.swatch("Mint"), Some(&own), "{case}");
+        let mut links = std::collections::BTreeSet::new();
+        doc.walk(|n| {
+            for i in &n.appearance.items {
+                if let Paint::Solid { swatch: Some(name), .. } = i.paint() {
+                    links.insert(name.clone());
+                }
+            }
+        });
+        // Pattern fills can become part of an image, which has no links.
+        if kind != "tile" {
+            assert_eq!(links.into_iter().collect::<Vec<_>>(), ["Gold"], "{case}: the mint half keeps its color, unlinked");
+            assert_eq!(doc.swatch("Gold"), Some(&spot("Gold", gold)), "{case}: the swatch joins the document");
+        }
+    }
+}
+
 #[test]
 fn transparency_inside_a_placed_document_flattens_in_files_without_transparency() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -5339,6 +5441,177 @@ fn flattening_regression_pattern_symbols_and_brushes_count_as_tile_art() {
         assert!(result["vector"].as_u64().unwrap() > 0, "{result}");
         let after = picture(&s);
         assert!(changed(&before, &after) < 0.01, "brushed {brushed}, changed {}", changed(&before, &after));
+    }
+}
+
+/// A document at `path` whose art brush `Pale`, a red rectangle of `opacity`, paints a line across
+/// the 100×50 artboard; in an envelope that bends nothing when `enveloped`.
+fn pale_brush_source(path: &str, opacity: f32, enveloped: bool) {
+    let mut d = Document::new(100.0, 50.0);
+    let mut stroke = pale_brushed(&mut d, opacity, shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()));
+    if enveloped {
+        stroke = in_envelope(&mut d, stroke);
+    }
+    d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// `art` in an envelope that bends nothing, with an id from `d`.
+fn in_envelope(d: &mut Document, art: Node) -> Node {
+    let kind = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arch".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    Node::new(
+        d.alloc_id(),
+        NodeKind::Envelope {
+            content: vec![Arc::new(art)],
+            kind: Box::new(kind),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    )
+}
+
+/// `path` with a 1 pt stroke in art brush `Pale`, a red 100×50 rectangle of `opacity`, which `d` gets.
+fn pale_brushed(d: &mut Document, opacity: f32, path: craft_geom::PathData) -> Node {
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
+    art.opacity = opacity;
+    let brush = vectorcraft_brush::ArtBrush { art, colorization: vectorcraft_brush::Colorization::None, ..Default::default() };
+    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Pale".into(), kind: vectorcraft_brush::BrushKind::Art(brush) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Pale".into());
+    Node::path(d.alloc_id(), path, appearance)
+}
+
+/// See-through brush art of a placed document counts as transparency when the placed document, or
+/// the stroke in its file, is in an envelope: files without transparency get it flattened.
+#[test]
+fn see_through_brushes_of_an_enveloped_placed_document_flatten_in_files_without_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-enveloped-brush");
+    let note =
+        |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("transparency is flattened"))));
+    for (in_file, pale) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("envelope in the file {in_file}, see-through {pale}");
+        let src = dir.file(&format!("stroke-{in_file}-{pale}.vectorcraft"));
+        pale_brush_source(&src, if pale { 0.5 } else { 1.0 }, in_file);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        if !in_file {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 0})).unwrap();
+        }
+        assert_eq!(cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &Default::default()), pale, "{case}");
+        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        assert_eq!(note(&v), pale, "{case}: {:?}", v["warnings"]);
+        let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+        assert!(!page.layers.iter().any(|l| l.shows_transparency()), "{case}");
+        // Clear of the 1 pt line that the stroke draws without its brush.
+        let pixel = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixel(200, 140);
+        let expected = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+        assert!(near([pixel[0], pixel[1], pixel[2]], expected), "{case}: {pixel:?}");
+        let v = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false})).unwrap();
+        assert_eq!(note(&v), pale, "{case}: {:?}", v["warnings"]);
+    }
+}
+
+/// See-through brush art in an envelope in a pattern tile of the document counts as transparency,
+/// with a placed document in the document or without one, and its flattened image is opaque.
+#[test]
+fn see_through_brushes_enveloped_in_a_pattern_tile_are_flattened() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-enveloped-tile-brush");
+    let note =
+        |v: &Value| v["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("transparency is flattened"))));
+    let src = dir.file("opaque.vectorcraft");
+    pale_brush_source(&src, 1.0, false);
+    for (with_placed, pale) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("placed document {with_placed}, see-through {pale}");
+        let mut s = session();
+        if with_placed {
+            place(&mut s, &src);
+        }
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let stroke = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()));
+        let tile = in_envelope(d, stroke);
+        let rect = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let mut pattern = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]);
+        pattern.tile = rect;
+        d.patterns.push(pattern);
+        let shape = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(rect),
+            Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0),
+        );
+        let id = shape.id;
+        d.insert(Some(d.layers[0].id), 0, shape).unwrap();
+        let shows = if with_placed { cmd::flatten::placed_art_shows_transparency } else { cmd::flatten::symbol_art_shows_transparency };
+        assert_eq!(shows(d, &Default::default()), pale, "{case}");
+        let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+        assert_eq!(note(&v), pale, "{case}: {:?}", v["warnings"]);
+        let v = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false})).unwrap();
+        assert_eq!(note(&v), pale, "{case}: {:?}", v["warnings"]);
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["rasterized"].as_u64().unwrap() > 0, pale, "{case}: {r}");
+        // Clear of the 1 pt line that the stroke draws without its brush.
+        let pixel = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, rect, 1.0, false).pixel(50, 10);
+        let expected = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+        assert!(near([pixel[0], pixel[1], pixel[2]], expected) && pixel[3] == 255, "{case}: {pixel:?}");
+    }
+}
+
+/// See-through brush art counts in the copies of a Repeat, but not on the boundary of a Repeater or
+/// in its pattern fill, which are not painted.
+#[test]
+fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-repeated-brush");
+    for (repeater, pale_copies, pale_boundary) in [(false, true, false), (false, false, false), (true, true, false), (true, false, true)] {
+        let src = dir.file(&format!("stroke-{repeater}-{pale_copies}.vectorcraft"));
+        pale_brush_source(&src, if pale_copies { 0.5 } else { 1.0 }, false);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let copied = Arc::new(d.node(id).unwrap().clone());
+        let spec = if repeater {
+            let area = shapes::rectangle(Rect::new(50.0, 50.0, 350.0, 250.0));
+            let mut boundary = pale_brushed(d, if pale_boundary { 0.5 } else { 1.0 }, area);
+            let stroke = Node::path(d.alloc_id(), shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()), (*boundary.appearance).clone());
+            let tile = in_envelope(d, stroke);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let fill = vectorcraft_doc::FillLayer::new(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() });
+            boundary.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+            vectorcraft_doc::RepeatSpec::repeater(vec![copied], Arc::new(boundary))
+        } else {
+            vectorcraft_doc::RepeatSpec::grid(vec![copied], 2.0, 2.0)
+        };
+        d.node_mut(id).unwrap().visible = false;
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
+        let shows = cmd::flatten::placed_art_shows_transparency(d, &Default::default());
+        assert_eq!(shows, pale_copies, "repeater {repeater}, see-through boundary {pale_boundary}");
+    }
+}
+
+/// In a document without placed documents, the see-through brush art in a pattern tile counts when
+/// the copies of a Repeater are filled with the pattern, but not when only its boundary is.
+#[test]
+fn symbol_detection_leaves_out_the_pattern_on_the_boundary_of_a_repeater() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for on_copies in [true, false] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let stroke = pale_brushed(d, 0.5, shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()));
+        let tile = in_envelope(d, stroke);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let tiled = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+        let (copy_look, boundary_look) = if on_copies { (tiled, look(RED)) } else { (look(RED), tiled) };
+        let copied = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 90.0, 90.0)), copy_look);
+        let boundary = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 50.0, 350.0, 250.0)), boundary_look);
+        let spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(copied)], Arc::new(boundary));
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        d.insert(Some(d.layers[0].id), 0, repeat).unwrap();
+        assert_eq!(cmd::flatten::symbol_art_shows_transparency(d, &Default::default()), on_copies, "pattern on the copies {on_copies}");
     }
 }
 

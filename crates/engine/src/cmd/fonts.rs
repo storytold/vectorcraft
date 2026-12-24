@@ -1482,12 +1482,16 @@ pub(super) fn substitution_warning(d: &Document, layers: &[Arc<Node>], areas: Op
     substitution_warning_of(walk.fonts)
 }
 
-/// [`substitution_warning`] for a PSD of `areas` written with `opts`: the type of its merged image
-/// and of the layer records it holds, those of hidden layers and objects included.
-pub(super) fn psd_substitution_warning(d: &Document, areas: &[Rect], opts: &vectorcraft_render::encode::psd::PsdOptions) -> Option<String> {
-    let mut art = d.layers.clone();
-    art.extend(vectorcraft_render::encode::psd::layer_art(d, opts));
-    substitution_warning(d, &art, Some(areas), HiddenArtwork::Omitted)
+/// The fonts that [`substitution_warning`] counts for a PSD of `area`: the type of its merged image
+/// and of `art`, what its layer records draw ([`vectorcraft_render::encode::psd::LayerReport::art`]),
+/// those of hidden layers and objects included.
+pub(super) fn psd_fonts(d: &Document, area: Rect, art: &[Arc<Node>]) -> BTreeSet<UsedFont> {
+    let mut walk = Printed::new(d);
+    let area = [area];
+    let areas = PrintAreas::Sheet(&area);
+    walk.children(&d.layers, Some(&areas));
+    walk.children(art, Some(&areas));
+    walk.fonts
 }
 
 /// The families and styles of the runs of `t` drawn in a font its file carried

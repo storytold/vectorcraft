@@ -477,6 +477,8 @@ impl Interp<'_> {
             Stream::Pending { from: None, .. } => self.lex.data().len(),
             _ => return Ok(()),
         };
+        // It reads the program's file, so a function doesn't do it for a value either.
+        self.not_for_values()?;
         let r = self.decode_pending(f);
         // A decode that failed is over: the stream is empty from now on, and the work it did is
         // charged, so a program that catches the error can't have it run again and again.

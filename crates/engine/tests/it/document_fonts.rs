@@ -449,6 +449,28 @@ fn a_prepared_package_keeps_the_font_of_a_document_it_places() {
     assert_eq!((&reply["fonts"], &reply["skippedFonts"]), (&json!(1), &json!([])), "{reply}");
 }
 
+/// The package written holds the artwork prepared first, so it needs the fonts prepared with it, also when
+/// the document no longer places anything and the one that loaded the font has closed.
+#[test]
+fn a_package_holding_earlier_artwork_keeps_its_fonts() {
+    let family = "Beside Held Package Sans";
+    let dir = TempDir::new("beside-held-package");
+    let (_, placed) = package(&dir, "placed", family, &[("Held.ttf", &font(family, "Version 1.000"))]);
+    let mut s = Session::new();
+    open(&mut s, &placed);
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+    s.execute("document.save", &json!({"path": dir.join("outer.vectorcraft")})).unwrap();
+    let earlier = s.prepare_package(&json!({"report": false})).unwrap();
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let now = s.prepare_package(&json!({"report": false})).unwrap();
+    assert!(now.document_fonts().is_none(), "the document as it is now uses none");
+    let reply = now.holding(earlier).write(&mut |_, _| Ok(())).unwrap();
+    assert_eq!((&reply["fonts"], &reply["skippedFonts"]), (&json!(1), &json!([])), "{reply}");
+}
+
 /// A font that may only be embedded whole goes into an SVG as its whole file, so it needs the same
 /// access as a packaged copy.
 #[test]

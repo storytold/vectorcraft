@@ -160,6 +160,9 @@ pub(super) struct Scratch {
     depth: usize,
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
+    /// The prepared art is only inspected, never drawn: brush strokes under live parents become
+    /// their art too.
+    inspecting: bool,
     /// Prepared placed art has live effects under a placement that turns, reflects or unevenly scales
     /// them: scaling their distances by one factor doesn't draw them as the canvas does.
     pub(super) effects_follow_axes: bool,
@@ -235,6 +238,7 @@ impl Scratch {
             symbol_nodes_left: vectorcraft_doc::MAX_SYMBOL_NODES,
             depth: 0,
             preparing: false,
+            inspecting: false,
             effects_follow_axes: false,
             preserve_strokes: false,
             failed_bakes: BTreeSet::new(),
@@ -266,6 +270,15 @@ impl Scratch {
         art
     }
 
+    /// [`Self::prepared_art`] to look for transparency in: strokes under live parents show the art
+    /// of their brushes too, unevaluated by those parents, so the result is not what they draw.
+    pub(super) fn inspected_art(&mut self, n: &Node) -> Node {
+        let previous = std::mem::replace(&mut self.inspecting, true);
+        let art = self.prepared_art(n, false);
+        self.inspecting = previous;
+        art
+    }
+
     /// Expose resource art without expanding the repeated tiles over their painted areas.
     pub(super) fn prepare_patterns(&mut self) {
         let outline_error = self.outline_error.take();
@@ -280,6 +293,14 @@ impl Scratch {
         self.outline_error = outline_error;
         self.live_refused = live_refused;
         self.clip_refused = clip_refused;
+    }
+
+    /// [`Self::prepare_patterns`] to look for transparency in, as [`Self::inspected_art`] prepares
+    /// art: the tiles are then not what the patterns draw.
+    pub(super) fn inspect_patterns(&mut self) {
+        let previous = std::mem::replace(&mut self.inspecting, true);
+        self.prepare_patterns();
+        self.inspecting = previous;
     }
 
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
@@ -587,10 +608,11 @@ impl Scratch {
                 let effect_scale = effects::effect_reach(self.placed_xf);
                 let in_file = art_in_file(n, self.placed_xf, effect_scale);
                 let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n));
+                let mut count = art.as_ref().map_or(0, |art| art.count_with_masks() as u64);
                 if in_file.is_some()
                     && let Some(group) = &mut art
                 {
-                    // The count below takes the art of the masks from the budget with the rest.
+                    // Taken from the budget with the rest of the art below.
                     let mut left = self.symbol_nodes_left;
                     // The instance's own mask is drawn already.
                     let own_mask = group.extras_mut().mask.take();
@@ -602,9 +624,9 @@ impl Scratch {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
                         return n.clone();
                     }
+                    count = count.saturating_add(self.symbol_nodes_left - left);
                 }
-                let mut made = art.filter(|art| {
-                    let count = art.count_with_masks() as u64;
+                let mut made = art.filter(|_| {
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
                     fits
@@ -674,7 +696,9 @@ impl Scratch {
             None => n.clone(),
         };
         let previous = self.preserve_strokes;
-        let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
+        let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
+        // A Repeater does not paint its boundary, its last source node.
+        let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
         let clips = m.clips();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
@@ -690,11 +714,16 @@ impl Scratch {
                     if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
                         return c.clone();
                     }
+                    if self.inspecting && boundary && i + 1 == ch.len() {
+                        let mut unpainted = (**c).clone();
+                        unpainted.appearance.items.clear();
+                        return Arc::new(unpainted);
+                    }
                     if !parent_knockout {
                         self.ancestor_opacity *= m.opacity;
                     }
                     self.parent_knockout = m.knocks_out(parent_knockout);
-                    self.preserve_strokes = preserve_strokes || (clips && i == 0);
+                    self.preserve_strokes = preserve_strokes || (clips && i == 0) || (boundary && i + 1 == ch.len());
                     self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     let output_here = output.map(|o| OutlineOutput { parent: Some(&parent), ..o });
@@ -2718,6 +2747,48 @@ mod tests {
             assert_eq!(sc.live_refused, counts, "case {case}, in a symbol: {symbol}");
             assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), counts.then_some(TOO_MANY_MASK_OBJECTS));
         }
+    }
+
+    /// The mask in the art of a placed file's symbol makes 60 copies that a Pathfinder effect unites.
+    /// The copies come out of the object limit with the 60 other objects of the art, though the mask
+    /// that is left has few objects.
+    #[test]
+    fn objects_a_mask_in_symbol_art_makes_and_loses_count() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let dir = Folder::new("flatten-placed-mask-work");
+        let mut source = Document::new(100.0, 50.0);
+        let mut copied = black_square(&mut source, Rect::new(0.0, 0.0, 6.0, 12.0));
+        copied.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0.1, "copies": 60}), visible: true });
+        let mut united = Node::group(source.alloc_id(), vec![Arc::new(copied)]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+        let mut art = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(united, true)));
+        let plain = (0..60).map(|_| Arc::new(black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0)))).collect::<Vec<_>>();
+        let art = Node::group(source.alloc_id(), plain.into_iter().chain([Arc::new(art)]).collect());
+        source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+        let art = instance(&mut source, "Masked");
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        let path = dir.file("source.vectorcraft");
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 160})).unwrap();
+        let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let mut sc = Scratch::new(d, Default::default());
+        let budget = sc.symbol_nodes_left;
+
+        let plain = sc.plain(&n);
+
+        assert!(!sc.live_refused && sc.outline_error.is_none());
+        assert!(plain.count_with_masks() < 90, "the copies are united: {} objects", plain.count_with_masks());
+        let used = budget - sc.symbol_nodes_left;
+        assert!(used >= 120, "{used} objects taken from the limit");
     }
 
     /// A placed file has a small opacity mask on the left page and one past the object limit on the
