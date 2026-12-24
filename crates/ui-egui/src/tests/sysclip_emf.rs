@@ -8,13 +8,13 @@ use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{
-    AI, AICB, DWG, DXF, EMF, EPS, FREEHAND, FREEHAND_8, FREEHAND_9, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour,
+    AI, AICB, DWG, DXF, EMF, EPS, FREEHAND, FREEHAND_8, FREEHAND_9, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, SVG, TEXT, file_flavour,
 };
 use vectorcraft_testkit::ai;
 
 use crate::VectorcraftApp;
 use crate::sysclip::{ClipboardReadError, FORMATS_ONLY, PICTURE_INSTEAD, engine_flavour, import_command, imports_as_image, registered_format};
-use crate::tests_sysclip::{app, blue_png, copy_elsewhere, copy_rect, count, host_paste, pasted, run};
+use crate::tests_sysclip::{app, blue_png, copy_after_read_of, copy_elsewhere, copy_rect, count, defer_reads, host_paste, pasted, run};
 
 /// Formats another app copied, by type.
 type Offer = Vec<(&'static str, Vec<u8>)>;
@@ -80,16 +80,21 @@ fn paste(offer: Offer, way: Way) -> Pasting {
             }))
         }));
     }
-    app.ui.status.clear();
-    let said = if way == Way::Command {
-        app.run("edit.paste", json!({})).err()
-    } else {
-        user_pastes(&mut app);
-        None
-    };
-    let said = said.unwrap_or_else(|| app.ui.status.clone());
+    let said = paste_says(&mut app, way);
     let reads = reads.lock().unwrap().clone();
     Pasting { app, said, reads }
+}
+
+/// Pastes in `way` what the clipboard holds: the paste's error or status text.
+fn paste_says(app: &mut VectorcraftApp, way: Way) -> String {
+    app.ui.status.clear();
+    let error = if way == Way::Command {
+        app.run("edit.paste", json!({})).err()
+    } else {
+        user_pastes(app);
+        None
+    };
+    error.unwrap_or_else(|| app.ui.status.clone())
 }
 
 /// The user's Paste, waited for when it reads on the paste worker.
@@ -316,6 +321,49 @@ fn a_clipboard_replaced_during_the_search_pastes_nothing() {
     user_pastes(&mut app);
     assert_eq!(count(&app), 1, "only the copied rectangle");
     assert!(app.ui.status.starts_with("Couldn't paste from the clipboard: the system clipboard changed"), "{}", app.ui.status);
+}
+
+/// Another app's copy between the read of a format that is passed over and the read of the next one
+/// stops the paste, where each read opens the clipboard: the next format is not of the copy that
+/// was on the clipboard. The passed-over format is art or a Craft copy, and the reads after it run
+/// at once or as the paste worker gets to them. Without another copy the same formats paste.
+#[test]
+fn a_copy_made_after_a_format_was_passed_over_pastes_nothing() {
+    let damaged = |mime| (mime, b"damaged".to_vec());
+    let square = || (EPS, SQUARE_EPS.as_bytes().to_vec());
+    let objects = {
+        let (mut other, _) = app();
+        copy_rect(&mut other);
+        other.session.clipboard.to_objects_bundle().unwrap()
+    };
+    let cases: [(&str, &'static str, Offer, Offer); 7] = [
+        ("a preview, then a copy with no vector format", EPS, vec![(EPS, PREVIEW_EPS.to_vec())], vec![(PNG, blue_png())]),
+        ("a metafile after a preview", EPS, vec![(EPS, PREVIEW_EPS.to_vec())], vec![(EMF, circle_emf())]),
+        ("an EPS after FreeHand data", FREEHAND_9, vec![damaged(FREEHAND_9)], vec![square()]),
+        ("a picture after FreeHand data", FREEHAND_9, vec![damaged(FREEHAND_9)], vec![(PNG, blue_png())]),
+        ("an EPS after a Craft copy", OBJECTS, vec![damaged(OBJECTS)], vec![square()]),
+        ("a metafile after a Craft copy and a preview", EPS, vec![damaged(OBJECTS), (EPS, PREVIEW_EPS.to_vec())], vec![(EMF, circle_emf())]),
+        ("a Craft copy after a private one", PRIVATE, vec![damaged(PRIVATE)], vec![(OBJECTS, objects)]),
+    ];
+    for (what, passed, before, after) in cases {
+        for (way, defer) in [(Way::Command, false), (Way::Pictures, false), (Way::Pictures, true)] {
+            for copied in [true, false] {
+                let at = format!("{what}: {way:?}, deferred {defer}, another copy {copied}");
+                let (mut app, board) = app();
+                copy_rect(&mut app);
+                // The first copy offers the same formats as the second.
+                copy_elsewhere(&board, before.iter().chain(&after).cloned().collect());
+                defer_reads(&board, defer);
+                if copied {
+                    copy_after_read_of(&board, passed, after.clone());
+                }
+                let said = paste_says(&mut app, way);
+                let changed = said.starts_with("Couldn't paste from the clipboard: the system clipboard changed");
+                assert_eq!(changed, copied, "{at}: {said}");
+                assert_eq!(count(&app) == 1, copied, "{at}: only the copied rectangle: {said}");
+            }
+        }
+    }
 }
 
 /// Another format that fails to read leaves the preview to paste.

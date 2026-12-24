@@ -18016,7 +18016,9 @@ Cut publish the formats to the system clipboard, and a Paste outside text editin
 copied (FreeHand clipboard data, then SVG, PDF, EPS, EMF, legacy `.ai` paths, text and a bitmap; SVG markup in text
 counts as SVG). FreeHand clipboard data, EPS or legacy paths that can't be read give way to the formats after them. After
 FreeHand clipboard data that can't be read, the legacy paths come before the EPS. An EPS that gives only its preview
-picture gives way to an EMF or legacy paths, and pastes when neither can be read. When a picture pastes because the
+picture gives way to an EMF or legacy paths, and pastes when neither can be read. When another app copies something
+else while Paste looks for the next format, Paste changes nothing and fails with "the system clipboard changed. Try
+pasting again.". When a picture pastes because the
 vector formats beside it can't be read, the status bar shows "Pasted as a picture: the copied vector art couldn't be
 read". When the reader of FreeHand clipboard data, an EPS or legacy paths left out or simplified something, the status bar
 shows the first note and how many there are, and hovering the message lists them. Copied files don't give way to one
