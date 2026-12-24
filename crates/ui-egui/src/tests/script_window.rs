@@ -510,6 +510,79 @@ fn a_field_shows_its_queued_text_when_the_dialog_waits_again() {
 }
 
 #[test]
+fn events_given_while_others_wait_keep_one_click_of_a_button_and_the_last_value_of_a_control() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var go = w.add('button', undefined, 'Go'); var s = w.add('slider', undefined, 0, 0, 10); \
+         var c = w.add('checkbox', undefined, 'C'); var hits = []; go.onClick = function () { hits.push('go'); }; \
+         s.onChange = function () { hits.push(s.value); }; c.onClick = function () { hits.push(c.value); }; vc.log([w.show(), hits]);",
+    );
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        for e in [
+            UiEvent::Click(1),
+            UiEvent::Click(1),
+            UiEvent::Change(2, UiValue::Number(4.0)),
+            UiEvent::Change(2, UiValue::Number(7.0)),
+            UiEvent::Click(3),
+            UiEvent::Click(3),
+            UiEvent::Close,
+        ] {
+            d.queue(&e);
+        }
+        assert_eq!(d.queued().len(), 5, "{:?}", d.queued());
+    })
+    .unwrap();
+    run_to_end(&mut app);
+    assert_eq!(log(&app), json!([[0, ["go", 7, true, false]]]));
+}
+
+#[test]
+fn a_text_typed_after_a_queued_text_of_its_field_is_the_one_the_script_keeps() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+        d.type_text(1, "abc");
+    })
+    .unwrap();
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app));
+    assert!(queued(&app).is_empty(), "the older text no longer waits");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "abc"]]));
+}
+
+#[test]
+fn a_queued_text_the_script_refuses_does_not_replace_the_text_typed_since() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var lock = w.add('button', undefined, 'Lock'); \
+         lock.onClick = function () { e.enabled = false; }; w.show();",
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Lock"})).unwrap();
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+        d.type_text(1, "Anna B");
+    })
+    .unwrap();
+    assert!(until_window(&mut app), "the handler disabled the field");
+    pump(&mut app);
+    assert!(queued(&app).is_empty(), "the change was refused");
+    assert_eq!(typed(&app, 1).as_deref(), Some("Anna B"));
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
 fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_takes_the_focus() {
     let mut app = app();
     start(&mut app, "var w = new Window('dialog'); w.add('edittext', undefined, 'a'); w.add('button', undefined, 'OK'); vc.log(w.show());");

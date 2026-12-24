@@ -1085,6 +1085,40 @@ fn a_confirm_in_a_handler_waits_and_its_answer_reaches_the_script() {
     }
 }
 
+/// `$.sleep` or a dialog in a handler leaves the palette on the screen with the given value in its
+/// control; what the handler sets is shown once the run ends.
+#[test]
+fn a_palette_shows_the_value_its_handler_waits_with() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine asks\nvar p = new Window('palette'); var c = p.add('checkbox', undefined, 'C'); \
+         var r1 = p.add('radiobutton', undefined, '1'); var r2 = p.add('radiobutton', undefined, '2'); r1.value = true; \
+         var e = p.add('edittext', undefined, 'first'); c.onClick = r2.onClick = function () { alert('x'); }; \
+         e.onChange = function () { alert(e.text); e.text += '!'; }; p.show();",
+    );
+    let id = only_palette(&s);
+    let mut waits_at = |event: UiEvent| {
+        assert_eq!(s.script_palette_event(id, event), Ok(Waiting::Added));
+        assert!(s.script_palette_start().unwrap().is_ok());
+        assert!(pump(&mut s).is_none());
+        let of = |s: &Session| {
+            let n = &s.script_palettes()[0].dialog.nodes;
+            (n[1].checked, n[2].checked, n[3].checked, n[4].text.clone())
+        };
+        let waiting = of(&s);
+        assert!(s.script_answer(DialogAnswer::Ok));
+        pump(&mut s).expect("the handler ended").unwrap();
+        (waiting, of(&s))
+    };
+    let first = (true, true, false, "first".to_string());
+    assert_eq!(waits_at(UiEvent::Click(1)), (first.clone(), first));
+    let second = (true, false, true, "first".to_string());
+    assert_eq!(waits_at(UiEvent::Click(3)), (second.clone(), second));
+    let (waiting, after) = waits_at(UiEvent::Change(4, UiValue::Text("Ann".into())));
+    assert_eq!((waiting.3.as_str(), after.3.as_str()), ("Ann", "Ann!"));
+}
+
 #[test]
 fn a_dialog_window_in_a_handler_opens_and_takes_its_events() {
     let mut s = one_doc();

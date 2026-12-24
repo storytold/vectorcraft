@@ -393,7 +393,7 @@ fn drafted(
         // A draft that matches its field's text still goes in line when a change of that field
         // waits, so the click reads the draft and not the waiting change.
         let queued: Vec<u64> = app.session.script_palette_changes_waiting().into_iter().filter(|(id, _)| *id == p.id).map(|(_, e)| e).collect();
-        match script_window::commit_texts_over(w, drafts, &mut changes, &queued) {
+        match script_window::commit_texts(w, drafts, &mut changes, &queued) {
             Ok(()) => {
                 drop(changes.drain(..existing));
             }

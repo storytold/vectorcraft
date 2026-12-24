@@ -81,11 +81,19 @@ pub(crate) enum Queued {
     Cancel,
 }
 
+impl Queued {
+    /// The id of the control a change changes.
+    fn changes(&self) -> Option<u64> {
+        if let Queued::Change(id, ..) = self { Some(*id) } else { None }
+    }
+}
+
 /// The ScriptUI dialog on the window's dialog host; at most one is open.
 pub(crate) struct ScriptWindow {
     /// The dialog the run waits at, or while one of its handlers runs, the one it last waited at,
-    /// with the texts given since in its fields. Its controls take input meanwhile, which waits in
-    /// `queue`, so a field keeps the keyboard focus while a handler pauses the run.
+    /// with the values of the events given since and of those in `queue` in its controls. The
+    /// controls take input meanwhile, which waits in `queue`, so a field keeps the keyboard focus
+    /// while a handler pauses the run.
     window: ScriptUiDialog,
     /// The text typed in each edit field that the script has not had yet, by the field's id.
     drafts: BTreeMap<u64, String>,
@@ -155,42 +163,53 @@ impl ScriptWindow {
         &self.queue
     }
 
-    /// Adds `event` after the events the script has not had yet.
+    /// Adds `event` after the events the script has not had yet. A button's click right after a
+    /// click on it that still waits is dropped, so pressing a button again while a handler runs
+    /// does not repeat its own handler once per press, and a change right after a waiting change of
+    /// the same control takes its place.
     pub(crate) fn queue(&mut self, event: &UiEvent) {
-        if let Some(q) = queued(&self.window, event) {
-            self.queue.push_back(q);
+        let Some(q) = queued(&self.window, event) else { return };
+        let button = |i: &usize| self.window.nodes.get(*i).is_some_and(|n| n.kind == UiKind::Button);
+        match (event, self.queue.back_mut()) {
+            (UiEvent::Click(i), Some(last)) if *last == q && button(i) => {}
+            (UiEvent::Change(..), Some(last)) if last.changes().is_some() && last.changes() == q.changes() => *last = q,
+            _ => self.queue.push_back(q),
         }
+        self.window.show_event(event);
     }
 
     /// The dialog the run waits at now (`None` while one of its handlers runs). A typed text whose
-    /// field the dialog no longer has is dropped. A field shows the text of its last queued change.
+    /// field the dialog no longer has is dropped.
     fn sync(&mut self, waiting: Option<ScriptUiDialog>) {
         if let Some(w) = waiting {
             self.window = w;
             keep_fields(&self.window, &mut self.drafts);
-        }
-        for q in &self.queue {
-            if let Queued::Change(id, UiValue::Text(t), _) = q
-                && let Some(n) = self.window.nodes.iter_mut().find(|n| n.id == *id)
-            {
-                n.text.clone_from(t);
-            }
+            self.show_queued();
         }
     }
 
-    /// The run took `event`: the field it changed shows its text while the handler runs.
-    fn given(&mut self, event: &UiEvent) {
-        if let UiEvent::Change(i, UiValue::Text(t)) = event
-            && let Some(n) = self.window.nodes.get_mut(*i)
-        {
-            n.text.clone_from(t);
+    /// The run took `event` in the dialog `w` it waited at: the control shows the event's value
+    /// while its handler runs.
+    fn given(&mut self, w: &ScriptUiDialog, event: &UiEvent) {
+        self.window = w.clone();
+        self.window.show_event(event);
+        self.show_queued();
+    }
+
+    /// Shows the values of the queued events in their controls.
+    fn show_queued(&mut self) {
+        for q in self.queue.iter().filter(|q| !matches!(q, Queued::Cancel)) {
+            if let Some(event) = resolved(&self.window, q.clone()) {
+                self.window.show_event(&event);
+            }
         }
     }
 
     /// Before a click or a close, gives the script the text typed in each edit field that has not
     /// left the field yet ([`commit_texts`]).
     pub(crate) fn commit_drafts(&mut self, w: &ScriptUiDialog, events: &mut Vec<UiEvent>) -> Result<(), String> {
-        commit_texts(w, &mut self.drafts, events)
+        let queued: Vec<u64> = self.queue.iter().filter_map(Queued::changes).collect();
+        commit_texts(w, &mut self.drafts, events, &queued)
     }
 
     /// Takes out of `events` each text an edit field gave as it lost the focus that the script
@@ -241,20 +260,10 @@ pub(crate) fn keep_fields(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>
 /// not left the field yet (`drafts`), so the handler of a button that closes the dialog, or
 /// `onClose`, reads it. A disabled or hidden field keeps its text for later. Each text is checked
 /// as the script in `w` would check it first; when one is refused, every field keeps its text,
-/// `events` stays as it was and the error is returned.
-pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>, events: &mut Vec<UiEvent>) -> Result<(), String> {
-    commit_texts_over(w, drafts, events, &[])
-}
-
-/// [`commit_texts`] for fields whose earlier changes still wait to be delivered: a draft of a field
-/// whose id is in `queued` is given even when it matches the field's text, since the script reads the
-/// waiting change's text first.
-pub(crate) fn commit_texts_over(
-    w: &ScriptUiDialog,
-    drafts: &mut BTreeMap<u64, String>,
-    events: &mut Vec<UiEvent>,
-    queued: &[u64],
-) -> Result<(), String> {
+/// `events` stays as it was and the error is returned. A draft of a field whose id is in `queued`,
+/// whose earlier change still waits to be delivered, is given even when it matches the field's
+/// text.
+pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>, events: &mut Vec<UiEvent>, queued: &[u64]) -> Result<(), String> {
     let mut given = Vec::new();
     let mut changes = Vec::new();
     for (i, n) in w.nodes.iter().enumerate() {
@@ -971,7 +980,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
             }
             Err(e) => {
                 if let Some((id, text)) = typed {
-                    with_window(app, |d| d.drafts.insert(id, text));
+                    // A text typed in the field since stays.
+                    with_window(app, |d| {
+                        d.drafts.entry(id).or_insert(text);
+                    });
                 }
                 app.status(e);
                 // The next frame gives the run the next queued event.
@@ -993,19 +1005,23 @@ fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, event: UiEvent) -> Result<
     if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
         with_window(app, |d| d.commit_drafts(w, &mut events)).unwrap_or(Ok(()))?;
     }
+    // The last event is the one given; the typed texts go before it.
+    let texts = events.len().saturating_sub(1);
+    let typed: Vec<u64> = events.iter().take(texts).filter_map(|e| queued(w, e)?.changes()).collect();
     let mut events = events.into_iter();
-    if let Some(first) = events.next() {
-        if let Err(e) = app.session.script_window_answer(first.clone()) {
-            with_window(app, |d| d.drafts = drafts);
-            return Err(e);
-        }
-        with_window(app, |d| d.given(&first));
+    let Some(first) = events.next() else { return Ok(()) };
+    if let Err(e) = app.session.script_window_answer(first.clone()) {
+        with_window(app, |d| d.drafts = drafts);
+        return Err(e);
     }
     let later: Vec<Queued> = events.filter_map(|e| queued(w, &e)).collect();
     with_window(app, |d| {
+        // A typed text is newer than the changes of its field that still wait.
+        d.queue.retain(|q| q.changes().is_none_or(|id| !typed.contains(&id)));
         for q in later.into_iter().rev() {
             d.queue.push_front(q);
         }
+        d.given(w, &first);
     });
     Ok(())
 }
@@ -1052,18 +1068,23 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
         events.pop();
     }
     let mut events = events.into_iter();
-    if empty && let Some(first) = events.next() {
-        if let Err(e) = app.session.script_window_answer(first.clone()) {
-            with_window(app, |d| d.drafts = drafts);
-            return Err(e);
-        }
-        with_window(app, |d| d.given(&first));
+    let first = if empty { events.next() } else { None };
+    if let Some(first) = &first
+        && let Err(e) = app.session.script_window_answer(first.clone())
+    {
+        with_window(app, |d| d.drafts = drafts);
+        return Err(e);
     }
     let mut later: Vec<Queued> = events.filter_map(|e| queued(&w, &e)).collect();
     if deferred {
         later.push(Queued::Cancel);
     }
-    with_window(app, |d| d.queue.extend(later));
+    with_window(app, |d| {
+        d.queue.extend(later);
+        if let Some(first) = &first {
+            d.given(&w, first);
+        }
+    });
     Ok(())
 }
 

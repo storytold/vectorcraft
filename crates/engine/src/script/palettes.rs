@@ -522,9 +522,19 @@ impl Session {
         };
         // The run takes the scope of the request that gave the event, within the scope in force now.
         let scope = queued.scope.clone().within_current();
+        // The palette shows the event's value while its handler waits; the run gives the palette's
+        // controls again at `update()` and as it ends.
+        if let Some(p) = self.script_palettes.find(palette.id, &palette.engine) {
+            p.dialog.show_event(&queued.event);
+        }
         self.script_palettes.starting = Some(queued);
         let r = scope.run(|| self.script_start(request));
         self.script_palettes.starting = None;
+        if r.is_err()
+            && let Some(p) = self.script_palettes.find(palette.id, &palette.engine)
+        {
+            p.dialog = palette.dialog;
+        }
         Some(r)
     }
 
