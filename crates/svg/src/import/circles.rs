@@ -539,27 +539,38 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             }
         }
         let is_marker = |at: usize| self.parts.get(at).is_some_and(|p| svg_name(p.node) == Some("marker"));
-        let mut nested = 0;
+        // How deep the circles of markers nest on the deepest way to each part. Circles that don't
+        // lead to each other don't nest in each other.
+        let mut around = vec![0; self.parts.len()];
         for circle in circles(&to, &back) {
+            let mut nested = circle.iter().filter_map(|at| around.get(*at)).copied().max().unwrap_or(0);
             if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
                     return true;
                 }
-                continue;
-            }
-            if !circle.iter().all(|at| is_marker(*at)) {
+            } else if circle.iter().all(|at| is_marker(*at)) {
+                // Markers of a circle nest in one another, each once.
+                nested += circle.iter().filter_map(|at| self.heights.get(*at)).sum::<usize>();
+            } else {
                 return true;
             }
-            // Markers of a circle nest in one another, each once.
-            nested += circle.iter().filter_map(|at| self.heights.get(*at)).sum::<usize>();
+            if nested > MAX_ELEMENT_DEPTH {
+                return true;
+            }
+            for next in circle.iter().filter_map(|at| to.get(*at)).flatten() {
+                if let Some(around) = around.get_mut(*next) {
+                    *around = nested.max(*around);
+                }
+            }
         }
-        nested > MAX_ELEMENT_DEPTH
+        false
     }
 }
 
 /// The groups of parts that lead to each other, among those the first part leads to; a part in no
-/// circle is a group of its own. `to` and `back` hold the parts each part leads to and is led to by.
+/// circle is a group of its own. Each group comes before those it leads to. `to` and `back` hold the
+/// parts each part leads to and is led to by.
 fn circles(to: &[Vec<usize>], back: &[Vec<usize>]) -> Vec<Vec<usize>> {
     // Each part after those it leads to, as far as circles allow.
     let (mut reached, mut order) = (HashSet::new(), vec![]);
@@ -733,6 +744,37 @@ mod tests {
         let two = "<marker id='m' markerWidth='3' markerHeight='3'><path d='M0 0h1' marker-start='url(#n)'/><rect width='1' height='1' fill='url(#a)'/></marker>\
                    <marker id='n' markerWidth='3' markerHeight='3'><path d='M0 0h1' marker-start='url(#m)'/></marker><path d='M0 0h9' marker-start='url(#n)'/>";
         assert!(is_endless(&format!("{patterns}{two}")));
+    }
+
+    /// Only circles of markers that lead to each other add up. Each pair here nests four deep: two
+    /// markers with a path each.
+    #[test]
+    fn circles_of_markers_nest_only_along_a_way() {
+        let marker = |id: &str, links: &str| format!("<marker id='{id}' markerWidth='3' markerHeight='3'><path d='M0 0h1' {links}/></marker>");
+        let pairs = MAX_ELEMENT_DEPTH / 4 + 1;
+        // Pairs next to each other, each drawn by a path of its own.
+        let apart: String = (0..pairs)
+            .map(|i| {
+                let (a, b) = (format!("a{i}"), format!("b{i}"));
+                let pair = [marker(&a, &format!("marker-start='url(#{b})'")), marker(&b, &format!("marker-start='url(#{a})'"))].concat();
+                format!("{pair}<path d='M0 0h9' marker-start='url(#{a})'/>")
+            })
+            .collect();
+        assert_read(&apart);
+        // Each pair leads to the next through a marker in no circle.
+        let chain = |pairs: usize| {
+            let markers: String = (0..pairs)
+                .map(|i| {
+                    let (a, b, c) = (format!("a{i}"), format!("b{i}"), format!("c{i}"));
+                    let second = format!("marker-start='url(#{a})' marker-end='url(#{c})'");
+                    let between = format!("marker-start='url(#a{})'", i + 1);
+                    [marker(&a, &format!("marker-start='url(#{b})'")), marker(&b, &second), marker(&c, &between)].concat()
+                })
+                .collect();
+            format!("{markers}<path d='M0 0h9' marker-start='url(#a0)'/>")
+        };
+        assert!(!is_endless(&chain(pairs - 1)));
+        assert!(is_endless(&chain(pairs)));
     }
 
     #[test]
