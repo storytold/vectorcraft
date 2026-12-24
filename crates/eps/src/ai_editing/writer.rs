@@ -57,7 +57,7 @@ pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
     COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, LINKS_EMBEDDED_14, SAMPLE_LIMITS,
-    SAMPLE_READS, SAMPLES_KEPT,
+    SAMPLE_READS, SAMPLES_KEPT, file_name_start,
 };
 #[cfg(test)]
 pub(super) use paints::{

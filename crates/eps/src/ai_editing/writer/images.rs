@@ -650,7 +650,7 @@ impl Writer<'_> {
             let _ = writeln!(
                 self.body,
                 "%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n{}\n%AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content",
-                ps::bytes(folder.as_bytes())
+                ps::bytes(folder.replace('\\', "/").as_bytes())
             );
         }
         let (pw, ph, rows) = preview(s);
@@ -722,18 +722,24 @@ pub(super) fn precise(v: f64) -> String {
 /// The folder relative to the document's that the placed file of `link` is written with. The section
 /// it is in holds a folder only, the file's name comes from the path: a relative path to a file of
 /// another name isn't written. On Windows and macOS, whose file names ignore letter case, names that
-/// differ only in case are the same file.
-pub(super) fn placed_folder(link: &LinkInfo) -> Option<String> {
-    let same_name = |r: &&str| r.rsplit(['/', '\\']).next().is_some_and(|n| same_file_name(n, link.name()));
-    link.relative.as_deref().filter(same_name).map(relative_folder)
+/// differ only in case are the same file. The folder is empty when the file is in the document's own,
+/// and ends with a separator otherwise (`src/checker.png` → `src/`), `/` or `\` as in the path.
+pub(super) fn placed_folder(link: &LinkInfo) -> Option<&str> {
+    let (name, relative) = (link.name(), link.relative.as_deref()?);
+    let (folder, file) = relative.split_at_checked(file_name_start(relative, name.len())?)?;
+    same_file_name(file, name).then_some(if folder.len() > 1 { folder } else { "" })
 }
 
-/// The folder of a path relative to the document's (`src/checker.png` → `src/`); empty when the file
-/// is in the document's own folder. `\` separators are read as `/`.
-fn relative_folder(relative: &str) -> String {
-    match relative.replace('\\', "/").rsplit_once('/') {
-        Some((folder, _)) if !folder.is_empty() => format!("{folder}/"),
-        _ => String::new(),
+/// Where the file name of the path `relative` starts, or `None` when it is too long to be the same
+/// ([`same_file_name`]) as a name of `len` bytes. No more of the path is read than tells that, as the
+/// path of an image is read again for each copy of it.
+pub(in crate::ai_editing) fn file_name_start(relative: &str, len: usize) -> Option<usize> {
+    // A letter of up to 3 bytes becomes a lowercase letter of 1 byte, and one of 2 bytes becomes one
+    // of 3: names that differ only in case differ by less than 5 times in length.
+    let tail = relative.len().saturating_sub(len.saturating_mul(5).saturating_add(1));
+    match relative.as_bytes().get(tail..)?.iter().rposition(|b| matches!(b, b'/' | b'\\')) {
+        Some(separator) => Some(tail + separator + 1),
+        None => (tail == 0).then_some(0),
     }
 }
 

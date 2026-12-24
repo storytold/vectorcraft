@@ -282,6 +282,23 @@ fn relative_link_paths_in_copies_count_by_their_folder() {
     assert_eq!(placed_copies(link(format!("{folder}/{name}")), 5 * 150 - 1), (4, true), "in a folder");
 }
 
+/// Of a relative path, no more than the longest file name that can be the image's is read, as a path to
+/// a file of another name counts nothing, however long it is.
+#[test]
+fn the_file_name_of_a_relative_path_is_read_only_as_far_as_it_can_match() {
+    let start = writer::file_name_start;
+    assert_eq!(start("photo.png", 9), Some(0));
+    assert_eq!(start("art/photo.png", 9), Some(4));
+    assert_eq!(start("art\\new/photo.png", 9), Some(8));
+    assert_eq!(start("art\\photo.png", 9), Some(4));
+    // GUARDS: a long file name was read whole for each copy.
+    let long = "p".repeat(5 * 9 + 2);
+    assert_eq!(start(&long, 9), None, "a longer name than any that matches");
+    assert_eq!(start(&format!("/{long}"), 9), None);
+    // A Kelvin sign takes 3 bytes, and its lowercase letter 1.
+    assert_eq!(start("art/\u{212a}\u{212a}\u{212a}", 3), Some(4));
+}
+
 /// The pieces of a brush made of a linked image with a long path are bounded for all strokes together:
 /// with a limit of 10, those of the first of 20 alike strokes alone are made. The strokes are on a
 /// large canvas, where each is written as its pieces alone.
