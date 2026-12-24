@@ -266,11 +266,15 @@ this dialog to continue.": the dialog stays open, changes nothing and records no
 while they differ. Only the state at OK counts: a change that was taken back before OK refuses nothing, and neither
 does a change to what the edit does not read. A command that runs inside the dialog's preview leaves the confirmed
 drawing as it was, so it does not refuse OK, and OK drops what that command did; `undo` and `redo` cancel the preview
-and change the confirmed drawing. Answering Edit to the question after such a change opens no dialog and shows the
-sentence in the status bar. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and opens a
-question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add New):
-`ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With several objects selected, the list is
+and change the confirmed drawing. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and
+opens a question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add
+New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read has changed,
+`ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add New or
+`ui.dialog.cancel`. After the drawing was reverted, or while another drawing is active, `ui.dialog.confirm` of either
+answer fails with that reason and the question stays open. Pressing Edit or Add New then closes the question and shows
+the reason in the status bar.
+With several objects selected, the list is
 the backmost object's, or the first selected object's when `aligned` is true or `item` is omitted and a row is active,
 and, without `index`, the applied effect's dialog edits the effect found and its match in each other object, as
 `effect.setParams` with `aligned: true` does, and not another effect at the same place in their lists. For a row named

@@ -119,6 +119,19 @@ impl Open {
         }
     }
 
+    /// What answering the question with `choice` opens a dialog on: the values of the applied effect for Edit, which the
+    /// dialog shows and OK edits, and none for Add New or Cancel. The refusal when the drawing is no longer the one the
+    /// question was asked in, or, for Edit, once what the question read has changed.
+    fn answered(&self, app: &VectorcraftApp, choice: PromptChoice) -> Result<Option<Map<String, Value>>, String> {
+        if choice == PromptChoice::Cancel {
+            return Ok(None);
+        }
+        self.check_source(app)?;
+        let (PromptChoice::Proceed, Some(index)) = (choice, self.index) else { return Ok(None) };
+        let read = self.read.as_ref().filter(|read| read.unchanged(app, &self.edit_target));
+        read.and_then(|read| read.effect(&self.edit_target, index)).map(params_of).map(Some).ok_or_else(|| changed().into())
+    }
+
     fn owns_preview(&self, app: &VectorcraftApp) -> bool {
         self.source == active_drawing(app)
             && self.preview_owner.as_ref().is_some_and(|owner| {
@@ -660,21 +673,16 @@ fn answer(app: &mut VectorcraftApp, mut open: Open) {
         return;
     }
     let choice = result.and_then(|result| result.ok()).map_or(PromptChoice::Cancel, |answer| answer.choice);
-    if choice != PromptChoice::Cancel
-        && let Err(why) = open.check_source(app)
-    {
-        app.status(why);
-        return;
-    }
+    let stored = match open.answered(app, choice) {
+        Ok(stored) => stored,
+        Err(why) => {
+            app.status(why);
+            return;
+        }
+    };
     let id = open.cx.id.clone();
-    let launched = match (choice, open.index) {
-        (PromptChoice::Proceed, Some(k)) => {
-            // The effect the question was about, which the dialog shows and OK edits; none once it has changed.
-            let read = open.read.as_ref().filter(|read| read.unchanged(app, &open.edit_target));
-            let Some(stored) = read.and_then(|read| read.effect(&open.edit_target, k)).map(params_of) else {
-                app.status(changed());
-                return;
-            };
+    let launched = match (choice, stored) {
+        (PromptChoice::Proceed, Some(stored)) => {
             open.item = Some(open.target.clone());
             open.cx.editing = true;
             launch(app, open, stored, Map::new())
@@ -689,6 +697,17 @@ fn answer(app: &mut VectorcraftApp, mut open: Open) {
     if let Err(e) = launched {
         app.status(e);
     }
+}
+
+/// The reason `ui.dialog.confirm` with `params` fails, when it would give the question an answer that opens no dialog
+/// ([`Open::answered`]): the reply would otherwise be a success with no dialog open. The question stays open.
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
+    use craft::ui::dialog::StackDialog as _;
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    let Some(open) = app.effect_dialogs.effect.as_ref().filter(|open| open.asking && open.id == id) else { return Ok(()) };
+    let fields = host.get_by_id::<StandardPrompt>(id).and_then(|prompt| prompt.json_fields());
+    let Some(choice) = fields.and_then(|fields| serde_json::from_value::<PromptChoice>(fields["choice"].clone()).ok()) else { return Ok(()) };
+    open.answered(app, choice).map(|_| ())
 }
 
 /// The fields show what the effect stores, also for a value set while the dialog is open: Scribble's 270° angle
@@ -2013,6 +2032,58 @@ mod tests {
             assert!(app.dialogs().unwrap().with(|h| h.is_empty()), "delete {delete}: a dialog is still open");
             assert!(app.ui.status.contains("Reopen this dialog"), "delete {delete}: {}", app.ui.status);
             assert!(app.session.active().unwrap().doc == before, "delete {delete}: Edit reached what replaced the Gaussian Blur");
+        }
+    }
+
+    /// The control port's confirm of that question does not reply success with no dialog open: it fails with the
+    /// sentence, alone or as a set's `action`, and the question stays open for Add New, which reads no applied effect.
+    #[test]
+    fn a_control_confirm_of_edit_after_the_effect_was_replaced_fails_and_keeps_the_question() {
+        for request in [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}))] {
+            let mut app = app();
+            let node = roughened(&mut app);
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            replace_first_effect(&mut app, node, "distort.zigZag", json!({"size": 7}));
+            let (method, params) = request;
+            let r = crate::testing::control_reply(&mut app, method, params);
+            assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("Reopen this dialog")), "{method}: {r}");
+            effect_frame(&mut app);
+            assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{method}: the question closed");
+            let add = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "alternate", "action": "confirm"}));
+            assert_eq!(add["ok"], true, "{method}: {add}");
+            effect_frame(&mut app);
+            assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| !open.asking && !open.cx.editing), "{method}: Add New opened no dialog");
+        }
+    }
+
+    /// Neither answer of the question opens a dialog once the drawing was reverted, even to the same effects, or is not
+    /// the active one: the control port's confirm fails with the reason the answer would show, and not with a success
+    /// or with the changed effects' sentence.
+    #[test]
+    fn a_control_confirm_of_the_question_fails_after_a_revert_or_in_another_drawing() {
+        for (revert, choice) in [(true, "proceed"), (true, "alternate"), (false, "proceed"), (false, "alternate")] {
+            let at = format!("revert {revert}, {choice}");
+            let mut app = app();
+            app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+            app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+            let folder = vectorcraft_testkit::TempDir::new("effect-question-source");
+            let node = roughened(&mut app);
+            app.run("file.saveAs", json!({"path": folder.join("drawing.vectorcraft")})).unwrap();
+            rect(&mut app, 80);
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            let reason = if revert {
+                app.run("file.revert", json!({"confirmed": true})).unwrap();
+                app.run("select.set", json!({"ids": [node]})).unwrap();
+                "The document was reverted"
+            } else {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+                "Return to the original drawing"
+            };
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": choice, "action": "confirm"}));
+            assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains(reason)), "{at}: {r}");
+            effect_frame(&mut app);
+            assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{at}: the question closed");
         }
     }
 
