@@ -1198,7 +1198,7 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     if nested_brush {
         let evaluated = effects::try_whole_effects(|| effects::evaluate_container(Some(d), n)).ok().flatten().ok_or_else(|| {
             EngineError::Other(
-                "the compound shape's own effects cannot be applied in full; make fewer copies, or turn off the effect that is left out, first".into(),
+                "an effect of the compound shape or of its members cannot be applied in full; make fewer copies, or turn off that effect, first".into(),
             )
         })?;
         let copies = with_hidden_rows(d, n, &evaluated)?;

@@ -8607,13 +8607,13 @@ already walks Image Trace. Short agent entry points:
   Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
-  without a paint and strokes without a width. The command is refused when an effect of the shape itself cannot be
-  applied in full, for example when the effects budget leaves room for fewer copies than the Transform effect asks for
+  without a paint and strokes without a width. The command is refused when an effect of the shape or of its
+  members cannot be applied in full, for example when the effects budget leaves room for fewer copies than the Transform effect asks for
   or leaves out a later effect, or when a live-effect plug-in is missing: make fewer copies or turn that effect off
   first. When only the hidden paths take the effects past the budget, delete the hidden rows first.
   Copies do not carry the effect when Rasterize or an SVG filter is also listed before the Transform effect, or
-  on a shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a painted row) or a perspective: one
-  set of raster effects then goes around all the copies, as it does for Rasterize or an SVG filter alone. A row's own
+  on a shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect
+  plug-in that paints (also one on a painted row) or a perspective: one set of raster effects then goes around all the copies, as it does for Rasterize or an SVG filter alone. A row's own
   geometry effects stay live on that row's path in each copy, except that a painted row with a Transform effect that
   has Random on becomes the art it draws. The command is refused when that row's effects cannot be applied in full.
   When no brushed stroke draws brush art, for want of a paint, a width or painted art in its brush,
