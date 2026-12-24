@@ -1276,8 +1276,8 @@ reply that never arrived whole. A malformed JSON reply also drops the connection
 uncertainty; the failed operation is never replayed automatically. The app's refusals carry no `id`
 (a connection past its 16, a line it would not read): the call reports the app's reason and says nothing was run. Before each call the
 server checks that the app still holds the connection and opens a new one when it doesn't (the app
-closes a connection left idle for 5 minutes, and a restarted app is a new one), so a request is
-never written to a closed socket; when the app can't be reached, the call says that nothing was
+closes a connection left idle for 30 seconds, and a restarted app is a new one), so a request is
+not written to a connection the app already closed; when the app can't be reached, the call says that nothing was
 sent. Clients requesting `2026-07-28` through `initialize`, or through a request's
 `_meta["io.modelcontextprotocol/protocolVersion"]`, receive `resultType: "complete"`,
 `ttlMs` and `cacheScope: "private"` on tool/resource/template/prompt lists and resource/prompt reads.

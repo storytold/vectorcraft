@@ -1529,17 +1529,21 @@ fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Con
     })
 }
 
-/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for:
-/// another thread checks the connection until it is unusable and then reports it, and the test
-/// fails when no report comes within [`WAIT`].
+/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for.
 fn wait_until_unusable(remote: &Remote) {
+    wait_while_usable(|| remote.is_usable());
+}
+
+/// Waits until `is_usable` says a connection can't be used: another thread asks it until then and
+/// reports it, and the test fails when no report comes within [`WAIT`].
+fn wait_while_usable(is_usable: impl Fn() -> bool + Sync) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let give_up = AtomicBool::new(false);
     let (unusable, seen) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !give_up.load(Ordering::Relaxed) {
-                if !remote.is_usable() {
+                if !is_usable() {
                     let _ = unusable.send(());
                     return;
                 }

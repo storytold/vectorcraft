@@ -2,18 +2,19 @@
 //! agents are allowed and it proves it holds the token; otherwise the closed-app choice applies.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use craft::automation::agents::{AgentSettings, Connection, TOKEN_FILE, WhenAppClosed, write_connection};
-use craft::automation::security::{AuthStep, ServerHandshake};
+use craft::automation::security::{AuthStep, CHALLENGE_METHOD, ServerHandshake};
 use serde_json::{Value, json};
 
-use super::TempFolder;
+use super::{TempFolder, WAIT, wait_while_usable};
 use crate::Backend;
-use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents};
+use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, Window};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -62,6 +63,57 @@ fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16
         }
     });
     (port, served)
+}
+
+/// The app's end of one connection from a [`Window`], signed in with [`TOKEN`].
+struct AppEnd {
+    reader: BufReader<TcpStream>,
+    out: TcpStream,
+}
+
+impl AppEnd {
+    /// Takes the next connection on `listener` and answers its sign-in.
+    fn accept(listener: &TcpListener) -> Self {
+        let (out, _) = listener.accept().unwrap();
+        out.set_read_timeout(Some(WAIT)).unwrap();
+        let mut end = Self { reader: BufReader::new(out.try_clone().unwrap()), out };
+        let mut handshake = ServerHandshake::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(end.reader.read_line(&mut line).unwrap(), 0, "the client left before it signed in");
+            let (reply, step) = handshake.reply(line.trim_end(), TOKEN);
+            writeln!(end.out, "{reply}").unwrap();
+            if matches!(step, AuthStep::Authenticated) {
+                return end;
+            }
+        }
+    }
+
+    /// The next request.
+    fn request(&mut self) -> Value {
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Answers `request` with its own params, followed in the same write by `after`.
+    fn answer(&mut self, request: &Value, after: &str) {
+        let reply = json!({"id": request["id"], "ok": true, "result": request["params"]});
+        self.out.write_all(format!("{reply}\n{after}").as_bytes()).unwrap();
+    }
+
+    /// The bytes the client still sends before it closes the connection (or resets it, when it left
+    /// a line unread).
+    fn rest(mut self) -> String {
+        let mut rest = String::new();
+        let _ = self.reader.read_line(&mut rest);
+        rest
+    }
+}
+
+/// An edit with `width`, told apart from another by it.
+fn edit(width: u32) -> Value {
+    json!({"command": "shape.rectangle", "params": {"width": width}})
 }
 
 /// Publishes a window on `port` in the settings folder `dir`, as the app's agents link does, with
@@ -116,6 +168,129 @@ fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
     let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
     assert_eq!(folders["read_folder"], json!(dir.file("Agents").to_string_lossy()));
     assert_eq!(folders["write_folder"], folders["read_folder"]);
+}
+
+// #14517: the app closes a connection left idle. The next call goes out once, on a new connection.
+#[test]
+fn a_call_after_the_window_closed_the_connection_runs_once_on_a_new_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut idle = AppEnd::accept(&listener);
+        let first = idle.request();
+        idle.answer(&first, "");
+        drop(idle);
+        let mut next = AppEnd::accept(&listener);
+        let second = next.request();
+        next.answer(&second, "");
+        (first["params"].clone(), second["params"].clone(), next.rest())
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    wait_while_usable(|| window.is_usable());
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    drop(window);
+    assert_eq!(app.join().unwrap(), (edit(1), edit(2), String::new()));
+}
+
+// A line nobody asked for (an app that says why it closes the connection), whether it came with the
+// last reply or later: nothing more is sent on that connection, and the next call opens a new one.
+#[test]
+fn a_window_connection_with_a_stray_line_is_not_used() {
+    let stray = format!("{}\n", json!({"id": null, "ok": false, "error": "idle"}));
+    for with_the_reply in [true, false] {
+        let stray = stray.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+        let (answered, first_call_done) = mpsc::channel();
+        let app = std::thread::spawn(move || {
+            let mut stale = AppEnd::accept(&listener);
+            let first = stale.request();
+            if with_the_reply {
+                stale.answer(&first, &stray);
+            } else {
+                stale.answer(&first, "");
+                first_call_done.recv_timeout(WAIT).unwrap();
+                stale.out.write_all(stray.as_bytes()).unwrap();
+            }
+            let mut next = AppEnd::accept(&listener);
+            let second = next.request();
+            next.answer(&second, "");
+            (second["params"].clone(), stale.rest())
+        });
+        assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+        answered.send(()).unwrap();
+        wait_while_usable(|| window.is_usable());
+        assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)), "with the reply: {with_the_reply}");
+        assert_eq!(app.join().unwrap(), (edit(2), String::new()), "with the reply: {with_the_reply}");
+    }
+}
+
+// A connection the app keeps open carries every call: the check before each one opens no other.
+#[test]
+fn calls_share_the_connection_the_window_keeps_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    assert!(!window.is_usable(), "not connected yet");
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        for _ in 0..2 {
+            let request = end.request();
+            end.answer(&request, "");
+        }
+        end
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    assert!(window.is_usable());
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    drop(window);
+    assert_eq!(app.join().unwrap().rest(), "");
+}
+
+// The app closed the connection and takes no new one: the call says nothing was sent, not that it may
+// have run. (The listener stays, so nothing else can be given its port meanwhile.)
+#[test]
+fn a_call_that_cannot_reconnect_to_the_window_says_nothing_was_sent() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut end = AppEnd::accept(&listener);
+        let request = end.request();
+        end.answer(&request, "");
+        drop(end);
+        let (refused, _) = listener.accept().unwrap();
+        refused.set_read_timeout(Some(WAIT)).unwrap();
+        let mut sent = String::new();
+        BufReader::new(refused).read_line(&mut sent).unwrap();
+        sent
+    });
+    assert_eq!(window.call("engine.execute", edit(1)), Ok(edit(1)));
+    wait_while_usable(|| window.is_usable());
+    let e = window.call("engine.execute", edit(2)).unwrap_err();
+    assert!(e.contains("not reachable") && e.contains("nothing was sent"), "{e}");
+    assert!(!e.contains("may or may not have run"), "{e}");
+    let sent = app.join().unwrap();
+    assert!(sent.contains(CHALLENGE_METHOD) && !sent.contains("engine.execute"), "{sent}");
+}
+
+// A request the app read and never answered may have run: it is reported and not sent again, and the
+// next call opens a new connection with only its own request.
+#[test]
+fn a_request_the_window_never_answered_is_not_sent_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut window = Window::new(listener.local_addr().unwrap().port(), TOKEN.into());
+    let app = std::thread::spawn(move || {
+        let mut lost = AppEnd::accept(&listener);
+        let first = lost.request();
+        drop(lost);
+        let mut next = AppEnd::accept(&listener);
+        let second = next.request();
+        next.answer(&second, "");
+        (first["params"].clone(), second["params"].clone())
+    });
+    let e = window.call("engine.execute", edit(1)).unwrap_err();
+    assert!(e.contains("may or may not have run"), "{e}");
+    assert_eq!(window.call("engine.execute", edit(2)), Ok(edit(2)));
+    assert_eq!(app.join().unwrap(), (edit(1), edit(2)));
 }
 
 // Without the `AI-MCP` flag, VectorCraft's own consent decides, read from the settings folder on each
