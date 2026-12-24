@@ -150,7 +150,9 @@
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
 //! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path or
-//!   group with live effects or linked to a graphic style is written as its drawn look (`u`, its
+//!   group with live effects or linked to a graphic style, and a path or compound path with several
+//!   solid fills or strokes or with fills or strokes that have an opacity or a blending mode of their
+//!   own (each in its filter's blend filter), is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
 //!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
@@ -231,9 +233,10 @@
 //! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
 //! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
-//! as their filled outlines, several fills or strokes as a group of a path for each, freeform
+//! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
+//! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
-//! tiles and the placement of pattern swatches that move, turn or scale their pattern, the opacity and blending modes of single fills and strokes, opacity masks on
+//! tiles and the placement of pattern swatches that move, turn or scale their pattern, opacity masks on
 //! layers and opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
