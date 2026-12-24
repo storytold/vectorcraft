@@ -912,7 +912,11 @@ impl Files {
         };
         let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
         let usage = self.asked.lock().ok().and_then(|a| *a).unwrap_or(Usage::ONCE);
-        let all = spent.add(cost).add(reuse.cost(cost.elements, usage));
+        let mut again = reuse.cost(cost.elements, usage);
+        // usvg goes over the resources in the tree of each SVG around the image too, to list them.
+        let around = self.within.lock().map_or(0, |w| w.len()) as u64 + 1;
+        again.walked = again.walked.saturating_mul(around);
+        let all = spent.add(cost).add(again);
         match all.conversions_within(vectorcraft_render::installed_memory()) {
             Ok(all) => self.set_spent(all),
             Err(e) => {
@@ -1666,6 +1670,26 @@ mod tests {
         assert_eq!(converted(""), 0);
         // The mask and its circle, twice more.
         assert_eq!(converted(&format!(r#" {}="true""#, crate::export::MIXES)), 2 * 2);
+    }
+
+    /// What usvg reads at each use in an SVG image counts once for each SVG around the image.
+    #[test]
+    fn reads_in_svg_images_count_for_each_svg_around_them() {
+        let read = |around: usize| {
+            let shapes = r##"<circle r="1" mask="url(#m)"/>"##.repeat(2);
+            let mut svg = doc(&format!(r#"<mask id="m" maskUnits="userSpaceOnUse" width="1" height="1"><circle r="1"/></mask>{shapes}"#));
+            for _ in 1..around {
+                svg = doc(&format!(r#"<image href="{}" width="1" height="1"/>"#, data("image/svg+xml", svg.as_bytes())));
+            }
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))));
+            assert_eq!(files.svg_images.load(Ordering::Relaxed), around);
+            files.spent().walked
+        };
+        // The mask and its circle, for each of the two shapes.
+        assert_eq!(read(1), 2 * 2);
+        assert_eq!(read(3), 3 * read(1));
     }
 
     /// The transforms written for linked gradients ([`super::super::server_transform`]) count toward
