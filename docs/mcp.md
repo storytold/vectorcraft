@@ -3800,7 +3800,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
   `preserveNumbers` keep the image's color numbers and leave its profile out, so they show through the document's
-  profile. An image whose profile is unusable (see `convert`) keeps that profile under both, without a warning.
+  profile. An image whose profile is unusable (see `convert`) keeps its color numbers under both, without a warning.
+  It keeps the profile too, unless reading the file left it out, as it does for an RGB TIFF, for an image that its
+  EXIF orientation turns and for a CMYK PSD or PSB file.
   `convert` converts the pixels into the document's profile with the intent and black point compensation, at the 8 or
   16 bits, resolution, transparency and clipping path the image has. `preserveEmbedded` keeps the image as its
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
@@ -3823,6 +3825,7 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
   numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
   is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
+  A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile.
   The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
