@@ -1106,6 +1106,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   4 bytes a coordinate): the canvas draws it above the artwork where it draws the effect, and nothing exports, prints
   or hit-tests it. It is cached with the effect's result, and the canvas shows the frame's from that cache, never
   running a plug-in for it. ABI, render and headless canvas regressions.
+- **Done:** an exporter may ask for a heavy budget too (`"budget": "heavy"`: 100 G instructions plus 4,000 per byte of
+  the document's JSON, which leaves out the image data kept beside it, in an export's 300 s), for machine files that take far more work than drawing the document (#8353).
+  Installing it asks the user first, as for a heavy filter. It gets the budget wherever the export runs: on the
+  export's worker with Cancel, or at once (the web, Background Export off), where it holds the window until it finishes
+  or the 300 s clock stops it. ABI, engine and UI regressions.
 - **Estimate:** 20–45 h for the APIs; the ecosystem itself isn't agent work.
 
 ## G18 Generative AI features

@@ -23226,10 +23226,12 @@ parameters, keeping the ones not named, and `pointer_gesture` draws with it. Wha
 named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
 (headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
-no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
+no file, and an import opens no document). A filter or an exporter whose manifest asks for a heavy budget (`budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`
-from a request. `plugin.run`
-runs it where it is called, so the call may take minutes; `notifications/cancelled` stops it.
+from a request. A heavy filter runs for minutes rather than a minute: `plugin.run`
+runs it where it is called, so the call may take minutes; `notifications/cancelled` stops it. A heavy exporter's
+export gets 100 G instructions plus 4,000 per byte, within the export's 300 s
+([plug-ins](plugins.md#heavy-exporters)).
 The preference `pluginInstructionBudget` (`normal`, the default, or `large`; `prefs.set` refuses any other value)
 sets the instructions every object filter run gets: Large gives a light filter 250 M instructions instead of 50 M,
 plus 4,000 per input byte either way, with its 60 s time budget unchanged; a heavy filter keeps its own budget with
