@@ -2446,6 +2446,7 @@ mod tests {
         // round part, and no round part ends at a corner on a flat side.
         for t in [0.2, 0.41, 0.44, 0.47, 0.495] {
             let dot = DotShape::Euclidean.path(t, 2.0).to_bezpath();
+            assert!(dot.segments().count() >= 4, "at {t}: {dot:?}");
             let turn = sharpest_turn(&dot);
             assert!(turn < 0.5, "at {t}: a corner of {turn}°");
         }
