@@ -19465,8 +19465,10 @@ library surface every picture has a number of its own, `<name>-texture-2.png` an
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
 keep both maps. OBJ, USDA and USDZ hold only the base color and opacity maps of an unlit material, and no emissive map
 when the emissive color is black. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
-picture, and leaves them out. The reply's `warnings` lists what an export changed or left out, the maps it scaled down to
-4096 pixels along a side included, but not the maps left out because they have no effect on the surface. The pictures of one
+picture, and leaves them out. The reply's `warnings` names certain changes and omissions, such as maps scaled down to
+4096 pixels along a side, and is not a full list. No warning is added for maps left out because they have no effect on
+the surface, for a factor drawn into a picture (a color in OBJ, or a normal map's strength in OBJ, USDA and USDZ), or
+for a mirror image that OBJ draws beside a picture. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures

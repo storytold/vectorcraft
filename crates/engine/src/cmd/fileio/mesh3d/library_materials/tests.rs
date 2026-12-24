@@ -281,9 +281,11 @@ fn pictures_count_once_toward_their_limits() {
     let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
     let mut runs = 0;
     let mut draw = |factor: f32, side, tail| {
-        pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[factor]), || {
+        pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[factor]), |drawn| {
             runs += 1;
-            Ok(vec![png_header(side, tail)])
+            let png = png_header(side, tail);
+            drawn.reserve(pictures::png_pixels(&png))?;
+            Ok(vec![png])
         })
     };
     assert_eq!(draw(0.0, side, 0).unwrap(), [0]);
@@ -297,7 +299,13 @@ fn pictures_count_once_toward_their_limits() {
 
     // Drawing one picture again and again has a limit of its own, eight of these.
     let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
-    let mut draw = |k: u8| pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[f32::from(k)]), || Ok(vec![png_header(side, 0)]));
+    let mut draw = |k: u8| {
+        pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[f32::from(k)]), |drawn| {
+            let png = png_header(side, 0);
+            drawn.reserve(pictures::png_pixels(&png))?;
+            Ok(vec![png])
+        })
+    };
     for k in 0..8 {
         assert_eq!(draw(k).unwrap(), [0], "{k}");
     }
@@ -305,11 +313,52 @@ fn pictures_count_once_toward_their_limits() {
 
     // The bytes of two pictures, and no more.
     let mut pictures = pictures::Pictures::new(2 * png_header(1, 0).len());
-    let mut draw = |k: u8, tail| pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[f32::from(k)]), || Ok(vec![png_header(1, tail)]));
+    let mut draw = |k: u8, tail| pictures.draw(pictures::Use::new(0, "map_Kd", [false; 2], &[f32::from(k)]), |_| Ok(vec![png_header(1, tail)]));
     for (k, tail) in [(0, 0), (1, 1), (2, 0)] {
         assert_eq!(draw(k, tail).unwrap(), [usize::from(tail)], "{k}");
     }
     assert_eq!(draw(3, 2).unwrap_err(), TOO_LARGE);
+}
+
+/// Pictures that may still draw `left` pixels.
+fn pictures_with(left: u64) -> pictures::Pictures {
+    let mut pictures = pictures::Pictures::new(MAX_IMAGE_BYTES);
+    let used = pictures::Use::new(usize::MAX, "used", [false; 2], &[]);
+    pictures.draw(used, |drawn| drawn.reserve(pictures::MAX_DRAWN_PIXELS - left).map(|()| vec![])).unwrap();
+    pictures
+}
+
+#[test]
+fn a_picture_past_the_pixel_limit_is_refused_before_it_is_drawn() {
+    let drawn_too_many = |error: Option<String>| error.is_some_and(|e| e.contains("draw too many pixels"));
+    let map = Some(TextureRef { image: 0, wrap: [Wrap::Repeat; 2], ..Default::default() });
+    let materials = [
+        ("color", craft_mesh::Material { base_color: [0.5, 0.5, 0.5, 1.0], base_color_texture: map, ..Default::default() }),
+        ("roughness", craft_mesh::Material { metallic_roughness_texture: map, ..Default::default() }),
+        ("light", craft_mesh::Material { emissive: [0.5, 0.25, 0.25], emissive_texture: map, ..Default::default() }),
+        ("normal", craft_mesh::Material { normal_scale: 2.0, normal_texture: map, ..Default::default() }),
+    ];
+    let (_, surface) = textured(SurfaceMaterial::default(), &[(Role::Roughness, gray(60))]);
+    for (name, material) in materials {
+        // A PNG header alone cannot be decoded, so drawing this picture of four pixels fails with another error.
+        let image = craft_mesh::Image { data: Some(png_header(2, 0)), ..Default::default() };
+        let source = Source { material, images: vec![Rc::new(image)], first: 0, fade: 1.0 };
+        let mtl = mtl::block(&source, Some(&surface), &mut [], &mut pictures_with(3), &mut vec![]).err();
+        assert!(drawn_too_many(mtl), "MTL {name}");
+        assert!(drawn_too_many(usd::preview(&source, &mut pictures_with(3)).err()), "USD {name}");
+    }
+
+    // A picture of two pixels mirrored both ways has eight, and as many again for its opacity.
+    for (alpha, pixels) in [(255, 8), (128, 16)] {
+        let png = pictures::encode(RgbaImage::from_pixel(2, 1, Rgba([90, 90, 90, alpha]))).unwrap();
+        let image = craft_mesh::Image { data: Some(png), ..Default::default() };
+        let map = Some(TextureRef { image: 0, wrap: [Wrap::Mirror; 2], ..Default::default() });
+        let material = craft_mesh::Material { base_color: WHITE, base_color_texture: map, ..Default::default() };
+        let source = Source { material, images: vec![Rc::new(image)], first: 0, fade: 1.0 };
+        let refused = |left| mtl::block(&source, Some(&surface), &mut [&mut vec![[1.5, 1.5]]], &mut pictures_with(left), &mut vec![]).err();
+        assert_eq!(refused(pixels), None, "{alpha}");
+        assert!(drawn_too_many(refused(pixels - 1)), "{alpha}");
+    }
 }
 
 /// Materials that differ only in a factor share their maps, and the byte limit covers the maps held
