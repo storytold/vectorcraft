@@ -430,6 +430,49 @@ fn persian_is_offered_and_a_saved_preference_restores_it() {
     }
 }
 
+/// Lao is offered in the picker by its own name, on the web only with a Lao face to draw it, a saved
+/// `lo` preference restores it, and the system locale of Laos selects it.
+#[test]
+fn lao_is_offered_and_a_saved_preference_restores_it() {
+    let lo = lang("lo");
+    assert_eq!(lo.name(), "ພາສາລາວ");
+    assert!(Lang::for_picker().contains(&lo));
+    assert!(offered_codes(false, &[]).contains(&"lo"));
+    assert!(offered_codes(true, &[&["Laoo"]]).contains(&"lo") && !offered_codes(true, &[&["Thai"]]).contains(&"lo"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "lo" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), lo);
+    assert_eq!(tr(lo, "All Tools"), "ເຄື່ອງມືທັງໝົດ");
+    for tag in ["lo", "LO", "lo-LA", "lo_LA.UTF-8"] {
+        assert_eq!(shared().match_tag(tag), Some(lo), "{tag}");
+    }
+}
+
+/// Lao has one plural form: a message with a count shows the same text for one file and for several.
+#[test]
+fn lao_messages_with_a_count_use_one_form() {
+    let lo = lang("lo");
+    for n in [1, 3] {
+        let message = msg_n(n, "{n} linked file not found", "{n} linked files not found", &[]);
+        assert_eq!(shared().message(lo, &message), format!("ບໍ່ພົບໄຟລ໌ທີ່ເຊື່ອມໂຍງ {n} ໄຟລ໌"));
+    }
+}
+
+/// Lao labels that named another thing: Knife read as Scissors, Release Selection as Deselect, an
+/// artboard as a workspace, and the Help menu by a name the menu bar does not show.
+#[test]
+fn lao_labels_name_what_they_open() {
+    let lo = lang("lo");
+    assert_ne!(tr(lo, "Release Selection"), tr(lo, "Deselect"));
+    assert!(!tr(lo, "Scissors Tool").ends_with(tr(lo, "Knife")));
+    assert!(tr(lo, "Use Artboards").ends_with(tr(lo, "Artboard")));
+    assert!(tr(lo, "Layer Options").ends_with(tr(lo, "Layer")));
+    assert_eq!(tr(lo, "Help › Search Commands…"), format!("{} › {}", tr(lo, "Help"), tr(lo, "Search Commands…")));
+    let place = format!("{} › {}", tr(lo, "File"), tr(lo, "Place…"));
+    assert!(tr(lo, "File › Place… brings in an image, linked or embedded.").starts_with(&place));
+}
+
 /// A numbered built-in name shows its name before the number translated and the number as it
 /// is; a name with a row of its own uses that row, and any other name comes back unchanged.
 #[test]
