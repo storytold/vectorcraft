@@ -1282,6 +1282,7 @@ pub(in crate::ai_editing) struct TextMark {
     threaded: usize,
     options: (usize, usize),
     options_dropped: bool,
+    kept_tabs: usize,
 }
 
 /// The text document being written.
@@ -1318,6 +1319,10 @@ pub(in crate::ai_editing) struct TextDoc {
     /// left out when the section is written ([`Self::written_story`]), and the bytes, values and tab
     /// stops counted are those without them. The stories after it are made without them.
     options_dropped: bool,
+    /// The stories that keep those attributes whatever room another needs ([`Self::keep_options`]):
+    /// [`Self::options`] doesn't count theirs. `kept_tabs`: their tab stops.
+    kept: HashSet<usize>,
+    kept_tabs: usize,
     /// The stories of area type with Dynamic Text (Block) on.
     block: HashSet<usize>,
     /// The fonts of the styles written so far, as they resolve.
@@ -1925,7 +1930,7 @@ impl TextDoc {
         let (least, least_values) = (total.saturating_sub(before.0), total_values.saturating_sub(before.1));
         if drop && before != (0, 0) && within(least, least_values) {
             (self.doc_bytes, self.doc_values, self.options) = (least, least_values, (0, 0));
-            (self.tab_stops, self.options_dropped) = (0, true);
+            (self.tab_stops, self.options_dropped) = (self.kept_tabs, true);
             return true;
         }
         self.frames.truncate(frames);
@@ -2008,6 +2013,19 @@ impl TextDoc {
             threaded: self.threaded.len(),
             options: self.options,
             options_dropped: self.options_dropped,
+            kept_tabs: self.kept_tabs,
+        }
+    }
+
+    /// Story `story`, the one added since `m`, keeps the attributes it can do without
+    /// ([`story_options`]) when the stories lose theirs to make room for another: type written with an
+    /// art style, whose drawn look shows them.
+    pub(in crate::ai_editing) fn keep_options(&mut self, story: usize, m: TextMark) {
+        self.kept.insert(story);
+        // A story added once the stories have lost theirs has none.
+        if !self.options_dropped {
+            self.options = m.options;
+            self.kept_tabs += self.tab_stops - m.at.5;
         }
     }
 
@@ -2025,6 +2043,8 @@ impl TextDoc {
         (self.doc_bytes, self.text_bytes, self.doc_values, self.lost) = (bytes, text, m.values, m.lost);
         // Stories that lost their options for one taken out have them again.
         (self.options, self.options_dropped) = (m.options, m.options_dropped);
+        self.kept.retain(|i| *i < stories);
+        self.kept_tabs = m.kept_tabs;
     }
 
     /// Whether the stories lose the attributes they can do without to make room for another.
@@ -2033,10 +2053,10 @@ impl TextDoc {
     }
 
     /// Story `i` as the section holds it: without the attributes it can do without when the stories
-    /// lose them ([`Self::options_dropped`]).
+    /// lose them ([`Self::options_dropped`]), unless it keeps them ([`Self::keep_options`]).
     fn written_story(&self, i: usize, story: &V) -> V {
         let mut story = clone_v(story);
-        if self.options_dropped {
+        if self.options_dropped && !self.kept.contains(&i) {
             story_options(&mut story, self.block.contains(&i), &mut |entries, options| entries.retain(|(k, _)| !options.contains(k)));
         }
         story
@@ -2535,6 +2555,60 @@ mod tests {
                 assert_eq!((w.doc_bytes, w.doc_values - before, w.tab_stops), (own.doc_bytes, own.doc_values, own.tab_stops));
             }
         }
+    }
+
+    /// A story that keeps its options (type written with an art style) has them when the story beside it
+    /// loses its own to make room for another, and doesn't make room itself. Taken back, it is
+    /// forgotten: the story that takes its place loses its options.
+    #[test]
+    fn a_story_that_keeps_its_options_has_them_when_another_loses_its_own() {
+        let tabs = vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }];
+        let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
+        let first = area(0.0, vec![TextRun::new("AV\tb", kerned)], ParaStyle { tabs, ..ParaStyle::default() });
+        let bare = without_options(&first);
+        // Runs enough to take more room than the options of the stories before.
+        let mut plain = TextObject::point(Point::ZERO, "", CharStyle::default());
+        plain.runs = (0..40).map(|i| TextRun::new("d", CharStyle { size: 10.0 + f64::from(i), ..CharStyle::default() })).collect();
+        // `texts` written in a document with room for `room` values, `kept` of them keeping their options.
+        let write = |room: usize, kept: usize, texts: &[&TextObject]| {
+            let mut w = TextDoc { doc_values: crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - room, ..TextDoc::default() };
+            let mut added = vec![];
+            for (i, t) in texts.iter().enumerate() {
+                let mark = w.written();
+                added.push(w.add(t, Affine::IDENTITY));
+                if i < kept {
+                    w.keep_options(i, mark);
+                }
+            }
+            (w, added)
+        };
+        let values = |texts: &[&TextObject]| {
+            let mut w = TextDoc::default();
+            for t in texts {
+                assert!(w.add(t, Affine::IDENTITY).is_some());
+            }
+            w.doc_values
+        };
+        let least = values(&[&first, &bare, &plain]);
+        assert!(least < values(&[&first, &first, &plain]));
+        let whole = story_text(&write(least, 0, &[&first]).0, 0);
+        let (w, added) = write(least, 1, &[&first, &first, &plain]);
+        assert_eq!((added, w.options_dropped(), w.tab_stops), (vec![Some(0), Some(1), Some(2)], true, 1));
+        assert_eq!(story_text(&w, 0), whole);
+        assert!(!story_text(&w, 1).contains(" /30 ") && !story_text(&w, 1).contains(" /8 <<"), "{}", story_text(&w, 1));
+        assert_eq!(w.doc_values, crate::import::MAX_TEXT_VALUES - RESERVE_VALUES);
+        // Without options to lose, there is no room for the last.
+        let (w, added) = write(least, 2, &[&first, &first, &plain]);
+        assert_eq!((added, w.options_dropped(), w.tab_stops), (vec![Some(0), Some(1), None], false, 2));
+
+        let mut w = write(values(&[&bare, &plain]), 0, &[]).0;
+        let mark = w.written();
+        assert_eq!(w.add(&first, Affine::IDENTITY), Some(0));
+        w.keep_options(0, mark);
+        w.take_back(mark);
+        assert_eq!((w.add(&first, Affine::IDENTITY), w.add(&plain, Affine::IDENTITY)), (Some(0), Some(1)));
+        assert_eq!((w.options_dropped(), w.tab_stops), (true, 0));
+        assert!(!story_text(&w, 0).contains(" /30 "), "{}", story_text(&w, 0));
     }
 
     /// Type is taken back past a thread that can't be written as a story, so the story before it has

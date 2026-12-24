@@ -1006,10 +1006,13 @@ impl Writer<'_> {
         if !self.texts.patterns_held(&[&*text]) {
             return None;
         }
+        let before = self.texts.written();
         let story = self.texts.add(&text, self.canvas)?;
         if self.texts.take_lost() || self.texts.loses(&text) {
             return None;
         }
+        // A type object written later doesn't take them for its room either.
+        self.texts.keep_options(story, before);
         Some(StyledType { text, fitted: t.dynamic_text, story })
     }
 

@@ -270,8 +270,8 @@ private editing data. VectorCraft:
   kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
   written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
   language, hyphenation options, justification options and tab stops is written without them, with the warning, and the stories before it lose
-  theirs too when it still doesn't fit. Type that would be written with an art style, but has no room for these attributes in its
-  story, is written as its outlines. A pattern fill or stroke of type is written as black in the
+  theirs too when it still doesn't fit. Type written with an art style doesn't lose them: when there is no room for them in its
+  story, or stories before it have lost theirs, it is written as its outlines. A pattern fill or stroke of type is written as black in the
   text document and names an art style of one paint, which holds the pattern and its place on the page, in the form the
   reader above reads. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
