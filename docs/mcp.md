@@ -8617,7 +8617,9 @@ already walks Image Trace. Short agent entry points:
   `rotation_relative_to_path`, `colorization`, `hue_jitter`, `saturation_jitter` and `brightness_jitter`; art `width`, `width_mode`, `width_max`, `flip_along`, `flip_across`,
   `overlap` and `colorization`; pattern `scale`, `scale_mode`, `scale_max`, `spacing`, `fit`, `flip_along`,
   `flip_across` and `colorization`.
-  For Art and Pattern brushes, editing width points or applying a profile makes the art follow that profile.
+  For Art, Pattern and Calligraphic brushes, editing width points or applying a profile makes the brush follow that profile.
+  Its widths are factors of the brush's own size on each side of the path. A Calligraphic nib keeps its angle and
+  roundness, pen-driven ones too, and takes its fixed or random size in place of a pen-driven one.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
   Older strokes with an unused profile keep their appearance until the profile is edited or enabled.
   Flipping a profile keeps the setting when every width point lands on one with the same widths.

@@ -13320,6 +13320,36 @@ fn brushed_paths_are_read_back_brushed() {
     assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Plain ribbon"));
 }
 
+/// A path whose Calligraphic brush follows its width points comes back as it is drawn, with a warning;
+/// a profile the brush does not follow leaves the path brushed.
+#[test]
+fn a_calligraphic_path_that_follows_its_width_points_is_written_as_drawn() {
+    for follows in [true, false] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library());
+        brushed(&mut doc, "Nib", (20.0, 50.0), (280.0, 60.0), 2.0);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let st = doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 4.0, 4.0), (1.0, 1.0, 1.0)] }));
+        st.brush_uses_width_profile = follows;
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STROKES), follows, "{:?}", out.warnings);
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        if !follows {
+            assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Nib"), "{n:#?}");
+            continue;
+        }
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "the brush's art: {n:#?}");
+        let line = doc.node(id).unwrap();
+        let nib = vectorcraft_brush::find(&doc, "Nib").unwrap();
+        let path = line.path_data().unwrap().to_bezpath();
+        let drawn = vectorcraft_brush::stroke_pieces(&doc, &nib, &path, line.appearance.stroke().unwrap());
+        let (got, want) = (n.visual_bounds().unwrap(), drawn[0].visual_bounds().unwrap());
+        assert!((got.height() - want.height()).abs() < 0.1 && (got.width() - want.width()).abs() < 0.1, "{got:?}, drawn as {want:?}");
+    }
+}
+
 /// Art brushes at another width, flipped along or across, scaled proportionately or stretched
 /// between guides (flipped along too, or at guides the written numbers round) are written with those
 /// options, and a path with each comes back as the path with the brush on its stroke, except Scale

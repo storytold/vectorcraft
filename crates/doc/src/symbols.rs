@@ -1977,8 +1977,9 @@ pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
     Some(out)
 }
 
-/// [`ArtBox::brush`] of `art`: the widest stroke of the objects in it with a visible brushed
-/// stroke, their type paths' included, and of the brushed strokes its instances draw
+/// [`ArtBox::brush`] of `art`: the widest stroke ([`crate::StrokeLayer::brush_weight`]) of the
+/// objects in it with a visible brushed stroke, their type paths' included, and of the brushed
+/// strokes its instances draw
 /// ([`SymbolBoxes::instance_brush_width`]). `None` when nothing in it has one.
 fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> Option<f64> {
     let mut brush: Option<f64> = None;
@@ -1990,7 +1991,7 @@ fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> Option<f64> {
         for ap in std::iter::once(&*n.appearance).chain(type_path) {
             let strokes = || ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
             if strokes().any(|s| s.visible && s.brush.is_some()) {
-                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
+                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.brush_weight())));
             }
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
@@ -3327,6 +3328,22 @@ mod tests {
         assert_eq!(s.brush_width("Brushed"), Some(3.0));
         assert_eq!(s.brush_width("Holder"), Some(3.0), "the 5 pt stroke has no brush");
         assert_eq!(s.brush_width("Plain"), None);
+    }
+
+    /// A brush that follows width points widens with them, so the room for its art in a symbol does
+    /// too; a profile the brush leaves unused adds none.
+    #[test]
+    fn a_brush_that_follows_width_points_counts_at_its_widest() {
+        for (follows, width) in [(true, 24.0), (false, 3.0)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut line = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 3.0);
+            let stroke = line.appearance.stroke_mut().unwrap();
+            stroke.brush = Some("3 pt. Round".into());
+            stroke.set_width_profile(Some(crate::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 8.0, 2.0), (1.0, 1.0, 1.0)] }));
+            stroke.brush_uses_width_profile = follows;
+            symbol(&mut d, "Brushed", vec![line]);
+            assert_eq!(d.symbol_boxes().brush_width("Brushed"), Some(width), "follows {follows}");
+        }
     }
 
     #[test]

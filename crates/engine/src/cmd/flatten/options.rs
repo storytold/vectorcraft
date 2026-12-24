@@ -491,7 +491,7 @@ impl<'a> Painters<'a> {
             .iter()
             .filter(|i| i.visible())
             .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
+                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.brush_weight().max(1.0) + 8.0),
                 _ => None,
             })
             .fold(0.0_f64, f64::max);

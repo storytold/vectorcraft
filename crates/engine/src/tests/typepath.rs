@@ -954,7 +954,7 @@ fn stroke_inspection_reads_selected_type_paths() {
     s.edit("Brush", |d, _| {
         for id in [a, b] {
             let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
-            t.type_path_paint.as_deref_mut().unwrap().stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            t.type_path_paint.as_deref_mut().unwrap().stroke_mut().unwrap().brush = Some("Bristle Round".into());
         }
         Ok(())
     })

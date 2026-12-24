@@ -516,7 +516,7 @@ impl Writer<'_> {
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,
     /// its settings for the object, the stroke's style and the brush by name. `None` when the brush
-    /// isn't written live.
+    /// isn't written live, and for a Calligraphic stroke that follows its width points.
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
@@ -527,6 +527,9 @@ impl Writer<'_> {
         let ops = self.color_ops(&st.paint, true);
         let mut d = String::new();
         let title = match &kind {
+            // The reader gives a Calligraphic stroke no width points, so one that follows them is
+            // written as it is drawn.
+            BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
             BrushKind::Calligraphic(c) => {
                 let modes = c.modes().map(code);
                 for (key, value, variation, mode) in [

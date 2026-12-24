@@ -1723,15 +1723,15 @@ fn quick_actions_are_listed_again_only_after_a_change() {
     assert_eq!(shown(&app), Some(true), "two objects selected: Group");
 }
 
-/// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
-/// the profile.
+/// A variable-width stroke with a brush that takes no profile: the Width Profile list lists only
+/// Uniform, which removes the profile.
 #[test]
 fn the_width_profile_of_a_brushed_stroke_offers_only_uniform() {
     let mut app = new_app();
     let line = app.run("shape.line", json!({"x1": 20, "y1": 100, "x2": 300, "y2": 100})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [line]})).unwrap();
     app.run("stroke.set", json!({"profile": "lens"})).unwrap();
-    app.run("brush.apply", json!({"ids": [line], "name": "3 pt. Round"})).unwrap();
+    app.run("brush.apply", json!({"ids": [line], "name": "Bristle Round"})).unwrap();
     let mut panel = Panel::new(app, show);
     panel.click("Profile");
     assert!(!panel.shows("Taper Start"));
@@ -1754,7 +1754,7 @@ fn the_width_profile_shows_while_another_selected_stroke_has_a_variable_width() 
         app.run("select.set", json!({"ids": [b]})).unwrap();
         app.run("stroke.set", json!({"profile": "lens"})).unwrap();
         if brushed {
-            app.run("brush.apply", json!({"ids": [a, b], "name": "3 pt. Round"})).unwrap();
+            app.run("brush.apply", json!({"ids": [a, b], "name": "Bristle Round"})).unwrap();
         }
         app.run("select.set", json!({"ids": [a, b]})).unwrap();
         assert_eq!(super::super::current_stroke(&app).and_then(|s| s.profile), None, "the shown stroke is uniform");
