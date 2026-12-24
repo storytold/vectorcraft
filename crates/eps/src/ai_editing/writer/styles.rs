@@ -447,7 +447,7 @@ impl Writer<'_> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (!self.version.holds(15) && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {

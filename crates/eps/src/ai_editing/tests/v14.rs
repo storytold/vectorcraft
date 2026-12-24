@@ -6,16 +6,21 @@ fn opts_14() -> AiEditingOptions {
     AiEditingOptions { version: AiVersion::V14, ..opts() }
 }
 
-/// `doc` written in version 14's form: the program with LF line ends, the document read back from
-/// the private data alone, and what was left out.
-fn written(doc: &Document) -> (String, Document, Vec<String>) {
-    let (p, warnings) = private_data(doc, &opts_14()).unwrap();
+/// `doc` written in the form of `version`: the program with LF line ends, the document read back
+/// from the private data alone, and what was left out.
+pub(super) fn written_as(doc: &Document, version: AiVersion) -> (String, Document, Vec<String>) {
+    let (p, warnings) = private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap();
     let program = String::from_utf8_lossy(&crate::decode_ai_private(p.data.as_slice()).unwrap()).replace("\r\n", "\n");
     (program, crate::ai_alone(&p.data).unwrap().0, warnings)
 }
 
+/// [`written_as`] version 14.
+fn written(doc: &Document) -> (String, Document, Vec<String>) {
+    written_as(doc, AiVersion::V14)
+}
+
 /// Does `nodes` hold an object that `is` names, groups' members included?
-fn any(nodes: &[Arc<Node>], is: &dyn Fn(&Node) -> bool) -> bool {
+pub(super) fn any(nodes: &[Arc<Node>], is: &dyn Fn(&Node) -> bool) -> bool {
     nodes.iter().any(|n| is(n) || n.children().is_some_and(|c| any(c, is)))
 }
 
@@ -50,10 +55,12 @@ fn artboards_are_crop_areas_and_read_back() {
     assert!(written(&doc).2.iter().any(|w| w == ARTBOARD_NAMES_14));
 }
 
-/// Artboards too far apart for the canvas are refused, version 14 having no large canvas, and so
-/// are more of them than it holds.
+/// Artboards too far apart for the canvas are refused, the older versions having no large canvas,
+/// and so are more of them than they hold. The error names the version asked for.
 #[test]
-fn artboards_version_14_cannot_hold_are_refused() {
+fn artboards_an_older_version_cannot_hold_are_refused() {
+    let refused = |doc: &Document, version| private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap_err();
+    let limit = |n: u32| format!("version {n} files hold at most 100 artboards, together within 16,381 pt by 16,381 pt");
     let mut many = Document::new(10.0, 10.0);
     while many.artboards.len() < 100 {
         let mut board = many.artboards[0].clone();
@@ -62,10 +69,11 @@ fn artboards_version_14_cannot_hold_are_refused() {
     }
     assert!(private_data(&many, &opts_14()).is_ok());
     many.artboards.push(many.artboards[0].clone());
-    assert_eq!(private_data(&many, &opts_14()).unwrap_err(), CANVAS_14);
+    assert_eq!(refused(&many, AiVersion::V14), limit(14));
     let doc = Document::new(20_000.0, 100.0);
     assert!(private_data(&doc, &opts()).is_ok());
-    assert_eq!(private_data(&doc, &opts_14()).unwrap_err(), CANVAS_14);
+    assert_eq!(refused(&doc, AiVersion::V14), limit(14));
+    assert_eq!(refused(&doc, AiVersion::V16), limit(16));
 }
 
 /// Type, symbols and blends stay live, written without the parts newer versions added.
@@ -106,7 +114,7 @@ fn linked_images_are_embedded() {
     let doc = images_doc();
     let (program, back, warnings) = written(&doc);
     assert!(!program.contains("%AI5_BeginPlace") && !program.contains("%AI17_"));
-    assert_eq!(warnings, [writer::LINKS_EMBEDDED_14]);
+    assert_eq!(warnings, [writer::LINKS_EMBEDDED_OLDER]);
     let want: Vec<String> =
         images_of(&doc).iter().map(|i| i.replace(r#"Some(("/Users/someone/Job (1)/art/pic.png", Some("art/pic.png")))"#, "None")).collect();
     assert_eq!(images_of(&back), want);

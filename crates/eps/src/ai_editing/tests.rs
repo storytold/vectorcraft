@@ -13,6 +13,7 @@ use vectorcraft_doc::{
 use super::*;
 
 mod v14;
+mod v15_v16;
 
 fn opts() -> AiEditingOptions {
     AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() }
