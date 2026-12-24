@@ -6,7 +6,8 @@
 //! I, set before its consonant, draws its `i`.
 
 use kurbo::{Rect, Shape};
-use vectorcraft_doc::{Document, NodeKind};
+use vectorcraft_color::BlendMode;
+use vectorcraft_doc::{Document, Knockout, NodeKind};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, MATRA_FAMILY, joining_alternates_font, matra_font};
@@ -285,27 +286,192 @@ fn a_sign_dashed_apart_from_its_letters_stays_type() {
     assert_eq!(runs, [[(KA.to_string(), false), (SIGN_I.to_string(), true), (KA.to_string(), false)]]);
 }
 
-/// Translucent glyphs the file fills one by one composite where they overlap, which one fill of
-/// their joined outlines does not do: each keeps a path of its own.
-#[test]
-fn outlined_translucent_glyphs_stay_apart() {
-    let bytes = page_with(|id| format!("/G gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), "/ExtGState << /G << /ca 0.5 >> >>", &[], None);
-    let report = open(&bytes);
-    assert_eq!(texts(&report.document), [""; 0]);
-    assert_eq!(outlines(&report.document), 3, "a path each");
+/// The knockout groups of `d`: the blend mode of each, whether it has a soft mask, and how many
+/// objects it holds.
+fn knockout_groups(d: &Document) -> Vec<(BlendMode, bool, usize)> {
+    let mut v = vec![];
+    d.walk(|n| {
+        if n.knockout == Knockout::On {
+            v.push((n.blend, n.extras().mask.is_some(), n.children().map_or(0, |c| c.len())));
+        }
+    });
+    v
 }
 
-/// Glyphs the file draws under a soft mask are not joined into one path: the mask would be applied
-/// once to the whole, where the file applies it to each glyph.
+/// How many pixels of `d` have less green than half-opaque red or blue on white leaves (128): two
+/// layers of it do, one doesn't.
+fn twice_covered(d: &Document) -> usize {
+    vectorcraft_testkit::raster::render_artboard(d).count(|p| p[1] < 110)
+}
+
+/// The glyphs of a text object are one element in text knockout, on unless the file turns it off
+/// (`TK` false): see-through ones do not composite where they overlap. Drawn alike they are one
+/// path, whether one operator shows them or several. With knockout off each is a path of its own.
 #[test]
-fn outlined_glyphs_under_a_soft_mask_stay_apart() {
+fn outlined_translucent_glyphs_composite_only_with_text_knockout_off() {
+    // The second Ka starts 12 pt back, over the first.
+    let several = |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs {} Tj [300 {}] TJ {} Tj", id(KA), id(KA), id(SIGN_I));
+    let one = |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs [{} 300 {}{}] TJ", id(KA), id(KA), id(SIGN_I));
+    for (tk, paths) in [("", 1), ("/TK true", 1), ("/TK false", 3)] {
+        let state = format!("/ExtGState << /G << /ca 0.5 {tk} >> >>");
+        for bytes in [page_with(several, &state, &[], None), page_with(one, &state, &[], None)] {
+            let d = open(&bytes).document;
+            assert_eq!(texts(&d), [""; 0], "{tk}");
+            assert_eq!(outlines(&d), paths, "{tk}");
+            assert_eq!(knockout_groups(&d), [], "{tk}: glyphs drawn alike need no group");
+            assert_eq!(twice_covered(&d) > 0, paths > 1, "{tk}: darker where they overlap");
+        }
+    }
+    // Opened as outlines, the file's text knockout counts too.
+    for (tk, paths) in [("", 1), ("/TK false", 3)] {
+        let bytes = page_with(several, &format!("/ExtGState << /G << /ca 0.5 {tk} >> >>"), &[], None);
+        let d = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document;
+        assert_eq!(outlines(&d), paths, "{tk}");
+    }
+}
+
+/// Opaque glyphs cover each other either way: `TK` false leaves them one path.
+#[test]
+fn outlined_opaque_glyphs_are_one_path_with_text_knockout_off() {
+    let bytes = page_with(|id| format!("/G gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), "/ExtGState << /G << /TK false >> >>", &[], None);
+    assert_eq!(outlines(&open(&bytes).document), 1);
+}
+
+/// `TK` false set between two paths counts for the text between them only, and `Q` ends it. Opaque
+/// text between them, which `TK` does not change, leaves it so.
+#[test]
+fn text_knockout_turned_off_ends_with_the_graphics_state() {
+    let text = |id: &dyn Fn(char) -> String| format!("{} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
+    let ops = |id: &dyn Fn(char) -> String| {
+        format!(
+            "ET BT /F1 40 Tf 200 100 Td {} Tj ET q /A gs BT /F1 40 Tf 20 100 Td {} ET Q 200 10 5 5 re f \
+             q /G gs BT /F1 40 Tf 20 40 Td {} ET Q 220 10 5 5 re f BT",
+            id(KA),
+            text(id),
+            text(id)
+        )
+    };
+    let bytes = page_with(ops, "/ExtGState << /A << /ca 0.5 /TK false >> /G << /ca 0.5 >> >>", &[], None);
+    assert_eq!(outlines(&open(&bytes).document), 3 + 1);
+}
+
+/// See-through text with text knockout on and off, with no path painted between, can't be told
+/// apart by glyph: all of it knocks out, with a warning.
+#[test]
+fn text_knockout_that_changes_between_two_paths_is_on_with_a_warning() {
+    let text = |id: &dyn Fn(char) -> String| format!("{} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
+    let ops = |id: &dyn Fn(char) -> String| format!("/A gs {} ET BT /F1 40 Tf 20 40 Td /G gs {}", text(id), text(id));
+    let warned = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("text knockout"));
+    for (tk, paths) in [("false", 1 + 1), ("true", 1 + 1)] {
+        let state = format!("/ExtGState << /A << /ca 0.5 /TK {tk} >> /G << /ca 0.5 /TK true >> >>");
+        let report = open(&page_with(ops, &state, &[], None));
+        assert_eq!(outlines(&report.document), paths, "{tk}");
+        assert_eq!(warned(&report), tk == "false", "{tk}: {:?}", report.warnings);
+    }
+}
+
+/// Overlapping see-through glyphs in two colors can't be one path: a knockout group of a path for
+/// each color shows only the later one where they overlap, and still does once exported.
+#[test]
+fn outlined_translucent_glyphs_in_two_colors_knock_each_other_out() {
+    let ops = |back: u32| {
+        move |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs {} Tj 0 0 1 rg [{back} {}] TJ {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I))
+    };
+    let state = "/ExtGState << /G << /ca 0.5 >> >>";
+    let d = open(&page_with(ops(300), state, &[], None)).document;
+    assert_eq!(texts(&d), [""; 0]);
+    assert_eq!(outlines(&d), 2, "a path for each color");
+    assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 2)]);
+    assert_eq!(twice_covered(&d), 0, "nothing shows through the later glyph");
+    let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    assert_eq!(twice_covered(&back), 0, "nor once exported");
+    // Apart, they need no group. With knockout off they show through each other.
+    let d = open(&page_with(ops(0), state, &[], None)).document;
+    assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![]));
+    let d = open(&page_with(ops(300), "/ExtGState << /G << /ca 0.5 /TK false >> >>", &[], None)).document;
+    assert_eq!((outlines(&d), knockout_groups(&d)), (4, vec![]));
+    assert!(twice_covered(&d) > 0);
+}
+
+/// In a knockout group of the file, half-opaque glyphs of a text object replace all of the art below
+/// them in that group, as any element of it does: the red doesn't show through them.
+#[test]
+fn outlined_glyphs_in_a_knockout_group_replace_the_art_below_them() {
+    let font = TestFont::matra();
+    FontDb::global().add_font(font.program.clone());
+    let id = |c| format!("<{:04X}>", font.glyph(c).0);
+    // The page's font, whose objects are the first of the page's extra ones ([`page_of`]).
+    let n = first_extra(1);
+    let form = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /G << /ca 0.5 >> >> /Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /MatratestSans-Regular /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >> >> >>",
+            n + 2,
+            n + 3
+        ),
+        &format!(
+            "1 0 0 rg 0 80 150 80 re f /G gs BT /F1 40 Tf 20 100 Td 0 1 0 rg {} Tj 0 0 1 rg [300 {}] TJ {} Tj {} Tj ET",
+            id(KA),
+            id(KA),
+            id(KA),
+            id(SIGN_I)
+        ),
+    );
+    let d = open(&page_with(|_| "ET /X0 Do BT".to_string(), &format!("/XObject << /X0 {} 0 R >>", n + 4), &[form], None)).document;
+    assert_eq!(outlines(&d), 2);
+    assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 2); 2], "the file's group, and the glyphs' in it");
+    let half_blue = vectorcraft_testkit::raster::render_artboard(&d).count(|p| p[0].abs_diff(128) < 5 && p[1].abs_diff(128) < 5 && p[2] > 250);
+    assert!(half_blue > 0, "half-opaque blue on white, not on red");
+}
+
+/// The knockout group of a text object counts as an object of the import, as its paths do. Without
+/// room for the group the paths stay.
+#[test]
+fn the_knockout_group_of_glyph_outlines_counts_as_an_object() {
+    let ops = |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs {} Tj 0 0 1 rg [300 {}] TJ {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I));
+    let bytes = page_with(ops, "/ExtGState << /G << /ca 0.5 >> >>", &[], None);
+    let within = |limit: usize| {
+        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() });
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        let d = r.unwrap().document;
+        (outlines(&d), knockout_groups(&d).len())
+    };
+    assert_eq!([within(3), within(2), within(1)], [(2, 1), (2, 0), (1, 0)]);
+}
+
+/// Glyphs under a soft mask are one element too, masked once. With text knockout off the mask is
+/// applied to each glyph.
+#[test]
+fn outlined_glyphs_under_a_soft_mask_are_masked_once() {
     // A luminosity mask (object `first_extra(1) + 4`) of mid gray over the page.
     let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 300 200 re f");
-    let mask = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
-    let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, &[group], None);
-    let report = open(&bytes);
-    assert_eq!(texts(&report.document), [""; 0]);
-    assert_eq!(outlines(&report.document), 3, "a path each");
+    for (tk, paths) in [("", 1), ("/TK false", 3)] {
+        let mask = format!("/ExtGState << /M << {tk} /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
+        let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, std::slice::from_ref(&group), None);
+        let report = open(&bytes);
+        assert_eq!(texts(&report.document), [""; 0], "{tk}");
+        assert_eq!(outlines(&report.document), paths, "{tk}");
+    }
+}
+
+/// The strokes of blended or masked glyphs replace the fills below them: the blend mode and the
+/// mask are applied once, to the group of both.
+#[test]
+fn outlined_glyphs_filled_and_stroked_take_a_blend_mode_or_mask_as_one() {
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.2 g 0 0 150 200 re f 0.9 g 150 0 150 200 re f",
+    );
+    let mask = format!("/SMask << /S /Luminosity /G {} 0 R >>", first_extra(1) + 4);
+    for (state, blend, masked) in [("/BM /Multiply", BlendMode::Multiply, false), (mask.as_str(), BlendMode::Normal, true)] {
+        let ops = |id: &dyn Fn(char) -> String| format!("/G gs 1 0 0 rg 0 0 1 RG 2 Tr 4 w [{}{}{}] TJ", id(KA), id(KA), id(SIGN_I));
+        let bytes = page_with(ops, &format!("/ExtGState << /G << {state} >> >>"), std::slice::from_ref(&group), None);
+        let d = open(&bytes).document;
+        assert_eq!(texts(&d), [""; 0], "{state}");
+        assert!(outlines(&d) > 1, "{state}: fills and strokes");
+        assert_eq!(knockout_groups(&d), [(blend, masked, outlines(&d))], "{state}");
+        assert_eq!(masked_outlines(&d), 0, "{state}");
+    }
 }
 
 /// What the glyph outlines of `d` draw: how many path elements, and the box round them all.
@@ -349,21 +515,26 @@ fn masked_outlines(d: &Document) -> usize {
     n
 }
 
-/// A mask that isn't constant (dark on the left, light on the right) is a mask of its own on each
-/// glyph, not one on a group of them: glyphs that overlap composite one by one, as the file draws
-/// them.
+/// A mask that isn't constant (dark on the left, light on the right) is one mask on the path of all
+/// the glyphs of a text object. With text knockout off (`TK` false) it is a mask of its own on each
+/// glyph: those that overlap composite one by one.
 #[test]
-fn outlined_glyphs_under_a_varying_soft_mask_are_masked_one_by_one() {
+fn outlined_glyphs_under_a_varying_soft_mask_are_masked_as_one() {
     let group = stream(
         "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>",
         "0.2 g 0 0 150 200 re f 0.9 g 150 0 150 200 re f",
     );
-    let mask = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
-    let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, &[group], None);
-    let report = open(&bytes);
-    assert_eq!(texts(&report.document), [""; 0]);
-    assert_eq!(outlines(&report.document), 3, "a path each");
-    assert_eq!(masked_outlines(&report.document), 3, "each path has its own mask");
+    for (tk, paths) in [("", 1), ("/TK false", 3)] {
+        let mask = format!("/ExtGState << /M << {tk} /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
+        let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, std::slice::from_ref(&group), None);
+        let report = open(&bytes);
+        assert_eq!(texts(&report.document), [""; 0], "{tk}");
+        assert_eq!(outlines(&report.document), paths, "{tk}");
+        assert_eq!(masked_outlines(&report.document), paths, "{tk}: each path has its own mask");
+        // Opened as outlines too.
+        let all = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+        assert_eq!((outlines(&all.document), masked_outlines(&all.document)), (paths, paths), "{tk}");
+    }
 }
 
 /// A vertical line (upright glyphs) with one glyph filled and stroked stays type: it doesn't come

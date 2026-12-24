@@ -211,7 +211,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: look.overprint_stroke,
-                glyph: glyph_run(o, m, drawn.clone(), opacity, scale, overprint),
+                glyph: glyph_run(o, m, drawn.clone(), opacity, scale, overprint, self.text_knockout(opacity)),
                 actual: true,
                 first: (0, 0),
             };

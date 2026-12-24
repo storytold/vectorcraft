@@ -466,6 +466,9 @@ pub(crate) struct Scan<'p> {
     /// How the text shown before each of [`Self::paints`] (since the one before it) overprints,
     /// and last the text after them all: one more entry than `paints`.
     pub texts: Vec<TextOverprint>,
+    /// The text knockout of the text before each of [`Self::paints`], counted as [`Self::texts`] is.
+    /// Told only where some of that text shows what is below it.
+    text_knockout: Changes<TextKnockout>,
     /// Something on the page overprints (when nothing does, the overprint flags in `paints` and
     /// `texts` aren't read).
     pub overprints: bool,
@@ -651,6 +654,11 @@ fn nested_image_note(mixed: bool, other: bool) -> Option<&'static str> {
 }
 
 impl Scan<'_> {
+    /// The text knockout of the see-through, blended or masked text before the `k`-th path.
+    pub fn text_knockout(&self, k: usize) -> TextKnockout {
+        self.text_knockout.at(k)
+    }
+
     /// The colorant names of the ink the walk found `at` painted in: a path's, or the fills' (the
     /// `stroke`s') of the text before a path. `pattern`: the interpreter paints with a pattern,
     /// whose shading's ink it is (text painted with one isn't followed); else the color space's.
@@ -754,6 +762,18 @@ pub(crate) enum TextOverprint {
     Mixed,
 }
 
+/// The text knockout (`TK` in an `ExtGState`) of the text shown between two painted paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum TextKnockout {
+    /// The glyphs of a text object replace each other where they overlap.
+    #[default]
+    On,
+    /// They composite one by one.
+    Off,
+    /// Some of the text has it on and some off, which can't be told apart by glyph.
+    Mixed,
+}
+
 /// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
 /// fill and stroke inks, and transfer functions for images.
 #[derive(Clone, Default)]
@@ -762,6 +782,12 @@ struct State<'p> {
     fill: bool,
     /// Overprint mode 1 (nonzero overprint).
     nonzero: bool,
+    /// `TK`: on or off.
+    text_knockout: TextKnockout,
+    /// Fills, and strokes, are see-through (`ca` and `CA` below 1).
+    see_through: [bool; 2],
+    /// A blend mode other than Normal is set.
+    blended: bool,
     /// The inks of fills and of strokes.
     inks: [Inks; 2],
     transfer: bool,
@@ -772,6 +798,52 @@ struct State<'p> {
     /// The current transformation matrix.
     ctm: Affine,
     images: ImageState<'p>,
+}
+
+/// Does the blend mode that the graphics state `d` sets blend: `BM`, a name or an array of them whose
+/// first known one counts? As in the interpreter, one it doesn't know is Normal.
+fn blends(d: &Dict<'_>) -> bool {
+    let known = |name: &Name<'_>| {
+        let blend: [&[u8]; 15] = [
+            b"Multiply",
+            b"Screen",
+            b"Overlay",
+            b"Darken",
+            b"Lighten",
+            b"ColorDodge",
+            b"ColorBurn",
+            b"HardLight",
+            b"SoftLight",
+            b"Difference",
+            b"Exclusion",
+            b"Hue",
+            b"Saturation",
+            b"Color",
+            b"Luminosity",
+        ];
+        if name.as_ref() == b"Normal" { Some(false) } else { blend.contains(&name.as_ref()).then_some(true) }
+    };
+    match d.get::<Name<'_>>(b"BM") {
+        Some(name) => known(&name),
+        None => d.get::<Array<'_>>(b"BM").and_then(|names| names.iter::<Name<'_>>().find_map(|name| known(&name))),
+    }
+    .unwrap_or(false)
+}
+
+impl State<'_> {
+    /// Does text shown now paint so that what is below it shows: see-through, blended or masked?
+    fn text_composites(&self) -> bool {
+        // What the text rendering mode paints, whether or not it clips too. As in the interpreter,
+        // one it doesn't know fills.
+        let (fills, strokes) = match self.images.text_mode {
+            3 | 7 => (false, false),
+            1 | 5 => (false, true),
+            2 | 6 => (true, true),
+            _ => (true, false),
+        };
+        let [fill, stroke] = self.see_through;
+        (fills || strokes) && (self.blended || self.images.mask.is_some() || (fills && fill) || (strokes && stroke))
+    }
 }
 
 /// Which layer a frame's group can go to, as the reopen check follows the builder's first claim.
@@ -1079,6 +1151,9 @@ pub(crate) struct Walker<'w, 'p> {
     transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
     text: TextOverprint,
+    /// The text knockout of the text since the last painted path that shows what is below it
+    /// (`None`: there is none).
+    text_knockout: Option<TextKnockout>,
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
     text_inks: [RunInk; 2],
     /// The index in [`Scan::inks`] of each list of colorant names.
@@ -1559,8 +1634,17 @@ impl<'p> Walker<'_, 'p> {
         let k = self.out.paints.len();
         self.out.paints.push(on);
         self.out.texts.push(std::mem::take(&mut self.text));
+        self.end_text_run(k);
         self.inks_cut |= !self.out.paint_inks.set(k, s.inks[usize::from(stroke)]);
         self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink));
+    }
+
+    /// Keep the text knockout of the text before the `k`-th path ([`Scan::text_knockout`]). Past
+    /// [`MAX_INK_CHANGES`] changes the last one kept stands.
+    fn end_text_run(&mut self, k: usize) {
+        if let Some(knockout) = self.text_knockout.take() {
+            self.out.text_knockout.set(k, knockout);
+        }
     }
 
     /// The interpreter shows text.
@@ -1584,6 +1668,11 @@ impl<'p> Walker<'_, 'p> {
         self.overprinting(s.fill || s.stroke);
         let now = TextOverprint::All { fill: s.fill, stroke: s.stroke };
         self.text = if self.text == TextOverprint::None || self.text == now { now } else { TextOverprint::Mixed };
+        // Only text that shows what is below it can composite with itself.
+        if s.text_composites() {
+            let now = s.text_knockout;
+            self.text_knockout = Some(if self.text_knockout.is_none_or(|k| k == now) { now } else { TextKnockout::Mixed });
+        }
         // Text painted with a pattern isn't followed, so only the color spaces' inks count.
         for (run, inks) in self.text_inks.iter_mut().zip(s.inks) {
             *run = run.and(inks.space);
@@ -2177,6 +2266,11 @@ impl<'p> Walker<'_, 'p> {
             && let Some(state) = self.states.last_mut()
         {
             state.images.mask = mask;
+            // A transparency group composites with the opacity and blend mode, and its own art
+            // starts without them.
+            if dict.get::<Dict<'_>>(b"Group").is_some() {
+                (state.see_through, state.blended) = ([false; 2], false);
+            }
         }
         let mut has_path = false;
         let mut shape = PathShape::default();
@@ -2397,6 +2491,15 @@ impl<'p> Walker<'_, 'p> {
                         // Without `/op`, `/OP` sets both.
                         s.fill = d.get::<bool>(b"op").or(stroke).unwrap_or(s.fill);
                         s.nonzero = d.get::<u8>(b"OPM").map_or(s.nonzero, |m| m != 0);
+                        if let Some(on) = d.get::<bool>(b"TK") {
+                            s.text_knockout = if on { TextKnockout::On } else { TextKnockout::Off };
+                        }
+                        for (see_through, key) in s.see_through.iter_mut().zip([b"ca", b"CA"]) {
+                            *see_through = d.get::<f32>(key).map_or(*see_through, |alpha| alpha < 0.999);
+                        }
+                        if d.contains_key(b"BM") {
+                            s.blended = blends(&d);
+                        }
                         s.variable_storage |= d.get::<Object<'_>>(b"D").is_some();
                         if let Some(transfer) = d.get::<Object<'_>>(b"TR2").or_else(|| d.get::<Object<'_>>(b"TR")) {
                             s.transfer = !matches!(transfer, Object::Name(_));
@@ -2871,6 +2974,7 @@ pub(crate) fn walk_page<'w, 'p>(
         transfer_seen: false,
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
+        text_knockout: None,
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,
@@ -2882,6 +2986,7 @@ pub(crate) fn walk_page<'w, 'p>(
         w.out.inks.clear();
     }
     w.out.texts.push(w.text);
+    w.end_text_run(w.out.paints.len());
     w
 }
 

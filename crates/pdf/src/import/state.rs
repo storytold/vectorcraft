@@ -4,7 +4,7 @@ use super::{
     LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
-use crate::import_scan::ImageScope;
+use crate::import_scan::{ImageScope, TextKnockout};
 use vectorcraft_doc::MAX_COORD;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
@@ -62,6 +62,55 @@ pub(super) struct GlyphRun {
     pub(super) stroke: Option<StrokeProps>,
     pub(super) scale: f64,
     pub(super) overprint: bool,
+    pub(super) knockout: TextKnockout,
+}
+
+impl GlyphRun {
+    /// Is `g` drawn alike, down to its stroke, so that one path can hold both?
+    pub(super) fn draws_as(&self, g: &Self) -> bool {
+        self.paint == g.paint
+            && self.opacity == g.opacity
+            && self.overprint == g.overprint
+            && same_stroke(self.stroke.as_ref(), g.stroke.as_ref())
+            && (self.scale - g.scale).abs() < 1e-9
+    }
+
+    /// A box round all it paints: a stroke's sharpest join and square cap included.
+    fn reach(&self) -> Rect {
+        let stroke = self.stroke.as_ref().map_or(0.0, |p| {
+            let join = if p.line_join == kurbo::Join::Miter { f64::from(p.miter_limit) } else { 1.0 };
+            line_width(p, self.scale) / 2.0 * join.max(std::f64::consts::SQRT_2)
+        });
+        kurbo::Shape::bounding_box(&self.path).inflate(stroke, stroke)
+    }
+}
+
+/// `glyphs` with those next to each other that are drawn alike in one path. When what is below them
+/// shows (`composites`), glyphs whose contours turn opposite ways (two fonts) don't share a path: it
+/// would have a hole where they overlap.
+pub(super) fn join_alike(glyphs: Vec<GlyphRun>, composites: bool) -> Vec<GlyphRun> {
+    let mut runs: Vec<GlyphRun> = vec![];
+    let mut turns = false;
+    for g in glyphs {
+        let before = std::mem::replace(&mut turns, kurbo::Shape::area(&g.path) > 0.0);
+        match runs.last_mut() {
+            Some(r) if r.draws_as(&g) && (before == turns || !composites) => r.path.extend(g.path.iter()),
+            _ => runs.push(g),
+        }
+    }
+    runs
+}
+
+/// Can the ink of one of `runs` lie over that of one before it? Each is compared to the box round
+/// all those before it, so runs further apart than their boxes are told and work stays linear.
+pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
+    let mut before: Option<Rect> = None;
+    runs.iter().any(|r| {
+        let b = r.reach();
+        let over = before.is_some_and(|a| a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1);
+        before = Some(before.map_or(b, |a| a.union(b)));
+        over
+    })
 }
 
 /// A stroke over a glyph filled before it (fill and stroke rendering), held with the stroke pass
@@ -482,6 +531,29 @@ pub(super) fn resize_alpha(a: &LumaData, w: u32, h: u32) -> Vec<u8> {
     match image::GrayImage::from_raw(a.width, a.height, a.data.clone()) {
         Some(g) => image::imageops::resize(&g, w, h, image::imageops::FilterType::Triangle).into_raw(),
         None => vec![255; (w * h) as usize],
+    }
+}
+
+#[cfg(test)]
+mod glyph_run_tests {
+    use super::*;
+
+    /// Two glyphs drawn alike whose contours turn opposite ways would cancel out where they overlap
+    /// in one path: see-through ones stay two. Those that turn the same way are one.
+    #[test]
+    fn see_through_glyphs_that_turn_opposite_ways_do_not_share_a_path() {
+        let glyph = |x: f64, reversed: bool| {
+            let r = Rect::new(x, 0.0, x + 10.0, 10.0);
+            let path = kurbo::Shape::to_path(&r, 0.1);
+            let path = if reversed { path.reverse_subpaths() } else { path };
+            GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke: None, scale: 1.0, overprint: false, knockout: TextKnockout::On }
+        };
+        let runs = |reversed: bool, composites: bool| join_alike(vec![glyph(0.0, false), glyph(5.0, reversed)], composites);
+        assert_eq!(runs(false, true).len(), 1);
+        assert_eq!(runs(true, true).len(), 2);
+        assert_eq!(runs(true, false).len(), 1);
+        assert!(may_overlap(&runs(true, true)));
+        assert!(!may_overlap(&[glyph(0.0, false), glyph(10.0, false)]), "side by side");
     }
 }
 

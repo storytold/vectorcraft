@@ -4,7 +4,7 @@ use craft_image_codecs::ChannelLayout;
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
-    same_stroke, samples_png, stroke_layer, stroke_outline,
+    samples_png, stroke_layer, stroke_outline,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
@@ -361,22 +361,17 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 // A line kept as outlines leaves them open: this glyph joins them.
                 self.end_text();
-                let mut bp = o.outline();
-                bp.apply_affine(transform * glyph_transform);
+                let mut path = o.outline();
+                path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                let same = self.glyphs.as_ref().is_some_and(|r| {
-                    r.paint == paint
-                        && r.opacity == opacity
-                        && r.overprint == overprint
-                        && same_stroke(r.stroke.as_ref(), stroke.as_ref())
-                        && (r.scale - scale).abs() < 1e-9
-                });
-                if !same {
+                let g = GlyphRun { path, paint, opacity, stroke, scale, overprint, knockout: self.text_knockout(opacity) };
+                if self.composites_apart(g.knockout) {
+                    self.push_apart(g);
+                } else if let Some(r) = self.glyphs.as_mut().filter(|r| r.draws_as(&g)) {
+                    r.path.extend(g.path.iter());
+                } else {
                     self.flush_glyphs();
-                    self.glyphs = Some(GlyphRun { path: BezPath::new(), paint, opacity, stroke, scale, overprint });
-                }
-                if let Some(r) = &mut self.glyphs {
-                    r.path.extend(bp.iter());
+                    self.glyphs = Some(g);
                 }
                 self.warn(OUTLINED_TEXT_NOTE);
             }
