@@ -127,6 +127,8 @@ pub(super) struct Contents<'a> {
     pub(super) lang: crate::i18n::Lang,
     /// Whether preview jobs run inline.
     pub(super) manual_preview: bool,
+    /// Whether an outline report or a spacing proof starts to scroll into view in this frame.
+    pub(super) revealed: bool,
     /// The actions requested in this frame.
     pub(super) asked: Asked,
 }
@@ -174,7 +176,7 @@ impl Contents<'_> {
             let shown = scroll.show(ui, |ui| {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
                 parts.content = self.tab(ui);
-                parts.footer = self.region(ui, "footer", Self::footer);
+                parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, true));
                 reveal_focused(ui, &mut self.s.reveal);
             });
             Scrolled { content: shown.content_size, inner: shown.inner_rect }
@@ -188,7 +190,7 @@ impl Contents<'_> {
                 parts.content = self.tab(ui);
                 reveal_focused(ui, &mut self.s.reveal);
             });
-            parts.footer = self.region(ui, "footer", Self::footer);
+            parts.footer = self.region(ui, "footer", |contents, ui| contents.footer(ui, false));
             let last = self.s.parts;
             parts.grew = last.pinned && parts.header + parts.content + parts.footer > last.header + last.content + last.footer + 1.;
             Scrolled { content: shown.content_size, inner: shown.inner_rect }
@@ -197,8 +199,9 @@ impl Contents<'_> {
             self.s.parts = parts;
             ui.ctx().request_repaint();
         } else if parts.pinned {
-            // The header kept its place with a new error in it, so the error needs no scroll.
+            // The header and the footer kept their places with a new message in them, so it needs no scroll.
             self.state.scroll_to_font_import_error = false;
+            self.s.show_message = None;
         }
         scrolled
     }
@@ -225,7 +228,7 @@ impl Contents<'_> {
         Text::new(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font.")).show(ui);
         self.import(ui);
         self.panel_error(ui, true);
-        self.messages(ui);
+        self.messages(ui, true);
     }
 
     /// The part above the settings: an import or export error, the sample with its preview, and the tabs.
@@ -256,10 +259,18 @@ impl Contents<'_> {
         let Some(error) = &self.state.font_import_error else { return };
         let response = show_error_text(ui, panel_error_text(self.lang, self.state.font_import_error_export, error));
         if scroll_to_error {
-            self.s.reveal = None;
-            // An error taller than the view shows its start.
-            let align = (response.rect.height() > ui.clip_rect().height()).then_some(egui::Align::Min);
-            response.scroll_to_me(align);
+            self.scroll_to_message(ui, response.rect);
+        }
+    }
+
+    /// Scrolls the start of the message at `rect` to the top of the view, in place of the focused control. A view that
+    /// shows the message and is not scrolling away from it stays. The view can still be scrolling to that control: egui
+    /// ends a scroll without an alignment short of its target by the last step of the scroll in progress, and an aligned
+    /// one at the exact place.
+    fn scroll_to_message(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let scrolling = self.s.reveal.take().is_some() || self.revealed;
+        if scrolling || !ui.clip_rect().contains_rect(rect) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Min));
         }
     }
 
@@ -509,7 +520,7 @@ impl Contents<'_> {
                 match s.set_custom_metrics(&st.doc) {
                     Ok(()) => changed = true,
                     Err(error) => {
-                        s.error = error;
+                        s.fail(error);
                         s.outline_error = None;
                     }
                 }
@@ -788,6 +799,11 @@ impl Contents<'_> {
                     self.asked.jump = self.asked.jump.or(jump);
                 });
                 if reveal == Some(Results::OutlineReport) {
+                    self.revealed = true;
+                    if !audit_passed(audit) {
+                        // The report names the glyphs to fix, so it stays in view instead of the font's error.
+                        s.show_message = None;
+                    }
                     shown.response.scroll_to_me(Some(egui::Align::Min));
                 }
             }
@@ -800,6 +816,7 @@ impl Contents<'_> {
                     }
                 });
                 if reveal == Some(Results::SpacingProof) {
+                    self.revealed = true;
                     shown.response.scroll_to_me(Some(egui::Align::Min));
                 }
             }
@@ -807,10 +824,10 @@ impl Contents<'_> {
     }
 
     /// The part below the settings: what the last action did, and the buttons that save, check and export.
-    fn footer(&mut self, ui: &mut egui::Ui) {
+    fn footer(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
-        self.messages(ui);
+        self.messages(ui, scrolls);
         let s = &mut *self.s;
         let action = &mut self.asked.action;
         let format = s.export_format.unwrap_or(EXPORTS[0]);
@@ -847,19 +864,28 @@ impl Contents<'_> {
         }
     }
 
-    /// What the last check, export or suggestion did, and what went wrong.
-    fn messages(&self, ui: &mut egui::Ui) {
+    /// What the last check, export or suggestion did, and what went wrong. Where the messages scroll with the other
+    /// parts (`scrolls`), a new error, size notice, suggestion or warning scrolls into view.
+    fn messages(&mut self, ui: &mut egui::Ui, scrolls: bool) {
         let lang = self.lang;
         let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let painted = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        let new = if painted && scrolls { self.s.show_message.take() } else { None };
         let s = &*self.s;
         let notice = |ui: &mut egui::Ui, tone: Tone, message: String| {
-            Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui).response.rect
+        };
+        let mut shown = egui::Rect::NOTHING;
+        let mut found = |message: Message, rect: egui::Rect| {
+            if new == Some(message) {
+                shown |= rect;
+            }
         };
         if let Some(format) = s.checked_format {
             notice(ui, Tone::Good, format!("{format} {}", tr("export is ready.")));
         }
         if let Some(message) = s.specimen_sizes.as_deref().and_then(|sizes| specimen_size_notice(lang, sizes)) {
-            notice(ui, Tone::Good, message);
+            found(Message::SpecimenSizes, notice(ui, Tone::Good, message));
         }
         if !s.mapped.is_empty() {
             Text::new(s.mapped.clone()).show(ui);
@@ -874,20 +900,23 @@ impl Contents<'_> {
             };
             let message =
                 if missing.is_empty() { status.to_string() } else { format!("{status} {} {missing}", tr("The editor skipped unmapped characters.")) };
-            notice(ui, Tone::Good, message);
+            found(Message::Suggestion, notice(ui, Tone::Good, message));
         }
         if let Some(board) = self.active_board.filter(|board| Some(board.id) == s.opened_glyph) {
             notice(ui, Tone::Good, format!("{} {}", tr("Active glyph artboard"), board.name));
         }
         if !s.error.is_empty() {
-            show_error(ui, lang, &s.error);
+            found(Message::Error, show_error(ui, lang, &s.error).rect);
         }
         if let Some(error) = &s.outline_error {
-            show_error(ui, lang, error);
+            found(Message::Error, show_error(ui, lang, error).rect);
         }
         if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
             let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
-            notice(ui, Tone::Warn, warnings.join(" "));
+            found(Message::Warnings, notice(ui, Tone::Warn, warnings.join(" ")));
+        }
+        if shown.is_positive() {
+            self.scroll_to_message(ui, shown);
         }
     }
 }
@@ -1058,6 +1087,120 @@ mod tests {
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         settle(&mut panel);
         assert!(in_sight(&panel, "Enter 1 to 256 characters to import."));
+    }
+
+    /// Where all parts scroll together, the errors above the settings and the errors below them scroll into view on
+    /// every tab, also from the other end of the window.
+    #[test]
+    fn a_new_error_scrolls_into_view_on_every_tab_of_a_short_window() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        let settle = |panel: &mut Panel| {
+            for _ in 0..5 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        let (above, below) = ("Enter 1 to 256 characters to import.", "Use an integer margin from 0 to 500.");
+        for (tab, name) in TABS {
+            panel.app().ui.font_studio_view.tab = tab;
+            set_import_error(&mut panel.app(), Some(above.into()));
+            settle(&mut panel);
+            assert!(in_sight(&panel, above) && !in_sight(&panel, below), "{name}: the import error is in sight");
+            {
+                let mut app = panel.app();
+                clear_panel_error(&mut app);
+                let mut studio = app.ui.font_studio.take().unwrap();
+                studio.margin = 501;
+                studio.perform_action(&mut app, "check");
+                studio.margin = 50;
+                app.ui.font_studio = Some(studio);
+            }
+            settle(&mut panel);
+            assert!(in_sight(&panel, below) && !in_sight(&panel, "Sample"), "{name}: the check's error is in sight");
+        }
+    }
+
+    /// Where all parts scroll together, Check shows the start of an outline report that names glyphs to fix, also when
+    /// the font does not build.
+    #[test]
+    fn a_failed_check_shows_its_outline_report_in_a_short_window() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        let error = "Use an integer margin from 0 to 500.";
+        {
+            let mut app = panel.app();
+            let mut studio = app.ui.font_studio.take().unwrap();
+            studio.perform_action(&mut app, "check");
+            let (_, audit) = studio.audit.as_mut().unwrap();
+            audit.issues = ('A'..='Z')
+                .map(|character| vectorcraft_engine::font_export::OutlineIssue {
+                    character,
+                    index: 0,
+                    message: "The outline extends outside its artboard.".into(),
+                    detail: String::new(),
+                })
+                .collect();
+            studio.fail(error.into());
+            app.ui.font_studio = Some(studio);
+        }
+        for _ in 0..5 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(in_sight(&panel, "Glyphs with outline issues 26. Outline issues 26.") && !in_sight(&panel, error));
+    }
+
+    /// A new message that is already in sight leaves the view where the user scrolled it.
+    #[test]
+    fn a_message_in_sight_does_not_move_the_view() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        let error = "Use an integer margin from 0 to 500.";
+        let fail = |panel: &mut Panel| {
+            panel.app().ui.font_studio.as_mut().unwrap().fail(error.into());
+            for _ in 0..5 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        fail(&mut panel);
+        assert!(in_sight(&panel, error));
+        let scrolled = panel.rect(error);
+        panel.scroll_at(dialog(&panel).center(), 20.);
+        for _ in 0..5 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        let moved = panel.rect(error);
+        assert!(in_sight(&panel, error) && moved.top() > scrolled.top(), "the error is lower in the view: {scrolled:?}, {moved:?}");
+        fail(&mut panel);
+        assert_eq!(panel.rect(error), moved);
+    }
+
+    /// A warning of an export that ends while another drawing is active scrolls into view once its drawing is back.
+    #[test]
+    fn an_export_warning_scrolls_into_view_when_its_drawing_is_back() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        let settle = |panel: &mut Panel| {
+            for _ in 0..5 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        };
+        settle(&mut panel);
+        assert!(in_sight(&panel, "Sample"), "the window shows its start");
+        let warning = "UFOZ omits Windows ascent above 65,535 font units.";
+        let uid = panel.app().session.active().map(|st| st.uid);
+        panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        settle(&mut panel);
+        show_export_warnings(&mut panel.app(), uid, [warning]);
+        settle(&mut panel);
+        assert!(!in_sight(&panel, warning), "the other drawing does not show the warning");
+        assert!(panel.app().session.set_active(0));
+        settle(&mut panel);
+        assert!(in_sight(&panel, warning));
     }
 
     /// An export error that makes the header too tall to stay in place scrolls into view, although all parts were
