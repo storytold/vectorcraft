@@ -331,8 +331,8 @@ pub(crate) enum Obj {
         stream: Rc<RefCell<Stream>>,
         exec: bool,
     },
-    /// A `save` level (the graphics state depth it restores to).
-    Save(usize),
+    /// A `save`: which of those not restored yet it is, shared by its copies.
+    Save(Rc<usize>),
     /// A graphics state object (`gstate`, `currentgstate`).
     GState(Rc<GState>),
 }

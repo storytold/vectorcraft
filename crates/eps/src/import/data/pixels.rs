@@ -16,6 +16,8 @@ pub(super) struct Spec {
     pub(super) mask_color: Option<Vec<u32>>,
     /// An image mask: whether its 1 bits paint.
     pub(super) stencil: Option<bool>,
+    /// `Interpolate`, when the image has it: whether it is smoothed where it is enlarged.
+    pub(super) interpolate: Option<bool>,
 }
 
 impl Spec {
@@ -88,7 +90,19 @@ pub(super) struct Pixels {
     pub(super) inks: Option<Vec<u8>>,
     /// An image mask's solid paint, which colorizes its gray pixels.
     pub(super) colorize: Option<vectorcraft_color::Paint>,
+    /// User space → these pixels.
     pub(super) matrix: Affine,
+    /// The image's own samples → these pixels: a reduction when it was read at a lower resolution.
+    pub(super) reduced: Affine,
+    /// The same for the samples of what makes pixels transparent: an ImageType 3 mask has its own.
+    pub(super) mask_reduced: Affine,
+    /// The mask of an ImageType 3 that is finer than its image, over the same area: an alpha byte a
+    /// pixel, and its width and height. The image's pixels are all opaque then.
+    pub(super) fine_mask: Option<(Vec<u8>, u32, u32)>,
+    /// `Interpolate` of the image ([`Spec::interpolate`]).
+    pub(super) interpolate: Option<bool>,
+    /// `Interpolate` of what makes pixels transparent: the mask of an ImageType 3, else the image.
+    pub(super) mask_interpolate: Option<bool>,
 }
 
 pub(super) fn source(o: &Obj) -> Res<Source> {

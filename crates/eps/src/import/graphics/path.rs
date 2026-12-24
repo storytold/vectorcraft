@@ -1,4 +1,4 @@
-use super::state::{ccw_turn, turn};
+use super::state::{GState, ccw_turn, turn};
 use super::{
     Affine, BezPath, Dash, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Obj, Op, PathEl, Point, PsError, Rect, Res, Shape,
     StrokeLayer, Vec2, deep_clips, ps_err,
@@ -35,13 +35,55 @@ impl Interp<'_> {
         self.spend_bytes(paint)?;
         self.g.live = super::Live::new(paint);
         self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
-        self.saved.push(self.g.clone());
+        self.saved.push(GState { save: None, ..self.g.clone() });
         Ok(())
     }
 
     pub fn grestore(&mut self) {
         if let Some(g) = self.saved.pop() {
             self.g = g;
+        }
+    }
+
+    /// `grestore`: back to the graphics state last saved, which stays saved when an open `save`
+    /// saved it: only `restore` takes that one away (PLRM 3rd ed., `grestore` in chapter 8).
+    pub(super) fn grestore_to_save(&mut self) -> Res {
+        match self.saved.last() {
+            Some(g) if self.saved_by_open_save(g) => self.back_to(self.saved.len() - 1),
+            _ => {
+                self.grestore();
+                Ok(())
+            }
+        }
+    }
+
+    /// `grestoreall`: back to the graphics state the innermost open `save` saved, which stays saved,
+    /// or without one to the first one saved.
+    pub(super) fn grestore_all(&mut self) -> Res {
+        if let Some(i) = self.saved.iter().rposition(|g| self.saved_by_open_save(g)) {
+            return self.back_to(i);
+        }
+        self.saved.truncate(1);
+        self.grestore();
+        Ok(())
+    }
+
+    /// Back to the `i`th graphics state saved, which stays saved.
+    fn back_to(&mut self, i: usize) -> Res {
+        self.saved.truncate(i + 1);
+        let Some(g) = self.saved.last().cloned() else { return Ok(()) };
+        self.spend_elements(g.path.elements().len())?;
+        self.g = g;
+        Ok(())
+    }
+
+    /// End the `gsave` an operator made for a procedure it ran, with what the procedure left saved
+    /// (`depth`: how many graphics states were saved after it). A procedure that restored too many
+    /// has ended it already.
+    pub(in super::super) fn end_gsave(&mut self, depth: usize) {
+        self.saved.truncate(depth);
+        if self.saved.len() == depth {
+            self.grestore();
         }
     }
 
@@ -371,8 +413,7 @@ impl Interp<'_> {
                 _ => self.fill_path(bp, if op == Op::UEoFill { FillRule::EvenOdd } else { FillRule::NonZero }),
             }
         });
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r
     }
 
@@ -408,8 +449,7 @@ impl Interp<'_> {
         }
         self.push(Obj::Dict(d))?;
         let r = self.call(paint);
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r
     }
 

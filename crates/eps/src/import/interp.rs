@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use craft_geom::Affine;
 
@@ -129,15 +129,25 @@ pub(crate) struct Interp<'a> {
     pub fonts: DictRef,
     /// Resources by category (`defineresource`).
     resources: DictRef,
-    depth: u32,
+    pub(super) depth: u32,
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// The most bytes counted at one time since the innermost pattern's cell being drawn started.
+    pub(super) peak: usize,
+    /// The program is drawing something it can do without, which may take it to half of its memory
+    /// and operations at most (see [`Self::limits`]).
+    pub(super) sparing: bool,
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
+    /// How many `save`s the program made so far.
+    saves_made: u64,
+    /// How many of them, from the oldest on, `restore` refuses: those made before the art the
+    /// program is drawing that it can do without.
+    pub(super) kept_saves: usize,
     /// What dictionary entries were before they changed since the oldest `save` (dictionary,
     /// key, old value): `restore` puts them back, as restoring local VM does (PLRM 3rd ed.,
     /// §3.7.3 "Save and Restore": composite objects get the values they had at the `save`).
@@ -180,6 +190,10 @@ pub(crate) struct Interp<'a> {
     /// The program is in the legacy Illustrator format: its group operators `u` … `U` (at the top
     /// level, whatever its prolog defines them as) are groups (see the module docs of `import`).
     pub illustrator: bool,
+    /// One of VectorCraft's own writers wrote the program. It writes `Interpolate false` for the
+    /// document's pixelated images and nothing for the others, so an image without the entry is
+    /// smoothed, as it was in the document.
+    pub own_writer: bool,
     /// Procedures that are read-only: those `bind` went into inside another procedure, and those
     /// given to `readonly`, `executeonly` or `noaccess`. `bind` leaves them alone (PLRM 3rd ed.,
     /// `bind` in chapter 8), so a procedure bound when it was defined keeps the names it didn't
@@ -201,11 +215,13 @@ pub(crate) type Type42Cache = Vec<(Shared<Obj>, Option<Rc<super::type42::Font>>)
 /// Most procedure names a [`Fault`] keeps.
 const FAULT_PROCS: usize = 3;
 
-/// Where a `save` was made: the graphics states saved and the journal's length then.
-#[derive(Clone, Copy, Debug)]
+/// Where a `save` was made: its number ([`GState::save`]) and the journal's length then.
+#[derive(Clone, Debug)]
 struct SaveMark {
-    gstates: usize,
+    number: u64,
     journal: usize,
+    /// What its [`Obj::Save`] objects share: gone when the program holds none of them.
+    object: Weak<usize>,
 }
 
 fn new_dict() -> DictRef {
@@ -306,8 +322,12 @@ impl<'a> Interp<'a> {
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
+            peak: 0,
+            sparing: false,
             seed: 1,
             saves: vec![],
+            saves_made: 0,
+            kept_saves: 0,
             journal: vec![],
             fault: None,
             glyph_width: None,
@@ -325,6 +345,7 @@ impl<'a> Interp<'a> {
             saved: vec![],
             out,
             illustrator: false,
+            own_writer: false,
             readonly: HashSet::new(),
         }
     }
@@ -481,12 +502,15 @@ impl<'a> Interp<'a> {
         self.dicts.iter().rev().find_map(|d| d.borrow().get(key).cloned())
     }
 
-    /// Count `bytes` the program makes against [`MAX_MEMORY`].
+    /// Count `bytes` the program makes against [`MAX_MEMORY`]. Bytes refused are not counted: the
+    /// program doesn't get them, and it may go on.
     pub fn alloc(&mut self, bytes: usize) -> Res {
-        self.allocated = self.allocated.saturating_add(bytes);
-        if self.allocated > MAX_MEMORY {
+        let after = self.allocated.saturating_add(bytes);
+        if after > self.limits().0 {
             return Err(PsError::Limit("the program uses too much memory"));
         }
+        self.allocated = after;
+        self.peak = self.peak.max(after);
         Ok(())
     }
 
@@ -494,6 +518,47 @@ impl<'a> Interp<'a> {
     /// freed before it returned. Never for what the program's own procedures allocated.
     pub(crate) fn unalloc(&mut self, bytes: usize) {
         self.allocated = self.allocated.saturating_sub(bytes);
+    }
+
+    /// How many `save`s are not restored yet.
+    pub(super) fn open_saves(&self) -> usize {
+        self.saves.len()
+    }
+
+    /// Did a `save` that isn't restored yet save graphics state `g`?
+    pub(super) fn saved_by_open_save(&self, g: &GState) -> bool {
+        // The numbers rise from the oldest `save` on.
+        g.save.is_some_and(|number| self.saves.binary_search_by_key(&number, |mark| mark.number).is_ok())
+    }
+
+    /// Put the dictionaries back as they were at the `i`th `save` not restored yet, newest change
+    /// undone first, and forget it and those after it. Gives its number; `None` when there is no
+    /// such `save`.
+    pub(super) fn undo_saves(&mut self, i: usize) -> Option<u64> {
+        let mark = self.saves.get(i).cloned()?;
+        self.saves.truncate(i);
+        for (d, k, old) in self.journal.drain(mark.journal..).rev() {
+            let mut d = d.borrow_mut();
+            match old {
+                Some(v) => d.insert(k, v),
+                None => d.remove(&k),
+            };
+        }
+        Some(mark.number)
+    }
+
+    /// Forget the `save`s not restored yet from the `i`th on, and keep what changed since. An older
+    /// `save` can still put that back; with none left, nothing can, and it isn't kept for `restore`.
+    /// They stay when the program still holds the object of one of them, in a dictionary or an array:
+    /// it can restore that one later.
+    pub(super) fn forget_saves(&mut self, i: usize) {
+        if self.saves.iter().skip(i).any(|mark| mark.object.strong_count() > 0) {
+            return;
+        }
+        self.saves.truncate(i);
+        if self.saves.is_empty() {
+            self.journal.clear();
+        }
     }
 
     /// Count one operation, and check what the program holds by then: the entries and elements made
@@ -512,16 +577,44 @@ impl<'a> Interp<'a> {
         self.spend((n / 256) as u64)
     }
 
-    /// The operations left in the budget (`max_ops`).
+    /// The operations left in the budget ([`Self::limits`]).
     pub fn ops_left(&self) -> u64 {
-        self.max_ops.saturating_sub(self.ops)
+        self.limits().1.saturating_sub(self.ops)
+    }
+
+    /// The most memory (bytes) and operations the program may use now: half of all it has while
+    /// [`Self::sparing`].
+    fn limits(&self) -> (usize, u64) {
+        if self.sparing { (MAX_MEMORY / 2, self.max_ops / 2) } else { (MAX_MEMORY, self.max_ops) }
+    }
+
+    /// The memory (bytes) and operations the program has used so far.
+    pub fn used(&self) -> (usize, u64) {
+        (self.allocated, self.ops)
+    }
+
+    /// Would work the program can do without, which takes `cost` ([`Self::used`]), leave it half of
+    /// what it may use?
+    pub fn affords(&self, cost: (usize, u64)) -> bool {
+        self.allocated.saturating_add(cost.0) <= MAX_MEMORY / 2 && self.ops.saturating_add(cost.1) <= self.max_ops / 2
+    }
+
+    /// Count the half of the operations that work the program can do without may take as used, so it
+    /// does no more of it: work that reached a limit can have cost more than was counted.
+    pub fn spend_half(&mut self) {
+        self.ops = self.ops.max(self.max_ops / 2);
     }
 
     /// Count `ops` operations' worth of work against the budget (`max_ops`): what an operator that costs
     /// far more than one operation (laying out type) does in a loop has to end too.
     pub fn spend(&mut self, ops: u64) -> Res {
         self.ops = self.ops.saturating_add(ops);
-        if self.ops > self.max_ops {
+        let most = self.limits().1;
+        if self.ops > most {
+            if self.sparing {
+                // The program goes on with the other half, however much this work would have cost.
+                self.ops = most;
+            }
             return Err(PsError::Limit("the program runs too long"));
         }
         Ok(())
@@ -1321,24 +1414,27 @@ impl<'a> Interp<'a> {
             }
             Save => {
                 self.gsave()?;
-                self.push(Obj::Save(self.saves.len()))?;
-                self.saves.push(SaveMark { gstates: self.saved.len(), journal: self.journal.len() });
+                let i = Rc::new(self.saves.len());
+                let object = Rc::downgrade(&i);
+                self.push(Obj::Save(i))?;
+                self.saves_made += 1;
+                if let Some(g) = self.saved.last_mut() {
+                    g.save = Some(self.saves_made);
+                }
+                self.saves.push(SaveMark { number: self.saves_made, journal: self.journal.len(), object });
             }
             Restore => {
                 let Obj::Save(i) = self.pop()? else { return ps_err("typecheck", "") };
                 // A save restored already (or through an outer one) is no longer valid: §3.7.3,
-                // `invalidrestore`.
-                let mark = self.saves.get(i).copied().ok_or(PsError::Ps("invalidrestore", String::new()))?;
-                self.saves.truncate(i);
-                // The dictionaries as they were at the save, newest change undone first.
-                for (d, k, old) in self.journal.drain(mark.journal..).rev() {
-                    let mut d = d.borrow_mut();
-                    match old {
-                        Some(v) => d.insert(k, v),
-                        None => d.remove(&k),
-                    };
-                }
-                while self.saved.len() >= mark.gstates && !self.saved.is_empty() {
+                // `invalidrestore`. Nor is one made before a cell that is being drawn again: the
+                // program goes on from there with it.
+                let undone = if *i < self.kept_saves { None } else { self.undo_saves(*i) };
+                let number = undone.ok_or(PsError::Ps("invalidrestore", String::new()))?;
+                // Back to the graphics state it saved. That one is gone when the art it was made
+                // in has ended (a pattern's cell, a form, a glyph): then back to the one the first
+                // `save` after it saved here, or the current one stays when there is none.
+                if let Some(depth) = self.saved.iter().position(|g| g.save.is_some_and(|n| n >= number)) {
+                    self.saved.truncate(depth + 1);
                     self.grestore();
                 }
             }
@@ -1560,6 +1656,11 @@ impl<'a> Interp<'a> {
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
     /// is open the old value is kept for `restore`.
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
+        // Counted before the change, so none is made that couldn't be undone.
+        let kept = !self.saves.is_empty();
+        if kept {
+            self.alloc(2 * std::mem::size_of::<Obj>())?;
+        }
         let old = {
             let mut dm = d.borrow_mut();
             if v.is_some() && dm.len() >= MAX_ALLOC && !dm.contains_key(&k) {
@@ -1570,8 +1671,7 @@ impl<'a> Interp<'a> {
                 None => dm.remove(&k),
             }
         };
-        if !self.saves.is_empty() {
-            self.alloc(2 * std::mem::size_of::<Obj>())?;
+        if kept {
             self.journal.push((d.clone(), k, old));
         }
         Ok(())

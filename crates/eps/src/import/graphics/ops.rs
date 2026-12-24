@@ -100,13 +100,8 @@ impl Interp<'_> {
         use Op::*;
         match op {
             Gsave => self.gsave()?,
-            Grestore => self.grestore(),
-            GrestoreAll => {
-                if let Some(g) = self.saved.first().cloned() {
-                    self.saved.clear();
-                    self.g = g;
-                }
-            }
+            Grestore => self.grestore_to_save()?,
+            GrestoreAll => self.grestore_all()?,
             InitGraphics => {
                 let font = self.g.font.take();
                 self.g = GState { font, null: self.g.null, ..GState::default() };
@@ -157,6 +152,7 @@ impl Interp<'_> {
                 self.spend_bytes(super::paint_bytes(&self.g.paint))?;
                 self.spend_elements(self.g.path.elements().len())?;
                 self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
+                self.out.gstates_made += 1;
                 self.push(self.g.to_object())?;
             }
             CurrentGState => {
@@ -164,6 +160,7 @@ impl Interp<'_> {
                 self.spend_bytes(super::paint_bytes(&self.g.paint))?;
                 self.spend_elements(self.g.path.elements().len())?;
                 self.alloc(std::mem::size_of_val(self.g.path.elements()))?;
+                self.out.gstates_made += 1;
                 self.push(self.g.to_object())?;
             }
             SetGState => match self.pop()? {

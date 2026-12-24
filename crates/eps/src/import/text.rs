@@ -657,8 +657,7 @@ impl Interp<'_> {
         let r = self.push(Obj::Dict(font.clone())).and_then(|()| self.push(arg)).and_then(|()| self.call(proc));
         self.out.apart -= 1;
         let [wx, wy] = self.glyph_width.take().unwrap_or_default();
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r?;
         Ok(fm * Point::new(wx, wy) - fm * Point::ZERO)
     }
@@ -1950,9 +1949,10 @@ impl Interp<'_> {
         // Fonts whose data can't be read are kept too, so they are copied only once.
         let data = super::type42::font_data(&sfnts.borrow()).map(|d| Rc::new(super::type42::Font::new(d)));
         if let Some(d) = &data
-            && self.type42_counted.insert(sfnts.clone())
+            && !self.type42_counted.contains(&sfnts)
         {
             self.alloc(d.data.len())?;
+            self.type42_counted.insert(sfnts.clone());
         }
         if self.type42.len() >= MAX_TYPE42 {
             self.type42.remove(0);

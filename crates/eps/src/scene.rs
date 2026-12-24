@@ -104,6 +104,16 @@ impl ImageCode {
         self.prelude == other.prelude && self.dict == other.dict && self.filter == other.filter && self.op == other.op && self.ascii == other.ascii
     }
 
+    /// The image with `Interpolate false` in its dictionary, for one marked pixelated
+    /// ([`vectorcraft_doc::NodeExtras::pixelated`]). PostScript prints an image without the entry
+    /// the same; the PostScript reader takes a file VectorCraft wrote without it as smoothed.
+    fn pixelated(mut self) -> Self {
+        const HARD: &str = " /Interpolate false";
+        self.dict.push_str(HARD);
+        self.inline_len += HARD.len();
+        self
+    }
+
     /// The operators and data that draw the image where it is placed.
     fn push_inline(&self, s: &mut String) {
         ps::push_inline_image(s, "VCsrc", &self.prelude, &self.dict, self.filter, self.op, &self.ascii);
@@ -679,10 +689,10 @@ impl<'a> Scene<'a> {
                         let on = self.overprint_on(n.colorize_overprints() && !discarded);
                         // Inside an overprinting pattern fill the image overprints with its tiles.
                         let overprinting = self.overprinting;
-                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
+                        self.colorized_image(im, blob, p, overprinting, n.colorize_opaque(), n.extras().pixelated);
                         self.overprint_off(on);
                     }
-                    _ => self.image(&im.key, blob, im.width, im.height, im.xf),
+                    _ => self.image(&im.key, blob, (im.width, im.height), im.xf, n.extras().pixelated),
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1164,7 +1174,7 @@ impl<'a> Scene<'a> {
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
                     let key = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
-                    self.image(&key, Some(&image.blob), image.width, image.height, to_text);
+                    self.image(&key, Some(&image.blob), (image.width, image.height), to_text, false);
                 }
                 // COLR glyphs: their layers, as art (in text space, as the images).
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
@@ -2106,12 +2116,13 @@ impl<'a> Scene<'a> {
     }
 
     /// A placed image (`blob`, cached under `key`): its pixel grid of `width` × `height` placed
-    /// by `xf` (each image file encoded once).
-    fn image(&mut self, key: &str, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine) {
+    /// by `xf` (each image file encoded once, or once more for its placements marked `pixelated`).
+    fn image(&mut self, key: &str, blob: Option<&ImageBlob>, (width, height): (u32, u32), xf: Affine, pixelated: bool) {
         let place = xf * Affine::scale_non_uniform(f64::from(width.max(1)), f64::from(height.max(1)));
         if !invertible(place) {
             return;
         }
+        let key = &*if pixelated { format!("\u{0}pixelated\u{0}{key}") } else { key.to_string() };
         let encoded = match self.images.get(key) {
             Some(e) => *e,
             None => {
@@ -2128,6 +2139,7 @@ impl<'a> Scene<'a> {
                     self.encodes += 1;
                 }
                 let code = self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height()));
+                let code = if pixelated { code.map(ImageCode::pixelated) } else { code };
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body
@@ -2163,8 +2175,16 @@ impl<'a> Scene<'a> {
     /// process inks it puts down ([`Self::overprint_passes`]), since a zero sample in an image
     /// replaces the ink below it. With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
     /// its white pixels are written as paper, so the image knocks out where its own alpha does not
-    /// make it clear.
-    fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, blob: Option<&ImageBlob>, paint: &Paint, overprint: bool, opaque: bool) {
+    /// make it clear. `pixelated` as for [`Self::image`].
+    fn colorized_image(
+        &mut self,
+        im: &vectorcraft_doc::ImageObject,
+        blob: Option<&ImageBlob>,
+        paint: &Paint,
+        overprint: bool,
+        opaque: bool,
+        pixelated: bool,
+    ) {
         let place = im.xf * Affine::scale_non_uniform(f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         if !invertible(place) {
             return;
@@ -2176,7 +2196,7 @@ impl<'a> Scene<'a> {
                 let (was, placed, codes) = (self.body.len(), self.placements.len(), self.codes.len());
                 for pass in &passes {
                     let before = self.placements.len();
-                    self.colorized_pass(&im.key, blob, place, paint, Some(pass), opaque);
+                    self.colorized_pass(&im.key, blob, place, paint, Some(pass), (opaque, pixelated));
                     if self.placements.len() == before {
                         self.body.truncate(was);
                         self.unplace(placed);
@@ -2185,7 +2205,7 @@ impl<'a> Scene<'a> {
                     }
                 }
             }
-            None => self.colorized_pass(&im.key, blob, place, paint, None, opaque),
+            None => self.colorized_pass(&im.key, blob, place, paint, None, (opaque, pixelated)),
         }
     }
 
@@ -2236,14 +2256,26 @@ impl<'a> Scene<'a> {
     }
 
     /// One drawing of a colorized image on the unit square mapped by `place`: in `paint`, or with
-    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]); opaque with `opaque`.
-    fn colorized_pass(&mut self, key: &str, blob: Option<&ImageBlob>, place: Affine, paint: &Paint, pass: Option<&InkPass>, opaque: bool) {
+    /// `pass` in that pass's inks alone ([`Self::overprint_passes`]); opaque with `opaque`, and
+    /// `pixelated` as for [`Self::image`].
+    fn colorized_pass(
+        &mut self,
+        key: &str,
+        blob: Option<&ImageBlob>,
+        place: Affine,
+        paint: &Paint,
+        pass: Option<&InkPass>,
+        (opaque, pixelated): (bool, bool),
+    ) {
         let mut look = format!("{paint:?}");
         if let Some(pass) = pass {
             let _ = write!(look, "\u{0}{} {:?}", pass.space, pass.values);
         }
         if opaque {
             look.push_str("\u{0}opaque");
+        }
+        if pixelated {
+            look.push_str("\u{0}pixelated");
         }
         let cache = (key.to_string(), look);
         let encoded = match self.colorized_images.get(&cache) {
@@ -2262,6 +2294,7 @@ impl<'a> Scene<'a> {
                     self.encodes += 1;
                 }
                 let code = self.encode_colorized(blob, paint, pass, opaque);
+                let code = if pixelated { code.map(ImageCode::pixelated) } else { code };
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body

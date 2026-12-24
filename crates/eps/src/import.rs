@@ -403,6 +403,7 @@ fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     doc.layers.clear();
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
+    it.own_writer = dsc.own_legacy || dsc.own_eps;
     let result = it.run();
     it.release();
     let fault = it.fault.take();
