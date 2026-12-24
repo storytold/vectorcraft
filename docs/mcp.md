@@ -10997,14 +10997,16 @@ has art and no earlier solid swatch (other than a linked tint) in the same libra
 Library the art still takes the swatch picked; the dialog drops a row's `swatch` when the row's new color changes. A
 `swatch` of `null` is the same as no `swatch`; any other `swatch` that is not `{name, library?}` is an error. `recolor.randomize`
 moves a row's `tint` and `swatch` with its new color and removes them from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
-step (art linked to its global swatches follows); a `null` in `colors` removes the group's swatch at that place, and
+step (art linked to its global swatches follows); a tint swatch of the group takes the color given at its place, and one
+given the color it has keeps it, as a process color no longer linked to its base when the base's new color would change
+it (tint swatches outside the group follow the base); a `null` in `colors` removes the group's swatch at that place, and
 given the group's own colors in order and no new name, it records no undo step. A color key (`recolor.colors`) that
 names a swatch's color, rounded to the key's steps, counts as that color, and the swatch keeps its color unrounded. And `recolor.apply` with `group` recolours the art and rewrites the
 group together. The group's colors, from the rows or from `groupColors`, go to its color swatches in order; a gradient,
 pattern or None swatch in the group keeps its place and its paint. A `null` in `groupColors` removes the color swatch at
 that place, and the swatches after it keep their colors and names; art linked to a removed global swatch keeps its color
 and is no longer linked to it. `"keep"` in `groupColors` leaves the color swatch at that place its color, without the
-Global Adjust; past the group's color swatches it adds nothing. Art linked to one of the group's global swatches stays linked when the swatch is rewritten with its
+Global Adjust, also a tint swatch whose base takes another color; past the group's color swatches it adds nothing. Art linked to one of the group's global swatches stays linked when the swatch is rewritten with its
 row's new color (the default without `groupColors` when the rows follow the group's order), so a later `swatch.edit` still
 reaches it; the reply's `relinked` counts the other linked paints that took the group's new colors. Art in a row that
 is linked to a swatch rewritten with another color keeps its row's new color, even an unchanged one, and is no longer
