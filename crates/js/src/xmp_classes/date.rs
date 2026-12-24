@@ -144,16 +144,20 @@ fn store(i: &mut Interp, o: ObjId, date: DateTime) -> JsResult<Value> {
     Ok(Value::Undefined)
 }
 
-/// The zone of local time when its clocks show `minutes` after 1970-01-01T00:00.
-fn zone_at_local(i: &Interp, minutes: i64) -> Zone {
-    let local = minutes as f64 * MS_PER_MINUTE;
+/// The milliseconds from 1970-01-01T00:00 to `date`, whose minutes from then are `minutes`.
+fn time_value(minutes: i64, date: &DateTime) -> f64 {
+    minutes as f64 * MS_PER_MINUTE + f64::from(date.milliseconds())
+}
+
+/// The zone of local time when its clocks show the fields of `date`.
+fn zone_at_local(i: &Interp, date: &DateTime) -> Zone {
+    let local = time_value(date.wall_minutes(), date);
     Zone::from_offset(local - i.utc(local))
 }
 
 /// The minutes from 1970-01-01T00:00 UTC to `date`, which is in local time when its zone is not known.
 fn utc_minutes(i: &Interp, date: &DateTime) -> i64 {
-    let minutes = date.wall_minutes();
-    minutes - date.zone().unwrap_or_else(|| zone_at_local(i, minutes)).minutes()
+    date.wall_minutes() - date.zone().unwrap_or_else(|| zone_at_local(i, date)).minutes()
 }
 
 fn compare_to(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -166,18 +170,18 @@ fn compare_to(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<
     Ok(Value::Number(f64::from(order as i8)))
 }
 
-/// Changes the zone of the `XMPDateTime` `this` to `zone`, given the UTC minutes of the value, and
+/// Changes the zone of the `XMPDateTime` `this` to `zone`, given the time value of its instant, and
 /// its fields to the same instant there.
-fn convert(i: &mut Interp, this: &Value, what: &str, zone: impl FnOnce(&Interp, i64) -> Zone) -> JsResult<Value> {
+fn convert(i: &mut Interp, this: &Value, what: &str, zone: impl FnOnce(&Interp, f64) -> Zone) -> JsResult<Value> {
     let (o, date) = real_date(i, this, what)?;
     let utc = utc_minutes(i, &date);
-    let zone = zone(i, utc);
+    let zone = zone(i, time_value(utc, &date));
     let converted = DateTime::at(utc + zone.minutes(), date.second(), date.nanosecond(), zone).map_err(|e| date_error(i, what, e))?;
     store(i, o, converted)
 }
 
 fn convert_to_local_time(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    convert(i, &this, "XMPDateTime.convertToLocalTime", |i, utc| Zone::from_offset(i.local_offset(utc as f64 * MS_PER_MINUTE)))
+    convert(i, &this, "XMPDateTime.convertToLocalTime", |i, utc| Zone::from_offset(i.local_offset(utc)))
 }
 
 fn convert_to_utc_time(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
@@ -190,14 +194,13 @@ fn set_local_time_zone(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsR
     // The zone being replaced can be an offset without a direction.
     date.set_zone(Zone::UTC);
     date.check().map_err(|e| date_error(i, what, e))?;
-    date.set_zone(zone_at_local(i, date.wall_minutes()));
+    date.set_zone(zone_at_local(i, &date));
     store(i, o, date)
 }
 
 fn get_date(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let (_, date) = real_date(i, &this, "XMPDateTime.getDate")?;
-    let ms = i64::from(date.second()) * 1000 + i64::from(date.nanosecond() / 1_000_000);
-    let t = utc_minutes(i, &date) as f64 * MS_PER_MINUTE + ms as f64;
+    let t = time_value(utc_minutes(i, &date), &date);
     crate::file_classes::date(i, Value::Number(t))
 }
 

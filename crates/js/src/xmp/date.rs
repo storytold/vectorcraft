@@ -254,6 +254,11 @@ impl DateTime {
         self.time.map_or(0, |t| t.nanosecond)
     }
 
+    /// The whole milliseconds since the minute of the value began.
+    pub(crate) fn milliseconds(&self) -> i32 {
+        self.second() * 1000 + self.nanosecond() / 1_000_000
+    }
+
     /// The value of `field`, 0 for a part the value does not have.
     pub(crate) fn get(&self, field: Field) -> i32 {
         let time = self.time.unwrap_or_default();

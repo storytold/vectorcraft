@@ -222,6 +222,32 @@ fn converting_keeps_the_instant_and_the_parts_of_a_second() {
     }
 }
 
+/// A host's clocks can change inside a minute, here from UTC to an hour east of it at 30.5 seconds.
+#[test]
+fn a_change_of_offset_inside_a_minute_is_seen_to_the_millisecond() {
+    let run = |src: &str| {
+        let mut r = realm();
+        r.set_time_zone(|utc| if utc >= 30_500.0 { HOUR } else { 0.0 });
+        text_in(r, src)
+    };
+    let after = |given: &str, call: &str| run(&format!("(function () {{ var d = new D('{given}'); d.{call}(); return d; }})()"));
+    let cases = [
+        ("convertToLocalTime", "1970-01-01T00:00:30.499999999Z", "1970-01-01T00:00:30.499999999Z"),
+        ("convertToLocalTime", "1970-01-01T00:00:30.5Z", "1970-01-01T01:00:30.5+01:00"),
+        ("convertToLocalTime", "1970-01-01T00:00:45Z", "1970-01-01T01:00:45+01:00"),
+        ("convertToUTCTime", "1970-01-01T00:00:30.499", "1970-01-01T00:00:30.499Z"),
+        ("convertToUTCTime", "1970-01-01T01:00:30.5", "1970-01-01T00:00:30.5Z"),
+        ("setLocalTimeZone", "1970-01-01T00:00:30.499-08:00", "1970-01-01T00:00:30.499Z"),
+        ("setLocalTimeZone", "1970-01-01T01:00:30.5-08:00", "1970-01-01T01:00:30.5+01:00"),
+    ];
+    for (call, given, expected) in cases {
+        assert_eq!(after(given, call), expected, "{call}, {given}");
+    }
+    assert_eq!(run("new D(new Date(45000))"), "1970-01-01T01:00:45+01:00");
+    assert_eq!(run("new D('1970-01-01T01:00:45').getDate().getTime()"), "45000");
+    assert_eq!(run("new D('1970-01-01T01:00:45').compareTo(new D('1970-01-01T00:00:45Z'))"), "0");
+}
+
 #[test]
 fn a_conversion_past_the_years_throws_and_changes_nothing() {
     for (given, call) in [
