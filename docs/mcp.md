@@ -9096,12 +9096,14 @@ already walks Image Trace. Short agent entry points:
   The status bar explains when a file is written and the action skips its step. This applies to a save or export
   given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
   settings. It also applies when the journal changes while an export that has prepared its bytes or artwork waits
-  for a destination or for confirmation to replace an existing file (the step of another file the app wrote from
-  the same document meanwhile is not such a change, except an Export for Screens before `assets.export` or
-  `file.package`, and a save that gives the document a file before either of them, `assets.export3D` or an
-  Export for Screens), and
-  when Export Selection also writes an image map or linked files. These writes do not check the recording's limits.
-  An export prepared during one recording cannot add a step to a later recording.
+  for a destination or for confirmation to replace an existing file, and when Export Selection also writes an image
+  map or linked files. These writes do not check the recording's limits. An export prepared during one recording
+  cannot add a step to a later recording.
+  The step of another file that the app wrote from the same document meanwhile does not count as a change of the
+  journal, with two exceptions. An Export for Screens leaves out the step of a waiting `assets.export` or
+  `file.package`, and of an Export for Screens that was prepared before it. A save that gives the document a file
+  leaves out the step of a waiting Export for Screens, `assets.export`, `assets.export3D` or `file.package`, and of
+  a PDF export with the page information mark (`pageInfo`).
   While an action records, Background Save and Background Export do not apply. With the destination and options
   chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
   in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
