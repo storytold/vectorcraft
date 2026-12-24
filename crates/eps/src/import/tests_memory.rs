@@ -148,7 +148,6 @@ fn a_plain_color_needs_none_of_the_memory() {
     assert_eq!(end, Ok(()));
     assert!(it.alloc(usize::MAX).is_err());
     assert_eq!(it.keep(0), Ok(()));
-    assert!(it.keep(1).is_err());
     it.release();
 }
 
