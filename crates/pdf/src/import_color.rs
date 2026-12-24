@@ -233,6 +233,38 @@ fn moved(rgb: [f32; 3], n: u16) -> Option<[f32; 3]> {
     Some(moved)
 }
 
+/// The most an opacity of three decimals is off the line between two others when it was rounded from
+/// one on it: half a thousandth for each side, and room for the arithmetic.
+const OPACITY_SLACK: f32 = 0.0011;
+
+/// `stops`, in order, without those that change nothing: ones of the same color as the stops around
+/// them, whose opacity is on the line between those. Every stop dropped since the last one kept is
+/// checked against the line to the next, so a curve and a hard change of opacity keep theirs.
+fn without_idle_stops(stops: Vec<GradientStop>) -> Vec<GradientStop> {
+    let like = |a: &GradientStop, b: &GradientStop| GradientStop { offset: b.offset, opacity: b.opacity, ..a.clone() } == *b;
+    let any = (f32::NEG_INFINITY, f32::INFINITY);
+    // The slopes a line from the last stop kept may have to pass the stops dropped since.
+    let mut slopes = any;
+    let mut kept: Vec<GradientStop> = Vec::with_capacity(stops.len());
+    for (k, stop) in stops.iter().enumerate() {
+        if let (Some(a), Some(b)) = (kept.last(), stops.get(k + 1))
+            && like(a, stop)
+            && like(stop, b)
+        {
+            let run = |to: &GradientStop| (to.offset - a.offset).max(1e-9);
+            let rise = stop.opacity - a.opacity;
+            slopes.0 = slopes.0.max((rise - OPACITY_SLACK) / run(stop));
+            slopes.1 = slopes.1.min((rise + OPACITY_SLACK) / run(stop));
+            if (slopes.0..=slopes.1).contains(&((b.opacity - a.opacity) / run(b))) {
+                continue;
+            }
+        }
+        kept.push(stop.clone());
+        slopes = any;
+    }
+    kept
+}
+
 /// The RGB numbers `a` and `b` mixed at `t` as they are, in the space they are in: [`Color::lerp`]
 /// takes them for ones in the active profile.
 fn mix_numbers(a: &Color, b: &Color, t: f32) -> Color {
@@ -279,7 +311,7 @@ impl RgbNumbers {
 
     /// [`Self::moved_back`] for the colors of `node` and its subtree, the art of opacity masks
     /// included: art that isn't put in a profile has equal colors where they came in equal, and its
-    /// gradients no stop between two others like it.
+    /// gradients no stop that changes nothing between two others of its color.
     pub fn move_back(&self, node: &mut Node) {
         if self.any_moved() {
             map_node_paints(node, &mut |paint| {
@@ -289,11 +321,8 @@ impl RgbNumbers {
                 if stops == g.gradient.stops {
                     return None;
                 }
-                let like = |a: &GradientStop, b: &GradientStop| GradientStop { offset: b.offset, ..a.clone() } == *b;
-                let alone = |k: usize| !k.checked_sub(1).and_then(|k| stops.get(k..k + 3)).is_some_and(|s| s.windows(2).all(|s| like(&s[0], &s[1])));
-                let kept = stops.iter().enumerate().filter(|(k, _)| alone(*k)).map(|(_, s)| s.clone()).collect();
                 let mut g = g.clone();
-                g.gradient.stops = kept;
+                g.gradient.stops = without_idle_stops(stops);
                 Some(Paint::Gradient(g))
             });
             map_node_colors(node, &mut |color, _| self.moved_back(color));
