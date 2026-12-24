@@ -15255,8 +15255,8 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are not drawn or measured, except a blend's 3D effect when the envelope has Distort
-Appearance on. A 100 pt square without a stroke,
+in the contents of an envelope are drawn on the bent art and measured with it, except in a clipping path, which takes
+only the object's shape. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -15278,9 +15278,9 @@ with a white background. Inner Glow and Feather paint inside the object, and sha
 reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
 when the instance is scaled. A blend, envelope or repeat is measured with the raster effects on the steps, bent art
 and copies it draws, and area type and type on a path with those on the type's frame or path, also
-when the type clips a group and in a symbol's art. A raster effect on a fill or stroke of type in a blend or repeat
-adds reach where the type is drawn as outlines: on type with a geometry effect, a 3D effect other than Revolve or a
-perspective, in a group with a geometry effect, a 3D effect or a Pathfinder effect that cuts its members, in a
+when the type clips a group and in a symbol's art. A raster effect on a fill or stroke of type in a blend, a repeat or a
+symbol's art adds reach where the type is drawn as outlines: on type with a geometry effect, a 3D effect other than
+Revolve or a perspective, in a group with a geometry effect, a 3D effect or a Pathfinder effect that cuts its members, in a
 Repeater with a distorted boundary, and when the blend or repeat, or a symbol instance whose art holds it, has a
 perspective or an effect of its own other than Crop Marks and Vector Halftone. A geometry or raster effect on the
 symbol instance's fill or stroke also outlines the type. An envelope always draws its type as outlines. An Intertwine

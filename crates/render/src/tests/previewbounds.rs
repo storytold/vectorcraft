@@ -1106,6 +1106,61 @@ fn a_live_object_leaves_out_the_shadows_on_its_types_own_fills() {
     assert!(near(measured, editing.inflate(5.0, 5.0), 1.5), "{measured:?} around {editing:?}");
 }
 
+/// A symbol of type with a shadow 60 pt below its own fill. An instance without effects draws the
+/// type live, without that shadow, on its own, in a Grid Repeat and in the art of another symbol. An
+/// envelope draws it as outlines, and an image on white around the envelope has 60 pt of room for it.
+#[test]
+fn the_shadow_on_a_fill_of_type_in_symbol_art_is_measured_only_where_it_is_drawn() {
+    for nested in [false, true] {
+        let member = |d: &mut Document, dx: f64| {
+            let mut letters = member_type(&[], false)(d, dx);
+            letters.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+            let n = instance(d, with_fill(letters, &[shadow(0.0, 60.0)]), Affine::IDENTITY);
+            if nested { instance(d, n, Affine::IDENTITY) } else { n }
+        };
+        for (kind, room) in [("instance", 0.0), ("grid", 0.0), ("envelope", 60.0)] {
+            for image in [false, true] {
+                let mut d = doc();
+                let n = if kind == "instance" { member(&mut d, 0.0) } else { live_object(&mut d, kind, &member) };
+                let editing = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+                let n = if image { with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]) } else { n };
+                let what = format!("{kind}, nested {nested}, image {image}");
+                let measured = assert_measured_as_painted(d, n, 1.5, &what);
+                if image || room == 0.0 {
+                    assert!(near(measured, editing.inflate(room, room), 1.5), "{what}: {measured:?} around {editing:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An envelope measures the art of instances at different scales, with a shadow on the fill of its
+/// type, once as the instances draw it and once as outlines. They count once toward the 4,096 that an
+/// object can have.
+#[test]
+fn an_envelope_counts_the_instances_whose_type_it_outlines_once() {
+    for (count, limited) in [(2100, false), (4097, true)] {
+        let mut d = doc();
+        let mut letters = member_type(&[], false)(&mut d, 0.0);
+        letters.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+        let art = Arc::new(with_fill(letters, &[shadow(0.0, 60.0)]));
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+        let envelope = live_object(&mut d, "envelope", &|d, _| {
+            let scale = |i: i32| Affine::scale(1.0 + f64::from(i) / f64::from(count));
+            let placed = (0..count).map(|i| NodeKind::SymbolInstance { symbol: "S".into(), xf: scale(i) });
+            let members = placed.map(|kind| Node::new(d.alloc_id(), kind)).collect();
+            group(d, members)
+        });
+        let editing = envelope.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let image = with(group(&mut d, vec![envelope]), &[rasterize(true, false, 0.0)]);
+        let id = insert(&mut d, image);
+        let measure = effects::preview::Measure { preview: true, glyphs: false };
+        let measured = effects::preview::checked_bounds_of_with(&d, &[id], measure).ok().flatten();
+        let complete = measured.is_some_and(|r| near(r, editing.inflate(60.0, 60.0), 1.5));
+        assert_eq!((complete, measured.is_none()), (!limited, limited), "{count}: {measured:?} around {editing:?}");
+    }
+}
+
 #[test]
 fn a_live_object_that_outlines_its_type_takes_in_the_shadows_on_that_types_fills() {
     let _fonts = crate::tests_fontchange::fonts_steady();
