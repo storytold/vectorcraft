@@ -17408,7 +17408,8 @@ bullet (`w:lvlPicBulletId`) is an inline graphic, as the pictures below are, for
 the size the document's list part gives it, or scaled down to the marker's type size when it is taller than that. Its
 paragraph has no `list`, and a right-aligned one starts where the first line does. Picture bullets count apart from the
 other pictures, up to 1,000 characters replaced. When the picture is linked to a file outside the document, missing,
-damaged, hidden, in another format or past the limits, the marker is the one the level's text gives, and `warnings` says so once, with the reason for the first one. A paragraph
+damaged, hidden, in another format or past the limits, the marker is the one the level's text gives, and `warnings` says
+so once, with the reason for the first one. A paragraph
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
 middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
 level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,

@@ -256,6 +256,49 @@ struct Bullet<'a> {
     picture: Option<std::result::Result<usize, LeftOut>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times an image of an `a:blipFill` was looked at on this thread.
+    static BLIPS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One image of an `a:blipFill` (`a:blip`), which can have several, such as one in each format.
+struct Blip<'e> {
+    /// The relationship that names its part. None: it is only linked to a file.
+    embed: Option<&'e str>,
+    opacity: f32,
+}
+
+impl<'e> Blip<'e> {
+    /// The image `blip` (`a:blip`). None: it names no file.
+    fn of(blip: &'e El) -> Option<Self> {
+        #[cfg(test)]
+        BLIPS_SEEN.with(|seen| seen.set(seen.get() + 1));
+        let embed = blip.attr("r:embed").filter(|id| !id.is_empty());
+        (embed.is_some() || blip.attr("r:link").is_some()).then(|| Self { embed, opacity: fixed_alpha(blip) })
+    }
+}
+
+/// A picture fill of the theme (`a:blipFill`), read once however many shapes name it.
+struct ThemeFill<'a> {
+    stretch: Stretch,
+    blips: Vec<Blip<'a>>,
+    /// How many of `blips`, from the first on, no shape can have a new picture of: they can't be read,
+    /// or another copy of their art is past the limits, which stays so.
+    passed: usize,
+    /// Why the first of those is left out.
+    why: Option<LeftOut>,
+    /// The places in `blips` of those whose art was read, by the number of the art and the bits of the
+    /// opacity: a shape can still share a picture of them that another one has.
+    read: HashMap<(usize, u32), usize>,
+}
+
+impl<'a> ThemeFill<'a> {
+    fn of(fill: &'a El) -> Self {
+        Self { stretch: Stretch::of(fill), blips: blips(fill).collect(), passed: 0, why: None, read: HashMap::new() }
+    }
+}
+
 /// The pictures read from a document so far.
 #[derive(Default)]
 pub(super) struct Drawings<'a> {
@@ -268,8 +311,9 @@ pub(super) struct Drawings<'a> {
     bullet_count: usize,
     /// Why the first of the picture bullets placed as characters isn't a picture.
     bullet_unplaced: Option<LeftOut>,
-    /// The fills and the background fills of the theme, and the theme part when one is a picture.
-    theme_fills: [Vec<&'a El>; 2],
+    /// The fills and the background fills of the theme, None for one that isn't a picture, and the theme
+    /// part when one is.
+    theme_fills: [Vec<Option<ThemeFill<'a>>>; 2],
     theme: Aside,
     /// The folder of the part being read (`""` or ending in `/`), and its relationships by id.
     folder: String,
@@ -289,6 +333,9 @@ pub(super) struct Drawings<'a> {
     no_gzip: bool,
     /// What is read of the form of a drawing being read.
     reads: Reads,
+    /// The drawing being read is that of a picture bullet: nothing is read after the first picture that
+    /// can be placed.
+    only_first: bool,
     /// Whether the shapes of each VML shape type of the part being read that says so are filled, by the
     /// type's id.
     filled: HashMap<String, bool>,
@@ -362,8 +409,10 @@ impl<'a> Drawings<'a> {
     /// Reads the fills of the theme part `name`, parsed as `doc`.
     pub(super) fn theme(&mut self, doc: &'a El, name: &str, room: &mut Room, cmd: &str) {
         let Some(formats) = get(doc, "a:themeElements").and_then(|n| get(n, "a:fmtScheme")) else { return };
-        self.theme_fills = ["a:fillStyleLst", "a:bgFillStyleLst"].map(|list| get(formats, list).into_iter().flat_map(El::elements).collect());
-        if self.theme_fills.iter().flatten().any(|fill| fill.name == "a:blipFill") {
+        let picture = |fill: &'a El| (fill.name == "a:blipFill").then(|| ThemeFill::of(fill));
+        self.theme_fills =
+            ["a:fillStyleLst", "a:bgFillStyleLst"].map(|list| get(formats, list).into_iter().flat_map(El::elements).map(picture).collect());
+        if self.theme_fills.iter().flatten().any(Option::is_some) {
             self.theme = self.aside(name, room, cmd);
         }
     }
@@ -396,7 +445,8 @@ impl<'a> Drawings<'a> {
         }
         let forms = std::mem::take(&mut bullet.forms);
         // It counts each time a paragraph has it, apart from the pictures in the text.
-        let (count, pictures) = (std::mem::take(&mut self.count), self.found.pictures.len());
+        let count = std::mem::take(&mut self.count);
+        self.only_first = true;
         let mut found = Found::default();
         self.with(
             |d| &mut d.numbering,
@@ -405,12 +455,9 @@ impl<'a> Drawings<'a> {
                 d.first(forms.into_iter(), |d, form, held| drawings(form).for_each(|n| d.shape(n, Space::DRAWING, held)), &mut found);
             },
         );
-        self.count = count;
-        // Other pictures in its drawing aren't placed.
-        let first = found.pictures.first().copied();
-        self.found.pictures.truncate(first.map_or(pictures, |i| pictures.max(i + 1)));
+        (self.count, self.only_first) = (count, false);
         let why = found.left_out.into_iter().zip(LeftOut::ALL).find_map(|(n, why)| (n > 0).then_some(why));
-        let picture = first.ok_or(why.unwrap_or(LeftOut::Unreadable));
+        let picture = found.pictures.first().copied().ok_or(why.unwrap_or(LeftOut::Unreadable));
         if let Some(bullet) = self.bullets.get_mut(&id) {
             bullet.picture = Some(picture);
         }
@@ -447,8 +494,12 @@ impl<'a> Drawings<'a> {
     }
 
     /// Adds what the drawing, group, canvas or shape `n` in `space` holds to `found`. The text of a
-    /// text box is not read, so each element of a drawing is read once.
+    /// text box is not read, so each element of a drawing is read once. Nothing is read once Cancel is
+    /// pressed: the document isn't placed then.
     fn shape<'e>(&mut self, n: &'e El, space: Space, found: &mut Found<'e>) {
+        if cancel::check().is_err() || (self.only_first && self.count > 0) {
+            return;
+        }
         match n.name.as_str() {
             "w:txbxContent" => found.boxes.push(n),
             "mc:AlternateContent" => {
@@ -571,15 +622,18 @@ impl<'a> Drawings<'a> {
         let picture = if let Some(props) = n.elements().find(|c| matches!(c.local(), "spPr" | "bg")) {
             if let Some(fill) = get(props, "a:blipFill") {
                 let (sides, size) = sides(get(props, "a:xfrm"), space);
-                stretched(fill, sides, size.filter(|_| !behind)).and_then(|shown| self.blip(fill, shown))
+                Stretch::of(fill).shown(sides, size.filter(|_| !behind)).and_then(|shown| self.blip(fill, shown))
             } else if space.group_fill && get(props, "a:grpFill").is_some() {
                 Some(Err(LeftOut::Fitted))
-            } else if !behind
-                && !has_fill(props)
-                && let Some(fill) = theme_fill(&self.theme_fills, n).filter(|fill| fill.name == "a:blipFill")
-            {
-                let (sides, size) = sides(get(props, "a:xfrm"), space);
-                stretched(fill, sides, size).and_then(|shown| self.with(|d| &mut d.theme, |d| d.blip(fill, shown)))
+            } else if !behind && !has_fill(props) {
+                let mut fills = std::mem::take(&mut self.theme_fills);
+                let picture = theme_fill(&mut fills, n).map(|fill| {
+                    let (sides, size) = sides(get(props, "a:xfrm"), space);
+                    fill.stretch.shown(sides, size).and_then(|shown| self.with(|d| &mut d.theme, |d| d.theme_picture(fill, shown)))
+                });
+                self.theme_fills = fills;
+                let Some(picture) = picture else { return };
+                picture
             } else {
                 return;
             }
@@ -621,23 +675,61 @@ impl<'a> Drawings<'a> {
     /// The picture that `shown` makes of the image of `fill` (`a:blipFill`), at the image's opacity, or
     /// why it is left out.
     fn blip(&mut self, fill: &El, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
-        // The image can be in several formats too.
-        let forms = fill.elements().filter(|c| c.name == "mc:AlternateContent").flat_map(El::elements).flat_map(El::elements);
         let mut left_out = None;
-        for blip in fill.elements().chain(forms).filter(|c| c.name == "a:blip") {
-            let shown = shown.map(|picture| Picture { opacity: fixed_alpha(blip), ..picture });
-            let found = match blip.attr("r:embed").filter(|id| !id.is_empty()) {
-                Some(id) => self.shown(id, shown),
-                None if blip.attr("r:link").is_some() => linked(shown),
-                None => continue,
-            };
-            match found {
+        for blip in blips(fill) {
+            match self.image(&blip, shown) {
                 Some(Err(why)) => left_out = left_out.or(Some(why)),
                 // It is placed, or all of it is cropped away.
-                _ => return found,
+                found => return found,
             }
         }
         Some(Err(left_out.unwrap_or(LeftOut::Unreadable)))
+    }
+
+    /// The picture that `shown` makes of the image `blip`, or why it is left out.
+    fn image(&mut self, blip: &Blip, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
+        let shown = shown.map(|picture| Picture { opacity: blip.opacity, ..picture });
+        match blip.embed {
+            Some(id) => self.shown(id, shown),
+            None => linked(shown),
+        }
+    }
+
+    /// The picture that `shown` makes of the image of `fill`, whose part's relationships are those being
+    /// read, or why it is left out: what [`Self::blip`] gives, without going through the images that no
+    /// shape can have for each shape again.
+    fn theme_picture(&mut self, fill: &mut ThemeFill, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
+        let Some(first) = fill.blips.first() else { return Some(Err(LeftOut::Unreadable)) };
+        let picture = match shown {
+            Ok(picture) if self.count < self.limits.pictures => picture,
+            // None of the images is placed, and the first one tells why.
+            _ => return self.image(first, shown),
+        };
+        if !fill.read.is_empty() {
+            let picture = fitted(picture)?;
+            let alike = |p: &Picture| Picture { art: p.art, opacity: p.opacity, ..picture } == *p;
+            let place = |p: &Picture| fill.read.get(&(p.art, p.opacity.to_bits())).filter(|_| alike(p)).copied();
+            let shared = self.found.pictures.iter().enumerate().filter_map(|(i, p)| Some((place(p)?, i)));
+            // Of several, the picture of the first image.
+            if let Some((_, same)) = shared.min() {
+                return Some(Ok(same));
+            }
+        }
+        while let Some(blip) = fill.blips.get(fill.passed) {
+            #[cfg(test)]
+            BLIPS_SEEN.with(|seen| seen.set(seen.get() + 1));
+            match self.image(blip, shown) {
+                Some(Err(why)) => {
+                    fill.why.get_or_insert(why);
+                    if let Some(Ok(art)) = blip.embed.and_then(|id| self.targets.get(id)?.art) {
+                        fill.read.entry((art, blip.opacity.to_bits())).or_insert(fill.passed);
+                    }
+                    fill.passed += 1;
+                }
+                found => return found,
+            }
+        }
+        Some(Err(fill.why.unwrap_or(LeftOut::Unreadable)))
     }
 
     /// The picture `data` (`v:imagedata`) of the VML shape `shape` in `space`.
@@ -669,12 +761,8 @@ impl<'a> Drawings<'a> {
     }
 
     /// `picture` with the art of the relationship `id`. None: all of it is cropped away.
-    fn picture(&mut self, id: &str, mut picture: Picture) -> Option<std::result::Result<usize, LeftOut>> {
-        picture.crop = kept_crop(picture.crop)?;
-        picture.size = picture.size.map(|(w, h)| {
-            let k = (MAX_SIDE / w.max(h)).min(1.0);
-            ((w * k).max(0.01), (h * k).max(0.01))
-        });
+    fn picture(&mut self, id: &str, picture: Picture) -> Option<std::result::Result<usize, LeftOut>> {
+        let mut picture = fitted(picture)?;
         if self.count >= self.limits.pictures {
             return Some(Err(LeftOut::Limit));
         }
@@ -869,17 +957,23 @@ impl<'a> Drawings<'a> {
     }
 }
 
-/// The theme's fill that the style of the shape `n` names, of the theme's fills and its background
-/// fills in `lists`: an index from 1 on is one of the first, an index from 1001 on one of the second,
-/// and 0 and 1000 are no fill.
+/// The images of `fill` (`a:blipFill`) that name a file. They can be in alternate content too.
+fn blips(fill: &El) -> impl Iterator<Item = Blip<'_>> {
+    let forms = fill.elements().filter(|c| c.name == "mc:AlternateContent").flat_map(El::elements).flat_map(El::elements);
+    fill.elements().chain(forms).filter(|c| c.name == "a:blip").filter_map(Blip::of)
+}
+
+/// The theme's picture that the style of the shape `n` fills it with, of the theme's fills and its
+/// background fills in `lists`: an index from 1 on is one of the first, an index from 1001 on one of the
+/// second, and 0 and 1000 are no fill.
 ///
 /// <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.fillreference>
-fn theme_fill<'a>(lists: &[Vec<&'a El>; 2], n: &El) -> Option<&'a El> {
+fn theme_fill<'l, 'a>(lists: &'l mut [Vec<Option<ThemeFill<'a>>>; 2], n: &El) -> Option<&'l mut ThemeFill<'a>> {
     let style = n.elements().find(|c| c.local() == "style")?;
     let index = get(style, "a:fillRef")?.attr("idx")?.trim().parse::<usize>().ok()?;
     let [fills, backgrounds] = lists;
     let (list, index) = if index > 1000 { (backgrounds, index - 1000) } else { (fills, index) };
-    list.get(index.checked_sub(1)?).copied()
+    list.get_mut(index.checked_sub(1)?)?.as_mut()
 }
 
 /// Do the shape properties `props` say how the shape is filled?
@@ -1004,6 +1098,15 @@ fn kept_crop(crop: [f64; 4]) -> Option<[f64; 4]> {
     ((1.0 - l - r).min(1.0 - t - b) >= 1e-3).then_some(crop)
 }
 
+/// `picture` with its crop and its size within their limits. None: all of it is cropped away.
+fn fitted(picture: Picture) -> Option<Picture> {
+    let size = picture.size.map(|(w, h)| {
+        let k = (MAX_SIDE / w.max(h)).min(1.0);
+        ((w * k).max(0.01), (h * k).max(0.01))
+    });
+    Some(Picture { crop: kept_crop(picture.crop)?, size, ..picture })
+}
+
 /// Why the picture `shown` that is linked to a file outside the package is left out. None: all of it
 /// is cropped away.
 fn linked(shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
@@ -1031,30 +1134,51 @@ fn offsets(rect: Option<&El>) -> [f64; 4] {
     ["l", "t", "r", "b"].map(|side| rect.and_then(|r| r.attr(side)).and_then(percentage).unwrap_or_default())
 }
 
-/// How `fill` (`a:blipFill`) shows its image in a shape `size` large whose sides are in `sides`. A fill
-/// that is neither stretched nor tiled is stretched, as a picture's is. None: all of the image is cropped
-/// away, or it covers less than a thousandth of the shape.
-fn stretched(fill: &El, sides: Space, size: Option<(f64, f64)>) -> Option<Shown> {
-    let source = kept_crop(offsets(get(fill, "a:srcRect")))?;
-    if get(fill, "a:tile").is_some() {
-        return Some(Err(LeftOut::Tiled));
+/// How an `a:blipFill` shows its image in the shapes it fills. A fill that is neither stretched nor tiled
+/// is stretched, as a picture's is.
+#[derive(Clone, Copy)]
+struct Stretch {
+    /// The crop of the image. None: all of it is cropped away.
+    source: Option<[f64; 4]>,
+    tiled: bool,
+    /// The part of the shape that the image covers.
+    rect: [f64; 4],
+    /// It turns with its shape, as a fill does unless it says otherwise.
+    turns: bool,
+}
+
+impl Stretch {
+    fn of(fill: &El) -> Self {
+        Self {
+            source: kept_crop(offsets(get(fill, "a:srcRect"))),
+            tiled: get(fill, "a:tile").is_some(),
+            rect: offsets(get(fill, "a:stretch").and_then(|s| get(s, "a:fillRect"))).map(|v| v.clamp(-1e6, 1e6)),
+            turns: !off(fill.attr("rotWithShape")),
+        }
     }
-    let rect = offsets(get(fill, "a:stretch").and_then(|s| get(s, "a:fillRect"))).map(|v| v.clamp(-1e6, 1e6));
-    let covered = |start: f64, end: f64| Some(1.0 - start - end).filter(|v| *v >= 1e-3);
-    // Along a width or height: the part of the shape the image covers, and what the shape's sides cut
-    // from the image besides its crop.
-    let along = |start: usize, end: usize| {
-        let scale = covered(source[start], source[end])? / covered(rect[start], rect[end])?;
-        let part = covered(rect[start].max(0.0), rect[end].max(0.0))?;
-        Some((part, [start, end].map(|side| source[side] - rect[side].min(0.0) * scale)))
-    };
-    let ((across, [l, r]), (down, [t, b])) = (along(0, 2)?, along(1, 3)?);
-    // A fill turns with its shape unless it says otherwise.
-    let turned = sides.upright() || !off(fill.attr("rotWithShape"));
-    // A shape that shows less than a thousandth of the image isn't placed either.
-    let crop = kept_crop([l, t, r, b]).filter(|_| turned);
-    let Some(((w, h), crop)) = size.zip(crop) else { return Some(Err(LeftOut::Fitted)) };
-    Some(Ok(Picture { art: 0, size: Some((w * across, h * down)), crop, turn: sides.turn, flip: sides.flip, opacity: 1.0 }))
+
+    /// How the image is shown in a shape `size` large whose sides are in `sides`. None: all of the image
+    /// is cropped away, or it covers less than a thousandth of the shape.
+    fn shown(self, sides: Space, size: Option<(f64, f64)>) -> Option<Shown> {
+        let (source, rect) = (self.source?, self.rect);
+        if self.tiled {
+            return Some(Err(LeftOut::Tiled));
+        }
+        let covered = |start: f64, end: f64| Some(1.0 - start - end).filter(|v| *v >= 1e-3);
+        // Along a width or height: the part of the shape the image covers, and what the shape's sides cut
+        // from the image besides its crop.
+        let along = |start: usize, end: usize| {
+            let scale = covered(source[start], source[end])? / covered(rect[start], rect[end])?;
+            let part = covered(rect[start].max(0.0), rect[end].max(0.0))?;
+            Some((part, [start, end].map(|side| source[side] - rect[side].min(0.0) * scale)))
+        };
+        let ((across, [l, r]), (down, [t, b])) = (along(0, 2)?, along(1, 3)?);
+        let turned = sides.upright() || self.turns;
+        // A shape that shows less than a thousandth of the image isn't placed either.
+        let crop = kept_crop([l, t, r, b]).filter(|_| turned);
+        let Some(((w, h), crop)) = size.zip(crop) else { return Some(Err(LeftOut::Fitted)) };
+        Some(Ok(Picture { art: 0, size: Some((w * across, h * down)), crop, turn: sides.turn, flip: sides.flip, opacity: 1.0 }))
+    }
 }
 
 /// How `fill` (`v:fill`) shows its image in the VML shape `shape` in `space`. None: the fill is off, or
@@ -1345,6 +1469,155 @@ mod tests {
         let (story, warnings) = super::super::import_within(&zip, Limits { pictures: 1, ..Limits::default() }, "file.place").unwrap();
         assert_eq!((story.pictures.shown, story.pictures.pictures.len(), story.pictures.art.len()), (vec![0], 1, 1));
         assert!(warnings[0].starts_with(start), "{warnings:?}");
+        // The second picture of the bullet, which the text doesn't show here, isn't read.
+        let main = String::from_utf8(files[0].1.clone()).unwrap();
+        let (start, _) = main.split_once("<w:body>").unwrap();
+        files[0].1 = format!("{start}<w:body>{item}</w:body></w:document>").into_bytes();
+        assert_eq!(placed(&zip::store(&files).unwrap(), Limits::default()), (1, vec![0, 0], vec![]));
+    }
+
+    /// The drawing of a shape for each of `sizes`, its width and height in points, without a fill of its
+    /// own, whose style names the theme's first fill.
+    fn styled(sizes: &[u32]) -> String {
+        let shape = |size: &u32| {
+            let side = size * 12_700;
+            format!(r#"<s:wsp><s:spPr><a:xfrm><a:ext cx="{side}" cy="{side}"/></a:xfrm></s:spPr><s:style><a:fillRef idx="1"/></s:style></s:wsp>"#)
+        };
+        let shapes: String = sizes.iter().map(shape).collect();
+        format!("<w:drawing><wp:inline><a:graphic><a:graphicData>{shapes}</a:graphicData></a:graphic></wp:inline></w:drawing>")
+    }
+
+    /// A document that holds `media` and the paragraph content `body`, whose theme's first fill is a
+    /// picture with the images `blips`, and whose list part, if any, holds `numbering`.
+    fn themed(media: &[(&str, &[u8])], blips: &str, body: &str, numbering: &str) -> Vec<u8> {
+        let ns = r#"xmlns:s="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+        let mut files = files(media, &["none"]);
+        let main = String::from_utf8(files[0].1.clone()).unwrap();
+        let (start, _) = main.split_once("<w:body>").unwrap();
+        let start = start.replace("<w:document ", &format!("<w:document {ns} "));
+        let root = |name: &str| start.replace("<w:document ", &format!("<{name} "));
+        files[0].1 = format!("{start}<w:body><w:p>{body}</w:p></w:body></w:document>").into_bytes();
+        let theme = format!(
+            "{}<a:themeElements><a:fmtScheme><a:fillStyleLst><a:blipFill>{blips}<a:stretch/></a:blipFill></a:fillStyleLst></a:fmtScheme></a:themeElements></a:theme>",
+            root("a:theme")
+        );
+        // The parts beside the main one, and one outside the package.
+        let rels: String = media.iter().map(|(name, _)| format!(r#"<Relationship Id="{name}" Type="image" Target="../{name}"/>"#)).collect();
+        let rels = format!(r#"<Relationships>{rels}<Relationship Id="out" Type="image" Target="out.png" TargetMode="External"/></Relationships>"#);
+        let mut add = |name: &str, xml: String| files.push((format!("word/{name}"), xml.into_bytes()));
+        add("theme/theme1.xml", theme);
+        add("theme/_rels/theme1.xml.rels", rels);
+        if !numbering.is_empty() {
+            add("numbering.xml", format!("{}{numbering}</w:numbering>", root("w:numbering")));
+        }
+        zip::store(&files).unwrap()
+    }
+
+    /// The images of a theme's fill are gone through once, however many shapes name the fill: also when
+    /// none of them can be placed, in the text or in the drawing of a picture bullet. Each shape counts as
+    /// a picture left out, for the reason of the first image that names a file.
+    #[test]
+    fn a_fill_of_the_theme_is_read_once_for_all_its_shapes() {
+        let bad = r#"<a:blip/><a:blip r:embed="none"/><a:blip r:link="out"/><a:blip r:embed="out"/><a:blip r:embed="bad.png"><a:alphaModFix amt="50000"/></a:blip><mc:AlternateContent><mc:Choice><a:blip r:embed="bad.png"/></mc:Choice></mc:AlternateContent>"#;
+        let blips = bad.repeat(10);
+        let media = [("bad.png", b"text".as_slice())];
+        let numbering = |shapes: &str| {
+            format!(
+                r#"<w:numPicBullet w:numPicBulletId="0">{shapes}</w:numPicBullet><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="=="/><w:lvlPicBulletId w:val="0"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#
+            )
+        };
+        let item = r#"<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Text</w:t></w:r>"#;
+        // How many times an image was looked at, and the warnings.
+        let read = |zip: &[u8]| {
+            BLIPS_SEEN.with(|seen| seen.set(0));
+            let (images, shown, warnings) = placed(zip, Limits::default());
+            assert_eq!((images, shown), (0, vec![]));
+            (BLIPS_SEEN.with(std::cell::Cell::get), warnings)
+        };
+        let in_text = |shapes: usize| read(&themed(&media, &blips, &format!("<w:r>{}</w:r>", styled(&vec![20; shapes])), ""));
+        let in_bullet = |shapes: usize| read(&themed(&media, &blips, item, &numbering(&styled(&vec![20; shapes]))));
+        let (few, warnings) = in_text(2);
+        assert_eq!(few, 60 + 50, "each image once in the theme, and once for a shape when it names a file");
+        assert_eq!(warnings, ["2 pictures in the Word document were left out: missing from the document or damaged"]);
+        let (many, warnings) = in_text(200);
+        assert_eq!(many, few);
+        assert_eq!(warnings, ["200 pictures in the Word document were left out: missing from the document or damaged"]);
+        let as_characters =
+            "picture bullets in the Word document were placed as characters: the first of them is missing from the document or damaged";
+        for shapes in [2, 200] {
+            assert_eq!(in_bullet(shapes), (few, vec![as_characters.to_string()]), "{shapes} shapes in a bullet");
+        }
+    }
+
+    /// Once another copy of an image of the theme's fill is past the limits, a shape has the next image
+    /// that is within them, or shares the picture of a shape like it.
+    #[test]
+    fn a_shape_shares_a_picture_of_the_theme_that_no_other_copy_fits_beside() {
+        let (wmf, image) = (wmf(), png(1, 1, [9, 9, 9]));
+        let media = [("a.wmf", wmf.as_slice()), ("b.png", image.as_slice())];
+        let zip = zip::store(&files(&media, &[])).unwrap();
+        let archive = Archive::open(&zip, 10).unwrap();
+        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), "test").unwrap();
+        assert_eq!(d.art("a.wmf"), Ok(0));
+        // The metafile and its art, and then the image's file and its pixel.
+        let bytes = d.spent + image.len() as u64 + 4;
+        let copy = d.found.art[0].copy;
+        assert!(copy > image.len() as u64 + 4, "no room for another copy of the metafile: {copy}");
+        let limits = Limits { bytes, ..Limits::default() };
+        let blips = r#"<a:blip r:embed="a.wmf"/><a:blip r:embed="b.png"/>"#;
+        let body = format!("<w:r>{}</w:r>", styled(&[20, 30, 20, 30]));
+        assert_eq!(placed(&themed(&media, blips, &body, ""), limits), (2, vec![0, 1, 0, 1], vec![]));
+        // With no other image, the shapes of another size have no picture.
+        let (read, shown, warnings) =
+            placed(&themed(&media, r#"<a:blip r:embed="a.wmf"/>"#, &body, ""), Limits { bytes: bytes - image.len() as u64 - 4, ..limits });
+        assert_eq!((read, shown), (1, vec![0, 0]));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("2 pictures in the Word document were left out: past the limits"), "{}", warnings[0]);
+    }
+
+    /// A shape that can share the pictures of several images of the theme's fill has that of the first of
+    /// the images, whichever was placed first.
+    #[test]
+    fn a_shape_shares_the_picture_of_the_first_image_of_the_theme() {
+        let wmf = wmf();
+        let media = [("a.wmf", wmf.as_slice()), ("b.wmf", wmf.as_slice())];
+        let zip = zip::store(&files(&media, &[])).unwrap();
+        let archive = Archive::open(&zip, 10).unwrap();
+        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), "test").unwrap();
+        assert_eq!((d.art("a.wmf"), d.art("b.wmf")), (Ok(0), Ok(1)));
+        // Both files are read, and no copy of either is within the limits.
+        let limits = Limits { bytes: d.spent, ..Limits::default() };
+        let direct =
+            |part: &str| styled(&[20]).replace("</s:spPr>", &format!(r#"<a:blipFill><a:blip r:embed="{part}"/><a:stretch/></a:blipFill></s:spPr>"#));
+        let body = format!("<w:r>{}{}{}</w:r>", direct("b.wmf"), direct("a.wmf"), styled(&[40, 20]));
+        let blips = r#"<a:blip r:embed="a.wmf"/><a:blip r:embed="b.wmf"/>"#;
+        let (read, shown, warnings) = placed(&themed(&media, blips, &body, ""), limits);
+        assert_eq!((read, shown), (2, vec![0, 1, 1]));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("1 picture in the Word document was left out: past the limits"), "{}", warnings[0]);
+    }
+
+    /// No drawing is read once Cancel is pressed, also when none of its pictures names a part to read.
+    #[test]
+    fn drawings_arent_read_after_cancel() {
+        let zip = zip::store(&files(&[], &["none"; 3])).unwrap();
+        let archive = Archive::open(&zip, 10).unwrap();
+        let main = "word/document.xml";
+        let doc = parse(&sized_part(&archive, main, "test").unwrap().unwrap(), main, "test").unwrap();
+        let drawings: Vec<&El> = doc.descendants().filter(|n| n.name == "w:drawing").collect();
+        assert_eq!(drawings.len(), 3);
+        let mut d = Drawings::new(&archive, main, Limits::default(), "test").unwrap();
+        BLIPS_SEEN.with(|seen| seen.set(0));
+        let token = cancel::CancelToken::new();
+        cancel::scope(&token, None, || {
+            for (i, n) in drawings.into_iter().enumerate() {
+                if i == 1 {
+                    token.cancel();
+                }
+                d.read(n);
+                assert_eq!((BLIPS_SEEN.with(std::cell::Cell::get), d.left_out.iter().sum::<usize>()), (1, 1), "after drawing {i}");
+            }
+        });
     }
 
     #[test]
