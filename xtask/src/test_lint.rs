@@ -169,8 +169,8 @@
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
-//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which many
-//!   commands ignore ([`command_params`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
+//!   every command refuses ([`command_params`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,

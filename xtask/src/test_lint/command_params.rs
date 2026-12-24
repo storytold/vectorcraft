@@ -3,17 +3,18 @@
 //!
 //! `s.execute("text.setFormat", &json!({"ids": [t], "tabs": tabs})).unwrap()` sets no tabs: the
 //! command does not read `tabs`. The commands in `UNCHECKED` of `crates/engine/src/cmd/params.rs`,
-//! and the ones whose text refers to one of those, do not refuse such a key, so the test goes on
-//! without the setting it is about.
+//! and the ones whose text refers to one of those, are not checked for unlisted keys, so the test goes
+//! on without the setting it is about.
 //!
 //! The rule reads the id and the params text of each `cmd!` in the engine, and the text as the
 //! engine reads it: the keys of the params object, of the objects it can take instead (`{…} or {…}`)
 //! and of the commands that a `…` entry names. In test code, it checks the keys written in the
 //! `json!` of an `execute` or a `preview` whose failure fails the test (`unwrap()`, `expect(…)`, `?`,
 //! `unwrap_or_else` with a panic), also when a function or a closure of the file passes the id or the
-//! parameters on to it, or gives its error to a caller that needs it to succeed. It does not report a
-//! call that the test expects to be refused, a key that another command of the same function takes,
-//! parameters that a local holds, or a command whose text leaves its keys open.
+//! parameters on to it, or gives its error to a caller that needs it to succeed, directly or through
+//! more functions. It does not report a call that the test expects to be refused, a key that another
+//! command of the same function takes, parameters that a local holds, or a command whose text leaves
+//! its keys open.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
@@ -56,6 +57,9 @@ struct Run {
     fails: Fails,
 }
 
+/// The calls of each function, by its index: where each is, and its arguments.
+type Calls = HashMap<usize, Vec<(usize, Vec<Span>)>>;
+
 /// Whether the file can declare commands of the engine.
 pub(super) fn declares(path: &str) -> bool {
     path == "crates/engine/src/cmd.rs" || path.starts_with("crates/engine/src/cmd/")
@@ -88,7 +92,7 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
     }
     let functions = OnceCell::new();
     let all = || -> &Vec<Callable> { functions.get_or_init(|| callables(m)) };
-    let mut calls: HashMap<usize, Vec<(usize, Vec<Span>)>> = HashMap::new();
+    let mut calls = Calls::new();
     let mut found = vec![];
     let mut passed: Vec<Run> = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
@@ -96,27 +100,13 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
             continue;
         }
         let [id, given] = arguments(m, at)[..] else { continue };
-        let ends_test = unwraps(m, at);
-        let fails = |own: Option<usize>| match own {
-            _ if ends_test => Fails::Test,
-            Some(own) if gives_error(m, &all()[own], at) => Fails::Caller,
-            _ => Fails::Neither,
-        };
         let (named, written) = (literal(file.src, m, id), keys(file, given));
         if let (Some(id), Some(keys)) = (&named, &written) {
-            let own = if ends_test { None } else { holder(all(), at) };
-            let reported = match (fails(own), own) {
-                (Fails::Test, _) => true,
-                (Fails::Caller, Some(own)) => {
-                    let callers = calls.entry(own).or_insert_with(|| calls_of(file, all(), own));
-                    // A test, or a function that only other files call.
-                    let uncalled = callers.is_empty() && asks(m, at);
-                    uncalled || callers.iter().any(|&(at, _)| must_succeed(m, at))
-                }
-                _ => false,
-            };
-            if reported {
-                found.extend(check(file, params, at, id, keys));
+            let followed = if unwraps(m, at) { Some(vec![at]) } else { must_succeed(file, all(), &mut calls, at, &mut vec![]) };
+            if let Some(followed) = followed {
+                let mut hits = check(file, params, at, id, keys);
+                hits.iter_mut().for_each(|(_, hit)| hit.gates.extend(followed.iter().flat_map(|&at| lines_of(file, at))));
+                found.extend(hits);
             }
             continue;
         }
@@ -125,14 +115,18 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
             written.map(|keys| (None, Given::Written(keys))).or_else(|| parameter(m, all(), given).map(|(own, i)| (Some(own), Given::Param(i))));
         let (Some((of_id, id)), Some((of_keys, keys))) = (id, keys) else { continue };
         let Some(callee) = of_keys.or(of_id).filter(|&own| of_id.is_none_or(|of_id| of_id == own)) else { continue };
-        let own = holder(all(), at).filter(|&own| own == callee);
-        passed.push(Run { at, callee, id, keys, fails: fails(own) });
+        let fails = match holder(all(), at).filter(|&own| own == callee) {
+            _ if unwraps(m, at) => Fails::Test,
+            Some(own) if gives_error(m, &all()[own], at) => Fails::Caller,
+            _ => Fails::Neither,
+        };
+        passed.push(Run { at, callee, id, keys, fails });
     }
     for (index, run) in passed.iter().enumerate().filter(|(_, run)| run.fails != Fails::Neither) {
-        for (at, args) in calls.entry(run.callee).or_insert_with(|| calls_of(file, all(), run.callee)) {
-            if run.fails == Fails::Caller && !must_succeed(m, *at) {
-                continue;
-            }
+        let callers = calls.entry(run.callee).or_insert_with(|| calls_of(file, all(), run.callee)).clone();
+        for (at, args) in &callers {
+            let followed = if run.fails == Fails::Test { Some(vec![]) } else { must_succeed(file, all(), &mut calls, *at, &mut vec![]) };
+            let Some(followed) = followed else { continue };
             let id_of = |run: &Run| match &run.id {
                 Given::Written(id) => Some(id.clone()),
                 Given::Param(id) => args.get(*id).and_then(|&arg| literal(file.src, m, arg)),
@@ -150,7 +144,7 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
                 given.retain(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
             }
             let mut hits = check(file, params, *at, &id, &given);
-            hits.iter_mut().for_each(|(_, hit)| hit.gates.extend(lines_of(file, run.at)));
+            hits.iter_mut().for_each(|(_, hit)| hit.gates.extend(followed.iter().chain([&run.at]).flat_map(|&at| lines_of(file, at))));
             found.extend(hits);
         }
     }
@@ -197,9 +191,30 @@ fn asks(m: &[u8], at: usize) -> bool {
     after(m, at).is_some_and(|next| m.get(next) == Some(&b'?'))
 }
 
-/// Whether an error of the call at `at` ends the function around it.
-fn must_succeed(m: &[u8], at: usize) -> bool {
-    asks(m, at) || unwraps(m, at)
+/// The calls that take an error of the call at `at` to where it fails a test, `at` among them: a call
+/// that panics, or one whose function gives the error to a caller that does. `None` when no test needs
+/// the call to succeed. `seen` holds the functions whose callers are already followed.
+fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize, seen: &mut Vec<usize>) -> Option<Vec<usize>> {
+    let m = &file.m;
+    if unwraps(m, at) {
+        return Some(vec![at]);
+    }
+    let own = holder(all, at).filter(|&own| gives_error(m, &all[own], at))?;
+    let callers = calls.entry(own).or_insert_with(|| calls_of(file, all, own)).iter().map(|&(at, _)| at);
+    // A call of the function in itself gives the error to the same callers.
+    let callers: Vec<usize> = callers.filter(|&at| holder(all, at) != Some(own) || unwraps(m, at)).collect();
+    if callers.is_empty() {
+        // A test, or a function that only other files call.
+        let test = file.tests.iter().any(|t| t.open == all[own].body.0);
+        return (test || asks(m, at)).then(|| vec![at]);
+    }
+    if seen.contains(&own) {
+        return None;
+    }
+    seen.push(own);
+    let mut followed = callers.into_iter().find_map(|at| must_succeed(file, all, calls, at, seen))?;
+    followed.push(at);
+    Some(followed)
 }
 
 /// Whether `own` gives an error of the call at `at` in its body to its caller: with a `?`, or as its
@@ -459,6 +474,33 @@ pub fn specs() -> Vec<CommandSpec> {
         let shipped = "pub fn set(s: &mut Session) {\n    s.execute(\"text.setFormat\", &json!({\"tracking\": 1})).unwrap();\n}\n";
         let found = lint_file("crates/x/src/format.rs", shipped, &Ctx { params: params(), ..Ctx::default() });
         assert!(found.is_empty(), "code that ships: {found:?}");
+    }
+
+    #[test]
+    fn an_error_is_followed_through_each_function_that_gives_it_to_its_caller() {
+        let written = "fn inner(s: &mut Session) -> Result<()> {\n    s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))?;\n    Ok(())\n}\n";
+        let passed = "fn inner(s: &mut Session, p: Value) -> Result<()> {\n    s.execute(\"text.setFormat\", &p)?;\n    Ok(())\n}\n";
+        for (inner, call) in [(written, "inner(s)"), (passed, "inner(s, json!({\"tracking\": 1}))")] {
+            let asked = format!("{call}?;\n    Ok(())");
+            let again = format!("if again {{\n        outer(s, false)?;\n    }}\n    {call}");
+            for body in [asked.as_str(), call, again.as_str()] {
+                let outer = format!("{inner}fn outer(s: &mut Session, again: bool) -> Result<()> {{\n    {body}\n}}\n");
+                let found = |test: &str| hits(&format!("{outer}#[test]\n{test}\n"));
+                let refused = found("fn t() {\n    assert!(outer(&mut s, true).is_err());\n}");
+                assert!(refused.is_empty(), "the test expects the error that both functions give: {body}: {refused:?}");
+                assert_eq!(found("fn t() {\n    outer(&mut s, true).unwrap();\n}").len(), 1, "{body}");
+                assert_eq!(found("fn t() -> Result<()> {\n    outer(&mut s, true)?;\n    Ok(())\n}").len(), 1, "{body}");
+                assert_eq!(found("fn t() -> Result<()> {\n    outer(&mut s, true)\n}").len(), 1, "the value of the test: {body}");
+            }
+            // The key is on line 2 or 6.
+            let src =
+                format!("{inner}fn outer(s: &mut Session) -> Result<()> {{\n    {asked}\n}}\n#[test]\nfn t() {{\n    outer(&mut s).unwrap();\n}}\n");
+            let lines: Vec<usize> = (1..=12).filter(|&line| touches(&hits(&src)[0], Some(&[line].into()))).collect();
+            assert_eq!(lines, [2, 6, 11], "a change of the run or of a call that leads to it");
+        }
+        let uncalled = "pub fn seed(s: &mut Session, again: bool) -> Result<()> {\n    if again {\n        seed(s, false)?;\n    }\n    \
+                        s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))?;\n    Ok(())\n}\n";
+        assert_eq!(hits(uncalled).len(), 1, "a function that only other files and itself call");
     }
 
     #[test]
