@@ -664,7 +664,8 @@ impl Writer<'_> {
     /// on `%_` lines, `E`, `%AI3_EndPattern`.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
-    /// more room than there was for it ([`Self::still_short`]).
+    /// more room than there was for it, or another definition has been written since
+    /// ([`Self::still_short`]).
     fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
@@ -674,7 +675,7 @@ impl Writer<'_> {
             p.used |= used;
             return true;
         }
-        // Art that didn't fit is written again only when there is more room for it.
+        // Art that didn't fit is written again only when it may fit now.
         let short = self.short_patterns.get(name).copied();
         if self.still_short(short) {
             return false;

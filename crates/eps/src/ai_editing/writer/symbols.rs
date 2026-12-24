@@ -296,7 +296,7 @@ impl Writer<'_> {
     /// through more than [`MAX_NEST`] definitions being written, the definitions written and
     /// being written leave no place under [`MAX_SYMBOLS`], or its art doesn't all fit within the
     /// limits ([`Self::take_art`]). Art that didn't fit is written again only when there is more room
-    /// than there was for it ([`Self::still_short`]).
+    /// than there was for it, or another definition has been written since ([`Self::still_short`]).
     pub(super) fn define_symbol(&mut self, name: &str) -> bool {
         if self.defined_symbols.contains(name) {
             return true;
@@ -306,7 +306,7 @@ impl Writer<'_> {
         if self.defining_symbols.iter().any(|d| d == name) || self.defining_symbols.len() >= MAX_NEST as usize {
             return false;
         }
-        // Art that didn't fit is written again only when there is more room for it.
+        // Art that didn't fit is written again only when it may fit now.
         let short = self.short_symbols.get(name).copied();
         if self.still_short(short) {
             return false;

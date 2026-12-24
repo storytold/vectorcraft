@@ -38,6 +38,8 @@ thread_local! {
     pub(in crate::ai_editing) static INSTANCES_PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many pieces of the art of brushes have been made on this thread.
     pub(in crate::ai_editing) static PIECES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many tiles of pattern fills written as their tiles have been made on this thread.
+    pub(in crate::ai_editing) static TILES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`Writer::max_copied_anchors`] of a new writer.
@@ -98,6 +100,25 @@ pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
         }
     }
     ids
+}
+
+/// An empty group with all that `n` has but its art, which isn't copied.
+pub(super) fn emptied(n: &Node) -> Node {
+    Node {
+        id: n.id,
+        name: n.name.clone(),
+        visible: n.visible,
+        locked: n.locked,
+        opacity: n.opacity,
+        blend: n.blend,
+        isolate: n.isolate,
+        knockout: n.knockout,
+        knockout_shape: n.knockout_shape,
+        appearance: n.appearance.clone(),
+        kind: NodeKind::Group { children: vec![], clip: false },
+        bbox_angle: n.bbox_angle,
+        extras: n.extras.clone(),
+    }
 }
 
 /// The most anchors of a region that copies are looked for in, and the most lines it is made into.
@@ -238,7 +259,7 @@ impl Held {
 
 impl Writer<'_> {
     /// How many more objects fit ([`Writer::max_objects`]).
-    fn object_room(&self) -> usize {
+    pub(super) fn object_room(&self) -> usize {
         self.max_objects.saturating_sub(self.objects)
     }
 
@@ -257,11 +278,13 @@ impl Writer<'_> {
         self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.made_anchors)
     }
 
-    /// How many objects and anchors of copies are worth making for one stroke: one more than fit, or
-    /// than may still be made ([`Self::made_room`]) when the art holds `anchors`.
+    /// How many objects and anchors of copies are worth making for one stroke: one more than fit. Art
+    /// that holds `anchors` has the room for anchors too, as far as they may still be made
+    /// ([`Self::made_room`]). Other art has the room for objects alone.
     pub(super) fn copies_worth_making(&self, anchors: bool) -> usize {
-        let made = if anchors { self.made_room() } else { usize::MAX };
-        self.object_room().saturating_add(self.copied_anchor_room()).min(made).saturating_add(1)
+        let objects = self.object_room();
+        let most = if anchors { objects.saturating_add(self.copied_anchor_room()).min(self.made_room()) } else { objects };
+        most.saturating_add(1)
     }
 
     /// Whether `count` more objects with paths of `anchors` anchors stay within the limits. The
@@ -375,6 +398,11 @@ impl Writer<'_> {
         self.warn(OBJECT_LIMIT);
         self.left_out += 1;
         self.left_out_anchors += usize::from(anchors);
+    }
+
+    /// How often art was left out at the limit on objects.
+    pub(super) fn left_out_objects(&self) -> usize {
+        self.left_out - self.left_out_anchors
     }
 
     /// Whether a definition that fell short as `short` still can't fit: there is no more room than

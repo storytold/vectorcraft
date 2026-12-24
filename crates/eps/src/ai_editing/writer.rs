@@ -36,7 +36,7 @@ pub(super) use blends::unbaked_blends;
 pub(super) use brushes::BRUSHES;
 pub(super) use copies::instance_ids;
 #[cfg(test)]
-pub(super) use copies::{COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE};
+pub(super) use copies::{COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 pub(super) use meshes::own_meshes;
@@ -574,7 +574,7 @@ impl<'a> Writer<'a> {
     /// objects type wraps around are the document's own ([`texts::wraps_held`]), which the limit on the
     /// anchors of copies never leaves out.
     pub(super) fn wrapped_type_cut(&self) -> bool {
-        self.wrapped_typed && self.left_out > self.left_out_anchors
+        self.wrapped_typed && self.left_out_objects() > 0
     }
 
     /// Whether `count` more objects stay within [`Self::max_objects`]. It counts nothing
@@ -921,7 +921,7 @@ impl<'a> Writer<'a> {
         }
         self.copied += 1;
         if self.made_art_left_out(n) {
-            self.object(&Node { kind: NodeKind::Group { children: vec![], clip: false }, ..n.clone() }, around);
+            self.object(&copies::emptied(n), around);
         } else {
             self.object(n, around);
         }
@@ -1751,23 +1751,32 @@ impl<'a> Writer<'a> {
 
     /// The pieces of the stroke `st` of `path` with brush `b`. Those of a brush with art of its own are
     /// made only as far as there is room for them, with a warning past that, and `None` is given when
-    /// they are left out before any is made ([`Self::copy_in_room`]).
+    /// they are left out before any is made: there is no room for the group they go in, or for the
+    /// anchors of their art ([`Self::copy_in_room`]). `None` is given without a warning where the
+    /// region the art is cut to has nothing left, so that none would show.
     fn brush_pieces(&mut self, b: &vectorcraft_brush::Brush, path: &PathData, st: &StrokeLayer) -> Option<Vec<Node>> {
         if !b.has_art() {
             return Some(vectorcraft_brush::stroke_pieces(self.doc, b, &path.to_bezpath(), st));
+        }
+        if self.clip.as_ref().is_some_and(|c| c.subpaths.iter().all(|sp| sp.anchors.is_empty())) {
+            return None;
+        }
+        if !self.has_room(1) {
+            self.leave_out(false);
+            return None;
         }
         let anchors = self.copy_in_room(b.art())? > 0;
         let most = self.copies_worth_making(anchors);
         let mut left = most;
         let art = vectorcraft_brush::stroke_pieces_within(self.doc, b, &path.to_bezpath(), st, &mut left);
-        // Pieces without anchors are bounded by the room for objects.
         if anchors {
             self.made_anchors = self.made_anchors.saturating_add(most - left);
         }
         #[cfg(test)]
         PIECES_MADE.with(|c| c.set(c.get() + art.len()));
         if left == 0 {
-            self.leave_out(true);
+            // Pieces with anchors that don't fit as objects count as such when they are written.
+            self.leave_out(anchors);
         }
         Some(art)
     }
@@ -1835,9 +1844,7 @@ impl<'a> Writer<'a> {
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
                 }
-                if self.copy_in_room(def.art.iter().map(|a| &**a)).is_none() {
-                    return;
-                }
+                let Some(anchors) = self.copy_in_room(def.art.iter().map(|a| &**a)) else { return };
                 let state = self.state;
                 if !self.open_group("u") {
                     return;
@@ -1868,9 +1875,12 @@ impl<'a> Writer<'a> {
                 self.drawn += 1;
                 self.copied += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
-                // Each tile is made when it is written, and none once there is no more room for one.
-                // Once many are made, those the shape cuts away whole are passed over.
+                // Each tile is made when it is written, and none once there is no more room for its
+                // anchors. Tiles without anchors stop once more of them in a row have been left out whole
+                // at the object limit than there is room for objects. Once many anchors are made, the
+                // tiles the shape cuts away whole are passed over.
                 let mut reach = None;
+                let mut short = 0;
                 for o in tiles {
                     if self.made_many()
                         && let Some((region, tile)) = reach.get_or_insert_with(|| self.tile_reach(def))
@@ -1881,8 +1891,19 @@ impl<'a> Writer<'a> {
                     if self.copy_left_out(def.art.iter().map(|a| &**a)) {
                         break;
                     }
+                    #[cfg(test)]
+                    TILES_MADE.with(|c| c.set(c.get() + 1));
+                    let (objects, left_out) = (self.objects, self.left_out_objects());
                     for n in def.instance_at(Affine::IDENTITY, o, false) {
                         self.node(&n);
+                    }
+                    if self.objects > objects {
+                        short = 0;
+                    } else if anchors == 0 && self.left_out_objects() > left_out {
+                        short += 1;
+                        if short > self.object_room() {
+                            break;
+                        }
                     }
                 }
                 self.pattern_mask_art = pattern_mask_art;

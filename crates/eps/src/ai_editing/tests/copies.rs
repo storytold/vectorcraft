@@ -330,6 +330,29 @@ fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
     assert!((50..=200).contains(&cut) && warned, "{cut} anchors, left out: {warned}");
 }
 
+/// The small members of a pattern's tiles go on being written, for as long as there is room for them,
+/// when a member of 40 squares in one path has no room: the dots take up most of the room.
+#[test]
+fn small_members_of_tiles_are_written_when_a_large_one_can_not_be() {
+    // GUARDS: a fill that ends at the first member without room leaves out the dots after it.
+    let mut doc = Document::new(400.0, 400.0);
+    let square_at = |i: usize| shapes::rectangle(Rect::new(i as f64, 0.0, i as f64 + 0.5, 1.0)).subpaths;
+    let row = PathData::new((0..40).flat_map(square_at).collect());
+    let row = Node::path(doc.alloc_id(), row, Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
+    let dot = square(&mut doc, Rect::new(15.0, 15.0, 25.0, 25.0), Color::BLACK);
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Mixed", vec![Arc::new(row), Arc::new(dot)])
+    });
+    let fill = Paint::Pattern { pattern: "Mixed".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
+    put(&mut doc, filled);
+    let objects = 12;
+    let (written, left_out) = anchors_written(&export_within(&doc, &opts(), objects).unwrap());
+    assert!(written.len() > objects / 2 && left_out, "{written:?}, left out: {left_out}");
+}
+
 /// The tiles of a pattern that a slanted shape cuts away whole take no room and leave no other tile
 /// out: the band crosses few of the tiles in its box, which hold many times the anchors that fit.
 #[test]
@@ -397,10 +420,8 @@ fn brushed_strokes_cut_away_leave_no_others_out() {
     assert_eq!(written(limit), whole);
 }
 
-/// The pieces of a brush made of an image hold no anchors, so they are all made without room for any.
-#[test]
-fn pieces_of_an_image_brush_need_no_room_for_anchors() {
-    // GUARDS: the room for anchors held an image brush to one piece.
+/// A document with `strokes` lines 160 long, each with a scatter brush of an image 9 wide.
+fn image_brushed(strokes: usize) -> Document {
     let mut doc = Document::new(400.0, 100.0);
     let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(3.0), None);
     let scatter = vectorcraft_brush::Scatter {
@@ -413,10 +434,21 @@ fn pieces_of_an_image_brush_need_no_room_for_anchors() {
         ..Default::default()
     };
     vectorcraft_brush::store(&mut doc, &[vectorcraft_brush::Brush { name: "Photos".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
-    let line = shapes::line((20.0, 50.0).into(), (180.0, 50.0).into());
-    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
-    line.appearance.stroke_mut().unwrap().brush = Some("Photos".into());
-    put(&mut doc, line);
+    for i in 0..strokes {
+        let y = 10.0 + 10.0 * i as f64;
+        let line = shapes::line((20.0, y).into(), (180.0, y).into());
+        let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+        line.appearance.stroke_mut().unwrap().brush = Some("Photos".into());
+        put(&mut doc, line);
+    }
+    doc
+}
+
+/// The pieces of a brush made of an image hold no anchors, so they are all made without room for any.
+#[test]
+fn pieces_of_an_image_brush_need_no_room_for_anchors() {
+    // GUARDS: the room for anchors held an image brush to one piece.
+    let doc = image_brushed(1);
     let made = |limit: usize| {
         writer::PIECES_MADE.with(|c| c.set(0));
         with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
@@ -425,6 +457,53 @@ fn pieces_of_an_image_brush_need_no_room_for_anchors() {
     let whole = made(writer::MAX_COPIED_ANCHORS);
     assert!(whole > 1, "{whole} pieces");
     assert_eq!(made(0), whole);
+}
+
+/// The pieces of a brush made of an image stop at the object limit for all strokes together: with room
+/// for 4 objects, the first of five strokes makes no more than 5 pieces, and the others none. The
+/// strokes are on a large canvas, where each is written as its pieces alone.
+#[test]
+fn pieces_of_an_image_brush_stop_at_the_object_limit() {
+    // GUARDS: the room for anchors let every stroke make all its pieces when no object fit any more.
+    let doc = on_large_canvas(image_brushed(5));
+    let made = |objects: usize| {
+        writer::PIECES_MADE.with(|c| c.set(0));
+        let out = export_within(&doc, &opts(), objects).unwrap();
+        (writer::PIECES_MADE.with(std::cell::Cell::get), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    let (whole, left_out) = made(crate::import::MAX_EDITING_OBJECTS);
+    assert!(whole > 30 && !left_out, "{whole} pieces, left out: {left_out}");
+    let (cut, left_out) = made(4);
+    assert!((1..=5).contains(&cut) && left_out, "{cut} pieces, left out: {left_out}");
+}
+
+/// The tiles of a pattern made of an image, which holds no anchors, stop at the object limit too: no
+/// more are made than objects fit, whether the last ones fill the room or leave some that is too small.
+#[test]
+fn tiles_of_an_image_stop_at_the_object_limit() {
+    // GUARDS: every tile left was made and left out once the objects ran out partway through a fill.
+    let mut doc = Document::new(400.0, 400.0);
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+    // Rows of bricks aren't a grid, so the fill is written as its tiles.
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Photos", vec![Arc::new(photo)])
+    });
+    let fill = Paint::Pattern { pattern: "Photos".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 320.0, 320.0)), Appearance::basic(fill, Paint::None, 0.0));
+    put(&mut doc, filled);
+    let made = |objects: usize| {
+        writer::TILES_MADE.with(|c| c.set(0));
+        let out = export_within(&doc, &opts(), objects).unwrap();
+        (writer::TILES_MADE.with(std::cell::Cell::get), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    let (whole, left_out) = made(crate::import::MAX_EDITING_OBJECTS);
+    assert!(whole >= 64 && !left_out, "{whole} tiles, left out: {left_out}");
+    for objects in 10..=12 {
+        let (cut, left_out) = made(objects);
+        assert!((1..=objects).contains(&cut) && left_out, "room for {objects}: {cut} tiles, left out: {left_out}");
+    }
 }
 
 /// The fill and the stroke of one path too large to fit count as one path left out, so a small copy
