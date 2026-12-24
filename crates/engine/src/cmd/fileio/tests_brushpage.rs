@@ -87,7 +87,7 @@ fn the_art_s_bounds_of_an_export_hold_its_brush_art() {
         assert!(near(b, nib, 0.5), "{format}: {b:?}");
     }
     let web = crate::cmd::webexport::WebSettings { clip_to_artboard: false, ..Default::default() };
-    let (b, _) = crate::cmd::webexport::region(&doc, &web).unwrap();
+    let b = crate::cmd::webexport::render(&doc, &web, false).unwrap().region;
     assert!(near(b, nib, 0.5), "Save for Web: {b:?}");
 
     let png = b64(&s.execute("document.export", &json!({"format": "png", "useArtboards": false})).unwrap());

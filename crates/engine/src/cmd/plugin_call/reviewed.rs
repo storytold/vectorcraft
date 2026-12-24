@@ -195,6 +195,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "edit.colors.blendVertically",
     "edit.colors.invert",
     "edit.colors.saturate",
+    "edit.colors.toCMY",
     "edit.colors.toCMYK",
     "edit.colors.toGrayscale",
     "edit.colors.toIndexed",
