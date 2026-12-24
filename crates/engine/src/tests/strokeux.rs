@@ -489,6 +489,36 @@ fn undoing_a_weight_step_without_basic_appearance_keeps_the_weight_put_back() {
     }
 }
 
+/// A weight chosen after a step stays through Undo, and Redo gives new art the weight of the stepped stroke. With New
+/// Art Has Basic Appearance off, new art has the weight of the selected object's stroke after each.
+#[test]
+fn undo_and_redo_of_a_weight_step_follow_the_selection_without_basic_appearance() {
+    for (basic, undone, redone) in [(true, 9.0, 4.0), (false, 3.0, 7.0)] {
+        let (mut s, _) = three_point_stroke();
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": basic}));
+        run(&mut s, "stroke.weightUp", json!({}));
+        run(&mut s, "stroke.set", json!({"weight": 9, "defaultsOnly": true}));
+        assert_eq!(s.paint.stroke_width, 9.0, "chosen, basic: {basic}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.paint.stroke_width, undone, "undone, basic: {basic}");
+
+        // The stepped stroke is not the selected one.
+        let (mut s, a) = three_point_stroke();
+        let b = rect(&mut s, 60.0);
+        run(&mut s, "stroke.set", json!({"ids": [b.0], "weight": 7}));
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": basic}));
+        select(&mut s, &[b]);
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        run(&mut s, "stroke.weightUp", json!({"ids": [a.0]}));
+        assert_eq!(s.paint.stroke_width, redone, "stepped, basic: {basic}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "stroke.set", json!({"weight": 1, "defaultsOnly": true}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 4.0, "basic: {basic}");
+        assert_eq!(s.paint.stroke_width, redone, "redone, basic: {basic}");
+    }
+}
+
 /// After a step of strokes that end up with different weights new art keeps its weight, also through Undo. With New Art
 /// Has Basic Appearance off it has the weight of the first selected object's stroke after each.
 #[test]
