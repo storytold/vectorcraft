@@ -724,7 +724,9 @@ fn glyph_of(error: &str, doc: &Document, sequence: &str) -> Option<(char, usize)
     glyph_artboards(doc, sequence).ok()?.into_iter().find(|(ch, _)| *ch == named)
 }
 
-/// Starts the `job` for the active drawing. Quit waits for one that the user asked for.
+/// Starts the `job` for the active drawing. Quit waits for one that the user asked for. It does not wait for an
+/// automatic update: one cut short leaves a whole font in the store, and the comparison with a drawing opened later says
+/// whether the drawing differs from it.
 fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, job: Job, caller: Caller, automatic: bool) {
     let Some(state) = app.session.active().filter(|state| studio.uid == Some(state.uid)) else { return };
     // Not what a dialog previews: the preview may still be canceled.
@@ -1924,6 +1926,7 @@ mod tests {
         edit(&mut panel, |studio| studio.baseline = Some(700));
         wait_for_the_update(&mut panel);
         assert!(updating(&panel));
+        assert!(panel.app().background.idle(), "Quit does not wait for the update");
         edit(&mut panel, |studio| studio.baseline = Some(650));
         drop(held);
         crate::background::wait_lookups(&mut panel.app());
