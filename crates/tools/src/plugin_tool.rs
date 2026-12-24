@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use craft_geom::{BezPath, Point, Rect};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, NodeId};
+use vectorcraft_doc::{Document, NodeId, Selection};
 use vectorcraft_plugins::permissions::Permission;
 use vectorcraft_plugins::safe_mode::display_name;
 use vectorcraft_plugins::tool::{self as plugin, Answer, EventKind, Gesture, Given, MAX_FAILURES};
@@ -111,6 +111,8 @@ struct Drag {
     /// The document at the press, with the boxes of the objects a tool may change, in paint order;
     /// `None` for a tool without `doc.read`.
     art: Option<(Document, Vec<(NodeId, Rect)>)>,
+    /// The selection at the press; `None` for a tool without `doc.read`.
+    selection: Option<Selection>,
     /// The objects the plug-in was given since the press: the ones it may change.
     given: HashSet<NodeId>,
     /// What the plug-in kept before the press, which a canceled gesture goes back to.
@@ -237,6 +239,7 @@ impl PluginTool {
             serial: p.serial(),
             last: gesture,
             art: reads.then(|| (cx.doc.clone(), reachable(cx))),
+            selection: reads.then(|| cx.selection.clone()),
             given: HashSet::new(),
             before: self.state.1.clone(),
             begun: false,
@@ -262,7 +265,13 @@ impl PluginTool {
         };
         drag.last = gesture;
         let near: Vec<NodeId> = drag.art.iter().flat_map(|(_, boxes)| near(boxes, &gesture)).collect();
-        let given = Given { gesture, state: &self.state.1, params: &self.params, objects: drag.art.as_ref().map(|(doc, _)| (doc, near.as_slice())) };
+        let given = Given {
+            gesture,
+            state: &self.state.1,
+            params: &self.params,
+            objects: drag.art.as_ref().map(|(doc, _)| (doc, near.as_slice())),
+            selection: drag.selection.as_ref(),
+        };
         let name = display_name(&p.manifest().name);
         let answer = match plugin::run(&p, &given) {
             Ok(a) => a,
@@ -485,7 +494,7 @@ impl Tool for PluginTool {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_doc::{Appearance, Node, Selection};
+    use vectorcraft_doc::{Appearance, Node};
     use vectorcraft_plugins::permissions::{Grant, GrantToken};
     use vectorcraft_plugins::{Limits, wat as module};
 
@@ -619,6 +628,30 @@ mod tests {
         assert_eq!(t.state.1, kept, "a canceled gesture is forgotten");
         t.history_moved();
         assert_eq!(t.state.1, Value::Null);
+    }
+
+    /// The objects come with the anchors picked on them at the press, through the whole gesture, and
+    /// a tool may hand them back.
+    #[test]
+    fn a_tool_is_given_the_anchors_picked_at_the_press() {
+        let mut d = Document::new(100.0, 100.0);
+        let square = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true);
+        let node = Node::path(d.alloc_id(), craft_geom::PathData::single(square), Appearance::default());
+        let id = d.insert(d.default_layer(), 0, node).unwrap();
+        let mut s = Selection::default();
+        s.set([id]);
+        s.anchors.insert(id, [(0, 2)].into());
+        install(&module::tool_keeping_input(&manifest("tools.picks", json!({}))));
+        let mut t = PluginTool::new("tools.picks", Map::new());
+        let (p, whole) = (Default::default(), Selection { anchors: Default::default(), ..s.clone() });
+        let picked = json!({"anchors": [[0, 2]], "segments": []});
+        t.pointer(&cx(&d, &s, &p), &ev(PointerKind::Down, 1.0, 1.0));
+        assert_eq!(t.state.1["objects"][0]["selected"], picked);
+        // The selection the preview leaves is not the one the gesture began with.
+        t.pointer(&cx(&d, &whole, &p), &ev(PointerKind::Drag, 9.0, 9.0));
+        assert_eq!((&t.state.1["event"]["type"], &t.state.1["objects"][0]["selected"]), (&json!("drag"), &picked));
+        let back = json!({"objects": [t.state.1["objects"][0]]}).to_string();
+        assert_eq!(plugin::decode(back.as_bytes()).unwrap().ids, [id]);
     }
 
     #[test]

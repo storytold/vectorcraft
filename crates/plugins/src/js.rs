@@ -174,17 +174,17 @@ fn heap_bytes(max_memory: usize) -> usize {
     vectorcraft_js::Limits::default().heap_bytes.min(max_memory)
 }
 
-/// Does a run with memory cap `max_memory` take `bytes` of input and parameters together? Each
-/// UTF-8 byte may become a UTF-16 code unit of two bytes, and the parsed JSON takes more.
-pub(crate) fn takes(bytes: usize, max_memory: usize) -> bool {
-    bytes <= heap_bytes(max_memory) / 8
+/// The most bytes of input and parameters together that a run with memory cap `max_memory` takes.
+/// Each UTF-8 byte may become a UTF-16 code unit of two bytes, and the parsed JSON takes more.
+pub(crate) fn max_input_bytes(max_memory: usize) -> usize {
+    heap_bytes(max_memory) / 8
 }
 
 /// Runs `script`, the code of the plug-in `m` describes, on `call`'s input in a fresh realm → the
 /// output JSON. What it reported with `vc.progress` and `vc.log` goes to `report`.
 pub(crate) fn run(script: &Script, m: &Manifest, call: &Call<'_>, state: Run, report: &mut Report) -> Result<Vec<u8>> {
     let heap = heap_bytes(call.max_memory);
-    if !takes(call.input.len().saturating_add(call.params.len()), call.max_memory) {
+    if call.input.len().saturating_add(call.params.len()) > max_input_bytes(call.max_memory) {
         return Err(Error::Limit(SELECTION_TOO_LARGE.into()));
     }
     // The host writes the input and the parameters with serde_json, so they are UTF-8.
@@ -421,6 +421,13 @@ mod tests {
                 .unwrap();
         let input = format!(r#"{{"objects":[],"pad":"{}"}}"#, "x".repeat(200_000));
         assert_eq!(small.run(input.as_bytes(), b"{}"), Err(Error::Limit(crate::runtime::SELECTION_TOO_LARGE.into())));
+        // What it takes, which the host writes an input within, is an eighth of the heap, the
+        // parameters included.
+        let most = small.max_input_bytes();
+        assert_eq!(most, (1 << 20) / 8);
+        let padded = |len: usize| format!(r#"{{"objects":[]{}}}"#, " ".repeat(len - 14)).into_bytes();
+        let refused = |len: usize| small.run(&padded(len), b"{}") == Err(Error::Limit(crate::runtime::SELECTION_TOO_LARGE.into()));
+        assert!(!refused(most - 2) && refused(most - 1));
     }
 
     /// A result that isn't an output object, and a script without `run`, fail the run.

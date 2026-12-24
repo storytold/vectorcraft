@@ -118,6 +118,18 @@ fn a_panel_is_given_its_event_values_and_selection() {
     assert!(e.to_string().contains("panel"), "{e}");
 }
 
+/// The paths come with the anchors picked on them with Direct Selection.
+#[test]
+fn a_panel_is_given_the_picked_anchors() {
+    let mut s = session();
+    expecting(&mut s, "test.picks", Given::Input, r#""selected":{"anchors":[[0,2]],"segments":[]}"#);
+    assert!(click(&mut s, "test.picks").is_err(), "selected whole");
+    let id = s.doc().unwrap().selection.objects[0].0;
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 2]]})).unwrap();
+    let r = click(&mut s, "test.picks");
+    assert!(r.is_ok(), "the panel was not given the picked anchor: {r:?}");
+}
+
 /// With Real-time Drawing off, a click during a drag gives the panel the rectangle as the drag
 /// left it: the move by 7 pt is committed first, so commands the panel answers with act on what it
 /// was given.

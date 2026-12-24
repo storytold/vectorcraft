@@ -281,6 +281,22 @@ fn a_failure_on_any_event_takes_the_gesture_back_and_shows_why() {
     }
 }
 
+/// The anchors picked on an object a gesture changed stay picked, so the next gesture is given them
+/// too, also after one that changed nothing.
+#[test]
+fn a_gesture_keeps_the_picked_anchors() {
+    let mut s = session();
+    let id = square(&mut s);
+    choose(&mut s, "engine.tool.picks", &[("down", &json!({}))]);
+    run(&mut s, "select.anchors", json!({"id": id.0, "anchors": [[0, 1]]}));
+    for added in [1, 0] {
+        let was = steps(&s).len();
+        run(&mut s, "plugin.toolEdit", json!({"id": "engine.tool.picks", "objects": [{"id": id.0, "opacity": 0.5}]}));
+        assert_eq!(steps(&s).len(), was + added);
+        assert_eq!(s.doc().unwrap().selection.anchors.get(&id), Some(&[(0, 1)].into()));
+    }
+}
+
 /// An object locked or hidden through its layer, or one a command outside locked since the press,
 /// can't be changed by the command either.
 #[test]
@@ -402,7 +418,7 @@ fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
         };
         let d = &s.doc().unwrap().doc;
         let params = serde_json::Map::new();
-        let given = vectorcraft_plugins::tool::Given { gesture, state: &Value::Null, params: &params, objects: Some((d, &[near])) };
+        let given = vectorcraft_plugins::tool::Given { gesture, state: &Value::Null, params: &params, objects: Some((d, &[near])), selection: None };
         let kept = vectorcraft_plugins::tool::run(&plugin, &given).unwrap().state.unwrap();
         let listed = kept.get("objects").map(|o| o.as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>());
         assert_eq!(listed, reads.then(|| vec![json!(near.0)]), "{id}");

@@ -514,6 +514,20 @@ fn a_panel_that_asks_is_sent_a_selection_event_when_the_selection_changes() {
     panel.app().run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
     panel.advance(1.0);
     assert_eq!(events(&mut panel), 0);
+    // Other anchors or segments picked on the same objects: an event each.
+    let id = panel.app().session.doc().unwrap().selection.objects[0].0;
+    for (command, params) in [
+        ("select.anchors", json!({"id": id, "anchors": [[0, 1]]})),
+        ("select.anchors", json!({"id": id, "anchors": [[0, 2]]})),
+        ("select.segments", json!({"id": id, "segments": [[0, 2]]})),
+    ] {
+        panel.app().run(command, params.clone()).unwrap();
+        assert_eq!(panel.app().session.doc().unwrap().selection.objects.len(), 1, "the same object");
+        panel.advance(1.0);
+        assert_eq!(events(&mut panel), 1, "{command} {params}");
+        panel.advance(1.0);
+        assert_eq!(events(&mut panel), 0, "{command} {params}: once");
+    }
 
     // An answer with commands is refused and says why; the same selection isn't sent again.
     put(&mut panel.app(), tpl::returning(&asks, r#"{"panel":{},"commands":[{"command":"select.all"}]}"#));
