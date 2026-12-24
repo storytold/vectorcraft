@@ -429,7 +429,11 @@ impl<'a> Scene<'a> {
     /// one over another where the renderer first makes one picture of them: a see-through object
     /// whose images show through one another, and a knockout group.
     fn note_group_losses(&mut self, n: &Node, first: usize, painted: usize) {
-        if painted < 2 {
+        // An element at 0% opacity is left out, but it still cuts its shape out of the art below it.
+        let cut = painted > 0
+            && n.knockout == Knockout::On
+            && n.children().is_some_and(|c| Node::knockout_elements(c).iter().any(|c| self.is_clear(c.opacity) && !c.knockout_shape));
+        if painted < 2 && !cut {
             return;
         }
         self.note_overlapping_images(n.opacity, first);

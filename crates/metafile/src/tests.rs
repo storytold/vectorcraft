@@ -915,6 +915,22 @@ fn overlapping_images_of_a_group_drawn_as_one_picture_change_its_look() {
     }
 }
 
+/// An object at 0% opacity in a knockout group is left out, but cuts a hole in the art below it
+/// that the metafile lacks, unless its opacity defines its knockout shape.
+#[test]
+fn a_clear_object_in_a_knockout_group_changes_its_look() {
+    for (knockout, shape, changes) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let square = |inset: f64| path(shapes::rectangle(Rect::new(inset, inset, 80.0 - inset, 80.0 - inset)), red(), Paint::None, 0.0);
+        let mut hole = square(20.0);
+        (hole.opacity, hole.knockout_shape) = (0.0, shape);
+        let mut group = Node::group(NodeId(0), vec![Arc::new(square(0.0)), Arc::new(hole)]);
+        group.knockout = if knockout { vectorcraft_doc::Knockout::On } else { vectorcraft_doc::Knockout::Neutral };
+        let out = emf(&doc_with(100.0, 100.0, vec![group]));
+        assert_eq!(out.changes_look, changes, "knockout {knockout}, shape {shape}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("knockout")), changes, "knockout {knockout}, shape {shape}: {:?}", out.warnings);
+    }
+}
+
 /// The pieces of a distorted image reach over one another: they look different when the image is
 /// see-through as an object or in its pixels.
 #[test]
