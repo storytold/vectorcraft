@@ -541,8 +541,8 @@ fn a_renamed_pattern_item_comes_in_under_its_new_name() {
     assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
 }
 
-/// A pattern item whose name is over 256 characters, as an imported file's second pattern of a
-/// 256-character name is, comes into the document under its whole name.
+/// A pattern item with a name of 256 characters, its number included, as an imported file's second
+/// pattern of one long name has, comes into the document under its whole name.
 #[test]
 fn a_library_pattern_with_a_long_name_keeps_it_in_the_document() {
     let mut s = session();
@@ -551,7 +551,7 @@ fn a_library_pattern_with_a_long_name_keeps_it_in_the_document() {
     let mut lib = s.libraries.get(&id).unwrap().clone();
     lib.patterns.push(lib.patterns[0].clone());
     let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone();
-    let second = format!("{long} 2");
+    let second = format!("{} 2", &long[..254]);
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
     for time in ["first", "second"] {
         let r = run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": second}));
@@ -1058,8 +1058,8 @@ fn run_size(s: &Session, id: &Value) -> f64 {
     }
 }
 
-/// A style whose name is over 256 characters, as an imported file's second style of a 256-character
-/// name is, keeps it in the document, so using the style again finds it there.
+/// A style with a name of 256 characters, its number included, as an imported file's second style of
+/// one long name has, keeps it in the document, so using the style again finds it there.
 #[test]
 fn a_library_style_with_a_long_name_is_added_to_the_document_once() {
     let mut s = session();
@@ -1071,7 +1071,7 @@ fn a_library_style_with_a_long_name_is_added_to_the_document_once() {
     run(&mut s, "library.import", json!({"data": data.to_string()}));
     let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body", "size": 9}))["id"].clone();
     run(&mut s, "select.set", json!({"ids": [t]}));
-    let second = format!("{long} 2");
+    let second = format!("{} 2", &long[..254]);
     for time in ["first", "second"] {
         assert_eq!(run(&mut s, "library.use", json!({"kind": "paraStyle", "item": second}))["style"], second, "{time}");
         assert_eq!(run(&mut s, "library.addToCharacterStyles", json!({"item": second}))["style"], second, "{time}");
@@ -1625,6 +1625,91 @@ fn a_library_of_one_repeated_name_imports_numbered() {
     let got = run(&mut s, "library.get", json!({}));
     let colors = got["colors"].as_array().unwrap();
     assert_eq!((colors.len(), colors[1]["name"].as_str(), colors[9_999]["name"].as_str()), (10_000, Some("Red 2"), Some("Red 10000")));
+}
+
+/// A repeated name of an imported file is cut to make room for its number: items, graphic ids,
+/// groups and the library itself keep names of at most 256 characters, which stay as they are, each
+/// item in its group, when the library is exported and imported again.
+#[test]
+fn imported_long_names_are_cut_with_their_numbers() {
+    let mut s = session();
+    let long = "n".repeat(300);
+    let numbered = |sep: &str, n: usize| {
+        let suffix = format!("{sep}{n}");
+        format!("{}{suffix}", "n".repeat(256 - suffix.len()))
+    };
+    let color = |i: usize| json!({"name": long, "color": {"model": "rgb", "r": 1, "g": 0, "b": i as f64 / 16.0}});
+    let graphic = json!({"id": long, "name": long, "width": 1, "height": 1, "data": ""});
+    let lib = json!({
+        "name": long,
+        "colors": (0..11).map(color).collect::<Vec<_>>(),
+        "graphics": [graphic, graphic],
+        "groups": [
+            {"name": long, "items": [{"kind": "color", "item": numbered(" ", 2)}]},
+            {"name": long.to_uppercase(), "items": [{"kind": "graphic", "item": numbered("-", 2)}]}
+        ]
+    });
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let names = |list: &str, key: &str| got[list].as_array().unwrap().iter().map(|i| i[key].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let mut colors = vec!["n".repeat(256)];
+    colors.extend((2..=11).map(|n| numbered(" ", n)));
+    assert_eq!(names("colors", "name"), colors);
+    assert_eq!(names("graphics", "name"), colors[..2]);
+    assert_eq!(names("graphics", "id"), ["n".repeat(256), numbered("-", 2)]);
+    assert_eq!(names("groups", "name"), ["n".repeat(256), format!("{} 2", "N".repeat(254))]);
+    // A color the library has is reported by the name it is kept under.
+    let r = run(&mut s, "library.add", json!({"kind": "fillColor", "color": got["colors"][1]["color"]}));
+    assert_eq!((&r["name"], &r["existing"]), (&json!(colors[1]), &json!(true)));
+
+    let data = run(&mut s, "library.export", json!({}))["data"].clone();
+    let again = run(&mut s, "library.import", json!({"data": data}));
+    assert_eq!(again["name"], format!("{} (2)", "n".repeat(252)));
+    let after = run(&mut s, "library.get", json!({}));
+    for list in ["colors", "graphics", "groups"] {
+        assert_eq!(after[list], got[list], "{list}");
+    }
+    assert_eq!(after["groups"][0]["items"], json!([{"kind": "color", "item": colors[1]}]));
+}
+
+/// A file written when numbers went after the 256 characters: each group keeps the item it names,
+/// whatever name the item gets, in any order of the items.
+#[test]
+fn groups_of_a_file_with_longer_names_keep_their_items() {
+    let mut s = session();
+    let long = "n".repeat(256);
+    let color = |name: String, b: f64| json!({"name": name, "color": {"model": "rgb", "r": 1, "g": 0, "b": b}});
+    let graphic = |id: String, name: &str| json!({"id": id, "name": name, "width": 1, "height": 1, "data": ""});
+    let lib = json!({
+        "name": "Old",
+        "colors": [color(format!("{long} 2"), 0.25), color(long.clone(), 0.5)],
+        "graphics": [graphic(long.clone(), "A"), graphic(format!("{long}-2"), "B")],
+        "groups": [
+            {"name": "One", "items": [{"kind": "color", "item": format!("{long} 2")}]},
+            {"name": "Two", "items": [{"kind": "color", "item": long}, {"kind": "graphic", "item": format!("{long}-2")}]}
+        ]
+    });
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let (second, id) = (format!("{} 2", &long[..254]), format!("{}-2", &long[..254]));
+    let colors: Vec<(&str, f64)> =
+        got["colors"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["color"]["b"].as_f64().unwrap())).collect();
+    assert_eq!(colors, [(long.as_str(), 0.25), (second.as_str(), 0.5)]);
+    assert_eq!(got["graphics"][1]["id"], id);
+    let kept = [("One".into(), refs(&[("color", &long)])), ("Two".into(), refs(&[("color", &second), ("graphic", &id)]))];
+    assert_eq!(groups(&mut s), kept);
+}
+
+/// Long names that differ only where the number goes still get names of their own.
+#[test]
+fn imported_long_names_alike_up_to_their_numbers_stay_apart() {
+    let mut s = session();
+    let color = |end: &str| json!({"name": format!("{}{end}", "n".repeat(254)), "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}});
+    let lib = json!({"name": "Ends", "colors": [color("ab"), color("ab"), color("cd"), color("cd")]});
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let ends: Vec<&str> = got["colors"].as_array().unwrap().iter().map(|c| &c["name"].as_str().unwrap()[254..]).collect();
+    assert_eq!(ends, ["ab", " 2", "cd", " 3"]);
 }
 
 /// The full-strength color of the ink `Kiss-cut` that the color theme tests use.
