@@ -337,10 +337,8 @@ fn conceal(text: &str, mut paths: Vec<ConcealedPath>) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn step_paths(steps: &[Value]) -> Vec<&str> {
     let mut paths = Vec::new();
-    // Each value still to read, with its place in the params and whether a path key holds it. The
-    // members of `xrefPaths` are paths by the names of the external references.
+    // Each value still to read, with its place in the params and whether it names a file or a folder.
     let mut stack: Vec<_> = steps.iter().map(|step| (step, ParamsPlace::top(None), false)).collect();
-    let mut maps = Vec::new();
     while let Some((value, place, named)) = stack.pop() {
         match value {
             Value::String(path) if named => paths.push(path.as_str()),
@@ -350,18 +348,14 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
             }
             Value::Object(fields) => {
                 let carried = ParamsPlace::carried(fields);
-                for (key, field) in fields {
+                stack.extend(fields.iter().map(|(key, field)| {
                     let (below, location) = place.member(key, carried);
-                    match field {
-                        Value::Object(files) if key == "xrefPaths" && location.is_some() => maps.push(files),
-                        _ => stack.push((field, below, location.is_some())),
-                    }
-                }
+                    (field, below, location.is_some())
+                }));
             }
             _ => {}
         }
     }
-    paths.extend(maps.into_iter().flat_map(|files| files.values()).filter_map(Value::as_str));
     paths
 }
 
@@ -2338,13 +2332,15 @@ mod tests {
         let script = json!({"command": "script.run", "params": {"actions": [{"steps": [place]}]}});
         let art = json!({"command": "text.createInPath", "params": {"path": "M0 0"}});
         assert_eq!(step_paths(&[script, art]), [notes.to_string_lossy()]);
-        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": {"Plan": "/x/plan.dxf"}}}});
+        // Each external reference names a file, also one called as a key of a step.
+        let xrefs = json!({"Plan": "/x/plan.dxf", "params": "/x/doors.dxf"});
+        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": xrefs}}});
         // A file given by its bytes is named, not read.
         let placed = json!({"command": "file.place", "params": {"files": [{"name": "notes.txt", "dataBase64": "AAAA"}]}});
         let steps = [drawing, placed];
         let mut paths = step_paths(&steps);
         paths.sort_unstable();
-        assert_eq!(paths, ["/x/a.dxf", "/x/plan.dxf"]);
+        assert_eq!(paths, ["/x/a.dxf", "/x/doors.dxf", "/x/plan.dxf"]);
     }
 
     /// Canceling the batch keeps the failures before it: the log is written to its end.
