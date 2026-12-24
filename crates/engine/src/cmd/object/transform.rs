@@ -657,8 +657,11 @@ fn apply_transform_moving_guides(
         let mut ids = ids;
         edited = xf != Affine::IDENTITY;
         if edited {
-            let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled, drawn)?;
-            ids.extend(guides);
+            let move_guides = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
+                transform_selected_guides(d, sel, xf, angled, is_translation.then_some(delta))
+            };
+            let (guide_paths, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), move_guides, drawn)?;
+            ids.extend(guide_paths);
             snapped = aligned;
         }
         ids
@@ -815,6 +818,8 @@ fn apply_transform_moving_guides(
         if !is_translation {
             options["guideBox"] = json!(turn_box);
             options["guideLines"] = json!(guide_lines);
+        } else if delta != xf.translation() {
+            options[crate::history::GUIDE_STEP] = json!([delta.x, delta.y]);
         }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
@@ -1034,8 +1039,8 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 
 pub(crate) use vectorcraft_tools::nudge_step;
 
-/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the guides
-/// that move with them), else the selected ruler guides move by [`nudge_step`] in the arrow's
+/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
+/// guides selected with either), else the selected ruler guides move by [`nudge_step`] in the arrow's
 /// direction, in one undo step.
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
@@ -1064,7 +1069,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
         (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
-        return crate::cmd::path::nudge_anchors(s, &q);
+        return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
@@ -1287,6 +1292,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     match last {
         LastTransform::Matrix(m, options) => {
             let options = merge(options);
+            let guides = point_param(&options, crate::history::GUIDE_STEP).map(Point::to_vec2);
             // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
             let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
             let on_canvas = moves && is_drawn(&options) && !bool_or(&options, "copy", false) && transforms_objects(&options);
@@ -1296,10 +1302,10 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
                 let by = m.translation();
                 (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));
-                return crate::cmd::path::move_anchors_again(s, &q);
+                return crate::cmd::path::move_anchors_again(s, &q, guides);
             }
             let ids = selected_roots_to_transform(s)?;
-            apply_transform(s, "Transform Again", ids, m, &options, true)
+            apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, Placing { guides, ..Placing::default() })
         }
         LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
     }
