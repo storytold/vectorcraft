@@ -62,13 +62,14 @@ pub(crate) const MAX_CHECKED: usize = 256;
 /// The most comparisons with pages those checks make in one import, one for each page an object
 /// is on ([`drawn_alike`]); an object that needs more keeps its drawn art.
 pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * MAX_CHECKED;
-/// The most strokes with dashes aligned to corners one import draws to check against their drawn
-/// looks (apart from [`MAX_CHECKED`]); more keep their drawn looks.
+/// The most objects whose strokes have dashes aligned to corners or one centered width array that
+/// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
+/// their drawn looks.
 pub(crate) const MAX_DASH_CHECKS: usize = 256;
 
 #[cfg(test)]
 thread_local! {
-    /// How many strokes with dashes aligned to corners have been drawn on this thread to check them
+    /// How many objects [`MAX_DASH_CHECKS`] counts have been drawn on this thread to check them
     /// against their looks.
     pub(crate) static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -650,6 +651,36 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
     doc
 }
 
+/// How many pixels across the widest part of a variable-width stroke must be where it is compared
+/// with its drawn look: VectorCraft's own limit. In a thinner line, widths unlike the look's differ
+/// too little to tell apart.
+const MIN_WIDTH_PIXELS: f64 = 2.0;
+
+/// The variable-width stroke of an object compared with its drawn look: the differences are weighed
+/// against the pixels where it shows, so the object's other paints, over it or under it, don't hide
+/// widths unlike the look's.
+pub(super) struct VariedStroke {
+    /// The object, shown, with its fills and strokes and no effects, this stroke without arrowheads
+    /// and at half its opacity, so that one too faint for its edges to be compared doesn't show.
+    pub(super) with: Node,
+    /// The same without this stroke.
+    pub(super) without: Node,
+    /// The stroke's width where it is widest.
+    pub(super) width: f64,
+}
+
+impl VariedStroke {
+    /// Do its widths show at `scale` ([`MIN_WIDTH_PIXELS`])?
+    pub(super) fn shows_at(&self, scale: f64) -> bool {
+        self.width * scale >= MIN_WIDTH_PIXELS
+    }
+
+    /// The pixels where it shows over `region` at `scale`: those it changes.
+    fn shown(&self, layer: NodeId, shared: &Shared<'_>, region: Rect, scale: f64) -> usize {
+        differing(&alone(&self.with, layer, shared), &alone(&self.without, layer, shared), region, scale).map_or(0, |(any, ..)| any)
+    }
+}
+
 /// How `live` and `drawn`, drawn over `region` at `scale`, differ: the pixels that differ in
 /// lightness or colour, seen on white or on black (each is drawn on its own: white art shows only on
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
@@ -1006,7 +1037,7 @@ impl WarpedType {
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
                 let on: &[Rect] = if shown_ids.contains(&id) { &pages } else { &[] };
-                alike = warped_alike(&shown, &plain, layer, &shared, on, &mut spent);
+                alike = warped_alike(&shown, &plain, None, layer, &shared, on, &mut spent);
             }
             if alike {
                 continue;
@@ -1079,18 +1110,37 @@ pub(super) fn warps(appearance: &Appearance) -> bool {
 /// added to `spent` when they do on every one). Both are drawn on `layer`, a layer id no other node
 /// has.
 pub(super) fn drawn_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
-    alike_within(live, drawn, live.visual_bounds(), layer, shared, pages, spent)
+    alike_within(live, drawn, live.visual_bounds(), None, layer, shared, pages, spent)
 }
 
 /// [`drawn_alike`] for type under a Warp, compared over all that its effects draw, which can reach
-/// past its own box.
-pub(super) fn warped_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
+/// past its own box. The differences of an object with a variable-width stroke (`varied`) are
+/// weighed against the pixels where that stroke shows, and it draws alike only where its widths show.
+pub(super) fn warped_alike(
+    live: &Node,
+    drawn: &Node,
+    varied: Option<&VariedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+) -> bool {
     let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
-    alike_within(live, drawn, craft_geom::union_opt(live.visual_bounds(), reach), layer, shared, pages, spent)
+    alike_within(live, drawn, craft_geom::union_opt(live.visual_bounds(), reach), varied, layer, shared, pages, spent)
 }
 
-/// [`drawn_alike`], with `live` measured as `reach`.
-fn alike_within(live: &Node, drawn: &Node, reach: Option<Rect>, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
+/// [`warped_alike`], with `live` measured as `reach`.
+#[allow(clippy::too_many_arguments)]
+fn alike_within(
+    live: &Node,
+    drawn: &Node,
+    reach: Option<Rect>,
+    varied: Option<&VariedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+) -> bool {
     // Neither has any paint (type with no fill and no stroke, its drawn art the outlines unpainted):
     // both draw nothing, so they draw alike and add nothing to what the page check sees. Their
     // shapes aren't compared. Art that paints, however faintly, is compared as before.
@@ -1102,8 +1152,13 @@ fn alike_within(live: &Node, drawn: &Node, reach: Option<Rect>, layer: NodeId, s
     if !(region.is_finite() && region.width() > 0.0 && region.height() > 0.0) || region.width().max(region.height()) > 1e6 {
         return false;
     }
+    let scale = compare_scale(region);
+    if varied.is_some_and(|v| !v.shows_at(scale)) {
+        return false;
+    }
     let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
-    let Some((any, solid, inked)) = differing(&x, &y, region, compare_scale(region)) else { return false };
+    let Some((any, solid, inked)) = differing(&x, &y, region, scale) else { return false };
+    let inked = varied.map_or(inked, |v| v.shown(layer, shared, region, scale));
     if inked == 0 {
         return false;
     }
