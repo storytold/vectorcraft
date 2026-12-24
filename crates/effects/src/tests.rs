@@ -394,6 +394,20 @@ fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     std::sync::Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(im))))
 }
 
+/// [`warp_test_image`] with its top right corner moved out.
+fn distorted_warp_test_image(id: u64) -> std::sync::Arc<Node> {
+    let mut image = (*warp_test_image(id)).clone();
+    let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
+    image.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
+    std::sync::Arc::new(image)
+}
+
+/// A square path under the image of [`warp_test_image`].
+fn warp_test_square(id: u64) -> std::sync::Arc<Node> {
+    let path = shapes::rectangle(Rect::new(0.0, 60.0, 40.0, 100.0));
+    std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(id), path, vectorcraft_doc::Appearance::default()))
+}
+
 /// How many images `art` holds, and the keys they have.
 fn warp_test_images(art: &Node) -> (usize, std::collections::BTreeSet<String>) {
     let (mut n, mut keys) = (0, std::collections::BTreeSet::new());
@@ -450,12 +464,8 @@ fn warped_images_stay_within_the_object_budget() {
     // An image squashed to no height is not cut, so it takes no room from the image beside it:
     // undistorted and squashed between two warps, or distorted and squashed after one.
     for (distorted, after) in [(false, true), (true, false)] {
-        let mut squashed = (*warp_test_image(2)).clone();
-        if distorted {
-            let corners = [(0.0, 0.0), (50.0, 0.0), (40.0, 40.0), (0.0, 40.0)];
-            squashed.extras_mut().image_quad = Some(Box::new(corners.map(|(x, y)| Point::new(x, y))));
-        }
-        let mut art = Node::group(NodeId(1), vec![Arc::new(squashed), warp_test_image(3)]);
+        let squashed = if distorted { distorted_warp_test_image(2) } else { warp_test_image(2) };
+        let mut art = Node::group(NodeId(1), vec![squashed, warp_test_image(3)]);
         let mut warped = warp(&mut art, 1);
         if let Some(NodeKind::Image(im)) = art.children_mut().map(|c| &mut Arc::make_mut(&mut c[0]).kind) {
             im.xf = Affine::scale_non_uniform(1.0, 0.0) * im.xf;
@@ -470,16 +480,17 @@ fn warped_images_stay_within_the_object_budget() {
         assert_eq!((made, left), (Some((true, 0)), 0), "distorted: {distorted}");
         assert_eq!(warp_test_images(&art), (201, k()), "distorted: {distorted}");
     }
-    // Measuring the bent image takes nothing from the limit, which refuses the art when the pieces do
-    // not fit: the effects after the Warp are placed by those bounds.
-    let mut art = Node::group(NodeId(1), vec![warp_test_image(2)]);
-    let warped = warp(&mut art, 1);
-    let bent = warped.bounds(&art);
-    for room in [cost - 1, cost] {
-        let mut left = room;
-        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || (warped.bounds(&art), 0));
-        assert_eq!(made, (room == cost).then_some((bent, 0)), "room for {room} objects");
-        assert!(room < cost || left == cost, "{left} of {room} objects left");
+    // A distorted image that a Warp bends and a Transform then flattens is not cut. A limit without
+    // room to measure it bent still refuses the art, as the Transform is placed by those bounds.
+    let (arc, flat) = (fx("warp.arc", json!({"bend": 50})), fx("distort.transform", json!({"scaleV": 0})));
+    let run = || {
+        let mut art = Node::group(NodeId(1), vec![distorted_warp_test_image(2), warp_test_square(3)]);
+        crate::reshape::reshape_leaves_within(&mut art, &[&arc, &flat], Budget::EFFECTS, None);
+        (art.children().and_then(|c| c[1].geometric_bounds()), 0)
+    };
+    let placed = run();
+    for (mut left, room) in [(cost - 1, false), (2 * cost, true)] {
+        assert_eq!(vectorcraft_doc::live::with_inner_placement_work(&mut left, run), room.then_some(placed), "room to measure: {room}");
     }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
