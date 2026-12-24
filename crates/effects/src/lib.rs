@@ -143,7 +143,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
-pub use type_reach::{ProjectedBounds, glyphs_box, placed_type_reach, type_reach_past, type_reach_within};
+pub use type_reach::{ProjectedBounds, glyphs_box, past_box, placed_type_reach, type_reach_past, type_reach_within};
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
@@ -167,8 +167,8 @@ pub use geometry::{
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};
 pub use params::{
-    any_plugin_paints_output, check_returned_effect, default_params, has_geometry, has_painted_plugin_effect, has_plugin_effect, is_geometry,
-    is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
+    any_plugin_paints_output, check_returned_effect, default_params, has_effect_shaped_by_paint, has_geometry, has_painted_plugin_effect,
+    has_plugin_effect, is_geometry, is_geometry_only, is_raster, merged_params, new_effect, plugin_revision, scale_effect, upgrade_params,
 };
 /// What a live-effect plug-in shows besides its geometry: lines the canvas draws above the artwork
 /// and nothing else does ([`apply_geometry_bez_showing`]).

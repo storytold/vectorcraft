@@ -878,6 +878,9 @@ struct Drawn<'s, 'd> {
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
+    /// The [`Self::member_extent`] of each instance in the symbol art being measured, by all of its
+    /// values: art with hidden members is measured twice ([`Self::symbol_art_extent`]).
+    nested_extents: RefCell<HashMap<String, Option<Rect>>>,
     instances: Cell<InstanceCount>,
     /// Whether an instance was refused because none were left.
     ran_out: Cell<bool>,
@@ -894,6 +897,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             symbols,
             symbol_checks: RefCell::default(),
             symbol_paint: RefCell::default(),
+            nested_extents: RefCell::default(),
             instances: Cell::new(InstanceCount::FULL),
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
@@ -1111,6 +1115,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 let outer = self.in_symbol_art.replace(true);
                 let bounds = self.symbol_art_extent(n, &art);
                 self.in_symbol_art.set(outer);
+                if !outer {
+                    self.nested_extents.borrow_mut().clear();
+                }
                 return Some(Painted { bounds, raster: true });
             }
             let measure = |c: &Node| self.bounds_in(c, a);
@@ -1193,11 +1200,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// [`Self::raster_extent`] of symbol instance `n`, which places `art` ([`Self::raster_art`]).
     /// The renderer grows the box of the art on every side by the farthest reach of the effects in
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
-    /// geometry effects on the instance it finds that reach in the symbol's art, scaled and turned
-    /// whole without 9-slice guides or the instance's paint overrides, and it multiplies the reach
-    /// by the instance's art stroke scale when that is above 1. Art that takes the effects of the
-    /// instance's fill or stroke is grown from the box with those effects, and then by the raster
-    /// effects of that fill or stroke again.
+    /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
+    /// paint overrides, scaled and turned whole without 9-slice guides, past the box of the art as the
+    /// symbol has it and of the art with the overrides, with and without the hidden members of the art
+    /// ([`vectorcraft_doc::symbol_overrides::reach_past_art`]), and it multiplies the reach by the
+    /// instance's art stroke scale when that is above 1. Art that takes the effects of the instance's
+    /// fill or stroke is grown from the box with those effects, and then by the raster effects of that
+    /// fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         if self.projects(n) {
@@ -1205,9 +1214,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let rows = has_item_geometry(n) || has_instance_row_raster(n);
         if !rows && geometry_effects(n).is_empty() && n.projection().is_none() {
-            let mut source = self.symbols.measure_art(symbol, |art| Node::clone(art))?;
-            source.transform(*xf, false);
-            let reach = self.member_extent(&source).zip(source.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b));
+            let source = self.symbols.measure_art(symbol, Arc::clone)?;
+            let past = |shown: &Node, boxes: &[&Node]| {
+                let Some(extent) = self.member_extent(shown) else { return 0.0 };
+                boxes.iter().filter_map(|n| n.visual_bounds_with(self.symbols)).map(|b| farthest_side(extent, b)).fold(0.0, f64::max)
+            };
+            let reach = vectorcraft_doc::symbol_overrides::reach_past_art(&source, &n.extras().symbol_overrides, *xf, past);
             let reach = reach * n.art_stroke_scale().max(1.0);
             return n.visual_bounds_with(self.symbols).map(|b| b.inflate(reach, reach));
         }
@@ -1263,8 +1275,28 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The area `n` takes in the [`Self::raster_extent`] of a group around it: its own, with its own
-    /// raster effects.
+    /// raster effects. An instance in symbol art is measured once while that art is measured, unless
+    /// no instances were left to measure in it.
     fn member_extent(&self, n: &Node) -> Option<Rect> {
+        if !self.in_symbol_art.get() || !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return self.fresh_member_extent(n);
+        }
+        let key = format!("{n:?}");
+        if let Some(extent) = self.nested_extents.borrow().get(&key) {
+            return *extent;
+        }
+        let outer = self.ran_out.replace(false);
+        let extent = self.fresh_member_extent(n);
+        let complete = !self.ran_out.get();
+        self.ran_out.set(outer || !complete);
+        if complete {
+            self.nested_extents.borrow_mut().insert(key, extent);
+        }
+        extent
+    }
+
+    /// [`Self::member_extent`], measured whether or not it is kept.
+    fn fresh_member_extent(&self, n: &Node) -> Option<Rect> {
         if let Some(art) = crop_marks_art(n) {
             return self.raster_extent(&art);
         }
