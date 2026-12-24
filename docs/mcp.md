@@ -2324,7 +2324,7 @@ of a path directly in a series: a weight set with `stroke.set`, `stroke.weightUp
 made, placed or edited with `paint.editGradient`, `paint.setGradientGeom`, `paint.freeform.addPoint`,
 `paint.freeform.setPoint`, `paint.freeform.deletePoint`, `paint.freeform.addLine` or `paint.freeform.splitLine`; and a
 color changed by `paint.invert`, `paint.complement`, `edit.colors.invert`, `edit.colors.adjustBalance`,
-`edit.colors.saturate`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
+`edit.colors.saturate`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
 `edit.colors.blendFrontToBack`, `edit.colors.blendHorizontally`, `edit.colors.blendVertically`, `recolor.apply`,
 `addon.color.filter`, `addon.color.applyNearestSwatch` or the ink limit of `addon.color.printFixes`. The recolor
 commands store it too when they are given a series group, the graph or a group that holds the graph. A row a command
@@ -2539,9 +2539,11 @@ While the active tool paints with the proxy's color (the Live Paint Bucket, the 
 drawn the same way, and the selected objects' opacities and blend modes do not apply.
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
 selection's bounds with the selected objects hidden, as the canvas shows it (locked art, opacity, blend modes and
-images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
+images included; template layers and guides left out, as exports leave them out, also of the fills, strokes and effects
+of the layers around a template sublayer; the artboard's white where nothing
 is drawn). With `color` omitted or null and an active fill or stroke row on a targeted layer, the background is
-read at the layer's center and includes the artwork and rows drawn below that row. This works with no selected
+read at the layer's center, measured without its template sublayers unless it holds nothing else, and includes the
+artwork and rows drawn below that row. This works with no selected
 objects when the layer has artwork with measurable bounds. Contents and the other appearance rows follow their
 drawing order. With an explicit `color`, the sample uses the selected objects. A picked object of a dynamic symbol
 instance hides only itself, and the color is read at its own center.
@@ -3035,11 +3037,25 @@ with `flattenerPreset` (empty: High Resolution; `high`, `medium`, `low` or a sav
 and `flattener` options over it (the preset fields of `object.flattenTransparency`). Export trimming follows the
 General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
-given in `flattener` are not used). In every PDF, an opaque image alone in a clipping path whose outline is longer than
-125,000 pt where the page shows it is written once for each of several shorter parts of the path, which overlap; the file holds the image once.
-When that path holds one more clipping path around the image, as when the image is also clipped to the pixels its art
-paints, each part is in both paths, so the gaps stay open. The path stays whole when it has a fill, when the inner path has a fill or a stroke, when the image or the group of the inner path
-has opacity, a blend mode, an effect or an opacity mask, when that group is isolated or a knockout group, when the image has a color or a distortion, when it needs more than 128 parts or its detail is too dense to divide, and when a part is more than
+given in `flattener` are not used). In every PDF, a fill, a stroke or a clipping path whose outline is longer
+than 125,000 pt where the page shows it is written in several shorter parts, which overlap (the outline of a stroke goes
+along both sides of its path). Fills and strokes with an opaque color, or an opaque linear or radial gradient, are painted
+once for each part, and so is an opaque image, without a distortion or a color of its own, alone in a clipping path; the
+file holds the image once. When that path holds one more clipping path around the image, without a fill or a stroke and
+in a group that only clips (no opacity, blend mode, effect or opacity mask, and not isolated or a knockout group), as
+when the image is also clipped to the pixels its art paints, each part is in both paths, so the gaps stay open. Other
+fills and strokes (with opacity, a blend mode, see-through gradient stops, a pattern, or a diamond, freeform, dithered,
+repeating or reflecting gradient) and other art in a clipping path are drawn once through a soft mask of the parts. In a
+CMYK document, a page with such a mask is in a group that blends in CMYK, as a page with other transparency is. A PDF
+1.3 file has no soft masks, and `file.print` with a preset in `settings.advanced.flattenerPreset` writes none for a long
+path, except on a page where the flattener leaves transparency (images with see-through pixels, overprints on plates).
+Without masks, other fills and strokes are painted once for each part too, except those with one of the gradients just
+named, which stay whole. Opaque images and paths with plain fills and strokes are then drawn again for each part of a
+clipping path, up to 16,384 objects in all, those drawn again for long clipping paths inside it included, and a clipping
+path that has a fill or holds other art stays whole.
+A path also stays whole when it needs more than 128 parts, when its detail is too dense to divide or a stroked contour
+has no segment to cut, when it is millions of points from the document's origin (a stroke is still drawn in several
+there when each holds whole contours), when it would need a mask inside a knockout group, and when a part is more than
 32,767 of the page's units along or up it in a PDF 1.3, PDF 1.4 or PDF/A file (a unit is a point, or the page's `UserUnit` where it has one). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
@@ -3172,7 +3188,7 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
 swatches, brushes, symbols, variables and data sets, and the text values of data sets) are read as Windows-1252 unless
-`document.open` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
+`document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
 unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
 
@@ -8264,7 +8280,13 @@ already walks Image Trace. Short agent entry points:
   its clip group is an error. `dx` and `dy` are point offsets, defaulting to Paste Offset; both instances can be
   moved and transformed independently. Use `symbol.edit` to edit their shared artwork or `symbol.breakLink` to
   unlink one. The result includes `name`, `original` and `id`),
-  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`nineSlice` bool turns
+  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`newName`
+  renames the symbol in everything that shows it, in one undo step: its instances, inline graphics in type, and the
+  graphics and Map Art maps on 3D objects and type paths, in the layers, in the art of symbols, patterns, graph designs,
+  brushes and opacity masks, and in graphic styles. The areas of a Repeater's template that an unnamed instance fills by the
+  symbol's name take the new name too. When another repeated object has the old name, or another repeated object or area has the
+  new one, those areas keep their name and the instance takes the old name as its object name. The areas keep their art either
+  way; `nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
@@ -10356,9 +10378,9 @@ back where the press found it, leaves the maps as they were stored and the dialo
 
 ## Edit Colors and Recolor Artwork
 
-`edit.colors.invert`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`, `edit.colors.saturate`,
-`edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or `ids`) in one undo step:
-fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
+`edit.colors.invert`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
+`edit.colors.saturate`, `edit.colors.adjustBalance` and `recolor.apply` recolor everything inside the selection (or
+`ids`) in one undo step: fills, strokes, text, gradient stops, gradient-mesh points, colorized image fills, embedded images (a recolored copy of
 the image; linked images are left alone) and the tiles of pattern fills and strokes (a recolored copy saved as a new
 pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized image fills are recolored when fills are in
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
@@ -10368,7 +10390,8 @@ with one gray channel, so a PDF writes it in gray.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
-leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
+hides pixels, because a CMYK image can't be masked.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
 PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
@@ -10385,6 +10408,37 @@ The `edit.colors.*` commands other than `edit.colors.toIndexed`, `edit.colors.ov
 `includeCmyBlacks` or `includeSpotBlacks` that is not true or false with `` `fill` must be true or false ``, naming the
 key, a `percentage` that is not a number with `` `percentage` must be a number ``, and a `mode` that is not a string
 with `` `mode` must be a string ``. They change nothing and record no undo step. A null counts as a key left out.
+
+`edit.colors.toCMY` (Edit › Edit Colors › Convert to CMY) stores each color as a CMYK color with no black (K = 0), so
+that only the cyan, magenta and yellow plates print it. It takes the params of `edit.colors.invert`. The new color is
+the mix of the three inks closest to how the old color prints in the document's CMYK working space. The fill and stroke
+of a type path are converted with its type. These rules are VectorCraft's own:
+
+* Black and very dark colors become the closest mix, close to 100% of each ink. In the built-in press spaces that mix is
+  lighter than black ink, and in Device CMYK (uncalibrated) it shows the same. The three inks total at most 300%, the
+  limit of the built-in press spaces. The total ink limit of a CMYK profile loaded from a file is not read, so check it
+  for dark colors.
+* A CMYK color that has no black keeps its inks and its swatch link. A color that changes loses its link to a global or
+  spot swatch and becomes a process color; the swatch itself stays as it is. A gradient stop that prints black beside
+  its spot ink also loses its link. `[Registration]` keeps printing on every plate.
+* An opaque embedded image is stored as a CMYK image with no black in any pixel. Its pixels are read from a table of
+  converted colors, so a pixel can differ slightly from the same color in a fill. An image that can't be stored as CMYK,
+  such as an RGB image with transparent pixels or with pixels a Color Mask hides, stays as it is, and `warning` gives the
+  number of such images. `warningDetails` then lists each warning on its own. A CMYK image shown with its embedded
+  profile is matched in that profile, not in the document's CMYK space.
+* Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and brushes and the
+  colors in effects, such as a shadow's, stay as they are and can still print with black. A brush that colorizes its art
+  with Tints and Shades mixes black into the stroke color.
+* A grayscale image with transparency that is colorized in black, or in a spot color that the command changes, can't take
+  the new process color. That is a spot color that prints black, or one other than white that is not stored as CMYK,
+  such as an RGB cyan. With one in the selection the command is an error that changes nothing, unless `fill: false`
+  leaves its color out. A pattern's tile is recolored whole, fills included, so such an image in the tile of a pattern
+  stroke is an error with `fill: false` too, unless `includePatterns: false` leaves the pattern out.
+* The colors have no black in the document. A PDF export or print that converts them to another CMYK profile separates
+  them again and can add black. With a CMYK destination, `preserveNumbers` keeps the inks in the exported file, except
+  those of an image whose own profile differs from the destination. An RGB destination converts them to RGB. When the
+  file carries an ICC profile, the software that prints it can still convert the colors and add black, so check its
+  separations.
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.
@@ -13872,8 +13926,8 @@ its strokes' effects (drop shadow offsets and blur, offsets, radii…; `effect.l
 relative Roughen, Tweak and Zig Zag sizes stay percentages), in groups and layers too. With it off, nothing painted
 changes size, and type keeps its character strokes' weight. With Scale Corners off, live corner radii keep their
 size. The journal entry of a scaling command records the `strokes` and `corners` it used, so actions replay alike.
-`object.transformAgain` applies the last transform's matrix with the `copy`, `strokes`, `corners`, `patterns` and
-`typeAreas` values that transform used, and a true or false value given in its own params takes precedence. After a
+`object.transformAgain` applies the last transform's matrix with the `copy`, `strokes`, `objects`, `corners`,
+`patterns` and `typeAreas` values that transform used, and a true or false value given in its own params takes precedence. After a
 drag of art without a pattern, `patterns` follows the preference `transformPatternTiles`. After a Direct Selection or
 Group Selection drag that moved direct-selected anchors (`path.moveAnchors`), it moves the selected anchors and the
 objects selected whole by the same distance. Its journal entry records the `strokes`, `corners` and `patterns` it
@@ -19764,7 +19818,7 @@ only by its number opens as a black spot color. An object whose winding flag is 
 any other with even-odd. Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
 merge and only some of them are hidden or locked, their art is hidden or locked object by object. Hidden guidelines go
 on a hidden layer named Hidden guides, and the other guides go on the top shown layer. A uniform
-transparency (version 13 and later) becomes the object's opacity, and its merge mode the object's blend mode.
+transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings. Text, bitmaps, blends, contours, brush strokes, other objects the
 reader doesn't read yet, fountain, pattern, texture and PostScript fills, and outline arrowheads are left out, and
@@ -22914,7 +22968,10 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
+parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
+values equal, else null. Setting it to a saved name applies that preset; an unknown name, or a preset whose values the
+plug-in no longer accepts, is an error. A parameter the plug-in itself names `preset` keeps the field.
+A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
 lists `settings` or `cache` keeps settings or a cache of its own in the `Plug-ins` folder
 (VectorCraft's own caps: 256 settings and 1 MiB, 512 MiB of cache): `plugin.list` and `plugin.info` give the cache's
 size as `cacheBytes`, `plugin.clearCache {id?}` empties the cache of one plug-in or of all of them and returns

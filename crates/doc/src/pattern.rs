@@ -1857,6 +1857,9 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             if let Some(blank) = blank_type {
                 return crate::live::envelope_content_geometry(n, m, blank);
             }
+            if let Some(b) = n.extras().layout_box {
+                return Some(m.transform_rect_bbox(b));
+            }
             if m == Affine::IDENTITY {
                 return n.geometric_bounds();
             }
@@ -2615,7 +2618,7 @@ impl RepeatSpec {
                 let symbols = doc.symbol_boxes();
                 let mut instances = false;
                 for n in self.repeated() {
-                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().layout_box.is_some());
                 }
                 let authored = || self.repeated().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
                 self.copies_bounds(|| if instances { authored() } else { self.source_bounds() }, &symbols)

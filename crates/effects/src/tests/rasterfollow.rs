@@ -692,6 +692,7 @@ fn a_fills_shadow_follows_the_fills_own_transform() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = baked.node(NodeId(11)).unwrap();
@@ -751,6 +752,7 @@ fn a_fills_own_transform_leaves_the_shadow_after_it() {
         assert!(!expanded.is_empty() && near(&expanded, &vec![(10.0, 0.0); expanded.len()]), "{effects:?}: expanded {expanded:?}");
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = shadows_in(baked.node(NodeId(18)).unwrap());
@@ -1069,6 +1071,7 @@ fn nested_and_baked_directions_match_canvas() {
     // Baked for export: the Transform effect is applied and the filter keeps the turned light.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(36, vec![relief(), turn()])).unwrap();
     d.insert(Some(layer), 1, g).unwrap();
     let baked = bake_document(&d).unwrap();
@@ -1092,6 +1095,7 @@ fn nested_group_turns_round_the_light_once() {
     assert_eq!(lights_in(&art), vec![Light::TopLeft; 2]);
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, outer).unwrap();
     let baked = bake_document(&d).unwrap();
     for id in [42, 43] {
@@ -1151,6 +1155,7 @@ fn expanded_and_exported_objects_keep_the_shadow_the_canvas_draws() {
     // A path and a group, baked for export.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(8, effects.clone())).unwrap();
     let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(square(10, vec![]))]);
     g.appearance.effects = effects.clone();
@@ -1213,6 +1218,7 @@ fn a_groups_transform_moves_its_members_shadows() {
         assert!(near(&shadows_in(&art), &[want; 3]), "{params}: drawn {:?}", shadows_in(&art));
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, g).unwrap();
         let baked = bake_document(&d).unwrap();
         for id in [21, 22, 23] {
@@ -1479,6 +1485,7 @@ fn an_objects_transform_moves_its_fills_shadows() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let drawn = shadows_in(baked.node(NodeId(40)).unwrap());
