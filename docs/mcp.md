@@ -21895,12 +21895,14 @@ styles carry it, and Reset Panel sets it back to none. The change is one undo st
 ```
 ## Mojikumi Set
 
-`text.setFormat {mojikumi: "none"|"yakumonoHankaku"|"gyomatsuYakumonoHankaku"|"gyomatsuYakumonoZenkaku"|"yakumonoZenkaku"|"lineEndHalf"}`
+`text.setFormat {mojikumi: "none"|"yakumonoHankaku"|"gyomatsuYakumonoHankaku"|"gyomatsuYakumonoZenkaku"|"yakumonoZenkaku"|"gyomatsuYakumonoZenkakuOrHankaku"|"tsumeGumi"|"betaGumi"|"lineEndHalf"}`
 sets the Paragraph panel's Mojikumi Set (shown with the East Asian options) of the paragraphs of the selected type (or
 `ids`, or the paragraphs a `start` / `end` range touches): how full-width Japanese punctuation is spaced. The menu lists
-the five predefined sets the help page names, then Line-end Punctuation Half Width
-(https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-mojikumi-for-japanese-text-composition.html).
-The spacing of each set below is VectorCraft's own rule. An opening bracket's empty half em is before it; a closing
+the eight predefined sets the help pages name, then Line-end Punctuation Half Width
+(https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/use-mojikumi-for-japanese-text-composition.html,
+https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/format-japanese-text-mojikumi-kinsoku.html).
+The spacing of each set below is VectorCraft's own rule, except the values of GyomatsuYakumonoZenkakuOrHankaku,
+TsumeGumi and BetaGumi, which a public guide lists. An opening bracket's empty half em is before it; a closing
 bracket's, a comma's and a full stop's is after it; a middle dot (・) has a quarter em on each side.
 
 - **None** sets every character at its full advance.
@@ -21913,17 +21915,60 @@ bracket's, a comma's and a full stop's is after it; a middle dot (・) has a qua
   Japanese and Latin letters or digits.
 - **YakumonoZenkaku** keeps punctuation full width everywhere, with no added space between Japanese and Latin text; it
   sets characters as None does.
+- **GyomatsuYakumonoZenkakuOrHankaku** keeps punctuation full width inside the line. A closing bracket, comma or full
+  stop ending a line is set full width where the line has room for it and half width where it has not, an opening
+  bracket starting a line is set flush, a middle dot ending a line keeps the quarter em after it, and no space is added
+  between Japanese and Latin text.
+- **TsumeGumi** sets punctuation half width without the space around it, as YakumonoHankaku does, with an eighth of an
+  em after a full stop inside a line, unless a middle dot or another closing mark follows it, and no added space between
+  Japanese and Latin text.
+- **BetaGumi** is GyomatsuYakumonoZenkakuOrHankaku with an eighth of an em between Japanese and Latin letters, and none
+  next to digits. A gap after a full stop closes to no less than an eighth of an em, unless a middle dot follows, where
+  it can close to nothing (`。・`), or another closing mark, where there is none to start with (`。」`). The gaps close and
+  open in another order, which the table below gives.
 - **Line-end Punctuation Half Width** (new type made with the Type tools and `text.create`) lets consecutive
   punctuation share one half-em space, sets an opening bracket starting a line flush with its start and a closing
   bracket, comma or full stop ending a line half width, and puts a quarter em between Japanese and Latin letters or
   digits.
 
+The rules above for a mark that starts or ends a line apply to left-to-right paragraphs, in horizontal and vertical type.
+In a right-to-left paragraph an opening bracket starting a line is not set flush, and a closing bracket, comma, full
+stop or middle dot ending a line is not narrowed for it: with GyomatsuYakumonoZenkakuOrHankaku and BetaGumi a closing
+mark is full width there even where that breaks the line earlier.
+
+GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi give each gap inside a line a range, in percent of an em as
+minimum/preferred/maximum (priority). A justified line that the Every-line Composer sets, or one that Kinsoku Shori Type
+pushes a character in on, closes its gaps down to the minimum, and a justified line opens them up to the maximum, the
+lowest priority number first. Room still left goes to every gap next to a Japanese character alike. A
+paragraph with a comma or full stop that Burasagari may hang is broken line by line even with the Every-line Composer, so
+its lines close their gaps only for a character pushed in; `text.setFormat {burasagari: "none"}` removes that reason. A
+paragraph is broken line by line for other reasons too, such as a Kinsoku Shori Type of `pushInFirst` or `pushOutFirst`
+with a character that Kinsoku Set keeps off a line's start or end. The values are from the Japanese typography guide,
+pp. 38 to 40 (https://download.adobe.com/pub/adobe/jp/pdf/2604/Ai_Mojikumi_Guide.pdf).
+
+| Gap | GyomatsuYakumonoZenkakuOrHankaku | TsumeGumi | BetaGumi |
+|---|---|---|---|
+| Before an opening bracket, after a closing one | 0/50/50 (3) | 0/0/50 (3) | 0/50/50 (2) |
+| After a comma | 0/50/50 (2) | 0/0/50 (2) | 0/50/50 (3) |
+| After a full stop, before an opening bracket | 0/50/50 (3) | 0/12.5/50 (1) | 12.5/50/50 (4) |
+| After a full stop, before other text | 0/50/50 (last) | 0/12.5/50 (1) | 12.5/50/50 (4) |
+| On each side of a middle dot | 0/25/25 (1) | 0/0/25 (4) | 0/25/25 (1) |
+| Between Japanese text and a Latin letter | 0/0/12.5 (4) | 0/0/12.5 (1) | 12.5/12.5/25 (4) |
+| Between Japanese text and a Latin digit | 0/0/12.5 (4) | 0/0/12.5 (1) | 0/0/12.5 (4) |
+
+VectorCraft's own rules cover what the guide does not list: opening brackets in a row, and closing brackets, commas and
+full stops in a row, have no space of their own between them, though a justified line can put some of the room still
+left there; a middle dot next to punctuation has the middle dot's space; a full-width unit symbol such as ㎡ counts as
+Japanese text, and so does any other symbol next to a bracket, comma, full stop or middle dot; Korean takes no space next
+to Latin text. A Before or After Latin Text of the paragraph replaces the preset's range on that side.
+
 The space a set adds between Japanese and Latin text is not kept at a line's end. Both composers measure each line as it
-is set, and vertical type follows the same rules down the column. Punctuation that Proportional Metrics re-spaced, and
-tate-chu-yoko, keep their width. Documents from before the setting and imported text keep `none`, which isn't saved;
-paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half Width. Any other value is refused and
-the type is left as it was. One undo step. `.ai` editing data does not hold the set: a save reports a paragraph with
-any set other than None or Line-end Punctuation Half Width as left out, and the paragraph reads back without it.
+is set, and vertical type follows the same rules down the column. Punctuation that Proportional Metrics re-spaced,
+tate-chu-yoko and warichu keep their width. Documents from before the setting and imported text without a set keep
+`none`, which isn't saved; paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half Width. Any
+other value is refused and the type is left as it was. One undo step. Type in an `.ai` file whose editing data names one
+of the predefined sets opens with that set. An `.ai` save writes no Mojikumi set, so every paragraph reads back with
+None. The save reports the sets it leaves out, except Line-end Punctuation Half Width.
 
 With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
 Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
@@ -21946,13 +21991,17 @@ where a lower priority number is adjusted first. The classes are `openingBracket
 `middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a
 previous class and `lineEnd` as a next one for a line's ends; the other way round is refused. Type on a path does not
 use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
-without a rule takes the spacing of `base`. `from` names the set a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and
-those that use a set left out take its base. `type.mojikumiSets.list` returns `{sets}`.
+without a rule takes the spacing of `base`. A new set can't take the name of a built-in one. A set the document already
+has under such a name stays: `text.setFormat {mojikumi}` takes a value listed above as the built-in set (`betaGumi`), and
+the name in another case (`BETAGUMI`) as the document's. `from` names the set a renamed one replaces. Paragraphs and
+styles that use an edited set take its new rules and name, and those that use a set left out take its base.
+`type.mojikumiSets.list` returns `{sets}`.
 
 `text.setFormat {mojikumi: name}` chooses a custom set by name. This name, `from` and the names of the sets are compared in
 lowercase: `editorial` finds `Editorial`, but `STRASSE` does not find `Straße`. The Paragraph panel's Mojikumi Set lists
-the document's sets after the built-in ones. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a
-space leaves the space out of the line's width.
+the document's sets after the built-in ones, and adds "(custom)" to the name of one that reads the same as a built-in
+set's label. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a space leaves the space out of
+the line's width.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.mojikumiSets.set","params":{"sets":[{"name":"Editorial","base":"yakumonoHankaku","rules":{"ideographic":{"westernLetter":{"minimum":125,"desired":250,"maximum":500,"priority":1}}}}]}}}

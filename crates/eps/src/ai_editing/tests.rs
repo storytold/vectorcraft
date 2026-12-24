@@ -7607,6 +7607,9 @@ fn predefined_mojikumi_sets_are_reported_as_left_out() {
         (Mojikumi::GyomatsuYakumonoHankaku, true),
         (Mojikumi::GyomatsuYakumonoZenkaku, true),
         (Mojikumi::YakumonoZenkaku, true),
+        (Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, true),
+        (Mojikumi::TsumeGumi, true),
+        (Mojikumi::BetaGumi, true),
     ] {
         let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "「かな」。", style(14.0, Color::BLACK));
         t.para.mojikumi = set;

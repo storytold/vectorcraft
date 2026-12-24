@@ -627,6 +627,9 @@ fn mojikumi_sets(doc: &Val) -> Vec<Option<Mojikumi>> {
         "GyomatsuYakumonoHankaku" => Some(Mojikumi::GyomatsuYakumonoHankaku),
         "GyomatsuYakumonoZenkaku" => Some(Mojikumi::GyomatsuYakumonoZenkaku),
         "YakumonoZenkaku" => Some(Mojikumi::YakumonoZenkaku),
+        "GyomatsuYakumonoZenkakuOrHankaku" => Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+        "TsumeGumi" => Some(Mojikumi::TsumeGumi),
+        "BetaGumi" => Some(Mojikumi::BetaGumi),
         _ => None,
     })
 }
@@ -3001,7 +3004,8 @@ mod tests {
         let doc = read(
             b"/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> << /0 << /0 (GyomatsuYakumonoHankaku) >> >> \
               << /0 << /0 (GyomatsuYakumonoZenkaku) >> >> << /0 << /0 (YakumonoZenkaku) >> >> \
-              << /0 << /0 (TsumeGumi) >> >> << /0 << >> >> ] >> >>",
+              << /0 << /0 (GyomatsuYakumonoZenkakuOrHankaku) >> >> << /0 << /0 (TsumeGumi) >> >> << /0 << /0 (BetaGumi) >> >> \
+              << /0 << /0 (Editorial) >> >> << /0 << >> >> ] >> >>",
         )
         .unwrap();
         assert_eq!(
@@ -3011,6 +3015,9 @@ mod tests {
                 Some(Mojikumi::GyomatsuYakumonoHankaku),
                 Some(Mojikumi::GyomatsuYakumonoZenkaku),
                 Some(Mojikumi::YakumonoZenkaku),
+                Some(Mojikumi::GyomatsuYakumonoZenkakuOrHankaku),
+                Some(Mojikumi::TsumeGumi),
+                Some(Mojikumi::BetaGumi),
                 None,
                 None
             ]

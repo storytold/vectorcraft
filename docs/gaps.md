@@ -612,7 +612,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   variables, some bitmap glyph types and color glyphs in ruby; the split caret on paths and at warichu boundaries, and
   the composer choice and diacritic positions in `.ai`, EPS and PDF files.
 - **Missing, advanced type:** the Mojikumi Settings dialog (custom mojikumi sets are done through commands and the
-  Paragraph panel's menu), import and export of `.mjk` files, and the TsumeGumi and BetaGumi presets; the Retype
+  Paragraph panel's menu) and import and export of `.mjk` files; the Retype
   panel's scan mode and its script menu; and Retype recognition depth. Retype (#4934) lists the exactly matching
   fonts, installed fonts not yet loaded included, near matches from loaded fonts, and fonts for readable lettering in
   a placed image; `type.retype` takes near matches within a tolerance and words outlined as one compound path, in
