@@ -179,54 +179,108 @@ fn raster_settings(r: &Obj, doc: &mut Document) {
 /// the tokens of the editing data, for the art styles: they come before the `/Document`.
 #[derive(Default)]
 pub(super) struct RasterPpi {
-    /// The number just read (NaN after another number or before `/Real` or `/Bool`), then whether
-    /// `/Int` followed it.
-    number: Option<(f64, bool)>,
+    /// The entry being read.
+    entry: RasterEntry,
     /// The first `dpi.` of each dictionary being read, the innermost last (at most [`MAX_DEPTH`]):
-    /// `None` before one, `Some(None)` when its value isn't a resolution.
-    open: Vec<Option<Option<f64>>>,
-    /// The resolution in the dictionary whose `;` was just read: its key follows.
+    /// NaN when its value isn't a resolution.
+    open: Vec<Option<f64>>,
+    /// The `dpi.` of the dictionary that the entry being read holds.
     closed: Option<f64>,
-    /// The last resolution found.
+    /// The resolution: `None` when the data gives none, NaN when it gives one that isn't read or
+    /// more than one.
     pub found: Option<f64>,
+}
+
+/// What [`RasterPpi`] keeps of a dictionary entry's values.
+#[derive(Default)]
+struct RasterEntry {
+    /// How many values were read.
+    count: usize,
+    /// The first value, when it is a number.
+    number: Option<f64>,
+    /// The second value is `/Int`.
+    int: bool,
+    /// The last value, when it is a string (in hex or not) or a name [`RasterPpi`] looks for.
+    last: RasterKey,
+    /// The last value is a name.
+    named: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum RasterKey {
+    #[default]
+    Other,
+    Dpi,
+    Settings,
+}
+
+impl RasterEntry {
+    /// Take the next value: `text` that of a string or name, `named` for a name.
+    fn value(&mut self, text: &[u8], named: bool) {
+        self.int |= self.count == 1 && named && text == b"Int";
+        self.count = self.count.saturating_add(1);
+        self.last = match text {
+            b"dpi." => RasterKey::Dpi,
+            b"AI Auto Rasterize" => RasterKey::Settings,
+            _ => RasterKey::Other,
+        };
+        self.named = named;
+    }
 }
 
 impl RasterPpi {
     pub fn token(&mut self, tok: &Tok<'_>) {
-        let number = self.number.take();
-        // The next `,`, `:` or `;` ends what can key the closed dictionary.
-        if matches!(tok, Tok::Word(_)) {
-            self.closed = None;
-        }
         match tok {
-            Tok::Num(v) => self.number = Some((if number.is_some() { f64::NAN } else { *v }, false)),
-            Tok::Name(b"Int") => self.number = number.filter(|n| !n.1).map(|n| (n.0, true)),
-            Tok::Name(b"Real" | b"Bool") => self.number = number.map(|_| (f64::NAN, false)),
+            Tok::Num(v) => {
+                if self.entry.count == 0 {
+                    self.entry.number = Some(*v);
+                }
+                self.entry.value(b"", false);
+            }
+            Tok::Str(text) | Tok::Hex(text) => self.entry.value(text, false),
+            Tok::Name(text) => self.entry.value(text, true),
+            Tok::Word(b"[" | b"]") => self.entry.value(b"", false),
+            Tok::Word(b",") => self.end_entry(),
             Tok::Word(b":") => {
+                (self.entry, self.closed) = (RasterEntry::default(), None);
                 if self.open.len() >= MAX_DEPTH {
                     self.open.remove(0);
                 }
                 self.open.push(None);
             }
-            Tok::Word(b";") => self.closed = self.open.pop().flatten().flatten(),
-            // A key is a string, in hex or not, or a name, as `obj::add_entry` takes it.
-            Tok::Str(key) | Tok::Hex(key) => self.key(key, number),
-            Tok::Name(key) => self.key(key, number),
+            Tok::Word(b";") => {
+                // A last entry without a `,` is one when it ends with a name, as in `obj::close`.
+                if self.entry.named {
+                    self.end_entry();
+                }
+                self.closed = self.open.pop().flatten();
+                // The dictionary is a value of the entry around it.
+                self.entry = RasterEntry::default();
+                self.entry.value(b"", false);
+            }
+            Tok::Word(_) => (self.entry, self.closed) = (RasterEntry::default(), None),
             _ => {}
         }
     }
 
-    /// The key `key`, of the number `number` or the dictionary just closed.
-    fn key(&mut self, key: &[u8], number: Option<(f64, bool)>) {
-        match (key, number) {
-            // Without a number before it, `dpi.` may be a value.
-            (b"dpi.", Some((v, int))) => {
-                if let Some(entry @ None) = self.open.last_mut() {
-                    *entry = Some((int && v.fract() == 0.0 && (1.0..=2400.0).contains(&v)).then_some(v));
+    /// End the entry being read: its last value is its key, as `obj::add_entry` takes it.
+    fn end_entry(&mut self) {
+        let (entry, closed) = (std::mem::take(&mut self.entry), self.closed.take());
+        match entry.last {
+            RasterKey::Dpi => {
+                if let Some(ppi @ None) = self.open.last_mut() {
+                    // Written as [`raster_settings`] reads it: a number, `/Int` and the key.
+                    let read = entry.number.filter(|v| entry.count == 3 && entry.int && v.fract() == 0.0 && (1.0..=2400.0).contains(v));
+                    *ppi = Some(read.unwrap_or(f64::NAN));
                 }
             }
-            (b"AI Auto Rasterize", _) => self.found = self.closed.take().or(self.found),
-            _ => {}
+            RasterKey::Settings => {
+                self.found = match (self.found, closed) {
+                    (Some(a), Some(b)) if a != b => Some(f64::NAN),
+                    (a, b) => a.or(b),
+                };
+            }
+            RasterKey::Other => {}
         }
     }
 }

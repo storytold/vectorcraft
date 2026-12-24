@@ -251,6 +251,7 @@ fn a_gaussian_blur_with_a_setting_that_isnt_read_is_not_plain() {
         "1 /Bool (PrevDocScale) ,\n",
         "(300) /String (PrevDres) ,\n",
         "/Binary : /ASCII85Decode ,\n%zz~>\n; (data) ,\n",
+        "/GObjRef : (Name) (Plug-in) /PluginObject ; (PrevDocScale) ,\n",
     ] {
         let style = effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{unread}"));
         assert_eq!((style.plain, style.simple, style.stacked), (false, false, false), "{unread}");
@@ -269,6 +270,41 @@ fn effect_settings_are_read_under_keys_written_in_hex() {
     assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
     for unread in ["1 /Bool <6f74686572> ,\n", "/Array :\n1 /Real ,\n; <6f74686572> ,\n"] {
         assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn effect_settings_are_read_under_keys_written_as_names() {
+    // GUARDS: an entry whose key was a name was dropped, so a document scale or a setting that isn't
+    // read was missed.
+    let blur = effect_style("Adobe PSL Gaussian Blur", "14 /Real /blur ,\n");
+    assert_eq!(only_effect(&blur).params["radius"].as_f64(), Some(28.0));
+    let with = |entry: &str| effect_style("Adobe PSL Gaussian Blur", &format!("14 /Real (blur) ,\n{entry}"));
+    let scaled = with("10 /Real /PrevDocScale ,\n");
+    assert_eq!((scaled.plain, scaled.simple, scaled.stacked), (true, false, false));
+    for unread in [
+        "1 /Bool /other ,\n",
+        "/Array :\n1 /Real ,\n; /other ,\n",
+        "(10) /String /PrevDocScale ,\n",
+        "/String /blur (PrevDocScale) ,\n",
+        "/GObjRef : (Name) /SymbolArt ; /PrevDocScale ,\n",
+    ] {
+        assert!(!with(unread).plain, "{unread}");
+    }
+}
+
+#[test]
+fn a_blur_that_is_off_is_read_at_any_document_scale() {
+    // GUARDS: a blur that draws nothing kept the object's drawn look for its document's scale.
+    let blur = basic("Adobe PSL Gaussian Blur", "3 /Real (blur) ,\n10 /Real (PrevDocScale) ,\n");
+    for (blur, on) in [(blur.replacen("1 /Visible", "0 /Visible", 1), false), (blur, true)] {
+        let data = format!("/KnownStyle :\n(Fx) /Name ,\n/ActiveStyle :\n{}", compound("Chain Style Filter", &[blur]));
+        let style = art_styles(data.as_bytes()).remove("Fx").unwrap_or_default();
+        assert_eq!((only_effect(&style).visible, style.plain), (on, true));
+        assert_eq!((style.simple, style.stacked), (!on, !on), "on: {on}");
+        // Nor does it need the file's resolution, NaN when it isn't read.
+        let style = art_styles_in(data.as_bytes(), &mut Names::default(), f64::NAN).remove("Fx").unwrap_or_default();
+        assert_eq!((style.plain, style.simple), (!on, !on), "on: {on}");
     }
 }
 

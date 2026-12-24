@@ -517,7 +517,7 @@ pub(super) fn art_styles(data: &[u8]) -> HashMap<String, ArtStyle> {
 
 /// The styles of the section `data` (between its markers), by name: the names of the styles and of
 /// the colours, gradients and patterns they paint with read by `names`, and the blurs' radii at the
-/// raster effects resolution `ppi`.
+/// raster effects resolution `ppi` (NaN when the file's isn't read: its blurs aren't either).
 pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap<String, ArtStyle> {
     let mut styles = HashMap::new();
     let mut name: Option<String> = None;
@@ -534,8 +534,12 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
     let mut one_paint: Option<OnePaint> = None;
     let mut finish = |name: Option<String>, filters: &mut Vec<Filter>, simple: SimplePaint, one_paint: Option<OnePaint>| {
         if let Some(name) = name {
-            for blur in filters.iter_mut().filter(|f| f.name == GAUSSIAN).filter_map(|f| f.params.get_mut("blur")) {
-                *blur *= blur_radius_per_unit(ppi);
+            for f in filters.iter_mut().filter(|f| f.name == GAUSSIAN) {
+                // A blur that is off draws nothing, so it doesn't need the file's resolution to be read.
+                let ppi = if ppi.is_nan() && !f.visible { DEFAULT_PPI } else { ppi };
+                if let Some(blur) = f.params.get_mut("blur") {
+                    *blur *= blur_radius_per_unit(ppi);
+                }
             }
             // Only a style that is one paint holds a pattern or a swatch colour for type: one with
             // filters as well paints with more than that.
@@ -580,7 +584,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
         match t.tok {
             Tok::Num(v) => operands.push(V::Num(v)),
             Tok::Str(s) | Tok::Hex(s) => {
-                if let Some(key @ None) = other_entry.as_mut() {
+                // The last value before the `,` is the key.
+                if let Some(key) = other_entry.as_mut() {
                     *key = Some(String::from_utf8_lossy(&s).into_owned());
                 }
                 operands.push(V::Str(s));
@@ -652,10 +657,9 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                         _ => Kind::Bool,
                     };
                     // The key follows: `value /Real (key) ,`.
-                    if let Some(Tok::Str(key) | Tok::Hex(key)) = lex.next_token().map(|t| t.tok)
+                    if let Some(key) = entry_key(&mut lex)
                         && let Some(f) = filters.last_mut()
                     {
-                        let key = String::from_utf8_lossy(&key).into_owned();
                         match value {
                             Some(value) => f.params.insert(key.clone(), value),
                             None => f.params.remove(&key),
@@ -665,8 +669,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                     continue;
                 }
                 // Perhaps an entry of another type (`(text) /String (key) ,`): its key, if any, is
-                // the string before the `,`.
-                _ if in_basic => other_entry = Some(None),
+                // the string before the `,`, or the name after the type's (`(text) /String /key ,`).
+                _ if in_basic => other_entry = Some(other_entry.take().filter(|_| dict_array.is_none()).map(|_| obj::text(n))),
                 _ => {}
             },
             Tok::Word(w) => {
@@ -684,8 +688,8 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
                 if op == ";"
                     && let Some(values) = dict_array.take()
                 {
-                    if let (Some(Tok::Str(key) | Tok::Hex(key)), Some(f)) = (lex.next_token().map(|t| t.tok), filters.last_mut()) {
-                        f.arrays.insert(String::from_utf8_lossy(&key).into_owned(), values);
+                    if let (Some(key), Some(f)) = (entry_key(&mut lex), filters.last_mut()) {
+                        f.arrays.insert(key, values);
                     }
                     operands.clear();
                     continue;
@@ -716,6 +720,16 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64) -> HashMap
     }
     finish(name, &mut filters, simple.take().unwrap_or_default(), one_paint.take());
     styles
+}
+
+/// The key of a dictionary entry whose value `lex` has just read: a string, in hex or not, or a
+/// name. `None` when another token follows, which is passed.
+fn entry_key(lex: &mut Lexer) -> Option<String> {
+    match lex.next_token()?.tok {
+        Tok::Str(key) | Tok::Hex(key) => Some(String::from_utf8_lossy(&key).into_owned()),
+        Tok::Name(key) => Some(obj::text(key)),
+        _ => None,
+    }
 }
 
 /// Reads the settings block that `lex` (over `data_len` bytes) has just reached into `filter`'s
@@ -1526,6 +1540,7 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
             let number = |k: &str, kind: Kind| matches!(kind, Kind::Int | Kind::Real) && f.params.get(k).is_some_and(|v| v.is_finite());
             let known = f.arrays.is_empty()
                 && f.data.is_none()
+                && f.plugin_object.is_none()
                 && f.kinds.iter().all(|(k, kind)| matches!(k.as_str(), "blur" | "PrevDocScale" | "PrevDres") && number(k, *kind));
             known.then_some(())?;
             ("blur.gaussian", json!({"radius": Settings(f).real("blur", 0.0..=1000.0)?}))
@@ -1699,11 +1714,15 @@ fn symbol_entry(lex: &mut Lexer, operands: &mut Vec<V>, other_entry: &mut Option
     };
     let (close, key) = (next(), next());
     // Anything else is read as it comes (a `/KnownStyle` starting the next style, say).
-    let (Some(Tok::Word(b";")), Some(Tok::Str(key) | Tok::Hex(key))) = (close, key) else {
-        lex.seek(at);
-        return;
+    let key = match (close, key) {
+        (Some(Tok::Word(b";")), Some(Tok::Str(key) | Tok::Hex(key))) => String::from_utf8_lossy(&key).into_owned(),
+        // A name is the key only right before the entry's `,`.
+        (Some(Tok::Word(b";")), Some(Tok::Name(key))) if next() == Some(Tok::Word(b",")) => obj::text(key),
+        _ => {
+            lex.seek(at);
+            return;
+        }
     };
-    let key = String::from_utf8_lossy(&key).into_owned();
     f.repeated |= f.kinds.insert(key.clone(), Kind::Other).is_some();
     if let Some(symbol) = symbol {
         f.symbols.insert(key, symbol);
@@ -2082,8 +2101,9 @@ fn style(filters: &[Filter]) -> ArtStyle {
         let casts = |e: &Effect| matches!(e.id.as_str(), "stylize.dropShadow" | "stylize.innerGlow" | "stylize.outerGlow");
         (n > 0 || !shown().any(casts)) && !vectorcraft_effects::is_geometry(&e.id) && e.id != "stylize.feather"
     });
-    // What a blur's pixels measure in a document at another scale than 1 isn't known.
-    let blur_unscaled = filters.iter().filter(|f| f.name == GAUSSIAN).all(|f| f.params.get("PrevDocScale").is_none_or(|v| *v == 1.0));
+    // What a blur's pixels measure in a document at another scale than 1 isn't known. A blur that is
+    // off draws nothing.
+    let blur_unscaled = filters.iter().filter(|f| f.name == GAUSSIAN && f.visible).all(|f| f.params.get("PrevDocScale").is_none_or(|v| *v == 1.0));
     let blur_as_drawn = blur_in_order && blur_unscaled;
     let simple = st.plain
         && blur_as_drawn

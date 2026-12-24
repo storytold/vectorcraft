@@ -9668,7 +9668,7 @@ fn a_gaussian_blur_is_scaled_from_the_files_raster_effects_resolution() {
     let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
     let styles = styles_and_list(&[style], &["Soft"]);
     let square = layer(&styled_square("Soft"));
-    for (ppi, radius) in [(72, 4.0), (300, 0.96), (36, 8.0), (5000, 4.0)] {
+    for (ppi, radius) in [(72, 4.0), (300, 0.96), (36, 8.0)] {
         let settings = raster_settings(&format!("%_{ppi} /Int (dpi.) ,\n%_0 /Bool (mask) ,\n"));
         // The settings follow the styles in the files; the other order reads the same.
         for text in [format!("{styles}{settings}{square}"), format!("{settings}{styles}{square}")] {
@@ -9708,6 +9708,35 @@ fn a_gaussian_blur_is_scaled_from_a_resolution_under_any_key_the_document_reads(
         let [blur] = a[0].appearance.effects.as_slice() else { panic!("{dpi} {settings}: {a:#?}") };
         let read = blur.params["radius"].as_f64().unwrap();
         assert!((read - 0.96).abs() < 1e-9, "{dpi} {settings}: {read}");
+    }
+}
+
+#[test]
+fn a_gaussian_blur_keeps_the_drawn_look_when_the_files_resolution_isnt_read() {
+    // GUARDS: a first `dpi.` that isn't a resolution was passed over, so the blur took a later one the
+    // document leaves, or 72 ppi, for its width.
+    let style = fill_style_with("Soft", "0 0 0 0 0 0 1 Xa\n", &gaussian_blur(4.0));
+    let styles = styles_and_list(&[style], &["Soft"]);
+    let square = layer(&styled_square("Soft"));
+    for (entries, ppi, radius) in [
+        ("%_(bad) /String (dpi.) ,\n%_300 /Int (dpi.) ,\n", 72.0, None),
+        ("%_/Int (dpi.) ,\n%_300 /Int (dpi.) ,\n", 72.0, None),
+        ("%_300 /Real (dpi.) ,\n", 72.0, None),
+        ("%_5000 /Int (dpi.) ,\n", 72.0, None),
+        ("%_0 /Bool (mask) ,\n", 72.0, Some(4.0)),
+        // A text value isn't a key, and a last entry that ends with a name needs no comma.
+        ("%_(dpi.) /String (note) ,\n%_300 /Int (dpi.) ,\n", 300.0, Some(0.96)),
+        ("%_300 /Int /dpi.\n", 300.0, Some(0.96)),
+    ] {
+        let r = read_ok(&format!("{styles}{}{square}", raster_settings(entries)));
+        assert_eq!(r.doc.raster_effects_ppi, ppi, "{entries}");
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{entries}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Path { .. }), radius.is_some(), "{entries}: {a:#?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), radius.is_none(), "{entries}: {:?}", r.warnings);
+        let read = a[0].appearance.effects.first().and_then(|e| e.params["radius"].as_f64());
+        assert_eq!(read.is_some(), radius.is_some(), "{entries}: {a:#?}");
+        assert!(read.zip(radius).is_none_or(|(read, radius)| (read - radius).abs() < 1e-9), "{entries}: {read:?}");
     }
 }
 
