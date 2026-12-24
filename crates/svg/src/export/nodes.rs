@@ -1251,9 +1251,8 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let brush = if vectorcraft_brush::has_brush(n) {
-            let w =
-                n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-            16.0 * w + 8.0
+            let weights = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
+            16.0 * weights.fold(1.0, f64::max) + 8.0
         } else {
             0.0
         };
