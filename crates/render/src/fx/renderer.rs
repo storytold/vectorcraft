@@ -5,7 +5,9 @@ use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, image_outline, node_bezpath, rasterize_stage};
-use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry};
+use super::entries::{
+    Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
+};
 use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
@@ -29,7 +31,7 @@ thread_local! {
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
 
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
-type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
+pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
 /// What the placements of a [`effects::placed_image_group`] share while they are drawn, if anything.
 #[derive(Default)]
@@ -77,6 +79,10 @@ thread_local! {
     /// ([`Renderer::placed_reach`]).
     pub(crate) static PLACED_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
+    /// How many outlines of placed images were made to clip those raster effects to
+    /// ([`Renderer::placed_outline`]).
+    pub(crate) static PLACED_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// A token cancelled when the next silhouette starts to draw ([`note_silhouette`]).
     pub(super) static CANCEL_AT_SILHOUETTE: std::cell::RefCell<Option<vectorcraft_doc::cancel::CancelToken>> =
         const { std::cell::RefCell::new(None) };
@@ -89,7 +95,7 @@ pub(crate) fn silhouettes() -> u64 {
 }
 
 #[cfg(test)]
-pub(super) fn shape_bounds_measures() -> usize {
+pub(crate) fn shape_bounds_measures() -> usize {
     SHAPE_BOUNDS_MEASURES.get()
 }
 
@@ -595,11 +601,17 @@ impl Renderer {
         // The node `draw_arc` is drawing gets its geometry from the cache: `bp` is its own path,
         // made from the node alone, so the effects give the same result every frame while the
         // plug-ins installed stay the same (`check_plugins`).
+        // The places of a stage that is not kept share its geometry ([`Self::draw_staged`]).
         let owner = self.fx_owner.as_ref().filter(|o| std::ptr::eq(&***o, n)).cloned();
-        let mut cached = owner.map(|o| {
+        let places = self.places_of(n);
+        let mut cached = owner.or_else(|| places.as_ref().map(|p| p.stage.clone())).map(|o| {
             let key = Arc::as_ptr(&o) as usize;
             let stamp = self.stamp;
-            let e = match self.fx_geom.remove(&key) {
+            let found = match &places {
+                Some(places) => places.geom.take(),
+                None => self.fx_geom.remove(&key),
+            };
+            let e = match found {
                 Some(e) if Arc::ptr_eq(&e.node, &o) => {
                     if e.lobe_fallback {
                         note_lobe_fallback();
@@ -633,9 +645,21 @@ impl Renderer {
         };
         let paints = carried.as_deref().unwrap_or(n);
         self.draw_shape_fx_geom(ctx, f, n, paints, &g, rule, cached.as_mut().map(|(_, e)| e));
-        if let Some((key, e)) = cached {
-            self.fx_geom.insert(key, e);
+        match (cached, places) {
+            (Some((_, e)), Some(places)) => {
+                places.geom.replace(Some(e));
+            }
+            (Some((key, e)), None) => {
+                self.fx_geom.insert(key, e);
+            }
+            (None, _) => {}
         }
+    }
+
+    /// What the places of `n` share, while [`Self::draw_staged`] draws `n` as a stage that is not kept
+    /// across frames.
+    fn places_of(&self, n: &Node) -> Option<std::rc::Rc<StagePlaces>> {
+        self.fx_places.clone().filter(|p| !p.kept && std::ptr::eq(&*p.stage, n))
     }
 
     /// [`rasterize_stage`] of `n`, kept across frames when `owner` is `n` as held in its document
@@ -671,7 +695,8 @@ impl Renderer {
     /// frames and so are the geometry and rasters drawn for it. With more than one map, the image
     /// is made once for all of them ([`Kept::for_placements`]), and so are the images placed in it
     /// that charge no symbols and no band pixels, outside Rasterize bands ([`PlacedImages`]); each
-    /// placement keeps its own rasters in its own cache slots.
+    /// placement keeps its own rasters in its own cache slots. The painted bounds of `stage`, and
+    /// what is made of one that is not kept, are made once for all of them too ([`StagePlaces`]).
     fn draw_staged(
         &mut self,
         ctx: &mut RenderContext,
@@ -685,6 +710,8 @@ impl Renderer {
         let colors = (f.ink, f.plates.is_some(), self.bitmap_ink_pass);
         let (shared, placed) = images.as_ref().map(|images| images.drawn_in(colors)).unzip();
         let place = self.fx_place;
+        let places = (maps.len() > 1).then(|| std::rc::Rc::new(StagePlaces::of(stage.clone(), kept)));
+        let outer_places = std::mem::replace(&mut self.fx_places, places);
         for (k, map) in maps.iter().enumerate() {
             let det = map.determinant();
             if !(det.is_finite() && det.abs() > 1e-12) {
@@ -705,16 +732,23 @@ impl Renderer {
             self.fx_owner = outer;
         }
         self.fx_place = place;
+        self.fx_places = outer_places;
         if let Some(images) = images {
             images.drop_unshared(colors, self.rasterize_band.is_some());
         }
     }
 
     /// The [`effects::placed_image_group`] of `n`, kept across frames as [`Self::rasterize_stage_of`]
-    /// keeps a stage, in the same cache: no object has both.
+    /// keeps a stage, in the same cache: no object has both. The places of a stage that is not kept
+    /// share its group ([`StagePlaces`]).
     fn placed_group_of(&mut self, n: &Node, owner: Option<Arc<Node>>) -> Option<(Arc<Node>, bool)> {
         let Some(owner) = owner else {
-            return effects::placed_image_group(n).map(|group| (Arc::new(group), false));
+            let make = || effects::placed_image_group(n).map(Arc::new);
+            let group = match self.places_of(n) {
+                Some(places) => places.group.get_or_init(make).clone(),
+                None => make(),
+            };
+            return group.map(|group| (group, false));
         };
         let key = Arc::as_ptr(&owner) as usize;
         let stamp = self.stamp;
@@ -746,12 +780,18 @@ impl Renderer {
     /// The reach and the [`drawn_bounds`] of `group` ([`effects::placed_image_group`]) without its
     /// own raster effects, brush art included in both, and with `outline` the outline of the images
     /// in it. They are measured once while `group` is `kept` across frames, and once a frame
-    /// when it reads anything outside its own nodes, such as a brush.
+    /// when it reads anything outside its own nodes, such as a brush. They are measured once for the
+    /// places of a stage that is not kept ([`StagePlaces`]).
     fn placed_reach(&mut self, symbols: &SymbolBoxes, group: &Arc<Node>, kept: bool, outline: bool) -> (Option<Rect>, Option<Rect>, PlacedOutline) {
         let key = Arc::as_ptr(group) as usize;
         let at = (doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
         let stamp = self.stamp;
-        let found = self.fx_reach.remove(&key).filter(|e| Arc::ptr_eq(&e.group, group) && e.at == at && (e.own || e.stamp == stamp));
+        let places = self.fx_places.clone().filter(|p| p.holds(group));
+        let found = match &places {
+            Some(places) => places.reach.take(),
+            None => self.fx_reach.remove(&key),
+        };
+        let found = found.filter(|e| Arc::ptr_eq(&e.group, group) && e.at == at && (e.own || e.stamp == stamp));
         if found.is_none() {
             // Kept with the measurements before these.
             self.clips.remove(&key);
@@ -766,7 +806,9 @@ impl Renderer {
         });
         entry.stamp = stamp;
         let measured = (entry.reach, entry.bounds);
-        if kept {
+        if let Some(places) = &places {
+            places.reach.replace(Some(entry));
+        } else if kept {
             self.fx_reach.insert(key, entry);
         }
         let outline = outline.then(|| self.placed_outline(symbols, group, kept)).flatten();
@@ -776,8 +818,15 @@ impl Renderer {
     /// The outline of the images in `group` ([`image_outline`]), kept with the clip regions
     /// ([`Self::clip_of`]) and within their byte budget while `group` is `kept`: it can hold as many
     /// anchors as geometry effects may make. [`Self::placed_reach`] drops it when it measures
-    /// `group` again.
+    /// `group` again. The places of a stage that is not kept share it ([`StagePlaces`]).
     fn placed_outline(&mut self, symbols: &SymbolBoxes, group: &Arc<Node>, kept: bool) -> PlacedOutline {
+        let places = self.fx_places.clone().filter(|p| p.holds(group));
+        if let Some((outline, fallback)) = places.as_ref().and_then(|p| p.outline.get()) {
+            if *fallback {
+                note_lobe_fallback();
+            }
+            return outline.clone();
+        }
         let key = Arc::as_ptr(group) as usize;
         if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
             && Arc::ptr_eq(node, group)
@@ -788,8 +837,13 @@ impl Renderer {
             return region.clone();
         }
         let image = group.children().and_then(|c| c.first())?;
-        let (outline, fallback) = with_lobe_fallback(|| image_outline(symbols, image));
-        let outline = Arc::new(outline?);
+        #[cfg(test)]
+        PLACED_OUTLINES.set(PLACED_OUTLINES.get() + 1);
+        let (outline, fallback) = with_lobe_fallback(|| image_outline(symbols, image).map(Arc::new));
+        if let Some(places) = &places {
+            let _ = places.outline.set((outline.clone(), fallback));
+        }
+        let outline = outline?;
         if kept {
             let bytes = size_of::<crate::ClipEntry>() + crate::lru::path_bytes(&outline.0);
             self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback), bytes, self.stamp);
@@ -839,7 +893,12 @@ impl Renderer {
             };
             (drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)))), drawn)
         } else {
-            (rasterize_bounds(f.symbols, n, &rfx), measure_shape_bounds(f.symbols, n))
+            // The places of a stage take them once.
+            let drawn = match self.fx_places.as_ref().filter(|p| std::ptr::eq(&*p.stage, n)) {
+                Some(places) => *places.painted.get_or_init(|| measure_shape_bounds(f.symbols, n)),
+                None => measure_shape_bounds(f.symbols, n),
+            };
+            (drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)))), drawn)
         };
         let reach = bounds.into_iter().chain(drawn).fold(reach, |acc, b| acc.union(b));
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
@@ -929,6 +988,26 @@ impl Renderer {
         // images that they share.
         let (image, inside) = (self.fx_placement.take(), self.fx_placed.take());
         let images = placed.then_some(GroupImages { image, inside });
+        let places = self.fx_places.clone().filter(|p| p.holds(a));
+        let art = match places.as_ref().and_then(|p| p.art.get()) {
+            Some((art, warnings)) => {
+                warnings.replay();
+                art.clone()
+            }
+            None => {
+                let (art, warnings) = FxArtWarnings::capture(|| self.group_art(f, a, cache));
+                if let Some(places) = &places {
+                    let _ = places.art.set((art.clone(), warnings));
+                }
+                art
+            }
+        };
+        self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art, images));
+    }
+
+    /// The art of `a` that [`Self::draw_fx_group`] draws in frame `f`, in the inks of the visible
+    /// plates where they change it.
+    fn group_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Arc<Node> {
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
@@ -969,7 +1048,7 @@ impl Renderer {
                 art = made;
             }
         }
-        self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art, images));
+        art
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With

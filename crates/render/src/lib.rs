@@ -247,6 +247,9 @@ pub struct Renderer {
     /// While one of several placements is drawn: the images placed in that image, which all the
     /// placements share.
     fx_placed: Option<fx::PlacedImages>,
+    /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
+    /// all of them.
+    fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,

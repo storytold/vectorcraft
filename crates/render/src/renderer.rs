@@ -139,6 +139,7 @@ impl Renderer {
             fx_stages: PtrMap::default(),
             fx_placement: None,
             fx_placed: None,
+            fx_places: None,
             fx_reach: PtrMap::default(),
             fx_place: 0,
             stamp: 0,

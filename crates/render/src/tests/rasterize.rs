@@ -903,6 +903,122 @@ fn what_effects_paint_around_placed_images_is_measured_once() {
     }
 }
 
+/// `d` ([`doc`]) with its path as the art of the symbol "Art", which one instance shows where the
+/// path is.
+fn in_symbol(d: &Document) -> Document {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = d.clone();
+    let l = d.layers[0].id;
+    let art = d.children_mut(Some(l)).unwrap().remove(0);
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    d.insert(Some(l), 0, instance).unwrap();
+    d
+}
+
+/// A Rasterize image in 11 places, `last` around them, and all of that in 11 places.
+fn places_in_places(last: (&'static str, Value)) -> [(&'static str, Value); 4] {
+    [
+        ("rasterize", hard(json!({"background": "white"}))),
+        ("distort.transform", json!({"moveH": 1, "copies": 10})),
+        last,
+        ("distort.transform", json!({"moveV": 1, "copies": 10})),
+    ]
+}
+
+/// A Drop Shadow without a blur.
+fn hard_shadow() -> (&'static str, Value) {
+    ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 0, "color": "#00ff00"}))
+}
+
+/// `d` drawn by a renderer of its own, how many groups of placed images it measured, how many
+/// outlines of them it made and how many paths' painted bounds it took.
+fn measured(d: &Document) -> (Rendered, [usize; 3]) {
+    let counts = || [crate::fx::PLACED_MEASURES.get(), crate::fx::PLACED_OUTLINES.get(), crate::fx::shape_bounds_measures()];
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let before = counts();
+    let r = renderer.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+    let after = counts();
+    (r, std::array::from_fn(|i| after[i] - before[i]))
+}
+
+/// The 11 places of a group of 11 placed images share its measurements, its outline and the
+/// geometry of the path in one draw, for a path that is the art of a symbol as for one in a layer,
+/// and both draw the same.
+#[test]
+fn the_places_of_a_symbols_path_share_the_placed_image_group() {
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    for (last, outlines) in [(hard_shadow(), 0), (feather, 1)] {
+        let id = last.0;
+        let d = doc(triangle(), &places_in_places(last), 72.0);
+        let (alone, in_layer) = measured(&d);
+        let (placed, in_art) = measured(&in_symbol(&d));
+        assert_eq!((in_layer[0], in_layer[1]), (1, outlines), "{id}, in a layer");
+        assert_eq!((in_art[0], in_art[1]), (1, outlines), "{id}, in a symbol");
+        assert_eq!(alone.pixels.len(), placed.pixels.len());
+        assert_eq!(alone.pixels.iter().zip(&placed.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0, "{id}");
+        assert!(placed.pixels.iter().any(|v| *v > 0), "{id}");
+    }
+}
+
+/// The painted bounds that a path's Rasterize image is made over are taken once for all its places
+/// in one draw, for a path in a layer and for one that is the art of a symbol.
+#[test]
+fn the_places_of_a_path_share_its_painted_bounds() {
+    let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"moveH": 2, "copies": 10}))];
+    let d = doc(triangle(), &fx, 72.0);
+    let (alone, in_layer) = measured(&d);
+    let (placed, in_art) = measured(&in_symbol(&d));
+    assert_eq!((in_layer[2], in_art[2]), (1, 1));
+    assert_eq!(alone.pixels.len(), placed.pixels.len());
+    assert_eq!(alone.pixels.iter().zip(&placed.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0);
+    // The original, on top, shows its art, and the last copy, 20 pt to the right and lowest, the
+    // white around its art.
+    assert_eq!((pixel(&placed, 11, 11), pixel(&placed, 49, 28)), ([255, 0, 0, 255], [255; 4]));
+}
+
+/// Symbols whose art differs only in its fill share nothing in one draw: each is measured once and
+/// drawn in its own color.
+#[test]
+fn placed_image_groups_of_two_symbols_are_not_shared() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = in_symbol(&doc(triangle(), &places_in_places(hard_shadow()), 72.0));
+    let mut blue = Node::clone(&d.symbols[0].art);
+    let effects = std::mem::take(&mut blue.appearance.effects);
+    blue.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+    blue.appearance.effects = effects;
+    d.symbols.push(Symbol { dynamic: false, name: "Blue".into(), art: std::sync::Arc::new(blue) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blue".into(), xf: Affine::translate((50.0, 0.0)) });
+    d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+    let (r, counts) = measured(&d);
+    assert_eq!(counts[0], 2);
+    // The first place of each: the others start 1 pt further right or down.
+    assert_eq!((pixel(&r, 10, 10), pixel(&r, 60, 10)), ([255, 0, 0, 255], [0, 0, 255, 255]));
+}
+
+/// The art of a symbol edited between two frames is measured once more, and the frame shows it as a
+/// new renderer does.
+#[test]
+fn a_symbols_placed_image_group_is_made_again_when_the_symbol_is_edited() {
+    let fx = places_in_places(hard_shadow());
+    let mut d = in_symbol(&doc(triangle(), &fx, 72.0));
+    let edited = in_symbol(&doc(shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), &fx, 72.0));
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let first = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    d.symbols[0].art = edited.symbols[0].art.clone();
+    let before = crate::fx::PLACED_MEASURES.get();
+    let warm = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(crate::fx::PLACED_MEASURES.get() - before, 1);
+    let (fresh, _) = measured(&d);
+    assert!(warm.pixels == fresh.pixels);
+    assert!(warm.pixels != first.pixels);
+}
+
 /// A symbol that the brush of a placed image shows grows, and the raster effects after the
 /// Transform effect are painted around the larger art in the next frame.
 #[test]

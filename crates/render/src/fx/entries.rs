@@ -1,4 +1,7 @@
+use std::cell::{OnceCell, RefCell};
+
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
+use super::renderer::PlacedOutline;
 use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
@@ -109,6 +112,49 @@ pub(crate) struct PlacedReach {
     /// Its [`super::bounds::drawn_bounds`].
     pub(super) bounds: Option<Rect>,
     pub(crate) stamp: u64,
+}
+
+/// What the places of a path's Rasterize image share while [`Renderer::draw_staged`] draws them: what
+/// is made of its stage, the node the image is made from, the same way in each place. One draw of
+/// the places makes it and lets go of it. The caches of a stage that is kept across frames hold its
+/// geometry and its group.
+pub(crate) struct StagePlaces {
+    pub(super) stage: Arc<Node>,
+    /// Whether the stage is kept across frames.
+    pub(super) kept: bool,
+    /// The painted bounds of the stage, where its geometry does not keep them.
+    pub(super) painted: OnceCell<Option<Rect>>,
+    /// The geometry of the stage.
+    pub(super) geom: RefCell<Option<FxGeom>>,
+    /// Its [`effects::placed_image_group`], if it has one.
+    pub(super) group: OnceCell<Option<Arc<Node>>>,
+    /// The art of that group.
+    pub(super) art: OnceCell<(Arc<Node>, crate::frame::FxArtWarnings)>,
+    /// What the group paints around.
+    pub(super) reach: RefCell<Option<PlacedReach>>,
+    /// The outline of the images in the group, and whether a trimmed stroke fell back to keeping its
+    /// lobes in it.
+    pub(super) outline: OnceCell<(PlacedOutline, bool)>,
+}
+
+impl StagePlaces {
+    pub(super) fn of(stage: Arc<Node>, kept: bool) -> Self {
+        Self {
+            stage,
+            kept,
+            painted: OnceCell::new(),
+            geom: RefCell::default(),
+            group: OnceCell::new(),
+            art: OnceCell::new(),
+            reach: RefCell::default(),
+            outline: OnceCell::new(),
+        }
+    }
+
+    /// Whether `group` is the group made of the stage.
+    pub(super) fn holds(&self, group: &Arc<Node>) -> bool {
+        matches!(self.group.get(), Some(Some(g)) if Arc::ptr_eq(g, group))
+    }
 }
 
 /// The band pixels of a [`Kept`] image.
