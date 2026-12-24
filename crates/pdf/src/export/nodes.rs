@@ -191,7 +191,10 @@ impl Exporter<'_> {
         }
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
         // and has no inks to overprint (its characters do not darken either). A reader doesn't read
-        // its characters.
+        // its characters. The canvas masks with the brightness of its colors on screen, so a black
+        // stays black instead of the color its black ink prints.
+        let ink_colors = std::mem::take(&mut self.ink_colors);
+        let rich_black = std::mem::take(&mut self.rich_black);
         let tagging = std::mem::take(&mut self.tagging);
         let knockout = std::mem::take(&mut self.knockout);
         let overprint = std::mem::take(&mut self.overprint);
@@ -200,6 +203,7 @@ impl Exporter<'_> {
         let brush_plate = self.brush_plate.take();
         let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
+        (self.ink_colors, self.rich_black) = (ink_colors, rich_black);
         self.tagging = tagging;
         self.shared_masks = shared_masks;
         self.brush_plate = brush_plate;

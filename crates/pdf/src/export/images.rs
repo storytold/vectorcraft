@@ -97,6 +97,10 @@ impl Exporter<'_> {
         if preserved_stencil {
             cache.push_str("\u{0}preserved-stencil");
         }
+        // Opacity mask art keeps its own colors, so it doesn't share the image of the page's art.
+        if self.ink_colors {
+            cache.push_str("\u{0}inks");
+        }
         if self.downsampled() {
             cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
         }
@@ -164,7 +168,9 @@ impl Exporter<'_> {
                     (inks.iter().map(|(_, v)| q(*v)).collect(), ImageColorspace::DeviceN, space)
                 }
                 Color::Cmyk { c, m, y, k } => ([c, m, y, k].map(q).to_vec(), ImageColorspace::Cmyk, None),
-                other => (other.to_rgb().map(q).to_vec(), ImageColorspace::Rgb, None),
+                // Already in the file's RGB, as a solid fill is written.
+                Color::Rgb { r, g, b } => ([r, g, b].map(q).to_vec(), ImageColorspace::Rgb, None),
+                lab @ Color::Lab { .. } => (lab.to_rgb().map(q).to_vec(), ImageColorspace::Rgb, None),
             },
         };
         if tinted_color_len(samples.len(), n).is_none() {
@@ -199,7 +205,8 @@ impl Exporter<'_> {
                                 })
                                 .collect(),
                             Color::Cmyk { c, m, y, k } => [c, m, y, k].map(q).to_vec(),
-                            other => other.to_rgb().map(q).to_vec(),
+                            Color::Rgb { r, g, b } => [r, g, b].map(q).to_vec(),
+                            lab @ Color::Lab { .. } => lab.to_rgb().map(q).to_vec(),
                         }
                     }
                 });

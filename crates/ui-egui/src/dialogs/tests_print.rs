@@ -1686,17 +1686,19 @@ impl PrintService for ColorQueue {
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        let mut cmyk = false;
+        let mut fills = vec![];
         vectorcraft_pdf::import(job.pdf).unwrap().walk(|n| {
             if let Some(Paint::Solid { color, .. }) = n.appearance.fill().map(|f| &f.paint) {
-                cmyk |= matches!(color, Color::Cmyk { .. });
+                fills.push(*color);
             }
         });
+        assert!(!fills.is_empty(), "the job prints the art");
         let tagged = String::from_utf8_lossy(job.pdf).contains("/ICCBased");
-        self.sent.borrow_mut().push(match (cmyk, tagged) {
-            (true, true) => "tagged",
-            (true, false) => "device",
-            (false, _) => "srgb",
+        self.sent.borrow_mut().push(if fills.iter().all(|c| matches!(c, Color::Cmyk { .. })) {
+            if tagged { "tagged" } else { "device" }
+        } else {
+            assert!(fills.iter().all(|c| matches!(c, Color::Rgb { .. })), "{fills:?}");
+            "srgb"
         });
         Ok("Sent".into())
     }

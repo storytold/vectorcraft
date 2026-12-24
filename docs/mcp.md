@@ -19903,11 +19903,13 @@ with a `path` or PostScript. On macOS and Linux, the desktop app prints to an in
 queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
 the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
 `documentColors` says how a composite PDF of a CMYK document writes its colors when `color.profile` is empty. `profile`
-(the default) keeps the ink numbers and tags them with the document's CMYK profile; a gray is written as black ink. When the printed art overprints
+(the default) keeps the ink numbers and tags them with the document's CMYK profile; a gray is written as black ink, and a CMYK image that
+carries its own ICC profile keeps it. When the printed art overprints
 and `advanced.overprints` is `preserve`, the numbers stay device CMYK, which overprints ink by ink, and the profile is
 the file's output intent. `device` keeps the numbers as device CMYK without a profile. `srgb` converts every color to
 sRGB as the canvas shows it, with the rendering intent of the color settings: spot and Registration colors and
-printer's marks are converted too, and overprints knock out. Opacity and blend modes then mix the converted colors,
+printer's marks are converted too, and overprints knock out, or with `advanced.overprints: "simulate"` darken the art
+below them. Opacity and blend modes then mix the converted colors,
 so see-through art can differ from the canvas, which mixes inks. RGB images keep their RGB colors, which the canvas
 shows as the document's inks print them. An image whose colors can't be converted prints in
 its own colors, with a warning. Another value is an error, and so is `documentColors` with PostScript; an RGB document, separations and a job

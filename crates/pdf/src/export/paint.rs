@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::exporter::{MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
@@ -97,6 +99,22 @@ impl Exporter<'_> {
     /// Color `c` in the document's inks with [`Exporter::ink_colors`], else as it is.
     pub(super) fn ink_color(&self, c: &Color) -> Color {
         if self.ink_colors { self.out.in_inks(c, self.intent) } else { *c }
+    }
+
+    /// Gradient `g`, not a freeform one, as its pixels are drawn: its stops in the document's inks
+    /// ([`Self::ink_color`]), mixed in them. One whose stops are all CMYK stays as it is.
+    fn ink_gradient<'g>(&self, g: &'g vectorcraft_color::GradientPaint) -> Cow<'g, vectorcraft_color::GradientPaint> {
+        if !self.ink_colors || g.gradient.stops.iter().all(|s| matches!(s.color, Color::Cmyk { .. })) {
+            return Cow::Borrowed(g);
+        }
+        let mut g = g.clone();
+        if let Some(mixed) = g.gradient.in_inks(|c| self.ink_color(c).to_cmyk()) {
+            g.gradient = mixed;
+        }
+        for s in &mut g.gradient.stops {
+            s.color = self.ink_color(&s.color);
+        }
+        Cow::Owned(g)
     }
 
     /// [`Self::page_color`] for the pixels of an image, which [`Exporter::rich_black`] leaves alone.
@@ -533,7 +551,11 @@ impl Exporter<'_> {
                             GradientKind::Contour => "contour paints without an outline are exported as their average color",
                             _ => "freeform gradients are exported as their average colour",
                         });
-                        Some(self.col(&average_color(&g.gradient)).into())
+                        let mut gradient = g.gradient.clone();
+                        for s in &mut gradient.stops {
+                            s.color = self.ink_color(&s.color);
+                        }
+                        Some(self.col(&average_color(&gradient)).into())
                     }
                 }
             }
@@ -802,6 +824,7 @@ impl Exporter<'_> {
         let [a, b, c, d, _, _] = ctm(s).as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
         let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.ink_gradient(&shown);
         let raster = ContourRaster::new(&shown, geometry, rule == krilla::paint::FillRule::EvenOdd, scale, fill, &Color::to_rgb);
         if matches!(raster, Ok(None)) {
             return;
@@ -919,6 +942,7 @@ impl Exporter<'_> {
     /// are all CMYK and none of which prints a spot swatch ([`Self::prints_spot`]) is a CMYK image,
     /// unless its Perceptual curve has too many stops; any other is an RGB image, with two spot inks
     /// side by side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]).
+    /// With [`Exporter::ink_colors`] the stops and points are separated into the document's inks.
     pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool) {
         use vectorcraft_color::cms::Model;
         use vectorcraft_color::freeform::{painted_box, spread_scale};
@@ -937,7 +961,18 @@ impl Exporter<'_> {
         let k = (self.doc.raster_effects_ppi / 72.0).min(max / long);
         let along = |len: f64| (len * k).ceil().clamp(1.0, max) as u16;
         let (cols, rows) = (along(w), along(h));
-        let field = freeform.then(|| g.freeform_on(b).model_field(spread_scale(b)));
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let shown = self.ink_gradient(&shown);
+        // A plain RGB file holds no spot inks: two of them side by side mix as the canvas shows them.
+        let own = if self.plain_rgb { Cow::Borrowed(&*shown) } else { self.ink_gradient(g) };
+        // Points placed on each drawing mix the stops as they are, before they are separated.
+        let field = freeform.then(|| {
+            let mut points = g.freeform_on(b).into_owned();
+            for p in &mut points.points {
+                p.color = self.ink_color(&p.color);
+            }
+            points.model_field(spread_scale(b))
+        });
         let cmyk_doc = self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
         if g.gradient.kind == GradientKind::Conic {
             self.warn("conic gradients drawn as pixels (dithered fills, ones mixed around the hue wheel, and Perceptual ones other than spot ink shadings), in a PDF/A file or with more than 97 stops are exported as images");
@@ -946,7 +981,7 @@ impl Exporter<'_> {
         } else if !freeform {
             self.warn("linear and radial gradients drawn as pixels are exported as images");
         }
-        let ramp_inks = if freeform || self.prints_spot(&g.gradient) { None } else { g.ink_pixels(b, area, cols, rows, fill) };
+        let ramp_inks = if freeform || self.prints_spot(&g.gradient) { None } else { own.ink_pixels(b, area, cols, rows, fill) };
         let ink_image = |inks, alpha| {
             let convert = if self.convert { self.out.cmyk_pixels() } else { None };
             crate::images::from_inks(inks, alpha, cols.into(), rows.into(), self.interpolate, convert)
@@ -972,10 +1007,7 @@ impl Exporter<'_> {
             _ => {
                 let rgba: Vec<u8> = match &field {
                     Some(field) => field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect(),
-                    None => {
-                        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
-                        shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect()
-                    }
+                    None => shown.pixels(b, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
                 let pixels = if self.convert { self.out.pixels() } else { None };
                 crate::images::from_rgba_in(rgba, cols.into(), rows.into(), self.interpolate, pixels)

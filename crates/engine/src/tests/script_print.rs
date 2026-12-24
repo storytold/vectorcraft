@@ -430,6 +430,14 @@ fn a_route_that_draws_in_rgb_gets_a_cmyk_document_in_srgb() {
         run(&mut s, &base, "app.activeDocument.print();").unwrap();
         let jobs = s.take_script_prints();
         assert_eq!(String::from_utf8_lossy(&jobs[0].pdf).contains("/ICCBased"), !srgb, "sRGB: {srgb}");
+        let mut fills = vec![];
+        vectorcraft_pdf::import(&jobs[0].pdf).unwrap().walk(|n| {
+            if let Some(vectorcraft_color::Paint::Solid { color, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                fills.push(*color);
+            }
+        });
+        let model = if srgb { vectorcraft_color::cms::Model::Rgb } else { vectorcraft_color::cms::Model::Cmyk };
+        assert!(!fills.is_empty() && fills.iter().all(|c| c.model() == model), "sRGB: {srgb}: {fills:?}");
     }
     let _ = std::fs::remove_dir_all(base);
 }

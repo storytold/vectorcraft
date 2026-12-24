@@ -180,9 +180,25 @@ fn the_overprints_that_print_keep_a_job_in_device_cmyk() {
     let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
     assert!(!d.has_overprint());
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Over".into(), art: art.clone() });
-    assert!(d.has_overprint());
+    d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Over", vec![art.clone()]));
+    // Flattening asks before anything is drawn, and has to get the answer of the job that prints.
+    let device = |d: &Document| prints_process_numbers(d, &settings(json!({})), Some(DocumentColors::Profile));
+    assert!(!d.has_overprint() && !device(&d), "neither is used");
     let unused = job_text(&d, DocumentColors::Profile, false, json!({}));
     assert!(unused.contains("/ICCBased") && !unused.contains("/OutputIntents") && !unused.contains("/OPM"));
+    let instance = |symbol: &str| {
+        Node::new(vectorcraft_doc::NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY })
+    };
+    let tiled = Appearance::basic(Paint::Pattern { pattern: "Over".into(), xf: craft_geom::Affine::IDENTITY }, Paint::None, 0.0);
+    let tiled = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), tiled);
+    // A symbol that holds the overprinting one.
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(instance("Over")) });
+    for (how, mut n) in [("symbol", instance("Over")), ("nested symbol", instance("Outer")), ("pattern", tiled)] {
+        let mut d = d.clone();
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), 1, n).unwrap();
+        assert!(d.has_overprint() && device(&d), "{how}");
+    }
 
     let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
     let art = Node::clone(&art);
@@ -279,6 +295,82 @@ fn rgb_and_gray_colors_of_a_cmyk_document_print_as_their_inks() {
     // Rich black takes the same inks: a full gray is black ink alone.
     let full = in_cmyk(doc(&[(Color::gray(1.0), false)]));
     assert_eq!(job_colours(&full, DocumentColors::Srgb, true, json!({})), [("rg".to_string(), vec![0.0; 3])]);
+}
+
+/// The pixels of a gradient written as an image mix the inks of its RGB and gray stops too.
+#[test]
+fn gradients_drawn_as_pixels_print_rgb_and_gray_stops_as_their_inks() {
+    let (green, gray) = (Color::rgb(0.0, 1.0, 0.0), Color::gray(0.6));
+    for (colors, intent) in [(DocumentColors::Profile, Intent::default()), (DocumentColors::Srgb, cms::active_settings().intent)] {
+        let filled = |kind, stops: [Color; 2]| {
+            let stops = vec![GradientStop::new(0.0, stops[0]), GradientStop::new(1.0, stops[1])];
+            GradientPaint::new(Gradient { dither: true, ..Gradient::new(kind, stops) })
+        };
+        let printed = |g: GradientPaint| {
+            let mut d = in_cmyk(doc(&[(Color::cmyk(1.0, 0.0, 0.0, 0.0), false)]));
+            d.raster_effects_ppi = 72.0;
+            let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+            *Arc::make_mut(n).appearance.items[0].paint_mut() = Paint::Gradient(Box::new(g));
+            let settings = settings(json!({"color": {"intent": intent}}));
+            let opts = PrintOptions { settings, created: Some(1_791_200_000), uncompressed: true, colors, ..Default::default() };
+            print(&d, &opts).unwrap().bytes
+        };
+        let ink = |c: &Color| {
+            let [c, m, y, k] = cms::active().to_cmyk(c, intent);
+            Color::cmyk(c, m, y, k)
+        };
+        for kind in [GradientKind::Linear, GradientKind::Conic, GradientKind::Freeform, GradientKind::Contour] {
+            for stops in [[green, gray], [green, Color::rgb(1.0, 0.0, 0.0)], [gray, Color::gray(0.0)]] {
+                let own = filled(kind, stops);
+                let mut inks = filled(kind, stops.map(|c| ink(&c)));
+                if kind == GradientKind::Freeform {
+                    // Its points are placed, and mixed from the stops, before they are separated.
+                    let mut points = own.freeform_on(Rect::new(10.0, 10.0, 60.0, 60.0)).into_owned();
+                    points.points.iter_mut().for_each(|p| p.color = ink(&p.color));
+                    inks.freeform = Some(points);
+                }
+                let got = printed(own);
+                assert!(String::from_utf8_lossy(&got).contains("/Subtype/Image"), "{colors:?} {kind:?} is written as pixels");
+                assert!(got == printed(inks), "{colors:?} {kind:?} {stops:?}");
+            }
+        }
+    }
+}
+
+/// An opacity mask hides by the brightness of its art on the canvas, where a gray or RGB black is
+/// black: the job doesn't write it as black ink, which is lighter.
+#[test]
+fn black_opacity_mask_art_hides_all_of_the_object_in_print() {
+    use craft::pdf::syntax::object::{Name, Object};
+    let cases =
+        [(DocumentColors::Profile, Color::gray(1.0)), (DocumentColors::Srgb, Color::gray(1.0)), (DocumentColors::Srgb, Color::rgb(0.0, 0.0, 0.0))];
+    for (colors, black) in cases {
+        let mut d = in_cmyk(doc(&[(Color::cmyk(0.0, 1.0, 0.0, 0.0), false)]));
+        let half = shapes::rectangle(Rect::new(10.0, 10.0, 35.0, 60.0));
+        let art = Node::path(d.alloc_id(), half, Appearance::basic(Paint::solid(black), Paint::None, 0.0));
+        let n = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        Arc::make_mut(n).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        let opts = PrintOptions { created: Some(1_791_200_000), uncompressed: true, colors, ..Default::default() };
+        let file = Pdf::new(Arc::new(print(&d, &opts).unwrap().bytes)).unwrap();
+        // The fill colors set in the job's forms, the mask's among them.
+        let mut fills: Vec<Vec<f32>> = vec![];
+        for o in file.objects() {
+            let Object::Stream(s) = o else { continue };
+            if s.dict().get::<Name<'_>>(b"Subtype").is_none_or(|n| n.as_ref() != b"Form") {
+                continue;
+            }
+            let mut nums = vec![];
+            for t in String::from_utf8_lossy(&s.decoded().unwrap()).split_whitespace() {
+                match t.parse::<f32>() {
+                    Ok(v) => nums.push(v),
+                    Err(_) if ["rg", "k", "g", "scn"].contains(&t) => fills.push(std::mem::take(&mut nums)),
+                    Err(_) => nums.clear(),
+                }
+            }
+        }
+        // One lightness, or three RGB components.
+        assert!(fills.iter().any(|v| matches!(v.len(), 1 | 3) && v.iter().all(|v| *v == 0.0)), "{colors:?} {black:?}: {fills:?}");
+    }
 }
 
 /// A gradient in an sRGB job holds the colors the canvas mixes in inks, on both sides of a moved

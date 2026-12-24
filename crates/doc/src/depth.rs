@@ -184,7 +184,7 @@ fn limit_one(art: &mut Arc<Node>) -> bool {
 
 /// A symbol (`false`) or a pattern (`true`) of the document, by name: what art draws by name, an
 /// instance its symbol's art and a pattern paint its tile's.
-type Def<'a> = (bool, &'a str);
+pub(crate) type Def<'a> = (bool, &'a str);
 
 /// How deep each symbol's and pattern's art is drawn, the art of the symbols and patterns it uses
 /// included (drawn under the object that uses them): `None` for one that uses itself, in its art
@@ -192,16 +192,20 @@ type Def<'a> = (bool, &'a str);
 type Heights<'a> = HashMap<Def<'a>, Option<usize>>;
 
 /// What `n` itself draws by name: the symbol it is an instance of, the patterns that paint it.
-fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
+pub(crate) fn uses(n: &Node) -> impl Iterator<Item = Def<'_>> {
     let symbol = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => Some((false, symbol.as_str())),
         _ => None,
     };
-    let patterns = crate::swatches::node_paints(n).filter_map(|p| match p {
+    symbol.into_iter().chain(crate::swatches::node_paints(n).filter_map(pattern_used))
+}
+
+/// The pattern `p` paints with.
+pub(crate) fn pattern_used(p: &Paint) -> Option<Def<'_>> {
+    match p {
         Paint::Pattern { pattern, .. } => Some((true, pattern.as_str())),
         _ => None,
-    });
-    symbol.into_iter().chain(patterns)
+    }
 }
 
 /// [`Heights`] of a document's `symbols` and `patterns`. Without recursion: they may use one

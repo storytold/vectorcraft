@@ -622,7 +622,7 @@ choice! {
         /// With their own numbers as device CMYK, for a printer that interprets the PDF itself.
         Device = "device", "Device CMYK";
         /// Converted to sRGB, for a route that draws the pages in RGB. Spot and Registration colors
-        /// and printer's marks are converted too, and overprints knock out.
+        /// and printer's marks are converted too, and overprints knock out unless they are simulated.
         Srgb = "srgb", "sRGB";
     } default Profile
 }
