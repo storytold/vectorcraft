@@ -19200,9 +19200,10 @@ instructions is refused with "not an HP-GL file".
 (or `artboard`) for pen plotters and cutters; `useArtboards: true` writes one file per chosen artboard
 (`{stem}-{artboard}.plt`), `false` the bounds of the art it plots. Each visible path is drawn once along its own line:
 a filled shape is its closed outline, also when a stroke gives its color, and a stroked path is its center line, so
-fills, stroke widths, dashes, brushes and arrowheads are not painted. Type is drawn as its glyph outlines, and a
-gradient mesh as its outline, also inside a blend (a mesh whose every point is at 0% opacity draws nothing). A
-symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
+fills, stroke widths, dashes, brushes and arrowheads are not painted. Type is drawn as its glyph outlines, also where
+its frame or path lies off the artboard and its glyphs reach the artboard, and a gradient mesh as its outline, also
+inside a blend (a mesh whose every point is at 0% opacity draws nothing). An envelope off the artboard that enlarges the
+type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
 Clipping masks cut the art they clip, and the art is cut at the artboard's edges. Hidden and non-printing layers,
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a
 warning. Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
@@ -19237,11 +19238,17 @@ with a coordinate outside −32,768 to 32,767 units (about 82 cm from the origin
 as it is, with a warning that older devices may not read it; this check is VectorCraft's own. `warnings` names
 type drawn as outlines, inline graphics in type (left out), placed images, opacity masks, raster effects, stroke
 looks that are not drawn, art past the plotter's range, HP-GL coordinates past 16-bit numbers, colors past 255 pens,
-and the limits on points, clipping work, symbols, live art, nesting depth and sorting. Sorting and finding which paths lie inside which share one
-work budget for the plot, 500 million box and point comparisons. When sorting runs out of it, the paths not yet
-drawn keep paint order, each after the paths inside it with `insideFirst`. When it runs out while the writer is
-finding which paths lie inside which, the paths of that pen and of the later pens keep paint order. Both cases add
-a warning.
+and the limits on points, clipping work, symbols, live art, nesting depth and sorting. When the box of a layer or
+object lies off the artboard, or a clipping mask hides that box there, its opacity mask is named only when some of its
+art is plotted, and its raster effects then or when they can reach the artboard through the clipping masks around it.
+Any opacity mask inside a clipping mask is named only when some of the art under it is plotted. Raster effects go by
+the box of the clipping mask, so they can be named where the mask's shape hides all of the art. The raster effects of
+a path, type, group or symbol instance beside the artboard are not named, even when its shadow falls on the artboard,
+unless the layer or group around it has raster effects too or its type can hang onto the artboard. Sorting and finding
+which paths lie inside which share one work budget for the plot, 500 million box and point comparisons. When sorting
+runs out of it, the paths not yet drawn keep paint order, each after the paths inside it with `insideFirst`. When it
+runs out while the writer is finding which paths lie inside which, the paths of that pen and of the later
+pens keep paint order. Both cases add a warning.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/decal.plt","format":"hpgl"}}
