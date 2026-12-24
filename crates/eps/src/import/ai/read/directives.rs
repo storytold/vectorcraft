@@ -984,8 +984,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Before the brush art `name` is defined again: when a path has opened with it, the art goes
-    /// under a name of its own, which the brushes read so far that use it then name, so they keep the
-    /// art the path was compared with.
+    /// under a name of its own, which the brushes with it that paths have opened with then name, so
+    /// they keep the art the paths were compared with. Its other brushes get the new art.
     fn set_brush_art_aside(&mut self, name: &str) {
         if !self.brushes_kept.art.get(name).is_some_and(brush::BrushArt::taken) {
             return;
@@ -1002,8 +1002,10 @@ impl<'a> Reader<'a> {
         rename(&mut self.brush_art, name, &aside);
         rename(&mut self.brush_art_looks, name, &aside);
         rename(&mut self.brush_art_colors, name, &aside);
-        for draft in &mut self.brush_drafts {
-            draft.kind.rename_art(name, &aside);
+        for (draft, taken) in self.brush_drafts.iter_mut().zip(&self.brushes_kept.taken) {
+            if taken.get() {
+                draft.kind.rename_art(name, &aside);
+            }
         }
     }
 

@@ -14790,7 +14790,7 @@ fn collecting_the_colors_of_a_brushs_art_counts_as_comparing() {
 
 /// A brush's art section defined again replaces the art, and the paths after it are compared with the
 /// new colors, unless a path has opened with the brush: the brush then keeps the art that path was
-/// compared with, and a brush after the second definition gets the new art.
+/// compared with, and the brushes no path opened with before the second definition get the new art.
 #[test]
 fn brush_art_defined_again_replaces_only_art_no_path_opened_with() {
     let look = |grays: &[f64]| blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
@@ -14815,6 +14815,10 @@ fn brush_art_defined_again_replaces_only_art_no_path_opened_with() {
     assert_eq!(read("Ribbon", &format!("{after}{again}{path}{after}")), (vec![false, false, true], grays(second)));
     let later = plugin_object(ART_BRUSH, "Later", RIBBON);
     let paths = format!("{path}{again}{later}{path}{after}");
+    assert_eq!(read("Ribbon", &paths), (vec![true, true, false], grays(first)));
+    assert_eq!(read("Later", &paths), (vec![true, true, false], grays(second)));
+    // A brush that no path opened with gets the new art, whichever side of the definition it is on.
+    let paths = format!("{later}{path}{again}{path}{after}");
     assert_eq!(read("Ribbon", &paths), (vec![true, true, false], grays(first)));
     assert_eq!(read("Later", &paths), (vec![true, true, false], grays(second)));
 }
@@ -14910,7 +14914,14 @@ fn a_look_has_only_the_colors_it_draws_of_a_brush_in_tints_and_shades() {
     let guide = pink.strip_suffix("f\n").unwrap();
     assert!(!live(&format!("{black}{guide}(f) *\n")), "a guide");
     let color = pink.split_inclusive('\n').next().unwrap();
-    assert!(!live(&format!("{black}{color}{}f\n", rect_path(2.0, 2.0, 2.0, 2.0))), "a point");
+    let point = rect_path(2.0, 2.0, 2.0, 2.0);
+    assert!(!live(&format!("{black}{color}{point}f\n")), "a point");
+    // A point in a color the brush doesn't give fills nothing, and its stroke draws only with round
+    // or square caps.
+    assert!(live(&format!("{black}{pink}1 0 1 0 0 1 0 Xa\n{point}f\n")), "a filled point");
+    let stroked = |cap: u8| live(&format!("{black}{pink}1 0 1 0 0 1 0 XA\n{cap} J\n{point}S\n0 J\n"));
+    assert!(stroked(0), "a point stroked with butt caps");
+    assert!(!stroked(1) && !stroked(2), "a point stroked with caps that draw");
     // The opacity of the whole look is the path's own.
     let clear = shaded_ribbon(&grays, &format!("{black}{pink}"), no_fill).replace("U\n0 0 Xd\n", "U\n0 0 0 0 0 Xy\n0 0 Xd\n");
     let doc = read_ok(&clear).doc;
@@ -14960,6 +14971,38 @@ fn undrawn_paint_in_the_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
     assert!(styled(0, 1.0), "a hidden fill");
     assert!(styled(1, 0.0), "a fill with an opacity of 0");
     assert!(!styled(1, 1.0));
+}
+
+/// The colors a point draws with are those of the strokes that may mark it: not of a fill or a plain
+/// stroke with butt caps, but of one with other caps, an arrowhead or a brush. On a path with a
+/// length every fill and stroke draws.
+#[test]
+fn a_point_draws_with_the_strokes_that_may_mark_it() {
+    use vectorcraft_doc::{Appearance, Arrowhead, FillLayer, NodeId, StrokeLayer};
+    let shown = |item: AppearanceItem, to: (f64, f64)| {
+        let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::ZERO, to.into()], false));
+        let n = Node::path(NodeId(1), line, Appearance { items: vec![item], ..Appearance::default() });
+        brush::shown_paints(&n, brush::points_alone(&n)).count()
+    };
+    let paint = Paint::solid(Color::BLACK);
+    let plain = StrokeLayer::new(paint.clone(), 1.0);
+    let (mut round, mut starts, mut ends, mut brushed) = (plain.clone(), plain.clone(), plain.clone(), plain.clone());
+    round.cap = LineCap::Round;
+    starts.start_arrow = Some(Arrowhead::Triangle);
+    ends.end_arrow = Some(Arrowhead::Triangle);
+    brushed.brush = Some("Ribbon".into());
+    let items = [
+        ("a fill", AppearanceItem::Fill(FillLayer::new(paint)), 0),
+        ("a plain stroke", AppearanceItem::Stroke(plain), 0),
+        ("round caps", AppearanceItem::Stroke(round), 1),
+        ("a start arrowhead", AppearanceItem::Stroke(starts), 1),
+        ("an end arrowhead", AppearanceItem::Stroke(ends), 1),
+        ("a brush", AppearanceItem::Stroke(brushed), 1),
+    ];
+    for (name, item, on_a_point) in items {
+        assert_eq!(shown(item.clone(), (0.0, 0.0)), on_a_point, "{name} on a point");
+        assert_eq!(shown(item, (10.0, 0.0)), 1, "{name} on a line");
+    }
 }
 
 /// A path in Tints and Shades whose drawn look holds an image or type beside the brush's colors keeps

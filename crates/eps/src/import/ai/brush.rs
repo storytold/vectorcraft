@@ -74,7 +74,7 @@ use kurbo::Affine;
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, Scatter, Variation};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -102,7 +102,7 @@ pub(super) const MAX_BRUSH_ART_COLORS: usize = 20_000;
 const MAX_BRUSH_ART_NODES: usize = 250_000;
 
 /// Most colors of an Art brush's art compared with a path's drawn look ([`drawn_paints`]): a path
-/// whose brush has more and is in Tints and Shades keeps its drawn look.
+/// whose brush draws with more and is in Tints and Shades keeps its drawn look.
 pub(super) const MAX_LOOK_COLORS: usize = 256;
 
 /// Most work one import does comparing the colors of brushes in Tints and Shades with drawn looks:
@@ -325,8 +325,8 @@ pub(super) struct BrushArt {
 }
 
 /// Solid paints, each once: the first [`Self::shown`] of [`Self::paints`] draw, and the others are
-/// only in hidden objects and points alone. What draws nowhere, not even in a hidden look, is in
-/// neither: guides, hidden fills and strokes, and those or objects with an opacity of 0.
+/// only in hidden objects. What draws nowhere, not even in a hidden look, is in neither: guides,
+/// points alone, hidden fills and strokes, and those or objects with an opacity of 0.
 #[derive(Clone, Debug)]
 pub(super) struct ArtPaints {
     pub(super) paints: Vec<Paint>,
@@ -399,9 +399,13 @@ pub(super) fn paints_alone(n: &Node) -> bool {
 }
 
 /// What the fills and strokes of `n` paint with, without those that are hidden, have an opacity of 0
-/// or paint nothing.
-pub(super) fn shown_paints(n: &Node) -> impl Iterator<Item = &Paint> {
-    n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0).map(AppearanceItem::paint).filter(|p| !p.is_none())
+/// or paint nothing. `point`: what [`points_alone`] says of `n`. A point fills nothing and a plain
+/// stroke with butt caps draws nothing on it, so those are left out too. Round or square caps may draw
+/// a dot, and arrowheads and brushes their art.
+pub(super) fn shown_paints(n: &Node, point: bool) -> impl Iterator<Item = &Paint> {
+    let marks = |s: &StrokeLayer| s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some();
+    let draws = move |i: &&AppearanceItem| !point || matches!(i, AppearanceItem::Stroke(s) if marks(s));
+    n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0).filter(draws).map(AppearanceItem::paint).filter(|p| !p.is_none())
 }
 
 /// Is `n` a path or a compound path with no length and no height, which fills nothing?
@@ -453,8 +457,6 @@ impl BrushArt {
     }
 
     fn collect_paints(art: &Node, left: &mut usize) -> Option<ArtPaints> {
-        // Hidden objects and points alone leave nothing in a look.
-        let undrawn = |n: &Node| !n.visible || points_alone(n);
         let (mut paints, mut shown): (Vec<Paint>, usize) = (vec![], 0);
         // What draws first, then the rest where there is any.
         for rest in [false, true] {
@@ -467,11 +469,12 @@ impl BrushArt {
                 if n.opacity <= 0.0 || n.is_guide() {
                     return ControlFlow::Continue(false);
                 }
-                if !rest && undrawn(n) {
+                // Hidden, it leaves nothing in a look that isn't.
+                if !rest && !n.visible {
                     left_out = true;
                     return ControlFlow::Continue(false);
                 }
-                for p in shown_paints(n) {
+                for p in shown_paints(n, points_alone(n)) {
                     if !spend(left, paints.len().saturating_mul(paint_work(p))) {
                         return ControlFlow::Break(());
                     }
