@@ -1307,6 +1307,43 @@ fn symbols_take_art_as_it_is() {
     assert_eq!(list["symbols"][1]["size"], json!([20.0, 20.0]), "a new symbol's natural size is unset, so its art places at 100%");
 }
 
+/// Ruler guides are a layer's, so the art of a symbol and of a pattern is stored without those a patch
+/// sends: on a sublayer, in opacity-mask art and as the art itself. Editing that symbol and leaving
+/// then brings no guide into the document and adds no undo step.
+#[test]
+fn symbols_and_patterns_are_stored_without_ruler_guides() {
+    use vectorcraft_doc::{LayerColor, Node, NodeKind, OpacityMask};
+    let (mut s, _, [a, ..]) = three_rectangles();
+    let guide = |id| Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None });
+    let mut masked = s.active().unwrap().doc.node(NodeId(a)).unwrap().clone();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(guide(903), true)));
+    let mut sub = Node::layer(NodeId(902), "Sub", LayerColor::Preset(0));
+    sub.children_mut().unwrap().extend([masked, guide(904)].map(Into::into));
+    let layered = serde_json::to_value(Node::group(NodeId(901), vec![sub.into()])).unwrap();
+    let guide = serde_json::to_value(guide(905)).unwrap();
+    let guides = |art: &Value| art.to_string().matches(r#""type":"rulerguide""#).count();
+    assert_eq!((guides(&layered), guides(&guide)), (2, 1));
+    let definitions = json!({
+        "symbols": [{"name": "Layered", "art": layered}, {"name": "Lone", "art": guide}],
+        "patterns": [{"name": "Tiles", "tile": [0, 0, 60, 30], "art": [layered, guide]}],
+    });
+    patch(&mut s, &definitions).unwrap();
+    let doc = &s.active().unwrap().doc;
+    let pattern = &doc.pattern("Tiles").unwrap().art;
+    let symbols = ["Layered", "Lone"].map(|name| doc.symbol(name).unwrap().art.clone());
+    assert_eq!(pattern.len(), 1, "a guide among a pattern's objects is left out");
+    for stored in symbols.iter().chain(pattern) {
+        assert_eq!(guides(&serde_json::to_value(stored.as_ref()).unwrap()), 0, "{stored:?}");
+    }
+    assert!(symbols[0].geometric_bounds().is_some(), "the art itself stays");
+
+    let steps = s.active().unwrap().history.undo.len();
+    s.execute("symbol.edit", &json!({"name": "Layered"})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let st = s.active().unwrap();
+    assert_eq!((st.doc.ruler_guides().len(), st.history.undo.len()), (0, steps));
+}
+
 /// `keep` names the patterns and symbols that changed since the caller's copy, and the patch
 /// leaves them out.
 #[test]

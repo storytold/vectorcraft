@@ -1371,7 +1371,8 @@ undo step:
 - `threads` links type frames, `patterns` and `symbols` add or replace definitions the objects use, and `images` adds
   image data. To give an image object other data, also `replace` it with the new content key as its `key`.
 - What a patch sends is kept within the ranges a file's is: type values out of range are put back in it, and tags
-  and opacity-mask art whose ids are missing or taken get ids of their own.
+  and opacity-mask art whose ids are missing or taken get ids of their own. Ruler guides in the art of a symbol or
+  pattern are left out, as they are when a file is opened.
 
 Every patch names the document its client's copy came from: `uid`, `revision` and `identity`, as `document.inspect`
 returns them, and each patch's reply returns them for the next one. A patch from another document, or from before
@@ -8304,7 +8305,8 @@ already walks Image Trace. Short agent entry points:
   app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
   part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; without an edit it adds no undo step), `symbol.duplicate`,
+  (leaves the mode; with nothing changed since the mode was entered it adds no undo step, and with ruler guides changed,
+  also in the undo group or batch that entered it, it adds a step of its own and keeps them), `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".

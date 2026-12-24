@@ -216,8 +216,9 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
 
 /// Leave symbol editing mode (`symbol.exitEditing`); a no-op outside it. `object.exitIsolation` runs
 /// it too while a symbol is edited. Isolation and the current layer go back to what they were
-/// before. When nothing changed the art since editing was entered, the entering step is taken back
-/// instead of a step being added, so the document and its redo steps are as they were.
+/// before. When nothing changed since editing was entered, the entering step is taken back instead of
+/// a step being added, so the document and its redo steps are as they were. Ruler guides changed
+/// meanwhile are not the symbol's art but stay in the document, so leaving is then a step of its own.
 pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(se) = s.doc()?.doc.symbol_edit.clone() else { return ok() };
     super::settle_interaction(s)?;

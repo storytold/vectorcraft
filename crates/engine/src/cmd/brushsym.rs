@@ -274,7 +274,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exit Symbol Editing Mode",
             [],
             None,
-            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving without having changed the art adds no undo step and restores the selection from before entry (object.exitIsolation also leaves it) → {name?}",
+            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry; ruler guides changed while editing stay in the document, and leaving is then an undo step of its own (object.exitIsolation also leaves it) → {name?}",
             has_doc,
             super::symboledit::leave
         ),
