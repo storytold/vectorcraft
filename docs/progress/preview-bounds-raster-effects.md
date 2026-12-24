@@ -17,9 +17,9 @@ glows at 0% opacity add no reach. A symbol instance is measured with the raster 
 when a group, a clipping group, another symbol or an effect of the instance holds or reshapes it. A blend,
 envelope or repeat is measured with the raster effects on the steps, bent art and copies it draws, and area type and
 type on a path with those on the type's frame or path, also when the type clips a group and in a symbol's art.
-A raster effect on a fill or stroke of type in a blend or repeat adds reach where the type is drawn as outlines: on type
-with a geometry effect, a 3D effect other than Revolve or a perspective, in a group with a geometry effect, a 3D effect or
-a Pathfinder effect that cuts its members, in a Repeater with a distorted boundary, and when the blend or repeat, or a
+A raster effect on a fill or stroke of type in a blend, a repeat or a symbol's art adds reach where the type is drawn as
+outlines: on type with a geometry effect, a 3D effect other than Revolve or a perspective, in a group with a geometry
+effect, a 3D effect or a Pathfinder effect that cuts its members, in a Repeater with a distorted boundary, and when the blend or repeat, or a
 symbol instance whose art holds it, has a perspective or an effect of its own other than Crop Marks and Vector Halftone.
 A geometry or raster effect on the symbol instance's fill or stroke also outlines the type. An envelope always
 draws its type as outlines. An Intertwine group is measured with its raster effects in an envelope, which draws them, and

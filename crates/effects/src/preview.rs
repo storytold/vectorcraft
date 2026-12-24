@@ -643,6 +643,12 @@ fn has_row_raster(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| paints(i) && !raster_effects(i.effects()).is_empty())
 }
 
+/// Whether `n` is type with a raster effect on a fill or stroke of its own. One that does not paint
+/// counts too, because an instance's overrides can give it a paint.
+fn is_row_raster_type(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| !raster_effects(i.effects()).is_empty())
+}
+
 /// The box of outline `g` in the frame `a` and, with `with_page`, on the document's grid.
 fn outline_bounds(g: &BezPath, a: Affine, with_page: bool) -> RasterBounds {
     let mut outline = g.clone();
@@ -1003,6 +1009,8 @@ enum SymbolCheck {
     PagePaint,
     /// Whether type in the art has a raster effect on a fill or stroke of its own.
     TypeRows,
+    /// [`Self::TypeRows`], in the art of the symbols that the instances in the art show too.
+    NestedTypeRows,
     /// Whether the art holds an Intertwine group with geometry effects.
     ReshapedIntertwine,
     /// Whether the art holds an Intertwine group with effects.
@@ -1024,8 +1032,8 @@ enum SymbolPass {
 }
 
 /// A symbol's name, the scale and turn of an instance and of the measurement frame, whether the
-/// instance outlines the type in the art ([`Drawn::outlines_symbol_type`]), and whether an envelope
-/// bends an Intertwine group with effects in the art ([`Drawn::bent`]).
+/// type in the art is drawn as outlines ([`Drawn::outlines_symbol_type`]), and whether an envelope
+/// draws effects in the art that the instance on its own leaves out ([`Drawn::bends_symbol_art`]).
 type SymbolPaintKey = (String, [u64; 8], bool, bool);
 
 /// The measurements of art that a symbol instance places alike for a [`SymbolPaintKey`].
@@ -1064,7 +1072,7 @@ impl InstanceCount {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 10]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 11]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
@@ -1191,9 +1199,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn outlines_symbol_type(&self, n: &Node, symbol: &str) -> bool {
         use std::ops::ControlFlow::{Break, Continue};
 
-        let holds = |c: &Node| matches!(c.kind, NodeKind::Text(_)) && has_row_raster(c);
-        let walk = |art: &Arc<Node>| art.try_walk(&mut |c| if holds(c) { Break(()) } else { Continue(()) }).is_break();
+        let walk = |art: &Arc<Node>| art.try_walk(&mut |c| if is_row_raster_type(c) { Break(()) } else { Continue(()) }).is_break();
         outlines_type(n) && self.symbol_check(symbol, SymbolCheck::TypeRows, || self.symbols.measure_art(symbol, walk).unwrap_or(false))
+    }
+
+    /// Whether an envelope around symbol instance `n` ([`Self::bent`]) draws raster effects in the
+    /// symbol's art that the instance on its own leaves out: those of an Intertwine group, and those
+    /// on the own fills and strokes of type, which it draws as outlines in nested symbol art too.
+    fn bends_symbol_art(&self, n: &Node) -> bool {
+        self.bent.get() && (self.holds_effected_intertwine(n) || self.art_holds(n, SymbolCheck::NestedTypeRows, is_row_raster_type))
     }
 
     fn charge_instance(&self) -> Option<()> {
@@ -1403,9 +1417,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if !reach && !has_instance_row_raster(n) {
             return None;
         }
-        let outlined = self.outlines_symbol_type(n, symbol);
+        let bent = self.bends_symbol_art(n);
+        let outlined = bent || self.outlines_symbol_type(n, symbol);
         let paint = |n: &Node, a: Affine| {
-            let art = self.raster_art(n)?;
+            let mut art = self.raster_art(n)?;
+            if !outlined {
+                clear_type_rows(&mut art);
+            }
             if pass == SymbolPass::Extent {
                 let outer = self.in_symbol_art.replace(true);
                 let bounds = self.drawing_type(outlined, || self.symbol_art_extent(n, &art));
@@ -1420,7 +1438,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let [p, q, r, s, e, f] = xf.as_coeffs();
         let [i, j, k, l, ..] = a.as_coeffs();
-        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits), outlined, self.bent.get() && self.holds_effected_intertwine(n));
+        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits), outlined, bent);
         let mut cached = self.symbol_paint.borrow().get(&key).copied().unwrap_or_default();
         // Only the passes over the current object share its allowances.
         if cached.object != self.object.get() {
@@ -1431,6 +1449,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
             None => {
                 let at_origin = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: xf.with_translation(Vec2::ZERO) });
                 let outer = self.ran_out.replace(false);
+                // The passes over this art drawn another way measured the same instances and live objects.
+                for (outlined, bent) in [(false, false), (true, false), (true, true)] {
+                    let other = self.symbol_paint.borrow().get(&(key.0.clone(), key.1, outlined, bent)).copied();
+                    if let Some(other) = other.filter(|p| p.object == cached.object) {
+                        cached.counted = cached.counted.max(other.counted);
+                        cached.live = cached.live.max(other.live);
+                    }
+                }
                 // The instances that another pass over this art counted are not counted again.
                 let around = self.instances.get();
                 self.instances.set(InstanceCount { paid: cached.counted, counted: 0, ..around });
@@ -1566,10 +1592,23 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return 0.0;
         }
         let mut reach = if self.bent.get() { 0.0 } else { self.region_reach(n).max(self.bent_reach(n)) };
-        // [`Self::members_reach`] measures the Intertwine groups that an envelope bends.
+        // [`Self::members_reach`] measures the Intertwine groups, and the effects on the own fills
+        // and strokes of type in symbol art, that an envelope draws.
         let measure = |c: &Node| self.bending(false, || self.source_extent(c));
+        // Both measure the instances and the live objects in `n`, which count once: as many as the one
+        // that counts more.
+        let before = (self.instances.get(), self.live_objects.get());
         walk_shown_art(n, &mut |c| reach = reach.max(self.reach_past(measure(c), c)));
-        reach.max(self.members_reach(n, self.outlined_type.get())).max(self.steps_reach(n))
+        let (sources, live_objects) = (self.instances.replace(before.0), self.live_objects.replace(before.1));
+        reach = reach.max(self.members_reach(n, self.outlined_type.get()));
+        self.live_objects.set(self.live_objects.get().min(live_objects));
+        let members = self.instances.get();
+        self.instances.set(InstanceCount {
+            left: sources.left.min(members.left),
+            paid: sources.paid.min(members.paid),
+            counted: sources.counted.max(members.counted),
+        });
+        reach.max(self.steps_reach(n))
     }
 
     /// The area of a symbol instance, or of a path or compound path with effects, in the source art of
@@ -1608,7 +1647,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 clear_type_rows(&mut drawn);
                 self.reach_past(self.drawing_type(false, || self.member_extent(&drawn)), c)
             }
-            NodeKind::SymbolInstance { .. } if self.bent.get() && self.holds_effected_intertwine(c) => {
+            NodeKind::SymbolInstance { .. } if self.bends_symbol_art(c) => {
                 let art = self.measure_symbol_art(c, Affine::IDENTITY, SymbolPass::Extent);
                 self.reach_past(art.and_then(|p| p.bounds), c)
             }
@@ -1789,6 +1828,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             };
             let mut source = self.symbols.measure_art(symbol, shown)?;
             source.transform(*xf, false);
+            if !self.outlined_type.get() {
+                clear_type_rows(&mut source);
+            }
             let reach = self.member_extent(&source).zip(source.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b));
             return n.visual_bounds_with(self.symbols).map(|b| b.inflate(reach, reach));
         }
@@ -2566,6 +2608,64 @@ mod tests {
         assert!(measured(true, &no_live_objects) && measured(true, &no_instances), "the same object");
         assert!(!measured(false, &no_live_objects), "live objects of another object");
         assert!(!measured(false, &no_instances), "instances of another object");
+    }
+
+    /// An envelope measures the art of a symbol instance as the instance draws it and as the envelope
+    /// does, with the shadow on the fill of its type. The instance and the live objects in the art
+    /// count once, also when the same art is beside the envelope.
+    #[test]
+    fn an_envelope_counts_what_is_in_the_symbol_art_it_bends_once() {
+        use craft_geom::{Point, shapes};
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{CharStyle, Effect, RepeatSpec, Symbol, TextKind, TextObject};
+
+        let shadow = |y: f64| Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 0, "y": y, "blur": 0}), visible: true };
+        let frame = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut square = Node::path(NodeId(1), shapes::rectangle(frame), look.clone());
+        square.appearance.effects.push(shadow(5.0));
+        let mirror = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(square)], 90.0, 10.0)));
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        text.type_path_paint = Some(Box::new(look.clone()));
+        let mut letters = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
+        letters.appearance = look.into();
+        letters.appearance.fill_mut().unwrap().effects.push(shadow(60.0));
+        let mut doc = Document::new(400.0, 300.0);
+        let art = Node::group(NodeId(4), vec![Arc::new(mirror), Arc::new(letters)]);
+        doc.symbols.push(Symbol { name: "Art".into(), dynamic: false, art: Arc::new(art) });
+        // A faded instance does not share its measurements with others like it.
+        let instance = |id: u64, faded: bool| {
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+            if faded {
+                n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            }
+            Arc::new(n)
+        };
+        let symbols = doc.symbol_boxes();
+        // How far the envelope reaches, and the instances and live objects that its measurement takes.
+        let measured = |faded: bool, beside: bool| {
+            let drawn = Drawn::new(&symbols);
+            if beside {
+                drawn.source_extent(&instance(6, faded));
+            }
+            let left = (drawn.instances.get().left, drawn.live_objects.get());
+            let reach = drawn.live_reach(&tight_envelope(NodeId(7), instance(8, faded)));
+            assert!(!drawn.ran_out.get());
+            (reach, left.0 - drawn.instances.get().left, left.1 - drawn.live_objects.get())
+        };
+        for faded in [false, true] {
+            let drawn = Drawn::new(&symbols);
+            drawn.source_extent(&instance(6, faded));
+            let alone = (MAX_INSTANCES - drawn.instances.get().left, MAX_LIVE_OBJECTS - drawn.live_objects.get());
+            assert!(alone.0 == 1 && alone.1 > 0, "{alone:?}");
+            let (reach, instances, live_objects) = measured(faded, false);
+            assert!(reach >= 30.0, "faded {faded}: {reach}");
+            assert_eq!((instances, live_objects), alone, "faded {faded}");
+        }
+        let (reach, instances, live_objects) = measured(false, true);
+        assert!(reach >= 30.0, "beside the same art: {reach}");
+        assert_eq!((instances, live_objects), (0, 0), "beside the same art");
     }
 
     #[test]
