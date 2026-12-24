@@ -1585,10 +1585,16 @@ mod tests {
         assert_eq!(entries(&panel.app()), 1, "nothing was recorded while paused");
     }
 
-    #[test]
-    fn dropping_into_a_collapsed_group_appends_to_its_children() {
+    #[allow(clippy::field_reassign_with_default)] // private bookkeeping fields prevent struct literal outside vectorcraft-doc
+    fn recording_live() -> ActionStudio {
         let mut live = ActionStudio::default();
         live.recording_paused = false;
+        live
+    }
+
+    #[test]
+    fn dropping_into_a_collapsed_group_appends_to_its_children() {
+        let mut live = recording_live();
         let a = live.record("a".into(), "a".into(), json!({})).unwrap();
         let b = live.record("b".into(), "b".into(), json!({})).unwrap();
         let c = live.record("c".into(), "c".into(), json!({})).unwrap();
@@ -1748,8 +1754,7 @@ mod tests {
 
     #[test]
     fn dragging_a_group_header_with_its_children_moves_the_group_once() {
-        let mut live = ActionStudio::default();
-        live.recording_paused = false;
+        let mut live = recording_live();
         let a = live.record("a".into(), "a".into(), json!({})).unwrap();
         let b = live.record("b".into(), "b".into(), json!({})).unwrap();
         live.record("c".into(), "c".into(), json!({})).unwrap();
@@ -2144,8 +2149,7 @@ mod tests {
 
     #[test]
     fn dragging_multiple_rows_preserves_their_order() {
-        let mut live = ActionStudio::default();
-        live.recording_paused = false;
+        let mut live = recording_live();
         let a = live.record("a".into(), "a".into(), json!({})).unwrap();
         let b = live.record("b".into(), "b".into(), json!({})).unwrap();
         let c = live.record("c".into(), "c".into(), json!({})).unwrap();
