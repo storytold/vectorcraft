@@ -100,9 +100,7 @@ impl VectorcraftApp {
     /// Ends the tool's work once when the current document comes to a part that stopped before it, such as a floating
     /// window that docks again. What a client then does on the document with one call stays for its next call.
     fn end_work_behind_an_error(&mut self, ctx: &Context) {
-        let behind = (!self.caught.parts.is_empty() && doc_windows::current_stopped(self))
-            .then(|| doc_windows::current(self).map(|w| doc_windows::window_part(self, w)))
-            .flatten();
+        let behind = self.part_behind_an_error();
         // A key made while the tool computes an edit waits for that edit, so the work ends in a later pass.
         if behind == self.caught.behind || (behind.is_some() && self.session.tool_editing()) {
             return;
@@ -114,6 +112,14 @@ impl VectorcraftApp {
             // A save that waited for the work, and other views of the document, go on in the next frame.
             ctx.request_repaint();
         }
+    }
+
+    /// The current document's part, while a part that stopped shows its error in place of the document's canvas.
+    fn part_behind_an_error(&self) -> Option<String> {
+        if self.caught.parts.is_empty() || !doc_windows::current_stopped(self) {
+            return None;
+        }
+        doc_windows::current(self).map(|w| doc_windows::window_part(self, w))
     }
 
     /// Whether the window is stopped: it shows the error in place of the document and the panels.
@@ -179,6 +185,9 @@ impl VectorcraftApp {
             None => self.caught.window = Some(error),
         }
         self.end_canvas_work();
+        if !self.session.tool_editing() {
+            self.caught.behind = self.part_behind_an_error();
+        }
         self.caught.failed = 0;
     }
 
@@ -211,7 +220,7 @@ impl VectorcraftApp {
     /// Ends the press the tool has, and what it started between presses when the current document's canvas stopped: the
     /// canvas may not draw again, a save waits for what the tool has open in its document, and the shortcuts wait for a
     /// busy tool.
-    fn end_canvas_work(&mut self) {
+    pub(crate) fn end_canvas_work(&mut self) {
         let ended = guard::catch_panic_unlogged(|| {
             if self.canvas.grab.is_some() {
                 canvas::drop_press(self);

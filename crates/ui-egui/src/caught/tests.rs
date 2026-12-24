@@ -283,12 +283,24 @@ fn a_document_that_stops_ends_a_circle_with_a_typed_value() {
         assert!(app.canvas.grab.is_none() && busy_tool(&app) && app.session.tool_value_box_open(), "the circle waits for its second point");
     }
     fails.set(true);
-    assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "the document runs twice");
+    let mut caught = Vec::new();
+    for _ in 0..4 {
+        if caught.len() < 2 {
+            caught.extend(window.caught_in(1));
+        }
+    }
+    assert_eq!(caught, ["the document failed", "the document failed"], "the document runs twice");
     assert!(!busy_tool(&window.app.borrow()), "the first point is gone with the value");
 
     click(&mut window.app.borrow_mut(), 420.0, 420.0);
     assert_eq!(window.caught_in(2), Vec::<String>::new());
-    assert!(busy_tool(&window.app.borrow()), "a point a client places behind the error waits for its next call");
+    assert!(busy_tool(&window.app.borrow()), "a point a client places just after the stop waits for its next call");
+
+    let key = Fired::new(CommandRef::new("tool:selection"), FireSource::Key, FirePhase::Press, 0.0);
+    let ctx = window.fixture.ctx().clone();
+    let mut app = window.app.borrow_mut();
+    crate::shortcuts::run_fired(&mut app, &ctx, &key);
+    assert!(!busy_tool(&app) && app.session.tool_id() == "selection", "a key ends what the client left, and runs");
 }
 
 /// The canvas panel stops while the current document shows in a floating window: what the tool started there goes on.

@@ -122,12 +122,18 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
     // commands did. A window stopped after an error draws no canvas to end the gesture on: its commands save and close.
-    if fired.source == FireSource::Key
-        && fired.phase != FirePhase::Release
-        && !app.window_stopped()
-        && crate::canvas::busy_tool(app)
-        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
-    {
+    // Behind an error in place of the canvas no Escape reaches the gesture, which a client started: the key ends it.
+    let waits = |app: &VectorcraftApp| {
+        fired.source == FireSource::Key
+            && fired.phase != FirePhase::Release
+            && !app.window_stopped()
+            && crate::canvas::busy_tool(app)
+            && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+    };
+    if waits(app) && crate::doc_windows::current_stopped(app) {
+        app.end_canvas_work();
+    }
+    if waits(app) {
         let active = app.session.tool_id().to_owned();
         if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
             app.select_tool(&active);
