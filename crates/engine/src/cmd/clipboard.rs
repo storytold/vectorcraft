@@ -533,8 +533,8 @@ impl Clipboard {
         self.nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b))
     }
 
-    /// [`Self::bounds`] without the hidden objects, the guides, the symbol instances whose symbols
-    /// draw nothing and the clip groups that show no art, those in groups and symbols too. An
+    /// [`Self::bounds`] without the hidden objects, the template layers, the guides, the symbol
+    /// instances whose symbols draw nothing and the clip groups that show no art, those in groups and symbols too. An
     /// instance whose overrides take a paint away is measured by its art without that paint. `None`
     /// when nothing else is left.
     pub(crate) fn shown_bounds(&self) -> Option<Rect> {

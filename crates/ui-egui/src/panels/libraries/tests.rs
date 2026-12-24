@@ -1198,10 +1198,9 @@ fn save_waits_for_the_open_save_panel_of_a_graphics_document() {
     assert_eq!(picker.requests().len(), 1);
 }
 
-/// A Save As to a given path writes in the background without a save flow. Save waits for it and
-/// then writes the document's new file, not the library.
-#[test]
-fn save_waits_for_a_background_save_as_of_a_graphics_document() {
+/// A graphic's document in front, changed, in an app whose background writes wait for the gate, and
+/// the files written.
+fn gated_logo() -> (VectorcraftApp, crate::tests::background::Gate, crate::tests::background::Files) {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
     art(&mut app, 0.0, Some("Logo"));
@@ -1217,17 +1216,73 @@ fn save_waits_for_a_background_save_as_of_a_graphics_document() {
     app.session.prefs.background_save = true;
     app.run(EDIT_GRAPHIC, json!({"item": "Logo"})).unwrap();
     app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 9, "height": 9})).unwrap();
-    let data = |app: &VectorcraftApp| app.session.libraries.get("Brand").unwrap().graphics[0].data.clone();
-    let before = data(&app);
+    (app, gate, files)
+}
+
+/// The stored art of the first graphic of the library Brand.
+fn brand_data(app: &VectorcraftApp) -> String {
+    app.session.libraries.get("Brand").unwrap().graphics[0].data.clone()
+}
+
+/// A Save As to a given path writes in the background without a save flow. Save follows it and
+/// then writes the document's new file, not the library.
+#[test]
+fn save_follows_a_background_save_as_of_a_graphics_document() {
+    let (mut app, gate, files) = gated_logo();
+    let before = brand_data(&app);
     assert_eq!(app.run("file.saveAs", json!({"path": "/docs/logo.vectorcraft"})).unwrap()["background"], true);
     assert!(app.session.active().unwrap().path.is_none(), "the file is not written yet");
-    let waited = gate.open_on_wait();
-    let r = app.run("file.save", json!({})).unwrap();
-    assert!(waited.get(), "Save waits for the file: {r}");
-    assert_eq!(r["path"], "/docs/logo.vectorcraft");
+    app.run("shape.rectangle", json!({"x": 80, "y": 0, "width": 9, "height": 9})).unwrap();
+    assert_eq!(app.run("file.save", json!({})).unwrap(), json!({"background": true, "queued": true}));
+    gate.open();
     crate::background::wait_all(&mut app);
     assert_eq!(crate::tests::background::written(&files), ["/docs/logo.vectorcraft"; 2]);
-    assert_eq!(data(&app), before, "the library keeps the graphic as it was");
+    assert!(!app.session.active().unwrap().is_dirty());
+    assert_eq!(brand_data(&app), before, "the library keeps the graphic as it was");
+}
+
+/// Save waits for other work on the graphic's document, such as an export. The queued save of
+/// another document, which starts meanwhile and comes to the front to ask for its file, does not get
+/// that Save. Its document is in front afterwards, for the answer.
+#[test]
+fn save_goes_to_the_graphics_document_when_a_queued_save_asks_something() {
+    use crate::background::{Kind, Waits};
+    let (mut app, gate, files) = gated_logo();
+    let before = brand_data(&app);
+    let logo = app.session.active().unwrap().uid;
+    let held = gate.clone();
+    crate::background::run(
+        &mut app,
+        true,
+        "Exporting".into(),
+        Some(logo),
+        move |_| {
+            held.wait();
+            Ok(json!({}))
+        },
+        |_, r| r,
+    )
+    .unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let other = app.session.active().unwrap().uid;
+    let started = std::rc::Rc::new(std::cell::Cell::new(None));
+    let front = started.clone();
+    crate::background::queue(&mut app, Waits::Document, Kind::Save, "Saving".into(), move |app| {
+        front.set(app.session.active().map(|st| st.uid));
+        Ok(json!({"pending": "fileDialog"}))
+    })
+    .unwrap();
+    let index = app.session.documents().iter().position(|st| st.uid == logo).unwrap();
+    app.session.set_active(index);
+    let waited = gate.open_on_wait();
+    let r = app.run("file.save", json!({})).unwrap();
+    assert!(waited.get(), "Save waits for the export: {r}");
+    assert_eq!(started.get(), Some(other), "the queued save ran with its document in front");
+    assert_eq!(r["kind"], "graphic", "{r}");
+    assert_ne!(brand_data(&app), before);
+    assert_eq!(app.session.active().map(|st| st.uid), Some(other), "the document that asks is in front");
+    let saved = app.session.documents().iter().find(|st| st.uid == logo).unwrap();
+    assert!(!saved.is_dirty() && crate::tests::background::written(&files).is_empty());
 }
 
 #[test]

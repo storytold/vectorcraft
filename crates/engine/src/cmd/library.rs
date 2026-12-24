@@ -870,7 +870,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Library Graphic",
             [],
             None,
-            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths and instances of symbols that draw nothing are kept without adding to the size; copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
+            "{library?: id or name (default: the current library), item: the graphic's id or name} open the graphic's art as a document named after it, without a file, or bring the document it is open in already to the front. document.save without a path, format or options puts the document's art back into the library, in place of the graphic's art, size and thumbnail, with warnings for what the graphic does not keep (template layers, layers that do not print, Page Isolated Blending and Page Knockout Group); hidden art, guides made from paths, template layers in a symbol's art and instances of symbols that draw nothing are kept without adding to the size (a blend, envelope or repeat counts its symbols whole); copies placed before stay as they are. The document stops saving to the library once it is saved to a file of its own (file.saveAs, document.save with a path) or the graphic or its library is deleted, which leaves the document not saved; a copy Data Recovery brings back is an ordinary document → {library, item: the graphic's id, index, title, warnings, missingLinks?, modifiedLinks?: as document.open gives them, unless the document was open already}",
             always,
             edit_graphic
         ),
@@ -1222,8 +1222,8 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
 }
 
 /// The art of `clip`, from a document in `mode`, as a library graphic called `name` (its id set by
-/// the caller), with its document, size and thumbnail. Hidden art, guides and instances of
-/// symbols that draw nothing are kept without adding to the size. Art that draws nothing is the error `nothing`.
+/// the caller), with its document, size and thumbnail. Hidden art, guides, template layers in a
+/// symbol's art and instances of symbols that draw nothing are kept without adding to the size. Art that draws nothing is the error `nothing`.
 fn stored_graphic(clip: &Clipboard, mode: ColorMode, name: String, nothing: &str, cmd: &str) -> Result<LibraryGraphic> {
     let bounds = clip.shown_bounds().ok_or_else(|| bad(cmd, nothing))?;
     let mut doc = clip.document_in(mode);

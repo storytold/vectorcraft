@@ -1,8 +1,10 @@
-//! Symbol instances that draw nothing, because the art of their symbol is hidden, missing or made
-//! only of such instances: [`EmptyInstances`] hides them, so that a measurement of the art that
-//! shows leaves them out ([`super::without_hidden_members`]). An instance whose overrides take a
-//! paint away can draw less than its symbol does: it gets a symbol of its own, whose art has the
-//! overrides.
+//! Symbol instances that draw nothing, because the art of their symbol is hidden, missing, on
+//! template layers or made only of such instances: [`EmptyInstances`] hides them, so that a
+//! measurement of the art that shows leaves them out ([`super::without_hidden_members`]). An
+//! instance of a symbol with such instances, template layers or guides in its art gets a symbol of
+//! its own, where they are hidden. So does an instance whose overrides take a paint away, which can
+//! draw less than its symbol does: the art of its own symbol has the overrides. The instances in a
+//! blend, envelope or repeat keep their symbols, whose whole boxes place what it draws.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -20,12 +22,13 @@ pub struct EmptyInstances<'a> {
     boxes: SymbolBoxes<'a>,
     /// The objects to measure, which may not be in the document.
     objects: &'a [Node],
-    /// Each symbol's art with the empty instances and the guides in it hidden, by symbol name.
+    /// Each symbol's art with the empty instances, the template layers and the guides in it hidden,
+    /// by symbol name.
     arts: HashMap<String, Arc<Node>>,
     /// Whether the symbol draws something, by symbol name and the paints overridden in it.
     shows: HashMap<(String, PaintKey), bool>,
-    /// The name of the symbol made for the instances whose overrides take a paint away, by symbol
-    /// name and the paints overridden in it. Its art is in `arts`.
+    /// The name of the symbol made for instances, by symbol name and the paints overridden in it
+    /// (none when no override of theirs takes a paint away). Its art is in `arts`.
     own: HashMap<(String, PaintKey), String>,
     /// The number tried last for the name of such a symbol.
     named: usize,
@@ -42,25 +45,20 @@ impl<'a> EmptyInstances<'a> {
         Self { boxes: doc.symbol_boxes(), objects, arts: HashMap::new(), shows: HashMap::new(), own: HashMap::new(), named: 0, taken: None }
     }
 
-    /// `n` hidden when it is an empty instance, or a blend, envelope or repeat of such instances
-    /// only; otherwise with the ones among its members hidden, at any depth of its groups. Members
-    /// keep their places, which instance overrides name them by. An instance whose overrides take a
-    /// paint away becomes one of the symbol made for it ([`Self::into_symbols`]). The sources of
-    /// blends, envelopes and repeats stay as they are.
+    /// `n` hidden when it is an empty instance, a template layer, or a blend, envelope or repeat of
+    /// those only; otherwise with the ones among its members hidden, at any depth of its groups. Members
+    /// keep their places, which instance overrides name them by. An instance that draws less than the
+    /// whole art of its symbol becomes one of the symbol made for it ([`Self::into_symbols`]). The
+    /// sources of blends, envelopes and repeats stay as they are.
     pub fn hidden_in<'n>(&mut self, n: &'n Node) -> Cow<'n, Node> {
         if self.is_empty(n) { Cow::Owned(hidden(n)) } else { self.with_hidden_members(n).map_or(Cow::Borrowed(n), Cow::Owned) }
     }
 
-    /// The symbols of the document, with the empty instances and the guides in their art hidden, and
-    /// after them the symbols made for instances. The second list names each of those with the symbol
-    /// it was made from, whose options it needs.
+    /// The symbols of the document as they are, and after them the symbols made for instances, with
+    /// the empty instances, the template layers and the guides in their art hidden. The second list
+    /// names each of those with the symbol it was made from, whose options it needs.
     pub fn into_symbols(mut self) -> (Vec<Symbol>, Vec<(String, String)>) {
-        let doc = self.boxes.document();
-        let mut symbols: Vec<Symbol> = doc
-            .symbols
-            .iter()
-            .map(|s| Symbol { name: s.name.clone(), art: self.art(&s.name).unwrap_or_else(|| s.art.clone()), dynamic: s.dynamic })
-            .collect();
+        let mut symbols: Vec<Symbol> = self.boxes.document().symbols.clone();
         let mut made = vec![];
         for ((of, _), name) in self.own {
             let Some(art) = self.arts.remove(&name) else { continue };
@@ -70,21 +68,25 @@ impl<'a> EmptyInstances<'a> {
         (symbols, made)
     }
 
-    /// Instance `inst` of the symbol named `name` as an instance without overrides of a symbol whose
-    /// art has them, made once for each symbol and [`PaintKey`]. All of the art stays in it, so the
-    /// symbol's 9-slice guides cut the same box. `None` when no override takes a paint away, and
-    /// when the symbol's art can't be measured.
+    /// Instance `inst` of the symbol named `name` as an instance of a symbol with [`Self::art`], made
+    /// once for each symbol and [`PaintKey`]. When an override takes a paint away, the art has the
+    /// overrides instead of the instance. All of the art stays in it, so the symbol's 9-slice guides
+    /// cut the same box. `None` when neither changes the symbol's art, and when it can't be measured.
     fn with_own_symbol(&mut self, inst: &Node, name: &str) -> Option<Node> {
         let overrides = &inst.extras().symbol_overrides;
-        if !takes_paint(overrides) {
-            return None;
-        }
-        let key = (name.to_string(), paint_key(overrides));
+        let takes = takes_paint(overrides);
+        let key = (name.to_string(), if takes { paint_key(overrides) } else { PaintKey::new() });
         let own = match self.own.get(&key) {
             Some(own) => own.clone(),
             None => {
-                let mut art = Arc::unwrap_or_clone(self.art(name)?);
-                crate::symbol_overrides::apply(&mut art, overrides);
+                let art = self.art(name)?;
+                if !takes && self.boxes.symbol_art(name).is_some_and(|whole| Arc::ptr_eq(whole, &art)) {
+                    return None;
+                }
+                let mut art = Arc::unwrap_or_clone(art);
+                if takes {
+                    crate::symbol_overrides::apply(&mut art, overrides);
+                }
                 let taken = self.taken.get_or_insert_with(|| {
                     let mut names = symbol_names(self.boxes.document());
                     for n in self.objects {
@@ -105,15 +107,17 @@ impl<'a> EmptyInstances<'a> {
             }
         };
         let mut n = inst.clone();
-        n.extras_mut().symbol_overrides.clear();
+        if takes {
+            n.extras_mut().symbol_overrides.clear();
+        }
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             *symbol = own;
         }
         Some(n)
     }
 
-    /// `n`, a group, layer or intertwine, with its empty members and guides hidden, and the
-    /// instances in it, or `n` itself when it is one, given symbols of their own
+    /// `n`, a group, layer or intertwine, with its empty members, template layers and guides hidden,
+    /// and the instances in it, or `n` itself when it is one, given symbols of their own
     /// ([`Self::with_own_symbol`]). A clipping path, and the stored shape or source image of a live
     /// object, stay as they are. `None` when nothing changes.
     fn with_hidden_members(&mut self, n: &Node) -> Option<Node> {
@@ -140,15 +144,15 @@ impl<'a> EmptyInstances<'a> {
         Some(out)
     }
 
-    /// Whether `n` is an instance that draws nothing, or a blend, envelope or repeat that has only
-    /// such instances, or groups of them, to draw. Hidden sources of a blend are drawn in its steps,
-    /// so they are not empty.
+    /// Whether `n` is an instance that draws nothing, a template layer, which exports leave out, or a
+    /// blend, envelope or repeat that has only those, or groups of them, to draw. Hidden sources of a
+    /// blend are drawn in its steps, so they are not empty.
     fn is_empty(&mut self, n: &Node) -> bool {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => !self.instance_shows(n, symbol),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } => self.all_empty(n.editing_children()),
             NodeKind::Repeat(r) => self.all_empty(r.repeated()),
-            _ => false,
+            _ => n.is_template(),
         }
     }
 
@@ -197,8 +201,8 @@ impl<'a> EmptyInstances<'a> {
         !self.is_empty(art) && art.shows_drawn_art() && without_hidden_members(art, false).as_ref().unwrap_or(art).geometric_bounds().is_some()
     }
 
-    /// The art of the symbol named `name` with the empty instances and the guides in it hidden.
-    /// `None` when there is no such symbol, and when it holds itself or nests too deep.
+    /// The art of the symbol named `name` with the empty instances, the template layers and the guides
+    /// in it hidden, or the symbol's own art when it has none. `None` when there is no such symbol, and when it holds itself or nests too deep.
     fn art(&mut self, name: &str) -> Option<Arc<Node>> {
         if let Some(art) = self.arts.get(name) {
             return Some(Arc::clone(art));
@@ -273,6 +277,49 @@ mod tests {
         }
     }
 
+    /// A template layer in a symbol's art is hidden in its place. A symbol with nothing else to draw,
+    /// and one that holds only its instances, draw nothing.
+    #[test]
+    fn a_template_layer_in_a_symbol_draws_nothing() {
+        let mut d = doc();
+        let mut template = Node::layer(d.alloc_id(), "Template", crate::LayerColor::Preset(0));
+        if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+            *template = true;
+            children.push(square(&mut d, true));
+        }
+        let template = Arc::new(template);
+        symbol(&mut d, "Traced", vec![template.clone()], false);
+        let art = vec![template, square(&mut d, true)];
+        symbol(&mut d, "Both", art, false);
+        let held = vec![instance(&mut d, "Traced")];
+        symbol(&mut d, "Holder", held, false);
+        for (name, shows) in [("Traced", false), ("Holder", false), ("Both", true)] {
+            let n = instance(&mut d, name);
+            assert_eq!(EmptyInstances::new(&d, &[]).hidden_in(&n).visible, shows, "{name}");
+        }
+        let both = instance(&mut d, "Both");
+        assert_eq!(members_shown(&d, &both), [false, true]);
+        // A repeat of it spaces its copies by the whole symbol, which its instance keeps showing.
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(crate::RepeatSpec::grid(vec![both], 0.0, 0.0)));
+        let objects = [Node::group(d.alloc_id(), vec![Arc::new(repeat)])];
+        let mut empty = EmptyInstances::new(&d, &objects);
+        assert!(matches!(empty.hidden_in(&objects[0]), Cow::Borrowed(_)));
+        assert!(empty.into_symbols().1.is_empty());
+    }
+
+    /// Which members of its symbol's art instance `n` shows.
+    fn members_shown(d: &Document, n: &Node) -> Vec<bool> {
+        let mut empty = EmptyInstances::new(d, std::slice::from_ref(n));
+        let out = empty.hidden_in(n).into_owned();
+        let NodeKind::SymbolInstance { symbol, .. } = &out.kind else { panic!("an instance") };
+        let symbols = empty.into_symbols().0;
+        for (now, was) in symbols.iter().zip(&d.symbols) {
+            assert!(now.name == was.name && Arc::ptr_eq(&now.art, &was.art), "{} stays whole", was.name);
+        }
+        let own = symbols.iter().find(|s| s.name == *symbol).unwrap();
+        own.art.children().unwrap().iter().map(|n| n.visible).collect()
+    }
+
     #[test]
     fn an_override_that_paints_a_clipping_path_shows_the_instance() {
         let mut d = doc();
@@ -327,7 +374,14 @@ mod tests {
         let out = empty.hidden_in(&group);
         let inner = out.children().unwrap()[0].children().unwrap();
         assert_eq!(inner.iter().map(|n| n.visible).collect::<Vec<_>>(), [false, true, true]);
-        let nested = empty.into_symbols().0.into_iter().find(|s| s.name == "Nested").unwrap();
-        assert!(!nested.art.children().unwrap()[0].visible);
+        // The same in a symbol's art, where a guide is hidden too.
+        let mut guide = Node::clone(&square(&mut d, true));
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let art = vec![instance(&mut d, "Hidden"), Arc::new(guide), square(&mut d, true)];
+        symbol(&mut d, "Mixed", art, false);
+        let mixed = instance(&mut d, "Mixed");
+        assert_eq!(members_shown(&d, &mixed), [false, false, true]);
     }
 }

@@ -615,6 +615,51 @@ fn a_library_graphic_of_a_sliced_instance_is_as_wide_as_it_draws() {
     assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{width} x {height}");
 }
 
+/// The art of a template layer in a symbol does not count in a library graphic's size, in a nested
+/// symbol neither. The 9-slice guides still cut the box of the whole art.
+#[test]
+fn a_symbols_template_layer_does_not_count_in_a_library_graphic() {
+    let (mut s, _) = far_on_artboard_2();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = |d: &mut Document, x: f64| {
+        let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        Arc::new(Node::path(d.alloc_id(), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let symbol = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+        let art = Arc::new(Node::group(d.alloc_id(), art));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    };
+    let instance = |d: &mut Document, symbol: &str, xf: Affine| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    let (near, far) = (square(d, 0.0), square(d, 30.0));
+    let mut template = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+        *template = true;
+        children.push(far);
+    }
+    let template = Arc::new(template);
+    for name in ["Traced", "Sliced"] {
+        symbol(d, name, vec![near.clone(), template.clone()]);
+    }
+    d.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    symbol(d, "Only", vec![template]);
+    let held = Arc::new(instance(d, "Traced", Affine::IDENTITY));
+    symbol(d, "Holder", vec![held]);
+    // The square lies in the left column of the guides, which keeps its width.
+    let shown = [("Traced", Affine::IDENTITY), ("Holder", Affine::IDENTITY), ("Sliced", Affine::scale_non_uniform(3.0, 1.0))];
+    let shown = shown.map(|(name, xf)| (name, instance(d, name, xf)));
+    let only = instance(d, "Only", Affine::IDENTITY);
+    let layer = d.layers[0].id;
+    for n in shown.iter().map(|(_, n)| n).chain([&only]) {
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+    }
+    for (name, n) in shown {
+        let (width, height) = graphic_size(&mut s, &[n.id]).unwrap();
+        assert!((width - 10.0).abs() < 1e-6 && (height - 10.0).abs() < 1e-6, "{name}: {width} x {height}");
+    }
+    let e = graphic_size(&mut s, &[only.id]).unwrap_err().to_string();
+    assert!(e.contains("the selection draws nothing"), "{e}");
+}
+
 /// Paint that an instance's overrides take away does not count in a library graphic's size: not the
 /// clipping path of a clip group left without art to show, nor a stroke. The 9-slice guides still
 /// cut the box of the whole art, and an instance in another symbol's art is measured the same way.
