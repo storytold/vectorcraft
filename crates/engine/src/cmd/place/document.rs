@@ -333,6 +333,7 @@ pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Documen
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
     let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
     let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+    let (doc, art) = doc.read_with_open_fills_hidden(art);
     Some((doc, art, a.frame))
 }
 
@@ -477,6 +478,7 @@ fn read_source(
     };
     // Primed reads are the same as reads through the loader.
     let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+    let (doc, art) = doc.read_with_open_fills_hidden(art);
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
@@ -938,6 +940,7 @@ fn finish_placed_file(
     }
     let art = Arc::unwrap_or_clone(source.layers.pop()?);
     let (source, art) = for_drawing(source, art);
+    let (source, art) = source.read_with_open_fills_hidden(art);
     Some(RecoveredFile { link, blob, art: (source, art, opened.frame) })
 }
 

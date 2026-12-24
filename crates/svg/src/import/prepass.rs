@@ -2,7 +2,7 @@ use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
     Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, XNode, css, css_transform, files, roxmltree,
-    symbol_units, vector_effect,
+    server_transform, symbol_units, vector_effect,
 };
 
 mod id_styles;
@@ -24,6 +24,8 @@ pub(super) struct Found {
     pub(super) files: files::Files,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
     pub(super) non_scaling: HashSet<String>,
+    /// Ids of those that can't always keep such a stroke, with an empty one for their copies.
+    pub(super) non_scaling_lost: HashSet<String>,
     /// The `data-*` attributes of elements, by id ([`user_data`]).
     pub(super) data: HashMap<String, Extras>,
     /// The event attributes of elements, by id ([`user_events`]).
@@ -37,6 +39,8 @@ pub(super) struct Found {
     /// Ids of the `<circle>` and `<ellipse>` elements, which come back as the ellipse VectorCraft
     /// draws ([`drawn_ellipse`](super::convert::drawn_ellipse)).
     pub(super) ellipses: HashSet<String>,
+    /// Ids of the clip paths of the groups our export marked as not isolated ([`mixing`]).
+    pub(super) mixing: HashSet<String>,
     /// The text importer reads styles from this SVG before tracking IDs are added.
     pub(super) text_source: Option<String>,
     pub(super) warnings: Vec<String>,
@@ -74,7 +78,7 @@ fn tried() {
 }
 
 impl Edits {
-    fn insert(&mut self, at: usize, text: String) {
+    pub(super) fn insert(&mut self, at: usize, text: String) {
         self.list.push((at..at, text));
     }
 
@@ -127,12 +131,15 @@ impl Edits {
     /// Add the declaration `decl` (XML-escaped already) to the `style` of element `n` (in `svg`),
     /// after the ones already there (so it wins over them and over style sheet rules).
     fn style(&mut self, svg: &str, n: XNode, decl: &str) {
-        let (_, _, decls) =
-            self.styles.entry(n.id()).or_insert_with(|| match n.attributes().find(|a| a.name() == "style" && a.namespace().is_none()) {
-                Some(a) => (a.range_value().end, true, String::new()),
-                None => (tag_name_end(svg, n), false, String::new()),
-            });
-        decls.push(';');
+        let written = n.attributes().find(|a| a.name() == "style" && a.namespace().is_none());
+        let (_, _, decls) = self.styles.entry(n.id()).or_insert_with(|| match written {
+            Some(a) => (a.range_value().end, true, String::new()),
+            None => (tag_name_end(svg, n), false, String::new()),
+        });
+        // usvg reads nothing of a `style` that starts with a `;`.
+        if !decls.is_empty() || written.is_none_or(|a| !a.value().trim().is_empty()) {
+            decls.push(';');
+        }
         decls.push_str(decl);
     }
 
@@ -201,6 +208,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
+/// * a gradient or pattern that takes its transform over from the one it links to gets it as its own
+///   ([`server_transform`]);
 /// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]).
 ///
 /// Whether each is there at all is read from `markers`: `svg` with its data URLs left out
@@ -216,13 +225,14 @@ pub(super) fn prepass<'s>(
     // (`:` for prefixed elements such as `<svg:image>`.)
     let css_transform = has_css_transform(markers);
     let not = markers.contains(":not(") || markers.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b":root"));
+    let server_transforms = ["gradientTransform", "patternTransform"].iter().any(|t| markers.contains(t));
     let events = SVG_EVENTS.iter().any(|e| markers.contains(e));
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
-    let attribute_selectors =
-        xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['));
+    let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
     if !css_transform
         && !not
+        && !server_transforms
         && !events
         && !foreign_attrs
         && !ellipses
@@ -252,6 +262,9 @@ pub(super) fn prepass<'s>(
                 found.data.insert(edits.id(svg, e), (data, classes));
             }
         }
+    }
+    if markers.contains(crate::export::MIXES) {
+        found.mixing = mixing(svg, xml, &mut edits);
     }
     if foreign_attrs {
         for e in elements().filter(|e| OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
@@ -303,17 +316,20 @@ pub(super) fn prepass<'s>(
             hidden_objects(svg, xml, &css, &mut edits, &mut found.hidden);
         }
         if non_scaling {
-            vector_effect::find(svg, xml, &css, &mut edits, &mut found.non_scaling, &mut found.warnings);
+            vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
     found.files = files::Files::read(svg, xml, opts, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
     }
+    if server_transforms {
+        server_transform::write_inherited(svg, xml, &mut edits);
+    }
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && !edits.ids.is_empty() {
+    if attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
@@ -321,6 +337,69 @@ pub(super) fn prepass<'s>(
         id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
     }
     Ok((edits.apply(svg), found))
+}
+
+/// Do the style sheets have an attribute selector, which what is written here may match?
+fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
+    xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['))
+}
+
+/// Do style rules have to go in the elements' `style` attributes ([`id_styles::preserve_matches`]) for
+/// what [`mixing`] writes, `ids` what it gave? With an attribute selector, one may match differently.
+/// With an `!important`, one may win over it, in a `style` too: of two, usvg takes the first.
+fn rules_reach_marks(xml: &roxmltree::Document, ids: &HashSet<String>) -> bool {
+    let is_important = |n: XNode| {
+        let sheet = n.is_text() && n.parent().is_some_and(|p| p.tag_name().name() == "style");
+        sheet && n.text().is_some_and(|css| css.contains("important")) || css::style(n).is_some_and(|css| css.contains("important"))
+    };
+    ids.contains(UNCLIPPED) && (has_attribute_selectors(xml) || xml.descendants().any(is_important))
+}
+
+/// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
+pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
+
+/// The ids of the clip paths of the groups export marked as not isolated
+/// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
+/// symbol's art, but keeps the clip path of each and its id. A marked group without one is given
+/// [`UNCLIPPED`]. (usvg renames one in units of the object's box where it is used again; export writes none.)
+fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
+    let is = |n: &XNode, name: &str| n.is_element() && n.tag_name().name() == name;
+    let clip_paths: HashSet<&str> = xml.descendants().filter(|n| is(n, "clipPath")).filter_map(|n| n.attribute("id")).collect();
+    let css = css::Styles::new(xml);
+    let mut ids = HashSet::new();
+    for g in xml.descendants().filter(|g| g.is_element() && g.has_attribute(crate::export::MIXES) && !is(g, "clipPath")) {
+        let own = css.own(g, "clip-path").and_then(|v| svgtypes::FuncIRI::from_str(&v).ok().map(|iri| iri.0.to_string()));
+        ids.insert(own.filter(|id| clip_paths.contains(id.as_str())).unwrap_or_else(|| {
+            edits.style(svg, g, &format!("clip-path:url(#{UNCLIPPED})"));
+            UNCLIPPED.to_string()
+        }));
+    }
+    let root = xml.root_element();
+    if ids.contains(UNCLIPPED)
+        && let Some(end) = svg.get(..root.range().end).and_then(|s| s.rfind("</"))
+    {
+        // In the root's namespace, by its prefix.
+        let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
+        let q = name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
+        // Over the rules that match them: usvg leaves out a group whose clip path has nothing to show.
+        let own = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
+        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"{own}\"/>");
+        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"{own}\">{path}</{q}clipPath>"));
+    }
+    ids
+}
+
+/// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
+/// they matched. `None` when that takes too much text.
+pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> Option<HashSet<String>> {
+    if !svg.contains(crate::export::MIXES) {
+        return Some(HashSet::new());
+    }
+    let ids = mixing(svg, xml, edits);
+    if rules_reach_marks(xml, &ids) {
+        id_styles::preserve_matches(svg, xml, edits, &mut vec![]).ok()?;
+    }
+    Some(ids)
 }
 
 /// Is there a `transform` CSS declaration in `markers` (`transform` followed by `:`)?
@@ -375,7 +454,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
 }
 
 /// Where the start tag of element `n` ends its name (where an attribute can go).
-fn tag_name_end(svg: &str, n: XNode) -> usize {
+pub(super) fn tag_name_end(svg: &str, n: XNode) -> usize {
     let start = n.range().start;
     svg.get(start + 1..).and_then(|s| s.find(|c: char| c.is_whitespace() || c == '/' || c == '>')).map_or(start + 2, |i| start + 1 + i)
 }
