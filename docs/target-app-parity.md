@@ -1311,7 +1311,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - script object model: members that report "not available yet", such as `Document.gradients`, `Document.patterns`, assigning some color classes, `loadAction`, and members of the page item, text and layer classes;
 
-- AppleScript opens, saves, exports and closes documents and runs scripts, but the macOS bundle does not include its dictionary yet, it does not reach the art inside a document, and there is no VBScript host;
+- AppleScript opens, saves, exports and closes documents and runs scripts, but it does not reach the art inside a document, and there is no VBScript host;
 
 - action sets loaded from `.aia` files leave out most steps recorded with values, and recorded menu items;
 

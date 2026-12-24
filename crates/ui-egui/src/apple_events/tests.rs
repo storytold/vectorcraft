@@ -177,6 +177,18 @@ fn the_application_and_documents_give_their_properties() {
     assert_eq!(number(w.get(property(codes::NAME, property(codes::NAME, nth(1))))), -1728);
 }
 
+/// `file of document 1 as alias` and `POSIX file p as alias`: `get` with the type to answer in.
+#[test]
+fn get_answers_a_request_for_a_type_and_for_a_file() {
+    let mut w = Window::new();
+    w.open("in/a.svg");
+    let file = w.file("in/a.svg");
+    for what in [property(codes::FILE, nth(1)), file.clone()] {
+        let as_alias = vec![(codes::DIRECT, what), (codes::TYPE_PARAM, Desc::Code(codes::ALIAS))];
+        assert_eq!(w.ask(GET, as_alias), Ok(Some(file.clone())));
+    }
+}
+
 #[test]
 fn documents_are_counted_and_checked_for() {
     let mut w = Window::new();
@@ -291,15 +303,15 @@ fn a_file_the_window_would_ask_about_opens_without_a_question() {
     std::fs::write(folder.join("type.svg"), svg).unwrap();
     // Text Import Options, and the Missing Fonts question that waits for the next frame.
     let notes = w.open("in/notes.txt");
-    w.open("in/type.svg");
+    let type_art = w.open("in/type.svg");
     let missing = vectorcraft_engine::cmd::fontfiles::missing_fonts(&w.app.session.doc().unwrap().doc);
     assert!(!missing.is_empty(), "the font is missing");
     assert!(opening::may_switch(&mut w.app));
     assert!(crate::tests_picks::open_dialogs(&w.app).is_empty());
     let file = w.file("out/notes.svg");
     assert_eq!(w.ask(EXPORT, vec![(codes::DIRECT, by_id(notes)), (codes::FILE_PARAM, file)]), Ok(None));
-    // An open document is shown, not read again.
-    assert_eq!(w.open("in/notes.txt"), notes);
+    // A document open from its file is shown, not read again.
+    assert_eq!(w.open("in/type.svg"), type_art);
     assert_eq!(w.uids().len(), 2);
 }
 
@@ -405,18 +417,24 @@ fn a_file_the_window_is_reading_does_not_open_twice() {
 fn a_file_with_a_new_time_and_the_same_contents_is_saved() {
     let mut w = Window::new();
     let uid = w.drawn();
-    let file = w.file("out/synced.vectorcraft");
-    assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None));
-    let path = w.folder.path().join("out/synced.vectorcraft");
-    let before = std::fs::read(&path).unwrap();
-    let copy = w.folder.path().join("out/copy");
-    std::fs::write(&copy, &before).unwrap();
-    std::fs::rename(&copy, &path).unwrap();
-    w.draw();
+    // Saves the document to `name`, puts a copy of that file in its place and edits the document.
+    let saved_and_synced = |w: &mut Window, name: &str| {
+        let file = w.file(name);
+        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None));
+        let path = w.folder.path().join(name);
+        let before = std::fs::read(&path).unwrap();
+        let copy = w.folder.path().join("out/copy");
+        std::fs::write(&copy, &before).unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        w.draw();
+        (path, before)
+    };
     // `out` is no read folder, so the app may compare only the stamps there, and the new one counts as a change.
+    saved_and_synced(&mut w, "out/unread.vectorcraft");
     assert_eq!(number(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))])), -10000);
     let folder = w.folder.path().to_path_buf();
     w.app = w.app.with_automation_roots(AutomationRoots::new(&[&folder], &[&folder]).unwrap());
+    let (path, before) = saved_and_synced(&mut w, "out/synced.vectorcraft");
     assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
     assert_ne!(std::fs::read(&path).unwrap(), before);
 }
@@ -594,6 +612,32 @@ fn do_script_answers_with_what_the_script_wrote_when_it_ends() {
     assert!(error.message.contains("output is not complete"), "{error:?}");
 }
 
+/// A program that launches the app sends its first command while the startup scripts still run.
+#[test]
+fn an_event_waits_for_the_startup_scripts() {
+    let mut w = Window::new();
+    let scripts = w.folder.path().join("Startup Scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    for name in ["a.jsx", "b.jsx"] {
+        std::fs::write(scripts.join(name), "vc.log('ready');").unwrap();
+    }
+    w.app.session.attach_startup_scripts_dir(scripts);
+    w.app.session.prefs.run_startup_scripts = true;
+    crate::script_runs::run_at_launch(&mut w.app);
+    assert!(w.app.session.script_running());
+    let count = w.ask(COUNT, vec![(codes::CLASS_PARAM, Desc::Code(codes::DOCUMENT))]);
+    assert_eq!(count, Ok(Some(Desc::Int(0))), "a command that only reads does not wait");
+    let file = w.file("in/a.svg");
+    let answer = w.send(OPEN, vec![(codes::DIRECT, file)], Desc::Missing);
+    poll(&mut w.app, &w.ctx);
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    assert!(w.uids().is_empty());
+    let opened = finish(&mut w, &answer);
+    let uid = w.front().expect("the file is open");
+    assert_eq!(opened, Ok(Some(by_id(uid))));
+    assert!(!w.app.session.script_running(), "both scripts ran first");
+}
+
 #[test]
 fn a_script_that_fails_or_cannot_be_read_gives_its_error() {
     let mut w = Window::new();
@@ -623,7 +667,8 @@ fn a_script_whose_result_is_replaced_or_no_longer_allowed_gives_an_error() {
     let answer = start(&mut w);
     assert!(w.app.session.script_abandon());
     w.app.run("script.run", json!({"source": "vc.log('other')"})).unwrap();
-    let error = finish(&mut w, &answer).unwrap_err();
+    poll(&mut w.app, &w.ctx);
+    let error = answer.try_recv().expect("an answer while the other script runs").unwrap_err();
     assert!(error.message.contains("no longer available"), "{error:?}");
     assert!(w.app.session.script_abandon());
 
@@ -653,6 +698,55 @@ fn an_event_waits_for_the_menus_and_gives_up_after_a_minute() {
 }
 
 #[test]
+fn events_that_arrive_together_give_up_together() {
+    let mut w = Window::new();
+    w.app.now_override = Some(0.0);
+    w.app.menus.set_behind(true);
+    let name = || vec![(codes::DIRECT, property(codes::NAME, Desc::Missing))];
+    let together = [w.send(GET, name(), Desc::Missing), w.send(GET, name(), Desc::Missing)];
+    poll(&mut w.app, &w.ctx);
+    w.app.now_override = Some(WAIT.as_secs_f64() / 2.0);
+    let later = w.send(GET, name(), Desc::Missing);
+    poll(&mut w.app, &w.ctx);
+    w.app.now_override = Some(WAIT.as_secs_f64());
+    poll(&mut w.app, &w.ctx);
+    for answer in together {
+        assert_eq!(number(answer.try_recv().unwrap()), -10000);
+    }
+    assert_eq!(later.try_recv(), Err(TryRecvError::Empty));
+    w.app.menus.set_behind(false);
+    poll(&mut w.app, &w.ctx);
+    assert_eq!(later.try_recv().unwrap(), Ok(Some(text("VectorCraft"))));
+}
+
+#[test]
+fn documents_stay_as_they_are_while_a_script_sleeps() {
+    let mut w = Window::new();
+    let back = w.drawn();
+    let front = w.open("in/b.svg");
+    let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, text("while (true) $.sleep(1000);"))], Desc::Missing);
+    poll(&mut w.app, &w.ctx);
+    crate::script_runs::poll(&mut w.app);
+    assert!(w.app.session.script_running());
+    let no = (codes::SAVING_PARAM, Desc::Code(codes::NO));
+    let to = (codes::FILE_PARAM, w.file("out/half.svg"));
+    let file = w.file("in/a.svg");
+    for (event, params) in [
+        (OPEN, vec![(codes::DIRECT, file)]),
+        (CLOSE, vec![(codes::DIRECT, by_id(back)), no]),
+        (SAVE, vec![(codes::DIRECT, by_id(front)), to.clone()]),
+        (EXPORT, vec![(codes::DIRECT, by_id(front)), to]),
+    ] {
+        let error = w.ask(event, params).unwrap_err();
+        assert!(error.message.contains("a script is running"), "{error:?}");
+    }
+    assert_eq!((w.uids(), w.front()), (vec![back, front], Some(front)));
+    assert!(!w.folder.path().join("out/half.svg").exists());
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "the script still runs");
+    assert!(w.app.session.script_abandon());
+}
+
+#[test]
 fn an_unknown_command_or_parameter_is_an_error() {
     let mut w = Window::new();
     let uid = w.open("in/a.svg");
@@ -662,20 +756,26 @@ fn an_unknown_command_or_parameter_is_an_error() {
     assert_eq!(w.uids(), [uid], "it did not close");
 }
 
-/// The dictionary offers the commands the app answers and no others, and each parameter in it is one
-/// that the system side reads.
+/// The dictionary offers the commands the app answers and no others, each with the parameters it takes.
 #[test]
 fn the_dictionary_names_the_events_and_parameters_the_app_reads() {
-    let codes_of = |element: &str| -> Vec<&str> {
-        let tags = DICTIONARY.split('<').filter(|tag| tag.split_whitespace().next() == Some(element));
-        tags.map(|tag| tag.split("code=\"").nth(1).and_then(|rest| rest.split('"').next()).expect("a code")).collect()
-    };
-    let mut commands = codes_of("command");
+    let code_of = |tag: &str| tag.split("code=\"").nth(1).and_then(|rest| rest.split('"').next()).expect("a code").to_owned();
+    let mut w = Window::new();
+    let mut commands = Vec::new();
+    for command in DICTIONARY.split("<command ").skip(1) {
+        let command = command.split("</command>").next().unwrap();
+        let event = code_of(command);
+        let (class, id) = event.as_bytes().split_at(4);
+        for parameter in command.split("<parameter ").skip(1) {
+            let key = code_of(parameter);
+            let params = vec![(code(key.as_bytes().try_into().unwrap()), Desc::Other(0))];
+            let error = w.ask((class.try_into().unwrap(), id.try_into().unwrap()), params).unwrap_err();
+            assert!(!error.message.contains("does not take the parameter"), "{event} {key}: {error:?}");
+        }
+        commands.push(event);
+    }
     let mut events: Vec<String> = EVENTS.iter().map(|(class, id)| shown(*class) + &shown(*id)).collect();
     commands.sort_unstable();
     events.sort_unstable();
     assert_eq!(commands, events);
-    for key in codes_of("parameter") {
-        assert!(PARAMS.iter().any(|param| shown(*param) == key), "{key}");
-    }
 }

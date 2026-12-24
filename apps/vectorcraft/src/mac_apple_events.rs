@@ -8,8 +8,8 @@
 //! script never blocks the window and its sender waits for the result.
 //!
 //! The bundle names the dictionary (`OSAScriptingDefinition`) and turns scripting on
-//! (`NSAppleScriptEnabled`) in its `Info.plist`. AppKit then has script commands of its own, which these
-//! handlers, set for each event's class and id, take precedence over.
+//! (`NSAppleScriptEnabled`) in its `Info.plist`. AppKit then has a handler of its own for each command in
+//! the dictionary, set when the dictionary loads; the handlers here replace those.
 //!
 //! Descriptors and suspended events have no safe API, hence the scoped `unsafe_code` allowance.
 #![allow(unsafe_code)]
@@ -26,10 +26,10 @@ use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_app_kit::NSApplicationWillFinishLaunchingNotification;
 use objc2_core_foundation::{CFString, CFURL, CFURLPathStyle};
 use objc2_foundation::{
-    NSAppleEventDescriptor, NSAppleEventManager, NSAppleEventManagerSuspensionID, NSNotification, NSNotificationCenter, NSObjectProtocol, NSString,
-    NSURL,
+    NSAppleEventDescriptor, NSAppleEventManager, NSAppleEventManagerSuspensionID, NSNotification, NSNotificationCenter, NSObjectProtocol,
+    NSScriptSuiteRegistry, NSString, NSURL,
 };
-use vectorcraft_ui_egui::apple_events::{Desc, EVENTS, Event, EventError, EventReply, EventRequest, PARAMS, Specifier, code};
+use vectorcraft_ui_egui::apple_events::{Desc, EVENTS, Event, EventError, EventReply, EventRequest, Specifier, code};
 
 /// The deepest an event's lists and object specifiers may nest.
 const MAX_DEPTH: usize = 16;
@@ -90,6 +90,9 @@ pub fn install() {
 
 /// Sets the handler of each event.
 fn register() {
+    // Loads the dictionary now. Otherwise the first event without a handler, such as AppleScript's `log`,
+    // loads it, and AppKit's handlers replace the ones set here.
+    NSScriptSuiteRegistry::sharedScriptSuiteRegistry();
     // SAFETY: `NSObject`'s `init` takes no arguments and returns the object.
     let handler: Retained<Handler> = unsafe { msg_send![Handler::alloc(), init] };
     let manager = NSAppleEventManager::sharedAppleEventManager();
@@ -185,10 +188,12 @@ pub fn answer() {
 fn read_event(event: &NSAppleEventDescriptor) -> Result<Event, EventError> {
     let mut left = MAX_VALUES;
     let mut params = Vec::new();
-    for key in PARAMS {
+    // The items of an event are its parameters, without its attributes. All are read, so the command can
+    // refuse one it does not take.
+    for i in 1..=event.numberOfItems() {
         // A null parameter is one the command leaves out; `missing value` is one it gives.
-        if let Some(value) = event.paramDescriptorForKeyword(key).filter(|value| value.descriptorType() != code(b"null")) {
-            params.push((key, read(&value, 0, &mut left)?));
+        if let Some(value) = event.descriptorAtIndex(i).filter(|value| value.descriptorType() != code(b"null")) {
+            params.push((event.keywordForDescriptorAtIndex(i), read(&value, 0, &mut left)?));
         }
     }
     let subject = event.attributeDescriptorForKeyword(code(b"subj")).map_or(Ok(Desc::Missing), |s| read(&s, 0, &mut left))?;
@@ -230,11 +235,16 @@ fn read(desc: &NSAppleEventDescriptor, depth: usize, left: &mut usize) -> Result
             let (want, form, key, from) = (field(b"want")?, field(b"form")?, field(b"seld")?, field(b"from")?);
             match (want, form, key) {
                 (Some(Desc::Code(want)), Some(Desc::Code(form)), Some(key)) => {
-                    let named_file = matches!(&want.to_be_bytes(), b"file" | b"alis" | b"furl") && form == code(b"name");
-                    if let (true, Desc::Text(name)) = (named_file, &key)
-                        && let Some(path) = colon_path(name)
-                    {
-                        return Ok(Desc::File(path));
+                    if let (true, Desc::Text(name)) = (form == code(b"name"), &key) {
+                        let path = match &want.to_be_bytes() {
+                            b"file" | b"alis" | b"furl" => colon_path(name),
+                            // `POSIX file p`, where `p` is a variable or an expression.
+                            b"psxf" => Some(PathBuf::from(name)).filter(|path| path.is_absolute()),
+                            _ => None,
+                        };
+                        if let Some(path) = path {
+                            return Ok(Desc::File(path));
+                        }
                     }
                     Desc::Object(Box::new(Specifier { want, form, key, from: from.unwrap_or(Desc::Missing) }))
                 }
@@ -348,6 +358,7 @@ mod tests {
             (b"----", Desc::List(vec![document.clone(), name.clone(), Desc::Bool(true), Desc::Text("é".into())])),
             (b"savo", Desc::Code(code(b"yes "))),
             (b"kfil", file.clone()),
+            (b"kfli", Desc::Int(1)),
         ]);
         event.setAttributeDescriptor_forKeyword(&write(&document), code(b"subj"));
         let read = read_event(&event).unwrap();
@@ -357,7 +368,9 @@ mod tests {
         assert_eq!(param(b"----"), Some(Desc::List(vec![document, name, Desc::Bool(true), Desc::Text("é".into())])));
         assert_eq!(param(b"savo"), Some(Desc::Code(code(b"yes "))));
         assert_eq!(param(b"kfil"), Some(file));
-        assert_eq!(param(b"fltp"), None);
+        assert_eq!(param(b"kfli"), Some(Desc::Int(1)), "a parameter no command takes");
+        assert_eq!(param(b"subj"), None, "an attribute is no parameter");
+        assert_eq!(read.params.len(), 4);
     }
 
     // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
@@ -389,6 +402,14 @@ mod tests {
         for name in ["a.svg", ":a.svg", "/tmp/a.svg", "/tmp/a:b.svg"] {
             assert_eq!(read_file(name), object(b"file", b"name", Desc::Text(name.into()), Desc::Missing));
         }
+    }
+
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
+    #[test]
+    fn a_posix_file_whose_path_is_computed_is_that_file() {
+        let read_file = |path: &str| read_whole(&write(&object(b"psxf", b"name", Desc::Text(path.into()), Desc::Missing))).unwrap();
+        assert_eq!(read_file("/tmp/a b.svg"), Desc::File("/tmp/a b.svg".into()));
+        assert_eq!(read_file("b.svg"), object(b"psxf", b"name", Desc::Text("b.svg".into()), Desc::Missing));
     }
 
     // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
@@ -503,6 +524,41 @@ mod tests {
         }
         assert_eq!(run(b"coresave", &[(b"----", document), (b"kfil", Desc::Missing)]).unwrap_err().number, -1700);
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "another program's version");
+    }
+
+    /// The dictionary loads from the bundle of the running program, so the test runs itself again from one.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
+    #[test]
+    fn the_apps_handlers_stay_when_the_bundles_dictionary_loads() {
+        const IN_BUNDLE: &str = "VECTORCRAFT_TEST_SCRIPTED_BUNDLE";
+        if std::env::var_os(IN_BUNDLE).is_none() {
+            let folder = tempfile::tempdir().unwrap();
+            let contents = folder.path().join("Scripted.app/Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::create_dir_all(contents.join("Resources")).unwrap();
+            std::fs::write(contents.join("Info.plist"), include_str!("../../../packaging/macos/Info.plist.in")).unwrap();
+            std::fs::write(contents.join("Resources/VectorCraft.sdef"), vectorcraft_ui_egui::apple_events::DICTIONARY).unwrap();
+            let program = contents.join("MacOS/VectorCraft");
+            std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            let name = "mac_apple_events::tests::the_apps_handlers_stay_when_the_bundles_dictionary_loads";
+            let output = std::process::Command::new(program).args(["--exact", name]).env(IN_BUNDLE, "1").output().unwrap();
+            let shown = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && shown.contains("1 passed"), "{shown}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        register();
+        // As AppKit does for the first event that has no handler.
+        NSScriptSuiteRegistry::sharedScriptSuiteRegistry();
+        // An event that `receive` refuses at once, so no window has to answer it.
+        let too_deep = (0..=MAX_DEPTH).fold(Desc::Int(1), |inner, _| Desc::List(vec![inner]));
+        let event = sent(&[(b"----", too_deep)]);
+        const WAIT_FOR_REPLY: usize = 3;
+        let no_error: *mut *mut NSObject = std::ptr::null_mut();
+        // SAFETY: the argument types are the method's: `NSUInteger` options, seconds and an optional error pointer.
+        let reply: Option<Retained<NSAppleEventDescriptor>> =
+            unsafe { msg_send![&event, sendEventWithOptions: WAIT_FOR_REPLY, timeout: 10.0_f64, error: no_error] };
+        let message = reply.unwrap().paramDescriptorForKeyword(code(b"errs")).and_then(|text| text.stringValue()).map(|text| text.to_string());
+        assert_eq!(message.as_deref(), Some("The command holds too many values."));
     }
 
     // Through the event manager itself, in this process: the event is suspended until the app answers.

@@ -11,7 +11,7 @@
 			<property name="name" code="pnam" type="text" access="r" description="The name of the application."/>
 			<property name="version" code="vers" type="text" access="r" description="The version of the application."/>
 			<element type="document" access="r"/>
-			<responds-to command="open"/>
+			<responds-to command="open artwork"/>
 			<responds-to command="do script"/>
 		</class>
 		<class name="document" code="docu" description="An open document. Document 1 is the one in front.">
@@ -50,7 +50,7 @@
 		</command>
 	</suite>
 	<suite name="VectorCraft Suite" code="VCft" description="Commands of VectorCraft.">
-		<command name="open" code="VCftopen" description="Open files that automation may read.">
+		<command name="open artwork" code="VCftopen" description="Open files that automation may read, and give their documents. AppleScript's own open opens files as the Finder does and gives none.">
 			<direct-parameter description="The file or files.">
 				<type type="file"/>
 				<type type="file" list="yes"/>

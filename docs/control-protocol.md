@@ -64,7 +64,7 @@ On macOS, AppleScript and other programs that send Apple events control the open
 
 | Command | What it does |
 |---|---|
-| `open` *file* | Opens a file, or a list of files, and gives the document or documents. |
+| `open artwork` *file* | Opens a file, or a list of files, and gives the document or documents. |
 | `save` *document* `in` *file* | Saves the document. With `in`, that file becomes the document's file. A document that was never saved needs `in`. |
 | `close` *document* `saving` `yes`, `no` or `ask`, `saving in` *file* | Closes the document. With unsaved changes it needs `saving yes`, `saving no` or `saving in`. |
 | `export` *document* `to` *file* `as` *format* | Writes a copy in the format of the file's extension, or in the one `as` names, such as `"pdf"`. |
@@ -73,7 +73,7 @@ On macOS, AppleScript and other programs that send Apple events control the open
 
 ```applescript
 tell application "VectorCraft"
-	set art to open POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.svg"
+	set art to open artwork POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.svg"
 	export art to POSIX file "/Users/me/Documents/ArtCraft/Agents/VectorCraft/logo.pdf"
 	close art saving no
 end tell
@@ -82,34 +82,42 @@ end tell
 `document 1` is the document in front, and the others follow in the order of their tabs. A document can also be named
 by its name or its `id`, and `every document` names them all. Filters (`whose`) and ranges are not supported. `make`
 and `set` are not supported either. A command that brings another document to the front puts the previous one back when
-it ends, except `open`.
+it ends, except `open artwork`.
+
+AppleScript's own `open` is not one of these commands. It opens a file as the Finder does, without the rules below, and
+gives no document.
 
 These commands follow the rules of the control channel. They work only while **Let AI agents use this window** and
 **Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
 fail with error -10004. They read and write only inside the automation folders ([Confining file access](#confining-file-access)).
-A document's `file` is `missing value` when the document was never saved or its file is outside the read folders.
+With `--control` and no automation folders they are not confined, as other control requests are not. A document's `file`
+is `missing value` when the document was never saved or its file is outside the read folders. A command that arrives
+while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
+`exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
+that waits also waits.
 
-A command does not wait for an answer in a dialog:
+Except for the dialogs of a script, a command does not wait for an answer in a dialog:
 
-- `open` uses the default import options and the choice Color Settings makes about a color profile. It does not ask
+- `open artwork` uses the default import options and the choice Color Settings makes about a color profile. It does not ask
   about missing fonts or linked files.
 - `save`, `close` and `export` fail with an error where the menu command would ask. That is the case when another program
   changed the file, when opening the file left something out that a save would lose, and when files written beside the
   named one would replace others.
-- While a dialog is open or a drag goes on, a command that opens, writes, closes or changes to a document fails.
-- The dialogs of a script that `do script` runs are answered in the window.
+- While a dialog is open, a drag goes on or a script runs, a command that opens, writes, closes or changes to a document fails.
+- `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
+
+A command on several documents or files stops at the first one that fails. The ones before it stay opened, written or closed.
 
 The Script Console keeps the last 2,048 lines of up to 4,096 bytes each, and at most 1 MiB. `do script` fails when the
 script wrote more than that. The script has run to its end by then.
 
 AppleScript reads the names of these commands from the dictionary `VectorCraft.sdef`
-(`crates/ui-egui/src/apple_events/`). The macOS bundle does not include it yet, so until it does, scripts have to use the
-codes in that file, such as `«event VCftopen»`. A bundle has to hold it in `Contents/Resources`, and its `Info.plist` has to set
+(`crates/ui-egui/src/apple_events/`), which `VectorCraft.app` holds in `Contents/Resources`. Its `Info.plist` names the file in
 [`OSAScriptingDefinition`](https://developer.apple.com/documentation/bundleresources/information-property-list/osascriptingdefinition)
-to `VectorCraft.sdef` and
+and sets
 [`NSAppleScriptEnabled`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapplescriptenabled)
-to true. macOS asks the person to allow the program that sends the events, the first time it controls VectorCraft. A
-sender with the hardened runtime needs the
+to true. VectorCraft Nightly has no dictionary and refuses these commands, as it has no control channel. macOS asks the
+person to allow the program that sends the events, the first time it controls VectorCraft. A sender with the hardened runtime needs the
 [Apple events entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.automation.apple-events)
 and an [`NSAppleEventsUsageDescription`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappleeventsusagedescription).
 

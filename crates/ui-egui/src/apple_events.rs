@@ -15,6 +15,7 @@
 //! <https://developer.apple.com/library/archive/documentation/AppleScript/Conceptual/AppleScriptLangGuide/>
 //! and <https://developer.apple.com/documentation/coreservices/apple_events>.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
@@ -24,9 +25,9 @@ use craft::automation::{ControlRequest, Reply};
 use craft::ui::dialog::DialogId;
 use craft::ui::runtime::motion::Instant;
 use serde_json::{Value, json};
-use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{self, SaveMode};
 use vectorcraft_engine::file_access;
+use vectorcraft_engine::{DocState, EngineError};
 
 use crate::dialogs::confirm::REPLACE_FILES;
 use crate::{VectorcraftApp, control, io, opening, unsaved};
@@ -51,6 +52,7 @@ mod codes {
     pub const FORMAT_PARAM: u32 = code(b"fltp");
     pub const SAVING_PARAM: u32 = code(b"savo");
     pub const CLASS_PARAM: u32 = code(b"kocl");
+    pub const TYPE_PARAM: u32 = code(b"rtyp");
 
     pub const APPLICATION: u32 = code(b"capp");
     pub const DOCUMENT: u32 = code(b"docu");
@@ -91,9 +93,6 @@ pub const EVENTS: [(u32, u32); 8] = [
     (code(b"misc"), code(b"dosc")),
 ];
 
-/// The parameter keys an event may carry, for the system side to read from its descriptor.
-pub const PARAMS: [u32; 5] = [codes::DIRECT, codes::FILE_PARAM, codes::FORMAT_PARAM, codes::SAVING_PARAM, codes::CLASS_PARAM];
-
 /// A value of an event or of its answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Desc {
@@ -125,6 +124,7 @@ pub struct Specifier {
 pub struct Event {
     pub class: u32,
     pub id: u32,
+    /// Every parameter that came with the event, also those its command does not take.
     pub params: Vec<(u32, Desc)>,
     /// The object of the `tell` block the command stands in, used when it names no object itself.
     pub subject: Desc,
@@ -187,8 +187,9 @@ const WAIT: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(crate) struct AppleEvents {
     requests: Option<Receiver<EventRequest>>,
-    /// The event that waits for the control channel, plug-ins or the menus, and when it stops waiting.
-    held: Option<(EventRequest, Instant)>,
+    /// The events that arrived and have not run, oldest first, each with the time it stops waiting for
+    /// the control channel, plug-ins, startup scripts or the menus.
+    held: VecDeque<(EventRequest, Instant)>,
     /// The answer of `do script`, held until its run ends.
     script: Option<ScriptWait>,
 }
@@ -219,23 +220,25 @@ impl VectorcraftApp {
 pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
     finish_script(app);
     loop {
-        let (request, until) = match app.apple_events.held.take() {
-            Some(held) => held,
-            None => match app.apple_events.requests.as_ref().and_then(|r| r.try_recv().ok()) {
-                Some(request) => (request, app.instant() + WAIT),
-                None => return,
-            },
-        };
+        // All that arrived, so the ones behind an event that waits have their own minute from now.
+        let until = app.instant() + WAIT;
+        let events = &mut app.apple_events;
+        events.held.extend(events.requests.iter().flat_map(Receiver::try_iter).map(|request| (request, until)));
+        let Some((request, until)) = events.held.pop_front() else { return };
         if let Access::Refused(e) = access(app) {
             let _ = request.reply.send(Err(e));
             continue;
         }
-        if app.channel.is_none() || app.session.plugins_loading() || (app.menus.behind() && !app.viewport_hidden(ctx)) {
+        if app.channel.is_none()
+            || app.session.plugins_loading()
+            || (startup_scripts_run(app) && !request.event.only_reads())
+            || (app.menus.behind() && !app.viewport_hidden(ctx))
+        {
             if app.instant() >= until {
                 let _ = request.reply.send(Err(EventError::failed("VectorCraft was busy for a minute, so the command did not run.")));
                 continue;
             }
-            app.apple_events.held = Some((request, until));
+            app.apple_events.held.push_front((request, until));
             ctx.request_repaint();
             return;
         }
@@ -255,6 +258,12 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
         };
         let _ = request.reply.send(answer);
     }
+}
+
+/// Whether startup scripts run, or wait between two of their runs, which have no name yet. The program
+/// that launched the app did not start them, so its commands wait for them, except those that only read.
+fn startup_scripts_run(app: &VectorcraftApp) -> bool {
+    app.session.script_running() && (app.session.startup_script_running() || app.session.script_name().is_none())
 }
 
 /// Whether other programs may use the window.
@@ -320,12 +329,17 @@ fn script_answer(report: &Value) -> EventReply {
 
 /// Runs `event` inside the automation roots.
 fn run(app: &mut VectorcraftApp, ctx: &egui::Context, event: &Event) -> Result<Outcome, EventError> {
-    use codes::{CLASS_PARAM, DIRECT, FILE_PARAM, FORMAT_PARAM, SAVING_PARAM};
+    use codes::{CLASS_PARAM, DIRECT, FILE_PARAM, FORMAT_PARAM, SAVING_PARAM, TYPE_PARAM};
     let done = |value: Option<Desc>| Ok(Outcome::Done(value));
     match (&event.class.to_be_bytes(), &event.id.to_be_bytes()) {
         (b"core", b"getd") => {
-            let [what] = event.take([DIRECT])?;
-            done(Some(value_of(app, &resolve(app, what.unwrap_or(&event.subject))?)?))
+            // The type that `as` asks for is a wish: AppleScript converts the answer itself.
+            let [what, _] = event.take([DIRECT, TYPE_PARAM])?;
+            done(Some(match what {
+                // AppleScript asks the app for the file in `POSIX file p as alias`.
+                Some(file @ Desc::File(_)) => file.clone(),
+                _ => value_of(app, &resolve(app, what.unwrap_or(&event.subject))?)?,
+            }))
         }
         (b"core", b"cnte") => {
             let [what, class] = event.take([DIRECT, CLASS_PARAM])?;
@@ -337,7 +351,7 @@ fn run(app: &mut VectorcraftApp, ctx: &egui::Context, event: &Event) -> Result<O
         }
         (b"VCft", b"open") => {
             let [files] = event.take([DIRECT])?;
-            done(Some(open(app, files.ok_or_else(|| EventError::parameter("open needs a file."))?)?))
+            done(Some(open(app, files.ok_or_else(|| EventError::parameter("open artwork needs a file."))?)?))
         }
         (b"core", b"save") => {
             let [what, file] = event.take([DIRECT, FILE_PARAM])?;
@@ -382,6 +396,11 @@ fn run(app: &mut VectorcraftApp, ctx: &egui::Context, event: &Event) -> Result<O
 }
 
 impl Event {
+    /// Whether the command is `get`, `count` or `exists`, which run while a script does.
+    fn only_reads(&self) -> bool {
+        self.class.to_be_bytes() == *b"core" && matches!(&self.id.to_be_bytes(), b"getd" | b"cnte" | b"doex")
+    }
+
     /// The parameters `keys`, each `None` when the event leaves it out. A parameter not among them
     /// is an error, and so is `missing value`, so a command never runs without what it asked for.
     fn take<const N: usize>(&self, keys: [u32; N]) -> Result<[Option<&Desc>; N], EventError> {
@@ -660,18 +679,25 @@ fn bring(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64) -> Result<(), 
     send(app, ctx, "engine.execute", json!({"command": "document.activate", "params": {"index": index}})).map(|_| ())
 }
 
-/// Refuses to change or close the front document while a dialog or a drag acts on it.
+/// Refuses to work on documents between two slices of a running script, which holds them until it ends.
+fn refuse_during_script(app: &VectorcraftApp) -> Result<(), EventError> {
+    if app.session.script_running() { Err(EventError::failed(EngineError::Busy.to_string())) } else { Ok(()) }
+}
+
+/// Refuses to change or close the front document while a script, a dialog or a drag acts on it.
 fn refuse_busy(app: &mut VectorcraftApp) -> Result<(), EventError> {
+    refuse_during_script(app)?;
     if opening::may_switch(app) {
         return Ok(());
     }
     Err(EventError::failed("VectorCraft cannot open, change to or close a document while a dialog is open or a drag goes on."))
 }
 
-/// Refuses to write the front document while a dialog may show a preview in it or a drag is not
-/// finished: the file would hold a change that was never made. Typing in progress is written, as any
-/// save writes it.
+/// Refuses to write the front document while a script runs, a dialog may show a preview in it or a drag
+/// is not finished: the file would hold a change that was never made, or part of one. Typing in progress
+/// is written, as any save writes it.
 fn refuse_unfinished(app: &VectorcraftApp) -> Result<(), EventError> {
+    refuse_during_script(app)?;
     let dragging = app.session.active().is_some_and(|doc| doc.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
     if dragging || app.asking_dialog_open() {
         return Err(EventError::failed("VectorCraft cannot write a document while a dialog is open or a drag goes on."));

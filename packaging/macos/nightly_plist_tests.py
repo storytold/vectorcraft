@@ -40,6 +40,10 @@ class NightlyMetadata(unittest.TestCase):
         rendered = plistlib.loads(self.output.read_bytes())
         for key in POLICY.ASSOCIATIONS:
             self.assertNotIn(key, rendered)
+        # Nightly's Resources hold no scripting dictionary, so its plist must not name the stable one.
+        for key in ("NSAppleScriptEnabled", "OSAScriptingDefinition"):
+            self.assertIn(key, stable)
+            self.assertNotIn(key, rendered)
         self.assertNotEqual(rendered["CFBundleIdentifier"], stable["CFBundleIdentifier"])
         self.assertEqual(rendered["CFBundleIdentifier"], "ai.storyteller.vectorcraft.nightly")
         self.assertEqual(rendered["CFBundleExecutable"], "VectorCraft")
