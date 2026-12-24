@@ -192,6 +192,40 @@ fn the_pictures_of_copied_objects_hold_their_brush_art() {
     assert!((c.x - 300.0).abs() < 1e-6 && (c.y - 200.0).abs() < 1e-6, "{c:?}");
 }
 
+/// Copied objects whose brush art reaches past the largest canvas get a picture of their visual
+/// bounds, and a note, once for a Copy of several formats.
+#[test]
+fn the_picture_of_copied_brush_art_past_the_largest_canvas_is_its_visual_bounds() {
+    let (mut s, id, _) = nib_session();
+    let cut = |notes: &[String]| notes.iter().filter(|n| n.contains("cut to the objects' visual bounds")).count();
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert_eq!(cut(&s.clipboard.flavours_with_warnings(false, true, false).1), 0, "within the canvas");
+
+    let limit = vectorcraft_doc::CanvasKind::Infinite.coord_limit();
+    // The 20 pt nib reaches 5 pt past the canvas, the 1 pt stroke does not.
+    let line = shapes::line(Point::new(limit - 5.0, 40.0), Point::new(limit - 5.0, 60.0));
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    node.kind = Node::path(id, line, Appearance::default()).kind;
+    s.execute("edit.copy", &json!({})).unwrap();
+
+    let drawn = svg_art_page_bounds(&s.clipboard.to_document(), false).unwrap();
+    assert!(drawn.x1 > limit + 4.0, "the brush art is past the canvas: {drawn:?}");
+    let (w, h) = png_size(&b64(&s.execute("clipboard.exportPng", &json!({})).unwrap()));
+    assert!(w <= 2.0 && h <= 21.0, "{w} × {h}");
+    let (_, notes) = s.clipboard.flavours_with_warnings(false, true, false);
+    assert_eq!(cut(&notes), 1, "{notes:?}");
+
+    // A plain 12 pt stroke reaches 1 pt past the canvas, and the picture holds all of it.
+    let stroke = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.width) = (None, 12.0);
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert!(s.clipboard.bounds().unwrap().x1 > limit, "the stroke is past the canvas");
+    let png = s.execute("clipboard.exportPng", &json!({})).unwrap();
+    assert!(png_size(&b64(&png)).0 >= 12.0);
+    let (_, notes) = s.clipboard.flavours_with_warnings(false, true, false);
+    assert_eq!(cut(&notes), 0, "a plain stroke is whole: {notes:?}");
+}
+
 /// The PNG that Copy offers of large brush art has at most 4096 pixels a side. Art too large for
 /// that gets no PNG and a note, once, although its stroke alone would fit.
 #[test]

@@ -12469,7 +12469,8 @@ box as the one the copy comes from, and `edit.pasteInPlace`, `edit.pasteInFront`
 `edit.pasteOnAllArtboards` keep the copy's offset to it. `edit.paste {center}`, `library.use {center}` and the
 `clipboard.import*` commands center that box on the point, and `library.add` gives a graphic the size of that box.
 `clipboard.exportPng`, `clipboard.exportPdf` and the PNG, PDF and EMF that Copy offers other apps are cropped to what
-the objects draw, which also holds brush art and effects.
+the objects draw, which also holds brush art and effects. When that reaches past the largest canvas, more than
+1,000,000,000 pt from the origin, they are cropped to the visual bounds, and art outside those is cut off.
 Visual bounds (Use Preview Bounds, Fit to Selected Art) take in the strokes in the art at their own weight, as the
 canvas draws them when the instance scales the art. An instance is measured as the 20 × 20
 square around the origin, which symbols made in the app keep their art in, when its symbol is missing,
@@ -17759,7 +17760,9 @@ feet and inches, and yards use `in`. Meters use `cm`. Q and Ha use `mm`. Pixel d
 Each one but the EMF has a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the size of what the objects draw, brush art and effects included) and
-`clipboard.exportPng {scale?}` (cropped the same way, transparent around the objects). The PNG that Copy offers is scaled
+`clipboard.exportPng {scale?}` (cropped the same way, transparent around the objects). When what the objects draw reaches past
+the largest canvas, the PDF, the PNG and the EMF are the size of the objects' visual bounds instead. Their notes say so
+when art, such as brush art or effects, lies outside those bounds. The PNG that Copy offers is scaled
 down to at most 4096 pixels a side. Art too large for that at 0.01 pixels a point gets no PNG, and the notes say so.
 When only its brush art or effects make it that large, `clipboard.flavours` still lists `image/png`.
 As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`

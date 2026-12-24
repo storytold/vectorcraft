@@ -170,6 +170,9 @@ const COPY_PNG_SIDE: f64 = 4096.0;
 const MIN_COPY_PNG_SCALE: f64 = 0.01;
 /// What Copy says when the art is too large for its PNG.
 const TOO_LARGE_FOR_PNG: &str = "The art is too large to copy as a picture: other apps get no PNG of it";
+/// The note of a picture cut to the objects' visual bounds ([`Clipboard::cropped`]).
+const CUT_TO_VISUAL_BOUNDS: &str =
+    "The copied art reaches past the largest canvas: its picture is cut to the objects' visual bounds, and any art outside them is left out";
 /// Most bytes of text `clipboard.importText` takes.
 const MAX_TEXT: usize = 1 << 20;
 /// Most bytes of images the SVG markup may embed and still go out as plain text. A paste reads the
@@ -187,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard as PNG",
             [],
             None,
-            "{scale?: 1 (pixels per point, up to 64)} → {dataBase64, width, height (px), warnings} the copied objects cropped to what they draw (brush art and effects included), transparent around them (dataBase64 null when the clipboard is empty); warnings as for document.export (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame)",
+            "{scale?: 1 (pixels per point, up to 64)} → {dataBase64, width, height (px), warnings} the copied objects cropped to what they draw (brush art and effects included; to their visual bounds when that reaches past the largest canvas), transparent around them (dataBase64 null when the clipboard is empty); warnings as for document.export (an image that couldn't be decoded, type in the fallback font or that doesn't fit its frame)",
             always,
             export_png
         ),
@@ -196,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clipboard as PDF",
             [],
             None,
-            "{} → {dataBase64, warnings} a one-page PDF of the copied objects, the page the size of what they draw (brush art and effects included) (dataBase64 null when the clipboard is empty); warnings as for document.export",
+            "{} → {dataBase64, warnings} a one-page PDF of the copied objects, the page the size of what they draw (brush art and effects included; their visual bounds when that reaches past the largest canvas) (dataBase64 null when the clipboard is empty); warnings as for document.export",
             always,
             export_pdf
         ),
@@ -327,19 +330,28 @@ impl Clipboard {
     /// The objects as a document whose one artboard is the box of their pictures: what they draw,
     /// brush art and effects included ([`fileio::svg_art_page_bounds`]). Objects that draw nothing,
     /// and art that reaches past the largest canvas, get their visual bounds ([`Self::bounds`], which
-    /// also place a paste). `None` when there are no objects or their visual bounds have no area.
-    fn cropped(&self) -> Option<(Document, Rect)> {
+    /// also place a paste), with the note [`CUT_TO_VISUAL_BOUNDS`] when those leave out art. `None`
+    /// when there are no objects or their visual bounds have no area.
+    fn cropped(&self) -> Option<(Document, Rect, Vec<String>)> {
         let visual = self.bounds().filter(has_area)?;
         let doc = self.to_document();
-        let drawn = fileio::svg_art_page_bounds(&doc, false).filter(|b| has_area(b) && CanvasKind::Infinite.contains_rect(*b));
-        let b = drawn.unwrap_or(visual);
-        Some((fileio::with_single_artboard(doc, b, "Clipboard"), b))
+        // The visual bounds, with room for rounding.
+        let whole = visual.inflate(0.01, 0.01);
+        let (b, notes) = match fileio::svg_art_page_bounds(&doc, false).filter(has_area) {
+            Some(drawn) if CanvasKind::Infinite.contains_rect(drawn) => (drawn, vec![]),
+            Some(drawn) if whole.union(drawn) != whole => (visual, vec![CUT_TO_VISUAL_BOUNDS.to_string()]),
+            _ => (visual, vec![]),
+        };
+        Some((fileio::with_single_artboard(doc, b, "Clipboard"), b, notes))
     }
 
     /// A PNG of the objects at `scale` pixels per point → (bytes, width, height, the warnings
     /// [`fileio::encode_with_warnings`] gives); `None` when there are none.
     pub fn png(&self, scale: f64) -> Result<Option<Png>> {
-        self.cropped().map(|(doc, b)| png_of(&doc, b, scale)).transpose()
+        let Some((doc, b, mut notes)) = self.cropped() else { return Ok(None) };
+        let (png, w, h, warnings) = png_of(&doc, b, scale)?;
+        notes.extend(warnings);
+        Ok(Some((png, w, h, notes)))
     }
 
     /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
@@ -350,10 +362,13 @@ impl Clipboard {
     /// The PNG Copy offers, at [`png_scale`], with the encoder's warnings. Brush art and effects can
     /// make the picture too large for one: then no bytes, and the note that says so.
     fn copy_png(&self) -> (Option<Vec<u8>>, Vec<String>) {
-        let Some((doc, b)) = self.cropped() else { return (None, vec![]) };
+        let Some((doc, b, mut notes)) = self.cropped() else { return (None, vec![]) };
         let Some(scale) = png_scale(b) else { return (None, vec![TOO_LARGE_FOR_PNG.to_string()]) };
         match png_of(&doc, b, scale) {
-            Ok((png, _, _, notes)) => (Some(png), notes),
+            Ok((png, _, _, warnings)) => {
+                notes.extend(warnings);
+                (Some(png), notes)
+            }
             Err(e) => {
                 log::warn!("clipboard PNG: {e}");
                 (None, vec![])
@@ -364,15 +379,22 @@ impl Clipboard {
     /// A one-page PDF of the objects (without the native document inside) → (bytes, the encoder's
     /// warnings); `None` when there are none.
     pub fn pdf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-        let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "pdf", &json!({ "preserveEditing": false })).map(Some)
+        self.encoded("pdf", &json!({ "preserveEditing": false }))
+    }
+
+    /// The objects over the box of their pictures ([`Self::cropped`]) as a `format` file with options
+    /// `p` → (bytes, the notes); `None` when there are none.
+    fn encoded(&self, format: &str, p: &Value) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+        let Some((doc, _, mut notes)) = self.cropped() else { return Ok(None) };
+        let (bytes, warnings) = fileio::encode_with_warnings(&doc, format, p)?;
+        notes.extend(warnings);
+        Ok(Some((bytes, notes)))
     }
 
     /// An enhanced metafile (EMF) of the objects, its frame the box of what they draw → (bytes, the
     /// encoder's warnings); `None` when there are none.
     pub fn emf(&self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-        let Some((doc, _)) = self.cropped() else { return Ok(None) };
-        fileio::encode_with_warnings(&doc, "emf", &json!({})).map(Some)
+        self.encoded("emf", &json!({}))
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
