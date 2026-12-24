@@ -30,6 +30,10 @@ const MAX_STEPS: usize = 1024;
 const MIN_BAND: f64 = 0.25;
 /// Largest image written (pixels).
 const MAX_IMAGE_PIXELS: u64 = 1 << 26;
+/// Most pairs of contours compared to tell whether a shape's contours overlap.
+const MAX_CONTOUR_PAIRS: usize = 1 << 22;
+/// Smallest longer side a shape is united at (points).
+const UNITED_SIZE: f64 = 1000.0;
 
 const TRANSPARENCY: &str =
     "transparency (opacity, blending modes, opacity masks, see-through gradients) is written opaque: EPS has none, flatten it first";
@@ -260,6 +264,61 @@ fn invertible(a: Affine) -> bool {
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// The path that clips, by the even-odd rule, to what of `frame` lies outside `shape` filled by
+/// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
+/// over a letter), even-odd would count the overlap as outside, so such a shape is united first.
+/// The flag is false when the union could not be made or verified; the clip then takes the
+/// unverified union, or without one the shape as it is.
+pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
+    let mut outside = frame.to_path(0.1);
+    if rule != FillRule::NonZero || !contours_overlap(shape, MAX_CONTOUR_PAIRS) {
+        outside.extend(shape.iter());
+        return (outside, true);
+    }
+    let united = united(shape);
+    outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
+    (outside, united.is_some_and(|(_, verified)| verified))
+}
+
+/// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
+/// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
+/// object) is united enlarged.
+fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
+    let b = shape.bounding_box();
+    let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
+    if !scale.is_finite() {
+        return None;
+    }
+    let large = PathData::from_bezpath(&(Affine::scale(scale) * shape));
+    let (rule, precision) = (FillRule::NonZero, craft_pathops::DEFAULT_PRECISION);
+    let checked = craft_pathops::try_boolean_checked(&large, rule, &PathData::default(), rule, craft_pathops::BoolOp::Union, precision).ok();
+    let verified = checked.is_some();
+    let mut out = checked.or_else(|| craft_pathops::try_normalize(&large, rule).ok())?.to_bezpath();
+    out.apply_affine(Affine::scale(1.0 / scale));
+    (!out.elements().is_empty()).then_some((out, verified))
+}
+
+/// Do the boxes of two contours of `shape` that run in the same direction overlap? (A counter
+/// runs against the contour it is in.) Past `max_pairs` compared pairs they are taken to overlap.
+pub(crate) fn contours_overlap(shape: &BezPath, max_pairs: usize) -> bool {
+    let mut contours: Vec<(f64, Rect)> = PathData::from_bezpath(shape)
+        .subpaths
+        .into_iter()
+        .map(|sp| {
+            let contour = PathData::new(vec![sp]).to_bezpath();
+            (contour.area(), contour.bounding_box())
+        })
+        .collect();
+    contours.sort_unstable_by(|(_, a), (_, b)| a.x0.total_cmp(&b.x0));
+    let mut pairs = 0;
+    contours.iter().enumerate().any(|(i, (area, a))| {
+        contours.iter().skip(i + 1).take_while(|(_, b)| b.x0 < a.x1).any(|(other, b)| {
+            pairs += 1;
+            pairs > max_pairs || (area * other > 0.0 && a.intersect(*b).area() > 0.0)
+        })
+    })
 }
 
 pub(crate) struct Scene<'a> {
@@ -1059,6 +1118,8 @@ impl<'a> Scene<'a> {
             return;
         }
         let w = stroke::for_writer_placed(bp, rule, st, self.placed);
+        // Type's bounds leave out an underline under trailing spaces.
+        let reach = w.reach(st, bounds.union(bp.bounding_box()));
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
@@ -1067,10 +1128,11 @@ impl<'a> Scene<'a> {
                 true
             }
             Some(StrokeAlign::Outside) => {
-                // Everything outside the path: a frame around all the stroke reaches plus the
-                // path, even-odd.
-                let mut outside = w.reach(st, bounds).inflate(1.0, 1.0).to_path(0.1);
-                outside.extend(bp.iter());
+                // Everything outside the path, in a frame around all the stroke reaches.
+                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0));
+                if !exact {
+                    self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
+                }
                 self.line("q");
                 push_path(&mut self.body, &outside);
                 self.body.push_str(clip_op(FillRule::EvenOdd));
@@ -1094,7 +1156,7 @@ impl<'a> Scene<'a> {
                         self.line("q");
                         push_path(&mut self.body, bp);
                         self.line("strokepath W");
-                        self.paint_overprinting(overprint, p, paint_bounds, w.reach(st, bounds));
+                        self.paint_overprinting(overprint, p, paint_bounds, reach);
                         self.line("Q");
                     }
                 }
@@ -1175,8 +1237,8 @@ impl<'a> Scene<'a> {
 
     // ---------- type ----------
 
-    /// Type as glyph outlines: the object's own fills and strokes below and above the
-    /// characters, each run's fill and stroke in text space.
+    /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
+    /// and strokes below and above the characters, each run's fill and stroke in text space.
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !invertible(t.xf) {
             return;
@@ -1193,9 +1255,13 @@ impl<'a> Scene<'a> {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
         let tb = t.xf.transform_rect_bbox(layout.bounds);
+        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {
             let mut all = layout.to_bezpath();
+            for (_, bar) in &bars {
+                all.extend(bar.iter());
+            }
             all.apply_affine(t.xf);
             all
         });
@@ -1209,6 +1275,7 @@ impl<'a> Scene<'a> {
         self.region = t.xf.inverse().transform_rect_bbox(region);
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+        let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             // With the job's fonts, a run in a solid fill shows its glyphs through them; `art`
@@ -1233,11 +1300,12 @@ impl<'a> Scene<'a> {
                     self.node(&art, true);
                 }
             }
-            // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for (_, g) in ruby.of(i) {
-                bp.extend(g.outline.iter());
+            // Ruby (furigana) glyphs in their base text's run's paint, and the run's underline and
+            // strikethrough bars, as the canvas draws them.
+            for outline in ruby.of(i).map(|(_, g)| &g.outline).chain(bars.of(i).map(|(_, (_, bar))| bar)) {
+                bp.extend(outline.iter());
                 if fonts.is_some() {
-                    art.extend(g.outline.iter());
+                    art.extend(outline.iter());
                 }
             }
             if bp.elements().is_empty() {
