@@ -472,6 +472,7 @@ fn the_pieces_of_a_distorted_image_store_only_the_pixels_they_show() {
         // The part's first pixel names where it starts in the image.
         let (x0, y0) = (f64::from(part.rgba[0] / 4), f64::from(part.rgba[1] / 4));
         let want = *full * Affine::translate((x0, y0));
+        // test-lint: allow all-unguarded a placement always has six coefficients
         assert!(xf.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{xf:?} against {want:?}");
         // Each row runs on from that pixel.
         let last = (part.width as usize - 1) * 4;
@@ -1528,6 +1529,29 @@ fn the_gradients_of_a_scaled_pattern_keep_the_resolution_of_the_page() {
             let placed = xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)));
             assert_eq!((image.width, image.height), size);
             assert!((placed.width() - 32.0).abs() < 1e-9 && (placed.x0 % 40.0 - 4.0).abs() < 1e-9, "{placed:?}");
+        }
+    }
+}
+
+/// A gradient is left out for its size on the page, not for that in a tile drawn at another scale.
+#[test]
+fn the_gradient_of_a_tiny_tile_is_written_at_its_size_on_the_page() {
+    // A square of 4e-10 pt, 40 pt large on the page or as small as it is.
+    for (scale, images) in [(1e11, 1), (1.0, 0)] {
+        let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let ops = tiled_ops(path(shapes::rectangle(Rect::new(0.0, 0.0, 4e-10, 4e-10)), grad, Paint::None, 0.0), Affine::scale(scale));
+        let written: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::Op::Image { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written.len(), images, "drawn {scale} times as large");
+        for image in written {
+            // Its colors run from one side of the square to the other.
+            let red = |x: usize| image.rgba[4 * x];
+            assert!(red(0).abs_diff(red(image.width as usize - 1)) > 200, "{} to {}", red(0), red(image.width as usize - 1));
         }
     }
 }

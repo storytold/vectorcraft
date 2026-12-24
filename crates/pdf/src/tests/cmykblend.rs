@@ -765,6 +765,19 @@ fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
     }
 }
 
+/// A hidden object of a tile is not written, so its blending does not count for the page's group.
+#[test]
+fn hidden_objects_of_a_pattern_tile_open_no_cmyk_page_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    for (visible, group) in [(true, "open"), (false, "isolated")] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let tile = vec![Arc::new(filled(0.5, BlendMode::Normal)), Arc::new(Node { visible, ..filled(1.0, BlendMode::Multiply) })];
+        d.patterns.push(PatternDef::new("Tile", tile));
+        add(&mut d, square(|n| n.appearance.set_fill(pattern_paint("Tile"))));
+        assert_eq!(page_group(&d, 0), group, "the blending object is visible: {visible}");
+    }
+}
+
 #[test]
 fn a_pattern_paints_transform_decides_how_its_blending_counts_for_the_cmyk_page_group() {
     use vectorcraft_doc::pattern::PatternDef;
