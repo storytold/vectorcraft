@@ -295,7 +295,7 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // effects reach beyond that.
     let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(d, whole))?;
     let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
-    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let reach = rows.map(|i| effects::outset(i.effects(), b, whole.id.0)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -441,7 +441,7 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
         return vec![];
     }
     let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
-    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
 }
 
 /// Remove the raster effects that [`raster_fx_below`] lists.
@@ -1326,7 +1326,7 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// image the Transform effects after it move ([`effects::rasterize_stage`]), with or without raster
 /// effects after those ([`effects::placed_image_group`])?
 fn holds_stage(n: &Node) -> bool {
-    effects::rasterize_stage(&n.appearance.effects).is_some()
+    effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
         || effects::placed_image_group(n).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))

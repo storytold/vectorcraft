@@ -18,6 +18,7 @@ use super::{
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::in_reading_order;
+use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -111,6 +112,8 @@ impl<'p> Builder<'p> {
             mask: None,
             masked: vec![],
             masks: HashMap::new(),
+            mapped_images: Default::default(),
+            transfers_left: crate::import_transfer::MAX_READS,
             patterns: vec![],
             pattern_keys: HashMap::new(),
             function_paints: HashMap::new(),
@@ -1182,14 +1185,16 @@ impl<'p> Builder<'p> {
         let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
         let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
         self.white_images = saved;
+        let mut transfer = None;
         let spec = match art {
             Some(art) => {
                 let [r, g, b, _] = m.background_color().to_rgba().components();
                 let backdrop = luminance(&Color::rgb(r, g, b));
                 let inverted = m.transfer_function().is_some_and(|tf| {
-                    let mut ends = [0, 255];
-                    tf.apply_to(&mut ends);
-                    ends[0] > ends[1]
+                    let read = Transfer::read(&mut self.transfers_left, |values| tf.apply_to(values));
+                    let inverts = read.inverts();
+                    transfer = Some(read);
+                    inverts
                 });
                 let id = self.id();
                 mask_spec(art, m.mask_type() == MaskType::Alpha, backdrop, inverted, page, |all| Node::group(id, all))
@@ -1199,9 +1204,52 @@ impl<'p> Builder<'p> {
                 MaskSpec::Opacity(1.0)
             }
         };
-        let spec = Arc::new(spec);
+        let spec = Arc::new(match transfer {
+            Some(t) => self.transferred(t, spec),
+            None => spec,
+        });
         self.masks.insert(key, spec.clone());
         spec
+    }
+
+    /// What a soft mask that acts as `spec` does with its transfer function `t`: changes the colors
+    /// of the mask's art and what is outside the art. `spec` inverts the mask for one that inverts.
+    fn transferred(&mut self, mut t: Transfer, spec: MaskSpec) -> MaskSpec {
+        if t.is_rough() {
+            self.warn(TRANSFER_NOTE);
+        }
+        if let Some(opacity) = t.constant() {
+            return MaskSpec::Opacity(opacity);
+        }
+        let mut m = match spec {
+            MaskSpec::Opacity(a) => return MaskSpec::Opacity(t.at(a)),
+            MaskSpec::Mask(m) => m,
+        };
+        if t.inverts() || t.is_identity() {
+            return MaskSpec::Mask(m);
+        }
+        if blends(&m.art) {
+            self.warn(TRANSFER_NOTE);
+            m.invert ^= t.at(0.0) > t.at(1.0);
+            return MaskSpec::Mask(m);
+        }
+        if std::mem::take(&mut m.invert) {
+            t = t.of_inverted();
+        }
+        if !t.apply(&mut m, &mut self.images, &mut self.mapped_images) {
+            self.warn(TRANSFER_NOTE);
+        }
+        let outside = t.at(if m.clip { 0.0 } else { 1.0 });
+        m.clip = outside < 0.5;
+        // Clip is black or white, within an 8-bit level: a gray outside the art is a rectangle.
+        if (0.005..=0.995).contains(&outside) {
+            let fill =
+                Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
+            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
+            m.art = Arc::new(Node::group(self.id(), children));
+        }
+        MaskSpec::Mask(m)
     }
 
     /// Function-based shading `sp` (painting with `inks`) as a paint, read the first time it is
