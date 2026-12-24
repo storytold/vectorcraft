@@ -628,21 +628,7 @@ impl Session {
             }
         }
         if let Some(open) = open {
-            self.open_undo_groups_in_new_documents(&open);
-            // Type is drawn in the composite fonts of the documents open now, an undone or opened
-            // document's included.
-            cmd::compositefonts::sync(self);
-            // A document the command brought back measured in other fonts (Undo, Redo, leaving
-            // symbol editing, New Document from State) is laid out in the fonts now, in those
-            // composite fonts, also where no frame polls for it (the automation interface), and
-            // before the active tool hears of the command below. The Type tool keeps its caret within
-            // the text that flowed; Undo and Redo place it by the text as it ends.
-            let relaid = self.poll_fonts_quietly().0;
-            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
-            // command included.
-            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
-                self.notify_text_tool("text.relayoutAfterCommand");
-            }
+            self.finish_opened_command(id, &open);
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
@@ -691,6 +677,26 @@ impl Session {
             self.notify_text_tool(id);
         }
         Ok(r)
+    }
+
+    /// Sync open undo groups, composite fonts, and font/plug-in relayout after a command leaves
+    /// documents open.
+    fn finish_opened_command(&mut self, id: &str, open: &[u64]) {
+        self.open_undo_groups_in_new_documents(open);
+        // Type is drawn in the composite fonts of the documents open now, an undone or opened
+        // document's included.
+        cmd::compositefonts::sync(self);
+        // A document the command brought back measured in other fonts (Undo, Redo, leaving
+        // symbol editing, New Document from State) is laid out in the fonts now, in those
+        // composite fonts, also where no frame polls for it (the automation interface), and
+        // before the active tool hears of the command below. The Type tool keeps its caret within
+        // the text that flowed; Undo and Redo place it by the text as it ends.
+        let relaid = self.poll_fonts_quietly().0;
+        // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+        // command included.
+        if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
+            self.notify_text_tool("text.relayoutAfterCommand");
+        }
     }
 
     /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em

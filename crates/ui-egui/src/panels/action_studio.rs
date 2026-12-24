@@ -957,8 +957,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 if let Some((command, params)) = open_target {
                     let result = if command == "object.vectorHalftone" {
                         crate::dialogs::halftone::open_for_action_studio(app, id, params)
-                    } else if let Some(effect) = params.get("effect").or_else(|| params.get("id")).and_then(Value::as_str) {
-                        crate::dialogs::effect::open_for_action_studio(app, id, effect, params)
+                    } else if let Some(effect) = params.get("effect").or_else(|| params.get("id")).and_then(Value::as_str).map(str::to_owned) {
+                        crate::dialogs::effect::open_for_action_studio(app, id, &effect, params)
                     } else {
                         Ok(Value::Null)
                     };

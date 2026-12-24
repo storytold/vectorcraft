@@ -434,7 +434,7 @@ impl Session {
             }
         }
         // Undo canceled, replaced and rewritten Action Studio entries newest first, matching `take_back_journaled`.
-        live_undo.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        live_undo.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         for (_, tb) in live_undo {
             if let Some(st) = self.docs.iter_mut().find(|st| st.uid == tb.doc_uid && st.reverts == tb.reverts) {
                 Arc::make_mut(&mut st.action_studio).undo_tracked(&tb.recorded);

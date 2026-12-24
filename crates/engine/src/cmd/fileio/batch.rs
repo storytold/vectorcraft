@@ -898,37 +898,7 @@ fn run_steps(
             c.insert("params".into(), noted);
         }
         if let Some(live) = live_cmds.as_deref_mut() {
-            let mut live_step = c.clone();
-            let step_params = live_step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
-            if id == "object.transform"
-                && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_params, rotate_rel)
-                && let Some(obj) = live_step.as_object_mut()
-            {
-                obj.insert("command".into(), Value::String("object.rotate".into()));
-                obj.insert("params".into(), rotated);
-            } else if id == "object.transform"
-                && step_params.get("ids").is_none_or(Value::is_null)
-                && step_params.get("anchors").and_then(Value::as_bool) != Some(true)
-                && let Some([rx, ry]) = rotate_rel
-                && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
-            {
-                obj.insert("originRel".into(), json!([rx, ry]));
-            } else if matches!(id.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
-                && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
-                && obj.remove("origin").is_some()
-                && let Some([rx, ry]) = rotate_rel
-                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
-            {
-                obj.insert("originRel".into(), json!([rx, ry]));
-            } else if matches!(id.as_str(), "effect.apply" | "appearance.addEffect")
-                && let Some(rel) = pre_effect_rel
-                && let Some(rel_val) = rel.get("params").and_then(|p| p.get("originRel")).cloned()
-                && let Some(inner) = live_step.get_mut("params").and_then(|p| p.get_mut("params")).and_then(Value::as_object_mut)
-            {
-                inner.remove("origin");
-                inner.insert("originRel".into(), rel_val);
-            }
-            live.push(live_step);
+            push_live_step(live, &id, &c, rotate_rel, pre_effect_rel);
         }
         resolved.push((c, groups));
         results.push(v);
@@ -941,6 +911,42 @@ fn run_steps(
         s.active_appearance_item = appearance_item;
     }
     Ok(results)
+}
+
+/// Normalize a recorded batch step for Action Studio playback (relativizing transform origins and
+/// effect origins) and append it to `live`.
+fn push_live_step(live: &mut Vec<Value>, id: &str, step: &Value, rotate_rel: Option<[f64; 2]>, pre_effect_rel: Option<Value>) {
+    let mut live_step = step.clone();
+    let step_params = live_step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+    if id == "object.transform"
+        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_params, rotate_rel)
+        && let Some(obj) = live_step.as_object_mut()
+    {
+        obj.insert("command".into(), Value::String("object.rotate".into()));
+        obj.insert("params".into(), rotated);
+    } else if id == "object.transform"
+        && step_params.get("ids").is_none_or(Value::is_null)
+        && step_params.get("anchors").and_then(Value::as_bool) != Some(true)
+        && let Some([rx, ry]) = rotate_rel
+        && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
+    {
+        obj.insert("originRel".into(), json!([rx, ry]));
+    } else if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+        && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
+        && obj.remove("origin").is_some()
+        && let Some([rx, ry]) = rotate_rel
+        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+    {
+        obj.insert("originRel".into(), json!([rx, ry]));
+    } else if matches!(id, "effect.apply" | "appearance.addEffect")
+        && let Some(rel) = pre_effect_rel
+        && let Some(rel_val) = rel.get("params").and_then(|p| p.get("originRel")).cloned()
+        && let Some(inner) = live_step.get_mut("params").and_then(|p| p.get_mut("params")).and_then(Value::as_object_mut)
+    {
+        inner.remove("origin");
+        inner.insert("originRel".into(), rel_val);
+    }
+    live.push(live_step);
 }
 
 /// Why the save command `id` wrote no file, from its `reply`, which holds the bytes instead; none
