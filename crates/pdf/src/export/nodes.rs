@@ -1263,7 +1263,7 @@ impl Exporter<'_> {
             let mut fits = true;
             for inst in def.instances_in(at, area) {
                 let cut = if fits { slices.cut(&inst) } else { None };
-                let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |cut| cut.count_with_masks() as u64));
+                let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
                 fits &= cut.is_none() || nodes <= self.symbol_limit;
                 let cut = cut.filter(|_| fits);
                 if cut.is_some() {

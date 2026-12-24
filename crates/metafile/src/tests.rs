@@ -1147,7 +1147,8 @@ fn pattern_tiles_that_stay_apart_are_one_shape_for_each_part() {
 fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
     for (in_tile, scale, corner) in [(1.0, 2.0, 20.0), (2.0, 0.5, 5.0)] {
         let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
-        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(1.0, 1.0, 99.0, 99.0)), paint, Paint::None, 0.0)]);
+        // Only the first tile reaches the shape.
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]);
         let square = |side: f64, fill| Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0));
         let art = Node::group(NodeId(0), vec![square(100.0, blue()), square(10.0, red())]);
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });

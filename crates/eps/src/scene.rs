@@ -938,7 +938,9 @@ impl<'a> Scene<'a> {
                 Some(def) => {
                     let slices = vectorcraft_effects::TileSlices::new(doc, def, *xf, Vec2::ZERO);
                     for inst in def.instances_in(*xf, area) {
-                        self.node(slices.cut(&inst).as_ref().unwrap_or(&inst), true);
+                        // A full page takes no more tiles, so their symbols are not cut either.
+                        let cut = if self.size() < self.max_body { slices.cut(&inst) } else { None };
+                        self.node(cut.as_ref().unwrap_or(&inst), true);
                     }
                 }
                 None => {

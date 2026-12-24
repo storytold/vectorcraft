@@ -224,7 +224,7 @@ impl LiveInstances<'_> {
         let outlined = |n: &Node| match tile {
             Some(tile) => {
                 let mut n = n.clone();
-                vectorcraft_doc::pattern::place_art(&mut n, tile.inverse, false);
+                n.transform(tile.inverse, false);
                 crate::live::outline_object(Some(self.doc), &n)
             }
             None => crate::live::outline_object(Some(self.doc), n),
@@ -243,7 +243,8 @@ impl LiveInstances<'_> {
             self.outline_in(&mut art, shown, depth + 1);
             shown.pop();
             if let Some(tile) = tile {
-                vectorcraft_doc::pattern::place_art(&mut art, tile.xf, false);
+                // Unlinked masks stay in the symbol's coordinates, as those of other instances do.
+                art.transform(tile.xf, false);
                 vectorcraft_doc::placed_document::rebase_materialized_art(&mut art, tile.origin);
             }
             art = crate::reshape::dressed(art, n);
@@ -297,13 +298,18 @@ impl<'d> TileSlices<'d> {
 
     /// Placed tile art `n` with the instances that 9-slice guides cut given as their art. The
     /// instances that [`LiveInstances`] leaves alone and the inline symbols of type stay as they
-    /// are. `None` when `n` draws right as it is.
+    /// are. `None` when all of them do.
     pub fn cut(&self, n: &Node) -> Option<Node> {
         let live = self.0.as_ref().filter(|_| holds_instance(n))?;
         live.nodes.restart_with(crate::SYMBOL_ART_MAX_NODES);
         let mut n = n.clone();
         live.outline_in(&mut n, &mut vec![], 0);
-        Some(n)
+        (self.objects() > 0).then_some(n)
+    }
+
+    /// The objects of the symbol art that the last [`Self::cut`] gave.
+    pub fn objects(&self) -> u64 {
+        self.0.as_ref().map_or(0, |live| crate::SYMBOL_ART_MAX_NODES - live.nodes.left())
     }
 }
 

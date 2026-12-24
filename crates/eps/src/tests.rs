@@ -753,7 +753,8 @@ fn nine_slice_symbols_in_tiles_are_cut_at_the_size_of_the_pattern() {
             def.tile = Rect::new(0.0, 0.0, 100.0 * in_tile, 100.0 * in_tile);
             d.patterns.push(def);
             let paint = Paint::Pattern { pattern: "panels".into(), xf: Affine::scale(scale) };
-            vec![path(d, shapes::rectangle(Rect::new(1.0, 1.0, 99.0, 99.0)), paint, Paint::None, 0.0)]
+            // Only the first tile reaches the shape.
+            vec![path(d, shapes::rectangle(Rect::new(1.0, 1.0, 60.0, 60.0)), paint, Paint::None, 0.0)]
         });
         let out = export(&d, &opts(&d), None, None).unwrap();
         let read = import_with(&out.bytes, false).unwrap().document;
