@@ -373,6 +373,17 @@ fn line_state_reaches_the_stroke() {
     assert!(stroke(&objects(&read("0 setlinewidth 0 0 moveto 9 9 lineto stroke").document)[0]).unwrap().width > 0.0);
 }
 
+/// The miter limit and dashes of a stroke are kept within the ranges a document takes.
+#[test]
+fn stroke_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let r = read("2 setlinewidth 900 setmiterlimit [90000000 2] 0 setdash 0 0 moveto 10 0 lineto stroke");
+    let objects = objects(&r.document);
+    let st = stroke(&objects[0]).unwrap();
+    assert_eq!((st.width, st.miter_limit), (2.0, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![max, 2.0], 0.0)));
+}
+
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a
 /// typical implementation (PLRM 3rd ed., Table B.1), and raises `limitcheck` for a longer one.
 #[test]

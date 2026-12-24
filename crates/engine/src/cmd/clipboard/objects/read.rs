@@ -286,6 +286,7 @@ impl Reader<'_> {
             if !s.dash.is_empty() {
                 st.dash = Some(Dash { pattern: s.dash.clone(), offset: s.dash_offset, align_corners: false });
             }
+            st.keep_in_range();
             let head = |a: Option<co::Arrowhead>| a.and_then(|a| arrowhead(a.shape).map(|h| (h, a.scale / ARROWHEAD_WIDTHS * 100.0)));
             let (start, end) = (head(s.arrowheads.start), head(s.arrowheads.end));
             st.start_arrow = start.as_ref().map(|(h, _)| h.clone());

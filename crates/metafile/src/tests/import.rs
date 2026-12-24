@@ -945,6 +945,16 @@ fn a_clip_whose_box_holds_the_picture_still_clips() {
     }
 }
 
+/// SETMITERLIMIT sets the miter limit of the strokes after it, at most the Stroke panel's 500.
+#[test]
+fn a_miter_limit_is_kept_in_range() {
+    for (limit, want) in [(7, 7.0), (500, 500.0), (4_000_000, 500.0)] {
+        let back = import(&hand_emf(5000, 3000, &[(58, le(&[limit])), (43, le(&[1000, 1000, 3000, 2000]))])).unwrap();
+        let limits: Vec<f64> = paths(&back.document).iter().filter_map(|n| n.appearance.stroke().map(|s| s.miter_limit)).collect();
+        assert_eq!(limits, [want], "{limit}");
+    }
+}
+
 #[test]
 fn dual_emf_plus_files_draw_their_emf_plus_records() {
     // A dual file (header flag 1): a translucent red EMF+ fill, and a plain rectangle that is only

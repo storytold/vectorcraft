@@ -231,11 +231,12 @@ impl Interp<'_> {
         let mut st = StrokeLayer::new(self.g.paint.clone(), if w > 0.0 && w.is_finite() { w } else { HAIRLINE });
         st.cap = self.g.cap;
         st.join = self.g.join;
-        st.miter_limit = self.g.miter.clamp(1.0, 500.0);
+        st.miter_limit = self.g.miter;
         st.overprint = self.g.overprint;
         let pattern: Vec<f64> = self.g.dash.iter().map(|d| d * k).collect();
         let dash = Dash { pattern, offset: self.g.dash_offset * k, align_corners: false };
         st.dash = dash.is_dashed().then_some(dash);
+        st.keep_in_range();
         Ok(st)
     }
 

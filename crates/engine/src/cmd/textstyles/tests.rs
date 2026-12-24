@@ -706,6 +706,7 @@ fn character_style_dimensions_are_checked_before_a_definition_changes() {
         json!({"kerning": 10000.1}),
         json!({"rotation": 360.1}),
         json!({"stroke_miter_limit": 0.9}),
+        json!({"stroke_miter_limit": null}),
         json!({"small_caps": 200.1}),
     ] {
         let key = attrs.as_object().unwrap().keys().next().unwrap();

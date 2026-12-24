@@ -307,6 +307,7 @@ impl Mapper {
         }
         let dash = Dash { pattern: line.dash.iter().map(|d| f64::from(*d) * self.k).collect(), offset: 0.0, align_corners: false };
         st.dash = dash.is_dashed().then_some(dash);
+        st.keep_in_range();
         st
     }
 

@@ -553,6 +553,7 @@ impl<'a> Reader<'a> {
             d
         });
         st.overprint = gs.overprint_stroke;
+        st.keep_in_range();
         st
     }
 

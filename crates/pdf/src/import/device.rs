@@ -3,8 +3,8 @@ use craft_image_codecs::ChannelLayout;
 
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
-    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
-    same_stroke, samples_png, stroke_layer, stroke_outline,
+    Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
+    same_outline, same_stroke, samples_png, stroke_layer, stroke_outline,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
@@ -200,10 +200,10 @@ impl<'a> Device<'a> for Builder<'_> {
             };
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
                 match stroke {
-                    None => return self.draw_meshes(meshes, &bp, sp.opacity, false),
+                    None => return self.draw_meshes(meshes, &bp, opacity_in_range(sp.opacity), false),
                     Some(p) => {
                         if let Some(outline) = stroke_outline(path, transform, p, true) {
-                            return self.draw_meshes(meshes, &outline, sp.opacity, true);
+                            return self.draw_meshes(meshes, &outline, opacity_in_range(sp.opacity), true);
                         }
                     }
                 }
@@ -318,6 +318,7 @@ impl<'a> Device<'a> for Builder<'_> {
     fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, blend_mode: craft::pdf::interpret::BlendMode) {
         self.flush();
         let mask = mask.map(|m| self.soft_mask(&m));
+        let opacity = opacity_in_range(opacity);
         self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;

@@ -8,7 +8,10 @@ mod layers;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, normalize_profile_start, stroke_paint_bounds};
+pub(crate) use layers::read_miter_limit;
+pub use layers::{
+    Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
+};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
@@ -355,6 +358,14 @@ impl Appearance {
                 if let Some(d) = &mut st.dash {
                     d.scale(s);
                 }
+            }
+        }
+    }
+    /// Keeps the numbers of every stroke within their ranges ([`StrokeLayer::keep_in_range`]).
+    pub fn keep_strokes_in_range(&mut self) {
+        for i in &mut self.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.keep_in_range();
             }
         }
     }

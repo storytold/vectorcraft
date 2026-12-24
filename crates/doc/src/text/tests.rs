@@ -274,6 +274,35 @@ fn damaged_warichu_counts_are_read_and_kept_in_range() {
     }
 }
 
+/// A character stroke's weight, miter limit and dashes are kept within the ranges the style
+/// commands take. A miter limit saved as null reads as the largest one, and the commands' check of
+/// their JSON refuses it.
+#[test]
+fn character_stroke_numbers_are_kept_in_range() {
+    let stroke = |key: &str| ["stroke_width", "stroke_miter_limit", "stroke_dash"].contains(&key);
+    let mut style = CharStyle {
+        stroke_width: f64::INFINITY,
+        stroke_miter_limit: f64::INFINITY,
+        stroke_dash: Some(Dash { pattern: vec![1e30, 2.0], offset: 0.0, align_corners: false }),
+        ..CharStyle::default()
+    };
+    assert!(style.check_ranges(stroke).is_err());
+    style.keep_stroke_in_range();
+    assert_eq!(style.check_ranges(stroke), Ok(()));
+    assert_eq!((style.stroke_width, style.stroke_miter_limit), (crate::MAX_COORD, 500.0));
+    assert_eq!(style.stroke_dash.as_ref().map(|d| d.pattern.clone()), Some(vec![crate::MAX_COORD, 2.0]));
+    let saved = serde_json::to_string(&style).unwrap();
+    assert_eq!(serde_json::from_str::<CharStyle>(&saved).unwrap(), style, "{saved}");
+
+    let mut saved = serde_json::to_value(CharStyle::default()).unwrap();
+    saved["stroke_miter_limit"] = serde_json::Value::Null;
+    assert_eq!(serde_json::from_str::<CharStyle>(&saved.to_string()).unwrap().stroke_miter_limit, 500.0);
+    let refused = CharStyle::check_whole_numbers(saved.as_object().unwrap());
+    assert_eq!(refused.map_err(|e| e.key), Err("stroke_miter_limit".to_string()));
+    saved["stroke_miter_limit"] = serde_json::json!(4.0);
+    assert_eq!(CharStyle::check_whole_numbers(saved.as_object().unwrap()), Ok(()));
+}
+
 /// Each Indic numeral system draws 0–9 (and the Arabic-Indic sets) as the ten digits of its
 /// script's block; every system saves under its id, which reads back, and other names are refused.
 #[test]

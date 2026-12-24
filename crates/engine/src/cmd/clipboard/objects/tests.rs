@@ -234,6 +234,20 @@ fn an_end_arrowhead_on_a_named_subpath_pastes_as_its_fallback() {
     }
 }
 
+/// A stroke's weight, miter limit and dashes paste within the ranges a document takes.
+#[test]
+fn a_pasted_strokes_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), 2.0 * max);
+    stroke.miter_limit = 9000.0;
+    stroke.dash = Some(Dash { pattern: vec![2.0 * max, 2.0], offset: 0.0, align_corners: false });
+    let n = path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (back, _) = round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+    let st = back.nodes[0].appearance.stroke().expect("a stroke");
+    assert_eq!((st.width, st.miter_limit), (max, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(vec![max, 2.0]));
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]

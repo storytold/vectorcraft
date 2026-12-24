@@ -436,6 +436,7 @@ impl Importer {
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
+                ap.keep_strokes_in_range();
                 ap.set_contents_at(1);
                 ap
             });
@@ -928,6 +929,7 @@ impl Importer {
                     align_corners: false,
                 });
             }
+            sl.keep_in_range();
             stroke = Some(AppearanceItem::Stroke(sl));
         }
         let items = match p.paint_order() {

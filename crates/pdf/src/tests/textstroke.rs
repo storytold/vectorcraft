@@ -253,6 +253,46 @@ fn imported_paths_keep_dashes_and_phase_in_range() {
     }
 }
 
+/// A stroke weight a graphics state's `LW` sets comes in within the range a document takes. The
+/// reader takes one too large for a finite number as 0, which comes in as a hairline.
+#[test]
+fn imported_stroke_weights_are_kept_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let huge = format!("1{}", "0".repeat(40));
+    for (weight, want) in [("3", 3.0), ("90000000", vectorcraft_doc::MAX_COORD), (huge.as_str(), 0.25)] {
+        let resources = format!("/ExtGState << /G << /LW {weight} >> >>");
+        let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, "0 0 0 RG /G gs 20 100 m 280 100 l S") }], None);
+        let mut widths = vec![];
+        import(&bytes).unwrap().walk(|n| widths.extend(n.appearance.stroke().map(|s| s.width)));
+        assert_eq!(widths, [want], "{weight}");
+    }
+}
+
+/// The miter limit of a path and of type comes in within the range the Stroke panel takes, 1 to
+/// 500, whether `M` or a graphics state's `ML` sets it: one too large to read as a finite number
+/// is 500.
+#[test]
+fn imported_miter_limits_are_kept_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let huge = format!("1{}", "0".repeat(40));
+    for (limit, want) in [("7", 7.0), ("500", 500.0), ("900", 500.0), (huge.as_str(), 500.0), ("0.5", 1.0)] {
+        for set in [format!("{limit} M"), "/G gs".to_string()] {
+            let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ML {limit} >> >>");
+            let content = format!("0 0 0 RG 2 w {set} 20 100 m 280 100 l S BT 1 Tr /F1 40 Tf 20 20 Td (WA) Tj ET");
+            let bytes = pdf(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], None);
+            let (mut paths, mut type_limits) = (vec![], vec![]);
+            import(&bytes).unwrap().walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    type_limits.extend(t.runs.iter().map(|r| r.style.stroke_miter_limit));
+                }
+                paths.extend(n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.miter_limit) } else { None }));
+            });
+            assert_eq!(paths, [want], "{limit}, {set}");
+            assert_eq!(type_limits, [want], "{limit}, {set}");
+        }
+    }
+}
+
 /// Text imported as outlines gathers the glyphs drawn alike in one path: glyphs stroked with
 /// other dashes, or another cap, at the same width are a path of their own.
 #[test]
