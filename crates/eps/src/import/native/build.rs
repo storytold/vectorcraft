@@ -915,8 +915,11 @@ fn slots_within_limits(
     notes: &mut Vec<String>,
 ) -> Result<ai::TypedBlends, String> {
     let mut too_much_text = |infos: &[SlotInfo]| read.size_of_all(infos).saturating_add(symbol_text) > MAX_TEXT;
-    // Matching the page's type with the text objects stops past this many pairs, key objects counted.
-    let too_many = infos.len().saturating_mul(shown) > MAX_PAIRS;
+    // Matching the page's type with the text objects stops past `MAX_PAIRS`, key objects counted: they
+    // go only where the others are within it. Past `MAX_PLACE_PAIRS` the text can be refused.
+    let pairs = |slots: usize| slots.saturating_mul(shown);
+    let others = infos.iter().filter(|i| !i.key).count();
+    let too_many = pairs(infos.len()) > MAX_PLACE_PAIRS || (pairs(infos.len()) > MAX_PAIRS && pairs(others) <= MAX_PAIRS);
     let blends = if infos.iter().any(|i| i.key) && (too_many || too_much_text(infos)) {
         settle_typed_blends(blends.left_as_drawn(), doc, &std::collections::HashMap::new(), notes);
         infos.retain(|i| !i.key);
@@ -3499,6 +3502,8 @@ mod candidate_tests {
         assert_eq!(held(MAX_TEXT - 29, 20, 1), Ok(vec![2]), "too much text");
         assert_eq!(held(5, 5, MAX_PAIRS / 2), Ok(vec![1, 2]));
         assert_eq!(held(5, 5, MAX_PAIRS / 2 + 1), Ok(vec![2]), "too many pieces of the page's type");
+        assert_eq!(held(5, 5, MAX_PAIRS + 1), Ok(vec![1, 2]), "too many for the other slot alone");
+        assert_eq!(held(5, 5, MAX_PLACE_PAIRS / 2 + 1), Ok(vec![2]), "too many to weigh by place");
         assert_eq!(held(5, MAX_TEXT, 1), Err("it has too much text".to_string()), "its own text");
     }
 
