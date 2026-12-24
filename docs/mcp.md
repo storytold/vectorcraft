@@ -19465,7 +19465,8 @@ applies to the side and its graphics together too. glTF embeds the PNG as a data
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces with the same paint, opacity, graphics and bounds share one texture. `textureSize` (128 to
+Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
+asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
 textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
