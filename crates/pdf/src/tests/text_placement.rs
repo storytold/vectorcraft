@@ -495,6 +495,14 @@ enum Drawn {
     YDown,
     /// By a form named in the font's own resources.
     Form,
+    /// Stroked with a thick line, whose outer edge is the box.
+    Stroked,
+    /// Stroked with the thinnest line, which adds nothing to the box.
+    Hairline,
+    /// By stroked text in Source Sans 3, whose outer edge is as tall as the box.
+    StrokedText,
+    /// At codes past 64 letters and digits of the font's encoding that have no glyph.
+    HighCodes,
     /// As a 64 × 64 bitmap, blank around the letter.
     Bitmap,
     /// With a margin of half an em all around, as a blurred shadow has.
@@ -516,7 +524,18 @@ fn type3_letters(drawn: Drawn, scale: f64, units: f64, content: &str) -> Vec<u8>
         let (x0, y0, x1, y1) = (b.x0 * k, -b.y1 * k, b.x1 * k, -b.y0 * k);
         let up = format!("{x0} {y0} {} {} re f", x1 - x0, y1 - y0);
         let art = match drawn {
-            Drawn::Path => up.clone(),
+            Drawn::Path | Drawn::HighCodes => up.clone(),
+            Drawn::Stroked => {
+                let w = units * 0.1;
+                format!("{w} w {} {} {} {} re S", x0 + w / 2.0, y0 + w / 2.0, x1 - x0 - w, y1 - y0 - w)
+            }
+            Drawn::StrokedText => {
+                // The letter is as much smaller as its stroke is wide.
+                let w = units * 0.1;
+                let size = units * (y1 - y0 - w) / (y1 - y0);
+                format!("BT /S {size} Tf 1 Tr 1 j {w} w 0 {} Td ({c}) Tj ET", y0 + w / 2.0 - y0 * size / units)
+            }
+            Drawn::Hairline => format!("0 w {x0} {y0} {} {} re S", x1 - x0, y1 - y0),
             Drawn::YDown => format!("{x0} {} {} {} re f", -y1, x1 - x0, y1 - y0),
             Drawn::Form => format!("/{c} Do"),
             Drawn::Hung => format!("{x0} {} {} {} re f", y0 - y1, x1 - x0, y1 - y0),
@@ -546,17 +565,29 @@ fn type3_letters(drawn: Drawn, scale: f64, units: f64, content: &str) -> Vec<u8>
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /T def /CMapType 2 def 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <61> <0061> <62> <0062> endbfchar endcmap end end",
     );
     let y = if matches!(drawn, Drawn::YDown) { -scale } else { scale };
+    // The codes of the glyphs, their names there, and the encoding that names them.
+    let (first, names, encoding) = match drawn {
+        Drawn::HighCodes => (0xE0, ["agrave", "aacute"], "/WinAnsiEncoding"),
+        _ => (0x61, ["a", "b"], "<< /Type /Encoding /Differences [97 /a /b] >>"),
+    };
+    let codes = |text: &str| text.replace("<61>", &format!("<{first:02X}>")).replace("<62>", &format!("<{:02X}>", first + 1));
+    let map = codes(&map);
+    let content = if first == 0x61 { content.to_string() } else { content.replace("(abab)", "<E0E1E0E1>") };
     let font = format!(
-        "<< /Type /Font /Subtype /Type3 /FontBBox [0 {} {units} {units}] /FontMatrix [{scale} 0 0 {y} 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [{aw} {bw}] /ToUnicode {} 0 R /Resources << /XObject << /a {} 0 R /b {} 0 R >> >> >>",
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 {} {units} {units}] /FontMatrix [{scale} 0 0 {y} 0 0] /CharProcs << /{} {} 0 R /{} {} 0 R >> /Encoding {encoding} /FirstChar {first} /LastChar {} /Widths [{aw} {bw}] /ToUnicode {} 0 R /Resources << /XObject << /a {} 0 R /b {} 0 R >> /Font << /S {} 0 R >> >> >>",
         -units,
+        names[0],
         n + 1,
+        names[1],
         n + 2,
+        first + 1,
         n + 3,
         n + 4,
-        n + 5
+        n + 5,
+        n + 8
     );
-    let page = PdfPage { resources: format!("/Font << /T {n} 0 R >>"), ..PdfPage::new(300.0, 200.0, content) };
-    pdf_with(&[page], &[&font, &a, &b, &map, &a_form, &b_form], None)
+    let page = PdfPage { resources: format!("/Font << /T {n} 0 R >>"), ..PdfPage::new(300.0, 200.0, &content) };
+    pdf_with(&[page], &[&font, &a, &b, &map, &a_form, &b_form, &font_file(), &descriptor(n + 6), &simple(n + 7)], None)
 }
 
 /// Type in a Type 3 font is as large as the font draws its letters, whatever the units of its glyph
@@ -573,6 +604,10 @@ fn type3_type_is_as_large_as_its_font_draws_it() {
         (Drawn::Path, 0.01, 1000.0),
         (Drawn::YDown, 0.01, 10.0),
         (Drawn::Form, 0.01, 10.0),
+        (Drawn::Stroked, 0.01, 10.0),
+        (Drawn::StrokedText, 0.01, 10.0),
+        (Drawn::Hairline, 0.01, 10.0),
+        (Drawn::HighCodes, 0.01, 10.0),
         (Drawn::Bitmap, 0.0025, 40.0),
     ];
     for content in [

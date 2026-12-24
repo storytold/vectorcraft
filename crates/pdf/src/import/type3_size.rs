@@ -10,24 +10,27 @@ use std::sync::Arc;
 use craft::pdf::interpret::font::Glyph;
 use craft::pdf::interpret::{
     BlendMode, CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, LumaData, Paint, PathDrawMode,
-    SoftMask,
+    SoftMask, StrokeProps,
 };
 use craft::pdf::syntax::content::TypedIter;
 use craft::pdf::syntax::xref::XRef;
-use kurbo::{Affine, BezPath, Point, Rect, Shape};
+use kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke, StrokeOpts};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::cid::{FontInfo, comparable};
 use super::state::Builder;
 use crate::TextAs;
-use crate::import_scan::{FontNames, Scan, hash128};
+use crate::import_scan::{FontNames, Scan};
 
-/// The most letters and digits read per font.
-const MAX_READ: usize = 64;
+/// The most letters and digits measured per font.
+const MAX_LETTERS: usize = 64;
 /// The most glyphs read per document. Fonts past it keep the text's size.
 const MAX_READ_IN_ALL: usize = 50_000;
 /// The most pixels of a bitmap glyph read to find its ink; a larger one counts whole.
 const MAX_GLYPH_PIXELS: u64 = 1 << 20;
+/// The most elements, and the largest coordinate, of a path whose stroke is outlined. The stroke of
+/// any other reaches half its width around the path.
+const MAX_STROKED: (usize, f64) = (4096, 1e9);
 /// Letters this much smaller or larger than the face's are another design (a small x-height, small
 /// capitals for lowercase), not another scale: the font's em is the text space's unit, as in
 /// other fonts.
@@ -147,8 +150,9 @@ struct Letter {
 #[derive(Default)]
 struct Glyphs {
     drawn: Vec<Letter>,
+    /// The glyphs read: one that several codes show is read once.
     seen: HashSet<u128>,
-    /// How many were read, blank ones included.
+    /// How many were read, blank ones and codes without a glyph procedure included.
     read: usize,
 }
 
@@ -166,7 +170,7 @@ impl<'p> Device<'p> for Glyphs {
             None => return,
         };
         let Some(c) = comparable(&text, false).filter(|c| c.is_alphanumeric()) else { return };
-        if self.read >= MAX_READ || !self.seen.insert(hash128(&(t3.cache_key(), c))) {
+        if self.drawn.len() >= MAX_LETTERS || !self.seen.insert(t3.cache_key()) {
             return;
         }
         self.read += 1;
@@ -203,6 +207,26 @@ impl Ink {
         }
     }
 
+    /// The outline of stroke `p` along `path`, which are in the space that `transform` maps from. A
+    /// hairline (width 0) is as wide as a device's pixel, whatever the scale, so it counts as its
+    /// centerline, and dashes as the whole line.
+    fn add_stroke(&mut self, path: BezPath, transform: Affine, p: &StrokeProps) {
+        let width = f64::from(p.line_width);
+        if width <= 0.0 {
+            return self.add_path(path, transform);
+        }
+        let style = Stroke::new(width).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(f64::from(p.miter_limit));
+        let area = path.bounding_box();
+        let reach = area.inflate(width / 2.0, width / 2.0);
+        let (elements, largest) = MAX_STROKED;
+        let fits = [reach.x0, reach.y0, reach.x1, reach.y1].iter().all(|v| v.abs() <= largest);
+        if path.elements().len() > elements || !fits {
+            return self.add(transform.transform_rect_bbox(reach));
+        }
+        let tolerance = (area.size().max_side() + width) * 1e-4;
+        self.add_path(kurbo::stroke(path, &style, &StrokeOpts::default(), tolerance), transform);
+    }
+
     fn add_path(&mut self, mut path: BezPath, transform: Affine) {
         if !path.elements().is_empty() {
             path.apply_affine(transform);
@@ -214,8 +238,11 @@ impl Ink {
 impl<'p> Device<'p> for Ink {
     fn set_soft_mask(&mut self, _: Option<SoftMask<'p>>) {}
     fn set_blend_mode(&mut self, _: BlendMode) {}
-    fn draw_path(&mut self, path: &BezPath, transform: Affine, _: &Paint<'p>, _: &PathDrawMode) {
-        self.add_path(path.clone(), transform);
+    fn draw_path(&mut self, path: &BezPath, transform: Affine, _: &Paint<'p>, mode: &PathDrawMode) {
+        match mode {
+            PathDrawMode::Fill(_) => self.add_path(path.clone(), transform),
+            PathDrawMode::Stroke(p) => self.add_stroke(path.clone(), transform, p),
+        }
     }
     fn push_clip_path(&mut self, clip: &ClipPath) {
         let area = clip.path.bounding_box();
@@ -226,9 +253,11 @@ impl<'p> Device<'p> for Ink {
         if matches!(mode, GlyphDrawMode::Clip | GlyphDrawMode::Invisible) {
             return;
         }
-        match glyph {
-            Glyph::Outline(o) => self.add_path(o.outline(), transform * glyph_transform),
-            Glyph::Type3(t3) => t3.interpret(self, transform, glyph_transform, paint),
+        match (glyph, mode) {
+            // The width of a stroke is in the space the text is shown in, not the glyph's.
+            (Glyph::Outline(o), GlyphDrawMode::Stroke(p)) => self.add_stroke(glyph_transform * o.outline(), transform, p),
+            (Glyph::Outline(o), _) => self.add_path(o.outline(), transform * glyph_transform),
+            (Glyph::Type3(t3), _) => t3.interpret(self, transform, glyph_transform, paint),
         }
     }
     fn draw_image(&mut self, image: Image<'p, '_>, transform: Affine) {
