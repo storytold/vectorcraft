@@ -35,6 +35,8 @@ use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
+use map_art::{MeshMap, SurfaceMap};
+
 /// The effect parameter that holds the graphics.
 pub const GRAPHICS: &str = "graphics";
 
@@ -715,11 +717,13 @@ pub(super) fn face_art(
 }
 
 /// The graphics on one face of a solid's mesh ([`super::SolidMesh`]): those mapped onto `face`,
-/// placed about `center`, and the point each corner of the mesh shows. On a planar face, the points
-/// are of the art's plane (document coordinates of the art before its 3D effect, y down) and
-/// `center` is the center of the bounds the solids were built with. On Extrude & Bevel's side and
-/// Revolve's (face [`PlanarFace::Front`] there), the points are of the side unrolled, whose middle
-/// `center` is the origin.
+/// placed about `center`, or the symbol Map Art maps onto it, and the point each corner of the mesh
+/// shows. On a planar face, the points are of the art's plane (document coordinates of the art before
+/// its 3D effect, y down) and `center` is the center of the bounds the solids were built with, or for
+/// Map Art the center of the face's own. On Extrude & Bevel's side and Revolve's (face
+/// [`PlanarFace::Front`] there), the points are of the side unrolled, whose middle `center` is the
+/// origin. On a numbered wall or bevel of Extrude & Bevel (Classic) (face [`PlanarFace::Side`]) they
+/// are of that surface laid out flat, with `center` its middle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshGraphics {
     pub face: PlanarFace,
@@ -727,6 +731,8 @@ pub struct MeshGraphics {
     /// `face`. Every face of one effect carries the same list, so an export reads that effect's
     /// symbols with one reader, within one work limit.
     pub graphics: Vec<MappedGraphic>,
+    /// The symbol mapped onto the surface of a 3D (Classic) object, whose `graphics` are empty.
+    pub map: Option<MeshMap>,
     pub center: Point,
     /// Are the points in `art` of a side unrolled, and not of the art's plane, where a gradient or
     /// pattern lies ([`super::SolidMesh::paint`])?
@@ -746,6 +752,28 @@ impl MeshGraphics {
     pub fn art_bounds(&self) -> Option<Rect> {
         points_bounds(&self.art)
     }
+
+    /// The symbols on the face, back to front, each with where its art goes for art of given bounds.
+    fn placed(&self) -> impl Iterator<Item = (&str, Placement<'_>)> {
+        let graphics = self.graphics.iter().filter(move |g| g.face == self.face).map(|g| (g.symbol.as_str(), Placement::Graphic(g)));
+        graphics.chain(self.map.as_ref().and_then(MeshMap::placed).map(|m| (m.symbol.as_str(), Placement::Map(m))))
+    }
+}
+
+/// How a symbol is placed on a face of a mesh: as a graphic, or by Map Art.
+enum Placement<'a> {
+    Graphic(&'a MappedGraphic),
+    Map(&'a SurfaceMap),
+}
+
+impl Placement<'_> {
+    /// Where art with bounds `art` goes on `face`.
+    fn of(&self, art: Rect, face: &MeshGraphics) -> Affine {
+        match self {
+            Placement::Graphic(g) => g.placement(art, face.center),
+            Placement::Map(m) => m.placement(art, face.center, face.face == PlanarFace::Back),
+        }
+    }
 }
 
 /// The bounds of `points`; `None` without any.
@@ -755,20 +783,20 @@ pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
 }
 
 /// The art `graphics` draws on its face, flat in the art's plane or on the side unrolled, unshaded
-/// and unclipped: each graphic's fills and stroke outlines at its place ([`MappedGraphic`]), back to
-/// front, as one group of objects with id `id`. A graphic whose symbol the document of `symbols`
-/// does not have, or whose art is past the limits of [`pieces_in`], is left out, as the canvas
-/// leaves it out.
+/// and unclipped: the fills and stroke outlines of each graphic ([`MappedGraphic`]) or of the symbol
+/// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`. A
+/// graphic whose symbol the document of `symbols` does not have, or whose art is past the limits of
+/// [`pieces_in`], is left out, as the canvas leaves it out.
 /// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
 /// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
 /// [`MAX_ELEMENTS`] path elements together.
 pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &MeshGraphics) -> Result<Option<Node>, String> {
     let mut children = vec![];
     let mut elements = 0usize;
-    for g in graphics.graphics.iter().filter(|g| g.face == graphics.face) {
-        let Some(Ok(pieces)) = symbols.pieces(&g.symbol) else { continue };
+    for (symbol, placement) in graphics.placed() {
+        let Some(Ok(pieces)) = symbols.pieces(symbol) else { continue };
         let Some(bounds) = pieces.iter().filter_map(|p| p.path.bounds()).reduce(|a, b| a.union(b)) else { continue };
-        let place = g.placement(bounds, graphics.center);
+        let place = placement.of(bounds, graphics);
         for piece in pieces.iter() {
             elements = elements.saturating_add(drawn_elements(&piece.path, 1));
             if elements > MAX_ELEMENTS {
@@ -793,12 +821,12 @@ pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &Mes
     Ok((!children.is_empty()).then(|| Node::group(id, children)))
 }
 
-/// Which graphics on `graphics`' face [`mesh_graphics_art`] would draw from `symbols`: for each
-/// one, in order, whether its symbol's art was read. The symbols are read as [`mesh_graphics_art`]
-/// reads them, within the same work limit, and their art is not placed. With the same `symbols`,
-/// faces with the same graphics, center and answer draw the same art.
+/// Which graphics on `graphics`' face, or its mapped symbol, [`mesh_graphics_art`] would draw from
+/// `symbols`: for each one, in order, whether its symbol's art was read. The symbols are read as
+/// [`mesh_graphics_art`] reads them, within the same work limit, and their art is not placed. With
+/// the same `symbols`, faces with the same graphics, center and answer draw the same art.
 pub fn mesh_graphics_read(symbols: &mut SymbolArt<'_>, graphics: &MeshGraphics) -> Vec<bool> {
-    graphics.graphics.iter().filter(|g| g.face == graphics.face).map(|g| matches!(symbols.pieces(&g.symbol), Some(Ok(_)))).collect()
+    graphics.placed().map(|(symbol, _)| matches!(symbols.pieces(symbol), Some(Ok(_)))).collect()
 }
 
 /// One area of a graphic placed on Revolve's unrolled side surface, cut into straight pieces.

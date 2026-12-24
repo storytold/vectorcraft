@@ -19417,7 +19417,23 @@ canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those wal
 shows the texture from both sides, so on a hollow object the graphics also show on the inside. As on the canvas, they
 go once, around the longest contour of the solid with the longest outline; the walls of its holes and other contours,
 its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
-its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
+its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
+The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
+or Revolve's side with a map is a mesh of its own, and its texture is that surface laid out flat, the face's paint under
+the symbol, at the place the canvas gives it. The material shows the texture from both sides. As on the canvas, the
+opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. A
+wall, a bevel or Revolve's side that shows mapped art takes one color under it, the average of its gradient's stops or
+gray for a pattern. These rules are VectorCraft's own:
+
+- The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
+- With Invisible Geometry only the surfaces with a map are written, clear around the art. An object is refused when no
+  map has art whose bounds reach its surface.
+- The Wireframe surface exports the solid without mapped art. So do maps past the limits under
+  [Map Art in three-d.md](three-d.md#map-art): 400,000 path elements on the caps, and 400,000 points on the walls, the
+  bevels or Revolve's side, with at most 400,000 path elements on each of them. The file holds every surface, so the art on surfaces that the view hides counts too.
+- Mapped art counts toward the limits on textures as graphics do.
+
+The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
 Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
 beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused

@@ -1948,12 +1948,12 @@ fn zero_opacity_solids_do_not_spend_the_rendered_mesh_budget() {
         let mut group = Node::group(NodeId(10), vec![member(1, 100.0, 1.0), member(2, 160.0, 0.0)]);
         let fx = crate::new_effect(id, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
         let shapes: Vec<Profile> = members(&group, "3D").unwrap();
-        let exported = meshes_for(&fx, &shapes, &mut 0, usize::MAX, false).unwrap();
+        let exported = meshes_for(None, &fx, &shapes, &mut 0, usize::MAX, false).unwrap();
         assert_eq!(exported.len(), 2);
         let limit = exported[0].mesh.triangles.len();
-        assert!(meshes_for(&fx, &shapes, &mut 0, limit, false).is_err());
+        assert!(meshes_for(None, &fx, &shapes, &mut 0, limit, false).is_err());
         let mut total = 0;
-        let rendered = meshes_for(&fx, &shapes, &mut total, limit, true).unwrap();
+        let rendered = meshes_for(None, &fx, &shapes, &mut total, limit, true).unwrap();
         assert_eq!(rendered.len(), 1);
         assert_eq!(total, limit);
         assert_eq!(rendered[0].projection, exported[0].projection);

@@ -389,6 +389,7 @@ fn texture_reads_keep_the_readers_used_last() {
             scale: 100.0,
             rotation: 0.0,
         }],
+        map: None,
         center: craft_geom::Point::ZERO,
         unrolled: false,
         art: vec![],
@@ -396,7 +397,7 @@ fn texture_reads_keep_the_readers_used_last() {
         object: 1.0,
     };
     let mut reads = TextureReads::default();
-    let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|(l, _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();
+    let kept = |reads: &TextureReads<'_>| reads.readers.iter().map(|((l, _), _)| l.first().map_or(-1.0, |g| g.x)).collect::<Vec<_>>();
     for x in [1.0, 2.0, 3.0, 1.0] {
         reads.reader(&doc, &list(x));
     }

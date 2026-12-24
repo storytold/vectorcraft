@@ -15,7 +15,8 @@
 //! A gradient or pattern of a solid ([`textures`]) is a PNG picture of the art the solid is built
 //! from, flat and unshaded, which its mesh shows through texture coordinates and a material of its
 //! own. The graphics mapped onto a face are a picture of that face: its paint with the graphics
-//! drawn over it, on the face's own mesh. glTF embeds each PNG as a data URI, USDZ stores it
+//! drawn over it, on the face's own mesh. A symbol that Map Art maps onto a surface of a 3D
+//! (Classic) object is drawn the same way. glTF embeds each PNG as a data URI, USDZ stores it
 //! after the layer, and OBJ and USDA name PNG files written beside them (`<name>-texture-1.png`…).
 //!
 //! An object with library materials ([`LibrarySurfaces`]) is written with their maps instead, its
@@ -34,7 +35,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::color::freeform::spread_scale;
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SymbolArt};
+use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidMesh, SurfaceMap, SymbolArt};
 
 mod library_materials;
 pub(crate) use library_materials::LibrarySurfaces;
@@ -580,6 +581,8 @@ fn reaches(art: &Node, face: Rect) -> bool {
 /// `budget` counts what the pictures take, and every call of one export shares it
 /// ([`TextureBudget`]): an error when the graphics pass it, while a part with a gradient or pattern
 /// alone goes without a picture, and is written in its one color ([`SolidMesh::color`]).
+/// A symbol that Map Art maps onto the part ([`MeshGraphics::map`]) is drawn and counted as graphics
+/// are.
 /// The pictures read their symbols through `reads`, which every call of one export shares too
 /// ([`TextureReads`]).
 pub(crate) fn textures<'a>(
@@ -631,6 +634,7 @@ pub(crate) fn textures<'a>(
         // already included, so the effect's faces stay within one work limit.
         let read = g.map_or_else(Vec::new, |g| vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g));
         let on_face: Vec<&MappedGraphic> = g.into_iter().flat_map(|g| g.graphics.iter().filter(|m| m.face == g.face)).collect();
+        let map = g.and_then(mapped);
         let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
         let colors = (part.color, opacity, object);
         let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
@@ -640,6 +644,7 @@ pub(crate) fn textures<'a>(
                 && d.frame == frame
                 && d.center == center
                 && d.read == read
+                && d.map == map
                 && d.graphics.iter().eq(on_face.iter().copied())
                 && d.paint.as_ref().map(|(p, fit)| (p, *fit)) == paint
         };
@@ -655,7 +660,7 @@ pub(crate) fn textures<'a>(
                 if graphics || paint.is_some() {
                     if budget.draw(u64::from(w) * u64::from(h), graphics) {
                         let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        let (png, opacity) = picture(doc, renderer, (colors, paint), art, (frame, scale), (w, h))?;
+                        let (png, opacity) = picture(doc, renderer, (colors, paint, map.is_some()), art, (frame, scale), (w, h))?;
                         let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
                         if budget.keep(bytes, graphics) {
                             made = Some((png, opacity));
@@ -671,7 +676,7 @@ pub(crate) fn textures<'a>(
                 }
                 let graphics = on_face.into_iter().cloned().collect();
                 let paint = paint.map(|(p, fit)| (p.clone(), fit));
-                drawn.push(Drawn { colors, paint, frame, center, graphics, read, picture: made.clone() });
+                drawn.push(Drawn { colors, paint, frame, center, graphics, map, read, picture: made.clone() });
                 made
             }
         };
@@ -777,32 +782,44 @@ pub fn draws_textures(doc: &Document, parts: &[SolidMesh]) -> bool {
     })
 }
 
+/// The symbol Map Art maps onto the face of `g`, and whether the face reads it from behind. The
+/// surface's number is left out (0), so surfaces of one size with the same map share a picture.
+fn mapped(g: &MeshGraphics) -> Option<(SurfaceMap, bool)> {
+    let map = g.map.as_ref()?.placed()?;
+    Some((SurfaceMap { surface: 0, ..map.clone() }, g.face == vectorcraft_render::effects::PlanarFace::Back))
+}
+
 /// The readers [`TextureReads`] keeps: one for each of the 3D effects whose parts were drawn last.
 const KEPT_READERS: usize = 3;
 
+/// The graphics of one effect, or its Map Art's maps: the lists every face of the effect carries.
+type EffectArt = (Vec<MappedGraphic>, Option<Arc<Vec<SurfaceMap>>>);
+
 /// The symbol reads of one export's texture pictures: one reader for each effect's list of
-/// graphics, which every face of the effect carries ([`MeshGraphics::graphics`]), so the faces of
-/// one effect read each symbol once within one work limit, as the canvas reads them for the effect.
-/// An effect's parts come one after another, and only the [`KEPT_READERS`] readers used last are
-/// kept, with the art they read: the art read for earlier effects is dropped, so the export holds
-/// at most that many effects' art however many it draws.
+/// graphics or maps, which every face of the effect carries ([`MeshGraphics::graphics`],
+/// [`vectorcraft_render::effects::MeshMap::maps`]), so the faces of one effect read each symbol once
+/// within one work limit, as the canvas reads them for the effect. An effect's parts come one after
+/// another, and only the [`KEPT_READERS`] readers used last are kept, with the art they read: the
+/// art read for earlier effects is dropped, so the export holds at most that many effects' art
+/// however many it draws.
 #[derive(Default)]
 pub(crate) struct TextureReads<'a> {
     /// The readers, the one used last at the end.
-    readers: Vec<(Vec<MappedGraphic>, SymbolArt<'a>)>,
+    readers: Vec<(EffectArt, SymbolArt<'a>)>,
 }
 
 impl<'a> TextureReads<'a> {
-    /// The reader of `g`'s list of graphics, made when that list is not among the readers kept;
-    /// making one drops the reader used longest ago when [`KEPT_READERS`] are kept already.
+    /// The reader of `g`'s list of graphics or maps, made when that list is not among the readers
+    /// kept; making one drops the reader used longest ago when [`KEPT_READERS`] are kept already.
     fn reader(&mut self, doc: &'a Document, g: &MeshGraphics) -> &mut SymbolArt<'a> {
-        let reader = match self.readers.iter().position(|(list, _)| *list == g.graphics) {
+        let maps = g.map.as_ref().map(|m| &m.maps);
+        let reader = match self.readers.iter().position(|((list, of), _)| *list == g.graphics && of.as_ref() == maps) {
             Some(k) => self.readers.remove(k),
             None => {
                 if self.readers.len() >= KEPT_READERS {
                     self.readers.remove(0);
                 }
-                (g.graphics.clone(), SymbolArt::new(Some(doc)))
+                ((g.graphics.clone(), maps.cloned()), SymbolArt::new(Some(doc)))
             }
         };
         self.readers.push(reader);
@@ -838,7 +855,9 @@ struct Drawn {
     center: craft_geom::Point,
     /// The graphics on the part's face.
     graphics: Vec<MappedGraphic>,
-    /// Whether the symbol of each of `graphics` was read ([`vectorcraft_render::effects::mesh_graphics_read`]).
+    /// The symbol Map Art maps onto the part's face ([`mapped`]).
+    map: Option<(SurfaceMap, bool)>,
+    /// Whether the symbol of each of `graphics`, or of `map`, was read ([`vectorcraft_render::effects::mesh_graphics_read`]).
     read: Vec<bool>,
     /// The PNG with its opacity map; `None` when nothing is drawn, or past the export's limits.
     picture: Option<Picture>,
@@ -875,11 +894,13 @@ fn ground_paint((paint, fit): FittedPaint, back: Rect) -> (Paint, Rect) {
 /// is `frame`'s top left, at `scale` pixels a point, with a grayscale PNG of its alpha when some of
 /// it is not opaque. As on the canvas, the art and the paint are drawn at `face` (the opacity of the
 /// face's fill or stroke), the color at its own opacity without `object`'s, and `object` (the
-/// object's opacity) applies to the whole picture.
+/// object's opacity) applies to the whole picture. With `covers`, `art` is Map Art's, which a
+/// gradient's transparent stops cover with the face. A color with no opacity (Invisible Geometry)
+/// leaves the paint out too.
 fn picture(
     doc: &Document,
     renderer: &mut vectorcraft_render::Renderer,
-    ((color, face, object), paint): (([f32; 4], f32, f32), Option<FittedPaint>),
+    ((color, face, object), paint, covers): (([f32; 4], f32, f32), Option<FittedPaint>, bool),
     art: Option<Node>,
     (frame, scale): (Rect, f64),
     (w, h): (u32, u32),
@@ -891,11 +912,18 @@ fn picture(
         Some(paint) => ground_paint(paint, back),
         None => (Paint::solid(Color::rgb(color[0], color[1], color[2])), back),
     };
+    let (fill, mask) = if covers { vectorcraft_render::effects::opaque_paint(&fill) } else { (fill, None) };
+    let mask = mask.map(|mask| {
+        let cover = Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(mask, Paint::None, 0.0));
+        Box::new(vectorcraft_doc::OpacityMask::new(cover, true))
+    });
     let mut ground = Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0));
     let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let object = unit(object);
     // The color's opacity has the face's and the object's in it; a gradient draws its stops' own.
-    ground.opacity = if paint.is_some() {
+    ground.opacity = if color[3] <= 0.0 {
+        0.0
+    } else if paint.is_some() {
         unit(face)
     } else if object > 0.0 {
         unit(color[3] / object)
@@ -908,6 +936,9 @@ fn picture(
     });
     let mut group = Node::group(NodeId(0), std::iter::once(Arc::new(ground)).chain(art).collect());
     group.opacity = object;
+    if mask.is_some() {
+        group.extras_mut().mask = mask;
+    }
     let group = Arc::new(group);
     let (pw, ph) = (u16::try_from(w).map_err(|_| "texture too large")?, u16::try_from(h).map_err(|_| "texture too large")?);
     let view = Affine::scale(scale) * Affine::translate((-frame.x0, -frame.y0));

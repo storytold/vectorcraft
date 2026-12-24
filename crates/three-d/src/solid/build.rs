@@ -213,9 +213,10 @@ pub(super) struct Builder<'a> {
     pub(super) lost: bool,
     /// The cells the facets of the next band carry ([`Builder::curved_band`]).
     pub(super) cells: Option<BandCells>,
-    /// With `Some`, each face of `mesh` that a band with a [`SideBand`] adds is listed here with
-    /// where its corners lie on the side unrolled ([`Builder::curved_band`]).
-    pub(super) surface: Option<crate::SurfaceQuads>,
+    /// With `Some`, each face of `mesh` that a band with a [`SideBand`] or with `cells` adds is
+    /// listed here with where its corners lie on the side unrolled, or on its numbered surface
+    /// ([`Builder::curved_band`]).
+    pub(super) surface: Option<crate::LaidOut>,
 }
 
 /// The cells of one band's facets: for each edge of the ring, its numbered surface and where the
@@ -499,22 +500,28 @@ impl<'a> Builder<'a> {
                     let (u0, u1) = (x0 + (x1 - x0) * s0, x0 + (x1 - x0) * s1);
                     Some([Point::new(u0, y0), Point::new(u1, y0), Point::new(u1, y1), Point::new(u0, y1)])
                 });
+                // An edge drawn in one piece carries its place on its numbered surface.
+                let cell = self.cells.as_ref().filter(|_| pieces == 1).and_then(|c| {
+                    let ((surface, u0, u1), (v0, v1)) = (c.edges.get(i).copied().flatten()?, c.across);
+                    Some((surface, [Point::new(u0, v0), Point::new(u1, v0), Point::new(u1, v1), Point::new(u0, v1)]))
+                });
                 let index = self.mesh.as_ref().map_or(0, Vec::len);
                 self.face(vec![quad], normal, order, mesh.part, attrs)?;
-                if let (Some(surface), Some(uv)) = (self.surface.as_mut(), on_side)
+                if let Some(laid) = self.surface.as_mut()
                     && self.mesh.as_ref().is_some_and(|m| m.len() > index)
                 {
-                    surface.push((index, uv));
+                    laid.side.extend(on_side.map(|uv| (index, uv)));
+                    if let Some((surface, uv)) = cell {
+                        laid.numbered.push((index, uv));
+                        laid.surfaces.push(surface);
+                    }
                 }
                 if self.facets.len() > before
                     && let Some(f) = self.facets.last_mut()
                 {
                     f.side = true;
-                    // An edge drawn in one piece carries its place on its numbered surface.
-                    let cell = self.cells.as_ref().filter(|_| pieces == 1).and_then(|c| Some((c.edges.get(i).copied().flatten()?, c.across)));
-                    if let (Some(((surface, u0, u1), (v0, v1))), Some(page)) = (cell, f.contours.first()) {
-                        let uv = vec![Point::new(u0, v0), Point::new(u1, v0), Point::new(u1, v1), Point::new(u0, v1)];
-                        f.cell = Some(Box::new(MapCell { surface, page: page.clone(), uv }));
+                    if let (Some((surface, uv)), Some(page)) = (cell, f.contours.first()) {
+                        f.cell = Some(Box::new(MapCell { surface, page: page.clone(), uv: uv.to_vec() }));
                     }
                     if let (Some(uv), Some(page)) = (on_side, f.contours.first()) {
                         // The face shows the side's outside when it was neither turned around to
@@ -1092,8 +1099,10 @@ pub(crate) fn extrude_faces(path: &PathData, rule: FillRule, bounds: Rect, optio
 }
 
 /// [`extrude_faces`], and with `surface` where the corners of each face of the side it keeps before
-/// projection lie on the side unrolled ([`crate::SurfaceCell`]), as the facets place them. Only a
-/// solid with a depth and [`Extrude::map_surface`] lays out its side, along its longest contour.
+/// projection lie on the side unrolled ([`crate::SurfaceCell`]) and on its numbered surface
+/// ([`MapCell`]), as the facets place them. Only a solid with a depth and [`Extrude::map_surface`]
+/// lays out its side, along its longest contour, and only one with a depth, no twist or taper and
+/// [`Extrude::map_surfaces`] its numbered walls and bevels.
 pub(crate) fn extrude_surface_faces(
     path: &PathData,
     rule: FillRule,
@@ -1101,7 +1110,7 @@ pub(crate) fn extrude_surface_faces(
     options: Extrude,
     view: View,
     keep: Keep,
-    surface: Option<&mut crate::SurfaceQuads>,
+    surface: Option<&mut crate::LaidOut>,
 ) -> Result<Built, String> {
     #[cfg(test)]
     EXTRUDED.with(|n| n.set(n.get() + 1));
@@ -1122,7 +1131,7 @@ pub(crate) fn extrude_surface_faces(
     let camera = Camera::new(view, bounds, o.depth);
     let mut b = Builder::new(&camera, o.cap, o.hidden, keep);
     b.split_bands = edges.saturating_mul(bands).saturating_mul(2).saturating_add(caps) <= MAX_SOLID_FACES;
-    b.surface = surface.is_some().then(Vec::new);
+    b.surface = surface.is_some().then(crate::LaidOut::default);
     let z = |t: f64| o.depth / 2.0 - o.depth * t;
     let ring_at =
         |ring: &[Point], s: &Step| -> Vec<V3> { section(&inset(ring, s.inset), bounds, &o, s.t).iter().map(|p| camera.place(*p, z(s.t))).collect() };

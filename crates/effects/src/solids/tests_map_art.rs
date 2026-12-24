@@ -591,6 +591,169 @@ fn an_extruded_group_past_the_faces_of_one_object_lists_no_surface() {
     assert!(map_surfaces_at(Some(&d), &group(200), None, 0).is_none());
 }
 
+fn meshes(n: &Node) -> Vec<crate::SolidMesh> {
+    crate::three_d_meshes_in(Some(&document()), n).unwrap()
+}
+
+/// The number of the mapped surface each mesh carries.
+fn mapped_surfaces(meshes: &[crate::SolidMesh]) -> Vec<Option<usize>> {
+    meshes.iter().map(|m| m.graphics.as_ref().and_then(|g| g.map.as_ref()).map(|m| m.surface)).collect()
+}
+
+/// The maps of the "Corner" symbol on `surfaces`.
+fn corners_on(surfaces: &[usize]) -> Value {
+    surfaces.iter().map(|k| json!({"surface": k, "symbol": "Corner"})).collect()
+}
+
+/// The front, the back, a wall and a bevel with a map are each a mesh of their own after the rest of
+/// the solid, with the art drawn where the canvas maps it: the back's mirrored in the art's plane.
+#[test]
+fn each_mapped_surface_is_a_mesh_of_its_own() {
+    let d = document();
+    let triangles = |list: &[crate::SolidMesh]| list.iter().map(|m| m.mesh.triangles.len()).sum::<usize>();
+    let n = object(CLASSIC_EXTRUDE, json!({"bevel": "classic", "mapArt": corners_on(&[7, 1, 3, 2])}));
+    let split = meshes(&n);
+    assert_eq!(mapped_surfaces(&split), [None, Some(1), Some(2), Some(3), Some(7)]);
+    // Without a document the solid is one mesh, of the same triangles.
+    let whole = crate::three_d_meshes(&n).unwrap();
+    assert_eq!((mapped_surfaces(&whole), triangles(&whole)), (vec![None], triangles(&split)));
+    let front = |n: &Node, k: usize| meshes(n)[k].graphics.clone().unwrap();
+    let art = |g: &super::super::MeshGraphics| {
+        let art = super::super::mesh_graphics_art(&mut SymbolArt::new(Some(&d)), NodeId(1), g).unwrap().unwrap();
+        (bounds_of(&[filled(&art, RED), filled(&art, BLUE), filled(&art, GREEN)].concat()), handedness(&art))
+    };
+    // A plain solid: each cap is 100 × 100, and each wall 100 × 50, measured from its corner.
+    let map = |k: usize| json!([{"surface": k, "symbol": "Corner", "x": 10}]);
+    for (surface, face, bounds, middle, mirrored) in [
+        (1, PlanarFace::Front, Rect::new(0.0, 0.0, 100.0, 100.0), Point::new(60.0, 50.0), false),
+        (2, PlanarFace::Back, Rect::new(0.0, 0.0, 100.0, 100.0), Point::new(40.0, 50.0), true),
+        (4, PlanarFace::Side, Rect::new(0.0, 0.0, 100.0, 50.0), Point::new(60.0, 25.0), false),
+    ] {
+        let g = front(&object(CLASSIC_EXTRUDE, json!({"mapArt": map(surface)})), 1);
+        assert_eq!((g.face, g.unrolled), (face, face == PlanarFace::Side));
+        assert!(close(g.art_bounds().unwrap(), bounds), "{surface}: {:?}", g.art_bounds());
+        let (drawn, turn) = art(&g);
+        assert!(close(drawn, Rect::from_center_size(middle, (30.0, 30.0))), "{surface}: {drawn:?}");
+        assert_eq!(turn < 0.0, mirrored, "{surface}");
+    }
+    // Without the caps the walls come first.
+    let hollow = meshes(&object(CLASSIC_EXTRUDE, json!({"cap": false, "mapArt": corners_on(&[1])})));
+    assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
+}
+
+/// The numbers run on from one solid of the object to the next.
+#[test]
+fn the_meshes_of_a_group_count_their_surfaces_together() {
+    let member = |id: u64, x: f64| Arc::new(square(id, Rect::new(x, 0.0, x + 100.0, 100.0), BLUE));
+    let mut g = Node::group(NodeId(7), vec![member(8, 0.0), member(9, 200.0)]);
+    let view = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "mapArt": corners_on(&[7])});
+    g.appearance.effects.push(crate::new_effect(CLASSIC_EXTRUDE, &view).unwrap());
+    let list = meshes(&g);
+    // The front of the second member, after the six surfaces of the first.
+    assert_eq!(mapped_surfaces(&list), [None, None, Some(7)]);
+    assert!(close(list[2].graphics.as_ref().unwrap().art_bounds().unwrap(), Rect::new(200.0, 0.0, 300.0, 100.0)));
+}
+
+/// With Invisible Geometry the meshes are the mapped surfaces alone, in a clear color and without a
+/// paint on a wall; without art to draw nothing is left to export. Wireframe draws no mapped art, and
+/// a symbol the document does not have maps none.
+#[test]
+fn invisible_geometry_exports_the_mapped_surfaces_alone() {
+    let solid = |extra: Value| {
+        let mut p = json!({"mapArt": corners_on(&[1, 3])});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        object(CLASSIC_EXTRUDE, p)
+    };
+    let shown = meshes(&solid(json!({})));
+    assert_eq!(mapped_surfaces(&shown), [None, Some(1), Some(3)]);
+    assert_eq!(shown.iter().map(|m| m.color[3]).collect::<Vec<_>>(), [1.0; 3]);
+    let bare = meshes(&solid(json!({"mapInvisible": true})));
+    assert_eq!(mapped_surfaces(&bare), [Some(1), Some(3)]);
+    assert_eq!(bare.iter().map(|m| (m.color[3], m.graphics.as_ref().unwrap().object)).collect::<Vec<_>>(), [(0.0, 1.0); 2]);
+    // A wall in a gradient takes none of it.
+    let mut n = solid(json!({"mapInvisible": true}));
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = Paint::Gradient(Box::new(vectorcraft_doc::color::GradientPaint::new(vectorcraft_doc::color::Gradient::default())));
+    }
+    assert_eq!(meshes(&n).iter().map(|m| m.paint.is_some()).collect::<Vec<_>>(), [true, false]);
+    let past = solid(json!({"mapInvisible": true, "mapArt": corners_on(&[40])}));
+    let refused = crate::three_d_meshes_in(Some(&document()), &past).unwrap_err();
+    assert!(refused.contains("Invisible Geometry"), "{refused}");
+    let missing = json!([{"surface": 1, "symbol": "Gone"}]);
+    for plain in [json!({"surface": "wireframe"}), json!({"surface": "wireframe", "mapInvisible": true}), json!({"mapArt": missing})] {
+        assert_eq!(mapped_surfaces(&meshes(&solid(plain.clone()))), [None], "{plain}");
+    }
+}
+
+/// With Invisible Geometry, a surface whose art lies past it, or whose symbol paints nothing, is not
+/// written, and an object left with no surface is refused.
+#[test]
+fn invisible_geometry_refuses_maps_without_art_on_their_surface() {
+    let mut d = document();
+    let clear = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Clear".into(), art: Arc::new(clear) });
+    let exported = |id: &str, maps: Value| crate::three_d_meshes_in(Some(&d), &object(id, json!({"mapInvisible": true, "mapArt": maps})));
+    for id in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for map in [json!({"surface": 1, "symbol": "Mark", "x": 5000}), json!({"surface": 1, "symbol": "Clear"})] {
+            let refused = exported(id, json!([map])).unwrap_err();
+            assert!(refused.contains("Invisible Geometry"), "{id} {map}: {refused}");
+        }
+        assert_eq!(mapped_surfaces(&exported(id, json!([{"surface": 1, "symbol": "Mark"}])).unwrap()), [Some(1)], "{id}");
+    }
+    let maps = json!([{"surface": 1, "symbol": "Mark", "x": 5000}, {"surface": 2, "symbol": "Mark"}]);
+    assert_eq!(mapped_surfaces(&exported(CLASSIC_EXTRUDE, maps).unwrap()), [Some(2)]);
+}
+
+/// The opacity of the fill applies to a face and the art mapped onto it together.
+#[test]
+fn a_mapped_surface_takes_the_opacity_of_its_fill() {
+    let mut n = object(CLASSIC_EXTRUDE, json!({"mapArt": corners_on(&[1, 3])}));
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.opacity = 0.5;
+    }
+    let list = meshes(&n);
+    let opacities: Vec<_> = list.iter().filter_map(|m| m.graphics.as_ref().map(|g| (m.color[3], g.opacity, g.object))).collect();
+    assert_eq!(opacities, [(0.5, 1.0, 0.5); 2]);
+}
+
+/// Revolve (Classic) maps its one surface, its side; in a group that of the longest member, and
+/// Invisible Geometry leaves the other members out.
+#[test]
+fn a_revolved_side_exports_its_map() {
+    let line = |id: u64, x: f64, height: f64| {
+        let mut b = BezPath::new();
+        b.move_to((x, 0.0));
+        b.line_to((x, height));
+        let paint = Paint::solid(Color::rgb(0.5, 0.5, 0.5));
+        Arc::new(Node::path(NodeId(id), PathData::from_bezpath(&b), Appearance::basic(Paint::None, paint, 1.0)))
+    };
+    let revolved = |n: &Node, surface: usize, invisible: bool| {
+        let mut n = n.clone();
+        let view = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "surface": "none", "offset": 40, "mapInvisible": invisible,
+            "mapArt": corners_on(&[surface])});
+        n.appearance.effects.push(crate::new_effect(CLASSIC_REVOLVE, &view).unwrap());
+        n
+    };
+    let group = Node::group(NodeId(7), vec![line(9, 140.0, 30.0), line(8, 100.0, 100.0)]);
+    for n in [&*line(8, 100.0, 100.0), &group] {
+        let shown = meshes(&revolved(n, 1, false));
+        let on: Vec<_> = shown.iter().filter_map(|m| m.graphics.as_ref()).collect();
+        assert_eq!(on.len(), 1);
+        assert_eq!((on[0].face, on[0].unrolled, on[0].center), (PlanarFace::Front, true, Point::ZERO));
+        // The side of the 100 pt line, about its middle.
+        let across = on[0].art_bounds().unwrap();
+        assert!((across.y0 + 50.0).abs() < 1e-6 && (across.y1 - 50.0).abs() < 1e-6, "{across:?}");
+        let bare = meshes(&revolved(n, 1, true));
+        assert_eq!(mapped_surfaces(&bare), [Some(1)]);
+        assert_eq!(bare[0].color[3], 0.0);
+        // A map of another surface draws nothing.
+        let unmapped = mapped_surfaces(&meshes(&revolved(n, 2, false)));
+        assert_eq!((unmapped.is_empty(), unmapped.iter().flatten().count()), (false, 0));
+        assert!(crate::three_d_meshes_in(Some(&document()), &revolved(n, 2, true)).is_err());
+    }
+    assert!(meshes(&revolved(&group, 1, false)).len() > 1, "the other member's surface");
+}
+
 #[test]
 fn bad_maps_are_refused() {
     let d = document();
@@ -652,10 +815,10 @@ fn a_mapped_symbol_past_the_limits_of_a_graphics_art_is_refused() {
     assert!(e.contains("too complex"), "{e}");
 }
 
-#[test]
-fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
+/// [`document`] with symbols "Loop", a large circle, and "Loops", 400 of them: a few curves each,
+/// but many straight pieces once they are cut.
+fn looped() -> Document {
     let mut d = document();
-    // Large circles: a few curves each, but many straight pieces once they are cut.
     let loops = |name: &str, count: usize| {
         let mut b = BezPath::new();
         for k in 0..count {
@@ -668,6 +831,52 @@ fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
     };
     d.symbols.push(loops("Loop", 1));
     d.symbols.push(loops("Loops", 400));
+    d
+}
+
+/// Art past the limits of a wall or of Revolve's side leaves the exported solid without mapped art.
+/// A cap takes curves that a wall cuts into too many pieces.
+#[test]
+fn meshes_leave_out_mapped_art_past_its_limits() {
+    let mut d = looped();
+    // Over a third of the straight sides one 3D effect's graphics may draw.
+    let mut b = BezPath::new();
+    b.move_to((0.0, 0.0));
+    for i in 1..=MAX_ELEMENTS * 3 / 8 {
+        b.line_to((i as f64 * 0.001, (i % 2) as f64));
+    }
+    b.close_path();
+    // Triangles with fewer corners than the limit, and more path elements once their closes count.
+    let mut triangles = BezPath::new();
+    for i in 0..MAX_ELEMENTS / 5 + 1000 {
+        let x = i as f64 * 0.001;
+        triangles.move_to((x, 0.0));
+        triangles.line_to((x + 0.001, 0.0));
+        triangles.line_to((x, 1.0));
+        triangles.close_path();
+    }
+    for (name, b) in [("Third", b), ("Triangles", triangles)] {
+        let art = Node::path(NodeId(0), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let mapped = |id: &str, maps: Value| mapped_surfaces(&crate::three_d_meshes_in(Some(&d), &object(id, json!({"mapArt": maps}))).unwrap());
+    let thirds = |surfaces: &[usize]| surfaces.iter().map(|k| json!({"surface": k, "symbol": "Third"})).collect::<Value>();
+    // The caps have a limit apart from the walls', and a map past the object's surfaces counts in
+    // neither.
+    assert_eq!(mapped(CLASSIC_EXTRUDE, thirds(&[1, 2, 3, 4, 40])), [None, Some(1), Some(2), Some(3), Some(4)]);
+    assert_eq!(mapped(CLASSIC_EXTRUDE, thirds(&[3, 4, 5])), [None]);
+    let surfaces = |id: &str, surface: usize, symbol: &str| mapped(id, json!([{"surface": surface, "symbol": symbol}]));
+    for (id, surface) in [(CLASSIC_EXTRUDE, 3), (CLASSIC_REVOLVE, 1)] {
+        assert_eq!(surfaces(id, surface, "Loop").iter().flatten().count(), 1, "{id}");
+        assert_eq!(surfaces(id, surface, "Loops"), [None], "{id}");
+        assert_eq!(surfaces(id, surface, "Triangles"), [None], "{id}");
+    }
+    assert_eq!(surfaces(CLASSIC_EXTRUDE, 1, "Loops"), [None, Some(1)]);
+}
+
+#[test]
+fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
+    let d = looped();
     let check = |id: &str, surface: usize, symbol: &str| {
         let p = crate::merged_params(id, &json!({"mapArt": [{"surface": surface, "symbol": symbol}]}));
         validate_three_d_in(Some(&d), &object(id, json!({})), id, &p)

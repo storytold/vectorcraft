@@ -493,6 +493,119 @@ fn the_texture_of_an_extrudes_side_counts_against_the_pixels_of_one_export() {
     assert!(refused.unwrap_err().contains("textureSize"));
 }
 
+/// The object of [`mapped`] with Extrude & Bevel (Classic) 40 pt deep in place of its effect, seen
+/// straight on, with `params` over it.
+fn classic(format: &str, params: Value) -> (Session, u64) {
+    let (mut s, asset) = mapped(format);
+    let id = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    run(&mut s, "effect.remove", json!({"index": 0}));
+    let mut p = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "depth": 40.0});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    run(&mut s, "effect.apply", json!({"effect": "threeD.classicExtrude", "params": p}));
+    (s, asset)
+}
+
+/// Map Art on the front, the back and a wall is a picture on a mesh of each surface, in every format.
+#[test]
+fn export_3d_paints_map_art_on_the_surfaces_of_a_classic_solid_in_every_format() {
+    let maps = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 2, "symbol": "Mark", "x": 30}, {"surface": 3, "symbol": "Mark"}]});
+    for (format, names) in [
+        ("usda", vec!["Box.usda", "Box-texture-1.png", "Box-texture-2.png", "Box-texture-3.png"]),
+        ("usdz", vec!["Box.usdz"]),
+        ("gltf", vec!["Box.gltf"]),
+        ("obj", vec!["Box.obj", "Box.mtl", "Box-texture-1.png", "Box-texture-2.png", "Box-texture-3.png"]),
+    ] {
+        let (mut s, _) = classic(format, maps.clone());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), names, "{format}");
+        let text = String::from_utf8_lossy(&out[0].1);
+        match format {
+            "usda" => assert_eq!((text.matches("def Mesh").count(), text.matches("UsdUVTexture").count()), (4, 3)),
+            "usdz" => assert_eq!(out[0].1.windows(4).filter(|w| *w == b"\x89PNG").count(), 3),
+            "gltf" => {
+                let g: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!((g["images"].as_array().map(Vec::len), g["meshes"].as_array().map(Vec::len)), (Some(3), Some(4)));
+            }
+            _ => assert_eq!(String::from_utf8_lossy(&out[1].1).matches("map_Kd").count(), 3),
+        }
+    }
+    let (mut s, _) = classic("usda", maps);
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    let (front, back, wall) = (&out[1].1, &out[2].1, &out[3].1);
+    let at = |pt: f64| (pt * 1.28) as u32;
+    assert!(is_red(pixel(front, 64, 64)) && is_blue(pixel(front, 2, 2)), "{:?}", pixel(front, 64, 64));
+    // 30 pt to the right as seen from behind is to the left in the art's plane.
+    assert!(is_red(pixel(back, at(20.0), 64)) && is_blue(pixel(back, 64, 64)), "{:?}", pixel(back, at(20.0), 64));
+    // The wall is 100 pt along the outline and 40 pt deep.
+    assert_eq!(image::load_from_memory(wall).unwrap().to_rgba8().dimensions(), (128, 52));
+    assert!(is_red(pixel(wall, 64, at(20.0))) && is_blue(pixel(wall, 2, 2)), "{:?}", pixel(wall, 64, at(20.0)));
+}
+
+/// Invisible Geometry leaves the mapped surfaces alone, clear around their art; with no art on any
+/// surface there is nothing to export.
+#[test]
+fn invisible_geometry_exports_the_mapped_art_on_clear_faces() {
+    let maps = json!([{"surface": 1, "symbol": "Mark"}, {"surface": 3, "symbol": "Mark"}]);
+    let gradient = json!({"stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#0000ff"}]});
+    for fill in [json!({"color": "#0000ff"}), json!({"gradient": gradient})] {
+        let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": maps}));
+        run(&mut s, "paint.setFill", fill.clone());
+        let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+        assert_eq!(out.len(), 3, "{fill}");
+        for (picture, y) in [(&out[1].1, 64), (&out[2].1, 25)] {
+            assert!(is_red(pixel(picture, 64, y)), "{fill}: {:?}", pixel(picture, 64, y));
+            assert_eq!(pixel(picture, 2, 2)[3], 0, "{fill}");
+        }
+        let usda = String::from_utf8(out[0].1.clone()).unwrap();
+        assert_eq!((usda.matches("def Mesh").count(), usda.matches("opacity.connect").count()), (2, 2), "{fill}");
+    }
+    let (mut s, _) = classic("usda", json!({"mapInvisible": true, "mapArt": [{"surface": 40, "symbol": "Mark"}]}));
+    let e = s.execute("assets.export3D", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Invisible Geometry"), "{e}");
+}
+
+/// The transparent stops of a gradient apply to a face and the art mapped onto it together, as on
+/// the canvas.
+#[test]
+fn a_transparent_gradient_covers_the_map_art_on_its_face() {
+    let (mut s, _) = classic("usda", json!({"mapArt": [{"surface": 1, "symbol": "Mark"}, {"surface": 3, "symbol": "Mark"}]}));
+    let half = json!({"stops": [{"offset": 0, "color": "#0000ff", "opacity": 50}, {"offset": 1, "color": "#0000ff", "opacity": 50}]});
+    run(&mut s, "paint.setFill", json!({"gradient": half}));
+    let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
+    // The gradient's picture on the other surfaces comes first, then the front's and the wall's.
+    assert_eq!(out.len(), 4);
+    for (picture, y) in [(&out[2].1, 64), (&out[3].1, 25)] {
+        let (on, around) = (pixel(picture, 64, y), pixel(picture, 2, 2));
+        assert!(on[0] > 200 && on[2] < 50 && (120..=135).contains(&on[3]), "{on:?}");
+        assert!(around[2] > 200 && around[0] < 50 && (120..=135).contains(&around[3]), "{around:?}");
+    }
+}
+
+/// Walls of one size with the same map share one picture, whose pixels count against the limit of
+/// one export before it is drawn.
+#[test]
+fn equal_mapped_walls_share_a_picture_counted_before_it_is_drawn() {
+    let walls = json!([{"surface": 3, "symbol": "Mark"}, {"surface": 5, "symbol": "Mark"}, {"surface": 6, "symbol": "Mark", "x": 20}]);
+    let (s, asset) = classic("usda", json!({"mapArt": walls}));
+    let d = &s.doc().unwrap().doc;
+    let parts = meshes_of(&s, asset);
+    let make = |pixels: u64| {
+        let mut budget = TextureBudget { pixels, ..Default::default() };
+        let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default());
+        (made.map(|made| made.iter().map(|t| t.as_ref().map(|t| t.png.clone())).collect::<Vec<_>>()), budget.pixels)
+    };
+    let (made, pixels) = make(0);
+    let made = made.unwrap();
+    assert_eq!(made.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, true, true]);
+    assert_eq!(made[1], made[2]);
+    assert!(made[1] != made[3], "the third wall's art lies elsewhere");
+    assert_eq!(pixels, 2 * 128 * 52);
+    let max = crate::cmd::fileio::MAX_TEXTURE_PIXELS;
+    assert!(make(max - pixels).0.is_ok());
+    assert!(make(max - pixels + 1).0.unwrap_err().contains("textureSize"));
+}
+
 #[test]
 fn a_partial_revolve_keeps_its_cut_sides_plain_beside_its_textured_side() {
     let (mut s, asset) = revolved("usda", json!({"angle": 270.0}), 0.0);
