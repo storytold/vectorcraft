@@ -270,6 +270,12 @@ fn layout_arguments_that_cannot_be_met_are_refused() {
         ("OMIT, 1", "Error: XMPMeta.serialize: padding needs a packet wrapper".into()),
         ("PLAIN", "RangeError: XMPMeta.serialize: the value 0x80 is not available yet".into()),
         ("0x800", "RangeError: XMPMeta.serialize: the value 0x800 is not available yet".into()),
+        ("-1", "RangeError: XMPMeta.serialize: the value -1 is not available yet".into()),
+        ("NaN", "RangeError: XMPMeta.serialize: the value NaN is not available yet".into()),
+        ("''", "TypeError: XMPMeta.serialize: options is not a number".into()),
+        ("false", "TypeError: XMPMeta.serialize: options is not a number".into()),
+        ("'32'", "TypeError: XMPMeta.serialize: options is not a number".into()),
+        ("[]", "TypeError: XMPMeta.serialize: options is not a number".into()),
         ("0, -1", whole("padding", xmp::MAX_BYTES)),
         ("0, 1.5", whole("padding", xmp::MAX_BYTES)),
         ("0, NaN", whole("padding", xmp::MAX_BYTES)),
@@ -290,6 +296,7 @@ fn layout_arguments_that_cannot_be_met_are_refused() {
     for (args, want) in cases {
         assert_eq!(error(&format!("m.serialize({args})")), want, "{args}");
     }
+    assert_eq!(error("m.serializeToArray('32')"), "TypeError: XMPMeta.serializeToArray: options is not a number");
     assert_eq!(error("m.serializeToArray(0, '5')"), "TypeError: XMPMeta.serializeToArray: padding is not a number");
     holds("m.serialize(0, 0, new Array(65).join(' '), '\\n', 1000).length > 64000");
 }

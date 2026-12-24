@@ -1227,7 +1227,11 @@ fn spacing(i: &mut Interp, v: &Value, what: &str, name: &str) -> JsResult<Option
 
 /// The layout the arguments of `serialize` or `serializeToArray` ask for.
 fn layout_of(i: &mut Interp, args: &[Value], what: &str) -> JsResult<Layout> {
-    let options = flags(i, &arg(args, 0), what)?;
+    let options = arg(args, 0);
+    if !matches!(options, Value::Undefined | Value::Null | Value::Number(_)) {
+        return Err(i.type_error(&format!("{what}: options is not a number")));
+    }
+    let options = flags(i, &options, what)?;
     let known = SERIALIZE_OPTIONS.iter().fold(0, |all, (_, n)| all | n);
     only(i, options, known & !SERIALIZE_USE_PLAIN_XMP, what)?;
     for (a, b) in SERIALIZE_CONFLICTS {
