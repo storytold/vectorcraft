@@ -11177,8 +11177,9 @@ swatch of the document keeps the color it shows without the link. A character or
 patterns its characters are painted with and what their art uses. Either command adds the patterns the document lacks in
 the same undo step, and a pattern whose name the document gives another one gets a number. A reused style that gets back
 a pattern the document lost is a step too. A style an older version saved in a library names its patterns without their
-art, so neither command adds them. Adding the same style again from type painted with the patterns stores the art in the
-library's style. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
+art, so neither command adds them. Adding a style from type painted with the patterns stores the art in that library
+style when all its attributes are the same. With any other attributes, the type is added as a new style, which has the
+art. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
 panel's right-click menu runs it on every kind of item but a color. A right-click on a
@@ -22859,7 +22860,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   what is set on the character itself. A named paragraph style takes what it leaves out from the `charAttrs` of [Normal
   Paragraph Style], which new type gets too.
 - `paraStyle.apply` and a changed paragraph style give the characters the new values where they had what the
-  paragraph's old style gave them; character styles and attributes set on the characters stay. With `clearOverrides`,
+  paragraph's old style gave them; character styles and attributes set on the characters stay. An attribute set on the
+  characters to the value that their old style gives counts as the style's and takes the new value. With `clearOverrides`,
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
   styles.
