@@ -1440,6 +1440,10 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `docs/images/art-mesh.png` | VectorCraft contributors | Rendered by VectorCraft from `examples/feature-sheet.vectorcraft` (artboard 2) | MIT OR Apache-2.0 |  |
 | `docs/images/art-repeat.png` | VectorCraft contributors | Rendered by VectorCraft from `examples/feature-sheet.vectorcraft` (artboard 3) | MIT OR Apache-2.0 |  |
 | `docs/images/art-envelope.png` | VectorCraft contributors | Rendered by VectorCraft from `examples/feature-sheet.vectorcraft` (artboard 4) | MIT OR Apache-2.0 |  |
+| `examples/smart-connectors.vectorcraft` | VectorCraft contributors | Original diagrams built through the VectorCraft command API | MIT OR Apache-2.0 |  |
+| `docs/images/art-connector-routes.png` | VectorCraft contributors | Rendered by VectorCraft from `examples/smart-connectors.vectorcraft` (artboard 1) | MIT OR Apache-2.0 |  |
+| `docs/images/art-connector-diagram.png` | VectorCraft contributors | Rendered by VectorCraft from `examples/smart-connectors.vectorcraft` (artboard 2) | MIT OR Apache-2.0 |  |
+| `docs/images/shot-connector-handles.png` | VectorCraft contributors | Screenshot of VectorCraft itself, editing a copy of `examples/smart-connectors.vectorcraft` | MIT OR Apache-2.0 |  |
 | `examples/neon-drive.vectorcraft` | VectorCraft contributors | Original artwork built through the VectorCraft command API | MIT OR Apache-2.0 |  |
 | `examples/ribbons.vectorcraft` | VectorCraft contributors | Original artwork built through the VectorCraft command API | MIT OR Apache-2.0 |  |
 | `examples/feature-sheet.vectorcraft` | VectorCraft contributors | Original artwork built through the VectorCraft command API | MIT OR Apache-2.0 |  |

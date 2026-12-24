@@ -25646,6 +25646,8 @@ An Action replay checks the exact recorded opacity of edited objects and existin
 
 ### Smart Connectors
 
+The guide for people, with pictures, is [smart-connectors.md](smart-connectors.md).
+
 Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Over the outline of a
 path, a plus sign marks the place the connector will attach, anywhere along the outline; smaller plus signs mark
 the quarters of the segment under the pointer, which the pointer sticks to when it is close, and are left out when
@@ -25657,7 +25659,12 @@ the whole shape as an `auto` port: the connector uses the side that faces its ot
 either object moves.
 
 The Control bar, and the Properties panel's Smart Connector Tool section while the tool is active (where the routes are a row of icons), set Straight, Curved, Elbow or
-Rounded Elbow (`rounded`) routing, an optional arrowhead, Attach to Whole Shapes and Route Around Shapes. With
+Rounded Elbow (`rounded`) routing, an optional arrowhead, Attach to Whole Shapes and Route Around Shapes. The tool
+starts with a rounded elbow and an end arrowhead. A new connector follows the connector selected last, the one just
+drawn or the last of those selected with another tool: the tool's route and arrowhead options become that
+connector's, until one of them is set again, and the new connector takes its stroke (color, weight, dashes and
+arrowheads) and corner radius (`connector.create {like: id}`). It is still followed after it is deselected; with no
+such connector left, a new one has the tool's options and the current stroke. With
 Route Around Shapes on (the tool's default; `connector.create {around: true}`), an elbow or rounded elbow that would
 cross a shape is drawn with waypoints that take it around the two shapes it joins and the visible shapes in its way,
 and the preview shows that way while dragging. The way around is found once, when the connector is drawn: after that
@@ -25713,16 +25720,19 @@ A double click on a dot gives the connector the next route. Each end, waypoint a
 named entry in the accessibility tree. A waypoint of an elbow sets where one leg runs. Waypoints stay where they are when
 one attached object moves, and go along when both move alike or the connector is moved with them.
 
-A bound end follows its shape when it moves, scales, or rotates. Moving an end with
-Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
+A bound end follows its shape when it moves, scales, or rotates. Dragging an end's
+handle onto empty canvas, or with Alt, detaches that end; Direct Selection takes a connector whole, as the Selection
+tool does. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
 released artwork. The connector reroutes when a retained port moves.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `port` is
 `top`, `right`, `bottom`, `left`, `center`, `auto` or `{outline: {segment, t}}`, the place `t` (0 to 1) along a
-segment of the object's path, counting the segments of every subpath in order. `route` is `straight` (the
-default), `curved`, `elbow` or `rounded`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings
+segment of the object's path, counting the segments of every subpath in order. `route` is `straight`, `curved`,
+`elbow` or `rounded` (the default), and `arrow` defaults to `true`, as with the tool. With `like`, the id of a connector, the
+new one takes that connector's appearance and corner radius, and its route and end arrowhead where `route` and
+`arrow` are not given; `arrow: true` keeps the shape of its end arrowhead. `connector.get {id}` reports the bindings
 and current positions. `connector.set {id?, route?, start?, end?}` changes the routing of the given connector, or
 of every selected connector, and with `start` or `end` moves that end of one connector to a free point or a port.
 `radius` sets the corner radius of a rounded route (`null` for the default), and `waypoints` (`[[x, y], …]`, at
