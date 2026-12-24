@@ -11080,7 +11080,7 @@ they answer its file's name without the extension and `count: 0`.
 
 ## Libraries
 
-The Libraries panel's libraries hold graphics, colours, gradients, patterns and character and paragraph styles that any
+The Libraries panel's libraries hold graphics, colours, color themes, gradients, patterns and character and paragraph styles that any
 document can use.
 They are kept on this machine: each is a `.vclibrary` file (JSON) named after the library (`CON-.vclibrary` for a
 library named after a Windows device such as `CON`) in the `Libraries` folder next to the preferences
@@ -11111,7 +11111,7 @@ style is one undo step. With either command, a character style's color linked to
 swatch of the document keeps the color it shows without the link. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
-panel's right-click menu runs it on a graphic, gradient, pattern, character style or paragraph style. A right-click on a
+panel's right-click menu runs it on every kind of item but a color. A right-click on a
 character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
 Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
 
@@ -11132,6 +11132,27 @@ the pattern links to it. A pattern the document holds with its art linked to the
 reused only under the item's name, the pattern's name in the item, or a numbered copy of one. `library.get` lists them as
 `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
 
+A color theme is a color group of one to five colors ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
+`library.add {kind: "colorTheme", colorGroup, name?}` adds color group `colorGroup` of the document as one, named `name`,
+or after the group without it: Add to Library in the group's context menu and in the Swatches panel menu (with that group
+alone selected) runs it. The stored name can differ: it is cut to 256 characters, and a name that another theme of the
+library has gets a number (`Client 2`), so select the theme by the `name` that `library.add` returns. Each color keeps its swatch's name and its own color model, and a spot swatch or a tint of one keeps its ink and tint,
+as a spot color item does. A tint of Registration keeps its link, with `[Registration]` as its `spot`. A group with no
+color or with more than five is an error, and a theme with the same colors, inks and tints in the same order is reported
+as `existing`, whatever its swatches are named. `library.get` lists them as `colorThemes: [{name, colors}]`, each color
+as in `colors`.
+`library.addToSwatches {library?, item}` adds theme `item` to the document's swatches as a new color group, in one undo
+step: Add to Swatches in the theme's context menu in the Libraries panel, or a double click on it, runs it. It returns
+`{group, swatches, inks}`. A name the document's swatches and color groups have gets a number, and the colors keep their
+models in a CMYK document too. A process color, a global one included, comes in as a process swatch that is not global. A
+spot color comes in as the spot swatch of its ink. When the document has that ink in the
+same color (under its name, or under a numbered copy of it when something else has the name), the group gets a swatch
+linked to it at 100% (`Ink 100%`, or the swatch's own name in the theme), so the document keeps one swatch for the ink.
+A tint links to the ink's swatch, which is added outside the group and listed in `inks` when neither the document
+nor the theme has it. `library.use` refuses a color theme. Except for the one to five colors and the two menu
+commands, these are VectorCraft's own rules. A version of VectorCraft without color themes opens a
+library that holds some and shows its other items; when it changes and saves that library, the file loses the themes.
+
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
 name?, items?: [{kind, item}]}` makes one (a name another group has, ignoring case, gets a number) with those items
@@ -11141,16 +11162,17 @@ deletes one, its items staying in the library ungrouped; and `library.moveItem {
 of its kind), just before or after that item in the order its kind is listed and shown in. `library.moveGroup
 {library?, group, to}` moves a group to place `to` of the list (0: first; past the end: last). Dragging items and
 group headers in the panel runs these. An item is in one group at most; `library.get` lists the groups as `groups:
-[{name, items: [{kind: "color"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"graphic", item}]}]` (a graphic by its id), and each kind's
+[{name, items: [{kind: "color"|"colorTheme"|"gradient"|"pattern"|"charStyle"|"paraStyle"|"graphic", item}]}]` (a graphic by its id), and each kind's
 items in the order the panel shows them.
 
-`library.export {library?, path?}` writes a library (its colours, gradients, patterns, styles, graphics with their art
+`library.export {library?, path?}` writes a library (its colours, color themes, gradients, patterns, styles, graphics with their art
 and thumbnails, and its groups) as a `.vclibrary` file, the JSON the library folder keeps (without `path`: `{data}`, the file's text).
 `library.import {path? | data? | dataBase64?, name?}` adds the library of such a file as a new library and makes it
 the current one; a name another library has gets a number (`Brand (2)`). Imported files are checked: at most 10,000
 items of each kind and 1,000 groups, names clipped and made unique, thumbnails kept only when they are small PNGs,
 gradients with fewer than 2 or more than 1,024 stops dropped and the others' offsets, opacities and midpoints put in
-range, and groups naming items that aren't there dropped. Files written before groups load as they are. Using a
+range, color themes with no color or more than five dropped, and groups naming items that aren't there dropped. Files
+written before groups or color themes load as they are. Using a
 pattern whose data is damaged fails with an error and leaves the document as it was.
 
 ```json

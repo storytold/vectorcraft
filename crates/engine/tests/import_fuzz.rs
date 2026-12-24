@@ -1834,9 +1834,9 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// Libraries panel library file `data` imported, then each kind's first item used on the rich
-/// document, moved into its first group and next to its kind's last item, a colour and the
-/// selection added into that group next to the first ones, the group moved and deleted and the
-/// library exported (#926).
+/// document, moved into its first group and next to its kind's last item, two color themes added
+/// to the swatches, a colour and the selection added into that group next to the first ones, the
+/// group moved and deleted and the library exported (#926).
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
     survive_library(what, "library.import", data, |s, r| {
         let lib = r["id"].clone();
@@ -1845,6 +1845,7 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
         for (list, kind, key) in [
             ("graphics", "graphic", "id"),
             ("colors", "fillColor", "name"),
+            ("colorThemes", "colorTheme", "name"),
             ("gradients", "fillGradient", "name"),
             ("patterns", "fillPattern", "name"),
             ("charStyles", "charStyle", "name"),
@@ -1860,6 +1861,9 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
                     let _ = no_panic(s.execute("library.moveItem", &json!({"library": lib, "kind": kind, "item": item[key], side: last})));
                 }
             }
+        }
+        for theme in got["colorThemes"].as_array().into_iter().flatten().take(2) {
+            let _ = no_panic(s.execute("library.addToSwatches", &json!({"library": lib, "item": theme["name"]})));
         }
         // Added where the panel drops it: into the first group, next to the first colour and graphic.
         let group = &got["groups"][0]["name"];
@@ -1877,7 +1881,8 @@ fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 /// A Libraries panel library of the rich document's first object (a graphic) and its gradient, a
-/// colour, a pattern, its type's character and paragraph styles and a group, exported, made once.
+/// colour, a color theme with a tint of a spot ink, a pattern, its type's character and paragraph
+/// styles and a group, exported, made once.
 fn saved_library() -> String {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
@@ -1886,6 +1891,9 @@ fn saved_library() -> String {
         let first = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
         let g = s.execute("library.add", &json!({"kind": "graphic", "ids": [first]})).unwrap()["id"].clone();
         s.execute("library.add", &json!({"kind": "fillColor", "color": "#336699"})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Fuzz ink", "color": "#cc3300", "spot": true})).unwrap();
+        s.execute("swatch.newGroup", &json!({"name": "Theme", "colors": ["#336699", {"swatch": "Fuzz ink", "tint": 40}]})).unwrap();
+        s.execute("library.add", &json!({"kind": "colorTheme", "colorGroup": "Theme"})).unwrap();
         s.execute("library.add", &json!({"kind": "fillGradient", "ids": [first]})).unwrap();
         s.execute("select.set", &json!({"ids": [first]})).unwrap();
         s.execute("object.pattern.make", &json!({"name": "Tiles", "width": 200, "height": 150})).unwrap();
