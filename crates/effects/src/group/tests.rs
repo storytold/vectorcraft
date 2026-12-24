@@ -2899,6 +2899,28 @@ fn a_groups_own_fill_follows_a_clip_groups_clipping_path_not_its_hidden_art() {
     assert!(near(b, Rect::new(100.0, 100.0, 200.0, 200.0)), "the clipping path's region: {b:?}");
 }
 
+/// The shapes that a group's own fills paint are given once each, however many fills and strokes the
+/// group has, and not at all without a fill that paints.
+#[test]
+fn the_painted_shapes_of_a_group_come_once_for_all_of_its_fills() {
+    let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()));
+    let mut g = Node::group(NodeId(10), vec![square(1, 0.0), square(2, 20.0)]);
+    let stroke = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0));
+    g.appearance.items = vec![stroke];
+    assert!(crate::image_paint(None, &g).is_empty(), "only a stroke");
+    let fill = |red: f32| AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(red, 0.0, 0.0))));
+    g.appearance.items.extend([fill(0.2), fill(0.4)]);
+    let mut hidden = fill(0.6);
+    if let AppearanceItem::Fill(f) = &mut hidden {
+        f.visible = false;
+    }
+    g.appearance.items.push(hidden);
+    let painted = crate::image_paint(None, &g);
+    let lefts: Vec<f64> = painted.iter().map(|(bp, ..)| craft_geom::Shape::bounding_box(bp).x0).collect();
+    assert_eq!(lefts, [0.0, 20.0]);
+    assert!(painted.iter().all(|(_, _, item)| *item == fill(0.4)), "the topmost fill that shows");
+}
+
 #[test]
 fn type_path_review_frame_only_effect_preserves_baked_clip() {
     let mut t = TextObject::point(Point::ZERO, "H", CharStyle::default());

@@ -2527,6 +2527,13 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
         let mut d = above(faded.clone());
         own_fill(d.node_mut(layer).unwrap(), opacity);
         check(&format!("a layer's own fill at {opacity}"), &d, hides);
+        // Under a second fill that fades and a stroke, which paint the same shapes over it.
+        let mut group = Node::group(element, vec![Arc::new(faded.clone())]);
+        let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        group.appearance.insert_item(0, vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        own_fill(&mut group, 0.5);
+        own_fill(&mut group, opacity);
+        check(&format!("a group's own fill at {opacity} under others"), &above(group), hides);
         let mut art = Node::group(NodeId(0), vec![Arc::new(faded.clone())]);
         own_fill(&mut art, opacity);
         let placed = |art: &Node| {

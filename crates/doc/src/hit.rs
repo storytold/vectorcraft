@@ -224,8 +224,8 @@ fn shows_pixels(doc: &Document, n: &Node, im: &ImageObject) -> bool {
 
 /// The shapes that an image's own fills and strokes paint, or the fills and strokes of the art of a
 /// symbol instance whose own fill or stroke has a geometry effect, or the shapes of its members that
-/// the own fills and strokes of a group or layer paint, each with its fill rule and the
-/// fill or stroke that paints it (none for fills and strokes that paint nothing). Effects are evaluated
+/// the own fills of a group or layer paint, each once with the topmost of these fills. Each shape has
+/// its fill rule and the fill or stroke that paints it (none for fills and strokes that paint nothing). Effects are evaluated
 /// above this crate, so the engine registers one with [`set_image_paint`]. It looks up swatches and
 /// patterns in the document it is given.
 pub type ImagePaint = fn(Option<&Document>, &Node) -> Vec<(BezPath, FillRule, AppearanceItem)>;
@@ -287,13 +287,14 @@ pub fn set_instance_reshapes(f: InstanceReshapes) {
 type Painted = Vec<(BezPath, FillRule, AppearanceItem)>;
 
 /// The shapes that the image or symbol instance `n` paints with its geometry effects, or that the own
-/// fills and strokes of group or layer `n` paint ([`set_image_paint`]), none while nothing is
+/// fills of group or layer `n` paint ([`set_image_paint`]), none while nothing is
 /// registered. The shapes of a group or layer of `doc`, or of a symbol instance of
 /// `doc` with an effect on a fill or stroke, are kept on this thread ([`PAINT_KEPT`]) and measured
 /// again when `n`, a symbol of `doc` or its 9-slice guides or natural size, a pattern of `doc`,
 /// its swatches or color groups, or the
 /// [`LiveInputs`] have changed since, and on every call while `n` or the document's symbols or
-/// patterns hold a placed document or the symbols hold an image ([`symbols_hold_images`]).
+/// patterns hold a placed document, or the symbols ([`symbols_hold_images`]) or a live object in `n`
+/// ([`live_objects_hold_images`]) hold an image.
 pub(crate) fn image_paint(doc: Option<&Document>, n: &Node) -> Rc<Painted> {
     let Some(f) = IMAGE_PAINT.get() else { return Rc::default() };
     let keeps = match n.kind {
@@ -311,7 +312,7 @@ pub(crate) fn image_paint(doc: Option<&Document>, n: &Node) -> Rc<Painted> {
     #[cfg(test)]
     PAINT_EVALUATED.with(|c| c.set(c.get() + 1));
     let painted = Rc::new(f(doc, n));
-    if !symbols_hold_images(d) {
+    if !symbols_hold_images(d) && !live_objects_hold_images(n) {
         let size = painted.iter().fold(0usize, |s, (bp, _, _)| s.saturating_add(1 + bp.elements().len()));
         keep(&PAINTED, d, n, inputs, &painted, size, PAINT_KEPT);
     }
@@ -324,6 +325,19 @@ pub(crate) fn image_paint(doc: Option<&Document>, n: &Node) -> Rc<Painted> {
 fn symbols_hold_images(doc: &Document) -> bool {
     let mut image = false;
     doc.symbols.iter().for_each(|s| s.art.walk(&mut |c| image |= matches!(c.kind, NodeKind::Image(_))));
+    image
+}
+
+/// Does `n` hold a live object, such as a blend, an envelope or a repeat, with an image in it? The
+/// outline of an image in its art can follow the image's pixels, as [`symbols_hold_images`] says.
+/// An image outside a live object adds no shape to a group or layer.
+fn live_objects_hold_images(n: &Node) -> bool {
+    let mut image = false;
+    n.walk(&mut |live| {
+        if !image && crate::live::is_live(live) {
+            live.walk(&mut |c| image |= matches!(c.kind, NodeKind::Image(_)));
+        }
+    });
     image
 }
 
@@ -3172,13 +3186,15 @@ fn hit_children(
 /// With [`HitOptions::hides_below`], what a click at `p` hits of the own fills of `n`, a group or
 /// layer, which paint the shapes of its members whatever those members paint ([`image_paint`]).
 /// `None` for other objects, for a compound shape, whose area its fills paint ([`compound_area`]),
-/// for a Shaper group, and for a container that holds the object looked at ([`AroundHidden`]).
+/// for a Shaper group, and for a container that holds the object looked at ([`AroundHidden`]). All
+/// of the fills paint the same shapes, so one that hides what is below it ([`HitOptions::hits_fill`])
+/// does so in each of them.
 fn own_fill_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape() && n.extras().shaper.is_none();
-    if !opt.hides_below || opt.outline || !container || !opt.hits_fill(&n.appearance) || AroundHidden::holds(n.id) {
+    if !opt.hides_below || opt.outline || opt.path_only || !container || !opt.hits_fill(&n.appearance) || AroundHidden::holds(n.id) {
         return None;
     }
-    hit_painted(n, p, opt, symbols)
+    image_paint(Some(symbols.document()), n).iter().any(|(bp, rule, _)| fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
 }
 
 /// Can art with the id of group or layer `n`, its own fills or the area it draws its members as, hide

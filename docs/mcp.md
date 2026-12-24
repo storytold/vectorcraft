@@ -13542,7 +13542,9 @@ layer covers by the shapes of its members, whatever these paint, but no end in t
 path being drawn is in it. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
 than Normal, an object, a group or a layer with an opacity mask that is not disabled, and the frame of an image whose
-pixels are missing or, once it was drawn, turned out not to decode (an opaque fill of the image still covers). In a
+pixels are missing or, once it was drawn, turned out not to decode (an opaque fill of the image still covers). The masks
+that cut the pieces of an image warped by an envelope with `preserveShape` set to `transparency` do not count as
+opacity masks here: each piece covers by its outline. An opacity mask on the envelope itself does count. In a
 group with Knockout Group on, such an object or group still covers the ends of the paths below it in
 that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity
 mask. For those ends the blend modes of its fills and members do not count either; for an end inside that same group

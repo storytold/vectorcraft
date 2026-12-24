@@ -2321,6 +2321,34 @@ fn clicks_measure_a_symbol_instances_painted_shapes_once_until_it_changes() {
     assert!(measured() >= before + 5, "each click measures it: {}", measured() - before);
 }
 
+/// The shapes that a group's own fills paint are kept, unless a live object in the group holds an
+/// image, whose outline can follow pixels that change when the file is read again.
+#[test]
+fn a_groups_painted_shapes_are_kept_unless_a_live_object_in_it_holds_an_image() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(1000.0, 1000.0);
+    let image = {
+        let xf = craft_geom::Affine::IDENTITY;
+        let im = crate::ImageObject { key: "k".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im))))
+    };
+    let path = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art()));
+    let blend = |d: &mut Document, key: &Arc<Node>| {
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: vec![path.clone(), key.clone()], spec: Default::default() }))
+    };
+    let (of_paths, of_image) = (blend(&mut d, &path), blend(&mut d, &image));
+    let mut measured = |member: &Arc<Node>| {
+        let group = Node::group(d.alloc_id(), vec![member.clone()]);
+        let before = PAINT_EVALUATED.with(std::cell::Cell::get);
+        image_paint(Some(&d), &group);
+        image_paint(Some(&d), &group);
+        PAINT_EVALUATED.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(measured(&of_paths), 1);
+    assert_eq!(measured(&image), 1, "an image adds no shape to its group");
+    assert_eq!(measured(&of_image), 2, "a blend's art can follow the image's pixels");
+}
+
 /// A kept evaluation is the evaluation of the object only while the fonts and plug-ins
 /// ([`LiveInputs`]) are as they were.
 #[test]

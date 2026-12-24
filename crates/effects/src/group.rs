@@ -809,7 +809,7 @@ fn is_container(n: &Node) -> bool {
 }
 
 /// The top fill of `a` that paints: hidden fills and fills of no paint are skipped.
-fn top_painting_fill(a: &Appearance) -> Option<&AppearanceItem> {
+pub(crate) fn top_painting_fill(a: &Appearance) -> Option<&AppearanceItem> {
     a.items.iter().rev().find(|i| i.is_fill() && paints(i))
 }
 
