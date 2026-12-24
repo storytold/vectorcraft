@@ -555,9 +555,8 @@ fn malformed_docx_fails_cleanly() {
     zip64[end + 10..end + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
     let e = place(&mut s, "a.docx", &zip64).unwrap_err();
     assert!(e.contains("uses ZIP64 records"), "{e}");
-    // One paragraph more than placed type takes: a paragraph is written when the next one starts, so 100,002
-    // paragraphs write 100,001.
-    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_002)).as_bytes())])).unwrap_err();
+    // One paragraph more than placed type takes.
+    let e = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&"<w:p/>".repeat(100_001)).as_bytes())])).unwrap_err();
     assert!(e.contains("too much text or formatting"), "{e}");
     // Containers nested past the depth read are skipped, and a part nested deeper still is refused.
     let nested = |n: usize| {
