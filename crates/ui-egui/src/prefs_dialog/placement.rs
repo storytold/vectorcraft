@@ -123,6 +123,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Transform Panel",
                 &["constrainProportions", "singleCornerRadius", "transformPanelPatterns", "useRegistrationPointForSymbol", "showOnShapeCreation"],
             ),
+            section("Action Studio", &["actionStudioAutoRecord"]),
         ],
     },
     Page {
