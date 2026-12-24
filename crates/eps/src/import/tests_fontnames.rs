@@ -86,7 +86,7 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     };
     assert_eq!(shown(&format!("{} (ab\\001) show", copy("/Encoding Encoding 256 array copy dup 1 /gamma put dup 98 /b put def"))), ["αbγ"]);
 
-    assert_eq!(shown(&format!("{} (abgpS) show", copy("/FontName /Renamed def"))), ["αβγπΣ"]);
+    assert_eq!(shown(&format!("{} (abgp\\360S) show", copy("/FontName /Renamed def"))), ["αβγπΣ"]);
 
     // As a descendant of a composite font.
     let composite = format!(

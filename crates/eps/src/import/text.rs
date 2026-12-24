@@ -791,8 +791,8 @@ impl Interp<'_> {
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
         // Symbol and ITC Zapf Dingbats show nothing for the codes their encoding leaves out.
-        let own = &*glyph_name(&f, b'a') != ".notdef"
-            && f.get(&Key::name("FontName")).and_then(Obj::text).is_some_and(|font| super::symbol::has_encoding(&font));
+        let at_a = glyph_name(&f, b'a');
+        let own = named_char(b'a', &at_a).is_none() && super::symbol::char_named(&at_a).is_some();
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
