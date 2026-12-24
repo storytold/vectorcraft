@@ -753,9 +753,19 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
 /// Type `n` as a group of its painted frame or path and its characters
 /// ([`Node::separate_type_path`]), each to be prepared on its own. `None` also when a 3D effect of
 /// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
-/// characters together, and the Pathfinder effects of `n` combine its faces.
+/// characters together, and the Pathfinder effects of `n` combine its faces. When it builds none, the
+/// group leaves those Pathfinder effects out. Type with a 3D effect has its solid built here to find
+/// out, apart from the build that draws it.
 pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
-    if crate::three_d_bounds_art_in(Some(doc), n).is_some() { None } else { n.separate_type_path() }
+    if crate::three_d_bounds_art_in(Some(doc), n).is_some() {
+        return None;
+    }
+    let mut group = n.separate_type_path()?;
+    if group.extras().object_pieces {
+        group.appearance.effects.retain(Effect::goes_on_art);
+        group.extras_mut().object_pieces = false;
+    }
+    Some(group)
 }
 
 /// Settle the groups of an object's flat pieces in `art` and its opacity masks

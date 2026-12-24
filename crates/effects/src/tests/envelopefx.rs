@@ -296,6 +296,46 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
     assert_moved(&moved, &want, 0.0, "the tiles");
 }
 
+/// With a visible 3D effect before or after it, the Pathfinder effect of an object in an envelope
+/// stays on the group of its bent art and combines its faces, not its flat pieces: type and a symbol
+/// instance. A path with a pattern fill that Distort Appearance bends is bent as those faces, with a
+/// 3D effect on its fill too. The effect stays off that art when the 3D effect is hidden, which leaves
+/// flat pieces and tiles.
+#[test]
+fn a_pathfinder_effect_with_a_3d_effect_stays_on_the_art_of_an_object() {
+    let carrying = |art: &Node| {
+        let mut count = 0;
+        art.walk(&mut |n| count += usize::from(n.appearance.effects.iter().any(|e| e.visible && crate::is_pathfinder(&e.id))));
+        count
+    };
+    let (mut doc, instance) = with_instance();
+    let dot = shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0));
+    let dot = Node::path(NodeId(109), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut dots = PatternDef::new("Dots", vec![Arc::new(dot)]);
+    dots.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(dots);
+    let mut patterned = stroked();
+    patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
+    let (extrude, add) = (extrude(), fx("pathfinder.add", json!({})));
+    let hidden = Effect { visible: false, ..extrude.clone() };
+    for (order, effects, kept) in [
+        ("after it", [extrude.clone(), add.clone()], 1),
+        ("before it", [add.clone(), extrude.clone()], 1),
+        ("after a hidden one", [hidden, add.clone()], 0),
+    ] {
+        for (what, object) in [("type", two_run_type(102)), ("a symbol instance", instance.clone())] {
+            let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), EnvelopeOptions::default()));
+            assert_eq!((carrying(&art), combining(&art)), (kept, 0), "{what}, {order}");
+        }
+        let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&patterned, &effects), bending()));
+        assert_eq!((carrying(&art), combining(&art)), (kept, kept), "a path with a pattern fill, {order}");
+    }
+    let mut on_fill = with_effects(&patterned, &[add]);
+    on_fill.appearance.items[0].effects_mut().push(extrude);
+    let art = expand_live_deep(Some(&doc), &squeezed(on_fill, bending()));
+    assert_eq!((carrying(&art), combining(&art)), (1, 1), "the 3D effect on the pattern fill");
+}
+
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.
 #[test]
 fn a_pathfinder_effect_on_a_group_in_an_envelope_combines_its_members() {
@@ -391,8 +431,11 @@ fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
         crate::settle_object_pieces(&doc, &mut settled);
         assert_eq!(painted_faces(&doc, &settled), combined, "{what}");
 
-        // A second 3D effect after the one that is drawn leaves the faces combined.
+        // So does the Pathfinder effect listed before the 3D effect, and a second 3D effect after the
+        // one that is drawn leaves the faces combined.
         if !on_fill {
+            let before = extruded(&with_effects(&object, &[fx("pathfinder.add", json!({}))]), false);
+            assert_eq!(painted_faces(&doc, &drawn(before)), combined, "{what}, the Pathfinder effect first");
             let later = [fx("pathfinder.add", json!({})), fx("threeD.rotate", json!({}))];
             let twice = painted_faces(&doc, &drawn(with_effects(&extruded(&object, false), &later)));
             assert_eq!(twice, combined, "{what}, with a second 3D effect");
@@ -459,6 +502,14 @@ fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
     let mut hidden = extruded(&area, false);
     hidden.appearance.effects[0].visible = false;
     assert!(crate::separate_type_path(&doc, &hidden).is_some());
+
+    // Revolve builds nothing from as many points as Roughen gives the outlines: the frame and the
+    // characters stay flat, and no Pathfinder effect joins them.
+    let (roughen, revolve) = (fx("distort.roughen", json!({ "size": 1, "detail": 100 })), fx(crate::REVOLVE, json!({ "segments": 128 })));
+    let flat = with_effects(&area, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
+    let group = crate::separate_type_path(&doc, &flat).expect("no faces are built");
+    assert_eq!(group.appearance.effects, [roughen, revolve]);
+    assert!(!group.extras().object_pieces);
 
     for (what, on_fill) in [("on the type", false), ("on its fill", true)] {
         let without = extruded(&area, on_fill);

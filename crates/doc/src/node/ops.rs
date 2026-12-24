@@ -81,9 +81,8 @@ impl Node {
 
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
-    /// Pathfinder effect, which does nothing on flat type ([`crate::Effect::goes_on_art`]). Frame
-    /// effects enclose only the path. Type whose 3D effect builds faces is drawn from the frame and
-    /// the characters together, not as this group.
+    /// Pathfinder effect with no 3D faces to combine, which does nothing on type
+    /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -100,7 +99,8 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.appearance.effects_on_art(), ..Default::default() }.into();
+        group.appearance = Appearance::default().into();
+        group.take_effects_on_pieces(self);
         Some(group)
     }
 
@@ -113,9 +113,10 @@ impl Node {
     }
 
     /// The effects that a group of flat pieces of this object, which is no group or layer, carries:
-    /// type as its outlines, a symbol instance as its art. A visible 3D effect on the object itself
-    /// builds faces from the pieces, and the object's Pathfinder effects then combine those, so the
-    /// group carries all of its effects. Otherwise it carries the ones that go on its art
+    /// type as its outlines, a symbol instance as its art, pattern tiles or a type path's frame. A
+    /// visible 3D effect on the object itself builds faces from the pieces, and the object's
+    /// Pathfinder effects then combine those, listed before or after it, so the group carries all of
+    /// the object's effects. Otherwise it carries the ones that go on its art
     /// ([`Appearance::effects_on_art`]): with a 3D effect only on a fill or stroke, the group would
     /// combine the flat pieces before their faces are built.
     pub(crate) fn effects_on_pieces(&self) -> Vec<crate::Effect> {

@@ -1748,7 +1748,8 @@ fn review6_clip_frame_paint_splits_once() {
 }
 
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
-/// carry the type's effects but for its visible Pathfinder effects, which do nothing on flat type.
+/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
+/// 3D faces.
 #[test]
 fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -1768,14 +1769,22 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let background = n.clip_paint().background.unwrap();
     assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
 
-    // With a 3D effect on the type itself, the Pathfinder effect combines the faces of the frame;
-    // one on a fill of the type builds none from it.
+    // The faces of a visible 3D effect are combined by a Pathfinder effect after it or before it,
+    // and the groups are marked to leave their flat pieces apart until then.
     let extrude = effect("threeD.extrude", true);
-    n.appearance.effects = vec![extrude.clone(), add.clone()];
-    assert_eq!(n.clip_paint().background.unwrap().appearance.effects, [extrude.clone(), add.clone()]);
+    for faces in [[extrude.clone(), add.clone()], [add.clone(), extrude.clone()]] {
+        n.appearance.effects = faces.to_vec();
+        for group in [n.separate_type_path().unwrap(), n.clip_paint().background.unwrap()] {
+            assert_eq!(group.appearance.effects, faces);
+            assert!(group.awaits_faces());
+        }
+    }
+
+    // A 3D effect on a fill of the type builds no faces from the frame.
     n.appearance = Appearance::default_art().into();
     n.appearance.items[0].effects_mut().push(extrude);
     n.appearance.effects = vec![add];
+    assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
     assert!(matches!(n.clip_paint().background.unwrap().kind, NodeKind::Path { .. }), "the flat frame, in no group");
 }
 
