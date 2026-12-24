@@ -5914,8 +5914,9 @@ through `$`:
     the curve's own parameter in that segment, so 1.5 is halfway through the second segment's parameter range, and the
     number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
     end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
-    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. Type that starts
-    before an open path's start reads 0, and setting `startTValue` to 0 brings it to the path's start.
+    the start; setting `endTValue` on a closed path always gives it a bracket, which stays. On a closed path, an end less
+    than a billionth of the path's length past the start is at the start, and the type goes all the way round. Type that
+    starts before an open path's start reads 0, and setting `startTValue` to 0 brings it to the path's start.
   - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
     with `object.move`. Type in perspective gives the place it is drawn at.
   - `opticalAlignment` is Optical Margin Alignment (`type.opticalMarginAlignment`), set on every frame of the frame's
