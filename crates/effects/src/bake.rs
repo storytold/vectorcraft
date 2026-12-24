@@ -912,7 +912,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         if let Some(m) = clip_group_with_type_clip(d, n) {
             return Some(m);
         }
-        if let Some(m) = region_and_paint(n) {
+        if let Some(m) = region_and_paint(d, n) {
             return Some(bake_pieces(d, m));
         }
         let mut m = n.clone();
@@ -1011,10 +1011,84 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
 /// Clip group or clipping layer `n` whose clipping path draws art that is not part of the region it
 /// clips to ([`crate::clip::clip_draws_art`]), with a clipping path of that region alone and what
 /// the clipping path paints as art, its effects still live ([`crate::reshape::separate_clip`]).
-/// `None` for any other object.
-fn region_and_paint(n: &Node) -> Option<Node> {
+/// One that paints the copies of a Transform effect as separate objects ([`clip_paints_copies`]) is
+/// separated too ([`copies_beside_clip`]). `None` for any other object.
+fn region_and_paint(d: &Document, n: &Node) -> Option<Node> {
     let first = n.children().filter(|_| n.clips())?.first()?;
-    if crate::clip::clip_draws_art(first) { crate::reshape::separate_clip(n) } else { None }
+    if crate::clip::clip_draws_art(first) { crate::reshape::separate_clip(n) } else { copies_beside_clip(d, n) }
+}
+
+/// Clip group or clipping layer `n`, whose clipping path [`clip_paints_copies`], with a clipping
+/// path of the region it clips to and its fills and strokes beside it as art, their effects still
+/// live. The clipping path keeps the text wrap options. A group around the fills, or around the
+/// strokes when there are no fills, has its name and attributes, so they are written once for all
+/// the copies. `None` for any other object and when there is nothing to clip by.
+fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
+    let (first, rest) = n.children().filter(|_| n.clips())?.split_first()?;
+    if !clip_paints_copies(first) {
+        return None;
+    }
+    let mut clip = clip_region_path(first)?;
+    clip.name = None;
+    if let Some(wrap) = first.extras().wrap {
+        clip.extras_mut().wrap = Some(wrap);
+    }
+    let mut paint = first.clip_paint();
+    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
+    for part in [&mut paint.fill, &mut paint.stroke].into_iter().flatten() {
+        part.set_clipping_path(false);
+        part.name = None;
+        if part.extras().wrap.is_some() {
+            part.extras_mut().wrap = None;
+        }
+    }
+    let has_fill = paint.fill.is_some();
+    let fill = paint.fill.map(|p| Arc::new(identified(p, first.name.clone())));
+    let stroke = paint.stroke.map(|p| Arc::new(identified(p, first.name.clone().filter(|_| !has_fill))));
+    let members: Vec<_> = std::iter::once(Arc::new(clip)).chain(fill).chain(rest.iter().cloned()).collect();
+    let mut m = n.clone();
+    if stroke.is_none() {
+        *m.children_mut()? = members;
+        return Some(m);
+    }
+    // In a knockout group the canvas draws a clip group and its clipping path's strokes as one
+    // element, whose clipped members knock each other out.
+    if m.knockout == Knockout::Neutral && knocked_out_in(d, n) {
+        m.knockout = Knockout::On;
+    }
+    Some(crate::reshape::wrap_clip(n, m, members, None, stroke))
+}
+
+/// `part`, or when it has attributes or there is a `name`, a group of `part` that has them instead.
+fn identified(mut part: Node, name: Option<String>) -> Node {
+    if name.is_none() && part.extras().attrs.is_none() {
+        return part;
+    }
+    let attrs = part.extras_mut().attrs.take();
+    let mut group = Node::group(part.id, vec![Arc::new(part)]);
+    group.name = name;
+    group.extras_mut().attrs = attrs;
+    group
+}
+
+/// Do the groups and layers around `n` in `d`, or the page, make it an element of a knockout group?
+/// `false` for an object that is not in the layers of `d`.
+fn knocked_out_in(d: &Document, n: &Node) -> bool {
+    let Some(around) = d.ancestry(n.id) else { return false };
+    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.knocks_out(on))
+}
+
+/// Does the canvas draw the fills or strokes of `clip`, the clipping path of a clip group, through
+/// art of separate objects ([`crate::has_transform_art`]), such as the copies of a Transform effect
+/// that each fit a gradient? A path marked as a clipping path paints its copies as one path. `false`
+/// with Transform Patterns or Scale Strokes & Effects on ([`crate::has_transform_options`]).
+fn clip_paints_copies(clip: &Node) -> bool {
+    let unmarked = matches!(clip.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
+    if !unmarked || !crate::clip_has_effects(clip) || crate::has_transform_options(clip) {
+        return false;
+    }
+    let paint = clip.clip_paint();
+    [&paint.fill, &paint.stroke].into_iter().flatten().any(crate::has_transform_art)
 }
 
 /// `m`, art evaluated from an object, with its children baked and then given ids of their own (the
@@ -1024,7 +1098,7 @@ fn region_and_paint(n: &Node) -> Option<Node> {
 /// canvas clips by it ([`crate::clip::with_clip_effects_applied`]), and one that draws art outside
 /// its region is separated from that art ([`region_and_paint`]).
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
-    if let Some(separated) = region_and_paint(&m) {
+    if let Some(separated) = region_and_paint(d, &m) {
         m = separated;
     }
     let mut seen = std::collections::HashSet::from([m.id]);

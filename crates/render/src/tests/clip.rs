@@ -145,6 +145,90 @@ fn the_clipping_paths_geometry_effects_shape_the_clip() {
     assert_eq!(r.pixel(75, 50), BLACK, "where its effect moves it");
 }
 
+/// The canvas and the document an export writes, for a clip group whose clipping path has `look`
+/// and a Transform effect that adds one copy of `square` `across` pt to the right.
+fn copied_clip(square: Rect, across: f64, look: &Appearance, compound: bool, marked: bool) -> [(&'static str, Rendered); 2] {
+    let mut d = Document::new(100.0, 100.0);
+    let mut clip = Arc::unwrap_or_clone(path(&mut d, rect(square), FillRule::NonZero));
+    if compound {
+        clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(clip)], rule: FillRule::NonZero });
+    }
+    clip.set_clipping_path(marked);
+    clip.appearance = look.clone().into();
+    let params = serde_json::json!({"moveH": across, "copies": 1});
+    clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let art = path(&mut d, rect(square), FillRule::NonZero);
+    let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), art], clip: true });
+    canvas_and_export(d, g)
+}
+
+/// `n` in `d` as the canvas draws it and as the document that an export writes draws.
+fn canvas_and_export(mut d: Document, n: Node) -> [(&'static str, Rendered); 2] {
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let baked = vectorcraft_effects::bake_document(&d).unwrap();
+    [("canvas", &d), ("export", &baked)].map(|(what, d)| (what, Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions::default())))
+}
+
+#[test]
+fn a_clipping_paths_copies_each_fit_its_gradient_on_the_canvas_and_in_an_export() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let look = Appearance::basic(ramp, Paint::None, 0.0);
+    for (compound, marked) in [(true, false), (true, true), (false, false)] {
+        for (what, r) in copied_clip(Rect::new(10.0, 30.0, 30.0, 50.0), 40.0, &look, compound, marked) {
+            // The path is at x 10 to 30 and its copy at x 50 to 70.
+            for left in [10, 50] {
+                let ([r0, _, b0, a0], [r1, _, b1, a1]) = (r.pixel(left + 2, 40), r.pixel(left + 17, 40));
+                let at = format!("{what}, compound {compound}, marked {marked}, square at {left}");
+                assert_eq!([a0, a1], [255, 255], "{at}: painted");
+                assert!(r0 > b0, "{at}: red on the left, got red {r0} blue {b0}");
+                assert!(b1 > r1, "{at}: blue on the right, got red {r1} blue {b1}");
+            }
+            assert_eq!(r.pixel(40, 40), CLEAR, "{what}: between the copies");
+        }
+    }
+}
+
+#[test]
+fn a_clipping_paths_overlapping_copies_both_paint_a_see_through_stroke() {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+    look.stroke_mut().unwrap().opacity = 0.5;
+    for marked in [false, true] {
+        for (what, r) in copied_clip(Rect::new(30.0, 30.0, 50.0, 70.0), 20.0, &look, true, marked) {
+            // The path's right side and its copy's left side both run along x 50.
+            let (once, twice) = (r.pixel(30, 50)[3], r.pixel(50, 50)[3]);
+            assert!(once.abs_diff(128) <= 2, "{what}, marked {marked}: one stroke at half opacity, got {once}");
+            assert!(twice.abs_diff(191) <= 2, "{what}, marked {marked}: two strokes at half opacity, got {twice}");
+        }
+    }
+}
+
+/// In a knockout group a clip group is one element, so the copies of its clipping path's see-through
+/// stroke paint over the clipped art instead of erasing it.
+#[test]
+fn a_clipping_paths_copied_stroke_keeps_the_clipped_art_in_a_knockout_group() {
+    let mut d = Document::new(100.0, 100.0);
+    let square = Rect::new(30.0, 30.0, 50.0, 70.0);
+    let member = path(&mut d, rect(square), FillRule::NonZero);
+    let mut clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![member], rule: FillRule::NonZero });
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+    look.stroke_mut().unwrap().opacity = 0.5;
+    clip.appearance = look.into();
+    let params = serde_json::json!({"moveH": 20, "copies": 1});
+    clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let art = Node::path(d.alloc_id(), rect(square), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    let mut knockout = Node::group(d.alloc_id(), vec![Arc::new(g)]);
+    knockout.knockout = vectorcraft_doc::Knockout::On;
+    for (what, r) in canvas_and_export(d, knockout) {
+        // The left side of the stroke covers x 26 to 34, and the clipped art starts at x 30.
+        assert!(r.pixel(32, 50)[3] >= 253, "{what}: the clipped art under the stroke");
+        assert!(r.pixel(28, 50)[3].abs_diff(128) <= 2, "{what}: the stroke outside the art");
+    }
+}
+
 #[test]
 fn a_view_of_only_the_moved_clip_draws_the_clipped_art() {
     // The clipping path covers x 0 to 50 and its Transform effect moves it to x 50 to 100; the
