@@ -1077,6 +1077,16 @@ fn copies_past_the_budget_refuse_expanding_a_compound_that_carries_a_shadow() {
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(s.doc().unwrap().history.undo.len(), steps);
     }
+    // A brushed stroke that draws nothing leaves the shape editable, and its Transform effect still
+    // asks for every copy.
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(shape).unwrap();
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    let effects = n.appearance.effects.clone();
+    let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+    let group = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+    let [kept] = group.children().unwrap().as_slice() else { panic!("the group holds the shape alone") };
+    assert!(kept.is_compound_shape());
+    assert_eq!(kept.appearance.effects, effects);
 }
 
 /// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint, a

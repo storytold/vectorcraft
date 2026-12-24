@@ -8607,8 +8607,8 @@ already walks Image Trace. Short agent entry points:
   Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
   the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
   for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
-  without a paint and strokes without a width. The command is refused when an effect of the shape or of its
-  members cannot be applied in full, for example when the effects budget leaves room for fewer copies than the
+  without a paint and strokes without a width. When the copies are made, the command is refused if an effect of the
+  shape or of its members cannot be applied in full, for example when the effects budget leaves room for fewer copies than the
   Transform effect asks for or leaves out a later effect, or when a live-effect plug-in is missing: make fewer
   copies or turn that effect off first. When only the hidden paths take the effects past the budget, delete the
   hidden rows first.
@@ -8619,7 +8619,8 @@ already walks Image Trace. Short agent entry points:
   has Random on becomes the art it draws. The command is refused when that row's effects cannot be applied in full.
   When no brushed stroke draws brush art, for want of a paint, a width or painted art in its brush,
   no copies are made: a shape with a fill or a stroke without a brush, as above, stays editable. It keeps all its
-  effects when its copies carry a raster effect. Otherwise it keeps its geometry and Pathfinder effects, and the
+  effects when its copies carry a raster effect, so copies past the effects budget do not refuse the command there.
+  Otherwise it keeps its geometry and Pathfinder effects, and the
   others, such as Rasterize, go on the group that replaces it. A shape without either leaves an empty group. A shape too complex to evaluate is refused
   with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects

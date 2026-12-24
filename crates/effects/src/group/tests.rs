@@ -3652,7 +3652,8 @@ fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {
 }
 
 /// The copies of a group that each carry its shadow leave out the open paths too, when an effect
-/// listed after the copies closes them.
+/// listed after the copies closes them, also when a Transform effect between two that make copies has
+/// moved the art, which makes a compound path of a path with an open and a closed part.
 #[test]
 fn a_groups_fill_leaves_out_the_open_paths_closed_after_copies_that_carry_a_shadow() {
     let line = || craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
@@ -3662,10 +3663,15 @@ fn a_groups_fill_leaves_out_the_open_paths_closed_after_copies_that_carry_a_shad
     let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let copies = |v: f64| effect("distort.transform", serde_json::json!({"moveV": v, "copies": 1}));
     let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+    let moved = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
     let mut d = Document::new(100.0, 100.0);
     d.setup.dont_fill_open_paths = true;
     for (what, members) in [("two paths", vec![node(1, square), node(2, PathData::single(line()))]), ("one path of both", vec![node(1, mixed)])] {
-        for (before, squares) in [(vec![shadow(), copies(100.0)], 2), (vec![shadow(), copies(100.0), copies(400.0)], 4)] {
+        for (before, squares) in [
+            (vec![shadow(), copies(100.0)], 2),
+            (vec![shadow(), copies(100.0), copies(400.0)], 4),
+            (vec![shadow(), copies(100.0), moved(), copies(400.0)], 4),
+        ] {
             let mut g = Node::group(NodeId(10), members.clone());
             g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
             g.appearance.effects = before.iter().cloned().chain([offset_10()]).collect();

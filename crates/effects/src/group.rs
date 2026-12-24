@@ -1397,10 +1397,24 @@ fn settle_closed_parts(id: NodeId, art: &mut Node) {
         for i in &mut c.appearance.items {
             i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
         }
-        let NodeKind::Path { path, .. } = &mut c.kind else { return true };
-        path.subpaths.retain(|sp| sp.closed);
-        !path.subpaths.is_empty()
+        keep_closed_subpaths(c)
     });
+}
+
+/// Take the open subpaths out of `n`, a path or compound path: art with several subpaths is a
+/// compound path once an effect has reshaped it. Is anything left?
+fn keep_closed_subpaths(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Path { path, .. } => {
+            path.subpaths.retain(|sp| sp.closed);
+            !path.subpaths.is_empty()
+        }
+        NodeKind::Compound { children, .. } => {
+            children.retain_mut(|c| keep_closed_subpaths(Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        _ => true,
+    }
 }
 
 /// `n`, a group or layer whose own effects split at `t` ([`crate::reshape::copied_container_raster_at`]),
