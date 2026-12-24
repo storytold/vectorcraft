@@ -2317,12 +2317,16 @@ impl Session {
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
-        let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
-        // Alt pressed or released during a move drag turns it into a copy or back: name it for
-        // what it did in the end.
-        match (it.label.as_str(), copy) {
-            ("Move", true) => it.label = "Copy".into(),
-            ("Copy", false) if preview.0 == "object.transform" => it.label = "Move".into(),
+        let copy = preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
+        // Alt pressed or released during a move drag (of objects, of ruler guides or in perspective)
+        // turns it into a copy or back: name it for what it did in the end.
+        match (it.label.as_str(), preview.0.as_str(), copy) {
+            ("Move", "object.transform", true) => it.label = "Copy".into(),
+            ("Copy", "object.transform", false) => it.label = "Move".into(),
+            ("Move Guide", "guide.move", true) => it.label = "Copy Guide".into(),
+            ("Copy Guide", "guide.move", false) => it.label = "Move Guide".into(),
+            ("Move in Perspective", "perspective.move", true) => it.label = "Copy in Perspective".into(),
+            ("Copy in Perspective", "perspective.move", false) => it.label = "Move in Perspective".into(),
             _ => {}
         }
         // The same for a drag of a width point's center with the Width tool.
