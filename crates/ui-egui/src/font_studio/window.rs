@@ -1310,7 +1310,8 @@ mod tests {
             style.animation_time = 0.;
             style.scroll_animation = egui::style::ScrollAnimation::none();
         });
-        panel.exact_window(egui::vec2(1200., 700.)).frame();
+        // The window leaves more than half of its height to the settings, so the export row stays in place below them.
+        panel.exact_window(egui::vec2(1200., 1000.)).frame();
         panel.frame();
         panel.click("Check");
         panel.frame();
@@ -1345,6 +1346,8 @@ mod tests {
             panel.frame();
         }
         assert!(visible(&panel, report));
+        let last = panel.rect("Z  U+005A Go to glyph artboard");
+        assert!(last.top() > button.bottom(), "the report is longer than the settings' view, so the proof starts out of sight");
         panel.click("Spacing proof");
         panel.advance(1.);
         panel.frame();

@@ -5509,7 +5509,12 @@ mod tests {
             assert!((current_floor - floor).abs() < 0.5, "the body width floor stays stable");
         }
 
+        // The dialog keeps its height, so the wrapped rows can put the button below the view, which then scrolls to it.
         panel.focus("Reset metrics A");
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
         assert!(panel.focused("Reset metrics A"), "Reset metrics A receives focus");
         let ctx = panel.ctx();
         let reset = ctx.memory(|memory| memory.focused()).and_then(|id| ctx.read_response(id)).expect("Reset metrics A has a focused response");
@@ -6317,6 +6322,8 @@ mod tests {
     /// canvas behind it.
     #[test]
     fn the_canvas_tool_cursor_does_not_show_over_create_font() {
+        use craft::ui::contract::Role;
+
         use crate::tests::panel_harness::Panel;
 
         crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -6330,7 +6337,7 @@ mod tests {
         window.frame();
         open_tab(&mut window, "Spacing");
         let fit = window.rect("Fit margins to visible outlines");
-        let next = window.rect("Font metrics");
+        let next = window.rect_role("Font metrics", Role::BUTTON);
         // A canvas point outside the dialog, and the gap between two of the dialog's rows.
         let clear = canvas_point_beside_create_font(&window);
         let gap = egui::pos2(next.center().x, (fit.bottom() + next.top()) / 2.);
@@ -6433,11 +6440,16 @@ mod tests {
                 break;
             }
         }
-        panel.frame();
-        panel.frame();
+        // The scroll starts the frame after the focus moved, and the rows take their new place a frame after it ends.
+        for _ in 0..6 {
+            panel.advance(0.1);
+            panel.frame();
+        }
         assert!(panel.focused(reset), "Tab reaches {reset}");
         assert!(shown(&panel), "focused {reset} scrolls into the dialog");
-        assert!(focused_shows_whole(&panel), "no clip cuts off focused {reset}");
+        let control = panel.ctx().memory(|memory| memory.focused()).and_then(|id| panel.ctx().read_response(id));
+        let bounds = control.map(|control| (control.rect, control.interact_rect));
+        assert!(focused_shows_whole(&panel), "no clip cuts off focused {reset}, whose full and visible bounds are {bounds:?}");
     }
 
     /// Shift+Tab back into a long glyph metrics list focuses its last row, which the list and then the dialog's body
