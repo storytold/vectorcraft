@@ -291,15 +291,18 @@ pub(super) struct OpenType {
     parked: Vec<(TextLine, Vec<GlyphRun>)>,
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
-    /// How many of the import's objects are set aside for the paths of `glyphs`.
+    /// How many of the import's objects are set aside for the paths of `glyphs` and the open lines.
     objects: usize,
 }
 
 impl Builder<'_> {
     /// Take the open type aside, with none open in its place ([`Self::give_back_type`]). What is drawn
-    /// until then has only the objects that the paths of the glyphs kept leave.
+    /// until then has only the objects left by the paths of the glyphs kept and the lines of type
+    /// still open, each one object and one for each stroke held with it.
     pub(super) fn take_type(&mut self) -> OpenType {
-        let objects = self.glyphs.paths.min(self.objects_left);
+        let lines = self.parked.iter().map(|(line, _)| line).chain(&self.text);
+        let lines: usize = lines.map(|line| line.held.len().saturating_add(1)).sum();
+        let objects = self.glyphs.paths.saturating_add(lines).min(self.objects_left);
         self.objects_left -= objects;
         OpenType {
             objects,

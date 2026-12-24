@@ -8,7 +8,7 @@ use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 use crate::tests_import_fidelity::stream;
 use crate::*;
 
-const ON: &str = "/ExtGState << /Off << /OP false /op false /OPM 0 >> /On << /OP true /op true /OPM 1 >> /Stroke << /OP true /op false /OPM 1 >> /Both << /OP true /OPM 1 >> /Zero << /OP true >> >>";
+const ON: &str = "/ExtGState << /Off << /OP false /op false /OPM 0 >> /On << /OP true /op true /OPM 1 >> /Stroke << /OP true /op false /OPM 1 >> /Both << /OP true /OPM 1 >> /Zero << /OP true >> /Round << /LC 1 >> /Butt << /LC 0 >> >>";
 
 fn open(content: &str, resources: &str, extra: &[&str]) -> ImportReport {
     let page = PdfPage { resources: format!("{ON} {resources}"), ..PdfPage::new(400.0, 400.0, content) };
@@ -107,6 +107,56 @@ fn text_overprints_with_an_empty_operator_of_another_state_after_it() {
     let fills: Vec<_> = overprints(&r.document).iter().map(|o| o.0).collect();
     assert_eq!(fills, [Some(true)], "{:?}", r.warnings);
     assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+}
+
+/// A stroke of an empty path, or without round caps one of subpaths that stay at a point, draws
+/// nothing: the paths after it keep their own overprint.
+#[test]
+fn a_stroke_that_draws_nothing_leaves_the_overprint_of_the_paths_after_it() {
+    let nothing = [
+        "S",
+        "s",
+        "1 J S",
+        "200 200 l S",
+        "200 200 m h S",
+        "200 200 m s",
+        "2 J 200 200 m 200 200 l S",
+        "200 200 m 200 200 200 200 200 200 c 200 200 0 0 re S",
+        "/Round gs /Butt gs 200 200 m h S",
+        "q 1 J Q 200 200 m h S",
+        "200 200 0 0 re B",
+    ];
+    let drawn = [
+        "200 200 m 220 200 l S",
+        "200 200 m h 200 200 l 220 200 l S",
+        "200 200 m 220 200 l 200 200 m h S",
+        "200 200 m 200 200 200 220 200 200 c S",
+        "200 200 20 0 re S",
+        "1 J 200 200 m h S",
+        "/Round gs 200 200 m 200 200 l S",
+        "200 200 m S",
+        "200 200 20 20 re b",
+        // A `Q` with no `q` before it changes nothing.
+        "1 J Q 200 200 m h S",
+    ];
+    for stroke in nothing.into_iter().chain(drawn) {
+        let r = open(&format!("0 0 1 rg /On gs {stroke} 10 10 50 50 re f /Off gs 100 10 50 50 re f"), "", &[]);
+        let fills: Vec<_> = overprints(&r.document).iter().filter_map(|o| o.0).collect();
+        assert!(fills.ends_with(&[true, false]), "{stroke}: {fills:?} {:?}", r.warnings);
+        assert!(about_overprint(&r).is_empty(), "{stroke}: {:?}", r.warnings);
+    }
+    // A form starts without the path begun before it, and leaves its own to the page.
+    for (before, form, strokes) in [("200 200 m 220 200 l", "q Q", 0),("", "200 200 m 220 200 l", 1)] {
+        let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", form);
+        let r = open(
+            &format!("0 0 1 rg /On gs {before} /X0 Do S 10 10 50 50 re f /Off gs 100 10 50 50 re f"),
+            &format!("/XObject << /X0 {} 0 R >>", first_extra(1)),
+            &[&form],
+        );
+        assert_eq!(overprints(&r.document).iter().filter_map(|o| o.0).collect::<Vec<_>>(), [true, false], "{before}: {:?}", r.warnings);
+        assert_eq!(overprints(&r.document).iter().filter(|o| o.1.is_some()).count(), strokes, "{before}");
+        assert!(about_overprint(&r).is_empty(), "{before}: {:?}", r.warnings);
+    }
 }
 
 #[test]

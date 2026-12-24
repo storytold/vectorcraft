@@ -717,13 +717,15 @@ impl<'p> Builder<'p> {
                 continue;
             }
             // Each element takes a copy of the mask, whose objects count as the import's do, and so
-            // do those of the masks in its art.
-            let nested = mask.map_or(Some(0), |m| objects_of_masks_in(&m.art));
-            let copy = |nested: usize| mask.map_or(0, |m| m.art.count()).saturating_add(nested);
-            let Some(nested) = nested.filter(|n| copy(*n).saturating_mul(art.len()) <= self.objects_left) else {
+            // do those of the masks in its art ([`Self::reid`] takes them all off).
+            let room = mask.is_none_or(|m| {
+                objects_of_masks_in(&m.art)
+                    .is_some_and(|nested| m.art.count().saturating_add(nested).saturating_mul(art.len()) <= self.objects_left)
+            });
+            if !room {
                 out.push(n);
                 continue;
-            };
+            }
             for c in art {
                 let mut c = Node::clone(c);
                 c.opacity *= n.opacity;
@@ -732,7 +734,6 @@ impl<'p> Builder<'p> {
                 }
                 if let Some(m) = mask {
                     c.extras_mut().mask = Some(Box::new(self.fresh_mask(m.clone())));
-                    self.objects_left = self.objects_left.saturating_sub(nested);
                 }
                 out.push(Arc::new(c));
             }
