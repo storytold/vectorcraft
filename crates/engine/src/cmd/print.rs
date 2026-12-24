@@ -21,7 +21,9 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallba
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{FlattenOptions, has_transparent_tile_images, placed_art_shows_transparency, symbol_art_shows_transparency};
+use super::flatten::{
+    FlattenOptions, brush_art_shows_transparency, has_transparent_tile_images, placed_art_shows_transparency, symbol_art_shows_transparency,
+};
 use super::fonts::PrintedImage;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, u64_req};
 
@@ -961,7 +963,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         let transparent = tile_images
             || selected.layers.iter().any(|l| l.shows_transparency())
             || placed_art_shows_transparency(&selected, &FlattenOptions::default())
-            || symbol_art_shows_transparency(&selected, &FlattenOptions::default());
+            || symbol_art_shows_transparency(&selected, &FlattenOptions::default())
+            || brush_art_shows_transparency(&selected, &FlattenOptions::default());
         transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
     } else {
         None

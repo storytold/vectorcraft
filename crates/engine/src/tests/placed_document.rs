@@ -5593,6 +5593,159 @@ fn placed_detection_counts_the_brushes_that_a_repeat_paints() {
     }
 }
 
+/// Whether the warnings of an export or print reply say that transparency is flattened.
+fn warns_flattened(reply: &Value) -> bool {
+    reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("transparency is flattened"))))
+}
+
+/// See-through brush art of the document's own strokes, with no document placed in it, is
+/// flattened in files without transparency: a stroke on its own, in an envelope and in a symbol.
+#[test]
+fn see_through_brushes_of_the_document_flatten_in_files_without_transparency() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for holder in ["layer", "envelope", "symbol"] {
+        for pale in [true, false] {
+            let case = format!("{holder}, see-through {pale}");
+            let mut s = session();
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let mut n = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::line((100.0, 140.0).into(), (300.0, 160.0).into()));
+            if holder == "envelope" {
+                n = in_envelope(d, n);
+            } else if holder == "symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Brushed".into(), art: Arc::new(n), dynamic: false });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: Default::default() });
+            }
+            let id = n.id;
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            assert_eq!(cmd::flatten::brush_art_shows_transparency(d, &Default::default()), pale, "{case}");
+            let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+            assert_eq!(warns_flattened(&v), pale, "{case}: {:?}", v["warnings"]);
+            let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+            assert!(!page.layers.iter().any(|l| l.shows_transparency()), "{case}");
+            // Clear of the 1 pt line that the stroke draws without its brush.
+            let pixel = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixel(200, 140);
+            let expected = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+            assert!(near([pixel[0], pixel[1], pixel[2]], expected), "{case}: {pixel:?}");
+            let v = s.execute("document.exportEps", &json!({"previewFormat": "none", "thumbnails": false})).unwrap();
+            assert_eq!(warns_flattened(&v), pale, "{case}: {:?}", v["warnings"]);
+            let v = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
+            assert_eq!(warns_flattened(&v), pale, "{case}: {:?}", v["warnings"]);
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(id).unwrap().visible = false;
+            assert!(!cmd::flatten::brush_art_shows_transparency(d, &Default::default()), "{case}: a hidden object paints nothing");
+        }
+    }
+}
+
+/// A brush paints see-through art with bristles, or through a symbol or pattern that its art names.
+/// The short line holds one copy of the scatter brushes, the long line several.
+#[test]
+fn brush_detection_follows_bristles_symbols_and_patterns() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let kinds = [("calligraphic", 1.0), ("bristle", 0.5), ("symbol", 0.5), ("symbol", 1.0), ("pattern", 0.5), ("pattern", 1.0)];
+    for ((kind, opacity), length) in kinds.into_iter().flat_map(|k| [(k, 200.0), (k, 25.0)]) {
+        let case = format!("{kind}, opacity {opacity}, length {length}");
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = Node::path(d.alloc_id(), rect.clone(), look(RED));
+        art.opacity = opacity;
+        let scatter = |art| BrushKind::Scatter(Scatter { art, ..Default::default() });
+        let brush = match kind {
+            "calligraphic" => BrushKind::Calligraphic(Default::default()),
+            "bristle" => BrushKind::Bristle(Default::default()),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), art: Arc::new(art), dynamic: false });
+                scatter(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Default::default() }))
+            }
+            _ => {
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(art)]));
+                let paint = Paint::Pattern { pattern: "Dots".into(), xf: Default::default() };
+                scatter(Node::path(d.alloc_id(), rect.clone(), Appearance::basic(paint, Paint::None, 0.0)))
+            }
+        };
+        vectorcraft_brush::store(d, &[Brush { name: "Tip".into(), kind: brush }]);
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        appearance.stroke_mut().unwrap().brush = Some("Tip".into());
+        let stroke = Node::path(d.alloc_id(), shapes::line((100.0, 150.0).into(), (100.0 + length, 150.0).into()), appearance);
+        let id = stroke.id;
+        d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
+        assert_eq!(cmd::flatten::brush_art_shows_transparency(d, &Default::default()), opacity < 1.0, "{case}");
+        if kind == "symbol" {
+            let before = picture(&s);
+            let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(r["vector"].as_u64().unwrap() > 0, opacity < 1.0, "{case}: {r}");
+            let after = picture(&s);
+            // In the first copy, clear of the line itself.
+            for image in [&before, &after] {
+                let expected = if opacity < 1.0 { RED.map(|c| c.midpoint(255)) } else { RED };
+                assert!(near(picture_at(image, 120, 162), expected), "{case}: {:?}", picture_at(image, 120, 162));
+            }
+        }
+    }
+}
+
+/// A brushed stroke with no paint in a dynamic symbol's art paints nothing until an instance gives
+/// it a paint. Its see-through brush then counts.
+#[test]
+fn brush_detection_counts_strokes_that_a_symbol_override_paints() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (opacity, painted) in [(0.5, true), (0.5, false), (1.0, true)] {
+        let mut d = Document::new(400.0, 300.0);
+        let mut art = pale_brushed(&mut d, opacity, shapes::line((0.0, 0.0).into(), (200.0, 20.0).into()));
+        art.appearance.set_stroke(Paint::None);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Line".into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Default::default() });
+        if painted {
+            let paint = Some(Paint::solid(Color::BLACK));
+            instance.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: paint, ..Default::default() });
+        }
+        d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+        let shows = cmd::flatten::brush_art_shows_transparency(&d, &Default::default());
+        assert_eq!(shows, painted && opacity < 1.0, "opacity {opacity}, painted {painted}");
+    }
+}
+
+/// A pattern tile of the document whose only transparency is the brush art of a stroke in an
+/// envelope counts, in the check before an export and in the plan of the flattening.
+#[test]
+fn see_through_brushes_of_enveloped_tile_art_flatten_the_pattern() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for pale in [true, false] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let stroke = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::line((0.0, 20.0).into(), (100.0, 30.0).into()));
+        let mut tile = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(in_envelope(d, stroke))]);
+        tile.tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+        d.patterns.push(tile);
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        let shape = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let id = shape.id;
+        d.insert(Some(d.layers[0].id), 0, shape).unwrap();
+        assert_eq!(cmd::flatten::symbol_art_shows_transparency(d, &Default::default()), pale, "see-through {pale}");
+        let preview = s.execute("flattener.preview", &json!({"ids": [id.0], "highlight": "transparentObjects"})).unwrap();
+        assert_eq!(preview["counts"]["transparentObjects"].as_u64().unwrap() > 0, pale, "see-through {pale}: {preview}");
+        for (command, params) in [
+            ("document.exportPdf", json!({"compatibility": "1.3", "preserveEditing": false})),
+            ("document.exportEps", json!({"previewFormat": "none", "thumbnails": false})),
+            ("file.print", json!({"format": "postscript"})),
+        ] {
+            let v = s.execute(command, &params).unwrap();
+            assert_eq!(warns_flattened(&v), pale, "{command}, see-through {pale}: {:?}", v["warnings"]);
+        }
+        let before = picture(&s);
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "lineArtPpi": 72})).unwrap();
+        assert_eq!(r["rasterized"].as_u64().unwrap() > 0, pale, "see-through {pale}: {r}");
+        let after = picture(&s);
+        // Clear of the 1 pt line that the tile draws without the brush.
+        for image in [&before, &after] {
+            let expected = if pale { RED.map(|c| c.midpoint(255)) } else { RED };
+            assert!(near(picture_at(image, 250, 115), expected), "see-through {pale}: {:?}", picture_at(image, 250, 115));
+        }
+    }
+}
+
 /// In a document without placed documents, the see-through brush art in a pattern tile counts when
 /// the copies of a Repeater are filled with the pattern, but not when only its boundary is.
 #[test]
