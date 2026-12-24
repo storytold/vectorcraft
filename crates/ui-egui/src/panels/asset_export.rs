@@ -55,6 +55,7 @@ use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_preset_list};
 
+use crate::background::{self, Waits};
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{ExportForScreensDialog, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows};
 use crate::file_asks::{self, Owner};
@@ -125,9 +126,9 @@ type Look = Vec<usize>;
 /// A document (uid) at one revision.
 type Revision = (u64, u64);
 
-/// The key of an asset thumbnail: its objects' look, the size, a CMYK document, the color settings
-/// and the stroke trimming generation.
-type ThumbKey = (Look, u32, bool, u64, u64);
+/// The key of an asset thumbnail: its objects' look, the size, a CMYK document with Document Setup ›
+/// Don't Fill Open Paths, the color settings and the stroke trimming generation.
+type ThumbKey = (Look, u32, (bool, bool), u64, u64);
 
 /// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
 /// per size and look of its objects (an edited object is a new allocation, so its address is a free change
@@ -153,7 +154,8 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
         k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
     });
     let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
-    let key = (nodes, px, doc.color_mode == ColorMode::Cmyk, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
+    let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
+    let key = (nodes, px, drawn, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
         let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
@@ -357,18 +359,25 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
 
 /// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
 /// files there that either would replace are asked about at once, before the first is written.
-fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+pub(super) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
     if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
-        // The files of the exports and saves started before are there by then.
-        crate::background::wait_all(app);
         let asking = io::ReplaceAsk::new(app, "");
         let staged = io::export::stage_joint_assets(app, m.clone(), p.clone())?;
         staged.validate_destinations()?;
-        let files = staged.replaced(&asking);
-        if !files.is_empty() {
-            return staged.ask(app, asking, files);
+        let write = move |app: &mut VectorcraftApp, staged: io::export::JointAssets| {
+            let files = staged.replaced(&asking);
+            if files.is_empty() { staged.write(app, asking) } else { staged.ask(app, asking, files) }
+        };
+        // The files of the exports and saves started before are there by then.
+        if background::queues(app, Waits::All) {
+            let label = format!("Exporting {}", vectorcraft_engine::cmd::fileio::file_name(p["folder"].as_str().unwrap_or_default()));
+            let start = move |app: &mut VectorcraftApp| {
+                let staged = staged.after_waiting(app);
+                write(app, staged).map(|()| Value::Null)
+            };
+            return background::queue(app, Waits::All, background::Kind::Export, label, start).map(drop);
         }
-        return staged.write(app, asking);
+        return write(app, staged);
     }
     write_both(app, meshes, pictures, &[])
 }

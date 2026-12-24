@@ -33,7 +33,7 @@ fn a_centered_width_array_reads_as_uneven_with_its_profile() {
         (t(&["0", "1"]) + &w(&["1", "0.1"]), vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)]),
     ] {
         let style = width_style(&arrays);
-        assert!(style.plain && !style.simple && style.uneven, "{arrays:?}: {style:?}");
+        assert!(style.plain && !style.simple && !style.stacked && style.uneven && style.centered, "{arrays:?}: {style:?}");
         let [StyleItem::Stroke { width, profile, .. }] = style.items.as_slice() else { panic!("{:?}", style.items) };
         assert_eq!((*width, profile.as_ref().map(|p| p.points.clone())), (30.0, Some(points)), "{arrays:?}");
     }
@@ -54,7 +54,7 @@ fn a_uniform_or_unreadable_width_profile_stays_a_live_stroke() {
         t(&["nan", "nan"]) + &w(&["0", "1"]),
     ] {
         let style = width_style(&arrays);
-        assert!(style.plain && style.simple, "{arrays:?}: {style:?}");
+        assert!(style.plain && style.simple && !style.centered, "{arrays:?}: {style:?}");
         let [StyleItem::Stroke { width, profile, .. }] = style.items.as_slice() else { panic!("{arrays:?}: {:?}", style.items) };
         assert_eq!((*width, profile), (30.0, &None), "{arrays:?}");
     }
@@ -784,6 +784,7 @@ fn outline_object_and_outline_stroke_are_read_with_no_settings() {
     assert!(st.plain && st.simple, "{st:?}");
     assert_eq!(ids(&st.effects), ["path.outlineObject", "path.outlineStroke"]);
     // No `width`: the stroke gives it.
+    // test-lint: allow all-unguarded the ids of the two effects are asserted above
     assert!(st.effects.iter().all(|e| e.params == json!({})), "{:?}", st.effects);
     // On a fill and on a stroke: Outline Object before the item's own style, Outline Stroke after it.
     let (before, after) = (std::slice::from_ref(&outline), std::slice::from_ref(&outline_stroke));

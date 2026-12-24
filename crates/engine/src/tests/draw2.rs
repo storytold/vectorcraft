@@ -3150,6 +3150,7 @@ fn a_higher_smoothness_leaves_a_smoother_path() {
     };
     let offs: Vec<f64> = [0.0, 25.0, 50.0, 75.0, 100.0].iter().map(|&x| smoothed_jagged_line(json!(x)).1).collect();
     assert!(offs[0] < original, "even 0% refits within Fidelity: {offs:?}, {original} before");
+    assert_eq!(offs.len(), 5);
     assert!(offs.windows(2).all(|w| w[1] < w[0]), "each step up smooths more: {offs:?}");
     assert_eq!(smoothed_jagged_line(json!(null)).0, smoothed_jagged_line(json!(50)).0, "left out is 50%");
 }
@@ -4236,7 +4237,7 @@ fn smoothing_keeps_no_small_jag_as_a_corner() {
     smooth_pass(&mut s, &smooth_drag_along(200.5, 90.0, 310.0));
     let p = path(&s, id);
     let sp = &p.subpaths[0];
-    assert!(sp.anchors.len() < 50, "the jags are smoothed: {} anchors", sp.anchors.len());
+    assert!((2..50).contains(&sp.anchors.len()), "the jags are smoothed: {} anchors", sp.anchors.len());
     let most = smooth_anchor_turns(sp).into_iter().fold(0.0, f64::max);
     assert!(most <= 57.5, "a jag is kept, turning {most}°");
 }
@@ -4425,6 +4426,7 @@ fn smooth_drags_again_and_again_along_part_of_an_ellipse_add_no_anchors_or_corne
         smooth_pass(&mut s, &drag);
         let p = path(&s, id);
         let turns = smooth_anchor_turns(&p.subpaths[0]);
+        assert_eq!(turns.len(), p.anchor_count(), "pass {pass}");
         assert!(turns.iter().all(|t| *t < 1.0), "pass {pass} leaves a corner: {turns:?}");
         assert_eq!(p.anchor_count(), *first.get_or_insert(p.anchor_count()), "pass {pass}");
     }
@@ -4686,6 +4688,7 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let most = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 500, "columnSkew": -500}))));
     let beyond = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}))));
     assert_eq!(most, beyond);
+    assert_eq!(most.len(), 6, "{most:?}");
     assert!(most.iter().all(|v| *v > 0.0 && *v < 100.0), "{most:?}");
 }
 

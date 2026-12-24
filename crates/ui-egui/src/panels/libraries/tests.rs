@@ -973,6 +973,7 @@ fn a_shrunk_thumbnail_keeps_its_color_beside_clear_pixels() {
     assert_eq!(small.dimensions(), (16, 1));
     let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
     for p in small.pixels() {
+        // test-lint: allow all-unguarded a pixel always has three color channels
         assert!(p[3] > 0 && [200, 30, 30].iter().zip(p.0).all(|(&want, c)| m(c, p[3]).abs_diff(m(want, p[3])) <= 1), "{p:?}");
     }
 }

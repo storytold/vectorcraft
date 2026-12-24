@@ -64,17 +64,22 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    keep_permissions, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked,
-    write_new_with,
+    OverwriteError, keep_permissions, overwrite_cut_short, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked,
+    write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
     BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INFINITE_CANVAS_SINCE, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION,
-    PREVIEW_MAX, VERSION, is_compressed, json_part, sniff,
+    PREVIEW_MAX, is_compressed, json_part, sniff,
 };
 use stream::Out;
+
+/// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
+/// for live hearts, arrows and gears, which this document model does not hold: such a file is
+/// refused with [`FormatError::TooNew`].
+pub const VERSION: u32 = INFINITE_CANVAS_SINCE;
 
 /// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
@@ -171,6 +176,11 @@ impl From<craft_vectorcraft_format::Error> for FormatError {
             e => FormatError::NotVectorcraft(e.to_string()),
         }
     }
+}
+
+/// An error for a file of a version after [`VERSION`].
+fn check_version(version: u32) -> Result<(), FormatError> {
+    if version > VERSION { Err(FormatError::TooNew(version)) } else { Ok(()) }
 }
 
 /// Is data of this MIME type compressed already (no use compressing it again)?
@@ -639,6 +649,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         }
         Err(e) => return Err(read_error(e)),
     };
+    check_version(f.version)?;
     let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
@@ -1141,6 +1152,7 @@ fn last_preview_member(json: &[u8]) -> Result<Option<&serde_json::value::RawValu
     let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
     de.end().map_err(invalid)?;
     craft_vectorcraft_format::check(&format, version)?;
+    check_version(version)?;
     Ok(preview)
 }
 
@@ -2181,6 +2193,7 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
         let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
         assert!(load(&array(5)).is_ok());
+        assert!(matches!(load(&array(7)), Err(FormatError::TooNew(7))));
         let infinite_array = array(6);
         v["version"] = 6.into();
         let infinite = serde_json::to_vec(&v).unwrap();

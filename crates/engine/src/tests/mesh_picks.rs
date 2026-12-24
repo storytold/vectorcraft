@@ -270,8 +270,8 @@ fn a_batch_that_renumbers_the_points_keeps_the_mesh_drag_first() {
     }
 }
 
-/// A second press during a drag picks a point of another mesh while the preview still names the
-/// first one. A command that adds a row to the first mesh ends the drag, so its preview moves no
+/// A second press during a Mesh tool drag picks a point of another mesh while the preview still
+/// names the first one. A command that adds a row to the first mesh ends the drag, so its preview moves no
 /// point of the renumbered mesh.
 #[test]
 fn a_command_that_renumbers_the_previewed_mesh_ends_the_drag_after_a_press_on_another_mesh() {
@@ -281,7 +281,7 @@ fn a_command_that_renumbers_the_previewed_mesh_ends_the_drag_after_a_press_on_an
     s.execute("object.mesh.create", &json!({"ids": [other], "rows": 1, "cols": 1})).unwrap();
     s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
     let v = ViewInfo::default();
-    s.select_tool("directSelection", v).unwrap();
+    s.select_tool("mesh", v).unwrap();
     for (kind, x, y) in [(PointerKind::Down, 35.0, 35.0), (PointerKind::Drag, 45.0, 37.0), (PointerKind::Down, 200.0, 200.0)] {
         s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
     }

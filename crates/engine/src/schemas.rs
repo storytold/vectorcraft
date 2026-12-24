@@ -110,6 +110,7 @@ mod tests {
         let last = SCHEMA_HASHES.last().copied();
         assert_eq!(last.map(|(level, _)| level), Some(API_VERSION), "the last row of SCHEMA_HASHES is not API_VERSION's");
         assert_eq!(last.map(|(_, hash)| hash), Some(schema_hash()), "the schemas changed: {:#x}", schema_hash());
+        // test-lint: allow all-unguarded the last row is asserted above, and one row alone is in order
         assert!(SCHEMA_HASHES.windows(2).all(|w| w[0].0 < w[1].0), "the API levels go up");
     }
 
@@ -191,6 +192,7 @@ mod tests {
         assert_eq!(s.doc().unwrap().history.undo.len(), steps);
         // A frontend that replays through its own path sets the flag, and gets the same rule.
         let outer = s.set_replaying(true);
+        // test-lint: allow unlisted-param a saved step can still hold the retired `fitArt`
         s.execute("view.saved.new", &json!({"name": "C", "center": [1, 2], "zoom": 2, "fitArt": true})).unwrap();
         s.set_replaying(outer);
     }

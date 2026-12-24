@@ -981,14 +981,12 @@ fn spot_gradient_doc_of(gradient: Gradient) -> Document {
     d
 }
 
-/// The solid fill colors of the objects of `d`, down through groups.
-fn fill_colors(d: &Document) -> Vec<Color> {
-    fn walk(n: &Node, out: &mut Vec<Color>) {
+/// The fills of the objects of `d`, down through groups.
+fn fill_paints(d: &Document) -> Vec<Paint> {
+    fn walk(n: &Node, out: &mut Vec<Paint>) {
         for i in &n.appearance.items {
-            if let AppearanceItem::Fill(f) = i
-                && let Some(c) = f.paint.color()
-            {
-                out.push(c);
+            if let AppearanceItem::Fill(f) = i {
+                out.push(f.paint.clone());
             }
         }
         for c in n.children().into_iter().flatten() {
@@ -1000,6 +998,31 @@ fn fill_colors(d: &Document) -> Vec<Color> {
         walk(l, &mut out);
     }
     out
+}
+
+/// The solid fill colors of the objects of `d`, down through groups.
+fn fill_colors(d: &Document) -> Vec<Color> {
+    fill_paints(d).iter().filter_map(Paint::color).collect()
+}
+
+/// The solid fill color `d` shows at `p`: that of the topmost object there, down through groups.
+fn color_at(d: &Document, p: Point) -> Option<Color> {
+    fn walk(n: &Node, p: Point, shown: &mut Option<Color>) {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && kurbo::Shape::contains(&path.to_bezpath(), p)
+        {
+            let mut fills = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { f.paint.color() } else { None });
+            *shown = fills.next_back().or(*shown);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, p, shown);
+        }
+    }
+    let mut shown = None;
+    for l in &d.layers {
+        walk(l, p, &mut shown);
+    }
+    shown
 }
 
 /// Whether one of `colors` is CMYK `want`, to within rounding.
@@ -1252,6 +1275,225 @@ fn spot_inks_named_like_process_inks_are_not_device_n_colorants() {
     }
 }
 
+const AZURE: Color = Color::Rgb { r: 0.2, g: 0.6, b: 0.9 };
+const ROSE: Color = Color::Rgb { r: 0.9, g: 0.3, b: 0.4 };
+
+fn spot_swatch(name: &str, color: Color) -> Swatch {
+    Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true }
+}
+
+/// A document with spot swatch `name` of `color`, a rectangle filled with `tint` of it, and one
+/// filled with the same color without a link to the swatch.
+fn spot_and_plain_doc(name: &str, color: Color, tint: f32) -> Document {
+    let mut d = doc_with(|d| {
+        let mut rect = |y: f64, fill: Paint| path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), fill, Paint::None, 0.0);
+        let plain = color.tinted(tint);
+        vec![rect(20.0, Paint::Solid { color: plain, swatch: Some(name.into()), tint }), rect(100.0, Paint::solid(plain))]
+    });
+    d.swatches.retain(|s| s.name != name);
+    d.swatches.push(spot_swatch(name, color));
+    d
+}
+
+/// Whether `color` is RGB `want`, to within rounding.
+fn is_rgb(color: Color, want: [f32; 3]) -> bool {
+    matches!(color, Color::Rgb { r, g, b } if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3))
+}
+
+#[test]
+fn a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_fill_in_an_rgb_document() {
+    for level in [Level::Two, Level::Three] {
+        for tint in [1.0, 0.4] {
+            let d = spot_and_plain_doc("Azure Ink", AZURE, tint);
+            let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            assert!(ps.contains("/VCsp0 [/Separation (Azure Ink) cvn /DeviceRGB {"), "{ps}");
+            assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Azure Ink)"), "still an ink of its own");
+            let colors = fill_colors(&import(&out.bytes).unwrap().document);
+            let [spot, plain] = colors[..] else { panic!("two fills: {colors:?}") };
+            let Color::Rgb { r, g, b } = plain else { panic!("the plain fill is RGB: {plain:?}") };
+            assert!(is_rgb(spot, [r, g, b]), "{level:?} at {tint}: {spot:?}, plain {plain:?}");
+        }
+    }
+    // Plain Lab fills are written in RGB here, so a Lab ink has their color too.
+    let d = spot_and_plain_doc("Lab Ink", Color::Lab { l: 55.0, a: 30.0, b: -20.0 }, 1.0);
+    let colors = fill_colors(&import(&export(&d, &opts(&d), None, None).unwrap().bytes).unwrap().document);
+    let [spot, Color::Rgb { r, g, b }] = colors[..] else { panic!("two fills, the plain one RGB: {colors:?}") };
+    assert!(is_rgb(spot, [r, g, b]), "{colors:?}");
+}
+
+#[test]
+fn a_spot_ink_whose_plain_fill_is_not_rgb_keeps_its_cmyk_alternate() {
+    let cmyk = |d: &Document, o: EpsOptions, why: &str| {
+        let ps = text(&export(d, &o, None, None).unwrap());
+        assert!(ps.contains(") cvn /DeviceCMYK {dup ") && !ps.contains(") cvn /DeviceRGB"), "{why}: {ps}");
+    };
+    let azure = spot_and_plain_doc("Azure Ink", AZURE, 1.0);
+    cmyk(&azure, EpsOptions { cmyk: true, ..opts(&azure) }, "RGB colors written as CMYK");
+    let mut d = azure;
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    cmyk(&d, opts(&d), "a CMYK document");
+    let d = spot_and_plain_doc("Cyan", AZURE, 1.0);
+    cmyk(&d, opts(&d), "an ink that prints on a process plate");
+    let d = spot_and_plain_doc("Gold Ink", GOLD, 1.0);
+    cmyk(&d, opts(&d), "an ink defined in CMYK");
+    let mut d = spot_and_plain_doc("Lab Ink", Color::Lab { l: 55.0, a: 30.0, b: -20.0 }, 1.0);
+    d.spot_use_lab = false;
+    cmyk(&d, opts(&d), "a Lab ink that uses its CMYK values");
+}
+
+#[test]
+fn a_device_n_space_has_an_rgb_alternate_only_when_every_ink_has_one() {
+    let doc = |stops: Vec<GradientStop>| {
+        let mut d = spot_gradient_doc(stops);
+        d.swatches.extend([spot_swatch("Azure Ink", AZURE), spot_swatch("Rose Ink", ROSE)]);
+        d
+    };
+    let azure = || spot_stop(0.0, "Azure Ink", AZURE, 1.0);
+    let d = doc(vec![azure(), spot_stop(1.0, "Rose Ink", ROSE, 1.0)]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Azure Ink) cvn (Rose Ink) cvn ] /DeviceRGB {2 array astore"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    // Read back as bands: each ink's own color at its end, and halfway the light that half of one
+    // ink and half of the other leave.
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let bands = import(&out.bytes).unwrap().document;
+    // The rectangle runs from 20 to 180 across.
+    for (x, want) in [(20.5, [0.2, 0.6, 0.9]), (100.0, [0.6 * 0.95, 0.8 * 0.65, 0.95 * 0.7]), (179.5, [0.9, 0.3, 0.4])] {
+        let color = color_at(&bands, Point::new(x, 70.0));
+        let near = matches!(color, Some(Color::Rgb { r, g, b }) if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2));
+        assert!(near, "at {x}: {color:?}, not {want:?}");
+    }
+
+    // With a process ink, or a spot ink defined in CMYK, the inks share a CMYK alternate.
+    for (last, colorants) in [
+        (GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.6, 0.0)), "/Yellow (Azure Ink) cvn "),
+        (spot_stop(1.0, "Gold Ink", GOLD, 1.0), "(Azure Ink) cvn (Gold Ink) cvn "),
+    ] {
+        let d = doc(vec![azure(), last]);
+        let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [{colorants}] /DeviceCMYK {{2 array astore")), "{ps}");
+        checked_page(&ps);
+    }
+}
+
+/// The tint transform of two spot inks with an RGB alternate multiplies the light each leaves, so
+/// the colors between two stops are not the mix of the stops' colors. The reader keeps them.
+#[test]
+fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between_the_stops() {
+    let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
+    let read = |gradient: Gradient| {
+        let mut d = spot_gradient_doc_of(gradient);
+        d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/DeviceN [") && checked_page(&ps).contains("shfill"), "{ps}");
+        let mut gradients: Vec<Gradient> = fill_paints(&import(&out.bytes).unwrap().document)
+            .into_iter()
+            .filter_map(|p| if let Paint::Gradient(g) = p { Some(g.gradient) } else { None })
+            .collect();
+        assert_eq!(gradients.len(), 1, "{gradients:?}");
+        gradients.remove(0)
+    };
+    let near = |g: &Gradient, t: f32, want: [f32; 3]| {
+        let (color, _) = g.sample(t);
+        assert!(is_rgb(color, want), "{:?} at {t}: {color:?}, not {want:?}", g.kind);
+    };
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        // Halfway, half of each ink leaves 0.5 × 0.5, 0.5 × 0.65 and 0.65 × 0.5 of the light.
+        let g = read(Gradient::new(kind, vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]));
+        near(&g, 0.0, [0.0, 0.0, 0.3]);
+        near(&g, 0.5, [0.25, 0.325, 0.325]);
+        near(&g, 1.0, [0.0, 0.3, 0.0]);
+    }
+    // A stretch in one ink stays two stops, the hard change after it stays hard, and a short
+    // stretch keeps its colors away from its middle too.
+    let stops = vec![
+        spot_stop(0.0, "Navy Ink", navy, 1.0),
+        spot_stop(0.5, "Navy Ink", navy, 0.5),
+        spot_stop(0.5, "Navy Ink", navy, 1.0),
+        spot_stop(0.5625, "Moss Ink", moss, 1.0),
+    ];
+    let g = read(Gradient::new(GradientKind::Linear, stops));
+    let offsets: Vec<f32> = g.stops.iter().map(|s| s.offset).collect();
+    assert!(offsets.starts_with(&[0.0, 0.5, 0.5]) && offsets[3] > 0.5, "{offsets:?}");
+    assert!(is_rgb(g.stops[1].color, [0.5, 0.5, 0.65]) && is_rgb(g.stops[2].color, [0.0, 0.0, 0.3]), "{:?}", g.stops);
+    // A quarter of the way, 0.75 of Navy Ink and 0.25 of Moss Ink.
+    near(&g, 0.515625, [0.25 * 0.75, 0.25 * 0.825, 0.475 * 0.75]);
+    // With CMYK alternates the inks add up, so the colors are the mix of the stops' colors.
+    let g = read(Gradient::new(GradientKind::Linear, vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 0.5)]));
+    assert_eq!(g.stops.len(), 2, "{:?}", g.stops);
+}
+
+/// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
+/// space. All along it both show what the document shows in RGB, the inks printed over each other,
+/// and the even mix of the inks' amounts in CMYK.
+#[test]
+fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
+    let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
+    let channels = |c: Color| match c {
+        Color::Rgb { r, g, b } => vec![r, g, b],
+        Color::Cmyk { c, m, y, k } => vec![c, m, y, k],
+        _ => vec![],
+    };
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-2);
+    // Points of the rectangle near the start, halfway and near the end, and between them.
+    let across = |xs: [f64; 5]| xs.map(|x| Point::new(x, 70.0));
+    let around = [0.01, 0.25, 0.5, 0.75, 0.99].map(|t: f64| Point::new(100.0, 70.0) + 30.0 * Vec2::from_angle(t * std::f64::consts::TAU));
+    for (kind, points) in [
+        (GradientKind::Linear, across([21.0, 60.0, 100.0, 140.0, 179.0])),
+        (GradientKind::Radial, across([101.0, 120.0, 140.0, 160.0, 179.0])),
+        (GradientKind::Conic, around),
+    ] {
+        for level in [Level::Two, Level::Three] {
+            let bands = |stops: Vec<GradientStop>| {
+                let mut d = spot_gradient_doc_of(Gradient::new(kind, stops));
+                d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
+                let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+                assert_eq!(text(&out).contains("/DeviceN ["), level == Level::Three, "{kind:?} at {level:?}");
+                (import(&out.bytes).unwrap().document, d)
+            };
+            let (read, d) = bands(vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]);
+            let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
+            let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+            assert!(is_rgb(shown.sample(0.5).0, [0.25, 0.325, 0.325]), "the document's middle: {shown:?}");
+            let geom = g.resolve(Rect::new(20.0, 20.0, 180.0, 120.0));
+            let offsets = points.map(|p| geom.param_at(kind, p) as f32);
+            assert!(near(&offsets, &[0.01, 0.25, 0.5, 0.75, 0.99]), "{kind:?}: {offsets:?}");
+            let holds = |read: &Document, want: &dyn Fn(f32) -> Vec<f32>| {
+                for (p, t) in points.iter().zip(offsets) {
+                    let color = color_at(read, *p).map(channels).unwrap_or_default();
+                    assert!(near(&color, &want(t)), "{kind:?} at {level:?}, {t}: {color:?}, not {:?}", want(t));
+                }
+            };
+            holds(&read, &|t| channels(shown.sample(t).0));
+
+            let (read, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+            holds(&read, &|t| channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect());
+        }
+    }
+}
+
+#[test]
+fn an_image_colorized_with_a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_one() {
+    let image = |paint: Paint, level: Level| {
+        let mut d = colorized_doc(vec![0, 255, 128], Some(paint));
+        d.swatches.push(spot_swatch("Azure Ink", AZURE));
+        let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+        let [pixels] = <[Vec<u8>; 1]>::try_from(imported_images(&out.bytes)).unwrap();
+        pixels
+    };
+    for level in [Level::Two, Level::Three] {
+        let spot = image(Paint::Solid { color: AZURE, swatch: Some("Azure Ink".into()), tint: 1.0 }, level);
+        let plain = image(Paint::solid(AZURE), level);
+        assert_eq!(spot.len(), plain.len());
+        // A clear pixel's color shows nowhere.
+        for (s, p) in spot.chunks(4).zip(plain.chunks(4)).filter(|(s, p)| s[3] > 0 || p[3] > 0) {
+            assert!(s.iter().zip(p).all(|(a, b)| a.abs_diff(*b) <= 2), "{level:?}: {spot:?}, plain {plain:?}");
+        }
+    }
+}
+
 #[test]
 fn a_device_n_space_has_at_most_32_colorants() {
     for (inks, device_n) in [(32, true), (33, false)] {
@@ -1456,15 +1698,18 @@ fn freeform_gradients_keep_the_inks_of_cmyk_points_and_mix_in_the_points_model()
     let (cyan, black) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
     let (page, mid, _) = freeform_mid(cyan, black, 1.0, 4);
     assert!(page.contains("/DeviceCMYK setcolorspace"), "{page}");
+    // test-lint: allow all-unguarded freeform_mid gives the 4 inks asked for
     assert!(mid.iter().zip([128, 0, 0, 128]).all(|(g, w): (&u8, i32)| (i32::from(*g) - w).abs() <= 6), "{mid:?}");
     // A partly transparent point lays down that share of each ink.
     let (_, mid, warnings) = freeform_mid(cyan, black, 0.5, 4);
+    // test-lint: allow all-unguarded freeform_mid gives the 4 inks asked for
     assert!(mid.iter().zip([64, 0, 0, 64]).all(|(g, w): (&u8, i32)| (i32::from(*g) - w).abs() <= 6), "{mid:?}");
     assert!(warnings.iter().any(|w| w.contains("partly transparent")), "{warnings:?}");
     // Lab points go out as RGB, mixed first in Lab.
     let (page, mid, _) = freeform_mid(Color::lab(90.0, -60.0, 40.0), Color::lab(30.0, 60.0, -40.0), 1.0, 3);
     assert!(page.contains("/DeviceRGB setcolorspace"), "{page}");
     let want = Color::lab(60.0, 0.0, 0.0).to_rgba8(1.0);
+    // test-lint: allow all-unguarded freeform_mid gives the 3 channels asked for
     assert!(mid.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 6), "{mid:?} vs {want:?}");
 }
 
@@ -2773,6 +3018,8 @@ fn run_length_and_ascii85_round_trip() {
         rl.push(128);
         assert_eq!(unpack(&rl), data);
         let a85 = ps::ascii85(&data);
+        // No data still writes the end marker.
+        assert!(!a85.is_empty());
         assert!(a85.lines().all(|l| !l.starts_with('%') && l.len() <= 80), "{a85}");
         assert_eq!(ps::ascii85_decode(&a85).unwrap(), data);
     }
@@ -2845,6 +3092,7 @@ fn the_native_document_and_thumbnail_come_back() {
         checked_page(&ps);
         assert!(ps.find("%VectorCraft_BeginData: thumbnail").unwrap() < ps.find("%%BeginProlog").unwrap());
         assert!(ps.find("%VectorCraft_BeginData: native").unwrap() > ps.find("%%Trailer").unwrap());
+        // test-lint: allow all-unguarded the sections found above are lines of ps
         assert!(ps.lines().all(|l| l.len() <= 255));
     }
     let plain = export(&d, &opts(&d), None, None).unwrap();
@@ -2976,6 +3224,33 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
     }
 }
 
+/// Type left of the artboard whose character stroke's miter spike reaches onto it is written,
+/// alone and in a group and a symbol. Without the stroke, the type is left out.
+#[test]
+fn type_whose_miter_spike_reaches_the_region_is_written() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { red.clone() } else { Paint::None };
+        let style = vectorcraft_doc::CharStyle { fill: red.clone(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let n = match what {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let page = page_of(&d, &opts(&d));
+        assert_eq!(page.contains("1 0 0 rg"), mitered, "{what}: {page}");
+    }
+}
+
 #[test]
 fn symbol_art_effects_are_written_where_they_draw() {
     // The symbol's square at (10, 40), which a Transform effect moves 100 pt right, is drawn from
@@ -2989,7 +3264,7 @@ fn symbol_art_effects_are_written_where_they_draw() {
     });
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
     let page = page_of(&d, &opts(&d));
-    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).filter_map(|l| l.split_whitespace().next()?.parse().ok()).collect();
+    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).map(|l| l.split_whitespace().next().unwrap().parse().unwrap()).collect();
     assert!(!starts.is_empty() && starts.iter().all(|x| (110.0..=120.0).contains(x)), "{starts:?}\n{page}");
 }
 

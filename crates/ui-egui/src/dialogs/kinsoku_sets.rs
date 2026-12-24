@@ -2,7 +2,8 @@
 //! Kinsoku Shori sets, the one picked in Kinsoku Set shown with its four categories: Cannot Start Line,
 //! Cannot End Line, Hanging Punctuation and Inseparable Characters. New adds a set based on Hard,
 //! Soft, None or a set of the dialog, Delete takes the one picked out, and Add puts the character
-//! of a Unicode code point into a category. Nothing changes in the document until OK,
+//! of a Unicode code point into a category. In the open list of Kinsoku Set, the menu of a set
+//! renames or deletes it. Nothing changes in the document until OK,
 //! which runs `type.kinsokuSets.set` with every set as one undo step; Cancel leaves them as they were.
 //!
 //! Fields for automation: `sets` (the sets as `type.kinsokuSets.set` takes them, each with the name it
@@ -26,17 +27,20 @@ use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::presets::{
-    NameCheck, NamedPresetEvent, NamedPresetRow, PickerField, PresetError, PresetPicker, PresetRow, PresetSource, PresetState,
+    NameCheck, NamedPresetEvent, NamedPresetOutput, NamedPresetRow, PickerField, PresetError, PresetEvent, PresetPicker, PresetRow, PresetSource,
+    PresetState, PresetWords,
 };
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::TextField;
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Kinsoku, KinsokuSet};
 
+use super::composite_fonts::name_refusal;
 use crate::VectorcraftApp;
+use crate::preset_keys::PresetKeys;
 
 /// The command OK runs, the menu item's, and the key of the dialog on the host.
 pub const COMMAND: &str = vectorcraft_engine::cmd::kinsokusets::SET;
@@ -79,7 +83,9 @@ pub(crate) struct KinsokuDialog {
     base: String,
     code: String,
     into: String,
-    picker: PresetState<String>,
+    picker: PresetState<u64>,
+    /// The keys of the sets the Kinsoku Set row lists.
+    keys: PresetKeys,
     held: HeldAnswer<Request>,
     /// Why the last action or the last OK was refused, until a value changes.
     problem: Option<String>,
@@ -198,6 +204,7 @@ impl KinsokuDialog {
             code: String::new(),
             into: "cannotStart".into(),
             picker: PresetState::default(),
+            keys: PresetKeys::default(),
             held: HeldAnswer::new(),
             problem: None,
         };
@@ -259,12 +266,6 @@ impl KinsokuDialog {
         self.load();
     }
 
-    fn pick_named(&mut self, name: &str) {
-        if let Some(i) = self.list().iter().position(|s| name_of(s) == name) {
-            self.pick(i);
-        }
-    }
-
     /// Adds a set named `name` based on the choice in Based On, and picks it.
     pub(crate) fn create(&mut self, name: &str) -> Result<(), String> {
         self.commit();
@@ -283,28 +284,46 @@ impl KinsokuDialog {
         Ok(())
     }
 
-    /// Renames the set `from` to `to`; Based On follows the set it names.
-    pub(crate) fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    /// Renames set `i` to `to`, and its key stays; Based On follows the set it names.
+    fn rename(&mut self, i: usize, to: &str) -> Result<(), String> {
         let mut list = self.require_list()?;
-        let set = list.iter_mut().find(|s| name_of(s) == from).ok_or("no such Kinsoku set")?;
-        set.insert("name".into(), json!(to));
-        if self.base == from {
+        self.list_keys();
+        let set = list.get_mut(i).ok_or("no such Kinsoku set")?;
+        if self.base == name_of(set) {
             self.base = to.to_owned();
         }
+        set.insert("name".into(), json!(to));
         self.sets = json!(list);
+        self.keys.renamed_at(i, to);
         Ok(())
     }
 
-    /// Takes the set `name` out; a Based On naming it falls back to Hard.
-    pub(crate) fn delete(&mut self, name: &str) -> Result<(), String> {
+    /// Brings the keys of the sets in line with the sets.
+    fn list_keys(&mut self) {
+        let list: Vec<_> = listed_sets(&self.sets).collect();
+        self.keys.list(list.iter().map(|s| name_of(s)));
+    }
+
+    /// The index of the set `key` of the Kinsoku Set row, refused once the set is gone: the name prompt can still name a
+    /// set that the open list has deleted.
+    fn set_at(&mut self, key: u64) -> Result<usize, String> {
+        self.list_keys();
+        self.keys.position(key).ok_or_else(|| "no such Kinsoku set".into())
+    }
+
+    /// Takes set `i` out with its key; a Based On naming it falls back to Hard.
+    fn delete(&mut self, i: usize) -> Result<(), String> {
         self.commit();
         let mut list = self.require_list()?;
-        let i = list.iter().position(|s| name_of(s) == name).ok_or("no such Kinsoku set")?;
+        self.list_keys();
         let picked = self.index(list.len());
-        list.remove(i);
-        if self.base == name {
+        if i >= list.len() {
+            return Err("no such Kinsoku set".into());
+        }
+        if self.base == name_of(&list.remove(i)) {
             self.base = "hard".into();
         }
+        self.keys.removed_at(i);
         self.selected = if i < picked { picked - 1 } else { picked };
         self.sets = json!(list);
         self.load();
@@ -326,17 +345,33 @@ impl KinsokuDialog {
         Ok(())
     }
 
-    fn apply(&mut self, events: Vec<NamedPresetEvent<String>>) {
-        for event in events {
+    /// Renames set `i` to `to`, a name typed in the open list, which checks none itself.
+    fn rename_listed(&mut self, i: usize, to: &str, words: &PresetWords) -> Result<(), String> {
+        let others: Vec<_> = listed_sets(&self.sets).enumerate().filter(|(at, _)| *at != i).map(|(_, s)| s).collect();
+        match name_problem(&others, to) {
+            Some(error) => Err(name_refusal(&error, words)),
+            None => self.rename(i, to),
+        }
+    }
+
+    /// Applies what the Kinsoku Set row reported, then Rename and Delete on a row of its open list.
+    fn apply(&mut self, row: NamedPresetOutput<u64>, words: &PresetWords) {
+        for event in row.events {
             let done = match event {
-                NamedPresetEvent::Apply(name) => {
-                    self.pick_named(&name);
-                    Ok(())
-                }
+                NamedPresetEvent::Apply(key) => self.set_at(key).map(|i| self.pick(i)),
                 NamedPresetEvent::Create { name, .. } => self.create(&name),
-                NamedPresetEvent::Rename { key, text, .. } => self.rename(&key, &text),
-                NamedPresetEvent::Delete(key) => self.delete(&key),
+                NamedPresetEvent::Rename { key, text, .. } => self.set_at(key).and_then(|i| self.rename(i, &text)),
+                NamedPresetEvent::Delete(key) => self.set_at(key).and_then(|i| self.delete(i)),
                 _ => Ok(()),
+            };
+            self.edited();
+            self.problem = done.err();
+        }
+        for event in row.picker {
+            let done = match event {
+                PresetEvent::Rename { key, text, .. } => self.set_at(key).and_then(|i| self.rename_listed(i, &text, words)),
+                PresetEvent::Delete(key) => self.set_at(key).and_then(|i| self.delete(i)),
+                _ => continue,
             };
             self.edited();
             self.problem = done.err();
@@ -367,19 +402,20 @@ impl KinsokuDialog {
     }
 
     fn body(&mut self, ui: &mut Ui) {
-        let events = {
+        self.list_keys();
+        let row = {
             let list: Vec<_> = listed_sets(&self.sets).collect();
-            let rows: Vec<PresetRow<String>> = list.iter().map(|s| PresetRow::item(name_of(s).to_owned(), name_of(s), 0)).collect();
-            let mut value = list.get(self.index(list.len())).map(|s| name_of(s).to_owned());
+            let rows: Vec<PresetRow<u64>> = self.keys.keys().zip(&list).map(|(key, s)| PresetRow::item(key, name_of(s), 0)).collect();
+            let mut value = self.keys.keys().nth(self.index(list.len()));
             let suggestion = new_name(&list, &self.opened);
             let source = PresetSource::listed(&rows);
             let refuses = |typed: &str| name_problem(&list, typed);
             let picker = PresetPicker::new(tl!("Kinsoku Set"), Bind::bound(&mut value), &source, Bind::bound(&mut self.picker))
                 .field(PickerField::Name)
                 .placeholder(tl!("None"));
-            NamedPresetRow::new(tl!("Kinsoku Set"), picker).suggest_name(suggestion).check_name(NameCheck::of_host(&refuses)).show(ui).events
+            NamedPresetRow::new(tl!("Kinsoku Set"), picker).suggest_name(suggestion).check_name(NameCheck::of_host(&refuses)).show(ui)
         };
-        self.apply(events);
+        self.apply(row, &Env::of(ui).words::<PresetWords>());
 
         let (entries, empty) = {
             let list: Vec<_> = listed_sets(&self.sets).collect();
@@ -498,9 +534,11 @@ impl StackDialog for KinsokuDialog {
             }
             "name" => {
                 let to = text_of(field, &value)?;
-                let list = self.require_list()?;
-                let from = list.get(self.index(list.len())).map(|s| name_of(s).to_owned()).ok_or("no Kinsoku set is picked")?;
-                self.rename(&from, &to)?;
+                let count = self.require_list()?.len();
+                if count == 0 {
+                    return Err("no Kinsoku set is picked".into());
+                }
+                self.rename(self.index(count), &to)?;
             }
             "base" => self.base = text_of(field, &value)?,
             "code" => self.code = text_of(field, &value)?,

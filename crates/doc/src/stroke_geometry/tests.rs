@@ -70,6 +70,11 @@ fn trim_key_follows_the_scoped_setting() {
     let before = trim_key();
     with_trim_inner_lobes(!trims_inner_lobes(), || assert_ne!(trim_key(), before));
     assert_eq!(trim_key(), before);
+    {
+        let _single = crate::blend::SingleStrokes::set(true);
+        assert_ne!(trim_key(), before, "blends draw differently with single strokes");
+    }
+    assert_eq!(trim_key(), before);
 }
 
 /// The thin-stroke check rules out a gentle curve and keeps a tight arc for exact checking.

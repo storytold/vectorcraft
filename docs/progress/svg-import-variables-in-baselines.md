@@ -1,0 +1,1 @@
+SVG import works out `var()` in `dominant-baseline` and `alignment-baseline` too. Test: `type_is_placed_by_a_baseline_a_variable_names` in `crates/svg/tests/it/css_variables.rs`. Headline numbers unchanged.

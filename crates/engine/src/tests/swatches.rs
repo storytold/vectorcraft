@@ -1650,6 +1650,7 @@ fn color_mode_converts_freeform_defaults_templates_and_stored_graph_paints() {
     let after_graph = stored(&s);
     let converted = |paint: &Paint| {
         let Paint::Gradient(g) = paint else { panic!("expected gradient") };
+        assert_eq!((g.gradient.stops.len(), g.freeform.as_ref().unwrap().points.len()), (2, 2));
         assert!(g.gradient.stops.iter().all(|p| matches!(p.color, Color::Cmyk { .. })));
         assert!(g.freeform.as_ref().unwrap().points.iter().all(|p| matches!(p.color, Color::Cmyk { .. })));
     };
