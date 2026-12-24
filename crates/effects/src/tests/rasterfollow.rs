@@ -799,7 +799,7 @@ fn shadows_in(n: &Node) -> Vec<(f64, f64)> {
     n.walk(&mut |m| {
         let lists = std::iter::once(&m.appearance.effects).chain(m.appearance.items.iter().map(|i| i.effects()));
         for list in lists {
-            for r in raster_effects(list) {
+            for r in crate::raster_effects_of(list, m.id.0) {
                 if let RasterFx::DropShadow { dx, dy, .. } = r {
                     out.push((dx, dy));
                 }
