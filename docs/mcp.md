@@ -11247,7 +11247,10 @@ visible fill or stroke stay single objects for flattening and are rasterized whe
 balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
 and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
-transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. Default flattening
+transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. In a pattern tile
+of any document, see-through brush art on a stroke inside an envelope, blend or repeat counts too. Such art does
+not count on the boundary of a Repeater, in its stroke or its pattern fill, because the Repeater does not paint its
+boundary. Default flattening
 and preview do not count image pixel alpha alone, so a placed
 page containing only a semi-transparent image stays linked and has no affected art in preview. PDF/X-1a and PDF/X-3
 output also count image pixel alpha. Spot and global swatches that its regions link to
