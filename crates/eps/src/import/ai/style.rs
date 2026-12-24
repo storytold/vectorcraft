@@ -252,6 +252,11 @@ impl ArtStyle {
     pub fn moves_outline(&self) -> bool {
         self.effects.iter().any(|e| matches!(e.id.as_str(), "distort.transform" | "distort.twist" | "distort.freeDistort"))
     }
+
+    /// Are its effects ones that an envelope takes: none that moves its outline or is a Pathfinder?
+    pub fn reads_on_envelopes(&self) -> bool {
+        !self.pathfinder && !self.moves_outline()
+    }
 }
 
 // A stroke takes about 300 bytes and the other items about 100; a style holds a few of each.

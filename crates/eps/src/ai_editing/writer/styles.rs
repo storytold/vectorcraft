@@ -59,17 +59,16 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
 /// style or (paths and compound paths) with a paint stack ([`paint_stack`]) or a brush on a stroke, images with one Warp
 /// ([`warped_image`]), symbol instances with live effects or linked to a graphic style, gradient
-/// meshes, blends without an opacity mask and envelopes without type, with such effects or such a
-/// link, nothing baking changes and no fills or strokes of their own, and type with
-/// fills, strokes or live effects of its own or linked to a graphic
-/// style ([`Writer::with_style`] tells which of these are), without Opacity & Mask Define
-/// Knockout Shape (the reader takes an object's transparency
+/// meshes, blends without an opacity mask and envelopes, with such effects or such a link, nothing
+/// baking changes and no fills or strokes of their own, and type with fills, strokes or live effects
+/// of its own or linked to a graphic style ([`Writer::with_style`] tells which of these
+/// are), without Opacity & Mask Define Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths, symbol
-/// instances, gradient meshes, blends without an opacity mask, envelopes without type (the last
-/// three not in a group whose effects change its members' outlines) or groups of these, none with
-/// effects or anything baking changes ([`group_member`]); a clipping group clips by a path or
-/// compound path with points, and no other member needs a style of its own ([`clips_plain_art`]), nor
-/// does any member of a group that holds live art ([`is_live`]).
+/// instances, gradient meshes, blends without an opacity mask, envelopes (the last three not in a
+/// group whose effects change its members' outlines) or groups of these, none with effects or
+/// anything baking changes ([`group_member`]); a clipping group clips by a path or compound
+/// path with points, and no other member needs a style of its own ([`clips_plain_art`]), nor does
+/// any member of a group that holds live art ([`is_live`]).
 pub(in crate::ai_editing) fn styled_objects(doc: &Document) -> StyledMap {
     styled_in(&doc.layers, true)
 }
@@ -235,15 +234,10 @@ fn candidate(n: &Node, wrapping: bool) -> bool {
 }
 
 /// May gradient mesh, blend or envelope `n` be read back live after a drawn look: without fills or
-/// strokes of its own, a blend without an opacity mask and an envelope without type?
+/// strokes of its own, and a blend without an opacity mask? Whether an envelope of type is written live
+/// is known once its type is ([`Writer::write_envelope`]).
 fn live_art_reads(n: &Node) -> bool {
-    n.appearance.items.is_empty()
-        && match n.kind {
-            NodeKind::Blend { .. } => n.extras().mask.is_none(),
-            // The reader makes such an envelope once its type is laid out, after it reads styles.
-            NodeKind::Envelope { .. } => !holds_type(n),
-            _ => true,
-        }
+    n.appearance.items.is_empty() && !(matches!(n.kind, NodeKind::Blend { .. }) && n.extras().mask.is_some())
 }
 
 /// Does `n`, or an object in it when it isn't live art ([`is_live`]), need an art style of its own, which
@@ -1352,7 +1346,8 @@ impl Writer<'_> {
     /// that isn't written live ([`Self::member_lost`]), is
     /// taken out again ([`Self::undo_style`]; false), to be written without a style.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
-    /// room for them, the object is left out (false; with `live` it is written without a style), and
+    /// room for them, the object is left out (false; with `live`, or when it is a group that holds
+    /// type, it is written without a style), and
     /// counts neither as written with its
     /// graphic style nor as written with a brush on its stroke. An image written as an image takes
     /// one of the reader's checks ([`Self::check_left`]).
@@ -1370,10 +1365,24 @@ impl Writer<'_> {
         // A group, an instance and live art draw their art twice, and are taken out again when it doesn't
         // all fit.
         let twice = live.is_some() || matches!(orig.kind, NodeKind::Group { .. } | NodeKind::SymbolInstance { .. });
+        // The symbols of what holds type are defined before it starts: its stories, written after them,
+        // can then be taken back ([`Self::undo_style`]). A definition that doesn't fit is tried again when
+        // the object is written.
+        let typed_art = twice && holds_type(orig);
+        if typed_art {
+            let left_out = self.left_out;
+            vectorcraft_doc::swatches::walk_with_masks(orig, &mut |m| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
+                    self.define_symbol(symbol);
+                }
+            });
+            self.left_out = left_out;
+        }
         let start = twice.then(|| self.style_start());
         if !self.take_objects(1 + own) {
-            // One object, such as a mesh, may still fit without its look.
-            if let Some(start) = start.filter(|_| live.is_some()) {
+            // One object, such as a mesh, may still fit without its look, and so may a group whose
+            // symbols took room.
+            if let Some(start) = start.filter(|_| live.is_some() || typed_art) {
                 self.undo_style(orig.id, start, "");
             }
             return false;

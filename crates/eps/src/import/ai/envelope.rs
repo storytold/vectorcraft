@@ -1067,8 +1067,16 @@ impl WarpedType {
         // What the type paints, measured once: the kinds share their contents.
         let mut painted: Option<Option<Painted>> = None;
         let (id, layer) = (doc.alloc_id(), doc.alloc_id());
+        // Compared without the effects of its art style, which both would draw: an envelope without
+        // type is compared before its style is read.
+        let bare = |n: &mut Node| {
+            (n.visible, n.opacity) = (true, 1.0);
+            if !n.appearance.effects.is_empty() {
+                n.appearance.effects.clear();
+            }
+        };
         let mut plain = art.clone();
-        (plain.visible, plain.opacity) = (true, 1.0);
+        bare(&mut plain);
         let pages: Vec<Rect> = if shown.contains(&drawn) { self.pages.clone() } else { vec![] };
         let mut alike = None;
         // In Edit Contents, a grid that draws the type elsewhere than its drawn art is tried again
@@ -1101,7 +1109,7 @@ impl WarpedType {
             (envelope.id, envelope.kind) = (id, kind);
             let shared = Shared { patterns: &doc.patterns, images: &doc.images };
             let mut live_one = envelope.clone();
-            (live_one.visible, live_one.opacity) = (true, 1.0);
+            bare(&mut live_one);
             if drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent) {
                 alike = Some(envelope);
                 break;

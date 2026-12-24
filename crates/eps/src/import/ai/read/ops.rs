@@ -676,7 +676,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
-        self.envelope_ended = false;
+        self.envelope_ended = None;
         self.legacy_apart = None;
         if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
             self.layer_state = None;
@@ -833,8 +833,11 @@ impl<'a> Reader<'a> {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
-        // An envelope's plugin `XP` comes between its art and its style.
-        let after = std::mem::take(&mut self.after_object) | std::mem::take(&mut self.envelope_ended);
+        // An envelope's plugin `XP` comes between its art and its style, and an envelope of type has its
+        // text slots, hidden, between its look and its art.
+        let (object_read, ended) = (std::mem::take(&mut self.after_object), std::mem::take(&mut self.envelope_ended));
+        let after = object_read || ended.is_some();
+        let slots = ended.filter(|_| !object_read).unwrap_or(0);
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
@@ -869,9 +872,8 @@ impl<'a> Reader<'a> {
         let pages = self.pages_in_doc();
         let Some(f) = self.frames.last_mut() else { return };
         let n = f.children.len();
-        let (Some(object), Some(look)) = (n.checked_sub(1).and_then(|i| f.children.get(i)), n.checked_sub(2).and_then(|i| f.children.get(i))) else {
-            return;
-        };
+        let (Some(at), Some(at_look)) = (n.checked_sub(1), n.checked_sub(2).and_then(|i| i.checked_sub(slots))) else { return };
+        let (Some(object), Some(look)) = (f.children.get(at), f.children.get(at_look)) else { return };
         // Text of an older format version with no art is neither: it leaves the document.
         if self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id) {
             return;
@@ -915,8 +917,12 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
+        // An envelope of type is the group of its drawn art until its type is laid out, and then takes
+        // the art's appearance: a style that an envelope doesn't take isn't read on that group either.
+        let waits = self.typed_envelopes.last().is_some_and(|e| e.drawn == object.id);
         let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
-        let appearance = self.styles.get(&style).filter(|st| !keeps_look && !(sampled && follows_pen(st))).and_then(|st| {
+        let read = |st: &&ArtStyle| !(keeps_look || sampled && follows_pen(st) || waits && !st.reads_on_envelopes());
+        let appearance = self.styles.get(&style).filter(read).and_then(|st| {
             styled(
                 object,
                 look,
@@ -984,6 +990,8 @@ impl<'a> Reader<'a> {
             }
             other => other,
         };
+        let is_text = slot_of(object.name.as_deref()).is_some();
+        slots_before_look(f.children.get_mut(at_look..at).unwrap_or_default(), (!hidden).then_some(&mut self.kept_type));
         if let Some(appearance) = appearance {
             let Some(mut object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
@@ -1025,7 +1033,6 @@ impl<'a> Reader<'a> {
             f.children.push(object);
             return;
         }
-        let is_text = slot_of(object.name.as_deref()).is_some();
         let Some(mut object) = f.children.pop() else { return };
         let Some(look) = f.children.last_mut() else { return };
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
@@ -1105,7 +1112,27 @@ impl<'a> Reader<'a> {
         if !hidden {
             self.drawn_looks += 1;
         }
+        self.leave_type_hidden(object.id);
     }
+
+    /// The last envelope of type, where `drawn` is its drawn art, can't be made without that art: its
+    /// type stays, hidden.
+    fn leave_type_hidden(&mut self, drawn: NodeId) {
+        if self.typed_envelopes.pop_if(|e| e.drawn == drawn).is_some() {
+            self.warn(crate::import::ai::envelope::TYPE_DRAWN);
+        }
+    }
+}
+
+/// Put the text slots of an envelope of type, which follow its drawn look in `parts`, before the look:
+/// what stays of the look and the envelope follows them. The look of an object around them keeps them
+/// (`kept_type`).
+fn slots_before_look(parts: &mut [Node], kept_type: Option<&mut HashSet<NodeId>>) {
+    let [_, slots @ ..] = &*parts else { return };
+    if let Some(kept) = kept_type {
+        kept.extend(slots.iter().map(|n| n.id));
+    }
+    parts.rotate_left(1);
 }
 
 /// Does `n` or anything shown in it (to [`MAX_DEPTH`]) paint? Any object other than a path, a

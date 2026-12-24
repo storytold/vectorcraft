@@ -9880,6 +9880,33 @@ fn an_envelope_takes_a_style_of_effects_live_or_as_its_drawn_art() {
     }
 }
 
+/// An envelope of type on `%_` lines after its drawn look takes its style across its text slot and
+/// the plugin's `XP`: its drawn art has the style's effect and waits for the type, and the look goes.
+/// Under a style the file doesn't hold, the look stays in place of the drawn art, with the note. Either
+/// way the type stays, hidden, before the art that is drawn once.
+#[test]
+fn an_envelope_of_type_takes_a_style_of_effects_on_its_drawn_art() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let drawn = envelope_content();
+    let content = format!("{drawn}{}", slot_object(3));
+    let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &content, 2, &drawn);
+    let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    for (style, effects) in [("Shadow", vec!["stylize.dropShadow"]), ("Missing", vec![])] {
+        let r = read_ok(&(styles.clone() + &layer(&format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{hidden}1 ({style}) XW\n"))));
+        let a = art(&r.doc);
+        let [slot, shown] = a.as_slice() else { panic!("{style}: {a:#?}") };
+        assert_eq!((slot_of(slot.name.as_deref()), slot.visible), (Some(Some(3)), false), "{style}");
+        assert_eq!(shown.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), effects, "{style}");
+        assert_eq!((shown.opacity, shown.blend, shown.visible), (0.6, BlendMode::Multiply, true), "{style}");
+        let mut paths = 0;
+        shown.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, 1, "{style}: {shown:#?}");
+        let waits = usize::from(!effects.is_empty());
+        assert_eq!(r.warped_type.envelope_count(), waits, "{style}");
+        assert_eq!(r.warnings.iter().filter(|w| *w == super::envelope::TYPE_DRAWN).count(), 1 - waits, "{style}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");

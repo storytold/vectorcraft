@@ -279,6 +279,8 @@ pub(super) struct PendingEnvelope {
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
 }
 
 /// What a reader of a pattern's definition has of its head, `(name) llx lly urx ury`: the operands

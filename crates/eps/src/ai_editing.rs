@@ -150,14 +150,13 @@
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
 //! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path,
-//!   group, clipping group, symbol instance, gradient mesh, blend or envelope without type (not in a
-//!   graph, nor in a symbol's art when it is an instance; the last three when they are written
-//!   live, and a group holding any of the last four when all of them are) with live effects or
-//!   linked to a graphic style is written as its drawn look (`u`, its
-//!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
-//!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
-//!   with nothing, or with its gradient fill; a group with its members; an instance's, mesh's,
-//!   blend's or envelope's record) with its name and opacity
+//!   group, clipping group, symbol instance, gradient mesh, blend or envelope (not in a graph,
+//!   nor in a symbol's art when it is an instance; the last three when they are written live,
+//!   and a group holding any of the last four when all of them are) with live effects or linked to a
+//!   graphic style is written as its drawn look (`u`, its vector art as its geometry effects leave it,
+//!   without shadows, glows or feathers, `U`, its transparency, `0 0 Xd`, `6 () XW`), then the
+//!   object itself on `%_` lines (its points painted with nothing, or with its gradient fill; a group
+//!   with its members; an instance's, mesh's, blend's or envelope's record) with its name and opacity
 //!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
 //!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
 //!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.

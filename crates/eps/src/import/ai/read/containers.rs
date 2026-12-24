@@ -850,12 +850,15 @@ impl<'a> Reader<'a> {
                 self.art_dictionary(&o);
                 let before = self.envelope_art.take();
                 if envelope {
+                    // [`Self::drop_envelope_art`] put the slots of the group before the dictionary
+                    // here already.
                     let mut slots = vec![];
-                    for child in &children {
-                        envelope_text_slots(child, &mut slots);
-                    }
-                    let typed = !slots.is_empty() || before.as_ref().is_some_and(has_text_slot);
-                    for mut slot in slots {
+                    before.iter().for_each(|n| envelope_text_slots(n, &mut slots));
+                    let put = slots.len();
+                    children.iter().for_each(|n| envelope_text_slots(n, &mut slots));
+                    let typed = !slots.is_empty();
+                    let here = self.frames.last().map_or(0, |f| f.children.len()).saturating_sub(put);
+                    for mut slot in slots.into_iter().skip(put) {
                         // The editing data keeps the source text inside the envelope's options;
                         // its visible result is the outlined art the PDF page carries.
                         slot.visible = false;
@@ -871,7 +874,8 @@ impl<'a> Reader<'a> {
                     } else {
                         let siblings = self.frames.last().map_or(0, |f| f.children.len());
                         let depth = self.frames.len();
-                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, typed });
+                        let slots = siblings.saturating_sub(here);
+                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, typed, slots });
                     }
                 }
             }
@@ -1268,11 +1272,13 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
+        // Its text slots come right before its drawn art unless type left out does too.
+        let slots = if at == p.siblings { p.slots } else { 0 };
+        self.envelope_ended = (!p.typed || slots > 0).then_some(slots);
         if p.typed {
             self.wait_for_type(p, at);
             return;
         }
-        self.envelope_ended = true;
         let live = (self.envelope_checks > 0).then(|| crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)).flatten();
         let Some(kind) = live else {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -1422,13 +1428,6 @@ fn look_of(n: &Node) -> (f32, BlendMode, bool, bool) {
 fn is_type_slot(n: &Node) -> bool {
     let name = n.name.as_deref();
     slot_of(name).is_some() && !super::is_look_slot(name)
-}
-
-/// Does `node` hold a text slot?
-fn has_text_slot(node: &Node) -> bool {
-    let mut slots = vec![];
-    envelope_text_slots(node, &mut slots);
-    !slots.is_empty()
 }
 
 /// The source text inside an envelope options dictionary, carried through its containing metadata
