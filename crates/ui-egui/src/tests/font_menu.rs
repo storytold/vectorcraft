@@ -91,7 +91,7 @@ fn a_font_no_character_takes_is_not_recent() {
     assert!(app.run("text.setStyle", json!({"ids": [id], "size": 20})).unwrap().get("fontChanged").is_none(), "no font given");
 
     app.run("text.setText", json!({"ids": [id], "text": "q-"})).unwrap();
-    app.run("text.setStyle", json!({"ids": [id], "allCaps": true})).unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "allCaps": true})).unwrap();
     assert_eq!(app.run("text.setStyle", json!({"ids": [id], "font": SHORT})).unwrap()["fontChanged"], true, "the font draws the capital");
     assert_eq!(app.recent_fonts(), [SHORT, "Source Serif 4"]);
 
