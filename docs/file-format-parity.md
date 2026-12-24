@@ -324,8 +324,10 @@ private editing data. VectorCraft:
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
-  strokes have its opacity mask and visibility variables too. Area type that wraps around an object with both a shown fill and a
-  shown stroke, one of which has an opacity or a blending mode of its own, is written as outlines. A dynamic symbol's
+  strokes have its opacity mask and visibility variables too. Area type that wraps around a path or compound path whose
+  several solid fills and strokes, or whose fill and stroke with an opacity or a blending mode of their own, are kept in
+  an art style is written as type; around one written with a path for each fill and stroke, one with a gradient fill,
+  one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths or of a part with a
   stroke written as its outline, anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose

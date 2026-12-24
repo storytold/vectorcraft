@@ -473,8 +473,6 @@ fn export_held_inner(
     let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     let links = writer::style_links(doc);
-    // Before baking, which leaves the wrap objects that may be written as they are unchanged.
-    let wraps_held = if keep_wraps { writer::wraps_held(doc, &styled) } else { HashSet::new() };
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
     // The meshes the document holds, before baking copies them.
@@ -523,14 +521,20 @@ fn export_held_inner(
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
-    w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
-        w.styled = styled;
+        w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
+    }
+    if keep_wraps {
+        // The document before baking, which leaves the wrap objects that may be written as they are
+        // unchanged. A wrap object's art style is made here as it is made when the object is written:
+        // solid fills and strokes have the same style both times.
+        let held = writer::wraps_held(source, &styled, &mut |n| scale == 1.0 && w.object_style(n, n).is_some());
+        w.wraps_held = held;
     }
     w.mask_canvas_scale = scale;
     for layer in &doc.layers {

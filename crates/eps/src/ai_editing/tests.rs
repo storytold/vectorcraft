@@ -19073,12 +19073,48 @@ fn area_type_wrapped_by_plain_objects_stays_type() {
 /// Area type stays outlines when a wrap object above it is not written as itself, or its shapes
 /// are not the ones the objects above it give it: an object with an effect, a blend, a symbol
 /// instance, a path with a gradient, a compound path with a hidden member, a group holding type,
-/// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group, a
-/// path whose half opaque fill and stroke are written as a group of two, and shapes of an object that has moved since.
+/// a compound path of one subpath (read back as a path), an offset past 1000 pt, a clipping group,
+/// objects whose half opaque fill and stroke are written as a group of two (one that defines a
+/// knockout shape, one whose fill overprints, one stroked inside its outline and a group of such an
+/// object and another), a half opaque gradient fill or a stroke with dashes fitted to
+/// corners in an art style, and shapes of an object that has moved since.
 #[test]
 fn area_type_wrapped_by_other_objects_stays_outlines() {
     type Make = fn(&mut Document) -> Vec<Node>;
-    let cases: [(&str, Make); 11] = [
+    fn half_and_stroke(doc: &mut Document, r: Rect) -> Node {
+        let items = vec![clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)];
+        painted(doc, shapes::rectangle(r), items)
+    }
+    fn inside(mut n: Node) -> Node {
+        n.appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+        n
+    }
+    let cases: [(&str, Make); 16] = [
+        ("a half opaque fill that overprints and a stroke", |doc| {
+            let mut n = half_and_stroke(doc, Rect::new(100.0, 40.0, 160.0, 120.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            vec![wrapped(n, 4.0, false)]
+        }),
+        ("a half opaque fill and a stroke inside the outline", |doc| {
+            vec![wrapped(inside(half_and_stroke(doc, Rect::new(100.0, 40.0, 160.0, 120.0))), 4.0, false)]
+        }),
+        ("a group of a path that keeps its art style and one that has none", |doc| {
+            let a = half_and_stroke(doc, Rect::new(40.0, 40.0, 80.0, 80.0));
+            let b = inside(half_and_stroke(doc, Rect::new(120.0, 40.0, 160.0, 80.0)));
+            vec![wrapped(group(doc, vec![a, b], false), 4.0, false)]
+        }),
+        ("a half opaque gradient fill and a stroke", |doc| {
+            let items = vec![
+                clear_fill(gradient_paint(sunset(), None, None), 0.5, BlendMode::Normal),
+                clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal),
+            ];
+            vec![wrapped(painted(doc, shapes::rectangle(Rect::new(100.0, 40.0, 160.0, 120.0)), items), 4.0, false)]
+        }),
+        ("a half opaque fill and a stroke with dashes fitted to corners", |doc| {
+            let mut n = half_and_stroke(doc, Rect::new(100.0, 40.0, 160.0, 120.0));
+            n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![6.0, 3.0], offset: 0.0, align_corners: true });
+            vec![wrapped(n, 4.0, false)]
+        }),
         ("a half opaque fill under a stroke that defines a knockout shape", |doc| {
             let mut ap = Appearance::basic(solid(Color::gray(0.5)), solid(Color::BLACK), 2.0);
             ap.fill_mut().unwrap().opacity = 0.5;
@@ -19150,6 +19186,156 @@ fn area_type_wrapped_by_other_objects_stays_outlines() {
         }
     }
     assert!(typed.is_empty(), "written as type: {typed:?}");
+}
+
+/// Area type wrapped by paths and compound paths whose solid fills and strokes the reader reads from
+/// their art style is written as type and reopens with the same wrap shapes, and the objects reopen
+/// as one path or compound path with the same fills, strokes and fill rule: a half opaque fill under
+/// a stroke, two opaque fills, an opaque fill under a hidden one, a half opaque fill under a stroke
+/// of varying width, compound paths filled by either rule, and a group whose members, one of them
+/// hidden, have art styles. A path with a hidden fill that overprints has no art style; with one
+/// shown fill it is one path without it.
+#[test]
+fn area_type_wrapped_by_objects_with_art_styles_stays_type() {
+    type Make = fn(&mut Document) -> Node;
+    fn half() -> AppearanceItem {
+        clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Multiply)
+    }
+    fn line() -> AppearanceItem {
+        clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)
+    }
+    fn gray(visible: bool) -> AppearanceItem {
+        AppearanceItem::Fill(FillLayer { visible, ..FillLayer::new(solid(Color::gray(0.5))) })
+    }
+    fn rect(doc: &mut Document, r: Rect, items: Vec<AppearanceItem>) -> Node {
+        painted(doc, shapes::rectangle(r), items)
+    }
+    const OVER: Rect = Rect::new(100.0, 40.0, 160.0, 120.0);
+    // How many of its objects have an art style.
+    let cases: [(&str, usize, Make); 8] = [
+        ("a half opaque fill and a stroke", 1, |doc| rect(doc, OVER, vec![half(), line()])),
+        ("two opaque fills", 1, |doc| rect(doc, OVER, vec![gray(true), clear_fill(solid(Color::BLACK), 1.0, BlendMode::Normal)])),
+        ("an opaque fill under a hidden one", 1, |doc| rect(doc, OVER, vec![gray(true), gray(false)])),
+        ("a half opaque fill and a stroke of varying width", 1, |doc| {
+            let mut n = rect(doc, OVER, vec![half(), line()]);
+            let points = vec![(0.0, 1.0, 0.5), (0.5, 0.25, 0.75), (1.0, 0.0, 1.0)];
+            n.appearance.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile { points });
+            n
+        }),
+        ("a compound path", 1, |doc| {
+            let mut n = ring(doc, Appearance { items: vec![half(), line()], ..Appearance::default() });
+            let NodeKind::Compound { rule, .. } = &mut n.kind else { panic!("compound ring") };
+            *rule = FillRule::NonZero;
+            n
+        }),
+        ("an even-odd compound path", 1, |doc| ring(doc, Appearance { items: vec![half(), line()], ..Appearance::default() })),
+        ("a group", 2, |doc| {
+            let a = rect(doc, Rect::new(40.0, 40.0, 80.0, 80.0), vec![half(), line()]);
+            let mut hidden = rect(doc, Rect::new(120.0, 40.0, 160.0, 80.0), vec![half(), line()]);
+            hidden.visible = false;
+            let b = square(doc, Rect::new(200.0, 100.0, 240.0, 140.0), Color::gray(0.5));
+            group(doc, vec![a, hidden, b], false)
+        }),
+        ("an opaque fill under a hidden one that overprints", 0, |doc| {
+            let hidden = FillLayer { visible: false, overprint: true, ..FillLayer::new(solid(Color::gray(0.5))) };
+            rect(doc, OVER, vec![gray(true), AppearanceItem::Fill(hidden)])
+        }),
+    ];
+    for (name, styles, make) in cases {
+        let doc = wrapped_body(300.0, 200.0, Rect::new(10.0, 10.0, 290.0, 190.0), |doc| vec![wrapped(make(doc), -2.5, true)]);
+        let before = area_type(&doc).unwrap();
+        assert_eq!(before.2, 1, "{name}: the type is wrapped");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let text_out = shown(&out.program);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{name}: {:?}", out.warnings);
+        assert_eq!(text_out.matches("\n1 (Anon 1) XW\n").count(), styles, "{name}\n{text_out}");
+        let back = read_back(&doc);
+        let after = area_type(&back).unwrap_or_else(|| panic!("{name}: no area type\n{text_out}"));
+        assert_eq!((&after.0, after.2), (&before.0, before.2), "{name}");
+        assert!(same_region(&area_wrap_region(&doc), &area_wrap_region(&back)), "{name}\n{text_out}");
+        let (was, now) = (&doc.layers[0].children().unwrap()[1], &back.layers[0].children().unwrap()[1]);
+        assert_eq!(now.extras().wrap, was.extras().wrap, "{name}");
+        // The objects that wrap it, a group's members in order.
+        let parts = |n: &Arc<Node>| match &n.kind {
+            NodeKind::Group { children, clip: false } => children.clone(),
+            _ => vec![n.clone()],
+        };
+        let (was, now) = (parts(was), parts(now));
+        assert_eq!(now.len(), was.len(), "{name}\n{text_out}");
+        for (n, w) in now.iter().zip(&was) {
+            assert_eq!((std::mem::discriminant(&n.kind), n.visible), (std::mem::discriminant(&w.kind), w.visible), "{name}\n{text_out}");
+            assert_eq!(rule_of(n), rule_of(w), "{name}\n{text_out}");
+            // Without an art style, the hidden fill is left out.
+            if styles > 0 {
+                assert!(writer::same_appearance(&n.appearance, &w.appearance), "{name}:\n  got  {:?}\n  want {:?}", n.appearance, w.appearance);
+            }
+        }
+    }
+}
+
+/// On a large canvas no object has an art style: area type wrapped by a path with a half opaque fill
+/// and a stroke, which is a group of two there, is written as outlines.
+#[test]
+fn area_type_wrapped_by_a_split_path_on_a_large_canvas_is_written_as_outlines() {
+    let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
+        let items = vec![clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)];
+        vec![wrapped(painted(doc, shapes::rectangle(Rect::new(3000.0, 3000.0, 5000.0, 6000.0)), items), 12.5, false)]
+    });
+    assert_eq!(area_type(&doc).unwrap().2, 1);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert!(area_type(&read_back(&doc)).is_none());
+}
+
+/// Whether a wrap object has an art style is asked once for each object that may have one, however
+/// many frames of area type it wraps; when one has none, the frames under it are not held; and past
+/// the reader's limit on wrap shapes nothing is asked.
+#[test]
+fn the_art_style_of_a_wrap_object_is_made_once_for_all_the_type_it_wraps() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut doc = Document::new(100.0, 100.0);
+    let area = |doc: &mut Document| {
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Wrapped", style(10.0, Color::BLACK));
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        t.xf = Affine::IDENTITY;
+        let n = text_node(doc, t);
+        doc.insert(Some(doc.layers[0].id), 0, n).unwrap()
+    };
+    let frames: Vec<_> = (0..40).map(|_| area(&mut doc)).collect();
+    let two = |doc: &mut Document, path: PathData| {
+        let items = vec![clear_fill(solid(Color::gray(0.5)), 0.5, BlendMode::Normal), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)];
+        painted(doc, path, items)
+    };
+    let alone = two(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)));
+    let members = vec![
+        two(&mut doc, shapes::rectangle(Rect::new(30.0, 10.0, 40.0, 20.0))),
+        square(&mut doc, Rect::new(50.0, 10.0, 60.0, 20.0), Color::BLACK),
+        two(&mut doc, shapes::rectangle(Rect::new(70.0, 10.0, 80.0, 20.0))),
+    ];
+    let asked_of = [alone.id, members[0].id, members[2].id];
+    let members = group(&mut doc, members, false);
+    for n in [wrapped(alone, 2.0, false), wrapped(members, 2.0, false)] {
+        put(&mut doc, n);
+    }
+    vectorcraft_doc::text::resolve_wrap(None, &mut doc);
+    let held = |doc: &Document, without: Option<vectorcraft_doc::NodeId>| {
+        let mut asked = vec![];
+        let held = writer::wraps_held(doc, &writer::styled_objects(doc), &mut |n| {
+            asked.push(n.id);
+            Some(n.id) != without
+        });
+        (frames.iter().filter(|id| held.contains(id)).count(), asked)
+    };
+    let (typed, mut asked) = held(&doc, None);
+    asked.sort_unstable_by_key(|id| id.0);
+    assert_eq!((typed, asked.as_slice()), (40, asked_of.as_slice()));
+    let (typed, asked) = held(&doc, Some(asked_of[0]));
+    assert_eq!((typed, asked.iter().filter(|id| **id == asked_of[0]).count()), (0, 1));
+    let zigzag: Vec<craft_geom::Point> = (0..60_000).map(|i| craft_geom::Point::new(f64::from(i) / 600.0, f64::from(i % 2) * 100.0)).collect();
+    let many = two(&mut doc, PathData::new(vec![craft_geom::SubPath::polyline(&zigzag, true)]));
+    put(&mut doc, wrapped(many, 2.0, false));
+    assert!(vectorcraft_doc::text::wrap_work(&doc) > crate::import::MAX_WRAP_WORK);
+    assert_eq!(held(&doc, None), (0, vec![]));
 }
 
 /// Each frame of threaded area type is checked on its own: a thread whose first frame is wrapped
@@ -19259,13 +19445,13 @@ fn area_type_wrapped_past_the_reader_limit_stays_outlines() {
     let n = wrapped(Node::path(doc.alloc_id(), PathData::new(vec![craft_geom::SubPath::polyline(&zigzag, true)]), Appearance::default()), 6.0, false);
     doc.insert(Some(doc.layers[0].id), usize::MAX, n).unwrap();
     vectorcraft_doc::text::resolve_wrap(None, &mut doc);
-    let held = writer::wraps_held(&doc, &std::collections::HashMap::new());
+    let held = writer::wraps_held(&doc, &std::collections::HashMap::new(), &mut |_| false);
     assert!(ids.iter().all(|id| held.contains(id)), "{} of {}", held.len(), ids.len());
     for _ in 0..100 {
         area(&mut doc);
     }
     assert!(vectorcraft_doc::text::wrap_work(&doc) > crate::import::MAX_WRAP_WORK);
-    assert!(writer::wraps_held(&doc, &std::collections::HashMap::new()).is_empty());
+    assert!(writer::wraps_held(&doc, &std::collections::HashMap::new(), &mut |_| false).is_empty());
 }
 
 /// The limit on wrap shapes counts what the reader counts in the written file: a compound path of
@@ -19296,52 +19482,72 @@ fn area_type_wrapped_by_a_path_written_in_a_group_counts_the_group_toward_the_re
         doc.insert(Some(layer), usize::MAX, wrapped(see_through(over, opacity, BlendMode::Normal), 0.0, false)).unwrap();
         vectorcraft_doc::text::resolve_wrap(None, &mut doc);
         assert!(vectorcraft_doc::text::wrap_work(&doc) <= crate::import::MAX_WRAP_WORK);
-        let held = writer::wraps_held(&doc, &writer::styled_objects(&doc));
+        let held = writer::wraps_held(&doc, &writer::styled_objects(&doc), &mut |_| false);
         assert_eq!(held.len(), if typed { frames } else { 0 }, "{frames} frames, opacity {opacity}");
     }
 }
 
 /// Wrapped area type stays type with room for every object, and is written as outlines when art is
 /// left out at the object limit: one object short, the wrap object above it would be left out and
-/// the reader would not wrap the type.
+/// the reader would not wrap the type. The same goes for a wrap object with an art style, whose
+/// drawn look and outline are counted together.
 #[test]
 fn area_type_wrapped_past_the_object_limit_is_written_as_outlines() {
-    let doc = wrapped_body(300.0, 200.0, Rect::new(10.0, 10.0, 290.0, 190.0), |doc| {
-        vec![wrapped(square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5)), 4.0, false)]
-    });
-    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
-    let all = export_within(&doc, &opts(), read).unwrap();
-    assert!(!all.warnings.iter().any(|w| w == writer::OBJECT_LIMIT || w == writer::TYPE), "{:?}", all.warnings);
-    let short = export_within(&doc, &opts(), read - 1).unwrap();
-    assert!(short.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", short.warnings);
-    assert!(short.warnings.iter().any(|w| w == writer::TYPE), "{:?}", short.warnings);
-    let (back, _) = crate::ai_alone(&short.program).unwrap();
-    assert!(area_type(&back).is_none(), "{}", String::from_utf8_lossy(&short.program));
+    for styled in [false, true] {
+        let doc = wrapped_body(300.0, 200.0, Rect::new(10.0, 10.0, 290.0, 190.0), |doc| {
+            let mut n = square(doc, Rect::new(100.0, 40.0, 160.0, 120.0), Color::gray(0.5));
+            if styled {
+                n.appearance.items.push(clear_stroke(solid(Color::BLACK), 0.5, BlendMode::Normal));
+            }
+            vec![wrapped(n, 4.0, false)]
+        });
+        let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        let all = export_within(&doc, &opts(), read).unwrap();
+        assert!(!all.warnings.iter().any(|w| w == writer::OBJECT_LIMIT || w == writer::TYPE), "styled: {styled}, {:?}", all.warnings);
+        assert_eq!(shown(&all.program).contains("\n1 (Anon 1) XW\n"), styled);
+        let short = export_within(&doc, &opts(), read - 1).unwrap();
+        assert!(short.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "styled: {styled}, {:?}", short.warnings);
+        assert!(short.warnings.iter().any(|w| w == writer::TYPE), "styled: {styled}, {:?}", short.warnings);
+        let (back, _) = crate::ai_alone(&short.program).unwrap();
+        assert!(area_type(&back).is_none(), "styled: {styled}, {}", String::from_utf8_lossy(&short.program));
+    }
 }
 
 /// On a large canvas, area type wrapped by a plain path is written as type and reopens with the
-/// same wrap shapes, the offset at its size.
+/// same wrap shapes, the offset at its size; and so is type wrapped by a path with an opaque fill
+/// under a hidden one, which is one path there, without an art style or its hidden fill.
 #[test]
 fn area_type_wrapped_on_a_large_canvas_stays_type() {
-    let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
-        vec![wrapped(square(doc, Rect::new(3000.0, 3000.0, 5000.0, 6000.0), Color::gray(0.5)), -12.5, true)]
-    });
-    let before = area_type(&doc).unwrap();
-    assert_ne!(before.2, 0);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-    let back = read_back(&doc);
-    let after = area_type(&back).expect("area type");
-    assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2));
-    let (b, a) = (area_wrap_region(&doc), area_wrap_region(&back));
-    let close = b.len() == a.len()
-        && b.iter().zip(&a).all(|(b, a)| {
-            b.0.len() == a.0.len()
-                && b.0.iter().zip(&a.0).all(|(x, y)| x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-2))
-                && (b.1 - a.1).abs() < 1e-3
-                && b.2 == a.2
+    for hidden in [false, true] {
+        let doc = wrapped_body(20_000.0, 20_000.0, Rect::new(1000.0, 1000.0, 9000.0, 9000.0), |doc| {
+            let mut n = square(doc, Rect::new(3000.0, 3000.0, 5000.0, 6000.0), Color::gray(0.5));
+            if hidden {
+                let fill = FillLayer { visible: false, ..FillLayer::new(solid(Color::BLACK)) };
+                n.appearance.items.push(AppearanceItem::Fill(fill));
+            }
+            vec![wrapped(n, -12.5, true)]
         });
-    assert!(close, "{b:?}\n{a:?}");
+        let over = doc.layers[0].children().unwrap()[1].id;
+        assert_eq!(writer::styled_objects(&doc).contains_key(&over), hidden, "may have an art style");
+        let before = area_type(&doc).unwrap();
+        assert_ne!(before.2, 0, "hidden: {hidden}");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "hidden: {hidden}, {:?}", out.warnings);
+        let back = read_back(&doc);
+        let after = area_type(&back).expect("area type");
+        assert_eq!((after.0.as_str(), after.2), (before.0.as_str(), before.2), "hidden: {hidden}");
+        let path = &back.layers[0].children().unwrap()[1];
+        assert!(matches!(path.kind, NodeKind::Path { .. }), "hidden: {hidden}, {path:?}");
+        let (b, a) = (area_wrap_region(&doc), area_wrap_region(&back));
+        let close = b.len() == a.len()
+            && b.iter().zip(&a).all(|(b, a)| {
+                b.0.len() == a.0.len()
+                    && b.0.iter().zip(&a.0).all(|(x, y)| x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-2))
+                    && (b.1 - a.1).abs() < 1e-3
+                    && b.2 == a.2
+            });
+        assert!(close, "hidden: {hidden}, {b:?}\n{a:?}");
+    }
 }
 
 /// Type written as its outlines wraps area type below it by its bounds, as it did before saving,
