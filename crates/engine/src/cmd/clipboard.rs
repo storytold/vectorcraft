@@ -456,6 +456,18 @@ impl Clipboard {
         Self { type_measured: src.type_measured.clone(), source_canvas: src.canvas, ..Self::gather(src, nodes) }
     }
 
+    /// Measure the type of `doc`, a file or copy just read for the clipboard, that has no bounds yet
+    /// (a native document does not store them, and the SVG and CAD readers leave them out), in
+    /// `doc`'s own composite fonts: the clipboard is centered on its bounds. `fonts` is the count of
+    /// font changes ([`super::fonts::generation`]) before the read → the notes of measuring.
+    fn measure_read(doc: &mut Document, fonts: u64) -> Vec<String> {
+        let own = doc.composite_fonts.clone();
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&own);
+        let notes = Session::refresh_text_bounds(doc);
+        doc.type_measured.set(fonts);
+        notes
+    }
+
     /// Union of the objects' visual bounds, with symbol instances measured by the art of the
     /// symbols the clipboard holds.
     pub fn bounds(&self) -> Option<Rect> {
@@ -677,8 +689,8 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(bad(C, "give svg, or dataBase64 of an SVG or SVGZ file")),
     };
     let fonts = super::fonts::generation();
-    let (src, _) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
-    src.type_measured.set(fonts);
+    let (mut src, _) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
+    Clipboard::measure_read(&mut src, fonts);
     let clip = Clipboard::from_document(&src);
     if clip.is_empty() {
         return Err(bad(C, "the SVG has no drawable objects"));

@@ -495,8 +495,19 @@ impl Session {
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
+        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc);
+        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
+            warnings.push(warning.into());
+        }
+        warnings
+    }
+
+    /// [`Session::refresh_text_bounds`] with area type left in the wrap shapes it is stored with.
+    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document) -> Vec<String> {
+        // The document is not open yet: the limit set is another document's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
-        let mut warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
+        let warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
         // Inline graphics in text take their size from their symbols' art (not saved either).
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
@@ -506,9 +517,6 @@ impl Session {
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
         doc.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
-        if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
-            warnings.push(warning.into());
-        }
         warnings
     }
 
@@ -1052,8 +1060,8 @@ fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
 }
 
 /// `clip` with its type measured in the fonts now, in the clipboard's own composite fonts, as
-/// [`measure_document`] measures a document's: inline graphics and complete threads follow. `None`
-/// when none of its type has been measured yet: pasting measures that.
+/// [`measure_document`] measures a document's: inline graphics, text wrap and complete threads
+/// follow. `None` when none of its type has been measured yet: pasting measures that.
 fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     let before = clip.to_document();
     if !text_trees(&before).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_some())) {
@@ -1066,6 +1074,14 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
         remeasure_tree(tree);
     }
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
+    // Area type copied with its wrap objects follows the type in them. The clipboard holds objects
+    // of several layers in one, where type can lie under wrap objects of another layer: then it
+    // keeps its shapes until it is pasted.
+    if cmd::textwrap::wrapped_as_stored(&before)
+        && let Some(warning) = cmd::textwrap::refresh_after_measurement(&mut d)
+    {
+        log::warn!("{warning}");
+    }
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }

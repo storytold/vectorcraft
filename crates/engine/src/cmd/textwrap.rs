@@ -237,6 +237,28 @@ pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static s
     None
 }
 
+/// Whether the area type of `doc` has the shapes the wrap objects in `doc` give it, as large and in
+/// the same place but for the rounding of objects moved together. False for type copied without its
+/// wrap object or with one of another layer, and when there is nothing to resolve or too much of it.
+pub(crate) fn wrapped_as_stored(doc: &Document) -> bool {
+    if !(1..=MAX_WRAP_WORK).contains(&vectorcraft_doc::text::wrap_copy_units(doc)) {
+        return false;
+    }
+    let near = |a: Option<craft_geom::Rect>, b: Option<craft_geom::Rect>| match (a, b) {
+        (Some(a), Some(b)) => [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= 1e-6),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let mut resolved = doc.clone();
+    let changed = vectorcraft_doc::text::resolve_wrap(None, &mut resolved);
+    changed.into_iter().all(|id| match (doc.node(id).map(|n| &n.kind), resolved.node(id).map(|n| &n.kind)) {
+        (Some(NodeKind::Text(stored)), Some(NodeKind::Text(now))) => {
+            stored.wrap.len() == now.wrap.len()
+                && stored.wrap.iter().zip(&now.wrap).all(|(a, b)| a.wrap == b.wrap && near(a.path.bounds(), b.path.bounds()))
+        }
+        _ => false,
+    })
+}
+
 /// Re-resolve the wrap shapes of every area text object (called after each edit).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) {
     let changed = vectorcraft_doc::text::resolve_wrap(Some(before), doc);
