@@ -5723,7 +5723,8 @@ through `$`:
   `Cannot add an object to a Live Paint group` from their `add()` and the shape methods, and nothing is made; a Live
   Paint group that is hidden or locked, or that is in a hidden or locked layer or group, throws the hidden-or-locked
   error above instead. The other groups that `object.newGroup` refuses as `parent` throw an error that names
-  the kind of group from the same methods, and nothing is made. A `PathItem`
+  the kind of group from the same methods, and nothing is made; only the `pathItems` of a compound shape and of a
+  group inside one take new paths, as described above. A `PathItem`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item members
   `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
