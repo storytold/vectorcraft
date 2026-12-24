@@ -454,20 +454,50 @@ fn tab_into_the_rows_gives_them_the_arrow_keys() {
         let (mut h, art) = scene(on);
         select(&mut h, &[art.c]);
         click_name(&mut h, "B", Modifiers::NONE);
-        let search = h.text_field("Search layers").expect("the panel has a search field");
-        h.click(search);
-        assert!(!h.app.ui.layers_ui.focused, "the search field has the keys");
-        for _ in 0..40 {
-            if h.app.ui.layers_ui.focused {
-                break;
-            }
-            h.press(Key::Tab, Modifiers::NONE);
-        }
-        assert!(h.app.ui.layers_ui.focused, "on: {on}, Tab reaches the rows");
+        tab_into_the_rows(&mut h);
         let from = top(&h, art.c);
         let before = highlighted(&h);
         h.press(Key::ArrowDown, Modifiers::NONE);
         assert!(moved(&h, art.c, from, 0.0), "on: {on}, the selected art stays");
         assert_ne!(highlighted(&h), before, "on: {on}, the highlight moves");
+    }
+}
+
+/// Clicks the panel's search field, then presses Tab until the rows have the keys.
+fn tab_into_the_rows(h: &mut Harness) {
+    let search = h.text_field("Search layers").expect("the panel has a search field");
+    h.click(search);
+    assert!(!h.app.ui.layers_ui.focused, "the search field has the keys");
+    for _ in 0..40 {
+        if h.app.ui.layers_ui.focused {
+            break;
+        }
+        h.press(Key::Tab, Modifiers::NONE);
+    }
+    assert!(h.app.ui.layers_ui.focused, "Tab reaches the rows");
+}
+
+/// After a click on a selection square, Delete and Backspace delete the selected art until Tab gives the rows the
+/// keys: then they delete the highlighted row and leave the art selected elsewhere.
+#[test]
+fn tab_into_the_rows_gives_them_delete_after_a_click_that_selected_art() {
+    for on in [false, true] {
+        for key in [Key::Delete, Key::Backspace] {
+            for tab in [false, true] {
+                let (mut h, art) = scene(on);
+                click_name(&mut h, "B", Modifiers::NONE);
+                click_cell(&mut h, "Select art of B", Modifiers::NONE);
+                select(&mut h, &[art.c]);
+                assert_eq!(h.app.ui.layers_ui.handed(), Some(false), "on: {on}, the click leaves {key:?} to the selected art");
+                if tab {
+                    tab_into_the_rows(&mut h);
+                    assert_eq!(h.app.ui.layers_ui.handed(), None, "on: {on}, Tab ends what the click decided");
+                }
+                assert_eq!((highlighted(&h), selected(&h)), (vec![art.b], vec![art.c]), "on: {on}, tab: {tab}, the highlight and the art stay");
+                h.press(key, Modifiers::NONE);
+                h.frames(2);
+                assert_eq!([art.a, art.b, art.c].map(|id| there(&h, id)), [true, !tab, tab], "on: {on}, tab: {tab}, {key:?}");
+            }
+        }
     }
 }
