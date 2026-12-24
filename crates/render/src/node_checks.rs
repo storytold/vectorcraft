@@ -104,13 +104,13 @@ pub(crate) fn owns_stroke(n: &Node, st: &StrokeLayer) -> bool {
 }
 
 /// Symbol art `art` stained by instance `inst` ([`instance_art`]) and placed by `xf`, with
-/// strokes scaled by `xf` when `scale_strokes`.
-pub(crate) fn place(art: &Node, xf: Affine, scale_strokes: bool, inst: Option<&Node>) -> Arc<Node> {
+/// its strokes scaled by `stroke_scale`; `None` keeps their weights.
+pub(crate) fn place(art: &Node, xf: Affine, stroke_scale: Option<f64>, inst: Option<&Node>) -> Arc<Node> {
     let mut placed = match inst {
         Some(i) => brush_fx::instance_art(art, i),
         None => art.clone(),
     };
-    placed.transform(xf, scale_strokes);
+    placed.transform(xf, vectorcraft_doc::Scaling { strokes: stroke_scale.is_some(), stroke_scale, ..Default::default() });
     Arc::new(placed)
 }
 

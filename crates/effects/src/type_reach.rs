@@ -76,10 +76,10 @@ const CLIPPED_MOVED_REACH: Kinds =
     ["clipped moved reach 0", "clipped moved reach 1", "clipped moved reach 2", "clipped moved reach 3", "clipped moved reach 4"];
 
 /// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
-/// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't. The box also holds what the type in `t`'s inline graphics
-/// paints past them.
+/// characters' strokes, miter spikes included, the strokes in its inline graphics
+/// ([`SymbolBoxes::inline_outset`]), and by `outset`: on a path they stand above it and run past its
+/// ends, in an area they can hang past its frame, where its own box ([`Node::visual_bounds_with`])
+/// doesn't. The box also holds what the type in `t`'s inline graphics paints past them.
 pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<Rect> {
     glyphs_box_in(symbols, t, outset, Measure::new(OUTLINED, false))
 }
@@ -87,15 +87,18 @@ pub fn glyphs_box(symbols: &SymbolBoxes, t: &TextObject, outset: f64) -> Option<
 /// [`glyphs_box`], with the type in inline graphics measured as `how` says.
 fn glyphs_box_in(symbols: &SymbolBoxes, t: &TextObject, outset: f64, how: Measure) -> Option<Rect> {
     let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(FontDb::global(), t).bounds);
-    let o = outset.max(t.char_paint_reach());
+    let strokes = symbols.inline_outset(t);
+    let o = outset.max(t.char_paint_reach()).max(strokes);
     let glyphs = (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o));
-    reaching_inlines(symbols, &symbols.document().inline_bounds(), t, how)
-        .into_iter()
-        .fold(glyphs, |acc, i| craft_geom::union_opt(acc, Some((t.xf * i.xf).transform_rect_bbox(i.bounds.inflate(i.past, i.past)))))
+    // The type in a graphic reaches past the art's bounds, and the strokes of that art past the room
+    // those bounds take, so the two add up.
+    let drawn = |i: &ReachingInline| (t.xf * i.xf).transform_rect_bbox(i.bounds.inflate(i.past, i.past)).inflate(strokes, strokes);
+    reaching_inlines(symbols, &symbols.document().inline_bounds(), t, how).iter().fold(glyphs, |acc, i| craft_geom::union_opt(acc, Some(drawn(i))))
 }
 
 /// An inline graphic whose symbol's art holds type that paints past the art's visual bounds. The
-/// graphic scales the strokes in its art, so the reach stretches with the art.
+/// glyphs and their character strokes stretch with the art, so the reach does too. The other strokes
+/// in the art keep their weight at its natural size, which [`SymbolBoxes::inline_outset`] measures.
 struct ReachingInline {
     /// The art's visual bounds at its natural size ([`vectorcraft_doc::Document::symbol_natural_xf`]).
     bounds: Rect,

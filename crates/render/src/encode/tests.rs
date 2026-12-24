@@ -670,6 +670,38 @@ fn output_bounds_hold_brush_art_of_inline_type() {
     assert!(b.x1 > plain.x1 && b.y0 < plain.y0, "the inline's brush art: {b:?}, plain: {plain:?}");
 }
 
+/// The brush art in an inline graphic scales with the type alone, not with the stretch from the
+/// symbol's art to its natural size (here a tenth), also past the first 4,096 placements.
+#[test]
+fn output_bounds_hold_inline_brush_art_of_a_symbol_with_a_natural_size() {
+    for placements in [0, 4096] {
+        let mut d = wide_nib_doc();
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line.clone()) });
+        let side = 0.2 * vectorcraft_doc::SYMBOL_HALF;
+        d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Nib": [side, side] }));
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(5000.0, 5000.0), "A", style.clone());
+        t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
+        let id = d.alloc_id();
+        let xf = craft_geom::Affine::IDENTITY;
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+        let mut children = vec![instance; placements];
+        children.push(Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))));
+        let group = Node::group(d.alloc_id(), children);
+        let mut d = holding(d, group);
+        d.resolve_inline_art();
+
+        let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("the type") };
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let mut drawn = line;
+        d.inline_placement("Nib", t.xf * layout.inlines[0].xf).place(&mut drawn);
+        let want = crate::bounds::output_bounds(&d.symbol_boxes(), &drawn).unwrap();
+        let b = output_bounds(&d).unwrap().inflate(0.5, 0.5);
+        assert!(b.contains_rect(want), "{placements} placements first: {b:?} holds the drawn brush art {want:?}");
+    }
+}
+
 /// A 100 pt nib paints past the estimated stroke reach of a live repeat.
 #[test]
 fn output_bounds_hold_brush_art_of_a_repeat() {
