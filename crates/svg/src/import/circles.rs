@@ -353,6 +353,8 @@ struct Step<'a, 'i> {
 
 struct Reader<'a, 'i, 'm> {
     measure: &'m Measure<'a, 'i>,
+    /// The elements usvg makes something of.
+    held: &'m Held<'a, 'i>,
     /// The style sheets' rules that give any of [`PROPS`].
     rules: Vec<&'m simplecss::Rule<'a>>,
     /// The last element of each id.
@@ -460,6 +462,7 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let mut reader = Reader {
         rules: measure.rules().iter().filter(gives).collect(),
         measure: &measure,
+        held: &held,
         ids,
         repeated,
         own: HashMap::new(),
@@ -698,12 +701,17 @@ fn urls(prop: usize, value: &str) -> Vec<&str> {
 }
 
 impl<'a, 'i> Reader<'a, 'i, '_> {
-    /// The values `n` gives [`PROPS`] itself.
+    /// The values `n` gives [`PROPS`] itself. An element usvg makes nothing of, around one that a
+    /// `<use>` shows, gives none: usvg never takes a value from it, and `budget` counted no tests of
+    /// the style sheets' rules against it, so none are made here.
     fn own(&mut self, n: XNode<'a, 'i>) -> [Own<'a>; PROPS.len()] {
         if let Some(own) = self.own.get(&n.id()) {
             return *own;
         }
         let mut own = [Own::default(); PROPS.len()];
+        if !self.held.holds(n) {
+            return own;
+        }
         for a in n.attributes().filter(|a| read_ns(a.namespace())) {
             // The first of two of one name counts.
             for (o, _) in own.iter_mut().zip(PROPS).filter(|(o, name)| *name == a.name() && o.value.is_none() && !o.inherits) {
@@ -2464,6 +2472,21 @@ mod tests {
         for given in [format!("filter='{functions}'"), format!("style='filter:{functions}'")] {
             assert_eq!(compared(&given), 4000 * 4000 / 4096);
         }
+    }
+
+    /// The style sheets' rules aren't matched against the elements around one a `<use>` shows when
+    /// usvg reads none of them, so `inherit` takes nothing from there.
+    #[test]
+    fn elements_usvg_does_not_read_give_no_values() {
+        let compared = |around: &str, class: &str| {
+            let sheet = format!("<style>.f{{filter:{}}}</style>", "blur(1) ".repeat(4000));
+            let shown = "<rect id='r' width='2' height='2' filter='inherit'/>";
+            let body = format!("{sheet}<{around}><g class='{class}'><g filter='inherit'>{shown}</g></g></{around}><use href='#r'/>");
+            measured(&body).unwrap().listed.compared()
+        };
+        assert_eq!(compared("defs", "f"), 4000 * 4000 / 4096);
+        assert_eq!(compared("metadata", "f"), 0);
+        assert_eq!(compared("defs", "none"), 0);
     }
 
     #[test]
