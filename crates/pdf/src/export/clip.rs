@@ -1,18 +1,29 @@
-//! Long clipping paths, written in parts.
+//! Long filled paths and clipping paths, written in parts.
 //!
 //! Some PDF renderers rasterize a path within a fixed number of pixels along its outline (2^22),
-//! and drop the end of a path that crosses more: the art under such a clipping path then loses
-//! whole areas, at high resolutions only. An opaque image in a clipping path that long is drawn
-//! once for each part of the path instead, each part within a rectangle of its own. An image in two
-//! clipping paths, one inside the other, is drawn once for each part of both.
+//! and drop the end of a path that crosses more: a filled path that long, and the art under such a
+//! clipping path, then loses whole areas, at high resolutions only. A path that long is drawn in parts
+//! instead, each within a rectangle of its own:
+//!
+//! - A path filled with an opaque paint is filled once for each part.
+//! - An opaque image in a clipping path is drawn once for each part of the path. An image in two
+//!   clipping paths, one inside the other, is drawn once for each part of both. In a file without
+//!   transparency and in a PDF knockout group, so is other opaque art.
+//! - Other fills, and other art in a clipping path, would show where neighboring parts overlap. They are
+//!   drawn once, through a soft mask that the parts are filled in.
+//!
+//! [`super::long_stroke`] does the same for strokes.
 
 use std::sync::Arc;
 
 use kurbo::{ParamCurve, PathSeg, Point};
 
 use super::entry::MAX_PDF14_REAL;
-use super::exporter::{ctm, rule, to_path};
-use super::{Affine, BezPath, BlendMode, Exporter, FillRule, Node, NodeKind, Path, PathEl, Rect, Shape, Surface, krilla};
+use super::exporter::{alpha_mask, ctm, rule, to_path, white};
+use super::nodes::opaque_paint;
+use super::{
+    Affine, AppearanceItem, BezPath, BlendMode, Exporter, Fill, FillRule, Node, NodeKind, NormalizedF32, Path, PathEl, Rect, Shape, Surface, krilla,
+};
 
 /// The longest outline of one part, in points across and down the page: 2400 dpi crosses less than
 /// 2^22 pixels along it.
@@ -26,24 +37,35 @@ const OVERLAP: f64 = 2.0;
 
 /// The most parts a path is written in, which bounds the time and memory they take. A path that needs
 /// more is written whole.
-const MAX_PARTS: usize = 128;
+pub(super) const MAX_PARTS: usize = 128;
+
+/// The most objects drawn again for the parts of a clipping path, over all of its parts and those of the
+/// clipping paths in the art. Art that needs more stays in the whole path.
+const MAX_REPEATED: usize = 1 << 14;
 
 /// The lengths [`split`] works to, in the space of the path.
 #[derive(Clone, Copy)]
-struct Limits {
-    outline: f64,
-    overlap: f64,
+pub(super) struct Limits {
+    pub(super) outline: f64,
+    pub(super) overlap: f64,
 }
 
 impl Limits {
     /// The lengths for a path that `to_page` places on the page: no outline within them is longer than
     /// [`MAX_OUTLINE`] there, and no overlap across a vertical or horizontal line of the path's own
     /// space is narrower than [`OVERLAP`]. `None` for a transform that draws nothing.
-    fn on_page(to_page: Affine) -> Option<Self> {
+    pub(super) fn on_page(to_page: Affine) -> Option<Self> {
         let [a, b, c, d, _, _] = to_page.as_coeffs();
         let longest = (a.abs() + b.abs()).max(c.abs() + d.abs());
         let limits = Self { outline: MAX_OUTLINE / longest, overlap: OVERLAP * a.hypot(b).max(c.hypot(d)) / to_page.determinant().abs() };
         (limits.outline > 0.0 && limits.outline.is_finite() && limits.overlap.is_finite()).then_some(limits)
+    }
+
+    /// Whether an overlap can be lost somewhere in `area`: paths are written as `f32`, which rounds it away
+    /// far from the origin.
+    pub(super) fn loses_overlap(self, area: Rect) -> bool {
+        let farthest = [area.x0, area.x1, area.y0, area.y1].iter().fold(0.0_f64, |far, v| far.max(v.abs()));
+        farthest * f64::from(f32::EPSILON) * 4.0 > self.overlap
     }
 
     /// Whether the outline of `path`, with its contours closed, may be longer than one part.
@@ -61,6 +83,24 @@ type Contours = Vec<Vec<PathSeg>>;
 struct Part {
     area: Rect,
     paths: Vec<BezPath>,
+}
+
+/// A [`Part`] as it is written on a surface: its rectangle and its paths.
+struct WrittenPart {
+    bounds: Rect,
+    area: Path,
+    paths: Vec<Path>,
+}
+
+/// Fills `parts`, each of one path, with the current fill of `s`.
+fn draw_parts(s: &mut Surface, parts: &[WrittenPart]) {
+    for part in parts {
+        s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
+        for path in &part.paths {
+            s.draw_path(path);
+        }
+        s.pop();
+    }
 }
 
 /// A line across the page that parts are cut along, and the side of it to cut off.
@@ -82,11 +122,112 @@ impl Cut {
 }
 
 impl Exporter<'_> {
+    /// Fills `bp` (`path`) with `fill`, in parts when it is longer than some renderers draw on `page`
+    /// ([`Self::written_parts`]). `opaque`: the paint is opaque everywhere. A fill that shows what is
+    /// below it is painted once, through a mask of the parts, or whole where there can be no mask
+    /// ([`Self::masks_parts`]).
+    pub(super) fn fill_path(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), fill: Fill, opaque: bool, page: Rect) {
+        let over = self.covers(s, opaque, fill.opacity);
+        let parts = if over || self.masks_parts(s) { self.written_parts(s, &[bp], page, page) } else { None };
+        s.set_stroke(None);
+        match parts {
+            None => {
+                s.set_fill(Some(fill));
+                s.draw_path(path);
+            }
+            Some(parts) if over => {
+                s.set_fill(Some(fill));
+                draw_parts(s, &parts);
+            }
+            Some(parts) => {
+                let mask = parts_mask(s, &parts, fill.rule);
+                self.masked = true;
+                self.fill_through(s, mask, fill, bp.control_box(), page);
+            }
+        }
+    }
+
+    /// Whether paint of `opacity`, whose colors are opaque when `opaque`, covers what is below it on `s`,
+    /// so that painting an area twice shows the same as painting it once. In a file or on a page without
+    /// transparency every paint does.
+    pub(super) fn covers(&self, s: &Surface, opaque: bool, opacity: NormalizedF32) -> bool {
+        (opaque || self.pdf13 || self.flattened) && opacity == NormalizedF32::ONE && !s.compositing().blends
+    }
+
+    /// Whether art can be drawn on `s` through a mask of parts: the file can hold soft masks, the flattener
+    /// didn't leave the page without transparency (unless the art blends all the same, as overprinting
+    /// characters on plates do), and the art is in no PDF knockout group, where it would knock out what the
+    /// mask hides of it too.
+    pub(super) fn masks_parts(&self, s: &Surface) -> bool {
+        let compositing = s.compositing();
+        !self.pdf13 && (!self.flattened || compositing.blends) && !compositing.knocks_out
+    }
+
+    /// Paints `fill` through `mask`, over what `page` shows of `area`.
+    pub(super) fn fill_through(&self, s: &mut Surface, mask: krilla::mask::Mask, fill: Fill, area: Rect, page: Rect) {
+        let area = page.inflate(1.0, 1.0).intersect(area);
+        s.push_mask(mask);
+        if let Some(area) = to_path(s, &area.to_path(0.1)) {
+            s.set_fill(Some(Fill { rule: krilla::paint::FillRule::NonZero, ..fill }));
+            s.draw_path(&area);
+        }
+        s.pop();
+    }
+
+    /// Clips what is drawn next to `bp` (`path`, filled by `rule`): through a soft mask of its parts when
+    /// it is longer than some renderers draw on `page`, where there can be one ([`Self::masks_parts`]).
+    /// One [`Surface::pop`] ends it.
+    pub(super) fn push_clip(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), rule: krilla::paint::FillRule, page: Rect) {
+        let parts = if self.masks_parts(s) { self.written_parts(s, &[bp], page, page) } else { None };
+        match parts {
+            Some(parts) => {
+                let mask = parts_mask(s, &parts, rule);
+                self.masked = true;
+                s.push_mask(mask);
+            }
+            None => s.push_clip_path(path, &rule),
+        }
+    }
+
+    /// `outlines`, which clip inside one another, in the parts that cover what `page` shows of them
+    /// within `within`. `None` when each is short enough on `page` to write whole, or they can't be
+    /// divided ([`parts`]) or written in parts.
+    fn written_parts(&self, s: &Surface, outlines: &[&BezPath], page: Rect, within: Rect) -> Option<Vec<WrittenPart>> {
+        let limits = Limits::on_page(Affine::scale(self.page_unit) * ctm(s))?;
+        if !outlines.iter().any(|path| limits.may_be_passed_by(path)) {
+            return None;
+        }
+        let on_page = page.inflate(1.0, 1.0);
+        let shown = outlines.iter().fold(on_page.intersect(within), |shown, path| shown.intersect(path.control_box()));
+        if limits.loses_overlap(shown) {
+            return None;
+        }
+        let parts = parts(outlines, on_page, shown, limits)?;
+        if parts.iter().any(|p| self.past_reals(s, p.area) || p.paths.iter().any(|path| self.past_reals(s, path.control_box()))) {
+            return None;
+        }
+        let written = |p: &Part| {
+            let paths: Option<Vec<Path>> = p.paths.iter().map(|path| to_path(s, path)).collect();
+            Some(WrittenPart { bounds: p.area, area: to_path(s, &p.area.to_path(0.1))?, paths: paths? })
+        };
+        parts.iter().map(written).collect()
+    }
+
+    /// Whether the file can't hold a fraction of a point somewhere in `b`, as where parts meet: PDF 1.3,
+    /// PDF 1.4 and PDF/A files hold them only so far from the origin.
+    pub(super) fn past_reals(&self, s: &Surface, b: Rect) -> bool {
+        let b = ctm(s).transform_rect_bbox(b);
+        let limited = !self.sixteen_bit || !self.sweeps;
+        // A page counts up from its bottom, and a form down from its top.
+        limited && [b.x0, b.x1, b.y0, b.y1, self.page_height - b.y0, self.page_height - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
+    }
+
     /// Draws the art `rest` of a clip group in the clipping path `clip` part by part. `false`, with
     /// nothing drawn, when the path is short enough on `page` to write whole, or can't be divided
-    /// ([`parts`]), or the art is not one opaque image, which can be painted over itself where parts
-    /// overlap. The image can be in one more clip group ([`inner_clip`]): each part is then in both
-    /// clipping paths, so the gaps the inner one leaves stay open.
+    /// ([`Self::written_parts`]), or the art can't be painted over itself where parts overlap: only one
+    /// opaque image is, and where there can be no soft mask ([`Self::masks_parts`]), other opaque art
+    /// ([`Self::repeats`]). The art can be in one more clip group ([`inner_clip`]): each part is then in
+    /// both clipping paths, so the gaps the inner one leaves stay open.
     pub(super) fn clipped_in_parts(&mut self, s: &mut Surface, clip: &(BezPath, FillRule), rest: &[Arc<Node>], page: Rect) -> bool {
         let Some(limits) = Limits::on_page(Affine::scale(self.page_unit) * ctm(s)) else { return false };
         let inner = inner_clip(rest, self.knockout);
@@ -94,7 +235,10 @@ impl Exporter<'_> {
             return false;
         }
         let art = inner.map_or(rest, |(_, art)| art);
-        let Some(image) = self.one_image(art) else { return false };
+        let image = self.one_image(art);
+        if image.is_none() && (self.masks_parts(s) || self.knockout) {
+            return false;
+        }
         let inner = match inner {
             Some((inner, _)) => match vectorcraft_effects::clip_outline(inner) {
                 // One a file can't hold draws nothing.
@@ -105,49 +249,60 @@ impl Exporter<'_> {
         };
         let clips: Vec<&(BezPath, FillRule)> = std::iter::once(clip).chain(&inner).collect();
         let outlines: Vec<&BezPath> = clips.iter().map(|c| &c.0).collect();
-        if !outlines.iter().any(|path| limits.may_be_passed_by(path)) {
+        let Some(parts) = self.written_parts(s, &outlines, page, image.unwrap_or(page)) else { return false };
+        let objects: usize = art.iter().map(|n| n.count()).sum();
+        // The path around this one, when it is in parts, counted this art once already.
+        let (left, times) = self.repeats_left.map_or((MAX_REPEATED, parts.len()), |left| (left, parts.len().saturating_sub(1)));
+        let Some(left) = left.checked_sub(objects.saturating_mul(times)) else { return false };
+        // Read last: it can decode images.
+        let opaque = if image.is_some() { self.is_opaque(art) } else { art.iter().all(|n| self.repeats(n)) };
+        if !opaque {
             return false;
         }
-        let on_page = page.inflate(1.0, 1.0);
-        let shown = outlines.iter().fold(on_page.intersect(image), |shown, path| shown.intersect(path.control_box()));
-        // Paths are written as `f32`, which rounds an overlap away this far from the origin.
-        let farthest = [shown.x0, shown.x1, shown.y0, shown.y1].iter().fold(0.0_f64, |far, v| far.max(v.abs()));
-        if farthest * f64::from(f32::EPSILON) * 4.0 > limits.overlap {
-            return false;
-        }
-        let Some(parts) = parts(&outlines, on_page, shown, limits) else { return false };
-        // The lines between parts are at fractions of a point, which PDF 1.3, PDF 1.4 and PDF/A files
-        // hold only so far from the origin.
-        let limited = !self.sixteen_bit || !self.sweeps;
-        let to_sheet = ctm(s);
-        let far = |b: Rect| {
-            let b = to_sheet.transform_rect_bbox(b);
-            // A page counts up from its bottom, and a form down from its top.
-            [b.x0, b.x1, b.y0, b.y1, self.page_height - b.y0, self.page_height - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
-        };
-        if limited && parts.iter().any(|p| far(p.area) || p.paths.iter().any(|path| far(path.control_box()))) {
-            return false;
-        }
-        // Read last: it can decode the image.
-        if !self.is_opaque(art) {
-            return false;
-        }
-        let written = |p: &Part| {
-            let paths: Option<Vec<Path>> = p.paths.iter().map(|path| to_path(s, path)).collect();
-            Some((to_path(s, &p.area.to_path(0.1))?, paths?))
-        };
-        let Some(parts) = parts.iter().map(written).collect::<Option<Vec<_>>>() else { return false };
-        for (area, paths) in parts {
-            s.push_clip_path(&area, &krilla::paint::FillRule::NonZero);
-            for (path, clip) in paths.iter().zip(&clips) {
+        // The clipping paths in the art are divided again in each part, while there is some left.
+        let outermost = self.repeats_left.replace(left).is_none();
+        for part in parts {
+            s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
+            for (path, clip) in part.paths.iter().zip(&clips) {
                 s.push_clip_path(path, &rule(clip.1));
             }
-            self.children(s, art, page);
-            for _ in 0..=paths.len() {
+            // Several objects: those outside the part are left out of it.
+            self.children(s, art, if image.is_some() { page } else { part.bounds });
+            for _ in 0..=part.paths.len() {
                 s.pop();
             }
         }
+        if outermost {
+            self.repeats_left = None;
+        }
         true
+    }
+
+    /// Whether `n` drawn over itself shows the same as drawn once: it is made of paths filled and stroked
+    /// with opaque colors and gradients and of opaque images, without effects, blend modes or brushes.
+    fn repeats(&mut self, n: &Arc<Node>) -> bool {
+        if !n.visible {
+            return true;
+        }
+        if !drawn_as_is(n) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => n.appearance.items.iter().all(|item| {
+                let (blend, brush, fill) = match item {
+                    AppearanceItem::Fill(f) => (f.blend, false, true),
+                    AppearanceItem::Stroke(st) => (st.blend, st.brush.is_some(), false),
+                };
+                let plain = item.opacity() >= 1.0 && item.effects().is_empty() && blend == BlendMode::Normal && !brush;
+                !item.visible() || (plain && opaque_paint(item.paint()) && !self.area_paint(item.paint(), fill))
+            }),
+            NodeKind::Group { children, .. } => !n.isolate && !n.knocks_out(self.knockout) && children.iter().all(|c| self.repeats(c)),
+            NodeKind::Image(_) => {
+                let one = std::slice::from_ref(n);
+                self.one_image(one).is_some() && self.is_opaque(one)
+            }
+            _ => false,
+        }
     }
 
     /// The bounds of `art` when it is one image that paints its pixels as they are.
@@ -174,6 +329,15 @@ impl Exporter<'_> {
     }
 }
 
+/// A mask of `parts`, each of one path filled by `rule`.
+fn parts_mask(s: &mut Surface, parts: &[WrittenPart], rule: krilla::paint::FillRule) -> krilla::mask::Mask {
+    alpha_mask(s, |ms| {
+        ms.set_stroke(None);
+        ms.set_fill(Some(Fill { paint: white(), opacity: NormalizedF32::ONE, rule }));
+        draw_parts(ms, parts);
+    })
+}
+
 /// Whether `n` is drawn, with nothing that changes how what it holds or paints is drawn.
 fn drawn_as_is(n: &Node) -> bool {
     n.visible && n.opacity >= 1.0 && n.blend == BlendMode::Normal && n.appearance.effects.is_empty() && n.extras().mask.is_none()
@@ -193,9 +357,22 @@ fn inner_clip(art: &[Arc<Node>], knockout: bool) -> Option<(&Node, &[Arc<Node>])
 }
 
 /// How far `seg` goes across and down, along its control points: at least as far as the curve does.
-fn outline(seg: &PathSeg) -> f64 {
+pub(super) fn outline(seg: &PathSeg) -> f64 {
     let c = seg.to_cubic();
     [(c.p0, c.p1), (c.p1, c.p2), (c.p2, c.p3)].iter().map(|(a, b)| (b.x - a.x).abs() + (b.y - a.y).abs()).sum()
+}
+
+/// The path along `segs`, which are joined, in one subpath. [`BezPath::from_path_segments`] starts a new
+/// one after a piece of a segment whose end is a rounding error away from the start of the next segment.
+pub(super) fn subpath(segs: impl IntoIterator<Item = PathSeg>) -> BezPath {
+    let mut path = BezPath::new();
+    for seg in segs {
+        if path.elements().is_empty() {
+            path.move_to(seg.start());
+        }
+        path.push(seg.as_path_el());
+    }
+    path
 }
 
 /// The [`outline`] of all of `contours`.
@@ -287,7 +464,7 @@ fn split(paths: Vec<Contours>, area: Rect, limits: Limits, out: &mut Vec<Part>) 
         let joined = |contours: Contours| {
             let mut path = BezPath::new();
             for contour in contours {
-                path.extend(BezPath::from_path_segments(contour.into_iter()));
+                path.extend(subpath(contour));
                 path.close_path();
             }
             path
@@ -459,6 +636,24 @@ mod tests {
                 let p = Point::new(f64::from(i) + 0.37, f64::from(j) * 4.0 + 0.83);
                 assert_eq!(winding(&parts, p), Some(path.winding(p)), "at {p:?}");
             }
+        }
+    }
+
+    /// The end of a piece of a line from 64.1 to 480.7 is a rounding error away from 480.7, where the next
+    /// line starts.
+    #[test]
+    fn a_contour_cut_at_fractions_of_a_point_stays_one_subpath() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 64.1));
+        for i in 1..40 {
+            path.line_to((f64::from(i) * 4.0, if i % 2 == 0 { 64.1 } else { 480.7 }));
+        }
+        path.close_path();
+        let parts = parts(&path, path.control_box(), Limits { outline: 5000.0, overlap: 1.0 }).unwrap();
+        assert!(parts.len() > 2, "{} parts", parts.len());
+        for part in &parts {
+            let starts = part.paths[0].elements().iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count();
+            assert_eq!(starts, 1, "subpaths of the part at {:?}", part.area);
         }
     }
 
