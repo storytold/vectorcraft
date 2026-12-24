@@ -1195,18 +1195,10 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
             dst.swatches.push(swatch.clone());
         }
     }
-    let mut brushes = vectorcraft_brush::library(dst);
-    let had = brushes.len();
-    for name in &used.brushes {
-        if !brushes.iter().any(|b| b.name == *name)
-            && let Some(brush) = src_brushes.iter().find(|b| b.name == *name)
-        {
-            brushes.push(brush.clone());
-        }
-    }
-    if brushes.len() > had {
-        vectorcraft_brush::store(dst, &brushes);
-    }
+    let held = vectorcraft_brush::library(dst);
+    let lacks = |name: &&String| !held.iter().any(|b| b.name == **name);
+    let brushes: Vec<Brush> = used.brushes.iter().filter(lacks).filter_map(|name| src_brushes.iter().find(|b| b.name == *name)).cloned().collect();
+    vectorcraft_brush::append(dst, &brushes);
     let named =
         |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
     let fonts: Vec<CompositeFont> = families.union(&dimension_families).filter_map(named).cloned().collect();
@@ -1312,7 +1304,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
         }
         any
     };
-    let mut dst_brushes = vectorcraft_brush::library(dst);
+    let dst_brushes = vectorcraft_brush::library(dst);
     let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
     let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| a == b && !moves_art(b));
     // The document's graph designs are shared here, and the loop below copies those that draw
@@ -1434,19 +1426,17 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             dst.graph_designs.push(def);
         }
     }
-    let new_brushes = copies(&brushes);
-    if !new_brushes.is_empty() {
-        for (old, new) in new_brushes {
-            if let Some(mut def) = src_brushes.iter().find(|b| b.name == old).cloned() {
-                def.name = new.to_string();
-                for a in brush_art(&mut def) {
-                    refs(a, &mut rename);
-                }
-                dst_brushes.push(def);
+    let mut new_brushes = vec![];
+    for (old, new) in copies(&brushes) {
+        if let Some(mut def) = src_brushes.iter().find(|b| b.name == old).cloned() {
+            def.name = new.to_string();
+            for a in brush_art(&mut def) {
+                refs(a, &mut rename);
             }
+            new_brushes.push(def);
         }
-        vectorcraft_brush::store(dst, &dst_brushes);
     }
+    vectorcraft_brush::append(dst, &new_brushes);
     for (old, new) in copies(&swatches) {
         if let Some(mut w) = src.swatch(old).cloned() {
             w.name = new.to_string();
