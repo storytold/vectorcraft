@@ -441,10 +441,12 @@ fn a_raised_rgb_black_is_compensated_when_asked() {
     for intent in [Intent::Perceptual, Intent::RelativeColorimetric, Intent::Saturation] {
         for bpc in [true, false] {
             let (black, white, one) = converted(intent, bpc);
-            for black in [black, one] {
-                assert!(black.iter().all(|v| if bpc { *v < 0.02 } else { *v > 0.3 }), "{intent:?}, {bpc}: {black:?}");
+            let as_asked = |v| if bpc { v < 0.02 } else { v > 0.3 };
+            for [r, g, b] in [black, one] {
+                assert!(as_asked(r) && as_asked(g) && as_asked(b), "{intent:?}, {bpc}: {r} {g} {b}");
             }
-            assert!(white.iter().all(|v| *v > 0.98), "{intent:?}, {bpc}: {white:?}");
+            let [r, g, b] = white;
+            assert!(r > 0.98 && g > 0.98 && b > 0.98, "{intent:?}, {bpc}: {white:?}");
         }
     }
     let absolute = Intent::AbsoluteColorimetric;
