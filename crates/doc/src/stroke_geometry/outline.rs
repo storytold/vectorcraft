@@ -14,7 +14,7 @@ use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_boolean, try_unite_all};
-use kurbo::{BezPath, Line, ParamCurve, PathEl, PathSeg, Rect, Shape};
+use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
 
 use super::expand::expand_lobes;
 use super::{
@@ -266,25 +266,52 @@ fn keep_recent<T>(memo: &mut Vec<T>, entry: T, elements: impl Fn(&T) -> usize) {
     memo.insert(0, entry);
 }
 
-/// The tolerances of the two outlines a click on a closed path of one curve is tested against: the
-/// one strokes are written with and the one the canvas draws with at 100%. A corner's inner side
-/// joins the widths of its two ends in one of two ways, depending on how long the flattened pieces
-/// beside it are, and one of the ways paints more. A click hits what both outlines paint.
-const LOOP_TOLS: [f64; 2] = [OUTLINE_TOL, 0.25];
+/// How far an outline made at tolerance `tol` can lie inside the exact edge of its stroke: the curve
+/// is flattened and its side is fitted, each within `tol`.
+fn outline_slack(tol: f64) -> f64 {
+    2.0 * tol
+}
 
-/// The outlines of a stroke with a width profile along a closed path of one curve.
+/// The tolerance at which a stroke `width` wide is flattened for the canvas at 100%, on a display
+/// with one pixel for each point. Strokes narrower than a pixel are flattened more finely, and with
+/// trimming on ([`trims_inner_lobes`]) no stroke is flattened more coarsely than [`OUTLINE_TOL`].
+fn canvas_tol(width: f64) -> f64 {
+    let tol = if width < 1.0 { (width / 32.0).max(1e-4) } else { 0.25 };
+    if trims_inner_lobes() { tol.min(OUTLINE_TOL) } else { tol }
+}
+
+/// The outlines that show what a stroke with a width profile paints at the corner of a closed path of
+/// one curve. The inner side of the corner joins the widths of the curve's two ends in one of two
+/// ways: they meet on the line that halves the corner, or both run on through the corner, which
+/// paints more. Which one depends on how long the flattened pieces beside the corner are, and so on
+/// the tolerance.
 struct LoopOutline {
-    seg: PathSeg,
-    layer: StrokeLayer,
-    /// One for each of [`LOOP_TOLS`].
-    bodies: [BezPath; 2],
+    /// The curve, the stroke layer and the trimming key.
+    key: (PathSeg, StrokeLayer, u64),
+    /// The outline at [`OUTLINE_TOL`], as strokes are written.
+    written: BezPath,
+    /// The outline at [`canvas_tol`] and that tolerance, when it is another one.
+    drawn: Option<(BezPath, f64)>,
 }
 
 impl LoopOutline {
     /// The number of path elements and profile points retained by the key and the outlines.
     fn elements(&self) -> usize {
-        self.bodies.iter().map(|body| body.elements().len()).sum::<usize>() + self.layer.profile.as_ref().map_or(0, |profile| profile.points.len())
+        self.written.elements().len()
+            + self.drawn.as_ref().map_or(0, |(body, _)| body.elements().len())
+            + self.key.1.profile.as_ref().map_or(0, |profile| profile.points.len())
     }
+
+    /// Does the outline of the canvas paint within `tol` of `p`? It counts as wide as the exact edge
+    /// ([`outline_slack`]).
+    fn drawn_near(&self, p: Point, tol: f64) -> bool {
+        self.drawn.as_ref().is_none_or(|(body, drawn_tol)| paints_near(body, p, tol + outline_slack(*drawn_tol)))
+    }
+}
+
+/// Is `p` in the filled `outline` or within `tol` of its edge?
+fn paints_near(outline: &BezPath, p: Point, tol: f64) -> bool {
+    fill_contains(outline, FillRule::NonZero, p) || stroke_contains(outline, 0.0, tol, p)
 }
 
 thread_local! {
@@ -295,45 +322,67 @@ thread_local! {
 /// Run `probe` on the outlines of what `st`, a stroke with a width profile, paints along the closed
 /// path of the one curve `seg`: without its dashes, before an aligned stroke is kept on its side, and
 /// with the inner lobes of tight turns, which [`trimmed_stroke_hit`] takes out.
-fn with_loop_outline<R>(st: &StrokeLayer, seg: &PathSeg, probe: impl FnOnce(&[BezPath]) -> R) -> Option<R> {
+fn with_loop_outline<R>(st: &StrokeLayer, seg: &PathSeg, probe: impl FnOnce(&LoopOutline) -> R) -> Option<R> {
+    let trim = trim_key();
     LOOP_OUTLINE.with_borrow_mut(|memo| {
-        if let Some(index) = memo.iter().position(|entry| entry.seg == *seg && entry.layer == *st) {
+        let kept = memo.iter().position(|entry| {
+            let (curve, layer, trim_at_build) = &entry.key;
+            *trim_at_build == trim && curve == seg && layer == st
+        });
+        if let Some(index) = kept {
             memo[..=index].rotate_right(1);
         } else {
             let line = BezPath::from_vec(vec![PathEl::MoveTo(seg.start()), seg.as_path_el(), PathEl::ClosePath]);
             let (width, profile) = (aligned_width(st, true), st.profile.as_ref()?);
-            let bodies = LOOP_TOLS.map(|tol| width_outline_untrimmed(&line, width, profile, st, tol));
-            keep_recent(memo, LoopOutline { seg: *seg, layer: st.clone(), bodies }, LoopOutline::elements);
+            let outline = |tol: f64| width_outline_untrimmed(&line, width, profile, st, tol);
+            let tol = canvas_tol(width);
+            let entry = LoopOutline {
+                key: (*seg, st.clone(), trim),
+                written: outline(OUTLINE_TOL),
+                drawn: (tol != OUTLINE_TOL).then(|| (outline(tol), tol)),
+            };
+            keep_recent(memo, entry, LoopOutline::elements);
         }
-        Some(probe(&memo.first()?.bodies))
+        Some(probe(memo.first()?))
     })
 }
 
 /// Does `st`, a stroke with a width profile along the closed path of the one curve `seg`, paint within
-/// `tol` of `p`? An aligned stroke counts on both sides of the path.
+/// `tol` of `p` in both outlines of [`LoopOutline`]? An aligned stroke counts on both sides of the
+/// path. The caller asks this near the corner only: elsewhere the profile gives the exact width.
 pub(crate) fn loop_outline_hit(st: &StrokeLayer, seg: &PathSeg, p: Point, tol: f64) -> bool {
-    let paints = |body: &BezPath| fill_contains(body, FillRule::NonZero, p) || stroke_contains(body, 0.0, tol, p);
-    with_loop_outline(st, seg, |bodies| bodies.iter().all(paints)).unwrap_or(false)
+    with_loop_outline(st, seg, |outline| paints_near(&outline.written, p, tol + outline_slack(OUTLINE_TOL)) && outline.drawn_near(p, tol))
+        .unwrap_or(false)
 }
 
-/// Does the stroke of [`loop_outline_hit`] paint along part of `probe`? For an aligned stroke `side`
-/// is the whole path, its fill rule and whether the stroke paints inside it.
-pub(crate) fn loop_outline_hit_segment(st: &StrokeLayer, seg: &PathSeg, probe: Line, side: Option<(&BezPath, FillRule, bool)>) -> bool {
-    with_loop_outline(st, seg, |bodies| {
-        if !bodies.iter().all(|body| probe_bounds(body).overlaps(probe.bounding_box())) {
+/// Does the stroke of [`loop_outline_hit`] paint along part of `probe` where `at_corner` holds? For
+/// an aligned stroke `side` is the whole path, its fill rule and whether the stroke paints inside it.
+pub(crate) fn loop_outline_hit_segment(
+    st: &StrokeLayer,
+    seg: &PathSeg,
+    probe: Line,
+    side: Option<(&BezPath, FillRule, bool)>,
+    at_corner: impl Fn(Point) -> bool,
+) -> bool {
+    with_loop_outline(st, seg, |outline| {
+        if !probe_bounds(&outline.written).overlaps(probe.bounding_box()) {
             return false;
         }
         // Between these cuts the probe stays in or out of each outline and on one side of the path.
+        // It is nearest to the canvas's round join where it is nearest to the corner.
         let crossings =
             |path: &BezPath| -> Vec<f64> { path.segments().flat_map(|s| s.intersect_line(probe)).map(|x| x.line_t.clamp(0.0, 1.0)).collect() };
-        let mut cuts = vec![0.0, 1.0];
-        cuts.extend(bodies.iter().flat_map(crossings));
+        let mut cuts = vec![0.0, 1.0, probe.nearest(seg.start(), 1e-9).t];
+        cuts.extend(crossings(&outline.written));
+        cuts.extend(outline.drawn.as_ref().map(|(body, _)| crossings(body)).unwrap_or_default());
         cuts.extend(side.map(|(path, ..)| crossings(path)).unwrap_or_default());
         cuts.sort_unstable_by(f64::total_cmp);
         cuts.windows(2).filter(|t| t[1] - t[0] > 1e-9).any(|t| {
-            let mid = probe.eval(0.5 * (t[0] + t[1]));
-            bodies.iter().all(|body| fill_contains(body, FillRule::NonZero, mid))
-                && side.is_none_or(|(path, rule, inside)| fill_contains(path, rule, mid) == inside)
+            let mid = 0.5 * (t[0] + t[1]);
+            let at = probe.eval(mid);
+            fill_contains(&outline.written, FillRule::NonZero, at)
+                && side.is_none_or(|(path, rule, inside)| fill_contains(path, rule, at) == inside)
+                && [t[0], mid, t[1]].into_iter().map(|t| probe.eval(t)).any(|p| at_corner(p) && outline.drawn_near(p, 0.0))
         })
     })
     .unwrap_or(false)

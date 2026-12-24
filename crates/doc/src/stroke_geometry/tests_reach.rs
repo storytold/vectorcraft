@@ -172,8 +172,8 @@ fn clicks_cover_a_loop_of_one_curve_with_another_width_at_each_end() {
                     (st.align, st.join, st.profile) = (align, join, Some(profile.clone()));
                     let what = format!("{name} {align:?} {join:?} {weight}");
                     check_misses(&loop_, &st, &what);
-                    // The two outlines a click is tested against join a thinner stroke's corner in
-                    // different ways, and only what both paint hits.
+                    // The two outlines a click at the corner is tested against join a thinner
+                    // stroke's ends in different ways, and only what both paint hits.
                     if weight == 24.0 {
                         check(&loop_, &st, &what);
                     }
