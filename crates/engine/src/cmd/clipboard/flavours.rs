@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, ImageObject, Node, NodeId, NodeKind, TextObject}
 
 use crate::EngineError;
 
-use super::super::place::pt_per_px;
+use super::super::place::{adopt::leave_planes, pt_per_px};
 use super::super::{fileio, links};
 use super::private::PRIVATE;
 use super::{Clipboard, CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, looks_like_svg, point_param, str_param};
@@ -672,7 +672,8 @@ fn import_picture(s: &mut Session, p: &Value, cmd: &str, name: &str, bytes: &[u8
 }
 
 /// Replace the clipboard with every object of `loaded`, a file read as `document.open` reads it
-/// (command `cmd`). The layers are left out, and the objects of a hidden layer come in hidden.
+/// (command `cmd`). The layers and the perspective grid are left out: the objects of a hidden layer
+/// come in hidden, and those on a plane of the grid on none.
 fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Loaded) -> Result<Value> {
     loaded.doc.drop_edit_modes();
     for layer in loaded.doc.layers.iter_mut().filter(|l| !l.visible) {
@@ -680,7 +681,8 @@ fn import_loaded(s: &mut Session, p: &Value, cmd: &str, mut loaded: fileio::Load
             std::sync::Arc::make_mut(object).visible = false;
         }
     }
-    let clip = Clipboard::from_document(&loaded.doc);
+    let mut clip = Clipboard::from_document(&loaded.doc);
+    leave_planes(&mut clip.nodes);
     if clip.is_empty() {
         return Err(bad(cmd, "the picture has no objects"));
     }

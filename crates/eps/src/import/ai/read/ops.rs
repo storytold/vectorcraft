@@ -517,6 +517,8 @@ impl<'a> Reader<'a> {
                     self.blend_record = Some((len as usize, vec![]));
                 } else if name == crate::import::ai::envelope::PLUGIN {
                     self.end_envelope();
+                } else if name == super::perspective::PLUGIN {
+                    self.end_perspective_group();
                 }
             }
             "XD" => self.pen_samples_op(),
@@ -1086,6 +1088,7 @@ impl<'a> Reader<'a> {
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);
+        super::perspective::take_plane(look, &object);
         if !hidden {
             self.drawn_looks += 1;
         }

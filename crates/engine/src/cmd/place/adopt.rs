@@ -11,6 +11,7 @@ use std::sync::Arc;
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_tools::distort::perspective::{attachment, release};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -1005,7 +1006,8 @@ fn map_renamed_raster_keys(
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
-/// `nodes` at the names they got.
+/// `nodes` at the names they got. The perspective grid of `src` stays there, so `nodes` leave its
+/// planes ([`leave_planes`]).
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
@@ -1173,7 +1175,20 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst.swatches.push(w);
         }
     }
+    leave_planes(nodes);
     Ok(())
+}
+
+/// Take `nodes`, and all they hold, off the perspective planes of the document they come from, as
+/// Release with Perspective does.
+pub(crate) fn leave_planes(nodes: &mut [Node]) {
+    for n in nodes {
+        each_mut(n, &mut |n| {
+            if attachment(n).is_some() {
+                release(n);
+            }
+        });
+    }
 }
 
 #[cfg(test)]

@@ -632,7 +632,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Clipping path `n`'s fills as a path of their own, taken off `n`; `None` when it has no fill. The path keeps `n`'s
-    /// transparency, visibility, lock and opacity mask, and none of its other attributes.
+    /// transparency, visibility, lock, opacity mask and perspective plane, and none of its other attributes.
     pub(super) fn fill_apart(&mut self, n: &mut Node) -> Option<Node> {
         let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
         if !n.appearance.items.iter().any(is_fill) {
@@ -669,6 +669,7 @@ impl<'a> Reader<'a> {
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
         }
+        super::perspective::take_plane(&mut fill, n);
         let (mut fills, mut rest) = ((*n.appearance).clone(), (*n.appearance).clone());
         fills.items.retain(is_fill);
         rest.items.retain(|i| !is_fill(i));
@@ -1226,6 +1227,7 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                super::perspective::take_plane(&mut blend, &steps);
                 f.children.push(blend);
             }
             None => {
@@ -1291,6 +1293,7 @@ impl<'a> Reader<'a> {
         // attributes) become the envelope's.
         let mut envelope = drawn.clone();
         (envelope.id, envelope.kind) = (self.doc.alloc_id(), kind);
+        super::perspective::take_plane(&mut envelope, drawn);
         let layer = self.doc.alloc_id();
         let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
         let mut shown = envelope.clone();
