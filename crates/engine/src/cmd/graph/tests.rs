@@ -12443,6 +12443,31 @@ fn the_overprint_of_a_line_stays_off_white_separators() {
     }
 }
 
+/// A line changed to columns, which have no stroke, keeps its overprint, also when its series has a stroke of none again
+/// after the change: a stroke painted on the columns later overprints, and does when the graph is drawn again.
+#[test]
+fn a_stroke_painted_on_columns_that_were_lines_overprints() {
+    for no_outline in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        if no_outline {
+            // The graph stores the stroke of none that a command takes a stroke away with.
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+        }
+        s.execute("graph.setType", &json!({"id": id.0, "type": "line"})).unwrap();
+        assert_eq!(spec(&s, id).series_paints.first().is_some_and(|p| p.no_outline), no_outline);
+        s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+        s.execute("graph.setType", &json!({"id": id.0, "type": "column"})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, true), "no outline {no_outline}");
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, true), "no outline {no_outline}");
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(false, true); 4], "no outline {no_outline}");
+    }
+}
+
 /// Overprint Black on Filled Lines bands reaches their black outlines. It is kept for a series whose line is black, not for the
 /// gray one.
 #[test]
