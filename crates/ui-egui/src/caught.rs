@@ -44,6 +44,8 @@ pub(crate) struct Caught {
     drawing: Option<String>,
     /// The parts of the dock that stopped, by panel id, each with the error it shows.
     parts: BTreeMap<String, String>,
+    /// The current document's part while an error shows in place of its canvas, once its tool's work ended for it.
+    behind: Option<String>,
     /// The scripts' palettes closed because they panicked, by palette id, each with how many times its script had shown
     /// it then: it stays closed until the script shows it anew ([`crate::script_palettes::show`]).
     pub(crate) closed: BTreeMap<u64, u64>,
@@ -89,12 +91,28 @@ impl VectorcraftApp {
                 if self.caught.failed_frame != ctx.cumulative_frame_nr() {
                     self.caught.failed = 0;
                 }
-                // A document can come to a part that stopped before it, such as a floating window that docks again.
-                if !self.caught.parts.is_empty() && canvas::busy_tool(self) && !self.session.tool_editing() && doc_windows::current_stopped(self) {
-                    self.end_canvas_work();
-                }
+                self.end_work_behind_an_error(&ctx);
             }
             Err(msg) => self.recover_pass(&ctx, &msg),
+        }
+    }
+
+    /// Ends the tool's work once when the current document comes to a part that stopped before it, such as a floating
+    /// window that docks again. What a client then does on the document with one call stays for its next call.
+    fn end_work_behind_an_error(&mut self, ctx: &Context) {
+        let behind = (!self.caught.parts.is_empty() && doc_windows::current_stopped(self))
+            .then(|| doc_windows::current(self).map(|w| doc_windows::window_part(self, w)))
+            .flatten();
+        // A key made while the tool computes an edit waits for that edit, so the work ends in a later pass.
+        if behind == self.caught.behind || (behind.is_some() && self.session.tool_editing()) {
+            return;
+        }
+        let ends = behind.is_some() && canvas::busy_tool(self);
+        self.caught.behind = behind;
+        if ends {
+            self.end_canvas_work();
+            // A save that waited for the work, and other views of the document, go on in the next frame.
+            ctx.request_repaint();
         }
     }
 

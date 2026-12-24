@@ -285,6 +285,10 @@ fn a_document_that_stops_ends_a_circle_with_a_typed_value() {
     fails.set(true);
     assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "the document runs twice");
     assert!(!busy_tool(&window.app.borrow()), "the first point is gone with the value");
+
+    click(&mut window.app.borrow_mut(), 420.0, 420.0);
+    assert_eq!(window.caught_in(2), Vec::<String>::new());
+    assert!(busy_tool(&window.app.borrow()), "a point a client places behind the error waits for its next call");
 }
 
 /// The canvas panel stops while the current document shows in a floating window: what the tool started there goes on.
@@ -312,6 +316,7 @@ fn a_stopped_canvas_panel_leaves_the_tool_of_a_floating_document() {
         assert!(crate::doc_windows::current_stopped(&app), "the canvas panel holds the document again");
     }
     assert_eq!(window.caught_in(1), Vec::<String>::new());
+    assert!(window.fixture.ctx().has_requested_repaint(), "a save that waited for the dimension goes on in the next frame");
     let app = window.app.borrow();
     assert!(!app.session.in_interaction() && !busy_tool(&app), "the dimension ends behind the error");
 }
