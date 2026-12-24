@@ -1,8 +1,9 @@
 //! The art a 3D effect builds its solids from when its object, or a member of its group, shows art
 //! it does not hold as paths: a symbol instance its symbol's art placed by the instance, a blend its
-//! key objects and steps, a clipping group (or a layer with a clipping mask) its art inside the
-//! clipping path. Each becomes a plain group of that art, keeping its transparency, so the solids
-//! build from what the object shows. Images build no solid: they are traced first.
+//! key objects and steps, an envelope its bent art, a repeat its copies, a clipping group (or a
+//! layer with a clipping mask) its art inside the clipping path. Each becomes a plain group of that
+//! art, keeping its transparency, so the solids build from what the object shows. Images build no
+//! solid: they are traced first.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -14,14 +15,14 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use super::{MAX_MEMBERS, Scope, geometry, is_container, members, profile, region, reshape_members, solid_paints};
 use crate::{GeomContext, is_geometry};
 
-/// The deepest nesting of symbol instances, blends and clipping groups resolved for one 3D effect.
+/// The deepest nesting of objects that [`resolves`] takes resolved for one 3D effect.
 const MAX_DEPTH: usize = 64;
 
 /// The most objects resolving one 3D effect's art may visit or make: every object listed (hidden
-/// ones and guides included), every symbol instance, blend and clipping group resolved, every blend
-/// step made and every object cut to a clipping path. A symbol that holds instances of another
-/// repeats that symbol's art at every level, so art with few visible objects can still take this
-/// many steps.
+/// ones and guides included), every object resolved ([`resolves`]), every blend step, bent object of
+/// an envelope and copy of a repeat made, and every object cut to a clipping path. A symbol that
+/// holds instances of another repeats that symbol's art at every level, so art with few visible
+/// objects can still take this many steps.
 pub(super) const MAX_WORK: usize = 1 << 18;
 
 /// The most times resolving one 3D effect's art may cut an image's frame to a clipping path to
@@ -42,9 +43,15 @@ pub(crate) fn image_refusal(label: &str) -> String {
     format!("{label} can't build a solid from an image: trace it first with Object › Image Trace › Make.")
 }
 
-/// Is `n` a symbol instance, a blend or a clipping group or layer?
+/// Is `n` a live object whose evaluated art a 3D effect builds solids from: a blend, an envelope or
+/// a repeat? The others, a gradient mesh, a placed document and an Intertwine, draw flat with one.
+pub(crate) fn resolves_live(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_))
+}
+
+/// Is `n` a symbol instance, a blend, an envelope, a repeat or a clipping group or layer?
 pub(crate) fn resolves(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. }) || n.clips()
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || resolves_live(n) || n.clips()
 }
 
 /// Is `n`, or a visible member of `n` at any depth of its groups and layers, one [`resolves`] takes?
@@ -62,8 +69,8 @@ fn needs(n: &Node) -> bool {
 }
 
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
-/// is a symbol instance, a blend or a clipping group, otherwise a group with `n`'s id, appearance
-/// and transparency holding that art (a symbol instance's symbol art from `doc`). An error names
+/// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
+/// that art (a symbol instance's symbol art from `doc`). An error names
 /// what can't be resolved: an image, a missing symbol, art nested or numbering past the limits, or
 /// a clipping path too complex to cut the art with. `label` is the effect's name. The art is cut
 /// for the solid effect `n` carries ([`resolve_for`]).
@@ -128,7 +135,10 @@ impl Resolver<'_> {
     }
 
     fn too_much_work(&self) -> String {
-        format!("{} can't build solids from this art: its symbol instances, blends and clipping groups hold too many objects", self.label)
+        format!(
+            "{} can't build solids from this art: its symbol instances, blends, envelopes, repeats and clipping groups hold too many objects",
+            self.label
+        )
     }
 
     /// `f` run on the art of `c`. The effects of an object or group can move its art into a clip,
@@ -179,8 +189,8 @@ impl Resolver<'_> {
         Ok(false)
     }
 
-    /// The art `n`, a symbol instance, a blend, a clipping group or layer, or a group holding one,
-    /// shows, as the members of a plain group.
+    /// The art `n`, an object that [`resolves`] takes or a group holding one, shows, as the members
+    /// of a plain group.
     fn content(&mut self, n: &Node, depth: usize) -> Result<Vec<Arc<Node>>, String> {
         let label = self.label;
         if depth > MAX_DEPTH {
@@ -198,7 +208,7 @@ impl Resolver<'_> {
                 if self.work.saturating_add(sym.art.count_with_masks()) > MAX_WORK {
                     return Err(self.too_much_work());
                 }
-                let art = vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, n);
+                let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
                 let most = doc.symbol_slice_map(symbol, *xf).map_or(art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
                 if (self.work as u64).saturating_add(most) > MAX_WORK as u64 {
                     return Err(self.too_much_work());
@@ -215,6 +225,20 @@ impl Resolver<'_> {
                 self.spend(made)?;
                 let steps: Vec<Arc<Node>> = crate::expand_live(self.doc, n).into_iter().map(Arc::new).collect();
                 Ok(self.list(&steps, depth + 1)?.0)
+            }
+            NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+                // Counted before the copies are made, as a blend's steps are.
+                if let NodeKind::Repeat(r) = &n.kind
+                    && self.leaves.saturating_add(r.instances(self.doc)) > MAX_MEMBERS
+                {
+                    return Err(self.too_many());
+                }
+                // Evaluation reserves each object before it makes it, out of what the limit has left.
+                let mut left = MAX_WORK.saturating_sub(self.work);
+                let art = crate::live::expand_live_charged(self.doc, n, &mut left);
+                self.work = MAX_WORK - left;
+                let art: Vec<Arc<Node>> = art.ok_or_else(|| self.too_much_work())?.into_iter().map(Arc::new).collect();
+                Ok(self.list(&art, depth + 1)?.0)
             }
             _ if n.clips() => {
                 let Some((first, rest)) = kids(n).split_first() else { return Ok(vec![]) };
@@ -245,9 +269,9 @@ impl Resolver<'_> {
         }
     }
 
-    /// The visible members of `children` as plain art: images refused, guides left out, symbol
-    /// instances, blends and clipping groups resolved into groups with their transparency and
-    /// geometry effects, groups holding them rebuilt. Also whether any member changed: a group
+    /// The visible members of `children` as plain art: images refused, guides left out, objects that
+    /// [`resolves`] takes resolved into groups with their transparency and geometry effects, groups
+    /// holding them rebuilt. Also whether any member changed: a group
     /// whose members did not is kept as it is. Each object is visited once.
     fn list(&mut self, children: &[Arc<Node>], depth: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         let mut out = Vec::with_capacity(children.len());

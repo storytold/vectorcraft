@@ -21,7 +21,7 @@ pub(crate) mod classic;
 pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLORS, classic_extrude_options, classic_shading};
 
 mod source;
-pub(crate) use source::{resolve, resolve_for};
+pub(crate) use source::{resolve, resolve_for, resolves_live};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -447,8 +447,8 @@ pub fn validate_solid(n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_in(None, n, id, p)
 }
 
-/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a blend and a clipping group
-/// build from the art they show ([`resolve`]).
+/// [`validate_solid`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
+/// and a clipping group build from the art they show ([`resolve`]).
 pub fn validate_solid_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value) -> Result<(), String> {
     validate_solid_for(doc, n, id, p, (None, None))
 }
@@ -634,7 +634,9 @@ pub(crate) fn object_profile(n: &Node, label: &str) -> Result<(PathData, FillRul
     profile(n).ok_or_else(|| match n.kind {
         NodeKind::Text(_) => format!("{label} requires a shape with at least two anchors"),
         NodeKind::Image(_) => source::image_refusal(label),
-        _ => format!("{label} currently requires a path, compound path, type, group, blend or symbol instance. Expand other objects first."),
+        _ => format!(
+            "{label} currently requires a path, compound path, type, group, blend, envelope, repeat or symbol instance. Expand other objects first."
+        ),
     })
 }
 
@@ -790,7 +792,7 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
                     _ => "other objects",
                 };
                 return Err(format!(
-                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends and symbol instances: release or expand its {what} first."
+                    "{label} on a group needs paths, compound paths, type, groups, clipping groups, blends, envelopes, repeats and symbol instances: release or expand its {what} first."
                 ));
             };
             if w.out.len() >= MAX_MEMBERS {
@@ -833,7 +835,8 @@ pub fn validate_three_d_at(n: &Node, id: &str, p: &Value, at: (Option<usize>, us
 }
 
 /// [`validate_three_d_at`] with the symbols of `doc` ([`validate_solid_in`]). A symbol instance, a
-/// blend and a clipping group take a 3D effect as groups do: on the object itself.
+/// blend, an envelope, a repeat and a clipping group take a 3D effect as groups do: on the object
+/// itself.
 pub fn validate_three_d_at_in(doc: Option<&Document>, n: &Node, id: &str, p: &Value, at: (Option<usize>, usize)) -> Result<(), String> {
     graphics::validate(id, p)?;
     match at {
@@ -2906,9 +2909,9 @@ pub fn solid_art(n: &Node) -> Option<Node> {
     solid_art_in(None, n)
 }
 
-/// [`solid_art`] with the symbols of `doc`: a symbol instance, a blend and a clipping group, alone
-/// or in a group, build from the art they show ([`resolve`]). `None` too when that art can't be
-/// resolved.
+/// [`solid_art`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat and a
+/// clipping group, alone or in a group, build from the art they show ([`resolve`]). `None` too when
+/// that art can't be resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Vector, &mut None)
 }
@@ -3607,8 +3610,8 @@ pub fn three_d_meshes(n: &Node) -> Result<Vec<SolidMesh>, String> {
     three_d_meshes_in(None, n)
 }
 
-/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a blend and a clipping group
-/// build from the art they show ([`resolve`]).
+/// [`three_d_meshes`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
+/// and a clipping group build from the art they show ([`resolve`]).
 pub fn three_d_meshes_in(doc: Option<&Document>, n: &Node) -> Result<Vec<SolidMesh>, String> {
     meshes_within(doc, n, &mut 0, MAX_MESH_TRIANGLES)
 }

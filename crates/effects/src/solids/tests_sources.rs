@@ -1,7 +1,11 @@
 use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, StrokeLayer, Symbol};
+use vectorcraft_doc::live::EnvelopeKind;
+use vectorcraft_doc::repeater::BoundaryDistortion;
+use vectorcraft_doc::{
+    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+};
 
 use super::*;
 
@@ -251,6 +255,31 @@ fn a_symbol_instances_solid_is_its_symbols_art_where_the_instance_places_it() {
     assert!(solid_art_in(Some(&looped), &n).is_none());
 }
 
+/// The color a Repeater gave a symbol instance paints its solid, as it paints the flat art.
+#[test]
+fn a_symbol_instances_solid_keeps_the_color_a_repeater_gave_it() {
+    fn paints(n: &Node) -> Vec<Paint> {
+        let mut out = vec![];
+        n.walk(&mut |c| out.extend(c.appearance.fill().map(|f| f.paint.clone())));
+        out
+    }
+    let red = Paint::solid(Color::rgb(0.9, 0.1, 0.1));
+    let mut d = document();
+    d.symbols[0].art = Arc::new(rect(0, 0.0, 0.0, 100.0, 100.0, 0.0));
+    let plain = instance(30, "Box", Affine::IDENTITY);
+    let mut colored = plain.clone();
+    colored.extras_mut().repeater_color = Some(Box::new(red.clone()));
+    let mut art_in_red = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    art_in_red.appearance.set_fill(red);
+    let same = Node::group(NodeId(30), vec![Arc::new(art_in_red)]);
+    for id in TYPES {
+        let drawn = |n: &Node| paints(&art(&d, &with(n.clone(), id, json!({})), id).unwrap());
+        assert!(!drawn(&colored).is_empty(), "{id}");
+        assert_eq!(drawn(&colored), drawn(&same), "{id}");
+        assert_ne!(drawn(&colored), drawn(&plain), "{id}");
+    }
+}
+
 #[test]
 fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let d = document();
@@ -268,6 +297,126 @@ fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
     let n = with(Node::new(NodeId(20), NodeKind::Blend { children: keys, spec: Box::new(spec) }), ROTATE, front());
     assert!(validate_three_d_in(Some(&d), &n, ROTATE, &json!({})).is_err_and(|e| e.contains("at most 4096 objects")));
+}
+
+fn repeat(spec: RepeatSpec) -> Node {
+    Node::new(NodeId(20), NodeKind::Repeat(spec))
+}
+
+/// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
+/// effect of its boundary) and an envelope, each showing a rectangle.
+fn live_sources() -> Vec<(&'static str, Node)> {
+    let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
+    let repeater = |clipped: bool, effects: Vec<Effect>| {
+        let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        grid.distorted = !effects.is_empty();
+        grid.boundary_distortion = (!effects.is_empty()).then(|| Box::new(BoundaryDistortion { outline: None, effects }));
+        repeat(spec)
+    };
+    let turned = crate::new_effect("distort.transform", &json!({"rotate": 30})).unwrap();
+    let envelope = NodeKind::Envelope {
+        content: vec![piece()],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    vec![
+        ("grid", repeat(RepeatSpec::grid(vec![piece()], 10.0, 10.0))),
+        ("radial", repeat(RepeatSpec::radial(vec![piece()], 5, None))),
+        ("mirror", repeat(RepeatSpec::mirror(vec![piece()], 90.0, 10.0))),
+        ("Repeater", repeater(false, vec![])),
+        ("clipped Repeater", repeater(true, vec![])),
+        ("distorted Repeater", repeater(false, vec![turned])),
+        ("envelope", Node::new(NodeId(20), envelope)),
+    ]
+}
+
+/// The boxes of the shapes in `n`, in their order.
+fn faces(n: &Node) -> Vec<Rect> {
+    let mut out = vec![];
+    n.walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            out.extend(path.bounds());
+        }
+    });
+    out
+}
+
+/// Every 3D effect draws an envelope or a Repeat as it draws the plain group Expand makes of it, the
+/// faces and their order included, alone and in a group.
+#[test]
+fn an_envelopes_and_a_repeats_solid_is_that_of_the_group_expand_makes() {
+    let d = document();
+    for (what, live) in live_sources() {
+        let expanded = crate::expanded_live_group(Some(&d), &live);
+        assert!(is_container(&expanded), "{what}");
+        let in_group = |n: &Node| Node::group(NodeId(90), vec![Arc::new(n.clone()), Arc::new(rect(91, 600.0, 600.0, 650.0, 650.0, 0.0))]);
+        for id in TYPES {
+            for (place, n, same) in [("alone", live.clone(), expanded.clone()), ("in a group", in_group(&live), in_group(&expanded))] {
+                let (n, same) = (with(n, id, json!({})), with(same, id, json!({})));
+                assert_eq!(validate_three_d_in(Some(&d), &n, id, &json!({})), Ok(()), "{id} on the {what} {place}");
+                let (a, b) = (faces(&art(&d, &n, id).unwrap()), faces(&art(&d, &same, id).unwrap()));
+                assert!(!a.is_empty(), "{id} on the {what} {place}");
+                assert_eq!(a.len(), b.len(), "{id} on the {what} {place}");
+                for (a, b) in a.into_iter().zip(b) {
+                    assert!(close(a, b, 0.01), "{id} on the {what} {place}: {a:?} {b:?}");
+                }
+                let (a, b) = (three_d_meshes_in(Some(&d), &n).unwrap(), three_d_meshes_in(Some(&d), &same).unwrap());
+                assert_eq!(a.len(), b.len(), "{id} on the {what} {place} exports");
+            }
+        }
+        // Without a 3D effect there is nothing to build.
+        assert!(solid_art_in(Some(&d), &live).is_none(), "{what}");
+        assert!(crate::revolve_art_in(Some(&d), &live).is_none(), "{what}");
+    }
+}
+
+/// A Repeat of more copies than a 3D effect takes is refused before any copy is made, and one whose
+/// copies hold more objects than the work limit before it goes past that limit. Both then draw as
+/// without the effect.
+#[test]
+fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
+    let d = document();
+    let grid = |source: Node, rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        spec
+    };
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let hidden = Node::group(
+        NodeId(30),
+        (0..300)
+            .map(|i| {
+                let mut c = square(31 + i);
+                c.visible = i == 0;
+                Arc::new(c)
+            })
+            .collect(),
+    );
+    let many = grid(square(21), 70, 70);
+    let full = grid(hidden, 25, 40);
+    assert_eq!(many.instances(Some(&d)), 4900);
+    assert_eq!(full.instances(Some(&d)), 1000);
+    for id in TYPES {
+        let n = with(repeat(many.clone()), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{id}: {err}");
+        let work = source::WORK.with(std::cell::Cell::get);
+        assert_eq!(work, 1, "{id}: only the Repeat itself is visited");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+        // 1,000 copies of a group of 300 objects, all but one of them hidden.
+        let n = with(repeat(full.clone()), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+        assert!(err.contains("hold too many objects"), "{id}: {err}");
+        let work = source::WORK.with(std::cell::Cell::get);
+        assert!(work <= source::MAX_WORK, "{id}: {work}");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+    }
 }
 
 #[test]

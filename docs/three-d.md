@@ -4,7 +4,7 @@ The other three 3D types of **Effect › 3D and Materials** next to [Revolve](re
 live effect: the source path stays editable, the effect draws shaded vector faces, and SVG/PDF export, native
 saves and **Object › Expand Appearance** use the same evaluator.
 
-Select a path, compound path, type, clipping group, blend, symbol instance, or a group or layer of them, then choose
+Select a path, compound path, type, clipping group, blend, envelope, repeat, symbol instance, or a group or layer of them, then choose
 **Effect › 3D and Materials › Extrude & Bevel…**, **Inflate…** or
 **Rotate…**. The options dialog opens beside the artboard with tabs:
 
@@ -411,13 +411,13 @@ them all. The members stay editable: moving or editing one reshapes the solids. 
   when a solid is transparent.
 - When every solid is opaque, all members' faces are drawn in one back-to-front order; otherwise each solid is drawn
   on its own, the backmost member's first.
-- Hidden members and guides are left out. A group holding a live object other than a blend (an envelope, a mesh, a
-  repeat) is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
+- Hidden members and guides are left out. A group holding a gradient mesh, a placed document or an
+  Intertwine is refused with a message saying what to release or expand; so is one with more than 4,096 shapes.
 
 ## Clipping groups, blends and symbol instances
 
 Every 3D effect (Extrude & Bevel, Extrude & Bevel (Classic), Inflate, Rotate, Rotate (Classic), Revolve and Revolve (Classic)) also applies to a clipping
-group, a blend or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
+group, a blend, an envelope, a repeat or a symbol instance, alone or inside a group or layer. The help page says that effects apply to
 objects, groups or layers ([Apply and modify effects](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/apply-and-modify-effects.html)),
 that a clipping mask hides everything outside its shape ([Clipping masks](https://helpx.adobe.com/illustrator/using/clipping-masks.html)),
 and that a blend is treated as one object ([Blending objects](https://helpx.adobe.com/illustrator/using/blending-objects.html)).
@@ -429,12 +429,15 @@ solids are ([Groups](#groups)), turned about one shared axis.
   draws no solid. A clipping group inside another keeps what both clips show. A clip that shows none of the art
   leaves nothing to build, and the effect is refused.
 - A blend builds from its key objects and its steps, each in its own paint, in their order.
+- An envelope builds from its bent art, and a repeat (grid, radial, mirror or Repeater) from its copies, cut to the
+  boundary of a clipped Repeater. Expanding either leaves the effect on a plain group of that art, which draws the
+  same solid. Releasing either leaves the effect on a group of the source art, so the solid is that of the source.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
-- Inside a 3D group, the geometry effects of a clipping group, a blend or a symbol instance reshape the art it shows,
+- Inside a 3D group, the geometry effects of a clipping group, a live object or a symbol instance reshape the art it shows,
   as a group's do. Inside a clipping group, a group's geometry effects reshape its members before the clip cuts them.
-- Art whose symbol instances, blends and clipping groups take more than 262,144 objects to go through (counting
+- Art whose symbol instances, blends, envelopes, repeats and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused.
 - The objects stay live: editing the clipping path, the blend's keys or the symbol reshapes the solid.
 - An image is refused, alone or in a group: trace it first with Object › Image Trace › Make. The help page routes
@@ -924,7 +927,7 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   drawn in pieces about as long as a wall slice is wide (fewer near the limit of 32,768 facets). The piece drawn
   on top can still lie a few points behind another nearby piece.
 - Extrude & Bevel and Rotate retain planar shading. Colored Inflate uses smooth vector lighting; white-light Inflate keeps its original polygon shading; bounded cell triangulation leaves a cell flat when it contains a complete hole or an unusually complex/degenerate contour. Its geometric silhouette is still a polygon approximation.
-- Paths, compound paths, type, clipping groups, blends, symbol instances and groups or layers of them (see
+- Paths, compound paths, type, clipping groups, blends, envelopes, repeats, symbol instances and groups or layers of them (see
   [Groups](#groups) and [Clipping groups, blends and symbol instances](#clipping-groups-blends-and-symbol-instances));
   images have to be traced first, and other live objects expanded. Revolve on a group sweeps its members about one
   axis ([revolve.md](revolve.md)). One 3D effect per object.

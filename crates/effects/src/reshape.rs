@@ -2115,8 +2115,8 @@ pub(crate) fn symbol_art_with(paint_doc: Option<&Document>, art: &Node, outline:
 
 /// The art that `n`, a live object inside the art being evaluated, draws with the effects of its
 /// own, as [`reshape`] gives it on its own: its geometry effects applied, and its remaining effects
-/// but Pathfinder, which only a group or layer draws, on the group of that art. A blend with a 3D
-/// effect keeps all of them in order on the group, as a group with one does
+/// but Pathfinder, which only a group or layer draws, on the group of that art. A blend, an envelope
+/// or a repeat with a 3D effect keeps all of them in order on the group, as a group with one does
 /// ([`crate::group::members_as_drawn`]); any other live object draws flat, so its 3D effects are
 /// left out ([`builds_solid`]). An Intertwine takes no geometry effects of its own, so they are left
 /// out. The art keeps the Knockout Group of `n` ([`live_knockout`]). Type in the art stays type
@@ -2185,10 +2185,9 @@ fn art_with_own_effects(
     Some(art)
 }
 
-/// Do the 3D effects of live object `n` build a solid from its art? Those of a blend do; the other
-/// live objects draw flat with one.
+/// Do the 3D effects of live object `n` build a solid from its art ([`crate::solids::resolves_live`])?
 fn builds_solid(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Blend { .. }) && (crate::has_solid(n) || crate::has_revolve(n))
+    crate::solids::resolves_live(n) && (crate::has_solid(n) || crate::has_revolve(n))
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's

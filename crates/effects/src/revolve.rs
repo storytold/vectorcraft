@@ -134,8 +134,9 @@ pub fn validate_revolve(n: &Node, p: &Value) -> Result<(), String> {
     validate_revolve_in(None, n, p)
 }
 
-/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a blend and a clipping group
-/// revolve the art they show ([`resolve_for`]), cut for Revolve whatever 3D effect `n` carries now.
+/// [`validate_revolve`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a
+/// repeat and a clipping group revolve the art they show ([`resolve_for`]), cut for Revolve whatever
+/// 3D effect `n` carries now.
 pub fn validate_revolve_in(doc: Option<&Document>, n: &Node, p: &Value) -> Result<(), String> {
     validate_in(doc, n, REVOLVE, p)
 }
@@ -841,9 +842,9 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
     revolve_art_in(None, n)
 }
 
-/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a blend and a clipping group, alone
-/// or in a group, revolve the art they show ([`resolve_for`]). `None` too when that art can't be
-/// resolved.
+/// [`revolve_art`] with the symbols of `doc`: a symbol instance, a blend, an envelope, a repeat
+/// and a clipping group, alone or in a group, revolve the art they show ([`resolve_for`]). `None`
+/// too when that art can't be resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Vector, &mut None)
 }
@@ -982,8 +983,8 @@ fn surface_meshes_of(
     Ok(out)
 }
 
-/// The outline of every face [`revolve_art`] draws for `n`'s Revolve or Revolve (Classic) (its symbol
-/// instances, blends and clipping groups already resolved), in document coordinates: with the
+/// The outline of every face [`revolve_art`] draws for `n`'s Revolve or Revolve (Classic) (`n`
+/// already resolved by [`resolve_for`]), in document coordinates: with the
 /// effect on the object, the surface in its top visible fill (else its stroke); with it on fills and strokes, one surface for each of
 /// them, reshaped by the geometry effects after each one's Revolve; on a group or layer, one for
 /// each member, about one shared axis. With the effect on the object, group or layer, also the

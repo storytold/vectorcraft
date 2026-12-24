@@ -1259,10 +1259,23 @@ fn the_light_in_a_distorted_repeater_is_rounded_once() {
     assert!(lights.iter().all(|light| light == "topLeft"), "{lights:?}");
 }
 
-/// A 3D effect on a live object other than a blend draws nothing on its own, so the art of that
-/// object in a group has only its geometry effects applied.
+/// An Intertwine draws flat with a 3D effect, so its art in a group is without the effect.
 #[test]
 fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+    let woven = Node::new(NodeId(20), NodeKind::Intertwine { children: vec![Arc::new(square_at_100())] });
+    let member = with_effect(woven, effect(crate::solids::EXTRUDE, serde_json::json!({})));
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+    let art = evaluate_container(None, &g).unwrap();
+    let member = &art.children().unwrap()[0];
+    assert!(member.appearance.effects.is_empty(), "{:?}", member.appearance.effects);
+    let w = member.geometric_bounds().unwrap().width();
+    assert!((w - 100.0).abs() < 0.1, "{w}");
+}
+
+/// An envelope or a repeat in a group keeps its 3D effect, with its other effects in their order, on
+/// the group of its art, as a blend does.
+#[test]
+fn an_envelope_and_a_repeat_in_a_group_keep_their_3d_effects() {
     let solid = || effect(crate::solids::EXTRUDE, serde_json::json!({}));
     let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 0.0, 0.0);
     if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
@@ -1278,14 +1291,15 @@ fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
         editing: false,
     };
     for (what, kind) in [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope)] {
-        for (own, width) in [(vec![solid()], 100.0), (vec![solid(), scaled(50.0)], 50.0)] {
+        for own in [vec![solid()], vec![solid(), scaled(50.0)], vec![scaled(50.0), solid()]] {
+            let expected: Vec<String> = own.iter().map(|e| e.id.clone()).collect();
             let member = own.into_iter().fold(Node::new(NodeId(20), kind.clone()), with_effect);
             let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
             let art = evaluate_container(None, &g).unwrap();
             let member = &art.children().unwrap()[0];
-            assert!(member.appearance.effects.is_empty(), "{what}: {:?}", member.appearance.effects);
-            let w = member.geometric_bounds().unwrap().width();
-            assert!((w - width).abs() < 0.1, "{what}: {w}");
+            assert!(matches!(member.kind, NodeKind::Group { .. }), "{what}: {:?}", member.kind);
+            let kept: Vec<String> = member.appearance.effects.iter().map(|e| e.id.clone()).collect();
+            assert_eq!(kept, expected, "{what}");
         }
     }
 }

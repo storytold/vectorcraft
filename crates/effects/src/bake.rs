@@ -798,8 +798,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(bake_pieces(d, m));
     }
     if let Some(m) = crate::revolve_art_drawn_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
-        let m = evaluate_container(Some(d), &m).unwrap_or(m);
-        return Some(bake_pieces(d, m));
+        return Some(bake_solids(d, n, m));
     }
     // Type, images, symbol instances and live objects: reshaped through their outlines, and so are
     // type whose own fills or strokes have geometry effects and images whose own fills or strokes
@@ -1424,6 +1423,17 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
+/// `art`, the solids that the 3D effects of `n` draw, baked. As on the canvas, the solids of a live
+/// object or a symbol instance never knock each other out; those of a group or layer do as its
+/// Knockout Group setting says.
+fn bake_solids(d: &mut Document, n: &Node, art: Node) -> Node {
+    let mut art = evaluate_container(Some(d), &art).unwrap_or(art);
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) || crate::solids::resolves_live(n) {
+        art.knockout = Knockout::Off;
+    }
+    bake_pieces(d, art)
+}
+
 /// Turns one brushed stroke of a path (the path after its geometry effects, its fill rule, the
 /// stroke without geometry effects) into its brush art for [`expand_leaf`]. `None` when it paints
 /// nothing.
@@ -1442,8 +1452,7 @@ pub type StrokeArt<'a> = &'a mut dyn FnMut(&mut Document, &PathData, FillRule, &
 /// `None` for other kinds of objects.
 pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<Node> {
     if let Some(m) = crate::revolve::expand_revolve_art_in(Some(d), n).or_else(|| crate::solid_art_drawn_in(Some(d), n)) {
-        let m = evaluate_container(Some(d), &m).unwrap_or(m);
-        return Some(bake_pieces(d, m));
+        return Some(bake_solids(d, n, m));
     }
     let (g, rule, ctx, mut m) = leaf_base(n)?;
     // A Pathfinder effect does nothing on a path, but would combine the pieces in their group.

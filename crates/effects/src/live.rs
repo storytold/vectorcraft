@@ -146,6 +146,18 @@ pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
     with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
 }
 
+/// [`expand_live_for_drawing`] making at most `left` objects, opacity masks included, which it takes
+/// from `left`. `None` when they do not fit there or in a placement limit already running
+/// ([`live::with_inner_placement_work`]).
+pub(crate) fn expand_live_charged(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Vec<Node>> {
+    let made = live::with_inner_placement_work(left, || {
+        let art = expand_live_for_drawing(doc, n);
+        let used = art.iter().map(Node::count_with_masks).sum();
+        (art, used)
+    });
+    made.map(|(art, _)| art)
+}
+
 /// One level of live evaluation for drawing, checking only drawn appearance when outlines must be complete.
 pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
     with_drawing_hooks(doc, |h| live::expand_live_hooks(n, h))
