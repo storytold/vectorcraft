@@ -17418,7 +17418,7 @@ Each picture in a Word document, inline or anchored, is an inline graphic (see
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
 crop, turn and flip; its outline, effects and recoloring are not read. The picture stands on the baseline, its line's
 leading makes room for it, and a picture larger than the frame, or the largest leading (5,000 pt), has room for is
-scaled down. A drawing with several frames shows the last one's picture. A picture shown several times is one symbol,
+scaled down without a warning. A drawing with several frames shows the last one's picture. A picture shown several times is one symbol,
 and pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
 whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are left out, each kind with a warning: one linked to a file outside the document, which is never read; one in
 another format; one that is missing or damaged; and one inside a shape, a group or a drawing canvas. So are pictures past
@@ -17428,9 +17428,9 @@ leaves less than a thousandth of the image's width or height, are left out witho
 orientation is not applied: the size, crop and turn in the document are those of its pixels as they are stored.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
-`.doc` is placed as RTF) is placed the same way and keeps the same formatting except list numbers and
-bullets, taken from the style sheet's default font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
-text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
+`.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
+font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
+numbers and bullets are left out. Its main text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
 and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
 are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
 tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
