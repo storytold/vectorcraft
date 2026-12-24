@@ -85,6 +85,11 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
+    with_hooks_for(doc, origin, false, f)
+}
+
+/// [`with_hooks`], with [`Hooks::visible_appearance_only`] set to `visible_only`.
+fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
     let outline = |n: &Node| {
@@ -95,7 +100,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         Some(placed)
     };
     let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
-    let container = |n: &Node| bake_container_appearance(doc, n);
+    let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
     let appearance = |n: &Node| bake_appearance(doc, n).or_else(|| container(n));
     let type_appearance = |n: &Node| bake_type_appearance(doc, n).or_else(|| container(n));
     f(Hooks {
@@ -103,6 +108,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
+        visible_appearance_only: visible_only,
         pattern: Some(&tiles),
         symbols: doc,
         ..Default::default()
@@ -110,7 +116,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
 }
 
 fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
-    with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
+    with_hooks_for(doc, Vec2::ZERO, crate::requires_complete_outlines(), f)
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
@@ -147,8 +153,8 @@ pub fn expanded_live_group_charged_with(
     appearance: &dyn Fn(&Node) -> Option<Node>,
     left: &mut usize,
 ) -> Option<(Node, usize)> {
-    with_hooks(doc, Vec2::ZERO, |h| {
-        let hooks = Hooks { appearance: Some(appearance), visible_appearance_only: true, ..h };
+    with_hooks_for(doc, Vec2::ZERO, true, |h| {
+        let hooks = Hooks { appearance: Some(appearance), ..h };
         live::expanded_group_charged(n, hooks, left)
     })
 }
@@ -175,11 +181,12 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
-/// [`expand_live_deep_for_drawing`], with the group each live object in `n` becomes carrying the
-/// object's own effects, and with `keep_meshes` its gradient meshes and distorted images as they are
-/// ([`live::expand_deep_with_effects_hooks`]).
-pub(crate) fn expand_live_deep_with_effects_for_drawing(doc: Option<&Document>, n: &Node, keep_meshes: bool) -> Node {
-    with_drawing_hooks(doc, |h| live::expand_deep_with_effects_hooks(n, h, keep_meshes))
+/// [`expand_live_deep`], with the group each live object in `n` becomes carrying the object's own
+/// effects, and with `keep_meshes` its gradient meshes and distorted images as they are
+/// ([`live::expand_deep_with_effects_hooks`]). With `visible_only`, objects that do not draw stay as
+/// they are ([`Hooks::visible_appearance_only`]).
+pub(crate) fn expand_live_deep_with_effects(doc: Option<&Document>, n: &Node, keep_meshes: bool, visible_only: bool) -> Node {
+    with_hooks_for(doc, Vec2::ZERO, visible_only, |h| live::expand_deep_with_effects_hooks(n, h, keep_meshes))
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.

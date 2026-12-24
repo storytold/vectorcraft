@@ -371,7 +371,7 @@ impl Scratch {
                 return None;
             }
             let try_bake = |c: &Node| match effects::try_bake_appearance(Some(doc), c)? {
-                None => effects::try_live_outlines(|| effects::bake_container_appearance(Some(doc), c)),
+                None => effects::try_live_outlines(|| effects::bake_container_appearance(Some(doc), c, true)),
                 baked => Ok(baked),
             };
             let baked = try_bake(c).or_else(|error| match crate::cmd::pathops::without_transparent_strokes(c) {
@@ -3324,6 +3324,25 @@ mod tests {
                 sc.plain(&over_mask);
                 let want = (!disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
                 assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), want, "the linked mask of {what}, disabled: {disabled}");
+            }
+
+            // The geometry effect of a group moves the envelope in a member's linked mask, whose
+            // stroke counts only when the mask shows.
+            for visible in [true, false] {
+                let dense = (*sc.doc.symbols[0].art).clone();
+                let bent = arched(&mut sc.doc, vec![dense], options);
+                let mut masked = black_square(&mut sc.doc, Rect::new(2.0, 2.0, 10.0, 10.0));
+                let mask = vectorcraft_doc::OpacityMask::new(bent, true);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..mask }));
+                masked.visible = visible;
+                let mut group = Node::group(sc.doc.alloc_id(), vec![Arc::new(shown.clone()), Arc::new(masked)]);
+                let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true };
+                group.appearance.effects.push(effect);
+                let over_group = arched(&mut sc.doc, vec![group], options);
+                sc.plain(&over_group);
+                let want = (visible && !disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+                let error = sc.outline_error.take().map(|e| e.to_string());
+                assert_eq!(error.as_deref(), want, "the linked mask of a group's member, disabled: {disabled}, visible: {visible}");
             }
         }
 

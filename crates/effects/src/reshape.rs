@@ -564,7 +564,9 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // envelope charges each baked or separated node before it maps it.
     let container = |node: &Node| {
         let mut left = MAX_ROW_GROUP_WORK;
-        let baked = vectorcraft_doc::live::with_placement_work(&mut left, || (crate::bake::bake_container_appearance(transfer.doc, node), 0));
+        let visible_only = crate::requires_complete_outlines();
+        let baked =
+            vectorcraft_doc::live::with_placement_work(&mut left, || (crate::bake::bake_container_appearance(transfer.doc, node, visible_only), 0));
         refused.set(refused.get() || baked.is_none());
         baked.and_then(|(art, _)| art)
     };
