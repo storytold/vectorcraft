@@ -24,10 +24,11 @@ fn program(doc: &Document) -> String {
 }
 
 /// `doc` written carrying its assigned profile: the program as [`program`] gives it, the profile's
-/// bytes when it holds one (checked against the size it states), and what was left out.
+/// bytes when it holds one (checked against the size it states), and what was left out. An image's
+/// samples are raw bytes, which the text doesn't keep.
 fn with_profile(doc: &Document) -> (String, Option<Vec<u8>>, Vec<String>) {
     let out = export_ai_editing(doc, &AiEditingOptions { embed_profiles: true, ..opts() }).unwrap();
-    let text = String::from_utf8(out.program).unwrap().replace("\r\n", "\n");
+    let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
     let bytes = text.split_once("%_/Binary : /ASCII85Decode ,\n").map(|(_, rest)| {
         let (encoded, rest) = rest.split_once("%_; (AI12 Document Profile Data) ,\n").unwrap();
         assert!(encoded.ends_with("~>\n") && !encoded.lines().any(|line| line.starts_with("%_")), "a `%_` line is content");
