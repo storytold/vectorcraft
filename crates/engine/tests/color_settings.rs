@@ -2739,7 +2739,8 @@ fn images_converted_ahead_embed_as_at_once() {
         let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
         assert_eq!(read.follows(&now()), assigned.is_none());
         if assigned.is_some() {
-            read = read.with_policies(now()).unwrap();
+            let shown = read.shown_in(s.doc().unwrap());
+            read = read.with_shown(now(), shown).unwrap();
             assert!(read.follows(&now()));
         }
         s.hand_in_embed(Some(read));
@@ -2787,7 +2788,8 @@ fn a_file_read_ahead_is_not_read_again_when_its_image_is_embedded() {
 }
 
 /// An image read of its file for an embed while its preview shows is converted ahead again once Update
-/// Links stores it: the PNG stored holds whole pixels a meter, so its resolution isn't the file's.
+/// Links stores it: the PNG stored holds whole pixels a meter, so its resolution isn't the file's. What
+/// the document no longer shows is dropped each time.
 #[test]
 fn a_previewed_image_updated_before_its_embed_is_converted_ahead_as_stored() {
     let _g = settings();
@@ -2809,11 +2811,83 @@ fn a_previewed_image_updated_before_its_embed_is_converted_ahead_as_stored() {
     let id = image_nodes(&s)[0].id.0;
     std::fs::write(&path, &tiff).unwrap();
     let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
-    assert!(read.updated_images(s.doc().unwrap()).is_empty(), "the preview still shows");
+    let preview = read.shown_in(s.doc().unwrap());
+    assert!(read.covers(&preview), "the preview still shows");
     exec(&mut s, "links.update", json!({"ids": [id]}));
-    let updated = read.updated_images(s.doc().unwrap());
-    assert_eq!(updated.len(), 1, "the image as the document stores it");
-    assert!(read.with_images(updated).unwrap().updated_images(s.doc().unwrap()).is_empty(), "converted once");
+    let as_shown = |read: vectorcraft_engine::cmd::links::EmbedRead, s: &Session| {
+        let st = s.doc().unwrap();
+        let shown = read.shown_in(st);
+        assert!(!read.covers(&shown), "the image as the document stores it is not read yet");
+        read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&st.doc), shown).unwrap()
+    };
+    let read = as_shown(read, &s);
+    let first = read.shown_in(s.doc().unwrap());
+    assert!(read.covers(&first), "converted once");
+    assert!(!read.covers(&preview), "the file read for the preview is dropped");
+
+    let other = green_tiff_of((300, 24), 99.5, &cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &other).unwrap();
+    exec(&mut s, "links.update", json!({"ids": [id]}));
+    let read = as_shown(read, &s);
+    assert!(read.covers(&read.shown_in(s.doc().unwrap())), "the changed file's image is converted");
+    assert!(!read.covers(&first), "the image it replaced is dropped");
+}
+
+/// An image that shows its preview again, since Update Links was undone while an embed of it waited, has
+/// its file read ahead then: the file is gone when the image is embedded. A file that can't be read does
+/// not make the images wait for it, and is tried again when they are made again.
+#[test]
+fn an_image_whose_preview_shows_again_before_its_embed_is_read_ahead() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-undone");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    let (path, document) = (dir.join("green.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = green_tiff_of((300, 20), 99.5, &icc);
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    for (readable, returns) in [(true, false), (false, false), (false, true)] {
+        let mut s = session();
+        exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        let id = image_nodes(&s)[0].id.0;
+        std::fs::write(&path, &tiff).unwrap();
+        exec(&mut s, "links.update", json!({"ids": [id]}));
+        assert!(!only_image(&s).0.is_proxy(), "the file's pixels");
+        let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+        exec(&mut s, "edit.undo", json!({}));
+        assert!(only_image(&s).0.is_proxy(), "the preview shows again");
+        let shown = read.shown_in(s.doc().unwrap());
+        assert!(!read.covers(&shown), "its file is not read yet");
+        if !readable {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
+        let mut read = read.with_shown(now(), shown).unwrap();
+        assert!(read.covers(&read.shown_in(s.doc().unwrap())), "readable: {readable}: looked for once");
+        if returns {
+            std::fs::write(&path, &tiff).unwrap();
+            let shown = read.shown_in(s.doc().unwrap());
+            read = read.with_shown(now(), shown).unwrap();
+        }
+        let ahead = readable || returns;
+        if ahead {
+            std::fs::remove_file(&path).unwrap();
+        }
+        s.hand_in_embed(Some(read));
+        let r = exec(&mut s, "links.embed", json!({"ids": [id]}));
+        let (embedded, missing) = if ahead { (json!([id]), json!([])) } else { (json!([]), json!([id])) };
+        assert_eq!((&r["embedded"], &r["missing"]), (&embedded, &missing), "readable: {readable}, returns: {returns}");
+        if ahead {
+            let (_, pixels, kept) = only_image(&s);
+            assert_eq!((pixels.width(), kept), (300, None), "the file's pixels, converted");
+        }
+    }
 }
 
 /// An image waiting to be embedded is still linked to its file when the file moved to another folder,
@@ -2864,7 +2938,8 @@ fn an_image_whose_policy_changes_later_is_converted_ahead_too() {
     assert_eq!((job.name(), job.ids()), ("2 images", ids.clone()));
     let read = job.read().unwrap();
     exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": "convert"}));
-    let read = read.with_policies(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc)).unwrap();
+    let shown = read.shown_in(s.doc().unwrap());
+    let read = read.with_shown(vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc), shown).unwrap();
     s.hand_in_embed(Some(read));
     assert_eq!(exec(&mut s, "links.embed", json!({"ids": ids}))["embedded"], json!(ids));
     let doc = &s.doc().unwrap().doc;
