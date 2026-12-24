@@ -370,21 +370,27 @@ fn restamp_scripts(d: &mut Document) -> Result<()> {
         }
         Ok(())
     })?;
-    // Styles store the character attributes they set by their serialized names. The paragraph styles
-    // stay shared with other copies of the document when none sets one.
+    // The paragraph styles stay shared with other copies of the document when none sets a character
+    // attribute.
     let paras: &mut [vectorcraft_doc::TextStyleDef] =
         if d.para_styles.iter().any(|def| !def.char_attrs.is_empty()) { &mut d.para_styles } else { &mut [] };
     for attrs in d.char_styles.iter_mut().map(|def| &mut def.attrs).chain(paras.iter_mut().map(|def| &mut def.char_attrs)) {
-        if let Some(v) = attrs.get_mut("position")
-            && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
-        {
-            *v = serde_json::to_value(position_in(&setup, p)).unwrap_or(Value::Null);
-        }
-        if let Some(v) = attrs.get_mut("small_caps").filter(|v| v.is_number()) {
-            *v = json!(setup.small_caps_size);
-        }
+        restamp_attrs(&setup, attrs);
     }
     Ok(())
+}
+
+/// The superscript, subscript and small caps in the character attributes `attrs` of a style, which
+/// are stored by their serialized names, take `setup`'s proportions.
+pub(super) fn restamp_attrs(setup: &DocSetup, attrs: &mut Map<String, Value>) {
+    if let Some(v) = attrs.get_mut("position")
+        && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
+    {
+        *v = serde_json::to_value(position_in(setup, p)).unwrap_or(Value::Null);
+    }
+    if let Some(v) = attrs.get_mut("small_caps").filter(|v| v.is_number()) {
+        *v = json!(setup.small_caps_size);
+    }
 }
 
 #[cfg(test)]
