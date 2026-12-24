@@ -123,6 +123,34 @@ fn copy_adds_one_point_and_the_tool_alt_drag_copies() {
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Copy Width Point");
 }
 
+/// With `altDragKeepsCopy` on, a width point Alt-dragged onto the half of a discontinuous point that has
+/// its widths leaves the profile as it was: no copy has shown, so once Alt is let go the drag slides the
+/// point itself. A copy shown earlier in the drag is kept.
+#[test]
+fn a_copy_that_left_the_profile_as_it_was_is_not_kept_once_alt_is_released() {
+    let v = ViewInfo::default();
+    for shown_before in [false, true] {
+        let (mut s, id) = line_session();
+        s.execute("prefs.set", &json!({"key": "altDragKeepsCopy", "value": true})).unwrap();
+        let start = [(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.75, 1.0, 1.0), (0.75, 2.0, 2.0), (1.0, 1.0, 1.0)];
+        s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": start})).unwrap();
+        s.select_tool("width", v).unwrap();
+        let mut at = |kind, x, alt| {
+            s.pointer(&PointerEvent::new(kind, x, 100.0).with_mods(Mods { alt, ..Default::default() }), v).unwrap();
+            points(&s, id)
+        };
+        at(PointerKind::Down, 60.0, true);
+        if shown_before {
+            assert_eq!(at(PointerKind::Drag, 100.0, true).len(), 6, "the copy shows");
+        }
+        assert_eq!(at(PointerKind::Drag, 140.0, true), start, "the copy lands on its own widths");
+        at(PointerKind::Drag, 100.0, false);
+        let end = at(PointerKind::Up, 100.0, false);
+        assert_eq!(end.len(), if shown_before { 6 } else { 5 }, "a copy shown before: {shown_before}: {end:?}");
+        assert_eq!(end.contains(&start[1]), shown_before, "a copy shown before: {shown_before}: {end:?}");
+    }
+}
+
 #[test]
 fn shift_selected_points_drag_together_in_one_step() {
     let (mut s, id) = line_session();

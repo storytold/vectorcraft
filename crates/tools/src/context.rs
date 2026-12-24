@@ -412,9 +412,10 @@ pub struct ToolContext<'a> {
     /// default): on, a drag that has shown a copy goes on copying once Alt is let go
     /// ([`Self::drag_copies`]).
     pub alt_drag_keeps_copy: bool,
-    /// The drag in progress asked for a copy, and no preview could make one (a perspective move whose
-    /// pointer is past the plane's horizon, for one): it has shown no copy to keep.
-    pub copy_refused: bool,
+    /// The drag in progress has shown a copy to keep. It has shown none while each preview that asked for
+    /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
+    /// or came in the batch of samples being handled now.
+    pub copy_shown: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -514,9 +515,9 @@ impl ToolContext<'_> {
     /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
     /// `copied`, whether the drag's last preview asked for a copy, which
     /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends once one has shown
-    /// ([`Self::copy_refused`]).
+    /// ([`Self::copy_shown`]).
     pub fn drag_copies(&self, alt: bool, copied: bool) -> bool {
-        alt || (copied && self.alt_drag_keeps_copy && !self.copy_refused)
+        alt || (copied && self.alt_drag_keeps_copy && self.copy_shown)
     }
     /// How the bounding box measures the selection: [`Self::preview_bounds`] and
     /// [`Self::glyph_bounds`].

@@ -15253,7 +15253,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `altDragKeepsCopy` (Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First, named for Option
   on macOS, off by default): what happens to an Alt-drag on the canvas when Alt is let go before the mouse button. Off,
   Alt at the release decides between a copy and a move. On, a drag that has shown a copy stays a copy until the mouse
-  button comes up, whether Alt was down from the press or only partway through, and Escape still cancels it. It covers
+  button comes up, whether Alt was down from the press or only partway through, and Escape still cancels it. While Alt has
+  made no copy (a perspective move past the plane's horizon, for one), letting go of it moves the art. It covers
   the drags that copy while Alt is down: moving or turning objects with the selection, shape, Rotate, Reflect, Scale and
   Shear tools and with the Perspective Selection tool, a perspective plane's objects, an artboard, a guide and a width
   point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too. On or off, an

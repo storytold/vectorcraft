@@ -1007,7 +1007,8 @@ pub(crate) mod testutil {
             handles_multiple: true,
             cmd_drag_scales_handles: false,
             alt_drag_keeps_copy: false,
-            copy_refused: false,
+            // The engine has shown each preview a tool asked for, copies included.
+            copy_shown: true,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,

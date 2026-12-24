@@ -1054,6 +1054,85 @@ fn a_copy_that_could_not_be_shown_is_not_kept_once_alt_is_released() {
     }
 }
 
+/// With `altDragKeepsCopy` on, an Alt-drag of a plane widget keeps copying the objects on the plane
+/// once Alt is let go. A plane with no objects on it has shown no copy, so it goes on moving alone.
+#[test]
+fn a_plane_with_no_objects_shows_no_copy_to_keep() {
+    for (attached, want) in [(true, "copy"), (false, "none")] {
+        let (mut s, square) = square_and_group_in_perspective();
+        keep_copy(&mut s, true);
+        if !attached {
+            s.execute("edit.clear", &json!({})).unwrap();
+        }
+        let [press, moves @ ..] = persp_drag(&s, square, true);
+        s.select_tool("perspectiveSelection", ViewInfo::default()).unwrap();
+        drag_at(&mut s, PointerKind::Down, press, true);
+        drag_at(&mut s, PointerKind::Drag, moves[0], true);
+        assert_eq!(previewed(&s).1["objects"], json!("copy"), "objects on the plane: {attached}: Alt asks for copies");
+        drag_at(&mut s, PointerKind::Drag, moves[1], false);
+        assert_eq!(previewed(&s).1["objects"], json!(want), "objects on the plane: {attached}");
+    }
+}
+
+/// With `altDragKeepsCopy` on, a copy that Alt asked for and let go of within one batch of samples was
+/// never on show, so the drag moves the objects, however many such batches it has. That holds whether the
+/// tool's previews in the batch are held (one object selected) or applied one by one (two, except with
+/// the Selection tool), and with Real-time Drawing off. A copy on show since an earlier batch is kept.
+#[test]
+fn a_copy_asked_for_and_let_go_of_in_one_batch_of_samples_is_not_kept() {
+    let v = ViewInfo::default();
+    let at = |kind, y, alt| PointerEvent::new(kind, 220.0, y).with_mods(Mods { alt, ..Mods::default() });
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (selected, real_time, shown_before) in [(1, true, false), (2, true, false), (1, false, false), (2, true, true), (1, false, true)] {
+            let what = format!("{tool}, selected: {selected}, real-time drawing: {real_time}, a copy shown before: {shown_before}");
+            let (mut s, [_, b, c]) = three_squares();
+            if selected == 2 {
+                s.execute("select.set", &json!({"ids": [b.0, c.0]})).unwrap();
+            }
+            keep_copy(&mut s, true);
+            s.prefs.real_time_drawing = real_time;
+            s.select_tool(tool, v).unwrap();
+            s.pointer(&at(PointerKind::Down, 120.0, false), v).unwrap();
+            for batch in [
+                vec![at(PointerKind::Drag, 140.0, shown_before)],
+                vec![at(PointerKind::Drag, 150.0, true), at(PointerKind::Drag, 160.0, false)],
+                vec![at(PointerKind::Drag, 170.0, true), at(PointerKind::Drag, 200.0, false)],
+                vec![at(PointerKind::Up, 200.0, false)],
+            ] {
+                let (fed, r) = s.pointer_samples(&batch, v);
+                r.unwrap();
+                assert_eq!(fed, batch.len(), "{what}: every sample fed");
+            }
+            assert_eq!(layer_kids(&s, 0).len(), if shown_before { 3 + selected } else { 3 }, "{what}");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if shown_before { "Copy" } else { "Move" }), "{what}");
+        }
+    }
+}
+
+/// With Real-time Drawing off, a batch of samples of an Alt-drag measures its queued copy once, and only
+/// with `altDragKeepsCopy` on, until a copy has shown.
+#[test]
+fn a_batch_of_samples_measures_its_queued_copy_once() {
+    let v = ViewInfo::default();
+    let at = |kind, y| PointerEvent::new(kind, 220.0, y).with_mods(Mods { alt: true, ..Mods::default() });
+    for (keeps, want) in [(true, [1, 0]), (false, [0, 0])] {
+        let (mut s, _) = three_squares();
+        keep_copy(&mut s, keeps);
+        s.prefs.real_time_drawing = false;
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&at(PointerKind::Down, 120.0), v).unwrap();
+        let measured = [140.0, 180.0].map(|y| {
+            let before = crate::session::previews_run();
+            let (fed, r) = s.pointer_samples(&[0.0, 5.0, 10.0, 15.0].map(|dy| at(PointerKind::Drag, y + dy)), v);
+            r.unwrap();
+            assert_eq!(fed, 4, "every sample fed");
+            crate::session::previews_run() - before
+        });
+        assert_eq!(measured, want, "keeps: {keeps}");
+    }
+}
+
 /// Each move of an Alt-drag with the Perspective Selection tool leaves the document and the selected
 /// objects that one command with that move's params gives: `perspective.move` for objects and
 /// `perspective.plane.move` for a plane widget. A move with Alt released moves the objects (or the

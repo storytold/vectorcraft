@@ -1947,7 +1947,8 @@ impl Session {
             plane_placed: None,
             repeater_last: None,
             copies: None,
-            copy_shown: None,
+            preview_copied: false,
+            copy_shown: false,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
             field_preview: false,
@@ -1997,6 +1998,7 @@ impl Session {
 
     fn apply_preview(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         let copies = previews_copy(cmd, params);
+        let feeds_samples = self.feeds_samples;
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
@@ -2160,9 +2162,12 @@ impl Session {
             // Keep this preview's row snapshots independent of the undo baseline.
             it.active_appearance_item = Some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
-            if copies {
-                it.copy_shown = Some(r.is_ok() || it.copy_shown == Some(true));
-            }
+            // A width point dropped onto the same half of another leaves the profile as it was, and a
+            // perspective plane with no objects on it moves alone: neither shows a copy.
+            it.preview_copied = copies
+                && !Arc::ptr_eq(&st.doc, &it.doc)
+                && r.as_ref().is_ok_and(|reply| cmd != "perspective.plane.move" || reply["ids"].as_array().is_some_and(|ids| !ids.is_empty()));
+            it.copy_shown |= it.preview_copied && !feeds_samples;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.as_ref().ok().filter(|result| !crate::command_sets::svg_source_unchanged(cmd, result)).map(|_| (cmd.to_string(), params));
