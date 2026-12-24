@@ -487,6 +487,22 @@ fn a_tiny_gradient_in_an_enlarged_tile_runs_along_its_art() {
     assert!(page.contains("/Coords [0 0 5 0 ]"), "{page}");
 }
 
+/// An image far narrower than it is high keeps its width: rounded to nothing, the matrix would have no
+/// inverse.
+#[test]
+fn an_image_scaled_to_almost_no_width_keeps_it() {
+    let mut png = vec![];
+    image::GrayImage::from_pixel(1, 1, image::Luma([0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    for (width, want) in [(1e-5, "[0.00001 0 0 50 10 10] cm\n"), (0.00015, "[0.00015 0 0 50 10 10] cm\n"), (0.5, "[0.5 0 0 50 10 10] cm\n")] {
+        let xf = Affine::new([width, 0.0, 0.0, 50.0, 10.0, 10.0]);
+        let im = ImageObject { key: "dot".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]);
+        d.images.insert("dot".into(), ImageBlob::png(png.clone()));
+        let page = page_of(&d, &opts(&d));
+        assert!(page.contains(want), "{want}: {page}");
+    }
+}
+
 /// Images and type whose own transforms are nearly flat are drawn where the tile around them makes
 /// them large enough to see.
 #[test]

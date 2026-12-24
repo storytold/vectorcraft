@@ -664,10 +664,13 @@ impl<'a> Scene<'a> {
     }
 
     /// Append the operator that draws what follows through `a` ([`Self::places`]). A small scale keeps
-    /// its digits, and so does any scale in enlarged art.
+    /// its digits, on one axis too, and so does any scale in enlarged art.
     fn push_matrix(&mut self, a: Affine) {
         let places = self.places();
-        if places > ps::PLACES || a.determinant().abs() < 1e-6 {
+        let (det, unit) = (a.determinant(), 10_f64.powi(ps::PLACES as i32));
+        // Whether the decimals of art that isn't enlarged change the area by more than a hundredth.
+        let rounded = Affine::new(a.as_coeffs().map(|v| (v * unit).round() / unit)).determinant();
+        if places > ps::PLACES || det.abs() < 1e-6 || (rounded - det).abs() > det.abs() / 100.0 {
             ps::push_placement(&mut self.body, a, places);
             self.line(" cm");
             return;
