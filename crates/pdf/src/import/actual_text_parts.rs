@@ -9,6 +9,7 @@
 //! - Else the lines share the replacement by how many characters they draw, cut between words, or
 //!   between grapheme clusters when it has fewer words than lines. The styles and separate pieces of
 //!   type on a line share its part between words the same way when it has a word for each of them.
+//!   Whitespace counts as no word or cluster of its own.
 //! - Every part is contiguous and they follow each other, so no character is lost or repeated, and
 //!   none starts inside a grapheme cluster.
 //! - The replacement stays whole with one glyph where neither applies, as with fewer clusters than
@@ -270,14 +271,15 @@ fn stretches(marks: &[Mark<'_>], starts: &[Start]) -> Vec<Vec<Stretch>> {
 }
 
 /// Where each line and style starts in `text` when they share it by how many characters they draw:
-/// the glyph that takes the part and a byte offset. `None` when `text` has fewer clusters than
-/// there are lines, or nothing shows.
+/// the glyph that takes the part and a byte offset. `None` when `text` has fewer clusters that
+/// aren't whitespace than there are lines, or nothing shows.
 fn shared_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start], clusters: &[Boundary]) -> Option<Vec<(usize, usize)>> {
     let lines = stretches(marks, starts);
     let breaks: Vec<usize> = vectorcraft_text::line_breaks(text).collect();
     let words: Vec<Boundary> = clusters.iter().copied().filter(|c| c.0 == 0 || c.0 == text.len() || breaks.binary_search(&c.0).is_ok()).collect();
+    let words = joined_to_ink(text, &words);
     let weights: Vec<usize> = lines.iter().map(|styles| styles.iter().map(|s| s.1).sum()).collect();
-    let bounds = share(&words, &weights).or_else(|| share(clusters, &weights))?;
+    let bounds = share(&words, &weights).or_else(|| share(&joined_to_ink(text, clusters), &weights))?;
     let mut cuts = vec![];
     for (styles, part) in lines.iter().zip(bounds.windows(2)) {
         let &[from, to] = part else { continue };
@@ -293,6 +295,19 @@ fn shared_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start], clusters: &[Bou
         }
     }
     (!cuts.is_empty()).then_some(cuts)
+}
+
+/// `units`, the boundaries of the words or clusters of `text` from its start to its end, without
+/// those of whitespace alone: it goes with the unit before it, or at the start with the first that
+/// shows something.
+fn joined_to_ink(text: &str, units: &[Boundary]) -> Vec<Boundary> {
+    let lead = text.len() - text.trim_start().len();
+    let shows = |from: usize, to: usize| text.get(from..to).is_some_and(|unit| !unit.trim_start().is_empty());
+    let starts = units.windows(2).filter_map(|pair| {
+        let &[from, to] = pair else { return None };
+        (from.0 == 0 || (from.0 > lead && shows(from.0, to.0))).then_some(from)
+    });
+    starts.chain(units.last().copied()).collect()
 }
 
 /// Divide the text between the first and last of `units` in proportion to `weights`, each share
@@ -407,6 +422,28 @@ mod tests {
         let glyphs = [(Line, "x"), (Along, "x"), (Line, "x"), (Along, "x")];
         assert_eq!(parts("aa bb cc dd", &glyphs), [(0, "aa "), (1, "bb "), (2, "cc "), (3, "dd")]);
         assert_eq!(parts("abcd", &glyphs), [(0, "ab"), (2, "cd")]);
+    }
+
+    /// Glyphs that draw something else share no whitespace alone: that at the start goes with the
+    /// first word or character, and other whitespace with the one before it.
+    #[test]
+    fn whitespace_is_no_share_of_its_own() {
+        let styles = [(Line, "x"), (Along, "x")];
+        assert_eq!(parts(" one", &styles), [(0, " one")]);
+        assert_eq!(parts("   a b", &styles), [(0, "   a "), (1, "b")]);
+        // Over lines, in whole words and in characters.
+        let lines = [(Line, "x"), (Line, "x"), (Line, "x")];
+        assert_eq!(parts("   a b", &lines[..2]), [(0, "   a "), (1, "b")]);
+        assert_eq!(parts(" ab", &lines[..2]), [(0, " a"), (1, "b")]);
+        assert_eq!(parts(" a", &lines[..2]), [(0, " a")]);
+        assert_eq!(parts("a b", &lines), [(0, "a b")]);
+        assert_eq!(parts("a\n\nb", &lines), [(0, "a\n\nb")]);
+        assert_eq!(parts("  ", &lines[..2]), [(0, "  ")]);
+        // A no-break space is part of the word after it, and an accent on a space shows.
+        assert_eq!(parts("one \u{a0}two", &styles), [(0, "one "), (1, "\u{a0}two")]);
+        assert_eq!(parts("x\u{a0}\u{301}", &lines[..2]), [(0, "x"), (1, "\u{a0}\u{301}")]);
+        // A space drawn first still takes the one the text starts with.
+        assert_eq!(parts(" one two", &[(Line, " "), (Along, "x"), (Along, "x")]), [(0, " "), (1, "one "), (2, "two")]);
     }
 
     /// Combining marks, joined emoji and characters outside the basic plane are never cut in two.
