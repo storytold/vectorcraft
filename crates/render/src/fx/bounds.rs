@@ -1551,8 +1551,9 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// clipping path past the clip, where the visual bounds of `n` stop. The box holds everything that
 /// [`placed_effect_bounds`] measures. A Grid Repeat is measured by one of its copies: each side of
 /// its box moves out as far as the copy reaches past that side of its own box, and the sides that
-/// Flip Row or Flip Column swaps move out as far as the farther of the two. `None` for any other
-/// object.
+/// Flip Row or Flip Column swaps move out as far as the farther of the two. All of its copies are
+/// measured when its clips leave it without visual bounds, and when it flips copies that hold a
+/// Repeat, which is laid out again in each flipped copy. `None` for any other object.
 fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     // In Preview a clipped Repeater clips its copies, whatever the layers in them draw past a clip.
     if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) && !draws_in_outline() || !draws_clips_whole(symbols, n) {
@@ -1569,7 +1570,12 @@ fn whole_clip_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node) ->
     else {
         return None;
     };
-    let (drawn, own, b) = (placed(&copy)?, copy.visual_bounds_with(symbols)?, n.visual_bounds_with(symbols)?);
+    let is_repeat = |c: &Node| matches!(c.kind, NodeKind::Repeat(_));
+    let laid_out_again = (*flip_rows || *flip_cols) && copy.children().into_iter().flatten().any(|c| node_holds(symbols, "repeat", c, is_repeat));
+    let (Some(own), Some(b), false) = (copy.visual_bounds_with(symbols), n.visual_bounds_with(symbols), laid_out_again) else {
+        return placed(n);
+    };
+    let drawn = placed(&copy)?;
     let sides = |low: f64, high: f64, swapped: bool| {
         let (low, high) = (low.max(0.0), high.max(0.0));
         if swapped { (low.max(high), low.max(high)) } else { (low, high) }

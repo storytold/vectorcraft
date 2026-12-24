@@ -849,6 +849,47 @@ fn a_grid_repeats_outline_box_grows_on_the_sides_its_copies_draw_past() {
     }
 }
 
+/// Outline view draws the copies of a Grid Repeat whose clip group has an empty clipping group, so
+/// its box holds them although the Repeat has no visual bounds.
+#[test]
+fn a_grid_repeat_whose_clip_has_no_region_is_measured_in_outline_view() {
+    let mut clipped = far_clip_group();
+    clipped.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(705), vec![]));
+    let [_, _, _, (_, repeat, _), _] = live_with_far_art(&clipped);
+    let d = Document::new(800.0, 100.0);
+    let symbols = d.symbol_boxes();
+    assert!(repeat.visual_bounds_with(&symbols).is_none(), "the clip leaves no visual bounds");
+    let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let b = crate::fx::cull_bounds(&symbols, &repeat);
+    assert!(b.is_some_and(|b| b.x0 <= 500.0 && b.x1 >= 600.0), "{b:?} holds the first copy's rectangle");
+}
+
+/// A flipped copy of a Grid Repeat lays out the Repeat in it again. Here a Radial Repeat turns its
+/// second copy 90 degrees, so its far rectangle lies below the first tile and above the flipped
+/// second one, and the outline box holds both.
+#[test]
+fn a_grid_repeats_outline_box_holds_the_repeats_its_flipped_copies_lay_out_again() {
+    let kind = vectorcraft_doc::RepeatKind::Radial {
+        instances: 2,
+        radius: 100.0,
+        center: Point::new(25.0, 150.0),
+        reverse_overlap: false,
+        start_angle: 0.0,
+        end_angle: 90.0,
+    };
+    let radial = vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(far_clip_group())] };
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(706), NodeKind::Repeat(radial)))], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols, *flip_cols) = (1, 2, true);
+    let n = Node::new(NodeId(500), NodeKind::Repeat(grid));
+    let d = Document::new(800.0, 100.0);
+    let symbols = d.symbol_boxes();
+    let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let b = crate::fx::cull_bounds(&symbols, &n).unwrap();
+    assert!(b.y1 > 500.0, "{b:?} reaches down to the first tile's turned copy");
+    assert!(b.y0 < -200.0, "{b:?} reaches up to the flipped tile's turned copy");
+}
+
 /// The effects of an Intertwine group in the art of a symbol with 9-slice guides reach as far as the
 /// guides stretch the group. The instance is twice as high as its symbol, whose middle cell then
 /// stretches three times: the group is 60 points high around y 60, and a Transform effect that
