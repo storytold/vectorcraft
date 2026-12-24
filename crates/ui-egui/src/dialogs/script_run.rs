@@ -1062,8 +1062,8 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
-/// canvas has the keyboard it waits, and a later poll opens it. A script's palettes stay open beside
-/// the question.
+/// canvas has the keyboard it waits, and a later poll opens it. Text the tool edits as the run left
+/// it is not being typed. A script's palettes stay open beside the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
@@ -1071,8 +1071,8 @@ pub(crate) fn ask_print(app: &mut VectorcraftApp) {
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
-    let typing = app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) || app.session.tool_wants_text();
-    if typing {
+    let on_canvas = app.session.tool_wants_text() && !app.session.script_left_text();
+    if on_canvas || app.ui_ctx.as_ref().is_some_and(egui::Context::text_edit_focused) {
         return;
     }
     let dialog = ScriptPrint::new(app.session.script_prints());

@@ -505,6 +505,12 @@ impl Tool for TypeTool {
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         std::mem::replace(&mut self.before_new, before)
     }
+    fn edits_new_type(&self) -> bool {
+        self.fresh.is_some() && self.fresh == self.editing
+    }
+    fn keep_new_type(&mut self) {
+        self.fresh = self.editing;
+    }
     /// `select {start, end}` / `selectAll` / `copy` (with `runs` of the selection) /
     /// `commitTyping` (the caller commits the engine interaction) / `missingFontEdit {token, ok}`
     /// (the answer to the question about type in missing fonts; never a saved setting).

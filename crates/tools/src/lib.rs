@@ -214,6 +214,13 @@ pub trait Tool: Send {
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
     }
+    /// Whether the text being edited is point type the tool made, which is discarded when it is
+    /// empty at the end of the edit.
+    fn edits_new_type(&self) -> bool {
+        false
+    }
+    /// Take the point type being edited as type the tool made ([`Self::edits_new_type`]).
+    fn keep_new_type(&mut self) {}
 
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an

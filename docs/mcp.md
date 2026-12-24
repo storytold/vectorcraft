@@ -4930,7 +4930,7 @@ through `$`:
   makes to a document in the back does not move it in the list; page items are listed with the objects inside groups and compound paths after their group and without layers and ruler guides (the layers
   paragraph below gives the order of a layer's, a group's and a compound path's lists). A document's
   `selection`, and `app.selection` while a document is open, is an empty list when nothing is selected, and a text
-  range while the script has text selected. Script coordinates
+  range while text is selected. Script coordinates
   are points with Y up from the bottom-left corner of the first artboard, or, with
   `CoordinateSystem.ARTBOARDCOORDINATESYSTEM`, Y down from the top-left corner of the active artboard. `typename`
   is `TextFrame` for type, and `BlendItem`, `EnvelopeItem`, `RepeatItem`, `PlacedDocumentItem` and `IntertwineItem`
@@ -5163,7 +5163,7 @@ through `$`:
   number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
-  `copy` and `cut` do nothing, while the script has text of the active document selected they throw, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
+  `copy` and `cut` do nothing, while characters of the active document are selected they throw, and with the clipboard empty `paste` does nothing; `paste` with no document open throws
   `No active document`. VectorCraft's own rules: `paste` takes what VectorCraft's clipboard holds (a Copy or Cut in
   VectorCraft, or what the last Paste took from another app), not art another app copied since. A run that finishes
   after a Copy or Cut (these functions, or `edit.copy`, `edit.cut`, `artboard.copy` or `artboard.cut` through
@@ -5450,7 +5450,8 @@ through `$`:
   printer it throws `There is no default printer`. `print` composes the job as a print-ready PDF when it is called
   and sends nothing while the run goes on. When the run ends and its changes are kept, the app asks before it sends
   the jobs (dialog kind `scriptPrint`, listing each job's document, printer and pages). The dialog does not open
-  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. The jobs are
+  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. Text the run left
+  in edit in the current tool does not hold it back until the person types, presses a key or clicks there. The jobs are
   sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
   it: the button takes no click for the first second after the dialog appears (VectorCraft's own value), and Enter
   does not print. `ui.dialog.set` refuses `answer: "print"`, `ui.dialog.confirm` is refused unless `answer` is
@@ -5803,9 +5804,18 @@ through `$`:
   objects of the document are selected or deselected (the text frame itself too), or `app.selectTool` chooses a tool that cannot hold selected text.
   Selecting text changes no document and adds no undo step. When the run ends without an error and the document with
   the selected text is the active one, the text is selected in the current tool, or in the tool `app.selectTool` chose,
-  when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text, and
-  text selected before the run is not selected in the script. Commands run with `vc.run` act on the selected objects,
-  and `app.copy()` and `app.cut()` throw while text of the active document is selected.
+  when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text.
+  A run starts with the text the person has selected in the active document with a type tool, or that the Eyedropper Tool
+  holds for one: `selection` is that text range, or the insertion point when no characters are selected, and typing in
+  progress is applied to the document first, as its own undo step. New point type that is still empty is removed before
+  the script starts, as when its edit ends. The text counts toward the data a run can pass. When the script does
+  not select other text or end the selection, and chooses no tool, the same tool has the text selected after the run, with
+  the caret at the same end. When the person has chosen another tool while the script ran, or no text of that text frame
+  is selected any more, the text's edit ends as it does when the person chooses another tool. A run that fails
+  leaves the person's text selection as it was. In a document in the back, `selection` lists objects until the script
+  selects text there. Commands run with `vc.run` act on the selected objects, and `app.copy()` and `app.cut()` throw
+  while characters of the active document are selected, by the script or by the person; at an insertion point they take
+  the selected objects.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,

@@ -132,6 +132,8 @@ pub(crate) use print::postscript_name;
 #[cfg(test)]
 pub(crate) use save_open::with_extension;
 
+pub(super) use text::selection::ToolText;
+
 pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
@@ -329,10 +331,26 @@ impl State {
         self.tool.get()
     }
 
-    /// The text the script left selected when it ended ([`end_text_selection`]).
-    pub(super) fn tool_selection(&self) -> Option<(u64, Value)> {
+    /// Gives the run the text the person has selected, for [`start_text_selection`]: the
+    /// document's uid and the tool's `textSelection` option.
+    pub(super) fn start_text(&self, uid: u64, selection: Value) {
+        *self.text.users.borrow_mut() = Some((uid, selection));
+    }
+
+    /// The text that was selected when the script ended ([`end_text_selection`]).
+    pub(super) fn tool_selection(&self) -> Option<ToolText> {
         self.text.tool_selection.borrow().clone()
     }
+
+    /// Whether the script selected objects in place of text that was selected.
+    pub(super) fn objects_chosen(&self) -> bool {
+        self.text.objects_chosen.get()
+    }
+}
+
+/// Selects the text [`State::start_text`] gave, in the first slice of the run.
+pub(super) fn start_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    text::selection::start(h)
 }
 
 /// Forgets the text the script selected when the command `id` changed what it rests on
@@ -341,8 +359,7 @@ pub(super) fn follow_text_selection(h: &Host, id: &str) -> std::result::Result<(
     if h.dom.saving() { Ok(()) } else { text::selection::after(h, id) }
 }
 
-/// Keeps the text that is selected when the script ends for the Type tool: the document's uid and
-/// the tool's `textSelection` option.
+/// Keeps the text that is selected when the script ends for the Type tool.
 pub(super) fn end_text_selection(h: &Host) -> std::result::Result<(), HostError> {
     let selection = text::selection::for_tool(h)?;
     *h.dom.text.tool_selection.borrow_mut() = selection;

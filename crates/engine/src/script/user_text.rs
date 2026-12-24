@@ -1,0 +1,133 @@
+//! The text the person has selected with a type tool, or that the Eyedropper holds for one, while a
+//! script runs. A run starts with a fresh tool, which holds no text selection, so the session keeps
+//! the selection here: the run starts with that text selected ([`super::dom::State::start_text`]),
+//! and the tool has it again when the run fails, or ends with the selection the person made.
+
+use serde_json::{Value, json};
+use vectorcraft_doc::{NodeKind, TextKind};
+use vectorcraft_text::edit;
+use vectorcraft_tools::DrawingSelection;
+
+use super::dom::ToolText;
+use crate::{NodeId, Session, cmd};
+
+/// What the tool held when the run started.
+pub(crate) struct UserText {
+    /// The uid of the active document.
+    pub(super) uid: u64,
+    /// The type object the caret is in.
+    frame: NodeId,
+    tool: &'static str,
+    /// The tool's `textSelection` option.
+    pub(super) selection: Value,
+    /// The tool that ending the edit goes back to (the `prevTool` option).
+    prev_tool: Value,
+    /// The objects that ending the edit selects again, with Select Newly Drawn Objects off.
+    before: Option<DrawingSelection>,
+    /// Whether the tool made the type, and ending the edit discards it when it is empty.
+    new_type: bool,
+}
+
+impl UserText {
+    /// Whether `text` is in the type object the person edits.
+    pub(super) fn edits(&self, text: &ToolText) -> bool {
+        text.uid == self.uid && text.selection["editing"] == self.frame.0
+    }
+
+    /// Ending the edit leaves the objects selected that the script selected.
+    pub(super) fn keep_selection(&mut self) {
+        self.before = None;
+    }
+}
+
+impl Session {
+    /// Keeps the text the person has selected, before the run's fresh tool ends the edit. `None`
+    /// when the tool edits no text.
+    pub(super) fn user_text(&mut self) -> Option<UserText> {
+        // The type tool behind a lent selection tool. The fresh tool ends the loan anyway.
+        let _ = self.give_back_tool(self.last_view);
+        let (frame, ..) = cmd::selection_scope(self)?;
+        let st = self.active()?;
+        let uid = st.uid;
+        let NodeKind::Text(t) = &st.doc.node(frame)?.kind else { return None };
+        // Ending the edit of new point type that is still empty takes the type away, and selects
+        // the objects from before it then.
+        let new_type = self.tool.edits_new_type();
+        let discarded = new_type && matches!(t.kind, TextKind::Point) && edit::runs_len(&t.runs) == 0;
+        let options = self.tool_options();
+        let mut selection = json!({"editing": frame.0, "anchor": options["anchor"], "caret": options["caret"]});
+        if let Some(story) = options.get("story") {
+            selection["story"] = story.clone();
+        }
+        let before = if discarded { None } else { self.tool.replace_text_reselection(None) };
+        Some(UserText { uid, frame, tool: self.tool_id(), selection, prev_tool: options["prevTool"].clone(), before, new_type })
+    }
+
+    /// Whether the active document is the one `text` is in and the type object, or a group it is
+    /// in, is still selected there.
+    pub(super) fn has_user_text(&self, text: &UserText) -> bool {
+        self.active().filter(|st| st.uid == text.uid).is_some_and(|st| {
+            matches!(st.doc.node(text.frame).map(|n| &n.kind), Some(NodeKind::Text(_)))
+                && std::iter::successors(Some(text.frame), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id))
+        })
+    }
+
+    /// The run failed or did not start: the tool selects the person's text as it did before the
+    /// run, unless the person chose another tool meanwhile.
+    pub(super) fn restore_user_text(&mut self) {
+        let Some(text) = self.script_user_text.take() else { return };
+        if self.has_user_text(&text) {
+            let selection = text.selection.clone();
+            self.give_back_user_text(text, &selection);
+        } else {
+            self.end_user_text(text);
+        }
+    }
+
+    /// Gives the text `selection` back to the tool that held `text`. With another tool, which the
+    /// person chose while the script ran, the edit ends.
+    pub(super) fn give_back_user_text(&mut self, text: UserText, selection: &Value) {
+        if self.tool_id() == text.tool {
+            let prev_tool = text.prev_tool.clone();
+            self.select_user_text(text, selection);
+            self.set_tool_option("prevTool", &prev_tool);
+        } else {
+            self.end_user_text(text);
+        }
+    }
+
+    /// The current tool, which can hold text, edits `text` with the text `selection`.
+    pub(super) fn select_user_text(&mut self, text: UserText, selection: &Value) {
+        self.set_tool_option("textSelection", selection);
+        self.tool.replace_text_reselection(text.before);
+        if text.new_type {
+            self.tool.keep_new_type();
+        }
+    }
+
+    /// Ends the edit of `text`, in its document, as choosing another tool does: new type that is
+    /// empty is taken away, and the objects selected before new type are selected again when the
+    /// new type is still what is selected.
+    pub(super) fn end_user_text(&mut self, text: UserText) {
+        let Some(index) = self.docs.iter().position(|st| st.uid == text.uid) else { return };
+        let active = self.active.replace(index);
+        let held = self.make_tool(text.tool);
+        let tool = std::mem::replace(&mut self.tool, held);
+        let selection = text.selection.clone();
+        self.select_user_text(text, &selection);
+        let _ = self.deactivate_tool(self.last_view);
+        self.tool = tool;
+        self.active = active;
+    }
+
+    /// Whether the text the current tool edits is as the last script run left it: the person has
+    /// not typed, pressed a key or clicked since.
+    pub fn script_left_text(&self) -> bool {
+        self.script_text_left.as_ref().is_some_and(|left| *left == self.tool_options())
+    }
+
+    /// Notes the text the current tool edits as a run ends ([`Self::script_left_text`]).
+    pub(super) fn note_text_left(&mut self) {
+        self.script_text_left = self.tool_wants_text().then(|| self.tool_options());
+    }
+}

@@ -770,6 +770,7 @@ impl Session {
         stay_in_frame: bool,
         f: impl FnOnce(&mut dyn Tool, &ToolContext) -> Vec<Action>,
     ) -> Result<Vec<Action>> {
+        self.script_text_left = None;
         let edits_text = self.tool.wants_text();
         if edits_text && self.text_place_to_baseline(affinity, stay_in_frame) {
             return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
@@ -998,6 +999,9 @@ impl Session {
     pub fn pointer(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
         if self.script_running() {
             return if ev.kind == PointerKind::Move { Ok(vec![]) } else { Err(EngineError::Busy) };
+        }
+        if ev.kind != PointerKind::Move {
+            self.script_text_left = None;
         }
         let n = self.next_input();
         if ev.kind != PointerKind::Move && (!self.held_input.is_empty() || self.tool_edit_pending()) {
@@ -1718,6 +1722,7 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.script_text_left = None;
         let n = self.next_input();
         if self.tool_editing() {
             self.held_input.push_back((n, HeldInput::Key(key, mods), view));

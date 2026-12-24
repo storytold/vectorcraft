@@ -293,10 +293,15 @@ pub(in crate::script) struct TextState {
     table_bytes: Cell<usize>,
     /// The styles the run's style objects name.
     styles: styles::StyleState,
-    /// The text the script selected.
+    /// The text that is selected in the run.
     selected: RefCell<Option<selection::Held>>,
+    /// The text the person has selected, until the first slice reads it ([`selection::start`]): the
+    /// uid of its document and the tool's `textSelection` option.
+    pub(in crate::script) users: RefCell<Option<(u64, Value)>>,
+    /// Whether the script selected objects in place of the selected text ([`selection::end_in`]).
+    pub(in crate::script) objects_chosen: Cell<bool>,
     /// The selected text at the end of the script, as [`selection::for_tool`] gives it.
-    pub(in crate::script) tool_selection: RefCell<Option<(u64, Value)>>,
+    pub(in crate::script) tool_selection: RefCell<Option<selection::ToolText>>,
 }
 
 /// Puts `index` in the log of frame `key` and keeps the offset tables of all the frames within

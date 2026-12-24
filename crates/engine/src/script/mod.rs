@@ -90,6 +90,7 @@ use crate::{
 pub mod files;
 pub mod folder;
 pub mod startup;
+pub(crate) mod user_text;
 
 /// The most bytes of source a run takes, as a file or as `source`.
 pub const MAX_SOURCE_BYTES: usize = 8 << 20;
@@ -2436,6 +2437,7 @@ impl Session {
         self.follow_bookmarks();
         self.script_stop.clear();
         self.reset_tool();
+        self.restore_user_text();
         cmd::compositefonts::sync(self);
     }
 
@@ -2477,7 +2479,10 @@ impl Session {
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
         let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
+        // The text the person has selected, which the script reads and the tool gets back.
+        let user_text = self.user_text();
         self.reset_tool();
+        self.script_user_text = user_text.filter(|text| self.has_user_text(text));
         let open: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
         self.script_high_water.retain(|uid, _| open.contains(uid));
         self.script_stop.clear();
@@ -2635,10 +2640,14 @@ impl Session {
         // The printers the frontend listed are this run's alone, and a run may not print while
         // jobs an earlier run prepared still wait for the person.
         host.dom.start_printing(self.script_printers.take(), !self.script_prints.is_empty());
+        if let Some(text) = &self.script_user_text {
+            host.dom.start_text(text.uid, text.selection.clone());
+        }
         *link.borrow_mut() = Some(host.clone());
         let args = match to_data(&Value::Object(request.args), &DataLimits::default(), 0, &mut (0, 0)) {
             Ok(args) => args,
             Err(place) => {
+                self.restore_user_text();
                 self.return_engine(engine.as_deref(), &link, (!fresh).then_some(realm));
                 return Err(EngineError::BadParams { cmd: "script.run".into(), msg: format!("`args{place}` is nested more than 64 levels deep") });
             }
@@ -2698,6 +2707,7 @@ impl Session {
             let keep = !fresh && e.kind != RunErrorKind::Internal;
             self.return_engine(engine.as_deref(), &link, keep.then_some(realm));
             self.keep_engines_palettes();
+            self.restore_user_text();
             let mut report = failure_report(&name, &e, file.as_deref(), &host, 0, 0);
             close_run(self, &host, &mut report, ending(&e.kind));
             let message = failure_text(&report);
@@ -2861,6 +2871,7 @@ impl Session {
         self.follow_bookmarks();
         self.script_stop.clear();
         self.reset_tool();
+        self.restore_user_text();
         cmd::compositefonts::sync(self);
         let message = failure_text(&report);
         self.script_report = Some(report);
@@ -3020,23 +3031,42 @@ impl Session {
         }
         close_run(self, host, &mut report, console::Ending::Finished);
         let mut tool = host.dom.chosen_tool();
-        let text = host.dom.tool_selection().filter(|(uid, _)| self.active().is_some_and(|st| st.uid == *uid));
+        let text = host.dom.tool_selection().filter(|text| self.active().is_some_and(|st| st.uid == text.uid));
         // Text the script selected needs a tool that can hold it: the tool chosen for the run, the
         // current one, or else the Type tool.
-        if text.is_some() && !tool.is_some_and(crate::tooling::holds_text_selection) {
+        if text.as_ref().is_some_and(|text| !text.users) && !tool.is_some_and(crate::tooling::holds_text_selection) {
             tool = (!self.tool_has_text_selection()).then_some("type");
         }
+        let objects_chosen = host.dom.objects_chosen();
         self.end_job(job, false);
         self.plugin_events_script_ended(true);
+        // The edit of the person's text goes on while text of the same type object is selected.
+        let mut user_text = self.script_user_text.take();
+        if let Some(mut ended) = user_text.take_if(|user| !text.as_ref().is_some_and(|text| user.edits(text))) {
+            if objects_chosen {
+                ended.keep_selection();
+            }
+            self.end_user_text(ended);
+        }
         // The tool `app.selectTool` chose last becomes the current tool, as a choice on the
         // toolbar makes it; the run's changes are kept when the tool cannot be chosen.
         if let Some(id) = tool
             && let Err(e) = self.select_tool(id, self.last_view)
         {
             report["toolError"] = json!(e.to_string());
-        } else if let Some((_, selection)) = text {
-            self.set_tool_option("textSelection", &selection);
+        } else if let Some(text) = &text
+            && text.users
+            && tool.is_none()
+            && let Some(user_text) = user_text.take()
+        {
+            self.give_back_user_text(user_text, &text.selection);
+        } else if let Some(text) = text {
+            match user_text {
+                Some(user_text) => self.select_user_text(user_text, &text.selection),
+                None => self.set_tool_option("textSelection", &text.selection),
+            }
         }
+        self.note_text_left();
         self.script_report = Some(report.clone());
         Ok(report)
     }
@@ -3265,7 +3295,8 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
             }
             // Point changes that still wait in the object model are written when the script ends. Between
             // slices the run's documents are put aside, so they can wait across slices.
-            let progress = realm.advance(SLICE_FUEL).and_then(|progress| {
+            let selected = dom::start_text_selection(host).map_err(end_flush_error);
+            let progress = selected.and_then(|()| realm.advance(SLICE_FUEL)).and_then(|progress| {
                 if matches!(progress, Progress::Done(_)) {
                     dom::flush(host).map_err(end_flush_error)?;
                 }

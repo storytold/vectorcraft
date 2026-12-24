@@ -234,6 +234,7 @@ mod script_tags;
 mod script_text;
 mod script_text_selection;
 mod script_threads;
+mod script_user_text;
 mod script_variables;
 mod script_xmp;
 mod scripts;
