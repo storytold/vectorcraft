@@ -103,13 +103,8 @@ fn with_paints(svg: &str, paints: &[(&str, String)]) -> Option<String> {
         if n.tag_name().name() != "style" {
             continue;
         }
-        for text in n.children().filter(|c| c.is_text()) {
-            let css = text.text().unwrap_or_default();
-            let new = painted(css);
-            if let Some(range) = crate::import::text_range(svg, n, text).filter(|_| new != css) {
-                edits.push((range, crate::xml_escape(&new)));
-            }
-        }
+        let sheet = crate::import::sheet_edits(svg, n, |css| Some(painted(css)).filter(|new| new != css));
+        edits.extend(sheet.into_iter().map(|(range, css)| (range, crate::xml_escape(&css))));
     }
     edits.sort_by_key(|(r, _)| (r.start, r.end));
     edited(svg, 0..svg.len(), &edits)
@@ -556,6 +551,13 @@ mod tests {
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000"><defs><linearGradient id="shade"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>{glyphs}</svg>"##
         )
+    }
+
+    #[test]
+    fn a_style_sheet_an_entity_supplies_takes_the_texts_paint() {
+        let svg = r#"<!DOCTYPE svg [<!ENTITY sheet "path{fill:context-fill}">]><svg xmlns="http://www.w3.org/2000/svg"><style>&sheet;</style><path d="M0 0h9v9z"/></svg>"#;
+        let text = with_paints(svg, &[("context-fill", "#0000ff".to_string())]).unwrap();
+        assert!(text.contains("<style>path{fill:#0000ff}</style>"), "{text}");
     }
 
     fn rewrite(svg: &str, gid: u32, reduce: bool) -> String {

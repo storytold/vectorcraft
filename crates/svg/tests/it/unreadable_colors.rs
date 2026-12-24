@@ -146,7 +146,8 @@ fn a_color_passed_over_leaves_the_elements_other_colors_in_charge() {
     assert_eq!(fill(&doc, "own"), rgb(0, 0, 255), "not the parent's important color");
     assert_eq!(fill(&doc, "unset"), rgb(0, 0, 0), "nothing above has a color");
     assert!(warnings.is_empty(), "{warnings:?}");
-    for (attributes, sheet) in [(r#"style="color:unset""#, ""), ("", "<style>svg{color:unset}</style>")] {
+    let unread = "<style>svg{color:unset;color:lab(1 2 3)}</style>";
+    for (attributes, sheet) in [(r#"style="color:unset""#, ""), ("", "<style>svg{color:unset}</style>"), ("", unread)] {
         let body = svg(&format!(r#"{sheet}<path id="p" d="M0 0h9v9z" fill="currentColor"/>"#));
         let (doc, _) = import_with_report(&body.replace("<svg ", &format!(r##"<svg color="#f00" {attributes} "##))).unwrap();
         assert_eq!(fill(&doc, "p"), rgb(0, 0, 0), "nothing is above the root: {attributes}{sheet}");
@@ -207,6 +208,51 @@ fn an_unreadable_current_color_is_named_only_where_it_paints() {
 fn an_unset_color_leaves_a_later_one_of_the_element_in_place() {
     let (doc, _) = open(r##"<g style="fill:#f00!important"><path id="p" d="M0 0h9v9z" style="fill:unset;fill:#00f"/></g>"##);
     assert_eq!(fill(&doc, "p"), rgb(0, 0, 255));
+    // Also one that another rule gives, or that overrides an attribute that has to stay.
+    let sheet = "<style>.a{fill:unset}.b{fill:#00f}[fill]{opacity:1}</style>";
+    let shown = |path: &str| {
+        let (doc, warnings) = open(&format!(r##"{sheet}<g style="fill:#f00!important"><path id="p" d="M0 0h9v9z" {path}/></g>"##));
+        assert!(warnings.is_empty(), "{path}: {warnings:?}");
+        fill(&doc, "p")
+    };
+    assert_eq!(shown(r#"class="a b""#), rgb(0, 0, 255), "a later rule");
+    assert_eq!(shown(r##"class="a" style="fill:#00f""##), rgb(0, 0, 255), "the style after a rule");
+    assert_eq!(shown(r##"fill="unset" style="fill:#00f""##), rgb(0, 0, 255), "the style after an attribute");
+    assert_eq!(shown(r##"class="a" fill="#0f0""##), rgb(255, 0, 0), "no other: the parent's");
+}
+
+/// The declaration's importance is its own: neither lost with `inherit` nor the parent's.
+#[test]
+fn an_important_unset_color_overrides_the_others_of_the_element() {
+    let shown = |sheet: &str, path: &str, group: &str| {
+        let (doc, warnings) = open(&format!(r##"<style>{sheet}</style><g {group}><path id="p" d="M0 0h9v9z" {path}/></g>"##));
+        assert!(warnings.is_empty(), "{sheet} {path}: {warnings:?}");
+        fill(&doc, "p")
+    };
+    for (group, inherited) in [("", rgb(0, 0, 0)), (r##"fill="#0f0""##, rgb(0, 255, 0)), (r##"style="fill:#0f0!important""##, rgb(0, 255, 0))] {
+        for (sheet, path) in [
+            (".a{fill:unset!important}", r##"class="a" style="fill:#00f""##),
+            (".a{fill:unset!important}.b{fill:#00f}", r##"class="a b" fill="#f00""##),
+            ("", r##"style="fill:unset!important;fill:#00f""##),
+            (".a{fill:#00f}", r##"class="a" style="fill:#f00;fill:revert!important""##),
+        ] {
+            assert_eq!(shown(sheet, path, group), inherited, "{group} {sheet} {path}");
+        }
+    }
+    // Where another important one wins, that is the color.
+    assert_eq!(shown(".a{fill:unset!important}", r##"class="a" style="fill:#00f!important""##, ""), rgb(0, 0, 255));
+    assert_eq!(shown(".b{fill:unset!important}", r##"class="a" style="fill:#00f""##, ""), rgb(0, 0, 255), "another element's");
+}
+
+/// usvg paints with the fallback where a gradient has no stops and a pattern no content or size.
+#[test]
+fn an_empty_paint_server_with_an_unreadable_fallback_leaves_the_color_before_it() {
+    let sizeless = r#"<pattern id="g" width="5"><path d="M0 0h5v5z"/></pattern>"#;
+    for server in [r#"<linearGradient id="g"/>"#, r#"<radialGradient id="g"/>"#, r#"<pattern id="g" width="5" height="5"/>"#, sizeless] {
+        let (doc, warnings) = open(&format!(r##"{server}<path id="p" d="M0 0h9v9z" style="fill:#f00;fill:url(#g) lab(1 2 3)"/>"##));
+        assert_eq!(fill(&doc, "p"), rgb(255, 0, 0), "{server}");
+        assert!(warnings.is_empty(), "{server}: {warnings:?}");
+    }
 }
 
 #[test]

@@ -9,18 +9,20 @@
 //! initial color), so every cascade after this one picks a color it can read. The sRGB forms usvg
 //! doesn't take (`rgba(255,0,0,50%)`, `currentcolor`, `unset`) are written in one it does.
 //!
-//! A value with a `var()` stays as it is: whether it can be read depends on the element. So does an
-//! attribute whose change a style sheet would tell (`[fill="currentcolor"]`).
+//! A value with a `var()` stays as it is: whether it can be read depends on the element, and
+//! [`variables`](super::variables) reads the color it gives ([`Given`]). So does an attribute whose
+//! change a style sheet would tell (`[fill="currentcolor"]`).
 
-use std::cell::{Cell, OnceCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::str::FromStr;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{Styles, XNode, parse_decls, strip_comments};
-use super::{Edits, SVG_NS};
+use super::css::{self, Styles, XNode, parse_decls, strip_comments};
+use super::variables::content;
+use super::{Edits, SVG_NS, href};
 
 /// The properties that hold a color.
 const COLORS: [&str; 6] = ["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"];
@@ -159,14 +161,56 @@ fn lost_fallback(v: &str) -> Option<&str> {
     (!fallback.is_empty() && read_fallback(fallback).is_none()).then_some(id)
 }
 
-/// The ids of the paint servers of `xml`.
-fn servers<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
-    let is_server = |n: &XNode| matches!(n.tag_name().name(), "linearGradient" | "radialGradient" | "pattern");
-    xml.descendants().filter(is_server).filter_map(|n| n.attribute("id")).collect()
+/// What a paint server needs to paint, its own or of one it links to.
+#[derive(Clone, Copy, Default)]
+struct Server {
+    /// A gradient's stops, or what a pattern shows.
+    content: bool,
+    /// Is a pattern's width above 0, and its height? `None` where it isn't given.
+    sides: [Option<bool>; 2],
 }
 
-/// [`read`] in a document whose paint servers are `servers`: a paint server it doesn't have, with a
-/// fallback that can't be read, can't be read either.
+/// The ids of the paint servers of `xml` that paint. usvg uses the fallback for the others: gradients
+/// without a stop, and patterns without content or a size, neither their own nor of one they link to.
+fn servers<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
+    let is_pattern = |n: XNode| match n.tag_name().name() {
+        "linearGradient" | "radialGradient" => Some(false),
+        "pattern" => Some(true),
+        _ => None,
+    };
+    let side = |v: &str| svgtypes::Length::from_str(v).is_ok_and(|l| l.number > 0.0);
+    let all: HashMap<&str, (XNode, bool)> = xml.descendants().filter_map(|n| Some((n.attribute("id")?, (n, is_pattern(n)?)))).collect();
+    let mut found: HashMap<&str, Server> = HashMap::new();
+    for start in all.keys().copied() {
+        // Each link leads to one of the same kind, and is followed once.
+        let mut chain = vec![];
+        let mut at = Some(start);
+        let mut linked = Server::default();
+        while let Some((id, (n, pattern))) = at.and_then(|id| Some((id, all.get(id).copied()?))) {
+            if let Some(known) = found.get(id) {
+                linked = *known;
+                break;
+            }
+            let content = n.children().any(|c| c.is_element() && (pattern || c.tag_name().name() == "stop"));
+            let own = Server { content, sides: ["width", "height"].map(|name| n.attribute(name).map(side)) };
+            // A circle of links ends here.
+            found.insert(id, own);
+            chain.push((id, own));
+            at = href(n).and_then(|h| h.trim().strip_prefix('#')).filter(|id| all.get(id).is_some_and(|(_, p)| *p == pattern));
+        }
+        for (id, own) in chain.into_iter().rev() {
+            let [width, height] = own.sides;
+            let sides = [width.or(linked.sides[0]), height.or(linked.sides[1])];
+            linked = Server { content: own.content || linked.content, sides };
+            found.insert(id, linked);
+        }
+    }
+    let paints = |id: &str, server: &Server| server.content && (server.sides == [Some(true); 2] || all.get(id).is_some_and(|(_, pattern)| !pattern));
+    found.iter().filter(|(id, server)| paints(id, server)).map(|(id, _)| *id).collect()
+}
+
+/// [`read`] in a document whose paint servers are `servers`: one that doesn't paint, with a fallback
+/// that can't be read, can't be read either.
 fn read_in(servers: &HashSet<&str>, prop: &str, value: &str) -> Reading {
     match lost_fallback(value).filter(|_| is_paint(prop)) {
         Some(id) if !servers.contains(id) => Reading::Unread,
@@ -259,11 +303,12 @@ fn declaration(text: &str) -> Option<(String, String, bool)> {
     parse_decls(text).into_iter().next().filter(|_| is_color)
 }
 
-/// `css` without the declarations of colors that `reading` says can't be read, and with the others
-/// written as it says. For a style sheet, `blocks` is how many blocks are open where `css` starts,
-/// and becomes how many are where it ends: outside them are selectors, not declarations. It is
-/// `None` for a `style` attribute. `None` when `css` has nothing to change.
-fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str, &str) -> Reading) -> Option<String> {
+/// `css` without the declarations of colors that `reading` (given the property, the value and the
+/// importance) says can't be read, and with the others written as it says. For a style sheet, `blocks`
+/// is how many blocks are open where `css` starts, and becomes how many are where it ends: outside
+/// them are selectors, not declarations. It is `None` for a `style` attribute. `None` when `css` has
+/// nothing to change.
+fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str, &str, bool) -> Reading) -> Option<String> {
     // Each segment, and whether it is where declarations are.
     let mut parts = vec![];
     for (range, end) in segments(css) {
@@ -286,7 +331,7 @@ fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str
         }
         let Some(text) = css.get(range.clone()).filter(|_| declares && end != Some('{')) else { continue };
         let Some((prop, value, important)) = declaration(text) else { continue };
-        let new = match reading(&prop, &value) {
+        let new = match reading(&prop, &value, important) {
             Reading::Unread => String::new(),
             // One overridden goes too: usvg would take the importance of the parent's color with
             // `inherit`, over the later one.
@@ -339,13 +384,29 @@ fn sheets<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNod
 /// Where `text`, a text node in element `n` of `svg`, is written: up to the next node, as character
 /// data in several pieces is one node with the range of the first. `None` for text that starts in
 /// an entity's declaration.
-pub(crate) fn text_range(svg: &str, n: XNode, text: XNode) -> Option<Range<usize>> {
+fn text_range(svg: &str, n: XNode, text: XNode) -> Option<Range<usize>> {
     let start = text.range().start;
     let end = match text.next_sibling() {
         Some(next) => next.range().start,
         None => svg.get(..n.range().end)?.rfind("</")?,
     };
     (n.range().start < start && start <= end && end <= n.range().end).then_some(start..end)
+}
+
+/// Where the texts of `<style>` element `n` of `svg` change, and what is there then (not escaped):
+/// `edit` gives the text for each, or `None` when it stays. When one that changes starts in an
+/// entity's declaration, all the element holds is replaced.
+pub(crate) fn sheet_edits(svg: &str, n: XNode, mut edit: impl FnMut(&str) -> Option<String>) -> Vec<(Range<usize>, String)> {
+    let mut texts = vec![];
+    for text in n.children().filter(XNode::is_text) {
+        let css = text.text().unwrap_or_default();
+        texts.push((text_range(svg, n, text), css, edit(css)));
+    }
+    if texts.iter().all(|(range, _, new)| range.is_some() || new.is_none()) {
+        return texts.into_iter().filter_map(|(range, _, new)| range.zip(new)).collect();
+    }
+    let all: String = texts.into_iter().map(|(_, css, new)| new.unwrap_or_else(|| css.to_string())).collect();
+    content(svg, n).map(|range| (range, all)).into_iter().collect()
 }
 
 /// Attribute `.0` of an element, with its value (`None` without the attribute), for the
@@ -412,14 +473,30 @@ struct Pass<'s> {
     changed: bool,
     /// The document's [`selectors`].
     selectors: Option<Vec<simplecss::Selector<'s>>>,
-    /// The properties ([`COLORS`]) the style sheets mention.
-    in_sheets: HashSet<&'static str>,
+    /// The document's cascade, and the properties the rules it doesn't support set to a color that can
+    /// be read, made when they are asked for.
+    styles: OnceCell<(Styles, HashSet<String>)>,
     /// The document's [`servers`].
     servers: HashSet<&'s str>,
+    /// The document's [`important`] properties.
+    important: HashSet<String>,
+    /// Those of them a rule, or an important declaration of a `style`, sets to the parent's color, left
+    /// as it is written ([`Pass::inherit`]).
+    kept: RefCell<HashSet<String>>,
     /// Something was written `color:inherit`.
     inherits_color: bool,
     /// A color can't be read.
     unread: Cell<bool>,
+}
+
+/// The inherited properties ([`COLORS`]) that something in `xml` sets with `!important`. usvg takes
+/// that along with `inherit`, and no later declaration overrides it then.
+fn important(xml: &roxmltree::Document) -> HashSet<String> {
+    let in_sheets = sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text());
+    let all = in_sheets.chain(xml.descendants().filter_map(css::style));
+    let declared = |css: &str| segments(css).into_iter().filter_map(|(range, _)| declaration(css.get(range)?)).collect::<Vec<_>>();
+    let found = all.filter(|css| css.to_ascii_lowercase().contains("important")).flat_map(declared);
+    found.filter(|(prop, _, important)| *important && is_inherited(prop)).map(|(prop, ..)| prop).collect()
 }
 
 impl Pass<'_> {
@@ -439,18 +516,79 @@ impl Pass<'_> {
         reading
     }
 
+    /// May a rule give element `n` a color for `prop` that can be read? One whose selector [`Styles`]
+    /// doesn't support may match any element.
+    fn in_sheets(&self, n: XNode, prop: &str) -> bool {
+        let fits = |prop: &str, v: &str| read_in(&self.servers, prop, v) != Reading::Unread;
+        let (styles, others) = self.styles.get_or_init(|| {
+            let styles = Styles::new(n.document());
+            let others = styles.unsupported().filter(|(k, v, _)| is_color(k) && fits(k, v)).map(|(k, ..)| k.clone()).collect();
+            (styles, others)
+        });
+        others.contains(prop) || styles.sets(n, prop, |v| fits(prop, v))
+    }
+
     /// Edit the style sheet `<style>` element `n` holds.
     fn sheet(&mut self, n: XNode) {
+        let reading = |prop: &str, value: &str, _| match self.read(prop, value) {
+            // `inherit` has the importance of the parent's color, not that of its declaration.
+            Reading::As(v) if v == "inherit" && self.important.contains(prop) => {
+                self.kept.borrow_mut().insert(prop.to_string());
+                Reading::Kept
+            }
+            reading => reading,
+        };
         // A block goes on past an XML comment.
         let mut blocks = 0;
-        for text in n.children().filter(XNode::is_text) {
-            let Some(css) = text.text().and_then(|css| readable_css(css, Some(&mut blocks), |prop, v| self.read(prop, v))) else { continue };
-            if let Some(range) = text_range(self.svg, n, text) {
-                self.edits.replace(range, crate::xml_escape(&css));
-                self.inherits_color |= css.contains("color:inherit");
-                self.changed = true;
+        for (range, css) in sheet_edits(self.svg, n, |css| readable_css(css, Some(&mut blocks), reading)) {
+            self.edits.replace(range, crate::xml_escape(&css));
+            self.inherits_color |= css.contains("color:inherit");
+            self.changed = true;
+        }
+    }
+
+    /// `svg`, the document with the edits made, with `inherit` written in the `style` of each element
+    /// that has its parent's color by a declaration left as it is written ([`Pass::kept`]), in place of
+    /// those it overrides. The important ones are taken out of the style sheets. `None` when there is
+    /// nothing to write, or it can't be.
+    fn inherit(&self, svg: &str) -> Option<String> {
+        let kept = self.kept.borrow();
+        let xml = super::parse(svg).ok()?;
+        let styles = Styles::new(&xml);
+        let mut edits = Edits::default();
+        let mut changed = false;
+        for n in xml.descendants().filter(is_colored) {
+            let declared = styles.declared(n);
+            let inherits = |prop: &str| declared.get(prop).is_some_and(|v| v != "inherit" && read(prop, v) == Reading::As("inherit".into()));
+            let value = |prop| if n.parent_element().is_some() { "inherit" } else { initial(prop) };
+            let left: Vec<&str> = COLORS.into_iter().filter(|prop| kept.contains(*prop) && inherits(prop)).collect();
+            if left.is_empty() {
+                continue;
+            }
+            let added: String = left.iter().map(|prop| format!("{prop}:{};", value(prop))).collect();
+            let old = css::style(n);
+            let overridden = |prop: &str, _: &str, _| if left.contains(&prop) { Reading::Unread } else { Reading::Kept };
+            let others = old.and_then(|css| readable_css(css, None, overridden));
+            let new = format!("{added}{}", others.as_deref().or(old).unwrap_or_default());
+            if !self.tells("style", old, Some(&new)) {
+                edits.set(svg, n, "style", &crate::xml_escape(&new));
+                changed = true;
             }
         }
+        // No `style` would override them.
+        let written = |prop: &str, value: &str, important: bool| {
+            let is_kept = important && kept.contains(prop) && read(prop, value) == Reading::As("inherit".into());
+            if is_kept { Reading::Unread } else { Reading::Kept }
+        };
+        for n in sheets(&xml) {
+            let mut blocks = 0;
+            for (range, css) in sheet_edits(svg, n, |css| readable_css(css, Some(&mut blocks), written)) {
+                edits.replace(range, crate::xml_escape(&css));
+                changed = true;
+            }
+        }
+        // An element that an entity repeats can't be given a `style`.
+        (changed && !edits.conflict()).then(|| edits.apply(svg).into_owned()).filter(|svg| super::parse(svg).is_ok())
     }
 
     /// Edit the `style` attribute `a` of element `n`.
@@ -465,10 +603,15 @@ impl Pass<'_> {
             });
             props.contains(prop)
         };
-        let reading = |prop: &str, value: &str| match self.read(prop, value) {
+        let reading = |prop: &str, value: &str, important: bool| match self.read(prop, value) {
             // Read as the initial color, and kept to be edited in an SVG filter's text.
-            Reading::Unread if !is_inherited(prop) && !self.in_sheets.contains(prop) && !has_other(prop) => Reading::Kept,
+            Reading::Unread if !is_inherited(prop) && !has_other(prop) && !self.in_sheets(n, prop) => Reading::Kept,
             Reading::As(v) if is_root && v == "inherit" => Reading::As(initial(prop).into()),
+            // As in a style sheet ([`Pass::sheet`]).
+            Reading::As(v) if v == "inherit" && important && is_inherited(prop) => {
+                self.kept.borrow_mut().insert(prop.to_string());
+                Reading::Kept
+            }
             reading => reading,
         };
         let Some(css) = readable_css(a.value(), None, reading) else { return };
@@ -479,8 +622,15 @@ impl Pass<'_> {
         }
     }
 
-    /// Edit the presentation attribute `a`, a color.
-    fn attribute(&mut self, a: roxmltree::Attribute, is_root: bool) {
+    /// Does the `style` of element `n`, or a rule, give `prop` a color that can be read?
+    fn is_overridden(&self, n: XNode, prop: &str) -> bool {
+        let reads = |v: &str| read_in(&self.servers, prop, v) != Reading::Unread;
+        let in_style = css::style(n).is_some_and(|css| parse_decls(css).iter().any(|(k, v, _)| k == prop && reads(v)));
+        in_style || self.in_sheets(n, prop)
+    }
+
+    /// Edit the presentation attribute `a` of element `n`, a color.
+    fn attribute(&mut self, n: XNode, a: roxmltree::Attribute, is_root: bool) {
         let name = a.name();
         let new = match self.read(name, a.value()) {
             Reading::As(v) => v,
@@ -489,9 +639,12 @@ impl Pass<'_> {
         };
         let new = if is_root && new == "inherit" { initial(name).into() } else { new };
         // `inherit` only where the attribute can't go: usvg takes the importance of the parent's
-        // color with it.
-        if is_inherited(name) && new == "inherit" && !self.tells(name, Some(a.value()), None) {
+        // color with it. One that is overridden stays as it is then.
+        let inherits = is_inherited(name) && new == "inherit";
+        if inherits && !self.tells(name, Some(a.value()), None) {
             self.edits.replace(a.range(), String::new());
+        } else if inherits && self.important.contains(name) && self.is_overridden(n, name) {
+            return;
         } else if !self.tells(name, Some(a.value()), Some(&new)) {
             self.edits.set_value(a, &crate::xml_escape(&new));
         } else {
@@ -505,14 +658,15 @@ impl Pass<'_> {
 /// nothing to change; and whether it has a color that can't be read ([`Unread::find`]).
 pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool) {
     let selectors = selectors(xml);
-    let sheet_text = || sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text()).map(str::to_ascii_lowercase);
     let mut pass = Pass {
         svg,
         edits: Edits::default(),
         changed: false,
         selectors: selectors.as_ref().map(|all| all.iter().filter_map(|s| simplecss::Selector::parse(s)).collect()),
-        in_sheets: sheet_text().flat_map(|css| COLORS.into_iter().filter(move |prop| css.contains(prop))).collect(),
+        styles: OnceCell::new(),
         servers: servers(xml),
+        important: important(xml),
+        kept: RefCell::default(),
         inherits_color: false,
         unread: Cell::new(false),
     };
@@ -523,22 +677,76 @@ pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>,
             if a.name() == "style" {
                 pass.style(n, a, n == root);
             } else if COLORS.contains(&a.name()) {
-                pass.attribute(a, n == root);
+                pass.attribute(n, a, n == root);
             }
         }
     }
+    pass.inherits_color |= pass.kept.borrow().contains("color");
+    let text = pass.changed.then(|| std::mem::take(&mut pass.edits).apply(svg).into_owned());
     // usvg passes over `color:inherit` where no element above has a `color`: the root has the
     // initial one when nothing sets it, or a style sheet takes it back.
-    if pass.inherits_color {
-        let written = root.attribute("color");
-        let inherits = |v: String| read("color", &v) == Reading::As("inherit".into());
-        let is_initial = written.is_none() || Styles::new(xml).own(root, "color").is_some_and(inherits);
-        if is_initial && !pass.tells("color", written, Some(initial("color"))) {
-            pass.edits.set(svg, root, "color", initial("color"));
+    let with_initial = |svg: &str| {
+        let xml = super::parse(svg).ok()?;
+        let root = xml.root_element();
+        let inherits = |v: String| v == "inherit" || read("color", &v) == Reading::As("inherit".into());
+        let is_initial = Styles::new(&xml).own(root, "color").is_none_or(inherits);
+        (is_initial && !pass.tells("color", root.attribute("color"), Some(initial("color")))).then(|| {
+            let mut edits = Edits::default();
+            edits.set(svg, root, "color", initial("color"));
+            edits.apply(svg).into_owned()
+        })
+    };
+    let text = if pass.inherits_color { with_initial(text.as_deref().unwrap_or(svg)).or(text) } else { text };
+    let inherited = if pass.kept.borrow().is_empty() { None } else { pass.inherit(text.as_deref().unwrap_or(svg)) };
+    (inherited.or(text), pass.unread.get())
+}
+
+/// Reads the colors `var()`s give, which can't be read before: one that can't be then counts as not
+/// set (<https://www.w3.org/TR/css-variables-1/#invalid-at-computed-value-time>).
+#[derive(Default)]
+pub(super) struct Given<'a> {
+    /// The document's [`servers`].
+    servers: HashSet<&'a str>,
+    /// [`paints_current`] of the document.
+    current: bool,
+    pub(super) unread: Unread,
+}
+
+impl<'a> Given<'a> {
+    pub(super) fn new(xml: &'a roxmltree::Document) -> Self {
+        Given { servers: servers(xml), current: paints_current(xml), unread: Unread::default() }
+    }
+
+    /// `value` of property `prop` as usvg reads it; `None` for a color that can't be read, noted for
+    /// the warning when it `counts`.
+    pub(super) fn read(&mut self, prop: &str, value: &str, counts: bool) -> Option<String> {
+        if !is_color(prop) {
+            return Some(value.to_string());
+        }
+        match read_in(&self.servers, prop, value) {
+            Reading::Kept => Some(value.to_string()),
+            Reading::As(v) => Some(v),
+            Reading::Unread => {
+                if counts && (self.current || prop != "color") {
+                    self.unread.add(value);
+                }
+                None
+            }
         }
     }
-    (pass.changed.then(|| pass.edits.apply(svg).into_owned()), pass.unread.get())
 }
+
+/// May something in `xml` be painted with the `color` of its element? `color` paints where something is
+/// `currentColor`, and a `drop-shadow()` that names none. Which elements those are isn't asked: a rule
+/// usvg matches and [`Styles`] doesn't may say so.
+fn paints_current(xml: &roxmltree::Document) -> bool {
+    let text = xml.input_text().to_ascii_lowercase();
+    ["currentcolor", "drop-shadow"].iter().any(|k| text.contains(k))
+}
+
+/// The warning for an SVG that can't be read with the colors [`readable`] writes: too large then. It is
+/// read as it is written.
+pub(super) const UNCHANGED: &str = "some colors may be wrong: with those usvg can't read changed, the SVG is too large";
 
 /// The most colors a warning names.
 const NAMED: usize = 3;
@@ -575,9 +783,7 @@ impl Unread {
     /// element has no other color in `after`, what [`readable`] made of `before`.
     pub(super) fn find(&mut self, before: &roxmltree::Document, after: &roxmltree::Document) {
         let (was, now) = (Styles::new(before), Styles::new(after));
-        // `color` paints where something is `currentColor`, and a `drop-shadow()` that names none. Which
-        // elements those are isn't asked: a rule usvg matches and `Styles` doesn't may say so.
-        let current = ["currentcolor", "drop-shadow"].iter().any(|k| after.input_text().to_ascii_lowercase().contains(k));
+        let current = paints_current(after);
         let servers = servers(before);
         // The elements of the two pair up.
         let elements = before.descendants().filter(XNode::is_element).zip(after.descendants().filter(XNode::is_element));
@@ -682,8 +888,8 @@ mod tests {
 
     #[test]
     fn unreadable_declarations_are_taken_out_of_css() {
-        let css = |s: &str| readable_css(s, None, read);
-        let sheet = |s: &str| readable_css(s, Some(&mut 0), read);
+        let css = |s: &str| readable_css(s, None, |prop, v, _| read(prop, v));
+        let sheet = |s: &str| readable_css(s, Some(&mut 0), |prop, v, _| read(prop, v));
         assert_eq!(css("fill:#f00;fill:color(display-p3 1 0 0);opacity:.5").as_deref(), Some("fill:#f00;opacity:.5"));
         assert_eq!(css("fill:red; FILL : lab(1 2 3) !important").as_deref(), Some("fill:red; "));
         assert_eq!(css("stroke:rgba(0,0,0,50%)!important").as_deref(), Some("stroke:#00000080!important"));
@@ -725,6 +931,17 @@ mod tests {
     }
 
     #[test]
+    fn a_style_sheet_an_entity_supplies_is_changed_too() {
+        let svg = r#"<!DOCTYPE svg [<!ENTITY sheet ".a{fill:red;fill:lab(1 2 3)}">]><svg xmlns="http://www.w3.org/2000/svg"><style type="text/css">&sheet;<!-- note -->.b{stroke:red}</style></svg>"#;
+        let (text, unread) = readable(svg, &super::super::parse(svg).unwrap());
+        assert!(unread);
+        let text = text.unwrap();
+        let xml = super::super::parse(&text).unwrap();
+        let sheet: Vec<_> = sheets(&xml).flat_map(|n| n.children()).filter_map(|n| n.text()).collect();
+        assert_eq!(sheet, [".a{fill:red;}.b{stroke:red}"], "{text}");
+    }
+
+    #[test]
     fn an_edit_a_style_sheet_would_tell_is_not_made() {
         let read = |sheet: &str| {
             let svg = format!(
@@ -761,13 +978,25 @@ mod tests {
         for other in [r#"flood-color="red" style="flood-color:lab(1 2 3)""#, r#"style="flood-color:red;flood-color:lab(1 2 3)""#] {
             assert!(flood(other).0.is_some_and(|text| !text.contains("lab(")), "{other}");
         }
+        // A rule counts when it applies, or may: `Styles` doesn't match `:first-child`, usvg does.
+        let by_rule = |rule: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{rule}</style><feFlood class="used" style="flood-color:lab(1 2 3)"/></svg>"#
+            );
+            readable(&svg, &roxmltree::Document::parse(&svg).unwrap()).0
+        };
+        assert_eq!(by_rule(".unused{flood-color:red}"), None);
+        assert_eq!(by_rule(".used{flood-color:lab(4 5 6)}").map(|text| text.contains("lab(1 2 3)")), Some(true));
+        for rule in [".used{flood-color:red}", ":first-child{flood-color:red}"] {
+            assert_eq!(by_rule(rule).map(|text| text.contains("lab(")), Some(false), "{rule}");
+        }
     }
 
     #[test]
     fn a_fallback_for_a_paint_server_that_is_missing_is_named() {
         let named = |link: &str| {
             let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"/><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"#
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"><stop/></linearGradient><radialGradient id="linked" href="#g"/><linearGradient id="empty"/><pattern id="p"/><pattern id="round" href="#p"/><linearGradient id="self" href="#self"/><pattern id="mixed" href="#g"/><pattern id="tile" width="5" height="5"><path/></pattern><pattern id="tiled" href="#tile"/><pattern id="flat" width="0" href="#tile"/><pattern id="sizeless"><path/></pattern><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"##
             );
             let before = roxmltree::Document::parse(&svg).unwrap();
             let text = readable(&svg, &before).0.unwrap();
@@ -778,6 +1007,35 @@ mod tests {
         assert_eq!(named("#missing"), ["url(#missing) lab(1 2 3)"]);
         assert_eq!(named("other.svg#g"), ["url(other.svg#g) lab(1 2 3)"]);
         assert!(named("#g").is_empty());
+        assert!(named("#linked").is_empty(), "it has the stops of the one it links to");
+        assert!(named("#tile").is_empty());
+        assert!(named("#tiled").is_empty(), "it has the content and size of the one it links to");
+        // One without stops, content or a size has the fallback's color.
+        for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless"] {
+            assert_eq!(named(&format!("#{id}")), [format!("url(#{id}) lab(1 2 3)")]);
+        }
+    }
+
+    /// The SVG as it is written is within the limit on styles, and with an `inherit` in each `style` past
+    /// it.
+    #[test]
+    fn an_svg_too_large_with_its_colors_changed_is_read_as_it_is_written() {
+        const PATHS: u64 = 64;
+        let svg = |pad: usize| {
+            let paths = r#"<path class="a"/>"#.repeat(PATHS as usize);
+            let long = "x".repeat(pad);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.a{{fill:unset;font-family:{long}}}.b{{fill:red!important}}</style>{paths}</svg>"#
+            )
+        };
+        let bytes = |pad: usize| super::super::Source::of(&svg(pad)).unwrap().spent.bytes;
+        let each = (bytes(1001) - bytes(1)) / 1000;
+        let svg = svg(1 + ((super::super::budget::MAX_COPIED_STYLES - bytes(1)) / each) as usize);
+        let changed = readable(&svg, &super::super::parse(&svg).unwrap()).0.unwrap();
+        assert!(super::super::Source::of(&changed).is_err());
+        let mut texts = super::super::Texts::default();
+        let read = super::super::Source::read(&svg, &mut texts).unwrap();
+        assert_eq!((read.svg.len(), read.warnings.as_slice()), (svg.len(), [UNCHANGED.to_string()].as_slice()));
     }
 
     #[test]

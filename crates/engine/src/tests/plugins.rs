@@ -3038,9 +3038,7 @@ fn a_store_attached_with_background_loads_returns_before_its_plugins_load() {
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
     let returned_while_loading = !held.gave_up();
-    while !held.entered() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     assert!(returned_while_loading, "attaching the store waited for the module to load");
     assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installs before its load is done");
     assert!(s.poll_plugin_loads(), "still loading");
@@ -3317,9 +3315,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(store.0.clone());
-    while !held.entered() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     s.prefs.plugins_folder = folder.0.display().to_string();
     crate::cmd::plugin::sync_prefs(&mut s);
     held.release();
@@ -3342,9 +3338,7 @@ fn a_query_runs_while_the_plugins_load() {
     run(&mut s, "file.new", json!({}));
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while !held.entered() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered());
     run(&mut s, "document.info", json!({}));
     let waited = held.gave_up() || !s.plugins_loading();
     held.release();
@@ -3363,15 +3357,11 @@ fn stored_plugins_load_without_holding_the_plugin_changes_lock() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while !held.entered() && !held.gave_up() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the module's load to start", || held.entered() || held.gave_up());
     // A load run on this thread isn't held, so a free lock then shows nothing.
     assert!(!held.gave_up(), "the module loaded on the test's thread");
     // Other tests take the lock for a moment; the held load holding it would hold it until it is let go.
-    while !crate::cmd::plugin::plugin_changes_free() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the plug-in changes lock while a module loads", crate::cmd::plugin::plugin_changes_free);
     held.release();
     s.finish_plugin_loads();
     assert!(vectorcraft_plugins::registry::remove(id));
@@ -3396,10 +3386,10 @@ fn canceled_loads_forget_the_grants_of_what_they_installed() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while vectorcraft_plugins::registry::get(first).is_none() && !held.gave_up() {
+    vectorcraft_testkit::wait_until("the first module to install", || {
         s.poll_plugin_loads();
-        std::thread::yield_now();
-    }
+        vectorcraft_plugins::registry::get(first).is_some() || held.gave_up()
+    });
     assert!(vectorcraft_plugins::registry::get(first).is_some(), "the first module installed while the second loads");
     assert!(s.plugins_loading(), "the second module is still loading");
     // Canceling waits for a running load until its deadline; the second module, let go, loads
@@ -3434,10 +3424,10 @@ fn a_stored_module_without_permissions_ends_its_grant_when_it_installs() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while vectorcraft_plugins::registry::get(first).is_none() && !held.gave_up() {
+    vectorcraft_testkit::wait_until("the first module to install", || {
         s.poll_plugin_loads();
-        std::thread::yield_now();
-    }
+        vectorcraft_plugins::registry::get(first).is_some() || held.gave_up()
+    });
     assert!(vectorcraft_plugins::registry::get(first).is_some(), "the first module installed while the second loads");
     assert!(s.plugins_loading(), "the second module is still loading");
     let listed: Vec<Value> = std::fs::read(&grants).map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
@@ -3471,10 +3461,10 @@ fn a_grant_given_elsewhere_since_the_load_removed_one_is_kept() {
     let mut s = session();
     s.load_plugins_in_background(true);
     s.attach_plugin_store(folder.0.clone());
-    while vectorcraft_plugins::registry::get(id).is_none() && !held.gave_up() {
+    vectorcraft_testkit::wait_until("the first module to install", || {
         s.poll_plugin_loads();
-        std::thread::yield_now();
-    }
+        vectorcraft_plugins::registry::get(id).is_some() || held.gave_up()
+    });
     // Another process grants the id for another module while the later file loads.
     let other = asking(id, r#"["doc.read"]"#, &json!({"objects": [{"path": triangle()}]}));
     std::fs::write(&grants, entry(sha256_hex(&other))).unwrap();

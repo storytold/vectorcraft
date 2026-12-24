@@ -27,7 +27,7 @@ use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
-use super::{Edits, budget, colors, depth, href};
+use super::{Edits, budget, colors, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
 /// Most nested SVG images an imported SVG may decode (#3564).
@@ -101,6 +101,8 @@ pub(in crate::import) struct Files {
     refused: Mutex<Option<SvgError>>,
     /// The colors of SVG images that can't be read, where there is no other.
     unread_colors: Mutex<colors::Unread>,
+    /// The warnings about the colors ([`colors`]) and custom properties ([`variables`]) of SVG images.
+    changes: Mutex<Vec<String>>,
 }
 
 /// The hrefs changed to keys, by number: an href's key is [`DATA_URL_KEY`] and its number.
@@ -573,7 +575,7 @@ impl Files {
         unread.warning()
     }
 
-    /// The warnings of the SVG images left out.
+    /// The warnings about the SVG images: those left out, and what others couldn't keep.
     pub(in crate::import) fn left_out(&self) -> Vec<String> {
         let mut notes = vec![];
         if self.too_deep.load(Ordering::Relaxed) {
@@ -599,6 +601,9 @@ impl Files {
         }
         if self.too_much_data.load(Ordering::Relaxed) {
             notes.push(format!("images were left out: together their data URLs decode to more than {} MB", MAX_DATA_URL_BYTES >> 20));
+        }
+        if let Ok(warnings) = self.changes.lock() {
+            notes.extend(warnings.iter().cloned());
         }
         notes
     }
@@ -848,19 +853,52 @@ impl Files {
                 found.find(&xml, after);
             }
         };
-        let (text, xml, spent, cost) = match &colored {
-            None => {
-                note(&xml);
-                (text, xml, spent, cost)
-            }
-            Some(readable) => {
-                let read = super::parse(readable).ok()?;
+        let read = colored.as_deref().and_then(|text| {
+            let xml = super::parse(text).ok()?;
+            let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+            Some((text, xml, result.ok()?, tests))
+        });
+        note(read.as_ref().map_or(&xml, |(_, xml, ..)| xml));
+        let (text, xml, cost) = match read {
+            Some((text, xml, cost, tests)) => {
                 // The image counts once.
-                self.set_spent(spent);
-                let (spent, cost) = self.measured(&read, left)?;
-                note(&read);
-                (readable.as_str(), read, spent, cost)
+                self.set_spent(spent.add(tests));
+                (text, xml, cost)
             }
+            None => {
+                if let Some(mut warnings) = self.changes.lock().ok().filter(|_| colored.is_some()) {
+                    warnings.push(colors::UNCHANGED.into());
+                }
+                (text, xml, cost)
+            }
+        };
+        // Its text with the custom properties worked out, unless that can't be read or is past a limit.
+        let resolved = variables::resolve(text, text, &xml);
+        let read = resolved.as_ref().and_then(|r| {
+            let xml = super::parse(&r.svg).ok()?;
+            let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+            Some((r.svg.as_str(), xml, result.ok()?, tests))
+        });
+        if let Some(resolved) = &resolved
+            && let Ok(mut warnings) = self.changes.lock()
+        {
+            match read {
+                Some(_) => warnings.extend(resolved.warnings.iter().cloned()),
+                None => warnings.push(variables::UNRESOLVED.into()),
+            }
+        }
+        if let Some(resolved) = resolved.as_ref().filter(|_| read.is_some())
+            && let Ok(mut found) = self.unread_colors.lock()
+        {
+            found.extend(&resolved.unread);
+        }
+        let (text, xml, cost) = match read {
+            Some((text, xml, cost, tests)) => {
+                // The image counts once.
+                self.set_spent(spent.add(tests));
+                (text, xml, cost)
+            }
+            None => (text, xml, cost),
         };
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
