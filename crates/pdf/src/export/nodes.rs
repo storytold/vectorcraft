@@ -13,6 +13,10 @@ use super::{
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, WrittenShape, krilla, stroke,
 };
 
+const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+const PATTERN_OFF_PLATE: &str =
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
+
 #[derive(Clone, Copy)]
 pub(super) enum PaintOverprint {
     Object(bool),
@@ -1253,20 +1257,62 @@ impl Exporter<'_> {
         if self.pattern_fill(s, clip, (name, at), (opacity, mode), page) {
             return;
         }
-        let pushes = self.clip_area(s, clip, (opacity, mode), page);
         let doc = self.doc;
-        if let Some(def) = doc.pattern(name) {
-            self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
-            let tagging = std::mem::take(&mut self.tagging);
-            for inst in def.instances_in(at, area) {
-                self.node(s, &inst, area, true);
-            }
-            self.tagging = tagging;
-            self.tagging.spell_out();
+        let Some(def) = doc.pattern(name) else { return };
+        if def.exceeds_tile_limit(at, area) {
+            return self.dense_pattern(s, clip, def, (opacity, mode), area, page);
         }
+        let pushes = self.clip_area(s, clip, (opacity, mode), page);
+        self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+        let tagging = std::mem::take(&mut self.tagging);
+        for inst in def.instances_in(at, area) {
+            self.node(s, &inst, area, true);
+        }
+        self.tagging = tagging;
+        self.tagging.spell_out();
         for _ in 0..pushes {
             s.pop();
         }
+    }
+
+    /// Fill `clip` with one paint for pattern `def`, which can't be written as a tiling pattern and
+    /// needs more tiles than a fill places.
+    #[inline(never)]
+    fn dense_pattern(
+        &mut self,
+        s: &mut Surface,
+        (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
+        def: &vectorcraft_doc::PatternDef,
+        (opacity, mode): (f32, BlendMode),
+        area: Rect,
+        page: Rect,
+    ) {
+        let doc = self.doc;
+        // Opacity mask art on a plate keeps its own colors.
+        let plate = self.brush_plate.is_some();
+        let found = match def.stand_in_paint(plate, &|st| self.brushes.stroke(doc, st).is_some()) {
+            Some(found) if found.paint.is_none() => return,
+            Some(found) => found,
+            // Gray on a plate is the plate's own ink, which the art may not use.
+            None if plate => return self.warn(PATTERN_OFF_PLATE),
+            None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
+        };
+        self.warn(PATTERN_TILES);
+        // The tiles of an opaque Normal fill blend with what is below as their art does
+        // ([`Self::clip_area`]).
+        let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
+        let (p, opacity) = (found.paint, opacity * found.opacity);
+        self.overprinting(s, found.overprint, &p, |ex, s| {
+            let Some(paint) = ex.paint(s, &p, area) else { return };
+            if mode != BlendMode::Normal {
+                s.push_blend_mode(blend(mode));
+            }
+            ex.fill_path(s, clip, Fill { paint, opacity: norm(opacity), rule }, opaque_paint(&p), page);
+            s.set_fill(None);
+            if mode != BlendMode::Normal {
+                s.pop();
+            }
+        });
     }
 
     /// Fill `clip` with pattern `name` as a [tiling pattern](Self::tiling). `false`, with nothing

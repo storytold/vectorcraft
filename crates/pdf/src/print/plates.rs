@@ -1505,9 +1505,11 @@ mod mask_tests {
         d.patterns
             .push(PatternDef::new("Tile", vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)]));
         let separator = Separator::new(&d, &PrintSettings::default(), false);
-        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true);
-        assert!(matches!(stand_in("Cyan"), Some((Paint::Solid { .. }, true))), "{:?}", stand_in("Cyan"));
-        assert_eq!(stand_in("Magenta"), Some((Paint::None, true)));
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false);
+        let cyan = stand_in("Cyan").unwrap();
+        assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{cyan:?}");
+        let magenta = stand_in("Magenta").unwrap();
+        assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
     }
 
     #[test]

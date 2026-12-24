@@ -506,7 +506,10 @@ impl<'a> Scene<'a> {
                 if tiles.is_empty()
                     && let Some(def) = self.doc.pattern(pattern).filter(|def| def.exceeds_tile_limit(*xf, area))
                 {
-                    let paint = def.stand_in_paint(false).map_or_else(|| Paint::solid(Color::gray(0.5)), |(p, _)| p);
+                    let doc = self.doc;
+                    let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
+                    let brushed = |st: &StrokeLayer| st.brush.as_deref().is_some_and(|name| brushes.iter().any(|b| b.name == name));
+                    let paint = def.stand_in_paint(false, &brushed).map_or_else(|| Paint::solid(Color::gray(0.5)), |found| found.paint);
                     if !paint.is_none() {
                         self.warn(DENSE_PATTERNS);
                         self.flat_fill(bp, rule, &paint, opacity);

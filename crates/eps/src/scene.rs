@@ -964,13 +964,15 @@ impl<'a> Scene<'a> {
 
     /// Fill `area` with one paint for pattern `def`, which needs more tiles than a fill places.
     fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect) {
-        match def.stand_in_paint(self.plate) {
-            Some((Paint::None, _)) => {}
+        let doc = self.doc;
+        match def.stand_in_paint(self.plate, &|st| self.brushes.stroke(doc, st).is_some()) {
+            Some(found) if found.paint.is_none() => {}
             // Gray on a plate is the plate's own ink, which the art may not use.
             None if self.plate => self.warn(PATTERN_OFF_PLATE),
             found => {
                 self.warn(PATTERN_TILES);
-                let (p, overprint) = found.unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+                let vectorcraft_doc::StandIn { paint: p, overprint, .. } =
+                    found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
                 // Overprinting paper white puts no ink on the plate.
                 if self.plate && (overprint || self.keep_below) && vectorcraft_doc::overprint::is_white(&p) {
                     return;

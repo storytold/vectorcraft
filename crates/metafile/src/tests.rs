@@ -1107,6 +1107,19 @@ fn a_fill_of_too_many_tiles_is_written_as_one_color() {
     let filled = fills(&ops);
     assert!(!filled.is_empty() && filled.iter().all(|(_, rgb)| *rgb == [0, 0, 255]), "only the later fill's tiles");
     assert!(!warnings.iter().any(|w| w.contains("as one color")), "{warnings:?}");
+
+    // A brushed stroke draws the brush's art, whose color isn't looked up. One whose brush the
+    // document lacks is a plain red line.
+    let dots = vectorcraft_brush::BrushKind::Scatter(Default::default());
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Dots".into(), kind: dots }]);
+    for (brush, reds) in [("Dots", 0), ("Missing", 1)] {
+        let mut line = path(shapes::rectangle(Rect::new(0.0, 0.0, 0.5, 0.5)), Paint::None, red(), 0.1);
+        line.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+        d.patterns[0] = point_tiles("dots", line);
+        let (ops, warnings) = run(&d);
+        assert_eq!(fills(&ops).iter().filter(|(_, rgb)| *rgb == [255, 0, 0]).count(), reds, "{brush}");
+        assert!(warnings.iter().any(|w| w.contains("as one color")), "{brush}: {warnings:?}");
+    }
 }
 
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped

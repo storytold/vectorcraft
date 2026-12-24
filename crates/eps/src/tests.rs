@@ -790,6 +790,14 @@ fn a_pattern_of_too_many_tiles_inks_a_plate_only_with_its_own_color() {
     let white = || square(Paint::solid(Color::WHITE));
     assert_eq!(run(white(), true, true), (false, true));
     assert_eq!(run(white(), false, true), (true, true), "white that knocks out is drawn");
+    let brushed = || {
+        let mut n = square(Paint::None);
+        let stroke =
+            vectorcraft_doc::StrokeLayer { brush: Some("Missing".into()), ..vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::gray(0.25)), 1.0) };
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        n
+    };
+    assert_eq!(run(brushed(), false, true), (true, true), "a stroke whose brush the document lacks is a plain line");
     for plate in [false, true] {
         assert_eq!(run(square(Paint::None), false, plate), (false, false));
     }

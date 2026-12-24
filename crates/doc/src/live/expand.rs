@@ -26,7 +26,8 @@ impl<'a> DepthOutliner<'a> {
 }
 
 /// Distort Pattern Fills: the tiles pattern swatch `name` painted with placement `xf` lays over
-/// `region` (see [`crate::PatternDef::instances_in`]); `None` without such a swatch.
+/// `region` (see [`crate::PatternDef::instances_in_for_warp`]). `None` without such a swatch, and for
+/// a fill that needs too many tiles, which stays a pattern fill.
 pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
@@ -554,7 +555,7 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency. `None`
-/// without a pattern fill whose definition `pattern` finds.
+/// without a pattern fill that `tiles` gives tiles for.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
     let pattern_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && matches!(f.paint, Paint::Pattern { .. }));

@@ -223,6 +223,46 @@ mod tests {
         }
     }
 
+    /// With Distort Pattern Fills, a pattern fill that needs too many tiles stays a pattern fill of
+    /// the bent shape, as without the option. One whose tiles fit bends as its tiles.
+    #[test]
+    fn an_envelope_keeps_a_pattern_fill_that_needs_too_many_tiles() {
+        use vectorcraft_doc::color::{Color, Paint};
+        let square = |id: u64, size: f64, fill: Paint| {
+            let look = Appearance::basic(fill, Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        doc.patterns.push(PatternDef::new("Tiles", vec![square(1, 10.0, Paint::solid(Color::BLACK))]));
+        // The bent paths that each kind of fill gives.
+        let bent = |scale: f64, distort_pattern_fills: bool| {
+            let tiled = Paint::Pattern { pattern: "Tiles".into(), xf: Affine::scale(scale) };
+            let envelope = Node::new(
+                NodeId(3),
+                NodeKind::Envelope {
+                    content: vec![square(2, 100.0, tiled)],
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills, ..Default::default() },
+                    fidelity: 0.0,
+                    editing: false,
+                },
+            );
+            let (mut patterned, mut solid) = (vec![], 0);
+            expand_live_deep(Some(&doc), &envelope).walk(&mut |n| match n.appearance.fill_paint() {
+                Paint::Pattern { .. } => patterned.push(n.path_data().cloned()),
+                Paint::Solid { .. } => solid += 1,
+                _ => {}
+            });
+            (patterned, solid)
+        };
+        let (patterned, solid) = bent(1e-3, true);
+        assert_eq!((patterned.len(), solid), (1, 0));
+        assert_eq!(patterned, bent(1e-3, false).0);
+        let (patterned, solid) = bent(1.0, true);
+        assert!(patterned.is_empty() && solid > 0, "{patterned:?}, {solid}");
+    }
+
     #[test]
     fn review_refused_warp_charges_symbol_art() {
         assert_refused_warp_charges_art(false);

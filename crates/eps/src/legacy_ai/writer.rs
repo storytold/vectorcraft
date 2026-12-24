@@ -650,7 +650,10 @@ impl<'a> Writer<'a> {
         let area = path.to_bezpath().bounding_box();
         let tiles = def.instances_in(*xf, area);
         if tiles.is_empty() && def.exceeds_tile_limit(*xf, area) {
-            let (paint, overprint) = def.stand_in_paint(false).unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+            let brushes = vectorcraft_brush::BrushLookup::default();
+            let found = def.stand_in_paint(false, &|st| brushes.stroke(doc, st).is_some());
+            let vectorcraft_doc::StandIn { paint, overprint, .. } =
+                found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
                 self.warn(PATTERN_TILES);
                 self.path_object(path, rule, Some(&FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() }), None);
