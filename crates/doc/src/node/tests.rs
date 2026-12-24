@@ -1748,7 +1748,8 @@ fn review6_clip_frame_paint_splits_once() {
 }
 
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
-/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type.
+/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
+/// 3D faces.
 #[test]
 fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -1763,10 +1764,21 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
 
-    n.appearance.effects = vec![add];
+    n.appearance.effects = vec![add.clone()];
     assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
     let background = n.clip_paint().background.unwrap();
     assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
+
+    // The faces of a visible 3D effect are combined.
+    let extrude = effect("threeD.extrude", true);
+    let faces = [extrude.clone(), add.clone()];
+    n.appearance.effects = faces.to_vec();
+    assert_eq!(n.separate_type_path().unwrap().appearance.effects, faces);
+    assert_eq!(n.clip_paint().background.unwrap().appearance.effects, faces);
+
+    // An effect before the 3D effect would combine the flat type instead.
+    n.appearance.effects = vec![add, extrude.clone()];
+    assert_eq!(n.separate_type_path().unwrap().appearance.effects, [extrude]);
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
