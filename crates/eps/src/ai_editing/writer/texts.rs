@@ -788,14 +788,16 @@ fn justification_held(j: &JustificationOptions) -> bool {
 }
 
 /// Tab stops `tabs` as the reader's `Texts::para` reads key 30 back, at `scale` (document points to a
-/// unit of the text document): those at a position it reads, sorted, one at a place, without leaders,
-/// decimal stops aligned on a period, at most [`crate::import::MAX_TABS`].
+/// unit of the text document): those at a position it reads, sorted, one at a place (by their
+/// positions as written, which the reader compares), without leaders, decimal stops aligned on a
+/// period, at most [`crate::import::MAX_TABS`].
 fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     #[cfg(test)]
     TAB_LISTS.set(TAB_LISTS.get() + 1);
+    let written = |t: &TabStop| eight_decimals(t.position / scale);
     let mut held: Vec<TabStop> = tabs
         .iter()
-        .filter(|t| (0.0..=crate::import::MAX_TAB_POSITION).contains(&eight_decimals(t.position / scale)))
+        .filter(|t| (0.0..=crate::import::MAX_TAB_POSITION).contains(&written(t)))
         // A stop of another alignment doesn't use its character.
         .map(|t| TabStop {
             position: t.position,
@@ -805,7 +807,7 @@ fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
         })
         .collect();
     held.sort_by(|a, b| a.position.total_cmp(&b.position));
-    held.dedup_by(|a, b| (a.position - b.position).abs() / scale < 1e-6);
+    held.dedup_by(|a, b| (written(a) - written(b)).abs() < 1e-6);
     held.truncate(crate::import::MAX_TABS);
     held
 }

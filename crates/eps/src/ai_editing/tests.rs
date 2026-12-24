@@ -7395,6 +7395,12 @@ fn tab_stops_come_back() {
         let want: Vec<TabStop> = std::iter::once(kept.clone()).chain(read).collect();
         assert_eq!(only_text(&read_back(&doc)).para.tabs, want, "{lossy:?}");
     }
+    // Two stops just over a millionth of a point apart are one stop at their positions as written.
+    let (first, near) = (stop(50.0, TabAlign::Left), stop(50.000001004, TabAlign::Right));
+    assert!(near.position - first.position >= 1e-6);
+    let doc = one_text(text("a\tb", vec![first.clone(), near]));
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(only_text(&read_back(&doc)).para.tabs, [first]);
     // As many stops as the reader reads of a paragraph come back, one more is reported.
     let row = |n: usize| text("a\tb", (0..n).map(|i| stop(i as f64, TabAlign::Left)).collect());
     let (full, over) = (one_text(row(crate::import::MAX_TABS)), one_text(row(crate::import::MAX_TABS + 1)));
