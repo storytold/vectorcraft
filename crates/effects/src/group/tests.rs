@@ -3171,10 +3171,9 @@ fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
 fn a_fill_hidden_inside_a_nested_group_does_not_show_through_its_transparency() {
     let (black, green) = (Color::BLACK, Color::rgb(0.0, 1.0, 0.0));
     let (multiply, outer) = (BlendMode::Multiply, (Some(green), 1.0, BlendMode::Normal));
-    for (fill_opacity, want) in [
-        (1.0, vec![(Some(green), 0.5, multiply), outer]),
-        (0.5, vec![(Some(black), 0.5, multiply), (Some(green), 0.25, multiply), outer]),
-    ] {
+    for (fill_opacity, want) in
+        [(1.0, vec![(Some(green), 0.5, multiply), outer]), (0.5, vec![(Some(black), 0.5, multiply), (Some(green), 0.25, multiply), outer])]
+    {
         let mut inner = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
         inner.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, fill_opacity, BlendMode::Normal));
         let around = with_green_fill(Node::group(NodeId(12), vec![Arc::new(half(inner))]));
