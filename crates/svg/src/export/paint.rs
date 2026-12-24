@@ -5,6 +5,7 @@ use super::{
     LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
     blend_css, css, fmt_num, stroke,
 };
+use std::borrow::Cow;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, SymbolBoxes};
 
