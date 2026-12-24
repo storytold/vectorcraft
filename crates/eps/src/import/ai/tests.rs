@@ -6840,6 +6840,23 @@ fn legacy_control_characters_end_no_horizontal_block() {
     }
 }
 
+/// A space set vertically is in the column and parts the horizontal blocks beside it. One set
+/// horizontally between their characters is part of one block and counts toward its length.
+#[test]
+fn a_vertical_space_parts_legacy_horizontal_blocks() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let spaced = |tv: &str, a: &str, b: &str, warns| {
+        let (t, runs) = mixed_directions(&format!("0 TV\n({a}) Tx\n{tv}\n( ) Tx\n0 TV\n({b}) Tx\n1 TV"), "A", warns);
+        (t.vertical, runs)
+    };
+    let parted = |a: &str, b: &str| (true, vec![run(a, true), run(" ", false), run(b, true), run("A", false)]);
+    assert_eq!(spaced("1 TV", "1234", "5678", false), parted("1234", "5678"));
+    assert_eq!(spaced("1 TV", "12", "34", false), parted("12", "34"));
+    // Nine half-width characters with the space.
+    assert_eq!(spaced("0 TV", "1234", "5678", true), (false, vec![run("1234 5678A", false)]));
+    assert_eq!(spaced("0 TV", "12", "34", false), (true, vec![run("12 34", true), run("A", false)]));
+}
+
 /// A forced line break (U+2028) ends a horizontal block, as the layout sets no block across one.
 #[test]
 fn legacy_forced_line_breaks_end_a_horizontal_block() {

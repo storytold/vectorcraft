@@ -298,7 +298,8 @@ fn half_widths(c: char) -> usize {
 /// horizontal characters are marked Tate-chu-yoko: §15.3.4 gives a Kumi block of vertical type and
 /// type set with `0 TV` the same orientation. A horizontal block ends at a vertical character, a
 /// tab, a forced line break (U+2028) or a paragraph's end, and the spaces around it stay in the
-/// column. Another control character draws nothing and ends no block, whatever its direction. A Kumi
+/// column. So a space set vertically parts two blocks, while one set horizontally between their
+/// characters is part of a single block and counts toward its length. Another control character draws nothing and ends no block, whatever its direction. A Kumi
 /// block that a horizontal block touches is part of it, since the layout sets the two as one block,
 /// and one across a space or a control character is not.
 ///

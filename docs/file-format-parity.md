@@ -411,9 +411,9 @@ private editing data. VectorCraft:
   Its area type with several linked areas opens as threaded frames, one for each area with its own matrix,
   and the story flows through them.
   Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object:
-  type that mixes both opens vertical, with each horizontal block (a tab, a forced line break and a paragraph's end
-  end one; another control character does not, and counts as one) of up to eight half-width characters (a full-width
-  character counts as two) as a Tate-chu-yoko run. A longer block, a paragraph of horizontal type alone, and the
+  type that mixes both opens vertical, with each horizontal block (a vertical character or space, a tab, a forced line
+  break and a paragraph's end end one; a horizontal space inside it and another control character do not, and count as
+  one) of up to eight half-width characters (a full-width character counts as two) as a Tate-chu-yoko run. A longer block, a paragraph of horizontal type alone, and the
   blocks of a text object that would take the file past 65,536 or past 16 MiB of copied styles are not marked: the
   text object then opens in the direction of its first visible character, with a warning. Horizontal type, in a Kumi
   block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same warning. A
