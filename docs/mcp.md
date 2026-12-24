@@ -19539,9 +19539,31 @@ one artboard (or `useArtboards`, one file each), at `ppi`, with `antiAlias`, in 
 amounts in the working CMYK space) or `gray`, with `embedIcc`. With `layers` (default true) each top-level layer is a
 pixel layer of its own, drawn alone and cropped to what it paints, with its name, opacity and blend mode; a
 `background` colour becomes a `Background` layer under them, and the merged image (what readers that skip layers
-show) is the flat render. `maxEditability: true` turns layers and sublayers into groups and every object into a layer
+show) is the flat render.
+
+A layer holding objects whose blend modes act on the layers below it (their bounds overlap what those layers paint)
+becomes a pass-through group, and so do the sublayers and groups in it that hold such objects: each of the objects is a
+pixel layer with its own blend mode and opacity, and each stretch of art between them is one pixel layer named after the
+layer or group. A layer whose blending meets nothing below it (the bottom layer, an isolated one) stays one pixel layer.
+A layer also stays one pixel layer when PSD layers can't hold the blending in it: a blend mode on a fill or stroke or in
+a symbol's art; one inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside
+an object with a blend mode of its own; or more blending objects, counting the groups that hold them, than are left of
+the 2000 that one file splits out of its layers. An inline graphic that its type doesn't draw, such as one past the end
+of an area type frame, doesn't count (in a symbol, one in type with Shrink Text or Dynamic Text does, because a larger
+instance may draw it). When the layers split this way would pass what a file holds (4 GB of layers, 32767 layer
+records), every layer with blending objects stays one pixel layer; when the whole layers pass it too, the export is an
+error. When that art overlaps the layers below it, `warnings` names the layer: a reader that shows the layers no longer
+blends the art with them, while the merged image is right. The art doesn't blend with the `background` color, so layers
+with blend modes over a `Background` layer are in one group in normal blending, `Artwork`. In `gray`, a reader
+blends the layers as grays, so overlapping colors can differ from the merged image, which is blended in color. These are
+VectorCraft's own rules, for keeping the look described at
+<https://helpx.adobe.com/illustrator/using/exporting-artwork.html>.
+
+`maxEditability: true` turns layers and sublayers into groups and every object into a layer
 named as the Layers panel names it (text objects by their text); layers with a clipping mask, an opacity mask, an
-appearance of their own or knockout stay one pixel layer. Hidden layers and objects are left out unless
+appearance of their own or knockout stay one pixel layer, and so do groups, unless objects in them blend with the art
+below as above. `warnings` names the objects whose blending is lost: three at most, and the number of the rest.
+Hidden layers and objects are left out unless
 `hiddenLayers: true` writes them as hidden layers. `layers: false` writes one flat image, on white where nothing is
 drawn. Files are at most 30000 pixels a side.
 
@@ -19558,9 +19580,12 @@ composer, and no Mojikumi other than the default in type with Chinese, Japanese 
 character), and that has no inline graphics, ruby, System Layout, Optical Margin Alignment, effects, appearance of its
 own or opacity mask as a type layer; other type, area type and type on a path stay pixels. Without `maxEditability`, a
 layer or sublayer that holds such type becomes a group of its type layers and one pixel layer for each stretch of art
-between them, unless other art in it blends in a mode other than Normal: then the layer stays one pixel layer. Hidden
-type counts only with `hiddenLayers`. With `maxEditability`, every object is a layer as above. The PSD Options dialog
-has the option as Preserve Text Editability
+between them. Objects that blend with the art below them are layers of their own there too. A layer holding blending that
+PSD layers can't hold stays one pixel layer (on a page that is a knockout group, one holding any blending), but one
+that can't hold it only because the layer has a blend mode of its own is still a group of its type layers: it blends in
+that mode as a whole, with the same warning.
+Hidden type counts only with `hiddenLayers`. With `maxEditability`, every object is a layer as above. The PSD Options
+dialog has the option as Preserve Text Editability
 (<https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/export-file-format-options-in-illustrator.html>).
 
 ```json
