@@ -159,7 +159,9 @@ impl<'a> Reader<'a> {
         if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
         }
-        self.skipped += usize::from(story.is_none() && !look);
+        if story.is_none() && !look {
+            self.skip();
+        }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);
         n.name = Some(match story {
@@ -211,7 +213,7 @@ impl<'a> Reader<'a> {
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
     /// group. Without data, or with a PDF that can't be read, nothing is drawn.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
-        self.skipped += 1;
+        self.skip();
         let Some(text) = self.foreign_data.take() else { return Ok(()) };
         // Where a symbol's art puts it isn't known.
         if self.symbol.is_some() {
@@ -424,7 +426,9 @@ impl<'a> Reader<'a> {
         let unread_bounds = unread.then(|| node.visual_bounds()).flatten();
         let unread_id = node.id;
         self.add(node, hidden)?;
-        self.skipped += usize::from(unread);
+        if unread {
+            self.skip();
+        }
         if unread && self.pattern.is_some() {
             // Art in a pattern's definition painted with a pattern it doesn't have: the tile can't be read.
             self.unsupported.insert("pattern fills".into());
@@ -1016,7 +1020,7 @@ impl<'a> Reader<'a> {
     /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
         self.images_incomplete = true;
-        self.skipped += 1;
+        self.skip();
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
@@ -1088,7 +1092,7 @@ impl<'a> Reader<'a> {
     /// file whose bytes the data includes becomes a placed document of them ([`Self::placed_eps`]).
     /// One without a preview or those bytes, a path or a matrix isn't read.
     pub(super) fn end_place(&mut self, hidden: bool) -> Result<(), String> {
-        self.skipped += 1;
+        self.skip();
         // Where a symbol's art puts a placed file's pixels isn't known.
         if self.symbol.is_some() {
             self.place = None;

@@ -857,6 +857,7 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
+        let in_compound = self.in_compound();
         let Some(f) = self.frames.last_mut() else { return };
         let n = f.children.len();
         let (Some(object), Some(look)) = (n.checked_sub(1).and_then(|i| f.children.get(i)), n.checked_sub(2).and_then(|i| f.children.get(i))) else {
@@ -1011,7 +1012,8 @@ impl<'a> Reader<'a> {
         let is_text = slot_of(object.name.as_deref()).is_some();
         let Some(mut object) = f.children.pop() else { return };
         let Some(look) = f.children.last_mut() else { return };
-        self.skipped += 1;
+        // As in [`Self::skip_if`].
+        self.skipped += usize::from(look.visible || object.visible || in_compound);
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);

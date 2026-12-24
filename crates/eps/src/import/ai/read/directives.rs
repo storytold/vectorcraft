@@ -223,6 +223,8 @@ impl<'a> Reader<'a> {
             // One that is still open (no `~` ended it) isn't read.
             let unseen = hidden || self.gs.hidden || !self.shown();
             if let Some(open) = self.place.replace(Place { hidden: unseen, ..Place::default() }) {
+                // The state is the next file's by now, so this one counts whether or not it was hidden.
+                self.skipped += 1;
                 self.unreadable("placed files", open.hidden);
             }
         } else if line.starts_with("AI5_EndPlace") {

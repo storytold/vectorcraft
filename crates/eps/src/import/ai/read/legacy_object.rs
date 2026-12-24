@@ -295,7 +295,7 @@ impl Reader<'_> {
     /// Note such text with no art to show for it. In art that is used only when it is whole (a
     /// symbol's, a pattern's, an opacity mask's) it is unread; elsewhere the other art stays.
     fn legacy_text_left_out(&mut self, hidden: bool) {
-        self.skipped += 1;
+        self.skip();
         if self.definition_art_left_out(LEGACY_TEXT_KIND, hidden) {
             return;
         }

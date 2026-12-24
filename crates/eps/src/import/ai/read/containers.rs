@@ -232,7 +232,7 @@ impl<'a> Reader<'a> {
         if compound_members {
             self.compound_groups.insert(node.id);
         }
-        self.note_partly_read(node.id, skipped, type_clip);
+        self.note_partly_read(&node, skipped, type_clip);
         if !unread.is_empty() {
             if !node.visible || !self.shown() {
                 self.hidden_unread.extend(unread);
@@ -248,16 +248,32 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Note the group `id` that ends in [`Self::partly_read`] when it is one: [`Self::skipped`] was
+    /// Count the object being read as [`Self::skipped`], unless it is hidden (`1 Xw`). One on `%_`
+    /// lines counts: a group with a drawn look is on them itself, with all that shows in it.
+    pub(super) fn skip(&mut self) {
+        self.skip_if(!self.gs.hidden);
+    }
+
+    /// Count an object as [`Self::skipped`] if it is `visible` or in a compound path, which shows all
+    /// its members ([`Self::compound`]). For one already read, `visible` is its own: `U` doesn't bring
+    /// back the state before a group, so the state can be that of the group's last member.
+    pub(super) fn skip_if(&mut self, visible: bool) {
+        self.skipped += usize::from(visible || self.in_compound());
+    }
+
+    /// Note the group `node` that ends in [`Self::partly_read`] when it is one: [`Self::skipped`] was
     /// `skipped` when it opened, and the type `type_clip` clips it once its slot is filled
-    /// ([`Self::type_clips`]).
-    fn note_partly_read(&mut self, id: NodeId, skipped: usize, type_clip: Option<NodeId>) {
+    /// ([`Self::type_clips`]). What is in a hidden group doesn't count for the groups around it.
+    fn note_partly_read(&mut self, node: &Node, skipped: usize, type_clip: Option<NodeId>) {
         if let Some(slot) = type_clip {
-            self.type_clips.insert(id, slot);
+            self.type_clips.insert(node.id, slot);
         }
         // A placed file that nothing ended in the group is noted only later, and is in it too.
         if self.skipped > skipped || self.place.is_some() || type_clip.is_some() {
-            self.partly_read.insert(id);
+            self.partly_read.insert(node.id);
+        }
+        if !node.visible && !self.in_compound() {
+            self.skipped = skipped;
         }
     }
 
@@ -273,7 +289,7 @@ impl<'a> Reader<'a> {
         } else if name == envelope::PLUGIN {
             self.end_envelope();
         } else {
-            self.skipped += 1;
+            self.skip_if(self.frames.last().and_then(|f| f.children.last()).is_none_or(|group| group.visible));
         }
     }
 
@@ -440,7 +456,7 @@ impl<'a> Reader<'a> {
 
     /// Is the innermost open frame a compound path (`*u`), or a group in one, looking past the
     /// frames of text that was never updated?
-    fn in_compound(&self) -> bool {
+    pub(super) fn in_compound(&self) -> bool {
         for f in self.frames.iter().rev().filter(|f| !is_legacy_text(f)) {
             match f.kind {
                 Kind::Group => {}
@@ -761,6 +777,7 @@ impl<'a> Reader<'a> {
         if w == "An" && self.frames.iter().any(|f| matches!(&f.kind, Kind::Obj(o) if o.ty == "AI11Text")) {
             return;
         }
+        // What it is about isn't known, so it counts whatever the state says shows.
         self.skipped += 1;
         let op: String = w.chars().take(24).collect();
         // A pattern definition or an owning mask can be on `%_` lines while still
@@ -816,6 +833,9 @@ impl<'a> Reader<'a> {
             return Err("a mask has more than one art block".into());
         }
         o.unread = f.unread;
+        // It counts for the groups around the mask's object once the mask is known to be enabled.
+        o.skipped = self.skipped - f.skipped;
+        self.skipped = f.skipped;
         Ok(())
     }
 
@@ -879,7 +899,8 @@ impl<'a> Reader<'a> {
                 self.art_dictionary(&o);
                 let before = self.envelope_art.take();
                 if envelope {
-                    // Live, waiting for its type or left as its drawn art.
+                    // Live, waiting for its type or left as its drawn art, which comes later and says
+                    // whether it is hidden.
                     self.skipped += 1;
                     let mut slots = vec![];
                     for child in &children {
@@ -916,6 +937,10 @@ impl<'a> Reader<'a> {
                     && let Some(id) = self.last_object().map(|n| n.id)
                 {
                     self.partly_read.insert(id);
+                }
+                // The art of such text that is hidden has a state of its own, and is hidden with it.
+                if self.gs.hidden && !self.in_compound() {
+                    self.skipped = skipped;
                 }
             }
             // A dictionary of another type that holds art: left out, but not silently.
@@ -972,7 +997,7 @@ impl<'a> Reader<'a> {
     /// Note something the data has that isn't read: an error on a layer that shows, left out of a
     /// layer that doesn't.
     pub(super) fn unreadable(&mut self, what: &str, hidden: bool) {
-        self.skipped += 1;
+        self.skip();
         if (!hidden || self.in_mask()) && !self.gs.hidden && self.shown() {
             if !self.defer_to_mask(what) && !self.mark_unread(what.to_string()) {
                 self.unsupported.insert(what.into());
@@ -1008,7 +1033,7 @@ impl<'a> Reader<'a> {
 
     /// Stand in for one unread object with a box that the page can match.
     pub(super) fn unread_box(&mut self, what: &str, bounds: super::Rect, hidden: bool) -> Result<Option<NodeId>, String> {
-        self.skipped += 1;
+        self.skip();
         if (hidden && !self.in_mask()) || self.gs.hidden || !self.shown() {
             self.hidden_unread.insert(what.into());
             return Ok(None);
@@ -1234,6 +1259,7 @@ impl<'a> Reader<'a> {
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
         let record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
+        let in_compound = self.in_compound();
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
         // Text of an older format version with no art is neither: it leaves the document.
@@ -1245,8 +1271,8 @@ impl<'a> Reader<'a> {
         if !part_of_blend(edit) {
             return;
         }
-        // Live or left as its drawn steps.
-        self.skipped += 1;
+        // Live or left as its drawn steps. As in [`Self::skip_if`].
+        self.skipped += usize::from(steps.visible || in_compound);
         if !matches!(steps.kind, NodeKind::Group { clip: false, .. }) {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.

@@ -1046,9 +1046,17 @@ impl<'a> Reader<'a> {
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
             let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+            // The object's own: the state after a group can be its last member's ([`Reader::skip_if`]).
+            // One that isn't read is no object here, and has the state.
+            let state_shows = !self.gs.hidden;
+            let owner_shows = self.last_object().map_or(state_shows, |n| n.visible) || self.in_compound();
+            let skipped = self.skipped;
             if enabled && self.legacy_mask_left_out() {
                 // It had no object to go to, and what it doesn't read matters to none.
             } else if let Some(art) = &mask.art {
+                if enabled {
+                    self.skipped += mask.skipped;
+                }
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
                 let mut value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
@@ -1075,6 +1083,7 @@ impl<'a> Reader<'a> {
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
                 } else if !on("Disabled") {
+                    self.skip_if(owner_shows);
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.
@@ -1088,7 +1097,11 @@ impl<'a> Reader<'a> {
                     }
                 }
             } else if enabled {
+                self.skip_if(owner_shows);
                 self.unreadable("opacity masks without readable art", false);
+            }
+            if !owner_shows {
+                self.skipped = skipped;
             }
         }
         // Text wrap: area type below the object in its layer flows around it.

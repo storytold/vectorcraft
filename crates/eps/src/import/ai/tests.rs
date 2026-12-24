@@ -9753,6 +9753,62 @@ fn a_group_with_its_own_fill_keeps_its_look_over_a_member_without_its_own_outlin
     assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{a:#?}");
 }
 
+/// What isn't read keeps a group's drawn look only where it may show: not when it is hidden, in a
+/// hidden object or in a disabled opacity mask. Under a clipping path it shows.
+#[test]
+fn a_group_with_its_own_fill_ignores_what_is_not_read_where_nothing_shows() {
+    // GUARDS: any of these kept the group's drawn look.
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let look = format!("0 0 0 0 0 0 1 Xa\n{}f\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let instance = instance("Absent", [1.0, 0.0, 0.0, -1.0, 25.0, 5.0]);
+    let image = raster7("", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "");
+    let pattern = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(40.0, 0.0, 50.0, 10.0));
+    let unknown = "1 2 frobnicate\n";
+    let hidden = |art: &str| format!("1 Xw\n{art}0 Xw\n");
+    let mask = |disabled: u8, art: &str| {
+        format!("/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n{disabled} /Bool (Disabled) ,\nX=\n{art}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let clipped = |art: &str| format!("q\n{}W\nn\n{}{art}Q\n", rect_path(20.0, 0.0, 30.0, 10.0), square(20.0));
+    let ends_hidden = format!("u\n{0}1 Xw\n{0}U\n", square(20.0));
+    let styled = format!("0 Ae\nu\n{0}U\n{0}1 (Absent) XW\n", square(20.0));
+    let text = format!("/ArtLegacyText :\nX=\n0 Xw\n{}{instance}X+\n /AI11TextFrameGroup ,\n;\n", square(40.0));
+    for (what, member, live) in [
+        ("a hidden instance", square(20.0) + &hidden(&instance), true),
+        ("a hidden image", square(20.0) + &hidden(&image), true),
+        ("a hidden path with a pattern", square(20.0) + &hidden(&pattern), true),
+        ("a hidden group of another plug-in", square(20.0) + &hidden(&format!("u\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", square(40.0))), true),
+        ("an instance in a hidden group", square(20.0) + &hidden(&format!("u\n0 Xw\n{}{instance}U\n", square(40.0))), true),
+        ("an instance in hidden text that was never updated", square(20.0) + &hidden(&text), true),
+        ("an instance in a disabled mask", square(20.0) + &mask(1, &instance), true),
+        ("an image in a disabled mask", square(20.0) + &mask(1, &image), true),
+        ("a pattern in a disabled mask", square(20.0) + &mask(1, &pattern), true),
+        ("an operator in a disabled mask", square(20.0) + &mask(1, unknown), true),
+        ("an operator in a hidden object's mask", square(20.0) + &hidden(&(square(40.0) + &mask(0, unknown))), true),
+        ("a clipped image", clipped(&image), false),
+        ("an image in the enabled mask of a clipped object", clipped(&mask(0, &image)), false),
+        // `U` leaves the state of the group's last member, here a hidden one.
+        ("an image in the enabled mask of a clipped group", clipped(&(ends_hidden.clone() + &mask(0, &image))), false),
+        ("a group's enabled mask without art", ends_hidden.clone() + "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n; (AI9_Mask) ,\n;\n", false),
+        // It may be about any object, not only the hidden one before it.
+        ("an operator after a hidden object", ends_hidden + unknown, false),
+        // A compound path shows all its members.
+        ("a hidden look in a compound path", format!("*u\n{}*U\n", hidden(&styled)), false),
+    ] {
+        let own = on_hidden_lines(&format!("0 Ae\nu\n{}{member}U\n", square(0.0)));
+        let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", fill_style("Blue", "0 0 0 0 0 0 1 Xa\n"));
+        let r = read_ok(&(styles + &layer(&format!("0 Ae\nu\n{look}U\n{own}1 (Blue) XW\n"))));
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
+        if live {
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_eq!(a[0].children().map(|c| c.iter().filter(|m| m.visible).count()), Some(2), "{what}: {a:#?}");
+            assert_eq!(fill(&a[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)), "{what}");
+        } else {
+            assert_two_blue_squares(&r.doc, what);
+        }
+    }
+}
+
 /// A group's own stroke, and its own fill and stroke, come in live too, above or below the members
 /// as the style's contents row lists them.
 #[test]
