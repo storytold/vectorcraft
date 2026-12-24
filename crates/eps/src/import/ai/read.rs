@@ -336,6 +336,15 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
     read_with(data, large_canvas, true, names)
 }
 
+/// [`read_over_page`] for the names and locks of the objects alone, which are put on the page's art:
+/// it checks no object against its drawn look, so each one the import would check keeps that look,
+/// the art the page draws too, and spends no checks a second time.
+pub(crate) fn read_locks(data: &[u8], names: NameEncoding) -> Result<Box<Structure>, String> {
+    let mut r = Reader::boxed(data, names);
+    r.make_no_checks();
+    r.read_as(false, true)
+}
+
 /// [`read_in`] (or [`read_over_page`] when `page_art`) for the program of a `.ai` in the legacy
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
@@ -355,6 +364,11 @@ impl<'a> Reader<'a> {
     #[inline(never)]
     fn boxed(data: &'a [u8], encoding: NameEncoding) -> Box<Self> {
         Box::new(Self::with_names(data, encoding))
+    }
+
+    /// Check no more objects against their drawn looks: each one that would be checked keeps its look.
+    fn make_no_checks(&mut self) {
+        (self.envelope_checks, self.dash_checks, self.move_checks) = (0, 0, 0);
     }
 
     /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's

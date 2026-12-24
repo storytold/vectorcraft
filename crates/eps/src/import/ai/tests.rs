@@ -10641,6 +10641,7 @@ fn a_gradient_that_moves_with_the_outline_as_in_the_drawn_look_keeps_the_effect_
         let moved = shaded_rect([40.0, 20.0, 40.0, 30.0], 0.0, 0.0, 40.0);
         let n = read_bent(name, &styles, &bent(&moved, &object), Some(id));
         assert!(matches!(n.kind, NodeKind::Path { .. }) && matches!(fill(&n), Paint::Gradient(_)), "{name}: {n:#?}");
+        assert_eq!(n.geometric_bounds(), Some(Rect::new(20.0, 50.0, 60.0, 80.0)), "{name}: where the effect moves it from");
         // A look whose gradient starts where the object has it, 20 pt to the left of the moved outline.
         let left = shaded_rect([40.0, 20.0, 40.0, 30.0], -20.0, 0.0, 40.0);
         read_bent(name, &styles, &bent(&left, &object), None);
@@ -10690,7 +10691,10 @@ fn opacity_masks_that_move_with_the_outline_keep_the_effect_live() {
     for (what, styles, x, id) in [("moved", &moved_style(), 40.0, "distort.transform"), ("twisted", &turn, 20.0, "distort.twist")] {
         let member = masked_rect(20.0, 20.0);
         let n = read_bent(what, styles, &bent_group(&masked_rect(x, x), &member), Some(id));
-        assert!(n.children().unwrap()[0].extras().mask.is_some(), "{what}: {n:#?}");
+        let kept = &n.children().unwrap()[0];
+        assert_eq!(kept.geometric_bounds(), Some(Rect::new(20.0, 50.0, 60.0, 80.0)), "{what}");
+        let mask = kept.extras().mask.as_ref().expect("the member keeps its mask");
+        assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(20.0, 50.0, 40.0, 80.0)), "{what}");
         read_bent(what, styles, &bent_group(&masked_rect(x, x + 20.0), &member), None);
     }
 }
@@ -10717,9 +10721,25 @@ fn a_moved_masked_object_is_held_to_the_widths_of_its_drawn_stroke() {
     // look's differ over about 5% of that.
     let (styles, object) = moved_tapered(1.0);
     let n = read_bent("the look's widths", &styles, &object, Some("distort.transform"));
-    assert!(n.appearance.stroke().is_some_and(|s| s.profile.is_some()) && n.extras().mask.is_some(), "{n:#?}");
+    assert!(n.appearance.stroke().is_some_and(|s| s.width == 2.0 && s.profile.is_some()) && n.extras().mask.is_some(), "{n:#?}");
+    assert_eq!(n.geometric_bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
     let (styles, object) = moved_tapered(0.7);
     read_bent("a thinner stroke", &styles, &object, None);
+}
+
+/// Read for its locks alone, an object keeps its drawn look, with the locks of the art in it.
+#[test]
+fn an_object_read_for_its_locks_keeps_its_drawn_look() {
+    let object = bent_group(&format!("1 A\n{}0 A\n", masked_rect(40.0, 40.0)), &masked_rect(20.0, 20.0));
+    let body = format!("{}{}", moved_style(), layer(&object));
+    let locked = |r: &Structure| {
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{a:#?}") };
+        (object.appearance.effects.len(), object.children().unwrap().iter().map(|c| c.locked).collect::<Vec<_>>())
+    };
+    assert_eq!(locked(&read_ok(&body)), (1, vec![false]), "the live group");
+    let locks = read_locks(stream(&body).as_bytes(), NameEncoding::default()).expect("the locks");
+    assert_eq!(locked(&locks), (0, vec![true]), "its look");
 }
 
 #[test]

@@ -1355,41 +1355,111 @@ fn moves_more(object: &Node, appearance: &Appearance) -> bool {
 
 /// Add to `out` the shown objects in `n` (to [`MAX_DEPTH`]) that have more to move than their
 /// outline ([`more_than_outline`]), and those that paint in an object with an opacity mask or, with
-/// `within`, in one with effects, which can leave out one of them alone. Each is alone in copies of
-/// the containers around it, so that their opacity masks hide of it what they do in `n`. Stops once
+/// `within`, in one with effects, which can leave out one of them alone. Each comes after the
+/// containers it is in, `around` (those around `n`) and `n` first ([`Members::alone`]). Stops once
 /// `out` has more than `most`.
-fn moved_members(n: &Node, within: bool, depth: usize, most: usize, out: &mut Vec<Node>) {
+fn moved_members<'a>(n: &'a Node, within: bool, most: usize, around: &mut Vec<&'a Node>, out: &mut Vec<Vec<&'a Node>>) {
     let within = within || n.extras().mask.is_some();
     // A compound path paints as one.
-    if depth > MAX_DEPTH || matches!(n.kind, NodeKind::Compound { .. }) {
+    if around.len() > MAX_DEPTH || matches!(n.kind, NodeKind::Compound { .. }) {
         return;
     }
     let Some(children) = n.children() else { return };
-    let from = out.len();
+    around.push(n);
     for c in children.iter().filter(|c| c.visible) {
         if out.len() > most {
-            return;
+            break;
         }
         if more_than_outline(c) || (within && c.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())) {
-            out.push(Node::clone(c));
+            out.push(around.iter().copied().chain([&**c]).collect());
         }
-        moved_members(c, within || !c.appearance.effects.is_empty(), depth + 1, most, out);
+        moved_members(c, within || !c.appearance.effects.is_empty(), most, around, out);
     }
-    if out.len() == from {
-        return;
+    around.pop();
+}
+
+/// The [`moved_members`] of an object, each made alone only when it is drawn: with an effect around
+/// it, it is a copy of all the art in it.
+struct Members<'a> {
+    /// Each member after the containers it is in, the outermost first.
+    members: Vec<Vec<&'a Node>>,
+    /// The containers met so far, by address: each without its members, and their [`members_box`].
+    containers: HashMap<*const Node, (Node, Option<Node>)>,
+}
+
+impl<'a> Members<'a> {
+    /// Those in `n`, or the first `most` and one more when it has more than that.
+    fn of(n: &'a Node, most: usize) -> Self {
+        let mut members = vec![];
+        moved_members(n, false, most, &mut vec![], &mut members);
+        Self { members, containers: HashMap::new() }
     }
-    let mut around = n.clone();
-    around.appearance.items.clear();
-    if let Some(members) = around.children_mut() {
-        members.clear();
+
+    fn len(&self) -> usize {
+        self.members.len()
     }
-    for member in out.iter_mut().skip(from) {
-        let mut alone = around.clone();
-        if let Some(members) = alone.children_mut() {
-            members.push(Arc::new(member.clone()));
+
+    /// Member `i` alone in copies of the containers around it, so that their opacity masks hide of
+    /// it what they do among the others, and their effects move it as they do there
+    /// ([`members_box`]).
+    fn alone(&mut self, i: usize) -> Option<Node> {
+        let (&member, containers) = self.members.get(i)?.split_last()?;
+        let mut alone = member.clone();
+        for &n in containers.iter().rev() {
+            let (around, bounds) = self.containers.entry(std::ptr::from_ref(n)).or_insert_with(|| {
+                let mut around = n.clone();
+                around.appearance.items.clear();
+                if let Some(members) = around.children_mut() {
+                    members.clear();
+                }
+                (around, members_box(n))
+            });
+            alone = alone_in(around, bounds.as_ref(), alone);
         }
-        *member = alone;
+        Some(alone)
     }
+}
+
+/// `member` alone in container `around`. With `bounds`, the box of all the members `around` stands
+/// for ([`members_box`]), the effects of `around` that reshape it are applied to the member as they
+/// are among the others, and the box is left out again, so that the effects of a container around it
+/// aren't measured from it.
+fn alone_in(around: &Node, bounds: Option<&Node>, member: Node) -> Node {
+    let holding = |children: Vec<Node>| {
+        let mut n = around.clone();
+        if let Some(members) = n.children_mut() {
+            members.extend(children.into_iter().map(Arc::new));
+        }
+        n
+    };
+    let Some(bounds) = bounds else { return holding(vec![member]) };
+    let boxed = holding(vec![bounds.clone(), member]);
+    let Some(mut drawn) = vectorcraft_effects::evaluate_container(None, &boxed) else { return boxed };
+    match drawn.children_mut() {
+        Some(members) if members.len() == 2 => {
+            members.remove(0);
+            drawn
+        }
+        _ => boxed,
+    }
+}
+
+/// An unpainted rectangle as large as all the members of container `n` with their own effects drawn,
+/// which are what the effects of `n` are measured from: with it, they move one member alone as they
+/// do among the others. `None` when `n` has no effect that reshapes it, and when it has one that
+/// makes copies or a Pathfinder effect, which would take the rectangle as a member.
+fn members_box(n: &Node) -> Option<Node> {
+    let effects = &n.appearance.effects;
+    if !vectorcraft_effects::has_geometry(effects) || vectorcraft_effects::geometry_makes_copies(effects) || vectorcraft_effects::has_pathfinder(n) {
+        return None;
+    }
+    // A Transform that moves nothing: the members are drawn for it, and stay where they are.
+    let still = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({}))?;
+    let mut members = n.clone();
+    members.appearance = Appearance { effects: vec![still], ..Appearance::default() }.into();
+    members.extras_mut().mask = None;
+    let drawn = vectorcraft_effects::evaluate_container(None, &members)?;
+    Some(Node::path(n.id, craft_geom::shapes::rectangle(drawn.geometric_bounds()?), Appearance::default()))
 }
 
 /// Does the comparison with a drawn look draw all of `n` that shows, the art of its opacity masks
@@ -1564,13 +1634,10 @@ fn moved_alike(
     if !comparable(live, shared, 0, &mut seen) || !comparable(plain, shared, 0, &mut seen) {
         return false;
     }
-    let mut still = live.clone();
-    still.appearance.effects.clear();
-    let mut members = vec![];
-    moved_members(&still, false, 0, left, &mut members);
+    let mut members = Members::of(live, left);
     let Some(left) = checks.checked_sub(members.len()) else { return false };
     *checks = left;
-    crate::import::ai::envelope::moved_alike(live, plain, &still, &members, varied, layer, shared)
+    crate::import::ai::envelope::moved_alike(live, plain, (members.len(), &mut |i| members.alone(i)), varied, layer, shared)
 }
 
 /// Is `object` an image without an opacity mask, and `st` one Warp on it with nothing else that
@@ -2733,6 +2800,84 @@ mod tests {
         let distort = style(effect("distort.freeDistort", serde_json::json!({"corners": [[0.1, 0.0], [1.1, 0.0], [1.0, 1.0], [0.0, 1.0]]})));
         assert!(!moves_with(&image, &distort));
         assert!(moves_with(&path, &distort));
+    }
+
+    /// A Free Distort that makes a group smaller leaves its strokes as wide, so a filled member takes
+    /// a smaller share of what the group draws with the effect than without it. A patch on that
+    /// member that is too large for its share with the effect, but not for the other, is a
+    /// difference. Alone, the member is drawn where it is among the others.
+    #[test]
+    fn a_member_is_weighed_as_the_effect_draws_it() {
+        use craft_geom::{Point, SubPath};
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let solid = |r, g, b| Paint::solid(vectorcraft_color::Color::rgb(r, g, b));
+        let rect = |id: u64, r: Rect, fill: Paint| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let line = |i: u32| {
+            let x = 15.0 + 30.0 * f64::from(i);
+            let path = PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x, 200.0)], false));
+            Arc::new(Node::path(NodeId(10 + u64::from(i)), path, Appearance::basic(Paint::None, solid(0.0, 0.0, 0.0), 8.0)))
+        };
+        // Its own effect, which moves nothing, makes it a member to weigh.
+        let mut member = rect(2, Rect::new(260.0, 0.0, 320.0, 60.0), solid(0.0, 0.0, 1.0));
+        member.appearance.effects.push(effect("distort.transform", serde_json::json!({})));
+        let group = |patch: Option<Node>| {
+            let mut n = Node::group(NodeId(1), (0..8).map(line).chain([Arc::new(member.clone())]).chain(patch.map(Arc::new)).collect());
+            n.appearance
+                .effects
+                .push(effect("distort.freeDistort", serde_json::json!({"corners": [[0.0, 0.0], [0.4, 0.0], [0.4, 0.4], [0.0, 0.4]]})));
+            n
+        };
+        let live = group(None);
+        let shared = crate::import::ai::envelope::Shared { patterns: &[], images: &std::collections::BTreeMap::new() };
+        let alike = |look: &Node| {
+            let look = vectorcraft_effects::evaluate_container(None, look).expect("the group's look");
+            moved_alike(&live, &look, None, NodeId(999), &shared, &mut 2)
+        };
+        assert!(alike(&live));
+        assert!(!alike(&group(Some(rect(3, Rect::new(280.0, 20.0, 295.0, 35.0), solid(1.0, 0.0, 0.0))))));
+
+        let mut members = Members::of(&live, 1);
+        assert_eq!(members.len(), 1);
+        let among = vectorcraft_effects::evaluate_container(None, &live).expect("the effect");
+        let alone = members.alone(0).expect("the member");
+        assert_same_box(alone.children().and_then(|c| c.last()), among.children().and_then(|c| c.last()));
+    }
+
+    /// Do `alone` and `among` lie in the same place?
+    fn assert_same_box(alone: Option<&Arc<Node>>, among: Option<&Arc<Node>>) {
+        let [a, b] = [alone, among].map(|n| n.and_then(|n| n.geometric_bounds()).expect("the member"));
+        let off = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{a:?} {b:?}");
+    }
+
+    /// A member of a group in a group, both with effects, is drawn alone where it is among the
+    /// others. A Pathfinder effect takes no box beside the member: it would be one of its shapes.
+    #[test]
+    fn a_member_of_a_nested_group_is_moved_as_among_the_others() {
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let fill = || Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let disk = |id: u64, r: Rect| Arc::new(Node::path(NodeId(id), shapes::ellipse(r), fill()));
+        let mut turned = Node::group(NodeId(1), vec![disk(2, Rect::new(0.0, 0.0, 100.0, 100.0)), disk(3, Rect::new(150.0, 40.0, 170.0, 60.0))]);
+        turned.appearance.effects.push(effect("distort.transform", serde_json::json!({"rotate": 45.0})));
+        let mut live = Node::group(NodeId(4), vec![disk(5, Rect::new(300.0, 0.0, 340.0, 40.0)), Arc::new(turned.clone())]);
+        live.appearance.effects.push(effect("distort.freeDistort", serde_json::json!({"corners": [[0.0, 0.0], [0.4, 0.0], [0.4, 0.4], [0.0, 0.4]]})));
+
+        let mut members = Members::of(&live, 3);
+        assert_eq!(members.len(), 3, "the group and its members");
+        let among = vectorcraft_effects::evaluate_container(None, &live).expect("the effects");
+        let among = among.children().and_then(|c| c.last()).and_then(|c| c.children()).expect("the group in it");
+        // What the group in it holds with member `i` alone: the group itself, the large disk, the small one.
+        let mut nested = |i: usize| {
+            let alone = members.alone(i).expect("a member");
+            alone.children().and_then(|c| c.last()).and_then(|c| c.children()).cloned().expect("the group in it")
+        };
+        assert_eq!(nested(0).len(), 2);
+        assert_same_box(nested(1).first(), among.first());
+        assert_same_box(nested(2).first(), among.last());
+
+        assert!(members_box(&turned).is_some());
+        turned.appearance.effects.insert(0, effect("pathfinder.add", serde_json::json!({})));
+        assert!(members_box(&turned).is_none());
     }
 
     #[test]
