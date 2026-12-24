@@ -8568,7 +8568,8 @@ already walks Image Trace. Short agent entry points:
   brush. `brush.new`,
   `brush.duplicate` and `brush.options` trim the white space around the name they are given. A blank `name` gives
   the type's default name ("New Calligraphic Brush" for a calligraphic brush), and a blank `newName` gives
-  "`<name>` copy" in `brush.duplicate` and keeps the name in `brush.options`. A Hue Shift `colorization` given to
+  "`<name>` copy" in `brush.duplicate` and keeps the name in `brush.options`. The Brushes panel's Duplicate Brush and a
+  brush dropped on the panel's New Brush button run `brush.duplicate`. A Hue Shift `colorization` given to
   `brush.new` or `brush.options` without a `key` takes the color that the art's fills and strokes use most (on a tie,
   the one found first), or black when they use no solid color. `brush.options` changes only the fields of
   `colorization` and of an art brush's `scale` that `params` gives, so `{colorization: {method: "hueShift"}}` keeps a
