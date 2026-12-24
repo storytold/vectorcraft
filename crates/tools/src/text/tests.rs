@@ -1040,6 +1040,29 @@ fn shift_switches_between_the_horizontal_and_the_vertical_type_tool() {
     assert_eq!((cmd, &params["area"], &params["vertical"]), ("text.create", &json!({"width": 100.0, "height": 100.0}), &json!(true)));
 }
 
+/// The character settings chosen with no type selected go with the command that makes the type, for a
+/// click, a dragged frame and type in or on a path; with none chosen the command has no `attrs`.
+#[test]
+fn new_type_takes_the_settings_chosen_with_no_type_selected() {
+    let (d, _) = crate::testutil::doc_with_rect();
+    let (sel, p) = (Selection::default(), paint());
+    let mut c = cx(&d, &sel, &p);
+    let attrs = json!({"size": 30.0, "features": ["frac"]});
+    for chosen in [None, Some(&attrs)] {
+        c.new_type_attrs = chosen.and_then(Value::as_object);
+        for (id, from, to) in [
+            ("type", (400.0, 400.0), None),
+            ("type", (300.0, 300.0), Some((400.0, 400.0))),
+            ("areaType", (100.0, 150.0), None),
+            ("typeOnPath", (150.0, 100.0), None),
+        ] {
+            let acts = gesture(&mut TypeTool::new(id), &c, from, to, Mods::default(), Mods::default());
+            let (_, params) = made(&acts).unwrap_or_else(|| panic!("{id}: {acts:?}"));
+            assert_eq!(params.get("attrs"), chosen, "{id}");
+        }
+    }
+}
+
 /// Alt held at the press makes the new type as Type on a Path would with the Area Type tools and
 /// as Area Type would with the Type on a Path tools, keeping their writing direction; with Shift
 /// too, the direction switches as well. The Type tools have no counterpart for Alt.

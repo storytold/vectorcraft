@@ -623,10 +623,11 @@ impl Scratch {
                 let effect_scale = effects::effect_reach(self.placed_xf);
                 let in_file = art_in_file(n, self.placed_xf, effect_scale);
                 let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n));
+                let mut count = art.as_ref().map_or(0, |art| art.count_with_masks() as u64);
                 if in_file.is_some()
                     && let Some(group) = &mut art
                 {
-                    // The count below takes the art of the masks from the budget with the rest.
+                    // Taken from the budget with the rest of the art below.
                     let mut left = self.symbol_nodes_left;
                     // The instance's own mask is drawn already.
                     let own_mask = group.extras_mut().mask.take();
@@ -638,9 +639,9 @@ impl Scratch {
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
                         return n.clone();
                     }
+                    count = count.saturating_add(self.symbol_nodes_left - left);
                 }
-                let mut made = art.filter(|art| {
-                    let count = art.count_with_masks() as u64;
+                let mut made = art.filter(|_| {
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
                     fits
@@ -2812,6 +2813,48 @@ mod tests {
             assert_eq!(sc.live_refused, counts, "case {case}, in a symbol: {symbol}");
             assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), counts.then_some(TOO_MANY_MASK_OBJECTS));
         }
+    }
+
+    /// The mask in the art of a placed file's symbol makes 60 copies that a Pathfinder effect unites.
+    /// The copies come out of the object limit with the 60 other objects of the art, though the mask
+    /// that is left has few objects.
+    #[test]
+    fn objects_a_mask_in_symbol_art_makes_and_loses_count() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let dir = Folder::new("flatten-placed-mask-work");
+        let mut source = Document::new(100.0, 50.0);
+        let mut copied = black_square(&mut source, Rect::new(0.0, 0.0, 6.0, 12.0));
+        copied.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0.1, "copies": 60}), visible: true });
+        let mut united = Node::group(source.alloc_id(), vec![Arc::new(copied)]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+        let mut art = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(united, true)));
+        let plain = (0..60).map(|_| Arc::new(black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0)))).collect::<Vec<_>>();
+        let art = Node::group(source.alloc_id(), plain.into_iter().chain([Arc::new(art)]).collect());
+        source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+        let art = instance(&mut source, "Masked");
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        let path = dir.file("source.vectorcraft");
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 160})).unwrap();
+        let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let mut sc = Scratch::new(d, Default::default());
+        let budget = sc.symbol_nodes_left;
+
+        let plain = sc.plain(&n);
+
+        assert!(!sc.live_refused && sc.outline_error.is_none());
+        assert!(plain.count_with_masks() < 90, "the copies are united: {} objects", plain.count_with_masks());
+        let used = budget - sc.symbol_nodes_left;
+        assert!(used >= 120, "{used} objects taken from the limit");
     }
 
     /// A placed file has a small opacity mask on the left page and one past the object limit on the
