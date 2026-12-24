@@ -1026,6 +1026,33 @@ fn symbol_instances_keep_their_own_stroke_outlines_between_frames() {
     assert_eq!(used_again(&r, &before), (6, 0), "the second frame draws the outlines the first made");
 }
 
+/// The same art fills the same square in two documents: twice its size in the type, or twice its
+/// size in symbol space at its natural size. Its strokes are twice as wide only in the first, and a
+/// renderer that kept the art placed for one draws the other as a new renderer does.
+#[test]
+fn inline_art_kept_for_one_stroke_weight_is_not_drawn_for_another() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut enlarged = Document::new(100.0, 100.0);
+    let art = symbol_art(&mut enlarged);
+    enlarged.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    // `symbol_art` is 18 pt high.
+    let style = CharStyle { size: 36.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(30.0, 60.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("S"), style)];
+    let (layer, id) = (enlarged.layers[0].id, enlarged.alloc_id());
+    enlarged.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    let mut natural = enlarged.clone();
+    natural.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "S": [40.0, 40.0] }));
+    let opts = RenderOptions::default();
+    let frame = |r: &mut Renderer, d: &Document| r.render(d, 100, 100, Affine::IDENTITY, &opts).pixels;
+    let mut kept = Renderer::new();
+    let first = frame(&mut kept, &enlarged);
+    let second = frame(&mut kept, &natural);
+    assert!(first != second, "the strokes have different weights");
+    assert!(second == frame(&mut Renderer::new(), &natural));
+}
+
 /// The art of symbol `I` ([`symbol_art`] with an image over it) is placed again in every frame.
 /// The copies placed for its three unstained instances and for an inline graphic at the art's own
 /// size replace each other's stroke outlines: the renderer keeps one outline for each of the art's

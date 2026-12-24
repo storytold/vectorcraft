@@ -39,7 +39,7 @@ impl Session {
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |art, xf| Ok(place_inline(art, xf)),
+                |art, placement| Ok(place_inline(art, placement)),
             )
             .ok()
             .flatten()

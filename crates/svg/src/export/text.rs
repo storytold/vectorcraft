@@ -203,11 +203,9 @@ impl Writer<'_> {
         chars(self, &bare);
         for ig in &lay.inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
-            let inst = Node::new(
-                NodeId(u64::MAX),
-                NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol) },
-            );
-            let inline = std::mem::replace(&mut self.inline_graphic, true);
+            let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
+            let inst = Node::new(NodeId(u64::MAX), NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            let inline = self.inline_graphic.replace(placement.stroke_scale);
             self.node(&inst);
             self.inline_graphic = inline;
         }
