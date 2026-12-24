@@ -2897,6 +2897,39 @@ fn deleting_two_breaks_keeps_an_override_of_the_last_paragraph() {
     assert_eq!((tool.caret, tool.anchor), (3, 3));
 }
 
+/// A character inserted in a font of its own at the start of a paragraph takes the rest of its look
+/// from that paragraph's style, as a typed one does, not from the paragraph above. Copied type
+/// pasted there keeps its look.
+#[test]
+fn an_inserted_font_goes_with_the_paragraph_style_at_the_caret() {
+    let (mut d, id, mut tool) = editing("One\nTwo");
+    let chars = json!({"size": 36.0}).as_object().cloned().unwrap();
+    d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let (normal, body) = (styles.base(None), styles.base(Some("Body")));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs = vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two", body.clone())];
+    t.set_paragraph_styles(vec![Default::default(), vectorcraft_doc::ParaStyle { style_name: Some("Body".into()), ..Default::default() }]);
+    let snapshot = d.clone();
+    let (sel, p) = (Selection::default(), paint());
+
+    tool.set_option("select", &json!({"start": 4, "end": 4}));
+    tool.set_option("insertFont", &json!({"family": "Insertion Font", "style": "Bold"}));
+    let actions = tool.text_input(&cx(&d, &sel, &p), "x");
+    apply(&mut d, &snapshot, &actions);
+    let inserted = CharStyle { font_family: "Insertion Font".into(), font_style: "Bold".into(), ..body.clone() };
+    let expected = [TextRun::new("One\n", normal.clone()), TextRun::new("x", inserted), TextRun::new("Two", body.clone())];
+    assert_eq!(TypeTool::text(&cx(&d, &sel, &p), id).unwrap().runs, expected);
+
+    let (_, _, mut tool) = editing("One\nTwo");
+    let copied = TextRun::new("y", normal.clone());
+    tool.set_option("select", &json!({"start": 4, "end": 4}));
+    tool.set_option("copy", &json!([copied]));
+    tool.text_input(&cx(&snapshot, &sel, &p), "y");
+    let c = ToolContext { deferred_text_preview: true, ..cx(&snapshot, &sel, &p) };
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("One\ny", normal), TextRun::new("Two", body)]);
+}
+
 #[test]
 fn canceling_composition_keeps_prior_same_text_ruby_edit() {
     let (mut d, id, mut tool) = editing("ab");

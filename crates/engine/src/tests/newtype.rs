@@ -615,6 +615,17 @@ fn settings_lie_over_the_normal_paragraph_styles_character_attributes() {
     assert_eq!((st.size, st.char_align), (24.0, CharAlign::RomanBaseline));
 }
 
+/// A setting chosen stays in the returned `attrs` when a style later gives the same value, until a
+/// setting is chosen again.
+#[test]
+fn a_chosen_setting_stays_when_a_style_later_gives_it() {
+    let mut s = session();
+    run(&mut s, ID, json!({"size": 30}));
+    run(&mut s, "paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"size": 30.0}}));
+    assert_eq!(chosen(&mut s), json!({"size": 30.0}));
+    assert_eq!(run(&mut s, ID, json!({"tracking": 50}))["attrs"], json!({"tracking": 50.0}));
+}
+
 /// A discarded batch leaves the settings as they were, and another document has its own.
 #[test]
 fn a_discarded_batch_and_another_document_leave_the_settings_alone() {
