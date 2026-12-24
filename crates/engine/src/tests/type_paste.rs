@@ -429,6 +429,128 @@ fn the_style_of_a_paragraph_that_joins_another_is_not_added() {
     assert!(names.contains(&"Body") && !names.contains(&"Head"), "{names:?}");
 }
 
+/// Two threaded frames, the first one line high, with a story of one paragraph that is in both.
+fn threaded(s: &mut Session) -> (NodeId, NodeId) {
+    let mut area = |x: f64, width: f64, height: f64, text: &str| {
+        let params = json!({"x": x, "y": 10, "text": text, "size": 12, "area": {"width": width, "height": height}});
+        NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap())
+    };
+    // One of these words fits in the first frame.
+    let a = area(10.0, 90.0, 18.0, "understanding understanding understanding");
+    let b = area(150.0, 200.0, 200.0, "");
+    run(s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(s, "text.thread.create", json!({}));
+    run(s, "select.none", json!({}));
+    assert_eq!(text_of(s, a).plain_text().trim_end(), "understanding");
+    assert!(text_of(s, b).first_para_continues && !text_of(s, b).plain_text().is_empty());
+    (a, b)
+}
+
+/// A pasted paragraph joins the paragraph that is in the frame before or after it only while that
+/// frame keeps its text: `clear` of other type leaves the join, and `clear` of the frame ends it.
+#[test]
+fn a_paragraph_joins_the_next_frames_only_while_they_keep_their_text() {
+    // Whether the paste is into the second frame, what `clear` lists, and whether the paragraph
+    // keeps its own style.
+    for (second, clears, own) in
+        [(false, "none", false), (false, "label", false), (false, "frame", true), (true, "none", false), (true, "frame", true)]
+    {
+        let mut s = Session::new();
+        new_doc(&mut s);
+        let from = text(&mut s, "Hi");
+        run(&mut s, "paraStyle.new", json!({"name": "Head", "attrs": {"space_after": 8.0}}));
+        run(&mut s, "paraStyle.apply", json!({"name": "Head", "id": from.0, "start": 0, "end": 2}));
+        copy_type(&mut s, from);
+        new_doc(&mut s);
+        let label = text(&mut s, "label");
+        let (a, b) = threaded(&mut s);
+        let (into, other) = if second { (b, a) } else { (a, b) };
+        let clear = match clears {
+            "label" => json!([label.0]),
+            "frame" => json!([other.0]),
+            _ => json!([]),
+        };
+        let end = text_of(&s, into).plain_text().len();
+        run(&mut s, "text.paste", json!({"id": into.0, "start": 0, "end": end, "clear": clear}));
+        let case = format!("second frame: {second}, clear: {clears}");
+        assert_eq!(doc(&s).para_styles.iter().any(|x| x.name == "Head"), own, "{case}");
+        if own {
+            assert_eq!(text_of(&s, a).plain_text(), "Hi", "{case}: the text starts in the first frame");
+            assert_eq!(text_of(&s, a).para_at(0).style_name.as_deref(), Some("Head"), "{case}");
+        }
+    }
+}
+
+/// When a paste in the Type tool ends in the next frame of a threaded story, the tool edits that
+/// frame with the caret after the pasted text, so typing goes on there. The paste stays one undo
+/// step.
+#[test]
+fn the_caret_follows_a_paste_that_flows_into_the_next_frame() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = s.execute("text.create", &json!({"x": 20, "y": 100, "text": "understanding ", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    run(&mut s, "charStyle.new", json!({"name": "Accent", "attrs": {"size": 12}}));
+    run(&mut s, "charStyle.apply", json!({"name": "Accent", "id": from}));
+    copy_type(&mut s, NodeId(from));
+    new_doc(&mut s);
+    let (a, b) = threaded(&mut s);
+    let story = |s: &Session| text_of(s, a).plain_text() + &text_of(s, b).plain_text();
+    let (was, first) = (story(&s), text_of(&s, a).plain_text().len());
+    let steps = undo_steps(&s);
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": first, "caret": first}));
+    let mut copy = json!(**s.clipboard.type_range.as_ref().unwrap());
+    copy["clipboard"] = json!(true);
+    s.set_tool_option("copy", &copy);
+    s.tool_text("understanding ", ViewInfo::default()).unwrap();
+
+    let pasted = [&was[..first], "understanding ", &was[first..]].concat();
+    assert_eq!(story(&s), pasted);
+    assert_eq!(text_of(&s, a).plain_text().len(), first, "the pasted word is in the second frame");
+    let tool = s.tool_options();
+    assert_eq!((&tool["editing"], &tool["anchor"], &tool["caret"]), (&json!(b.0), &json!(14), &json!(14)));
+    assert_eq!(s.active().unwrap().selection.objects, [b]);
+    let (command, params) = s.journal.last().unwrap();
+    assert_eq!((command.as_str(), &params["ids"]), ("select.set", &json!([b.0])), "a replay selects that frame too");
+    s.tool_text("!", ViewInfo::default()).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!(story(&s), [&was[..first], "understanding !", &was[first..]].concat());
+    assert_eq!(undo_steps(&s), steps + 2);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(story(&s), pasted);
+    // Undo of the paste puts the edit back where it was, and Redo moves it on again.
+    let edit = |s: &Session| {
+        let o = s.tool_options();
+        (o["editing"].clone(), o["caret"].clone(), s.active().unwrap().selection.objects.clone())
+    };
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(story(&s), was);
+    assert!(!doc(&s).char_styles.iter().any(|x| x.name == "Accent"));
+    assert_eq!(edit(&s), (json!(a.0), json!(first), vec![a]));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(story(&s), pasted);
+    assert_eq!(edit(&s), (json!(b.0), json!(14), vec![b]));
+    // Undo of a second paste, which stays in its frame, leaves the edit there, and the next Undo
+    // moves it back.
+    s.tool_text("understanding ", ViewInfo::default()).unwrap();
+    assert_eq!(edit(&s), (json!(b.0), json!(28), vec![b]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(edit(&s), (json!(b.0), json!(14), vec![b]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(edit(&s), (json!(a.0), json!(first), vec![a]));
+
+    // With both frames selected, the selection stays, and Undo and Redo move only the edit.
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": first, "caret": first}));
+    s.tool_text("understanding ", ViewInfo::default()).unwrap();
+    assert_eq!(edit(&s), (json!(b.0), json!(14), vec![a, b]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(edit(&s), (json!(a.0), json!(first), vec![a, b]));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(edit(&s), (json!(b.0), json!(14), vec![a, b]));
+}
+
 /// With the `pasteTextFormatting` preference `plain`, a script's paste brings no resource.
 #[test]
 fn a_plain_paste_brings_nothing() {

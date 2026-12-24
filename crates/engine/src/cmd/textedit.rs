@@ -371,7 +371,7 @@ fn clear_text(d: &mut vectorcraft_doc::Document, clear: &[NodeId]) -> Result<()>
 fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.paste";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
-    let t = text_ref(s, id)?;
+    let mut t = text_ref(s, id)?;
     let (a, b) = range_of(p, edit::runs_len(&t.runs), C)?;
     let plain = t.plain_text();
     let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
@@ -381,10 +381,25 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
     let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(C, "the clipboard holds no characters copied from type"))?;
     let st = s.doc()?;
     let same_doc = s.clipboard.source_doc == Some(st.uid);
-    // The last paragraph goes on in the next frame of the story, unless that frame's text is taken
-    // out.
-    let next = if clear.is_empty() { st.doc.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-    let continues = next.and_then(|f| st.doc.node(f)).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.first_para_continues));
+    // The first paragraph starts in an earlier frame of the story, and the last one goes on in a
+    // later frame, unless `clear` takes the text of those frames out.
+    let (first_continues, continues) = {
+        let story = st.doc.story_of(id);
+        let text = |f: &NodeId| super::threads::text_of(&st.doc, *f);
+        let stays = |f: &&NodeId| !clear.contains(f);
+        let (earlier, later) = story.split_at(story.iter().position(|f| *f == id).unwrap_or(story.len()));
+        let later = later.get(1..).unwrap_or_default();
+        let first = if earlier.iter().all(|f| stays(&f)) {
+            t.first_para_continues
+        } else {
+            let texts: Vec<&TextObject> = earlier.iter().filter(stays).filter_map(text).chain([&t]).collect();
+            vectorcraft_text::thread::continued(&texts).last() == Some(&true)
+        };
+        let goes_on = later.first().and_then(text).is_some_and(|n| n.first_para_continues);
+        let holds_text = |f: &NodeId| text(f).is_some_and(|t| edit::runs_len(&t.runs) > 0);
+        (first, goes_on && (later.iter().all(|f| stays(&f)) || later.iter().filter(stays).any(holds_text)))
+    };
+    t.first_para_continues = first_continues;
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
     let clip = s.clipboard.for_type(&copied, &joined);
     // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
@@ -404,6 +419,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
             clear_text(d, &clear)?;
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
+            t.first_para_continues = first_continues;
             let before = t.clone();
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
             let caret = edit::paste_range(t, a, b, &f, continues);

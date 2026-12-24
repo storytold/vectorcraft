@@ -4424,6 +4424,44 @@ fn smart_punctuation_keeps_ruby_on_its_characters() {
     assert_eq!(on, ["A", "base", "i", " "]);
 }
 
+/// Ruby stays on the characters it was set on when Change Case makes the characters before them, or
+/// the ones it is on, longer (`İ`, `ŉ`) or shorter (`ſ`) in bytes, for a whole object, for a range
+/// and for a script's `changeCaseTo`, and Undo puts it back.
+#[test]
+fn change_case_keeps_ruby_on_its_characters() {
+    let ruby_on = |s: &Session, t| match node(s, t).kind {
+        NodeKind::Text(o) => o.ruby.iter().map(|r| o.plain_text().get(r.start..r.end).map(str::to_string)).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    let on = |text: &str| vec![Some(text.to_string())];
+    let script = |case: &str| {
+        let source = format!("app.activeDocument.textFrames[0].characters[0].changeCaseTo(CaseChangeType.{case});");
+        ("script.run", json!({"source": source, "name": "t.js"}))
+    };
+    // The text, the characters with ruby, the change, and the text and those characters after it.
+    let cases = [
+        ("İ漢x", "漢", ("type.changeCase", json!({"case": "lower"})), "i\u{307}漢x", "漢"),
+        ("ſ漢x", "漢", ("type.changeCase", json!({"case": "upper"})), "S漢X", "漢"),
+        ("ŉ漢x", "ŉ", ("type.changeCase", json!({"case": "upper"})), "\u{2BC}N漢X", "\u{2BC}N"),
+        ("İ漢x", "漢", ("type.changeCase", json!({"case": "lower", "start": 0, "end": 2})), "i\u{307}漢x", "漢"),
+        ("İ漢x", "漢", script("LOWERCASE"), "i\u{307}漢x", "漢"),
+        ("ſ漢x", "漢", script("UPPERCASE"), "S漢x", "漢"),
+    ];
+    for (before, base, (command, params), after, kept) in cases {
+        let mut s = session();
+        let t = text(&mut s, before);
+        sel(&mut s, &[t]);
+        let start = before.find(base).unwrap();
+        s.execute("type.ruby", &json!({"text": "r", "start": start, "end": start + base.len()})).unwrap();
+        assert_eq!(ruby_on(&s, t), on(base), "{before}");
+        s.execute(command, &params).unwrap();
+        assert_eq!(plain(&s, t), after, "{command} {params}");
+        assert_eq!(ruby_on(&s, t), on(kept), "{command} {params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((plain(&s, t).as_str(), ruby_on(&s, t)), (before, on(base)), "{command} {params}");
+    }
+}
+
 /// Expert Fractions leaves a fraction next to a digit of another script as it is.
 #[test]
 fn expert_fractions_skip_fractions_next_to_digits_of_any_script() {

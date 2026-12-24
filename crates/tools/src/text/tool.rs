@@ -444,15 +444,10 @@ impl Tool for TypeTool {
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.after_typed_list(cx);
         self.after_outside_command(cx);
-        let Some(id) = self.editing else { return vec![] };
-        let mut cur = Some(id).filter(|i| cx.doc.node(*i).is_some());
-        while let Some(c) = cur {
-            if cx.selection.contains(c) {
-                return vec![];
-            }
-            cur = cx.doc.parent_of(c);
+        match self.editing {
+            Some(id) if !Self::is_selected(cx, id) => self.finish(cx),
+            _ => vec![],
         }
-        self.finish(cx)
     }
     /// After `text.create` / `text.createInPath` the engine selects the new object; edit it. After
     /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. After
@@ -468,6 +463,8 @@ impl Tool for TypeTool {
             self.after_relayout(cx, false);
         } else if what == super::PASTE {
             self.pasted(cx);
+        } else if what == super::PASTE_FOLLOWED {
+            self.paste_followed(cx);
         } else if what.starts_with("batch.") {
             self.batch_notice(what);
         } else if what == "text.editNew"

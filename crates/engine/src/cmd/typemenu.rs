@@ -205,12 +205,20 @@ fn ids_json(ids: &[NodeId]) -> Value {
 /// the frame before it in a threaded story goes on with that frame's state, so the frames of a story
 /// in thread order read as one text (#8521). `before`, the text read ahead of the first object, sets
 /// the state it starts with and is not rewritten. When no run changes, the document and its undo
-/// history stay as they are.
-fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &str, f: impl Fn(&str, usize, &mut S) -> String) -> Result<usize> {
+/// history stay as they are. `f` lists each character whose length it changes, in text order, as the
+/// byte offset where the character ended in the text object and the bytes it grew by, and the ruby of
+/// the object moves with those characters.
+fn edit_runs<S: Default>(
+    s: &mut Session,
+    label: &str,
+    ids: &[NodeId],
+    before: &str,
+    f: impl Fn(&str, usize, &mut S, &mut Vec<(usize, isize)>) -> String,
+) -> Result<usize> {
     super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
         let mut st = S::default();
-        f(before, 0, &mut st);
+        f(before, 0, &mut st, &mut vec![]);
         // Rewriting runs leaves the threads and the kinds of type as they are. The first object
         // follows none, so only the stories of the others are looked up.
         let links = match ids {
@@ -227,6 +235,7 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let mut any = false;
             let mut at = 0;
+            let mut resized = vec![];
             for r in t.runs.iter_mut() {
                 let start = at;
                 at += r.text.len();
@@ -234,7 +243,7 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
                 if r.inline.is_some() {
                     continue;
                 }
-                let n = f(&r.text, start, &mut st);
+                let n = f(&r.text, start, &mut st, &mut resized);
                 if n != r.text {
                     r.text = n;
                     any = true;
@@ -242,6 +251,22 @@ fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], before: &
             }
             if any {
                 changed += 1;
+                if !resized.is_empty() && !t.ruby.is_empty() {
+                    // The bytes the text grew by up to and with each of the characters.
+                    let mut total = 0;
+                    resized.iter_mut().for_each(|(_, by)| {
+                        total += *by;
+                        *by = total;
+                    });
+                    let moved = |v: usize| {
+                        let k = resized.partition_point(|&(end, _)| end <= v);
+                        k.checked_sub(1).and_then(|k| resized.get(k)).map_or(v, |&(_, by)| v.saturating_add_signed(by))
+                    };
+                    for span in &mut t.ruby {
+                        (span.start, span.end) = (moved(span.start), moved(span.end));
+                    }
+                    t.normalize_ruby();
+                }
                 refresh_bounds(t);
             }
         }
@@ -305,7 +330,7 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     // The first call reads `before`, which only sets the state.
     let seeding = std::cell::Cell::new(true);
     let grown = std::cell::Cell::new(0isize);
-    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st| {
+    edit_runs::<CaseState>(s, "Change Case", &ids, &before, |text, start, st, resized| {
         let seed = seeding.replace(false);
         if !st.started {
             st.started = true;
@@ -318,7 +343,11 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
                 if changes {
                     let was = out.len();
                     out.extend(cased);
-                    grown.set(grown.get() + (out.len() - was) as isize - c.len_utf8() as isize);
+                    let by = (out.len() - was) as isize - c.len_utf8() as isize;
+                    if by != 0 {
+                        grown.set(grown.get() + by);
+                        resized.push((start + i + c.len_utf8(), by));
+                    }
                 } else {
                     out.push(c);
                 }

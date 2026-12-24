@@ -795,6 +795,29 @@ fn text_selected_in_a_document_in_the_back_is_not_given_to_the_tool() {
     assert_eq!(in_tool(&s), (json!(id.0), json!(4), json!(7)));
 }
 
+/// A step that an `action.batch` plays on the data sets ends the text selection when it selects the
+/// text frame, which is the only selected object already, and a step that selects nothing keeps it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_step_of_a_data_set_batch_that_selects_the_text_frame_ends_the_text_selection() {
+    let (mut s, id) = doc_with("one two three");
+    s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+    let select = format!("{{command: 'select.set', params: {{ids: [{}]}}}}", id.0);
+    let list = "{command: 'select.savedList', params: {}}";
+    for (step, left) in [(select.as_str(), 0), (list, 1)] {
+        s.select_tool("selection", ViewInfo::default()).unwrap();
+        let out = log(
+            &mut s,
+            &format!(
+                "{FRAME} t.words[1].select();\
+                 var r = vc.run('action.batch', {{source: 'datasets', commands: [{step}]}});\
+                 vc.log([r.failed, d.selection.length > 0, t.textSelection.length]);"
+            ),
+        );
+        assert_eq!(out, [json!([0, true, left])], "{step}");
+    }
+}
+
 /// Selecting text and reading the text selection of a long frame count the frame's text toward the
 /// data a run passes, and the same calls on a short one do not reach the limit.
 #[test]
