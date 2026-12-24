@@ -15273,8 +15273,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   that, then the topmost again. Cmd held to borrow the selection tool from another tool clicks as usual.
 - `arrowKeysNudgeAfterLayersClick` (Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers
   Panel, off by default; the desktop and web apps): on, a click on a row of the Layers panel leaves the arrow keys with
-  the canvas, where they nudge the selected art. Off, they stay with the canvas only after a click that selects art, and
-  after other clicks on a row they move the highlight through the rows. See The Layers panel › Keys after a click.
+  the canvas, where they nudge the selected art. Off, they stay with the canvas after a click that selects art, and
+  after other clicks on a row they move the highlight through the rows. On or off, when the click before in the panel left
+  them with the canvas, a click on the square or circle of a row with no art to select, or a Shift-click whose range holds
+  only such rows, leaves them there too. See The Layers panel › Keys after a click.
 - `doubleClickToIsolate` (on by default): a `doubleclick` with the Selection tool isolates a group, a compound path or a
   single path, image, mesh or placed file (not type, blends, envelopes, repeats or symbol instances); off, it no longer does.
 - `ungroupKeepsClippingMasks` (General › Ungroup Keeps Clipping Masks, off by default): the default of the
