@@ -157,6 +157,9 @@ const INHERITED: usize = 5;
 /// How many of those are paints.
 const PAINTS: usize = 2;
 
+/// The properties an element takes only by `inherit`, and only from the element it is in.
+const TAKEN: [usize; 3] = [CLIP, MASK, FILTER];
+
 /// Most times [`Reader::marker_depths`] looks at each link of a circle of markers, on average, while it
 /// follows the ways through it, whose number can double with each marker.
 const LINK_LOOKS: usize = 256;
@@ -435,6 +438,9 @@ struct Step<'a, 'i> {
     place: Place,
     /// What gives each inherited property around it.
     around: [Giver<'a, 'i>; INHERITED],
+    /// What gives it each of [`TAKEN`] for `inherit`, where it gives that ([`Reader::givers`]). In a
+    /// copy that is the `<use>`, and not what is around the element in the SVG.
+    taken: [Option<usize>; TAKEN.len()],
     /// Whether it is part of a copy a `<use>` makes.
     copied: bool,
 }
@@ -450,6 +456,10 @@ struct Reader<'a, 'i, 'm> {
     /// The ids more than one element has.
     repeated: HashSet<&'a str>,
     own: HashMap<roxmltree::NodeId, [Own<'a>; PROPS.len()]>,
+    /// The elements that give a value for `inherit`, each with the next one, by index, when it gives
+    /// `inherit` too: then the value may be from either.
+    givers: Vec<(XNode<'a, 'i>, Option<usize>)>,
+    giver_at: HashMap<(roxmltree::NodeId, Option<usize>), usize>,
     /// The elements whose `filter` usvg drops: a `feImage` of that filter shows them.
     unfiltered: HashSet<roxmltree::NodeId>,
     parts: Vec<Part<'a, 'i>>,
@@ -591,6 +601,8 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
         ids,
         repeated,
         own: HashMap::new(),
+        givers: vec![],
+        giver_at: HashMap::new(),
         unfiltered: HashSet::new(),
         parts: vec![],
         heights: vec![],
@@ -906,9 +918,9 @@ fn urls(prop: usize, value: &str) -> Vec<&str> {
 }
 
 impl<'a, 'i> Reader<'a, 'i, '_> {
-    /// The values `n` gives [`PROPS`] itself. An element usvg makes nothing of, around one that a
-    /// `<use>` shows, gives none: usvg never takes a value from it, and `budget` counted no tests of
-    /// the style sheets' rules against it, so none are made here.
+    /// The values `n` gives [`PROPS`] itself. An element usvg makes nothing of, as those in
+    /// `<metadata>` around one that a `<use>` shows, gives none: usvg never takes a value from it, and
+    /// `budget` counted no tests of the style sheets' rules against it, so none are made here.
     fn own(&mut self, n: XNode<'a, 'i>) -> [Own<'a>; PROPS.len()] {
         if let Some(own) = self.own.get(&n.id()) {
             return *own;
@@ -1011,29 +1023,61 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// The bytes of the `filter` that `n` may have as its own: with `inherit`, usvg copies the value
     /// around it.
     fn filter_bytes(&mut self, n: XNode<'a, 'i>) -> u64 {
-        let (mut bytes, mut next) = (0, Some(n));
-        while let Some(e) = next {
-            let own = self.own(e)[FILTER];
-            bytes += own.value.map_or(0, |v| v.len() as u64);
-            next = e.parent_element().filter(|_| own.inherits);
+        let taken = self.taken_there(n, FILTER);
+        let values = self.with_givers(n, taken).into_iter().filter_map(|e| self.own(e)[FILTER].value);
+        values.map(|v| v.len() as u64).sum()
+    }
+
+    /// What gives the elements in `n` the property at index `prop` for `inherit`, by index into
+    /// [`Reader::givers`]: `n`, and `taken`, what gives it to `n`, when `n` gives `inherit`.
+    fn given_by(&mut self, n: XNode<'a, 'i>, prop: usize, taken: Option<usize>) -> Option<usize> {
+        let own = self.own(n)[prop];
+        let taken = taken.filter(|_| own.inherits);
+        if own.value.is_none() {
+            return taken;
         }
-        bytes
+        let new = self.givers.len();
+        let at = *self.giver_at.entry((n.id(), taken)).or_insert(new);
+        if at == new {
+            self.givers.push((n, taken));
+        }
+        Some(at)
+    }
+
+    /// What gives `n`, where it stands in the SVG, the property at index `prop` for `inherit`: `None`
+    /// when it doesn't give that.
+    fn taken_there(&mut self, n: XNode<'a, 'i>, prop: usize) -> Option<usize> {
+        let (mut way, mut next) = (vec![], Some(n));
+        while let Some(e) = next {
+            next = if self.own(e)[prop].inherits { e.parent_element() } else { None };
+            way.extend(next);
+        }
+        way.into_iter().rev().fold(None, |taken, e| self.given_by(e, prop, taken))
+    }
+
+    /// `n` and the elements that give it a value for `inherit`, the first of them `taken`.
+    fn with_givers(&self, n: XNode<'a, 'i>, taken: Option<usize>) -> Vec<XNode<'a, 'i>> {
+        let (mut all, mut next) = (vec![n], taken);
+        while let Some((e, after)) = next.and_then(|at| self.givers.get(at)).copied() {
+            all.push(e);
+            next = after;
+        }
+        all
     }
 
     /// How many functions the values of `filter` have that `n` may have as its own, and how many of
-    /// them aren't links: with `inherit`, usvg copies the value around it. Each value is read once.
-    fn functions(&mut self, n: XNode<'a, 'i>) -> (u64, u64) {
-        let (mut all, mut next) = ((0, 0), Some(n));
-        while let Some(e) = next {
-            let own = self.own(e)[FILTER];
-            if let Some(value) = own.value {
+    /// them aren't links: with `inherit`, usvg copies the value of what is around it, which `taken`
+    /// gives. Each value is read once.
+    fn functions(&mut self, n: XNode<'a, 'i>, taken: Option<usize>) -> (u64, u64) {
+        let mut all = (0u64, 0u64);
+        for e in self.with_givers(n, taken) {
+            if let Some(value) = self.own(e)[FILTER].value {
                 let (functions, unlinked) = *self.functions.entry(e.id()).or_insert_with(|| {
                     let functions = value.matches('(').count() as u64;
                     (functions, functions - value.matches("url(").count() as u64)
                 });
-                all = (all.0 + functions, all.1 + unlinked);
+                all = (all.0.saturating_add(functions), all.1.saturating_add(unlinked));
             }
-            next = e.parent_element().filter(|_| own.inherits);
         }
         all
     }
@@ -1103,14 +1147,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// Links part `from`, `times` times, to what the own `clip-path`, `mask` or `filter` of `n`, or
-    /// of a copy of it when `copied`, names. `inherit` takes the parent's.
-    fn link_own(&mut self, from: usize, n: XNode<'a, 'i>, prop: usize, copied: bool, times: Times) {
-        let mut next = Some(n);
-        while let Some(e) = next {
+    /// of a copy of it when `copied`, names. `inherit` takes what `taken` gives.
+    fn link_own(&mut self, from: usize, n: XNode<'a, 'i>, prop: usize, taken: Option<usize>, copied: bool, times: Times) {
+        for e in self.with_givers(n, taken) {
             let own = self.own(e)[prop];
             let certain = e == n && !own.inherits;
             self.link(from, prop, e, certain, certain && !copied, times);
-            next = e.parent_element().filter(|_| own.inherits);
         }
     }
 
@@ -1138,10 +1180,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         let mut more = More::default();
         let clip = !part.shown && svg_name(part.node) == Some("clipPath");
-        let first = |node| (Step { node, place: Place::Child, around: [None; INHERITED], copied: false }, 1);
         let mut height = 1;
         // A shown element is read below.
-        let mut size = if part.shown { Size::default() } else { self.size(part.node) };
+        let mut size = if part.shown { Size::default() } else { self.size_there(part.node) };
         let mut images = HashMap::new();
         if !part.shown && matches!(svg_name(part.node), Some("pattern" | "filter")) {
             // usvg looks along the `href`s for each attribute that isn't given: of a filter each time, and
@@ -1152,14 +1193,18 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         if !part.shown && svg_name(part.node) == Some("filter") {
             // What usvg makes of an element in a filter is small, but for its long values.
             let inside = part.node.descendants().skip(1).filter(is_part);
-            let all = inside.fold(Size::default(), |sum, n| sum.add(self.size(n), 1));
+            let all = inside.fold(Size::default(), |sum, n| sum.add(self.size_there(n), 1));
             size.made = size.made.saturating_add(all.made - all.read + all.read / FILTER_ELEMENTS);
             size.read = size.read.saturating_add(all.read);
             images.extend(part.node.children().filter(|n| svg_name(*n) == Some("feImage")).map(|n| (n, 1)));
         }
         // The elements at one depth, each with how many times the part shows it there, then those
         // inside them: each is read once, after all that lead to it.
-        let mut level: HashMap<Step, u64> = self.contents(at, part).into_iter().map(first).collect();
+        let mut level: HashMap<Step, u64> = HashMap::new();
+        for node in self.contents(at, part) {
+            let taken = TAKEN.map(|prop| self.taken_there(node, prop));
+            level.insert(Step { node, place: Place::Child, around: [None; INHERITED], taken, copied: false }, 1);
+        }
         // The inherited properties some shape, text or `<use>` takes, by index, with what gives each,
         // how many times, and the level of the deepest one that takes it.
         let mut taken: HashMap<(usize, Giver), Times> = HashMap::new();
@@ -1175,9 +1220,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 // May what is around a `<use>` reach the element, and does it stand in what a `<use>` or
                 // a shape with markers shows?
                 let shown = at != 0 || step.copied;
-                let own = self.size(step.node);
+                let [.., filter] = step.taken;
+                let own = self.size(step.node, filter);
                 size = size.add(own, times);
-                self.add_more(&mut more, step.node, times);
+                self.add_more(&mut more, step.node, filter, times);
                 if at == 0 {
                     let made = if step.copied { (own.made - 1).saturating_mul(SHARES) } else { shares_of(self.shared(step.node, false)) };
                     more.size = more.size.add(Size { made, read: 0 }, times);
@@ -1289,11 +1335,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             }
             way.push(e.id());
             let own = self.own(e)[prop];
-            if !self.named(e, prop).is_empty() {
+            // What it takes for `inherit` in a copy isn't around it here, so it may be a marker.
+            if (own.value.is_some() && own.inherits) || !self.named(e, prop).is_empty() {
                 marked = true;
                 break;
             }
-            next = e.parent_element().filter(|_| own.value.is_none() || own.inherits);
+            next = e.parent_element().filter(|_| own.value.is_none());
         }
         self.marked.extend(way.into_iter().map(|e| ((e, prop), marked)));
         marked
@@ -1337,8 +1384,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             || (of_box && !self.even_boxes && self.linked_attribute(node, "gradientUnits") == Some("userSpaceOnUse"))
     }
 
-    /// Adds to `more` what usvg does with element `n`, shown `times` times, besides making it.
-    fn add_more(&mut self, more: &mut More, n: XNode<'a, 'i>, times: u64) {
+    /// Adds to `more` what usvg does with element `n`, shown `times` times, besides making it; `taken`
+    /// as in [`Reader::functions`].
+    fn add_more(&mut self, more: &mut More, n: XNode<'a, 'i>, taken: Option<usize>, times: u64) {
         let mut size = Size::default();
         match svg_name(n) {
             // One clips what it holds, and so does the symbol a `<use>` shows.
@@ -1348,7 +1396,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             // It makes the path of the shape it follows once more.
             Some("textPath") => {
                 if let Some(shape) = self.shown_by(n).filter(|n| svg_name(*n).is_some_and(is_shape)) {
-                    let data = Size { made: elements_of(self.data(shape)) - 1, read: 0 };
+                    let taken = self.taken_there(shape, FILTER);
+                    let data = Size { made: elements_of(self.data(shape, taken)) - 1, read: 0 };
                     size = self.curves(shape).size.add(data, SHARES);
                 }
             }
@@ -1357,7 +1406,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         more.size.made = more.size.made.saturating_add(size.made.saturating_mul(times));
         more.converting = more.converting.saturating_add(size.read.saturating_mul(times));
-        more.filters = more.filters.saturating_add(times.saturating_mul(self.functions(n).1));
+        more.filters = more.filters.saturating_add(times.saturating_mul(self.functions(n, taken).1));
     }
 
     /// The longest values `n` may take, also those that may reach it in a copy when it is `shown` by one
@@ -1367,21 +1416,27 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         if shown { longer(self.longest, at) } else { at }
     }
 
-    /// The size of `n` alone: it counts as more than one element made when the values copied into it
-    /// take more than [`ELEMENT_BYTES`].
-    fn size(&mut self, n: XNode<'a, 'i>) -> Size {
-        Size { made: elements_of(self.data(n).saturating_add(self.shared(n, true))), read: 1 }
+    /// [`Reader::size`] of `n` where it stands in the SVG.
+    fn size_there(&mut self, n: XNode<'a, 'i>) -> Size {
+        let taken = self.taken_there(n, FILTER);
+        self.size(n, taken)
     }
 
-    /// The bytes of its own values and text usvg copies into `n`.
-    fn data(&mut self, n: XNode<'a, 'i>) -> u64 {
+    /// The size of `n` alone: it counts as more than one element made when the values copied into it
+    /// take more than [`ELEMENT_BYTES`]. `taken` as in [`Reader::functions`].
+    fn size(&mut self, n: XNode<'a, 'i>, taken: Option<usize>) -> Size {
+        Size { made: elements_of(self.data(n, taken).saturating_add(self.shared(n, true))), read: 1 }
+    }
+
+    /// The bytes of its own values and text usvg copies into `n`; `taken` as in [`Reader::functions`].
+    fn data(&mut self, n: XNode<'a, 'i>, taken: Option<usize>) -> u64 {
         let Some(name) = svg_name(n) else { return 0 };
         let mut bytes: usize = n.attributes().filter(|a| DATA.contains(&a.name())).map(|a| a.value().len()).sum();
         if is_text(name) {
             bytes += n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).map(str::len).sum::<usize>();
         }
         // The functions in its `filter`, which `inherit` takes from its parent.
-        (bytes + self.functions(n).0 as usize * FUNCTION_BYTES) as u64
+        (bytes + self.functions(n, taken).0 as usize * FUNCTION_BYTES) as u64
     }
 
     /// The bytes of the long dashes and fonts usvg copies into `n`, `shown` as in
@@ -1471,8 +1526,11 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         self.note_given(node);
         match svg_name(node) {
-            Some("clipPath") => self.link_own(at, node, CLIP, false, Times::used(1, 1)),
-            Some("mask") => self.link_own(at, node, MASK, false, Times::used(1, 1)),
+            Some(name @ ("clipPath" | "mask")) => {
+                let prop = if name == "mask" { MASK } else { CLIP };
+                let taken = self.taken_there(node, prop);
+                self.link_own(at, node, prop, taken, false, Times::used(1, 1));
+            }
             Some(name @ ("pattern" | "filter")) => {
                 let Some(holder) = self.holder(node) else { return vec![] };
                 if holder != node {
@@ -1523,7 +1581,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// their level, to what that element uses, and adds the elements inside it to `next`. Gives the
     /// inherited properties it takes, by index, with what gives each.
     fn element(&mut self, at: usize, step: Step<'a, 'i>, clip: bool, times: Times, next: &mut Vec<Step<'a, 'i>>) -> Vec<(usize, Giver<'a, 'i>)> {
-        let Step { node: n, place, mut around, copied } = step;
+        let Step { node: n, place, mut around, taken, copied } = step;
         // Before the values, which are found by matching the style sheets' rules.
         let Some(name) = svg_name(n) else { return vec![] };
         let own = self.own(n);
@@ -1542,15 +1600,16 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             "a" | "g" | "svg" | "switch" | "symbol" => (n.children().filter(is_part).map(|c| (c, Place::Child)).collect(), copied),
             _ => (vec![], copied),
         };
+        let [clip_path, mask, filter] = taken;
         if place != Place::Text {
-            self.link_own(at, n, CLIP, copied, times);
+            self.link_own(at, n, CLIP, clip_path, copied, times);
         }
         if place != Place::Text && !clip {
-            self.link_own(at, n, MASK, copied, times);
+            self.link_own(at, n, MASK, mask, copied, times);
             // What inherits a `filter` usvg drops keeps it.
             let kept = |r: &mut Self| inside.iter().any(|(c, _)| svg_name(*c).is_some() && r.own(*c)[FILTER].inherits);
             if copied || !self.unfiltered.contains(&n.id()) || (name == "use" && inside.is_empty()) || kept(self) {
-                self.link_own(at, n, FILTER, copied, times);
+                self.link_own(at, n, FILTER, filter, copied, times);
             }
         }
         for (prop, (own, giver)) in own.iter().zip(&mut around).enumerate().filter(|(_, (own, _))| !clip && own.value.is_some()) {
@@ -1563,7 +1622,14 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // The line under, over or through a span has the paints of the element that asks for it, which
         // may be a hidden span around it. Whether a span inside is drawn without that line isn't read.
         let lined = !inside.is_empty() && (own[DECORATION].inherits || own[DECORATION].value.is_some_and(|v| lines(v) > 0));
-        next.extend(inside.into_iter().map(|(node, place)| Step { node, place, around, copied: copy }));
+        for (node, place) in inside {
+            let own = self.own(node);
+            let mut inside = taken;
+            for (taken, prop) in inside.iter_mut().zip(TAKEN) {
+                *taken = if own[prop].inherits { self.given_by(n, prop, *taken) } else { None };
+            }
+            next.push(Step { node, place, around, taken: inside, copied: copy });
+        }
         let uses = if clip {
             0
         } else if is_shape(name) {
@@ -3042,19 +3108,61 @@ mod tests {
         }
     }
 
-    /// The style sheets' rules aren't matched against the elements around one a `<use>` shows when
-    /// usvg reads none of them, so `inherit` takes nothing from there.
+    /// `inherit` on what a `<use>` shows takes the value of the `<use>`, and nothing from the elements
+    /// around it in the SVG, read or not.
     #[test]
-    fn elements_usvg_does_not_read_give_no_values() {
-        let compared = |around: &str, class: &str| {
+    fn what_a_use_shows_takes_values_from_the_use() {
+        let compared = |around: &str, holder: &str, shows: &str| {
             let sheet = format!("<style>.f{{filter:{}}}</style>", "blur(1) ".repeat(4000));
             let shown = "<rect id='r' width='2' height='2' filter='inherit'/>";
-            let body = format!("{sheet}<{around}><g class='{class}'><g filter='inherit'>{shown}</g></g></{around}><use href='#r'/>");
-            measured(&body).unwrap().listed.compared()
+            let holder = format!("<g class='{holder}'><g filter='inherit'>{shown}</g></g>");
+            measured(&format!("{sheet}<{around}>{holder}</{around}><use href='#r' class='{shows}'/>")).unwrap().listed.compared()
         };
-        assert_eq!(compared("defs", "f"), 4000 * 4000 / 4096);
-        assert_eq!(compared("metadata", "f"), 0);
-        assert_eq!(compared("defs", "none"), 0);
+        for around in ["defs", "metadata"] {
+            assert_eq!(compared(around, "f", ""), 0, "{around}");
+            // The filters of the `<use>`, and those of the rectangle.
+            assert_eq!(compared(around, "", "f"), 8000 * 8000 / 4096, "{around}");
+        }
+        // Masks, each with a group and a rectangle in it that both use the next one.
+        for (name, prop) in [("mask", "mask"), ("filter", "filter")] {
+            let chain = |inner: &dyn Fn(&str) -> String| {
+                let of = |i: usize| inner(&if i < 5 { format!("{prop}='url(#r{})'", i + 1) } else { String::new() });
+                let resource = |i: usize| match name {
+                    "mask" => format!("<mask id='r{i}'>{}</mask>", of(i)),
+                    _ => format!("<filter id='r{i}'><feImage href='#x{i}'/></filter><g id='x{i}'>{}</g>", of(i)),
+                };
+                let resources: String = (1..=5).map(resource).collect();
+                let shown = format!(
+                    "<defs><g id='s'><rect width='2' height='2' {prop}='inherit'/></g><rect id='q' width='2' height='2' {prop}='inherit'/></defs>"
+                );
+                counted(&format!("{shown}<defs>{resources}</defs><rect width='2' height='2' {prop}='url(#r1)'/>"))
+            };
+            let written = chain(&|link| format!("<g {link}><rect width='2' height='2' {link}/></g>"));
+            assert_eq!(chain(&|link| format!("<use href='#q' {link}/>")), written, "{name}");
+            // The group a `<use>` shows doesn't take the value, so what is in it gets none.
+            assert!(chain(&|link| format!("<use href='#s' {link}/>")).0 < written.0, "{name}");
+        }
+    }
+
+    /// The searches for resources that use themselves find what a `<use>` gives for `inherit` too.
+    #[test]
+    fn searches_follow_values_taken_from_a_use() {
+        let rects = |n: usize| "<rect width='2' height='2'/>".repeat(n);
+        for (name, prop) in [("pattern", "fill"), ("clipPath", "clip-path"), ("mask", "mask"), ("filter", "filter")] {
+            let given = |shown: &str| {
+                let resources = format!("<{name} id='a'><use href='#r' {prop}='url(#b)'/></{name}><{name} id='b'>{}</{name}>", rects(1600));
+                searched(&format!("<defs><rect id='r' width='2' height='2' {shown}/></defs>{resources}"))
+            };
+            // The 1,601 elements of b, once more for the rectangle.
+            assert_eq!(given(&format!("{prop}='inherit'")) - given(""), 1601 / 16, "{name}");
+        }
+    }
+
+    /// usvg skips a `<style>` a `<use>` links to, with all it holds.
+    #[test]
+    fn a_style_a_use_links_to_shows_nothing() {
+        let body = |inside: &str| format!("<style id='s'>{inside}</style><mask id='m'/><use href='#s'/>");
+        assert_eq!(searched(&body(&"<g/>".repeat(1600))), searched(&body("")));
     }
 
     #[test]
@@ -3197,7 +3305,10 @@ mod tests {
                 counted(&format!("{pattern}{inner}<use href='#x' {prop}='url(#a)'/>"))
             };
             let (converted, walked) = passed("red");
-            assert_eq!(passed(&format!("context-{prop}")), (converted + 5 * 101, walked + 5 * 101), "{prop}");
+            // Each shape takes the pattern as its fill. The one lent as the fill also comes back as the
+            // stroke, which the shapes take from the `<use>` around them.
+            let copies = if prop == "fill" { 2 * 5 } else { 5 };
+            assert_eq!(passed(&format!("context-{prop}")), (converted + copies * 101, walked + copies * 101), "{prop}");
         }
         // One of the bounds of the shape is copied twice, each time with the patterns of that kind in
         // it: 5 elements, and 4 times 11.

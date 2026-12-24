@@ -1698,7 +1698,9 @@ mod tests {
                 svg = doc(&format!(r#"<image href="{}" width="1" height="1"/>"#, data("image/svg+xml", svg.as_bytes())));
             }
             let files = Files::default();
-            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            // The images inside one are read with the same options.
+            let opts = usvg::Options { image_href_resolver: files.resolver(1), ..usvg::Options::default() };
+            let kind = (opts.image_href_resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &opts);
             assert!(matches!(kind, Some(ImageKind::SVG(_))));
             assert_eq!(files.svg_images.load(Ordering::Relaxed), around);
             files.spent().walked
