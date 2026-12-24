@@ -138,6 +138,8 @@ impl Renderer {
             fx_geom: PtrMap::default(),
             fx_stages: PtrMap::default(),
             fx_placement: None,
+            fx_placed: None,
+            fx_reach: PtrMap::default(),
             fx_place: 0,
             stamp: 0,
             alpha: 1.0,
@@ -710,6 +712,9 @@ impl Renderer {
         }
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| g - e.3 <= 3);
+        }
+        if self.fx_reach.len() > 256 {
+            self.fx_reach.retain(|_, e| g - e.stamp <= 3);
         }
         if self.bilevel.len() > 1024 {
             self.bilevel.retain(|_, e| g - e.1 <= 3);

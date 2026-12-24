@@ -830,6 +830,116 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     assert_eq!((pixel(&r, 85, 85)[3], pixel(&r, 95, 95)[3]), (255, 0));
 }
 
+/// The copies that a Transform effect makes of a placed image and the shadow around it share one
+/// Rasterize image, and one more in the color of a shadow's silhouette at most.
+#[test]
+fn copies_of_a_placed_image_and_its_shadow_share_the_image() {
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 0, "color": "#0000ff"}));
+    let fx = [
+        ("rasterize", hard(json!({"background": "white"}))),
+        ("distort.transform", json!({"moveH": 5})),
+        shadow(),
+        ("distort.transform", json!({"moveV": 4, "copies": 10})),
+        shadow(),
+    ];
+    let d = doc(triangle(), &fx, 72.0);
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    let before = drawn();
+    let r = draw(&d, 1.0, 100);
+    let images = drawn() - before;
+    assert!((1..=4).contains(&images), "{images}");
+    // The lowest of the 11 images over 15..35 pt, and its shadow.
+    assert_eq!((pixel(&r, 32, 69), pixel(&r, 32, 71)), ([255; 4], [0, 0, 255, 255]));
+}
+
+/// What the raster effects paint around is measured once for all the frames in which the object
+/// stays the same.
+#[test]
+fn what_effects_paint_around_placed_images_is_measured_once() {
+    for (id, params) in [("stylize.dropShadow", json!({"blur": 1})), ("stylize.feather", json!({"radius": 2}))] {
+        let fx = [("rasterize", hard(json!({"background": "white"}))), ("distort.transform", json!({"moveH": 5, "copies": 3})), (id, params)];
+        let d = doc(triangle(), &fx, 72.0);
+        let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = crate::fx::PLACED_MEASURES.get();
+        let first = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let again = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(first.pixels == again.pixels, "{id}");
+        renderer.render(&d, 100, 100, Affine::translate((3.0, 0.0)), &opts);
+        assert_eq!(crate::fx::PLACED_MEASURES.get() - before, 1, "{id}");
+    }
+}
+
+/// A symbol that the brush of a placed image shows grows, and the raster effects after the
+/// Transform effect are painted around the larger art in the next frame.
+#[test]
+fn a_symbol_edited_in_brush_art_is_measured_again_around_the_placed_image() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let square = |d: &mut Document, half: f64| {
+        let art = shapes::rectangle(craft_geom::Rect::new(-half, -half, half, half));
+        std::sync::Arc::new(Node::path(d.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 72.0;
+    let small = square(&mut d, 2.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: small });
+    let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind }]);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let mut n = Node::path(d.alloc_id(), shapes::line((30.0, 50.0).into(), (50.0, 50.0).into()), ap);
+    let fx = [
+        ("rasterize", hard(json!({"background": "transparent"}))),
+        ("distort.transform", json!({"moveH": 10})),
+        ("blur.gaussian", json!({"radius": 1})),
+    ];
+    n.appearance.effects = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    d.symbols[0].art = square(&mut d, 35.0);
+    let before = crate::fx::PLACED_MEASURES.get();
+    let warm = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(crate::fx::PLACED_MEASURES.get() - before, 1);
+    // The line's brush art reaches 24 pt from it at most without the symbol.
+    assert!(pixel(&warm, 40, 20)[3] > 200);
+    let fresh = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(warm.pixels == fresh.pixels);
+}
+
+/// Raster effects around a placed image take in brush art wider than the stroke, as they do around
+/// the same line without the Transform effect.
+#[test]
+fn effects_around_a_placed_image_take_in_brush_art_wider_than_the_stroke() {
+    let line = |x: f64, fx: &[(&str, Value)]| {
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 72.0;
+        // The brush paints about 13 pt from the center line of a 4 pt stroke.
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        ap.stroke_mut().unwrap().brush = Some("10 pt. Oval".into());
+        let mut n = Node::path(d.alloc_id(), shapes::line((x, 50.0).into(), (x + 60.0, 50.0).into()), ap);
+        n.appearance.effects = fx.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        draw(&d, 4.0, 400)
+    };
+    let raster = || ("rasterize", hard(json!({"background": "transparent"})));
+    let shadow = json!({"mode": "normal", "opacity": 100, "x": 0, "y": 10, "blur": 0, "color": "#0000ff"});
+    for around in [("blur.gaussian", json!({"radius": 1})), ("stylize.dropShadow", shadow)] {
+        let r = line(10.0, &[raster(), ("distort.transform", json!({"moveH": 20})), around.clone()]);
+        let w = line(30.0, &[raster(), around.clone()]);
+        assert_eq!(r.pixels.len(), w.pixels.len());
+        assert!(pixel(&w, 240, 220)[3] > 100, "{around:?}");
+        assert_eq!(r.pixels.iter().zip(&w.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0, "{around:?}");
+    }
+}
+
 /// The canvas draws a list of nine Rasterize effects, each followed by a Transform effect, which
 /// nests eight placed images in the last one, and a longer list, where the last Transform effect puts
 /// the path. Use Preview Bounds measures it there.

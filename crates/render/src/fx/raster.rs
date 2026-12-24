@@ -312,6 +312,11 @@ impl BandPixels {
         pixels == 0 || pixels <= self.left()
     }
 
+    /// Whether these are no charges.
+    pub(super) fn is_empty(&self) -> bool {
+        self.own == 0 && self.shared.is_empty()
+    }
+
     /// Whether this pass can reuse every shared draw in `charge` free.
     pub(crate) fn holds(&self, charge: &Self) -> bool {
         charge.shared.keys().all(|draw| self.shared.contains_key(draw))
