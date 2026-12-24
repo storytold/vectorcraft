@@ -2107,14 +2107,15 @@ impl Session {
             // step. The refusal fails the preview as any other error does.
             (None, Some(cmd::bad(cmd, "`prefs.import` runs on its own, not as a preview")))
         } else if let Some((c, p)) = cmd::distortcmds::perspective_rewrite(self, cmd, params) {
-            (Some((c, p, false)), None)
+            (Some((c, p, false, None)), None)
         } else {
             match cmd::bounds_rewrite(self, cmd, params) {
                 Ok(rw) => (rw, None),
                 Err(error) => (None, Some(error)),
             }
         };
-        let (cmd, params, warn_on_snap) = rw.as_ref().map_or((cmd, params, stored_snap_warning), |(c, p, warn)| (c.as_str(), p, *warn));
+        let (cmd, params, warn_on_snap, flat_warning) =
+            rw.as_ref().map_or((cmd, params, stored_snap_warning, None), |(c, p, warn, flat)| (c.as_str(), p, *warn, *flat));
         // A selected object's converted appearance must not replace the current paints while
         // this tentative color-mode preview is still cancellable.
         let color_mode_paint = matches!(cmd, "file.documentColorMode" | "object.convertDocumentColorMode").then(|| self.paint.clone());
@@ -2127,6 +2128,10 @@ impl Session {
         } else {
             self.execute(cmd, params)
         };
+        let r = r.map(|mut reply| {
+            cmd::add_flat_warning(&mut reply, flat_warning);
+            reply
+        });
         self.previewing = outer;
         // A step inside a batch that changed only the defaults counts as well.
         let ran_defaults_only = !rewrite_failed && self.defaults_only_ran.is_some();
