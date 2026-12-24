@@ -703,8 +703,8 @@ struct Reader<'a> {
     defs_only: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
-    /// The text objects whose style has dashes aligned to corners, no more than there were checks
-    /// left for ([`super::envelope::WarpedType::settle_dashed`]).
+    /// The text objects whose style has dashes aligned to corners or an Art brush, no more than there
+    /// were checks left for ([`super::envelope::WarpedType::settle_dashed`]).
     dashed_type: Vec<super::envelope::DashedLook>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).

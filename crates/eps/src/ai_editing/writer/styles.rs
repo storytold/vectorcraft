@@ -1140,11 +1140,12 @@ impl Writer<'_> {
         false
     }
 
-    /// Does the reader give type `n` an art style of its appearance without weighing it against the
-    /// drawn look: without a Warp or dashes aligned to corners and path ends (such type may come in as
-    /// its drawn look), or a brush on a stroke that paints, unless it is a Calligraphic brush written
-    /// live ([`Self::live_brush`]; the reader reads no other brush on type)? Not type in perspective:
-    /// its text object is flat.
+    /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
+    /// effects go: without a Warp or dashes aligned to corners and path ends (such type may come in as
+    /// its drawn look), or a brush on a stroke that paints, unless it is one written live
+    /// ([`Self::live_brush`]), and an Art brush only where the reader compares it with the look
+    /// ([`crate::import::art_strokes`], [`Self::art_reads`])? Not type in perspective: its text object
+    /// is flat.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
         let warp = |e: &Effect| e.id.starts_with("warp.");
@@ -1154,13 +1155,59 @@ impl Writer<'_> {
         if brushed(n) {
             self.brush_set();
         }
-        let nib = |name: &str| self.live_brush(name).is_some_and(|b| matches!(b.brush.kind, BrushKind::Calligraphic(_)));
-        ap.items.iter().all(|i| match i {
-            AppearanceItem::Stroke(s) if !s.paint.is_none() => {
-                s.brush.as_deref().is_none_or(nib) && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
+        let live = |name: &str| self.live_brush(name).is_some();
+        crate::import::art_strokes(ap, |name| self.art_brush(name)).is_some()
+            && ap.items.iter().all(|i| match i {
+                AppearanceItem::Stroke(s) if !s.paint.is_none() => {
+                    s.brush.as_deref().is_none_or(live) && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
+                }
+                _ => true,
+            })
+    }
+
+    /// Is `name` an Art brush written live ([`Self::live_brush`])?
+    fn art_brush(&self, name: &str) -> bool {
+        self.live_brush(name).is_some_and(|b| matches!(b.brush.kind, BrushKind::Art(_)))
+    }
+
+    /// Does the reader give type `orig` its Art brushes, which it does where the type draws as its
+    /// drawn look ([`crate::import::draws_as_look`]): `n`, the type as baking left it, or its outlines?
+    /// The same comparison is made here, within what the reader has for one file
+    /// ([`Writer::art_left`]). The look can take the type's place in the document
+    /// ([`crate::import::replaceable`]). Type drawn for the comparison keeps its share of those limits
+    /// though it is then written as its outlines: they bound the drawing done here too. True for type
+    /// without a stroke that shows with an Art brush, which isn't compared.
+    fn art_reads(&mut self, n: &Node, orig: &Node) -> bool {
+        let Some(strokes) = crate::import::art_strokes(&orig.appearance, |name| self.art_brush(name)) else { return false };
+        if strokes.is_empty() {
+            return true;
+        }
+        if strokes.len() > self.art_left.0 || !crate::import::replaceable(self.doc, orig.id) {
+            return false;
+        }
+        let outlines = if matches!(n.kind, NodeKind::Text(_)) { vectorcraft_effects::outline_text(n) } else { Some(n.clone()) };
+        let Some(mut look) = outlines else { return false };
+        let mut plain = orig.clone();
+        // The transparency and opacity mask are the object's, on the type and its look alike.
+        for n in [&mut plain, &mut look] {
+            (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
             }
-            _ => true,
-        })
+        }
+        // A frame that its thread's story doesn't reach has an empty look, and nothing is drawn.
+        if look.children().is_some_and(|c| c.is_empty()) && crate::import::shows_nothing(&plain) {
+            self.art_left.0 -= strokes.len();
+            return true;
+        }
+        let mut room = self.art_left.1;
+        let named = |name: &str| self.live_brush(name).map(|b| &b.read);
+        let alike = crate::import::draws_as_look(self.doc, &named, &plain, &orig.appearance, &look, NodeId(u64::MAX), &mut room);
+        // Type refused before any of its brush art is made (art too thin to compare) takes no check.
+        if room < self.art_left.1 {
+            self.art_left = (self.art_left.0 - strokes.len(), room);
+        }
+        alike
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
@@ -1202,7 +1249,7 @@ impl Writer<'_> {
             }
             let before = self.texts.written();
             let typed = self.styled_type(orig.id, t);
-            name = typed.as_ref().and_then(|_| self.object_style(n, orig));
+            name = if typed.is_some() && self.art_reads(n, orig) { self.object_style(n, orig) } else { None };
             self.objects -= own;
             self.painted -= own;
             let written = match (&name, &typed) {
@@ -1283,13 +1330,19 @@ impl Writer<'_> {
         if !self.paints_held(&texts, in_document) {
             return false;
         }
+        // The reader lays out the story to compare the frames with an Art brush.
+        let flowed = own.values().any(|n| crate::import::art_strokes(&n.appearance, |name| self.art_brush(name)).is_some_and(|s| !s.is_empty()));
+        let left = if flowed { crate::import::flow_left(self.flow_left, &texts) } else { Some(self.flow_left) };
+        let Some(flow_left) = left else { return false };
         let mark = self.definitions_mark();
         let mut styled = HashMap::new();
         for orig in thread.iter().filter_map(|id| own.get(id)) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
+            let baked = doc.node(orig.id).unwrap_or(orig);
             if type_of(orig).is_some_and(|t| !self.texts.loses(t))
-                && let Some(name) = self.object_style(doc.node(orig.id).unwrap_or(orig), orig)
+                && self.art_reads(baked, orig)
+                && let Some(name) = self.object_style(baked, orig)
             {
                 styled.insert(orig.id, name);
             }
@@ -1302,6 +1355,7 @@ impl Writer<'_> {
             return false;
         }
         self.styles.frames.extend(styled);
+        self.flow_left = flow_left;
         true
     }
 

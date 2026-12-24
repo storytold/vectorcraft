@@ -1115,9 +1115,9 @@ fn bound_slots(
 /// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
 /// among them (in the order they were read) and id, with what takes its place again (its hidden
 /// type, then its drawn art), and each hidden text object a live one's type took the place of, with
-/// the id of that type. Type with dashes aligned to corners opens with its style live in place of its
-/// drawn look where it draws as that look; `grouped` has the group of each such look and its type, by
-/// the type's slot, and the slots of the type that took its group's place are returned too.
+/// the id of that type. Type with dashes aligned to corners or an Art brush opens with its style live
+/// in place of its drawn look where it draws as that look; `grouped` has the group of each such look
+/// and its type, by the type's slot, and the slots of the type that took its group's place are returned too.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,

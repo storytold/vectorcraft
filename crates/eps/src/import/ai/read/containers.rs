@@ -1292,7 +1292,7 @@ impl<'a> Reader<'a> {
         let mut envelope = drawn.clone();
         (envelope.id, envelope.kind) = (self.doc.alloc_id(), kind);
         let layer = self.doc.alloc_id();
-        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();

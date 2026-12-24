@@ -15126,7 +15126,44 @@ fn an_art_brushed_stroke_takes_the_brush_the_panel_keeps_under_its_name() {
     assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "a Pattern brush doesn't take the name of the Art brush after it");
 }
 
-/// Type drawn with an Art brush keeps its drawn look under the type, which takes no style.
+/// Type with an Art brush waits over its drawn look to be laid out and compared with it, as many
+/// strokes as there are checks for. With a brush the panel doesn't have, it doesn't wait.
+#[test]
+fn type_with_an_art_brush_waits_within_the_checks() {
+    let object = |i: usize| {
+        let own: String =
+            format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{i} /StoryIndex ,\n;\n").lines().map(|l| format!("%_{l}\n")).collect();
+        format!("0 Ae\nu\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n{own}1 (Inked) XW\n", rect_path(20.0, 18.0, 100.0, 62.0))
+    };
+    let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let waiting = |brush: &str, n: usize| {
+        let objects: String = (0..n).map(object).collect();
+        let r = read_ok(&format!("{def}{}{}", art_style(brush, 1.0, &STRETCHED, ""), layer(&objects)));
+        assert_eq!(art(&r.doc).len(), 2 * n, "each look and its type: {:?}", r.warnings);
+        r.warped_type.dashed.iter().map(|d| d.brushed).collect::<Vec<_>>()
+    };
+    let most = super::MAX_BRUSHED_TYPE;
+    assert_eq!(waiting("Ribbon", 2), [1, 1]);
+    assert_eq!(waiting("Ribbon", most + 1), vec![1; most]);
+    assert_eq!(waiting("Other", 1), [0; 0]);
+}
+
+/// Type with a Calligraphic brush the panel keeps takes its style without waiting, though an Art
+/// brush of that name, whose art the file doesn't have, comes before it.
+#[test]
+fn a_left_out_art_brush_keeps_no_calligraphic_type_waiting() {
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let object = format!("0 Ae\nu\n{RED}{}f\nU\n0 0 Xd\n6 () XW\n{own}1 (Inked) XW\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let brushes = format!("{}{}", plugin_object(ART_BRUSH, "Six D", RIBBON), plugin_object(CALLIGRAPHIC, "Six D", SIX_D));
+    let r = read_ok(&format!("{brushes}{}{}", brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), layer(&object)));
+    assert_eq!(r.warped_type.dashed.len(), 0, "{:?}", r.warnings);
+    let mut brushed = vec![];
+    r.doc.walk(|n| brushed.extend(n.appearance.stroke().and_then(|s| s.brush.clone())));
+    assert_eq!(brushed, ["Six D"], "{:?}", r.warnings);
+}
+
+/// Type drawn with an Art brush keeps its drawn look under the type, which takes no style until it is
+/// laid out.
 #[test]
 fn type_with_an_art_brush_keeps_its_drawn_look() {
     let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();

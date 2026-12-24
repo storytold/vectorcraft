@@ -629,13 +629,16 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
     Some(NodeKind::Envelope { content, kind: Box::new(kind), fidelity, editing, options, frame: Box::default() })
 }
 
-/// What the import's documents hold that art refers to: the patterns and image blobs.
+/// What the import's documents hold that art refers to: the patterns and image blobs, and the brushes
+/// on the strokes of type compared with its look ([`super::brushed_type`]).
 pub(super) struct Shared<'a> {
     pub(super) patterns: &'a [PatternDef],
     pub(super) images: &'a BTreeMap<String, ImageBlob>,
+    pub(super) brushes: &'a [vectorcraft_brush::Brush],
 }
 
-/// A document of `node` alone, on a layer with id `layer`, with the patterns and images it shows.
+/// A document of `node` alone, on a layer with id `layer`, with the patterns and images it shows and
+/// the shared brushes.
 fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
     let mut doc = Document::new(1.0, 1.0);
     let mut l = Node::layer(layer, "", LayerColor::Preset(0));
@@ -651,6 +654,9 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
             doc.images.insert(k, blob.clone());
         }
     }
+    if !shared.brushes.is_empty() {
+        vectorcraft_brush::store(&mut doc, shared.brushes);
+    }
     doc
 }
 
@@ -660,16 +666,18 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
 const MIN_WIDTH_PIXELS: f64 = 2.0;
 
 /// The variable-width stroke of an object compared with its drawn look, or the stroke of type with
-/// dashes aligned to corners: the differences are weighed against the pixels where it shows, so the
-/// object's other paints, over it or under it, don't hide widths or dashes unlike the look's.
+/// dashes aligned to corners or an Art brush: the differences are weighed against the pixels where
+/// it shows, so the object's other paints, over it or under it, don't hide widths, dashes or brush
+/// art unlike the look's.
 pub(super) struct WeighedStroke {
     /// The object, shown, with its fills and strokes, this stroke without arrowheads and at half its
     /// opacity, so that one too faint for its edges to be compared doesn't show.
     with: Node,
     /// The same without this stroke.
     without: Node,
-    /// The shortest length of the stroke that must show: its width where it is widest and, when its
-    /// dashes are what is compared, its shortest dash and gap ([`shortest_dash`]).
+    /// The shortest length of the stroke that must show: its width where it is widest (that of its
+    /// brush's art, with an Art brush) and, when its dashes are what is compared, its shortest dash
+    /// and gap ([`shortest_dash`]).
     least: f64,
 }
 
@@ -830,20 +838,25 @@ pub(super) struct WarpedLook {
     pub(super) left_out: Option<Rect>,
 }
 
-/// A text object whose style has a stroke with dashes aligned to corners and path ends. It is in the
-/// document as plain type over its drawn look until it is laid out ([`WarpedType::settle_dashed`]).
+/// A text object whose style has a stroke with dashes aligned to corners and path ends, or strokes
+/// with an Art brush. It is in the document as plain type over its drawn look until it is laid out
+/// ([`WarpedType::settle_dashed`]).
 #[derive(Debug)]
 pub(super) struct DashedLook {
     /// The id of its slot.
     pub(super) slot: NodeId,
-    /// The id of its drawn look, which stays where the type doesn't draw as it.
-    pub(super) look: NodeId,
+    /// The id of its drawn look, which stays where the type doesn't draw as it: `None` for type with
+    /// an Art brush whose look was empty, which left the document.
+    pub(super) look: Option<NodeId>,
     /// Whether the look drew the characters as type of its own, which it no longer holds.
     pub(super) characters: bool,
     /// The name of its style.
     pub(super) style: String,
     /// The slot, with the appearance, transparency and graphic style that the type takes.
     pub(super) styled: Arc<Node>,
+    /// How many strokes with an Art brush it has, each of which takes one of
+    /// [`super::MAX_BRUSHED_TYPE`]: 0 for type with aligned dashes.
+    pub(super) brushed: usize,
 }
 
 /// What [`WarpedType::settle_dashed`] did.
@@ -907,8 +920,8 @@ pub(crate) struct TypedSettled {
 /// Hidden text objects, each with the id of the type a live envelope holds in its place.
 type Retyped = Vec<(NodeId, NodeId)>;
 
-/// The text objects read with a Warp or with dashes aligned to corners and the envelopes of type,
-/// and what the import has left of the budgets for checks ([`drawn_alike`]). Type is laid out after
+/// The text objects read with a Warp, dashes aligned to corners or an Art brush, the envelopes of
+/// type, and what the import has left of the budgets for checks ([`drawn_alike`]). Type is laid out after
 /// the layers are read, so these wait for that ([`Self::settle`], [`Self::settle_dashed`],
 /// [`Self::settle_envelopes`]).
 #[derive(Debug, Default)]
@@ -1099,7 +1112,7 @@ impl WarpedType {
             i += 1;
             let mut envelope = art.clone();
             (envelope.id, envelope.kind) = (id, kind);
-            let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+            let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[] };
             let mut live_one = envelope.clone();
             (live_one.visible, live_one.opacity) = (true, 1.0);
             if drawn_alike(&live_one, &plain, layer, &shared, &pages, &mut self.spent) {
@@ -1125,9 +1138,12 @@ impl WarpedType {
 
     /// Give each text object of [`Self::dashed`] its style in `doc`, in place of its drawn look, where
     /// it draws as that look does with the type's own characters: `made` gives the text object a slot
-    /// became, and `grouped` the group that holds a slot's type and its look. A frame in `threaded`
-    /// keeps its look, since the frames of a thread share one story, and so does type past the last
-    /// check. The box of a look that showed is left out of the comparisons with the page (`restyled`).
+    /// became, and `grouped` the group that holds a slot's type and its look. Dashed type in
+    /// `threaded` keeps its look, since the frames of a thread share one story, and so does dashed
+    /// type past the last check. A threaded frame with an Art brush is compared with the part of the
+    /// story it shows ([`super::brushed_type::flowed_frames`]), and type with one keeps its look once
+    /// the brush art of those checks passes [`super::MAX_BRUSHED_ART`]. The box of a look that showed
+    /// is left out of the comparisons with the page (`restyled`).
     pub(crate) fn settle_dashed(
         &mut self,
         doc: &mut Document,
@@ -1143,18 +1159,33 @@ impl WarpedType {
         }
         let mut shown = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown));
+        let brushed = dashed.iter().filter(|d| d.brushed > 0).filter_map(|d| made(d.slot));
+        let framed: BTreeSet<NodeId> = brushed.filter(|id| threaded.contains(id)).collect();
+        let mut flowed = super::brushed_type::flowed_frames(doc, &framed);
+        let brushes = if dashed.iter().any(|d| d.brushed > 0) { vectorcraft_brush::library(doc) } else { vec![] };
+        let mut room = super::MAX_BRUSHED_ART;
         for one in dashed {
-            if self.dash_checks == 0 {
-                break;
-            }
-            let Some(id) = made(one.slot).filter(|id| !threaded.contains(id)) else { continue };
-            if !self.draws_dashed(doc, &one, id) {
+            let Some(id) = made(one.slot) else { continue };
+            let (frame, art) = if one.brushed > 0 {
+                let frame = flowed.remove(&id);
+                if frame.is_none() && threaded.contains(&id) {
+                    continue;
+                }
+                (frame, Some((&*brushes, &mut room)))
+            } else if self.dash_checks == 0 || threaded.contains(&id) {
+                continue;
+            } else {
+                (None, None)
+            };
+            if !self.draws_dashed(doc, &one, id, frame, art) {
                 continue;
             }
             let group = grouped.get(&one.slot).copied().filter(|g| doc.parent_of(id) == Some(*g));
-            let Ok(look) = doc.remove(one.look) else { continue };
-            if shown.contains(&one.look) && shown.contains(&id) {
-                restyled.extend(look.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
+            if let Some(at) = one.look {
+                let Ok(look) = doc.remove(at) else { continue };
+                if shown.contains(&at) && shown.contains(&id) {
+                    restyled.extend(look.visual_bounds().and_then(|b| clipped_box(doc, id, b)));
+                }
             }
             let Some(text) = doc.node_mut(id) else { continue };
             text.appearance = one.styled.appearance.clone();
@@ -1171,23 +1202,35 @@ impl WarpedType {
 
     /// Does the text object `id` of `doc`, directly over its drawn look in a layer or a group
     /// ([`replaceable`]), draw under its style as its look `dashed` does, with its characters where the
-    /// look drew them? Takes one of the import's checks when they are drawn.
-    fn draws_dashed(&mut self, doc: &mut Document, dashed: &DashedLook, id: NodeId) -> bool {
-        let (Some((parent, at, _)), Some((look_parent, look_at, _))) = (doc.position(id), doc.position(dashed.look)) else { return false };
-        if parent != look_parent || look_at + 1 != at || !replaceable(doc, dashed.look) {
-            return false;
-        }
-        let (Some(text), Some(look)) = (doc.node(id), doc.node(dashed.look)) else { return false };
+    /// look drew them? Type with aligned dashes takes one of the import's checks when they are drawn;
+    /// for type with an Art brush, `art` holds the document's brushes and what is left of
+    /// [`super::MAX_BRUSHED_ART`]. `frame` is a threaded frame with the text it shows.
+    fn draws_dashed(
+        &mut self,
+        doc: &mut Document,
+        dashed: &DashedLook,
+        id: NodeId,
+        frame: Option<Node>,
+        art: Option<(&[vectorcraft_brush::Brush], &mut usize)>,
+    ) -> bool {
+        let Some(text) = doc.node(id) else { return false };
         // The page's own type can come in with fills, strokes or effects.
         if !matches!(text.kind, NodeKind::Text(_)) || !text.appearance.items.is_empty() || !text.appearance.effects.is_empty() {
             return false;
         }
+        // An empty look isn't in the document, and type that shows nothing draws as it.
+        let Some(look_id) = dashed.look else { return super::brushed_type::shows_nothing(frame.as_ref().unwrap_or(text)) };
+        let (Some((parent, at, _)), Some((look_parent, look_at, _))) = (doc.position(id), doc.position(look_id)) else { return false };
+        if parent != look_parent || look_at + 1 != at || !replaceable(doc, look_id) {
+            return false;
+        }
+        let Some(look) = doc.node(look_id) else { return false };
         // It can also keep transparency of its own, which the look, drawn apart from it, doesn't have.
         let transparency = |n: &Node| (n.opacity, n.blend, n.isolate, n.knockout_shape);
         if transparency(text) != transparency(look) {
             return false;
         }
-        let (mut plain, mut look) = (text.clone(), look.clone());
+        let (mut plain, mut look) = (frame.unwrap_or_else(|| text.clone()), look.clone());
         // The type's opacity mask is the live type's too, so neither is drawn with it.
         if plain.extras().mask.is_some() {
             (plain.extras_mut().mask, look.extras_mut().mask) = (None, None);
@@ -1196,25 +1239,34 @@ impl WarpedType {
         for n in [&mut plain, &mut look] {
             (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
         }
-        let Some(stroke) = dashed_stroke(&plain, &dashed.styled.appearance) else { return false };
-        self.dash_checks = self.dash_checks.saturating_sub(1);
-        #[cfg(test)]
-        DASH_CHECKS_MADE.set(DASH_CHECKS_MADE.get() + 1);
+        let stroke = if art.is_some() {
+            None
+        } else {
+            let Some(stroke) = dashed_stroke(&plain, &dashed.styled.appearance) else { return false };
+            self.dash_checks = self.dash_checks.saturating_sub(1);
+            #[cfg(test)]
+            DASH_CHECKS_MADE.set(DASH_CHECKS_MADE.get() + 1);
+            Some(stroke)
+        };
         let mut live = plain.clone();
         live.appearance = dashed.styled.appearance.clone();
         let layer = doc.alloc_id();
         let drawn = if dashed.characters {
             // The style paints all of its fills and strokes over the characters, or all under them.
-            let mut art = [Arc::new(plain), Arc::new(look)];
+            let mut both = [Arc::new(plain), Arc::new(look)];
             if dashed.styled.appearance.contents_at() > 0 {
-                art.reverse();
+                both.reverse();
             }
-            Node::group(doc.alloc_id(), art.to_vec())
+            Node::group(doc.alloc_id(), both.to_vec())
         } else {
             look
         };
-        let shared = Shared { patterns: &doc.patterns, images: &doc.images };
-        warped_alike(&live, &drawn, Some(&stroke), layer, &shared, &[], &mut Spent::default())
+        if let Some((brushes, room)) = art {
+            let named = |name: &str| brushes.iter().find(|b| b.name == name);
+            return super::brushed_type::draws_as_look(doc, &named, &live, &live.appearance, &drawn, layer, room);
+        }
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[] };
+        warped_alike(&live, &drawn, stroke.as_ref(), layer, &shared, &[], &mut Spent::default())
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
@@ -1246,7 +1298,7 @@ impl WarpedType {
             if checks > 0 {
                 checks -= 1;
                 let layer = doc.alloc_id();
-                let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+                let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &[] };
                 let (mut shown, mut plain) = (text.clone(), look.clone());
                 if mask.is_some() {
                     shown.extras_mut().mask = None;
@@ -1320,7 +1372,7 @@ fn collect_shown(n: &Node, out: &mut BTreeSet<NodeId>) {
 /// Can object `id` of `doc` go, or another take its place, with what holds it staying what it is? In
 /// a layer or a group, clipped or not, but not where the object is the path that clips the others, in
 /// a compound shape or among objects on a path.
-fn replaceable(doc: &Document, id: NodeId) -> bool {
+pub(crate) fn replaceable(doc: &Document, id: NodeId) -> bool {
     let Some((Some(parent), at, _)) = doc.position(id) else { return false };
     doc.node(parent).is_some_and(|p| match &p.kind {
         NodeKind::Layer { .. } => !p.clips() || at > 0,
@@ -1392,7 +1444,7 @@ pub(super) fn warped_alike(
 
 /// [`warped_alike`], with `live` measured as `reach`.
 #[allow(clippy::too_many_arguments)]
-fn alike_within(
+pub(super) fn alike_within(
     live: &Node,
     drawn: &Node,
     reach: Option<Rect>,
@@ -1528,7 +1580,7 @@ mod tests {
     /// 8 or less) aren't taken as alike, nor is one with paint against one without.
     #[test]
     fn art_with_no_paint_draws_alike_and_faint_art_is_still_compared() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[] };
         let alike = |a: &Node, b: &Node| drawn_alike(a, b, NodeId(999), &shared, &[], &mut Spent::default());
         let (none, other_none) = (square_node(1, None), square_node(2, None));
         assert!(alike(&none, &other_none));
@@ -1541,7 +1593,7 @@ mod tests {
     /// art on a page keeps its drawn art, and art on no page needs none.
     #[test]
     fn comparisons_with_pages_stop_at_their_limit() {
-        let shared = Shared { patterns: &[], images: &BTreeMap::new() };
+        let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[] };
         let (live, drawn) = (square_node(1, Some(1.0)), square_node(2, Some(1.0)));
         let (page, other) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 0.0, 60.0, 60.0));
         let mut spent = Spent { compared: MAX_PAGE_COMPARISONS - 2, ..Default::default() };
@@ -1597,7 +1649,7 @@ mod tests {
         styled.appearance = stroked(Some(aligned(vec![6.0, 4.0]))).into();
         doc.insert(Some(layer), 0, art).unwrap();
         doc.insert(Some(layer), 1, text).unwrap();
-        let dashed = vec![DashedLook { slot, look, characters, style: String::new(), styled: Arc::new(styled) }];
+        let dashed = vec![DashedLook { slot, look: Some(look), characters, style: String::new(), styled: Arc::new(styled), brushed: 0 }];
         (doc, WarpedType { dashed, dash_checks: 1, ..Default::default() })
     }
 

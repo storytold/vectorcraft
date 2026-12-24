@@ -20,6 +20,7 @@
 mod arrowhead;
 mod blend;
 mod brush;
+mod brushed_type;
 mod envelope;
 mod frames;
 mod lex;
@@ -43,13 +44,16 @@ pub(crate) use brush::{
     turn_over as turn_brush_art_over,
 };
 #[cfg(test)]
+pub(crate) use brushed_type::BRUSH_CHECKS_MADE;
+pub(crate) use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
+#[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub(crate) use envelope::DRAWN as ENVELOPE_DRAWN;
 pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub(crate) use envelope::{GridPoint as EnvelopeGridPoint, PLUGIN as DEFORM_PLUGIN, outline as envelope_outline, upright as envelope_upright};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 pub(crate) use envelope::{MAX_CHECKED, MAX_DASH_CHECKS};
-pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType};
+pub(crate) use envelope::{TypedSettled, WARPED_TYPE_DRAWN, WarpedType, replaceable};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;

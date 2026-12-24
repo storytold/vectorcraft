@@ -133,6 +133,20 @@ fn type_with_a_calligraphic_brush_stays_type() {
     assert_eq!(vectorcraft_brush::library(&back), nibs());
 }
 
+/// Type with an Art brush, which this form leaves out, is written as its outlines and the brush's art.
+#[test]
+fn type_with_an_art_brush_is_written_as_its_outlines() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    let mut n = label(&mut doc, 20.0, 60.0, "Brushed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Ribbon", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = written(&doc);
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    assert!(!any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), "{program}");
+    assert!(any(&back.layers, &|n| !n.appearance.fill_paint().is_none()), "{program}");
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]

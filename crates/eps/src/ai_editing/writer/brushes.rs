@@ -34,6 +34,8 @@ const CHUNK: usize = 60;
 /// A brush written as a plug-in object.
 pub(super) struct BrushOut {
     pub brush: Brush,
+    /// The brush the reader makes of it, with its art as the reader reads it.
+    pub read: Brush,
     pub plugin: &'static str,
     pub params: String,
     /// The art its parameters name, as the reader reads it.
@@ -435,7 +437,7 @@ impl Writer<'_> {
             self.brush_set.sections += 1;
         }
         let section = art.map(|(a, to_section)| (section, a, to_section));
-        Some(BrushOut { brush: b.clone(), plugin, params, art: read_art, section, live: read.live })
+        Some(BrushOut { brush: b.clone(), read: read.brush, plugin, params, art: read_art, section, live: read.live })
     }
 
     /// A brush's art section `name`: `art` written with `to_section` taking the document's space to
@@ -509,8 +511,7 @@ impl Writer<'_> {
         Some(format!("%AI8_BeginBrushPattern\n{}\n{text}%AI8_EndBrushPattern\n", ps::bytes(name.as_bytes())))
     }
 
-    /// The written brush named `name` that a path, or type for a Calligraphic brush, can be written
-    /// with live.
+    /// The written brush named `name` that a path or type can be written with live.
     pub(super) fn live_brush(&self, name: &str) -> Option<&BrushOut> {
         self.brush_set.written.iter().find(|b| b.live && b.brush.name == name)
     }
