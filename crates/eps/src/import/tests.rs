@@ -1088,6 +1088,34 @@ fn languagelevel_is_an_integer_and_runs() {
     check("{ languagelevel } bind exec 3 eq");
 }
 
+/// `true`, `false` and `null` are values in systemdict too (PLRM 3rd ed., §8.2), so what `get` and
+/// `load` find is a boolean or null rather than an operator, and a bound procedure still pushes it.
+#[test]
+fn true_false_and_null_are_values_in_systemdict() {
+    check("systemdict /true get type /booleantype eq /true load and");
+    check("/false load not systemdict /false get not and");
+    check("/null load null eq systemdict /null get type /nulltype eq and");
+    check("{ true false null } bind exec null eq exch not and and");
+}
+
+/// `version`, `product`, `revision` and `serialnumber` are values in systemdict, and statusdict
+/// has `product` and `revision` with the same values (PLRM 3rd ed., §8.2 and §A.2.5; PostScript
+/// Language Reference Supplement for versions 3010 and 3011, §6.2).
+#[test]
+fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
+    check("systemdict /version get version eq systemdict /version get cvr 47.1 gt and");
+    check("systemdict /revision get revision eq revision type /integertype eq and");
+    check("systemdict /serialnumber get serialnumber eq serialnumber type /integertype eq and");
+    check("systemdict /product get product eq product type /stringtype eq and product length 0 gt and");
+    check("statusdict /product known statusdict /product get product eq and");
+    check("statusdict /revision known statusdict /revision get revision eq and");
+    check("statusdict begin product revision end systemdict /revision get eq exch systemdict /product get eq and");
+    // Run from a bound procedure, or from what `load` or `get` found.
+    check("{ version cvr } bind exec 47.1 gt statusdict /product get exec product eq and");
+    // A program may keep its own product there.
+    check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
+}
+
 #[test]
 fn intervals_share_their_arrays_and_strings() {
     // #234: astore into a subarray stores into the array.

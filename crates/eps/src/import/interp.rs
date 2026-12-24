@@ -190,6 +190,7 @@ impl<'a> Interp<'a> {
         // The standard encodings are also instances of the Encoding category, the same arrays
         // (PLRM 3rd ed., §3.9.2 and `findencoding`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>).
         let encodings = new_dict();
+        let (product, revision) = (Obj::string(b"VectorCraft".to_vec()), Obj::Int(1));
         {
             let mut d = system.borrow_mut();
             for (op, name) in Op::ALL.iter().filter(|(op, _)| !Op::PROCSET.contains(op)) {
@@ -200,9 +201,21 @@ impl<'a> Interp<'a> {
                 d.insert(Key::name(name), e.clone());
                 encodings.borrow_mut().insert(Key::name(name), e);
             }
-            // An integer, as interpreters have it (`systemdict /languagelevel get 2 ge`): run, the
+            // The constants, and what the interpreter is, as values (PLRM 3rd ed., §8.2): `get` and
+            // `load` find the value itself (`systemdict /languagelevel get 2 ge`), and run, the
             // name pushes it all the same.
-            d.insert(Key::name("languagelevel"), Obj::Int(3));
+            for (name, v) in [
+                ("true", Obj::Bool(true)),
+                ("false", Obj::Bool(false)),
+                ("null", Obj::Null),
+                ("languagelevel", Obj::Int(3)),
+                ("version", Obj::string(b"3010".to_vec())),
+                ("product", product.clone()),
+                ("revision", revision.clone()),
+                ("serialnumber", Obj::Int(0)),
+            ] {
+                d.insert(Key::name(name), v);
+            }
         }
         // Each category's implementation dictionary (`/Generic /Category findresource`).
         let categories: Dict =
@@ -231,6 +244,10 @@ impl<'a> Interp<'a> {
             system.borrow_mut().insert(Key::name(name), Obj::Dict(fonts.clone()));
         }
         let (user, global, status, error) = (new_dict(), new_dict(), new_dict(), new_dict());
+        // Programs older than language level 2 ask statusdict for these, with the same values as
+        // systemdict's (PostScript Language Reference Supplement for versions 3010 and 3011, §6.2,
+        // <https://web.archive.org/web/2016/http://partners.adobe.com/public/developer/en/ps/PS3010and3011.Supplement.pdf>).
+        status.borrow_mut().extend([(Key::name("product"), product), (Key::name("revision"), revision)]);
         // Errors don't reach the program's handler, but prologs wrap the one they find.
         error.borrow_mut().insert(Key::name("handleerror"), Obj::proc(vec![]));
         // The standard dictionaries are values in systemdict, so `get`, `load` and `where` find
@@ -958,9 +975,6 @@ impl<'a> Interp<'a> {
                 let r = if s >= 0 { v.checked_shl(s.min(63) as u32) } else { v.checked_shr(s.saturating_neg().min(63) as u32) };
                 self.push(Obj::Int(r.unwrap_or(0)))?;
             }
-            True => self.push(Obj::Bool(true))?,
-            False => self.push(Obj::Bool(false))?,
-            Null => self.push(Obj::Null)?,
             Exec => {
                 let o = self.pop()?;
                 self.call(o)?;
@@ -1296,10 +1310,6 @@ impl<'a> Interp<'a> {
                     self.push(Obj::Int(v))?;
                 }
             }
-            Version => self.push(Obj::string(b"3010".to_vec()))?,
-            Revision => self.push(Obj::Int(1))?,
-            SerialNumber => self.push(Obj::Int(0))?,
-            Product => self.push(Obj::string(b"VectorCraft".to_vec()))?,
             RealTime | UserTime => self.push(Obj::Int(0))?,
             Print | EqPrint | EqEqPrint => {
                 self.pop()?;

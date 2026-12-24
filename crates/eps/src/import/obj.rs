@@ -481,7 +481,7 @@ ops! {
     Ceiling = "ceiling", Truncate = "truncate", Cvi = "cvi", Cvr = "cvr", Rand = "rand", Srand = "srand", Rrand = "rrand",
     // Relations and logic.
     Eq = "eq", Ne = "ne", Gt = "gt", Ge = "ge", Lt = "lt", Le = "le", And = "and", Or = "or", Xor = "xor", Not = "not",
-    Bitshift = "bitshift", True = "true", False = "false", Null = "null",
+    Bitshift = "bitshift",
     // Control.
     Exec = "exec", If = "if", IfElse = "ifelse", For = "for", Repeat = "repeat", Loop = "loop", Exit = "exit",
     Forall = "forall", Stopped = "stopped", Stop = "stop", Quit = "quit", CountExecStack = "countexecstack",
@@ -499,7 +499,7 @@ ops! {
     ErrorDict = "errordict", DollarError = "$error", InternalDict = "internaldict", Bind = "bind",
     // Virtual memory and the environment.
     Save = "save", Restore = "restore", SetGlobal = "setglobal", CurrentGlobal = "currentglobal", VmStatus = "vmstatus",
-    Version = "version", Product = "product", RealTime = "realtime", UserTime = "usertime",
+    RealTime = "realtime", UserTime = "usertime",
     Print = "print", EqPrint = "=", EqEqPrint = "==", Pstack = "pstack", Stack = "stack", Flush = "flush",
     // Graphics state.
     Gsave = "gsave", Grestore = "grestore", GrestoreAll = "grestoreall", InitGraphics = "initgraphics",
@@ -560,7 +560,7 @@ ops! {
     SetShared = "setshared", ClearDictStack = "cleardictstack", ExecStack = "execstack", SetCacheParams = "setcacheparams",
     CurrentCacheParams = "currentcacheparams", CacheStatus = "cachestatus", UCacheStatus = "ucachestatus",
     SetVmThreshold = "setvmthreshold", VmReclaim = "vmreclaim", StartJob = "startjob", CurrentObjectFormat = "currentobjectformat",
-    Revision = "revision", SerialNumber = "serialnumber", Read = "read", FilePosition = "fileposition",
+    Read = "read", FilePosition = "fileposition",
     SetFilePosition = "setfileposition", DeleteFile = "deletefile", RenameFile = "renamefile", Run = "run",
     // CID-keyed fonts: `composefont`, and the operators of the CIDInit procedure set (CMaps and
     // `StartData`, which FontSetInit has too), which aren't in systemdict (see `Op::PROCSET`).
