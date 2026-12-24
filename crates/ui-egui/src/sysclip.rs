@@ -20,7 +20,7 @@ use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
     AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, Feature, Flavour, HPGL, ImageRead, OBJECTS, PASTE_ORDER, PDF, PNG, PRIVATE, PUBLIC_ORDER, Report, SVG,
-    TEXT, looks_like_svg, names_a_picture, pastes_as_table, read_image, read_pixels,
+    TEXT, looks_like_svg, names_a_picture, read_image, read_pixels, table_before_picture,
 };
 
 use crate::VectorcraftApp;
@@ -219,15 +219,16 @@ fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option
     }
 }
 
-/// Whether `f` is the text of cells copied from a spreadsheet, which pastes as a table
-/// ([`pastes_as_table`]). Text that would load as SVG ([`import_command`]) or that stands in for a
-/// picture ([`stands_in_for_a_picture`]) is not cells, even with a tab in it.
+/// Whether `f` is the text of cells copied from a spreadsheet that pastes in place of the picture
+/// beside it: a table of two or more rows ([`table_before_picture`]). Text that would load as SVG
+/// ([`import_command`]) or that stands in for a picture ([`stands_in_for_a_picture`]) is not cells,
+/// even with a tab in it.
 fn is_cells(f: &Flavor) -> bool {
     if f.mime != TEXT {
         return false;
     }
     let text = String::from_utf8_lossy(&f.data);
-    pastes_as_table(&text) && !looks_like_svg(&text) && !stands_in_for_a_picture(&text)
+    table_before_picture(&text) && !looks_like_svg(&text) && !stands_in_for_a_picture(&text)
 }
 
 /// `first`, the first flavor a paste found, or the text beside it when `first` is a PDF, an EPS or
@@ -690,21 +691,22 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
             };
             let mut matched_saved_text = false;
             let mut undecodable = false;
+            // The text beside a picture is the saved text: the picture is as old, whichever would paste.
+            let mut picture_is_old = false;
             let at_once = non_bitmap_paste_order();
             let first = read_first(&at_once, &mut read, &destination).map(|got| match got {
-                Got::Other(first) => Got::Other(cells_before_picture(first, || read(&[TEXT]))),
+                Got::Other(first) => Got::Other(cells_before_picture(first, || {
+                    read(&[TEXT]).inspect(|text| picture_is_old = text.as_ref().is_some_and(&mut check_recovered_text))
+                })),
                 got => got,
             });
+            if picture_is_old {
+                return Ok(None);
+            }
             match first {
                 Ok(Got::Copy(copy)) => return Ok(Some(SystemPaste::Copy(copy))),
                 Ok(Got::Undecodable) => undecodable = true,
-                Ok(Got::Other(Some(f))) if check_recovered_text(&f) => {
-                    // A bitmap beside the saved cells is a picture of them, as old as they are.
-                    if is_cells(&f) {
-                        return Ok(None);
-                    }
-                    matched_saved_text = true;
-                }
+                Ok(Got::Other(Some(f))) if check_recovered_text(&f) => matched_saved_text = true,
                 Ok(Got::Other(first)) => {
                     if let Some(f) = first.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)) {
                         return Ok(Some(SystemPaste::Flavour(f)));
@@ -715,13 +717,15 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, des
                     first_error.get_or_insert(error);
                 }
             }
-            let first = read(PUBLIC_ORDER).map(|first| cells_before_picture(first, || read(&[TEXT])));
+            let first = read(PUBLIC_ORDER).map(|first| {
+                cells_before_picture(first, || read(&[TEXT]).inspect(|text| picture_is_old = text.as_ref().is_some_and(&mut check_recovered_text)))
+            });
+            if picture_is_old {
+                return Ok(None);
+            }
             let selected = first.and_then(|first| {
                 if first.as_ref().is_some_and(check_recovered_text) {
                     matched_saved_text = true;
-                    if first.as_ref().is_some_and(is_cells) {
-                        return Ok(None);
-                    }
                     read(&[BITMAP]).map(|picture| picture.and_then(deferred_picture))
                 } else {
                     choose_paste_flavour(first, |_| match read(&[BITMAP]) {
@@ -1001,17 +1005,24 @@ mod deferred_tests {
         assert!(forget);
     }
 
-    /// Text saved after a failed Copy whose first check fails, then found as the cells beside an EMF
-    /// and a PNG, on the first read or the read of the public formats: the saved cells keep the
-    /// internal copy, not the PNG of them, and other cells replace it.
+    /// Text saved after a failed Copy whose first check fails, then found beside an EMF and a PNG, on
+    /// the first read or the read of the public formats: the saved text keeps the internal copy, not
+    /// a picture as old as it, and other text replaces it, with its rows of cells or the EMF beside
+    /// one row.
     #[test]
-    fn recovered_cells_beside_a_picture_are_checked_against_the_saved_text() {
-        for (cells, replaced) in [("a\tb", false), ("c\td", true)] {
+    fn recovered_text_beside_a_picture_is_checked_against_the_saved_text() {
+        for (saved, text, pasted_as) in [
+            ("a\tb\nc\td", "a\tb\nc\td", None),
+            ("a\tb", "a\tb", None),
+            ("words", "words", None),
+            ("a\tb", "c\td\ne\tf", Some(TEXT)),
+            ("a\tb", "c\td", Some(EMF)),
+        ] {
             for first_read_fails in [false, true] {
                 let mut probed = false;
                 let read = Box::new(move |mimes: &[&str]| {
                     if mimes == [TEXT] {
-                        return if std::mem::replace(&mut probed, true) { Ok(Some(Flavor::text(cells))) } else { Err("TEXT read failed".into()) };
+                        return if std::mem::replace(&mut probed, true) { Ok(Some(Flavor::text(text))) } else { Err("TEXT read failed".into()) };
                     }
                     if mimes == [BITMAP] {
                         return Ok(Some(Flavor::new(PNG, crate::tests::sysclip::blue_png())));
@@ -1021,10 +1032,9 @@ mod deferred_tests {
                     }
                     Ok(Some(Flavor::new(EMF, b"picture".to_vec())))
                 });
-                let (result, forget) = run(defer_system_flavour(read, Some(Some(b"a\tb".to_vec())), cms::working()));
-                let pasted = result.unwrap().map(|f| (f.mime, f.data));
-                let expected = replaced.then(|| (TEXT, cells.as_bytes().to_vec()));
-                assert_eq!((pasted, forget), (expected, replaced), "{cells:?}, first read fails: {first_read_fails}");
+                let (result, forget) = run(defer_system_flavour(read, Some(Some(saved.as_bytes().to_vec())), cms::working()));
+                let pasted = result.unwrap().map(|f| f.mime);
+                assert_eq!((pasted, forget), (pasted_as, pasted_as.is_some()), "{saved:?}, {text:?}, first read fails: {first_read_fails}");
             }
         }
     }

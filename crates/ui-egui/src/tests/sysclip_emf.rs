@@ -174,27 +174,58 @@ fn assert_pasted_the_picture(app: &VectorcraftApp, at: &str) {
 }
 
 /// Cells copied from a desktop spreadsheet are tab-separated text beside a vector picture and a
-/// bitmap of the cells: the text wins and pastes as a table.
+/// bitmap of the cells: two rows are enough for the text to win and paste as a table.
 #[test]
 fn cells_from_a_desktop_spreadsheet_paste_as_a_table_ahead_of_their_picture() {
     for (mime, picture) in [(EMF, ellipse("emf")), (PDF, ellipse("pdf")), (EPS, SQUARE_EPS.as_bytes().to_vec())] {
         for route in ROUTES {
-            let cells = b"Item\tQty\r\nApples\t3\r\nPears\t5\r\n".to_vec();
+            let cells = b"Item\tQty\r\nApples\t3\r\n".to_vec();
             let app = paste_by(route, vec![(PNG, blue_png()), (mime, picture.clone()), (TEXT, cells)], false);
-            assert_eq!(pasted_type(&app), ["Item", "Qty", "Apples", "3", "Pears", "5"], "{mime}, {route:?}");
+            assert_eq!(pasted_type(&app), ["Item", "Qty", "Apples", "3"], "{mime}, {route:?}");
+        }
+    }
+}
+
+/// One row of cells beside a vector picture pastes the picture. Neither the line breaks at its end
+/// nor one in a quoted cell makes a second row.
+#[test]
+fn one_row_of_cells_beside_a_vector_picture_pastes_as_the_picture() {
+    let emf = ellipse("emf");
+    for row in ["Item\tQty", "Item\tQty\r\n", "Item\tQty\r\n\r\n", "\"Two\nlines\"\t2\r\n"] {
+        for route in ROUTES {
+            let app = paste_by(route, vec![(PNG, blue_png()), (EMF, emf.clone()), (TEXT, row.as_bytes().to_vec())], false);
+            assert_pasted_the_picture(&app, &format!("{row:?}, {route:?}"));
+        }
+    }
+}
+
+/// One row of cells with no vector picture beside it still pastes as a table, also beside a bitmap.
+#[test]
+fn one_row_of_cells_without_a_vector_picture_pastes_as_a_table() {
+    for bitmap in [None, Some((PNG, blue_png()))] {
+        for route in ROUTES {
+            let at = format!("bitmap: {}, {route:?}", bitmap.is_some());
+            let flavours = bitmap.clone().into_iter().chain([(TEXT, b"Item\tQty\r\n".to_vec())]).collect();
+            let app = paste_by(route, flavours, false);
+            assert_eq!(pasted_type(&app), ["Item", "Qty"], "{at}");
         }
     }
 }
 
 /// A vector picture with no text, or with text that is not a table, beside it (a drawing app's
-/// copy) pastes the picture. Neither SVG markup nor a picture's markup is a table, though each has
-/// a tab that would split it into columns.
+/// copy) pastes the picture. Neither SVG markup nor pictures' markup is a table, though each has
+/// tabs that would split it into columns.
 #[test]
 fn a_vector_picture_beside_text_that_is_not_a_table_pastes_as_the_picture() {
     let emf = ellipse("emf");
-    for text in
-        [None, Some("Ellipse 30 x 30"), Some("one\ntwo"), Some("\tindented\n\tlines"), Some("<svg\tQty\nItem\t2"), Some("<img\tsrc=\"a.png\">")]
-    {
+    for text in [
+        None,
+        Some("Ellipse 30 x 30"),
+        Some("one\ntwo"),
+        Some("\tindented\n\tlines"),
+        Some("<svg\tQty\nItem\t2"),
+        Some("<img\tsrc=\"a.png\">\n<img\tsrc=\"b.png\">"),
+    ] {
         for route in ROUTES {
             let mut flavours = vec![(PNG, blue_png()), (EMF, emf.clone())];
             flavours.extend(text.map(|t| (TEXT, t.as_bytes().to_vec())));
@@ -209,7 +240,7 @@ fn a_vector_picture_beside_text_that_is_not_a_table_pastes_as_the_picture() {
 fn an_svg_beside_cells_pastes_as_the_svg() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
     for route in ROUTES {
-        let app = paste_by(route, vec![(SVG, svg.as_bytes().to_vec()), (TEXT, b"a\tb".to_vec())], false);
+        let app = paste_by(route, vec![(SVG, svg.as_bytes().to_vec()), (TEXT, b"a\tb\nc\td".to_vec())], false);
         let p = pasted(&app);
         assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{route:?}: {p:?}");
     }
@@ -221,7 +252,7 @@ fn an_svg_beside_cells_pastes_as_the_svg() {
 fn a_vector_picture_whose_text_is_busy_pastes() {
     let emf = ellipse("emf");
     for route in ROUTES {
-        let app = paste_by(route, vec![(EMF, emf.clone()), (TEXT, b"a\tb".to_vec())], true);
+        let app = paste_by(route, vec![(EMF, emf.clone()), (TEXT, b"a\tb\nc\td".to_vec())], true);
         assert_pasted_the_picture(&app, &format!("{route:?}"));
     }
 }
