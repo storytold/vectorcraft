@@ -123,6 +123,108 @@ fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part(
     assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
 }
 
+/// The sample's editing data in `mode`, its document data holding the profile `icc` as a save writes
+/// it.
+fn tagged_sample(mode: vectorcraft_doc::ColorMode, icc: &[u8]) -> Vec<u8> {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = mode;
+    vectorcraft_pdf::tag_icc(&mut doc, icc, mode).unwrap();
+    let options = vectorcraft_eps::AiEditingOptions { embed_profiles: true, ..Default::default() };
+    let saved = String::from_utf8(vectorcraft_eps::export_ai_editing(&doc, &options).unwrap().program).unwrap();
+    let (_, profile) = saved.split_once("%_/Dictionary : /NotRecorded ,\r\n").unwrap();
+    let (profile, _) = profile.split_once("%_; /NotRecorded ,\r\n").unwrap();
+    assert!(profile.contains("(AI12 Document Profile Data)"));
+    let record =
+        format!("%%EndSetup\n%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n{profile}%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
+    let model = if mode == vectorcraft_doc::ColorMode::Cmyk { 2 } else { 1 };
+    let mut data = ai::sample_data();
+    for (line, with) in [("%%EndComments\n", format!("%AI9_ColorModel: {model}\n%%EndComments\n")), ("%%EndSetup\n", record)] {
+        let at = data.windows(line.len()).position(|w| w == line.as_bytes()).unwrap();
+        data.splice(at..at + line.len(), with.into_bytes());
+    }
+    data
+}
+
+/// The file of the built-in Display P3 profile with another creation date, which no profile available
+/// here is.
+fn made_up_rgb_profile() -> Vec<u8> {
+    use vectorcraft_color::cms;
+    let mut icc = cms::icc_bytes(cms::DISPLAY_P3).unwrap().to_vec();
+    icc[30] ^= 1;
+    icc
+}
+
+#[test]
+fn an_ai_files_own_rgb_profile_stays_beside_the_cmyk_profile_of_its_pdf_part() {
+    // Opening it registers profiles, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_ai_files_own_rgb_profile_stays_beside_the_cmyk_profile_of_its_pdf_part") {
+        return;
+    }
+    // GUARDS: a document read from the editing data keeps the bytes of the RGB profile it holds when
+    // it takes the CMYK profile of the PDF part too.
+    use vectorcraft_color::cms;
+    let (rgb, cmyk) = (made_up_rgb_profile(), vectorcraft_testkit::pdf::made_up_cmyk_profile("Beside RGB"));
+    let page = ai::page_pdf().replacen("1 0 0 rg", "/CS0 cs 0 1 1 0 scn", 1);
+    let private = compressed(&tagged_sample(vectorcraft_doc::ColorMode::Rgb, &rgb));
+    let profile = vectorcraft_testkit::pdf::cmyk_profile_object(&cmyk);
+    let file = ai::ai_with_color_spaces(&private, &page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let mut s = Session::new();
+    open(&mut s, "art.ai", &file, json!({})).unwrap();
+    check_sample(&s);
+    let tags = s.doc().unwrap().doc.color_profiles.clone();
+    assert!(cms::icc_bytes(&tags.rgb.expect("the editing data's profile")).is_ok_and(|icc| *icc == *rgb));
+    assert!(cms::icc_bytes(&tags.cmyk.expect("the PDF part's profile")).is_ok_and(|icc| *icc == *cmyk));
+}
+
+#[test]
+fn an_ai_files_own_cmyk_profile_stands_for_the_mixed_ones_of_its_pdf_part() {
+    // Opening it registers profiles, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_ai_files_own_cmyk_profile_stands_for_the_mixed_ones_of_its_pdf_part") {
+        return;
+    }
+    // GUARDS: a document tagged with the CMYK profile its editing data holds opens without the note
+    // that its colours show through the working CMYK space.
+    use vectorcraft_color::cms;
+    let own = vectorcraft_testkit::pdf::made_up_cmyk_profile("Own CMYK");
+    let pages = ["Page CMYK A", "Page CMYK B"].map(|label| {
+        let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile(label);
+        vectorcraft_testkit::pdf::cmyk_profile_object(&icc)
+    });
+    let page = ai::page_pdf().replacen("1 0 0 rg", "/CS0 cs 0 1 1 0 scn", 1).replacen("f 100 50", "f /CS1 cs 0 1 1 0 scn 100 50", 1);
+    let spaces = "/CS0 [/ICCBased 7 0 R] /CS1 [/ICCBased 8 0 R]";
+    let mut s = Session::new();
+    for (data, tagged) in [(ai::sample_data(), false), (tagged_sample(vectorcraft_doc::ColorMode::Cmyk, &own), true)] {
+        let file = ai::ai_with_color_spaces(&compressed(&data), &page, spaces, &[&pages[0], &pages[1]]);
+        let r = open(&mut s, "art.ai", &file, json!({})).unwrap();
+        check_sample(&s);
+        let noted = r["warnings"].as_array().unwrap().iter().any(|w| vectorcraft_pdf::is_cmyk_profile_note(w.as_str().unwrap()));
+        assert_eq!(noted, !tagged, "{r}");
+        let name = s.doc().unwrap().doc.color_profiles.cmyk.clone();
+        assert_eq!(name.is_some(), tagged);
+        assert!(name.is_none_or(|name| cms::icc_bytes(&name).is_ok_and(|icc| *icc == *own)));
+    }
+}
+
+#[test]
+fn the_open_policies_apply_to_the_profile_of_an_ai_files_editing_data() {
+    // The color settings are the whole process's.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::the_open_policies_apply_to_the_profile_of_an_ai_files_editing_data") {
+        return;
+    }
+    // GUARDS: Edit › Color Settings' RGB policy keeps the profile the editing data of a `.ai` holds,
+    // or takes it off with a note, as for a file of any other format.
+    let file = ai::ai(&compressed(&tagged_sample(vectorcraft_doc::ColorMode::Rgb, &made_up_rgb_profile())), ai::page_pdf());
+    let mut s = Session::new();
+    for (policy, kept) in [("preserveEmbedded", true), ("off", false)] {
+        s.execute("edit.colorSettings", &json!({"rgbPolicy": policy})).unwrap();
+        let r = open(&mut s, "art.ai", &file, json!({})).unwrap();
+        check_sample(&s);
+        assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.is_some(), kept, "{policy}: {r}");
+        let noted = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("was not used: Color Settings' RGB policy"));
+        assert_eq!(noted, !kept, "{policy}: {r}");
+    }
+}
+
 /// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
 /// deflated on its own, and `content` more in its page's content stream dictionary.
 fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {

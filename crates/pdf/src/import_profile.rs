@@ -18,7 +18,9 @@ use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
 use kurbo::{Affine, BezPath};
 use vectorcraft_color::cms::{self, ProfileKind};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::cmyk::valid_icc;
+use vectorcraft_doc::source_icc::source_profile;
+use vectorcraft_doc::{ColorMode, Document};
 
 use crate::import_color::{direct, is_icc_cmyk, items, paints_icc_cmyk, values};
 use crate::import_scan::Ocgs;
@@ -333,7 +335,7 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
         return;
     }
     let warning = match profiles {
-        CmykProfiles::One(bytes) => tag_cmyk(doc, &bytes).err(),
+        CmykProfiles::One(bytes) => tag_icc(doc, &bytes, ColorMode::Cmyk).err().map(|e| unusable(&e)),
         CmykProfiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
         CmykProfiles::None => None,
     };
@@ -342,21 +344,28 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
     }
 }
 
-/// Tag `doc` with the CMYK profile `bytes` (registered as the document's own unless a profile
-/// already available has those bytes) and keep it with the document → a warning when it can't
-/// be used.
-fn tag_cmyk(doc: &mut Document, bytes: &[u8]) -> Result<(), String> {
-    let mut name = cms::IccProfile::from_bytes(None, bytes).map_err(|e| unusable(&e))?.name;
+/// Tag `doc` with the profile `bytes` a file holds for its colours of `model` (registered as the
+/// document's own unless a profile already available has those bytes) and keep it with the document
+/// → an error, `doc` left as it was, when the profile can't be used or is not one of that model.
+/// Another file of the sRGB profile tags `doc` with the built-in one, whose colours are the same.
+pub fn tag_icc(doc: &mut Document, bytes: &[u8], model: ColorMode) -> Result<(), cms::CmsError> {
+    let mut name = cms::IccProfile::from_bytes(None, bytes)?.name;
+    if model == ColorMode::Rgb && valid_icc(bytes, *b"RGB ") && source_profile(Some(bytes), true).is_none() {
+        doc.color_profiles.rgb = Some(cms::SRGB.to_string());
+        return Ok(());
+    }
     // A profile already available under the description, with other bytes, is not the file's: the
     // file's is the document's own, named with its digest.
     if cms::profile(&name).is_some() && cms::icc_bytes(&name).ok().is_none_or(|known| *known != *bytes) {
         name = format!("{name} (document ICC {:x})", Sha256::digest(bytes));
     }
-    let (info, owner) = cms::register_document_icc(bytes, &name).map_err(|e| unusable(&e))?;
-    if info.kind != ProfileKind::Cmyk {
-        return Err(unusable(&cms::CmsError::Unsupported(format!("{name} is not a CMYK profile"))));
+    let (info, owner) = cms::register_document_icc(bytes, &name)?;
+    match (model, info.kind) {
+        (ColorMode::Rgb, ProfileKind::Rgb) => doc.color_profiles.rgb = Some(info.name),
+        (ColorMode::Cmyk, ProfileKind::Cmyk) => doc.color_profiles.cmyk = Some(info.name),
+        (ColorMode::Rgb, _) => return Err(cms::CmsError::Unsupported(format!("{name} is not an RGB profile"))),
+        (ColorMode::Cmyk, _) => return Err(cms::CmsError::Unsupported(format!("{name} is not a CMYK profile"))),
     }
     doc.profile_owners.extend(owner);
-    doc.color_profiles.cmyk = Some(info.name);
     Ok(())
 }
