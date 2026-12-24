@@ -250,7 +250,8 @@ pub struct Structure {
     /// The live envelopes read from the editing data, by id, with the drawn art each took the place
     /// of: the importer puts that art back when the layers with the envelopes don't draw as the page.
     pub envelopes_drawn: Vec<(NodeId, Node)>,
-    /// The warped text objects, checked against their drawn looks once their type is laid out.
+    /// The warped text objects and those with dashes aligned to corners, checked against their drawn
+    /// looks once their type is laid out.
     pub warped_type: super::envelope::WarpedType,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
@@ -705,6 +706,9 @@ struct Reader<'a> {
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The place of each of `warped_type`, by its slot's id.
     warped_slots: HashMap<NodeId, usize>,
+    /// The text objects whose style has dashes aligned to corners, no more than there were checks
+    /// left for ([`super::envelope::WarpedType::settle_dashed`]).
+    dashed_type: Vec<super::envelope::DashedLook>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -1045,6 +1049,7 @@ impl<'a> Reader<'a> {
             defs_only: false,
             warped_type: Vec::new(),
             warped_slots: HashMap::new(),
+            dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
