@@ -442,7 +442,9 @@ pub(crate) fn scale_perspective(doc: &mut Document, k: f64) {
 }
 
 /// The depths of `n` and what it holds (opacity masks included) times `k`, or, with `None`, no
-/// planes. Only the objects on the way to one on a plane are copied.
+/// planes. An object that would be farther than [`MAX_DEPTH`] from its plane's first place is on no
+/// plane, as one read at that size ([`Grid::depth`]). Only the objects on the way to one on a plane
+/// are copied.
 fn scale_depths(n: &mut Arc<Node>, k: Option<f64>) {
     let mut holds = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= c.extras().perspective.is_some());
@@ -452,7 +454,7 @@ fn scale_depths(n: &mut Arc<Node>, k: Option<f64>) {
     fn scale(n: &mut Node, k: Option<f64>) {
         if let Some(extras) = n.extras_if_any() {
             match (&mut extras.perspective, k) {
-                (Some(at), Some(k)) => at.depth *= k,
+                (Some(at), Some(k)) if (at.depth * k).abs() <= MAX_DEPTH => at.depth *= k,
                 (at, _) => *at = None,
             }
             if let Some(mask) = &mut extras.mask {
@@ -467,11 +469,10 @@ fn scale_depths(n: &mut Arc<Node>, k: Option<f64>) {
 }
 
 /// Put each group and compound path in `n` whose objects all lie on one plane at one depth on that
-/// plane, and take the objects in one on a plane off it: they go with it.
-fn attach_groups(n: &mut Arc<Node>) {
-    if n.children().is_none_or(Vec::is_empty) {
-        return;
-    }
+/// plane, and take the objects in one on a plane off it: they go with it. Returns the plane `n` is
+/// then on ([`plane_of`]), with nothing in `n` on one. Each object is looked at once, however deep
+/// the groups are nested.
+fn attach_groups(n: &mut Arc<Node>) -> Option<PerspectiveAttachment> {
     fn detach(n: &mut Arc<Node>) {
         let n = Arc::make_mut(n);
         if let Some(extras) = n.extras_if_any() {
@@ -479,23 +480,34 @@ fn attach_groups(n: &mut Arc<Node>) {
         }
         n.children_mut().into_iter().flatten().for_each(detach);
     }
-    let at = plane_of(n);
-    let n = Arc::make_mut(n);
-    let children = n.children_mut().into_iter().flatten();
-    if let Some(at) = at {
-        children.for_each(detach);
-        n.extras_mut().perspective = Some(Box::new(at));
-    } else {
-        children.for_each(attach_groups);
+    let own = n.extras().perspective.as_deref().cloned();
+    if n.children().is_none_or(Vec::is_empty) {
+        return own;
     }
+    let n = Arc::make_mut(n);
+    let planes: Vec<_> = n.children_mut().into_iter().flatten().map(attach_groups).collect();
+    let shares = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. }) && planes.iter().all(|at| *at == planes[0]);
+    let at = own.or_else(|| planes.first().filter(|_| shares).cloned().flatten())?;
+    for (child, on) in n.children_mut().into_iter().flatten().zip(planes) {
+        if on.is_none() {
+            detach(child);
+        } else if let Some(extras) = Arc::make_mut(child).extras_if_any() {
+            // Nothing in it is on a plane any more.
+            extras.perspective = None;
+        }
+    }
+    n.extras_mut().perspective = Some(Box::new(at.clone()));
+    Some(at)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use craft_geom::{Rect, shapes};
     use serde_json::json;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind, OpacityMask, PerspectiveAttachment};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, OpacityMask, PerspectiveAttachment};
     use vectorcraft_testkit::ai;
 
     /// A red square of 5 pt.
@@ -569,6 +581,60 @@ mod tests {
         assert_eq!((only(&doc).1, mask_depth(&doc)), (None, None));
     }
 
+    /// An object whose scaled depth is larger than one may be is on no plane, in an opacity mask too;
+    /// the grid and the objects at depths that fit stay.
+    #[test]
+    fn an_object_scaled_too_deep_is_on_no_plane() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let on = |doc: &mut Document, depth| {
+            let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment::new("left", depth)));
+            n
+        };
+        for (i, depth) in [200_000.0, -200_000.0, 100_000.0, 3.0].into_iter().enumerate() {
+            let object = on(&mut doc, depth);
+            doc.insert(Some(layer), i, object).unwrap();
+        }
+        let (mut masked, art) = (on(&mut doc, 4.0), on(&mut doc, 200_000.0));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        doc.insert(Some(layer), 4, masked).unwrap();
+        doc.unknown.insert(super::GRID_KEY.into(), json!({"origin": [50.0, 80.0]}));
+        super::scale_perspective(&mut doc, 10.0);
+        assert_eq!(doc.unknown[super::GRID_KEY], json!({"origin": [500.0, 800.0]}));
+        let depth = |n: &Node| n.extras().perspective.as_ref().map(|a| a.depth);
+        let objects = doc.layers[0].children().unwrap();
+        assert_eq!(objects.iter().map(|n| depth(n)).collect::<Vec<_>>(), [None, None, Some(1.0e6), Some(30.0), Some(40.0)]);
+        assert_eq!(depth(&objects[4].extras().mask.as_ref().unwrap().art), None);
+    }
+
+    /// Nested groups go on the plane their objects share from the inside out, and nothing in a group
+    /// on a plane is on one itself, also where the group's own plane isn't that of all its objects.
+    #[test]
+    fn nothing_in_a_group_on_a_plane_is_on_one() {
+        let mut doc = Document::new(100.0, 100.0);
+        let on = |mut n: Node, plane: Option<&str>| {
+            n.extras_mut().perspective = plane.map(|p| Box::new(PerspectiveAttachment::new(p, 0.0)));
+            Arc::new(n)
+        };
+        let mut path = |plane| on(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default()), plane);
+        let shared = Node::group(NodeId(901), vec![path(Some("left")), path(Some("left"))]);
+        let shared = Node::group(NodeId(902), vec![path(Some("left")), Arc::new(shared)]);
+        let mixed = Node::group(NodeId(903), vec![path(Some("left")), path(Some("ground")), path(None)]);
+        let mut own = |plane| on(Node::group(NodeId(904), vec![path(Some("left")), Arc::new(mixed.clone())]), plane);
+        let (own, none) = (own(Some("right")), own(None));
+        let planes = |mut n: Arc<Node>| {
+            let at = super::attach_groups(&mut n).map(|a| a.plane);
+            let mut all = vec![];
+            n.walk(&mut |c| all.push(c.extras().perspective.as_ref().map(|a| a.plane.clone())));
+            assert_eq!(at, all[0]);
+            all.into_iter().map(|p| p.unwrap_or_default()).collect::<Vec<_>>()
+        };
+        assert_eq!(planes(Arc::new(shared)), ["left", "", "", "", ""]);
+        assert_eq!(planes(own), ["right", "", "", "", "", ""]);
+        assert_eq!(planes(none), ["", "left", "", "left", "ground", ""]);
+    }
+
     /// A clipping group whose compound clipping path has subpaths that paint differently, so that its
     /// fill is read apart from it, is on the plane of its objects, whether the plane is given for the
     /// compound path or for its subpaths.
@@ -635,13 +701,11 @@ mod tests {
         }
     }
 
-    /// What follows the plug-in's `XP` is for the object it drew, a group or a path.
+    /// What follows the plug-in's `XP` is for the group it drew.
     #[test]
     fn a_dictionary_after_the_plug_in_is_for_what_it_drew() {
-        for drawn in [square(), format!("u\n{}U\n", square())] {
-            let art = format!("{drawn}(Adobe Perspective Plugin Group) 1 0 0 XP\n{}", ai::on_plane(1, 0.0));
-            let doc = crate::import::ai::read(ai::perspective_file(&ai::two_point_grid(), &art).as_bytes(), true).unwrap().doc;
-            assert_eq!(only(&doc).1, Some(("right", 0.0)), "{drawn}");
-        }
+        let art = format!("u\n{}U\n(Adobe Perspective Plugin Group) 1 0 0 XP\n{}", square(), ai::on_plane(1, 0.0));
+        let doc = crate::import::ai::read(ai::perspective_file(&ai::two_point_grid(), &art).as_bytes(), true).unwrap().doc;
+        assert_eq!(only(&doc).1, Some(("right", 0.0)));
     }
 }

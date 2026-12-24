@@ -269,6 +269,32 @@ fn a_group_is_on_the_plane_its_objects_share() {
     assert_eq!(attached_roots(&s.doc().unwrap().doc).len(), 2 + 2 + 1);
 }
 
+/// The file's grid leaves out what the document has a default for and gives offsets of 0: a command
+/// that changes nothing still records no undo step, and one that changes the grid records one.
+#[test]
+fn a_command_that_changes_nothing_in_an_opened_file_records_no_undo_step() {
+    for entries in [ai::two_point_grid(), one_point_grid()] {
+        // On the right plane in both grids.
+        let wall = if entries[0].1.starts_with('1') { 0 } else { 1 };
+        let art = square(10.0, &ai::on_plane(wall, 0.0)) + &square(20.0, "");
+        let mut s = opened(&ai::perspective_file(&entries, &art));
+        let found = objects(&s);
+        assert_eq!(found.iter().map(attachment).collect::<Vec<_>>(), [Some((Plane::Right, 0.0)), None]);
+        let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+        let before = steps(&s);
+        for (command, params) in [
+            ("perspective.grid.set", json!({})),
+            ("perspective.attach", json!({"ids": [found[0].id.0], "plane": "right"})),
+            ("perspective.release", json!({"ids": [found[1].id.0]})),
+        ] {
+            s.execute(command, &params).unwrap();
+            assert_eq!(steps(&s), before, "{command} in a {:?} grid", entries[0]);
+        }
+        s.execute("perspective.grid.set", &json!({"cell": 5})).unwrap();
+        assert_eq!(steps(&s), before + 1);
+    }
+}
+
 /// Art placed from a file as an editable copy, or pasted from a copied file, is on no plane: the
 /// planes are those of the file's grid, which doesn't come along.
 #[test]

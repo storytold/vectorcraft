@@ -1,7 +1,8 @@
 //! Hand-written Illustrator editing data (the format `vectorcraft_eps`'s reader documents) and the
 //! EPS, `.ai` and PDF files that carry it, for import tests. Nothing here comes from files another
-//! app wrote, except the key names that [`pdf`] uses, the XML node keys of [`xml_node`] and
-//! the keys of [`on_path_record`] and [`on_path_member`].
+//! app wrote, except the key names that [`pdf`] uses, the XML node keys of [`xml_node`],
+//! the keys of [`on_path_record`] and [`on_path_member`], and those of [`perspective_file`],
+//! [`two_point_grid`] and [`on_plane`].
 
 /// Editing data of a `width` × `height` page: header comments (the art's bounding box and the crop
 /// marks are the page), `body` (setup and layers), the trailer.
