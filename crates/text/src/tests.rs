@@ -694,6 +694,95 @@ fn underline_and_strikethrough_bars() {
     assert!(decorations(&layout(db(), &point("ab", style(20.0))), db(), &point("ab", style(20.0))).is_empty());
 }
 
+/// The letter of [`db_with_cff`]'s added font, a single upright box: its `CFF2` outline runs against
+/// `glyf` ones, such as the stem of "I" in the default font.
+const CFF: char = crate::test_fonts::VARIED_VERTICAL_GLYPH;
+
+/// The bundled fonts and the family of [`CFF`]'s font.
+fn db_with_cff() -> FontDb {
+    let db = FontDb::with_font_dirs(vec![]);
+    assert!(db.add_font(crate::test_fonts::cff2_vertical_metrics_font(0, 0, false).expect("the test font builds")) > 0);
+    db
+}
+
+/// A 20 pt run of `ch` ([`CFF`] in its own font).
+fn plain_run(ch: char) -> TextRun {
+    let mut st = style(20.0);
+    if ch == CFF {
+        st.font_family = crate::test_fonts::VARIABLE_LIGATURE_CARET_FAMILY.into();
+    }
+    TextRun { text: ch.into(), style: st, inline: None }
+}
+
+fn struck_run(ch: char) -> TextRun {
+    let mut run = plain_run(ch);
+    run.style.strikethrough = true;
+    run
+}
+
+/// Glyph `g`'s outline as its font draws it, in text space.
+fn font_outline(db: &FontDb, g: &PositionedGlyph) -> kurbo::BezPath {
+    g.xf * (*db.outline(&db.face_by_id(g.font_id).unwrap(), g.gid)).clone()
+}
+
+/// `CFF` outlines run against `glyf` ones: under a strikethrough, a letter of either kind stays
+/// filled where the bar crosses it, in its run's path and in the whole type's, also when one type
+/// object has both.
+#[test]
+fn a_strikethrough_leaves_letters_of_either_outline_format_filled() {
+    let db = db_with_cff();
+    for runs in [vec![struck_run(CFF)], vec![struck_run('I')], vec![struck_run(CFF), struck_run('I')], vec![struck_run('I'), struck_run(CFF)]] {
+        let name: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let mut t = point("", style(20.0));
+        t.runs = runs;
+        let l = layout(&db, &t);
+        let bars = decorations(&l, &db, &t);
+        assert_eq!((l.glyphs.len(), bars.len()), (t.runs.len(), t.runs.len()), "{name}");
+        let mut whole = l.to_bezpath();
+        bars.iter().for_each(|(_, bar)| whole.extend(bar.iter()));
+        for (g, (_, bar)) in l.glyphs.iter().zip(&bars) {
+            let crossing = Point::new(g.outline.bounding_box().center().x, bar.bounding_box().center().y);
+            assert!(g.outline.winding(crossing) != 0 && bar.winding(crossing) != 0, "{name}, run {}: the bar crosses the letter", g.run);
+            let mut run = g.outline.clone();
+            run.extend(bar.iter());
+            assert_ne!(run.winding(crossing), 0, "{name}, run {}: no hole in its own path", g.run);
+            assert_ne!(whole.winding(crossing), 0, "{name}, run {}: no hole in the whole type's path", g.run);
+        }
+    }
+}
+
+/// Bars leave type whose outlines all run one way as its fonts draw it. In type that mixes both
+/// ways, the fewer letters are turned round, an undecorated run's too.
+#[test]
+fn bars_turn_only_the_fewer_letters_of_type_that_mixes_directions() {
+    let db = db_with_cff();
+    assert!(font_outline(&db, &layout(&db, &TextObject { runs: vec![plain_run(CFF)], ..point("", style(20.0)) }).glyphs[0]).area() < 0.0);
+    // The runs, and which of their letters are turned.
+    let cases = [
+        (vec![struck_run(CFF)], vec![false]),
+        (vec![struck_run('I')], vec![false]),
+        (vec![struck_run(CFF), plain_run('I'), plain_run(CFF)], vec![false, true, false]),
+        (vec![struck_run('I'), plain_run(CFF), plain_run('I')], vec![false, true, false]),
+        // Without bars nothing is turned.
+        (vec![plain_run(CFF), plain_run('I')], vec![false, false]),
+        // A struck line break draws no bar.
+        (vec![plain_run(CFF), plain_run('I'), struck_run('\n')], vec![false, false]),
+    ];
+    for (runs, turned) in cases {
+        let t = TextObject { runs, ..point("", style(20.0)) };
+        let l = layout(&db, &t);
+        let got: Vec<bool> = l.glyphs.iter().map(|g| g.outline.area() * font_outline(&db, g).area() < 0.0).collect();
+        assert_eq!(got, turned, "{:?}", t.plain_text());
+    }
+    // Vertical type and type on a path draw no bars: nothing is turned there either.
+    let mixed = TextObject { runs: vec![struck_run(CFF), struck_run('I')], ..point("", style(20.0)) };
+    let path = PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (200.0, 0.0)).to_path(0.1));
+    for t in [TextObject { vertical: true, ..mixed.clone() }, TextObject { kind: TextKind::OnPath { path, start: 0.0, end: None }, ..mixed }] {
+        let l = layout(&db, &t);
+        assert!(l.glyphs[0].outline.area() < 0.0 && l.glyphs[1].outline.area() > 0.0, "vertical {}", t.vertical);
+    }
+}
+
 #[test]
 fn all_caps() {
     let a = width(&point("abc", CharStyle { all_caps: true, ..style(10.0) }));

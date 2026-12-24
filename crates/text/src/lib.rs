@@ -176,7 +176,9 @@ impl Default for LayoutOptions {
 /// One laid-out glyph.
 #[derive(Clone, Debug)]
 pub struct PositionedGlyph {
-    /// Outline in text space.
+    /// Outline in text space. Its contours run the way the font draws them, except in horizontal
+    /// type with an underline or strikethrough whose glyphs run both ways (`glyf` and `CFF` fonts
+    /// together): there the fewer glyphs are turned round to run as the others do.
     pub outline: BezPath,
     /// Index of the run (`TextObject::runs`) the glyph came from.
     pub run: usize,
