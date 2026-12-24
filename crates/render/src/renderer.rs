@@ -28,7 +28,7 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
 mod images;
-pub(crate) use images::image_tint;
+pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
@@ -216,6 +216,7 @@ impl Renderer {
             stacks: None,
             stacked: None,
             piece_clip: None,
+            kept_tiles: None,
             stacked_page: 0,
             bilevel: HashMap::new(),
             stack_work: 0,
@@ -642,6 +643,7 @@ impl Renderer {
         self.mask_art_depth = 0;
         self.masks_retried = 0;
         self.placed_frame = None;
+        self.kept_tiles = None;
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
         self.sweep_blends();
@@ -689,6 +691,7 @@ impl Renderer {
     /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
     /// so the nodes they hold go with them).
     fn end_frame(&mut self) {
+        self.kept_tiles = None;
         self.placed_proof_art.retain(|_, entry| entry.stamp == self.stamp);
         let g = self.stamp;
         self.sweep_node_geometry();

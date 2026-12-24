@@ -3193,3 +3193,31 @@ fn tiny_pieces_of_a_bent_image_share_its_pixels() {
         assert!(unlike(&r, |_, _| page) > ON_EDGES, "{what}: the image shows");
     }
 }
+
+/// Zoomed far out from a view that made only the tiles in it, a frame of kept images draws the pieces
+/// over those tiles from one picture of them, whatever other tiles are missing.
+#[test]
+fn tiny_pieces_of_a_bent_image_draw_from_its_kept_tiles() {
+    // GUARDS: the canvas showed a gray box for a tiny piece until its image was made whole.
+    use crate::images::WINDOW_PIXELS;
+    let (w, h) = (2500, 2100);
+    // Its own image: no other test keeps it whole.
+    let gray = wave(w, h, false).into_iter().map(|g| 255 - g).collect();
+    let bend = Bend { map: |p| craft_geom::Point::new(p.x * 0.03 - 6.0, p.y * 0.03 + 150.0), masked: false, pixelated: false };
+    let d = bent(image::GrayImage::from_raw(w, h, gray).unwrap().into(), bend, Some(false));
+    // Neither the first column of tiles nor the last row: the image ends at 162 pt, this view at 156.
+    let zoomed = Affine::scale(40.0) * Affine::translate((0.0, -146.0));
+    WINDOW_PIXELS.with(|n| n.set(0));
+    Renderer::new().render(&d, 640, 400, zoomed, &RenderOptions::default());
+    assert!(WINDOW_PIXELS.with(std::cell::Cell::get) > 0, "only tiles are made");
+    WINDOW_PIXELS.with(|n| n.set(0));
+    let kept = RenderOptions { kept_images_only: true, image_mips: true, ..Default::default() };
+    let r = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &kept);
+    let held = WINDOW_PIXELS.with(std::cell::Cell::get);
+    assert!(held > 0, "drawn from tiles");
+    assert!(held <= (w * h) as usize, "{held} pixels");
+    let want = Renderer::new().render(&d, 300, 300, Affine::IDENTITY, &RenderOptions::default());
+    // The pieces below reach the last row of tiles.
+    let off = unlike(&r, |x, y| if y < 159 { want.pixel(x, y) } else { r.pixel(x, y) });
+    assert!(off < ON_EDGES, "{off} pixels differ");
+}

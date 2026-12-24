@@ -686,7 +686,7 @@ impl Renderer {
     /// `tint`, when the store holds the whole level or its visible tiles, marked used there;
     /// `None` when it draws the full pixels or the visible mip pixels are yet to be made.
     fn kept_mip(
-        &self,
+        &mut self,
         f: &Frame,
         (im, area): (&vectorcraft_doc::ImageObject, Option<&BezPath>),
         embedded: bool,
@@ -700,7 +700,7 @@ impl Renderer {
         if level == 0 {
             return None;
         }
-        kept_level(f, im, area, &key, (w, h), level, true)
+        kept_level(f, (im, area), &key, (w, h), level, true, &mut self.kept_tiles)
     }
 
     /// The pixels of image `im` (its inks shown as `embedded` says, [`Self::image_pixmap`]) that
@@ -709,7 +709,7 @@ impl Renderer {
     /// draw, else the nearest finer one (the full pixels last), else the nearest coarser one. `None`
     /// when the store holds none. Nothing is marked used.
     fn nearest_kept(
-        &self,
+        &mut self,
         f: &Frame,
         (im, area): (&vectorcraft_doc::ImageObject, Option<&BezPath>),
         embedded: bool,
@@ -720,8 +720,9 @@ impl Renderer {
         let (key, (w, h)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), embedded, grey)?;
         let key = shown_key(f, key, grey, tint);
         let level = mip_level(m, w, h);
-        let at = |l: u8| kept_level(f, im, area, &key, (w, h), l, false);
-        (0..=level).rev().find_map(at).or_else(|| (level + 1..=16).find_map(at))
+        let shared = &mut self.kept_tiles;
+        let at = |l: u8| kept_level(f, (im, area), &key, (w, h), l, false, shared);
+        (0..=level).rev().chain(level + 1..=16).find_map(at)
     }
 
     /// Whether the shared store notes image `key` (or `own`), or the image an adjusted image is
@@ -775,10 +776,27 @@ struct Window {
     /// Its first pixel and its size, inside the tiles.
     at: (u32, u32),
     size: (u32, u32),
+    /// It is for an area so small that each of an image's pieces would reach over many others: the
+    /// pieces share pixels instead of each taking its own ([`visible_tiles`]).
+    tiny: bool,
     level: ImageLevel,
 }
 
 impl Window {
+    /// All the pixels of tiles `cols` × `rows` of `level`.
+    fn of_tiles(cols: [u32; 2], rows: [u32; 2], level: ImageLevel) -> Self {
+        let t = images::TILE;
+        let side = |[first, last]: [u32; 2], n: u32| ((last + 1) * t).min(n) - first * t;
+        let size = (side(cols, level.size.0), side(rows, level.size.1));
+        Self { cols, rows, at: (cols[0] * t, rows[0] * t), size, tiny: false, level }
+    }
+
+    /// The tiles from its first or `other`'s to its last or `other`'s, a window of the same level.
+    fn joined(&self, other: &Self) -> Self {
+        let join = |a: [u32; 2], b: [u32; 2]| [a[0].min(b[0]), a[1].max(b[1])];
+        Self::of_tiles(join(self.cols, other.cols), join(self.rows, other.rows), self.level)
+    }
+
     /// The tiles, row by row.
     fn tiles(&self) -> impl Iterator<Item = (u32, u32)> {
         let ([c0, c1], [r0, r1]) = (self.cols, self.rows);
@@ -802,38 +820,71 @@ impl Window {
     }
 }
 
+/// The kept tiles in view of level `key`, put together for the tiny pieces of a bent image.
+pub(crate) struct KeptTiles {
+    key: images::ImageKey,
+    /// The (column, row) of each tile in `pm`: the rest of `window` is clear.
+    tiles: Vec<(u32, u32)>,
+    window: Window,
+    pm: Arc<Pixmap>,
+}
+
 /// A retained whole level or all its derived tiles that show ([`visible_tiles`]), without
-/// decoding or conversion.
+/// decoding or conversion. Tiny areas ([`Window::tiny`]) are drawn only in a frame of kept
+/// images (not `touch`), from `shared`: made for the first of them and again, larger, for one that
+/// needs other tiles.
 fn kept_level(
     f: &Frame,
-    im: &vectorcraft_doc::ImageObject,
-    area: Option<&BezPath>,
+    (im, area): (&vectorcraft_doc::ImageObject, Option<&BezPath>),
     key: &images::ImageKey,
     (w, h): (u16, u16),
     level: u8,
     touch: bool,
+    shared: &mut Option<KeptTiles>,
 ) -> Option<Shown> {
     let key = images::ImageKey { mip: level, ..key.clone() };
     if let Some(pm) = lookup(&key, touch) {
         return Some(Shown::mip(pm, (w, h), level));
     }
     let level = ImageLevel::new((w, h), level);
-    // `None` for a tiny area too: a full frame makes the whole level for it.
-    let window = visible_tiles(f, im, area, level)?;
+    let mut window = visible_tiles(f, im, area, level)?;
+    let tiny = window.tiny;
+    if tiny && touch {
+        // A frame that makes pixels makes the whole level instead ([`in_view`]).
+        return None;
+    }
+    let made = shared.as_ref().filter(|made| tiny && made.key == key);
+    if let Some(made) = made.filter(|made| window.tiles().all(|tile| made.tiles.contains(&tile))) {
+        return Some(Shown { pm: made.pm.clone(), level, at: made.window.at });
+    }
     // Retain every tile before allocating: nearest_kept probes finer levels on a miss,
     // whose windows can approach the source size. The Arcs also prevent eviction
     // between this availability check and assembly.
-    let tiles = window
-        .tiles()
-        .map(|(col, row)| lookup(&images::ImageKey { tile: Some((col as u16, row as u16)), ..key.clone() }, touch).map(|tile| ((col, row), tile)))
-        .collect::<Option<Vec<_>>>()?;
+    let kept = |(col, row): (u32, u32)| {
+        lookup(&images::ImageKey { tile: Some((col as u16, row as u16)), ..key.clone() }, touch).map(|tile| ((col, row), tile))
+    };
+    let mut tiles = window.tiles().map(kept).collect::<Option<Vec<_>>>()?;
+    if tiny {
+        // With its own tiles kept, those in view that are kept too: a full frame makes only the
+        // tiles under the pieces it shows, and each piece places the view elsewhere in the image.
+        window = visible_tiles(f, im, None, level)?;
+        if let Some(made) = made {
+            window = window.joined(&made.window);
+        }
+        let rest: Vec<_> = window.tiles().filter(|tile| tiles.iter().all(|(own, _)| own != tile)).filter_map(kept).collect();
+        tiles.extend(rest);
+    }
     let mut out = window.pixmap();
     #[cfg(test)]
     images::KEPT_WINDOW_PIXELS.with(|n| n.set(n.get() + out.data().len()));
-    for (tile, pm) in tiles {
-        window.paste(&mut out, &pm, tile);
+    for (tile, pm) in &tiles {
+        window.paste(&mut out, pm, *tile);
     }
-    Some(Shown { pm: Arc::new(out), level, at: window.at })
+    let (pm, at) = (Arc::new(out), window.at);
+    if tiny {
+        *shared = Some(KeptTiles { key, tiles: tiles.into_iter().map(|(tile, _)| tile).collect(), window, pm: pm.clone() });
+    }
+    Some(Shown { pm, level, at })
 }
 
 /// Image pixels `pm` (kept as `key`) as [`Renderer::draw_image_in`] draws them: in greyscale with
@@ -869,7 +920,8 @@ fn shown_pixmap(
 /// ([`shown_pixmap`]: colorized, separated or proofed), more than one tile of them is made, and
 /// some are out of view. `None` otherwise: all the pixels are made, as they are for a CMYK image's
 /// own inks (made from the whole image's). With `area`, all that shows of the image,
-/// the window is the part of those tiles under it, and `None` where [`visible_tiles`] gives none.
+/// the window is the part of those tiles under it. `None` too for a tiny area ([`Window::tiny`]):
+/// the level is made whole, and its pieces share it.
 fn in_view(
     f: &Frame,
     im: &vectorcraft_doc::ImageObject,
@@ -891,7 +943,7 @@ fn in_view(
     if window.cols == [0, last_col] && window.rows == [0, last_row] {
         return None;
     }
-    if area.is_some() { visible_tiles(f, im, area, level) } else { Some(window) }
+    if area.is_some() { visible_tiles(f, im, area, level).filter(|window| !window.tiny) } else { Some(window) }
 }
 
 /// The tiles in view, whole, including those of a whole level when every tile is in view.
@@ -901,8 +953,8 @@ fn in_view(
 /// they lie in. A bent image draws each of its pieces this way, and the frame holds the pixels of
 /// every piece until it is painted: all that is in view for each would take gigabytes.
 ///
-/// `None` when the view has no finite place on the image, and for an area only a few device pixels
-/// across of a much larger image: its pieces share the whole level.
+/// The window is [`Window::tiny`] for an area only a few device pixels across of a much larger image.
+/// `None` when the view has no finite place on the image.
 fn visible_tiles(f: &Frame, im: &vectorcraft_doc::ImageObject, area: Option<&BezPath>, level: ImageLevel) -> Option<Window> {
     let (w, h) = level.size;
     let to_level = (im.xf * Affine::scale_non_uniform(im.width as f64 * level.pixel.0, im.height as f64 * level.pixel.1)).inverse();
@@ -917,29 +969,31 @@ fn visible_tiles(f: &Frame, im: &vectorcraft_doc::ImageObject, area: Option<&Bez
     let pixels = |lo: f64, hi: f64, n: u32| [lo, hi].map(|v| v.clamp(0.0, f64::from(n.saturating_sub(1))) as u32);
     // The view in the level's pixels, a couple wider for smoothing at its edge.
     let (mut xs, mut ys) = (pixels(x0 - 2.0, x1 + 2.0, w), pixels(y0 - 2.0, y1 + 2.0, h));
+    let mut tiny = false;
     if let Some(path) = area {
         let under = (to_level * path).bounding_box();
         // A device pixel the area only touches is sampled at its center, outside the area.
         let [a, b, c, d, _, _] = (to_level * f.view.inverse()).as_coeffs();
         let (px, py) = (a.abs() + c.abs(), b.abs() + d.abs());
-        // With over 16 of the level's pixels to a device pixel, an area under 4 device pixels
-        // across: each of an image's pieces would reach over many others.
-        let tiny = |px: f64, side: f64| px > 16.0 && px * 4.0 > side;
-        if tiny(px, under.width()) || tiny(py, under.height()) || ![px, py].iter().all(|v| v.is_finite()) || !under.is_finite() {
-            return None;
+        let finite = px.is_finite() && py.is_finite() && under.is_finite();
+        // With over 16 of the level's pixels to a device pixel, an area under 4 device pixels across.
+        let small = |px: f64, side: f64| px > 16.0 && px * 4.0 > side;
+        tiny = !finite || small(px, under.width()) || small(py, under.height());
+        // The tiles under a tiny area alone: the ones a full frame made for it, zoomed in.
+        let (px, py) = if tiny { (0.0, 0.0) } else { (px, py) };
+        if finite {
+            // An area out of view keeps a pixel at the view's edge.
+            let within = |[lo, hi]: [u32; 2], [first, last]: [u32; 2]| [lo.clamp(first, last), hi.clamp(first, last)];
+            xs = within(pixels(under.x0 - px - 2.0, under.x1 + px + 2.0, w), xs);
+            ys = within(pixels(under.y0 - py - 2.0, under.y1 + py + 2.0, h), ys);
         }
-        // An area out of view keeps a pixel at the view's edge.
-        let within = |[lo, hi]: [u32; 2], [first, last]: [u32; 2]| [lo.clamp(first, last), hi.clamp(first, last)];
-        xs = within(pixels(under.x0 - px - 2.0, under.x1 + px + 2.0, w), xs);
-        ys = within(pixels(under.y0 - py - 2.0, under.y1 + py + 2.0, h), ys);
     }
     let t = images::TILE;
     let (cols, rows) = (xs.map(|v| v / t), ys.map(|v| v / t));
     if area.is_none() {
-        let whole = |[first, last]: [u32; 2], n: u32| [first * t, ((last + 1) * t).min(n).saturating_sub(1)];
-        (xs, ys) = (whole(cols, w), whole(rows, h));
+        return Some(Window::of_tiles(cols, rows, level));
     }
-    Some(Window { cols, rows, at: (xs[0], ys[0]), size: (xs[1] - xs[0] + 1, ys[1] - ys[0] + 1), level })
+    Some(Window { cols, rows, at: (xs[0], ys[0]), size: (xs[1] - xs[0] + 1, ys[1] - ys[0] + 1), tiny, level })
 }
 
 /// Convert opaque samples before averaging, only under the visible mip tiles. Tile boundaries
