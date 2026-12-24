@@ -376,6 +376,11 @@ private editing data. VectorCraft:
   character for some codes, and decodes `GBT`, `GBT-EUC`, `GBTpc-EUC`, `CNS2` and `KSC-Johab` type byte by byte with
   the CMap removed from the font name. A font whose name ends in `-H` or `-V` without a `TZ` that gives encoding pairs
   is read with the `H` or `V` CMap.
+  Its type in a plain Chinese system font (SimSun, SimHei, Microsoft YaHei and their kin in GBK; MingLiU, DFKaiShu,
+  Microsoft JhengHei, LiGothic and their kin in Big5) is read in that font's own encoding when the font's `TZ` gives no
+  encoding pairs and turns off the default encoding (#9375). A string with bytes that aren't valid in that encoding and
+  no character of more than one byte is read byte by byte, also when it has GBK's single-byte euro sign. Other fonts
+  without a CMap in their name, and these fonts without such a `TZ`, are read byte by byte.
   Its area type with several linked areas opens as threaded frames, one for each area with its own matrix,
   and the story flows through them.
   Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object, the
