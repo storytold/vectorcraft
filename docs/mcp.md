@@ -2867,7 +2867,7 @@ keeps hidden art (`hiddenLayers: true`) is large enough for that art too, except
 and Pathfinder effects, which the file does not hold. One written as SVG Tiny has no room for the shadows, glows, blurs
 and feathers that the file leaves out. An SVG of an artboard keeps the artboard's size.
 `artboard.fitToArt` measures the art on its artboard the same way, except that it measures a brushed stroke by the
-stroke's width.
+stroke's width. It leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -15257,7 +15257,7 @@ inner lobes, so a crop can have empty space where a lobe was left out. The crop 
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
 their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width.
+brushed stroke by its width, and leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 

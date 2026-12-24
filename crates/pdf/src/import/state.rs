@@ -120,6 +120,8 @@ pub(super) struct Builder<'p> {
     pub(super) page_boxes: Vec<Rect>,
     /// The area the interpreter draws ([`Builder::place_page`]).
     pub(super) view: Rect,
+    /// The area where the art read now can show: that of the page, or the cell of a pattern.
+    pub(super) seen: Rect,
     /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
     /// clip to one of `page_boxes`, which has no frame.
     pub(super) clips: Vec<(Rect, bool)>,

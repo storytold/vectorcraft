@@ -822,6 +822,130 @@ fn output_bounds_hold_brush_art_after_the_placement_budget() {
     assert!(b.x0 <= 0.5, "the repeat's brush art after the placement budget: {b:?}");
 }
 
+/// The bounds of `n` with a Transform effect of `params` in `d` ([`wide_nib_doc`]): measured by itself,
+/// and past the first 4,096 placements, which instances of the symbol Nib take. With `on_stroke` the
+/// effect is on a stroke of `n`.
+fn transformed_bounds(mut d: Document, mut n: Node, params: serde_json::Value, on_stroke: bool) -> (Rect, Rect) {
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    if on_stroke {
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        n.appearance.stroke_mut().unwrap().effects.push(effect);
+    } else {
+        n.appearance.effects.push(effect);
+    }
+    let alone = output_bounds(&holding(d.clone(), n.clone())).unwrap();
+    let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
+    let plain = Arc::new(plain);
+    let mut children = vec![plain; 4096];
+    children.push(Arc::new(n));
+    let group = Node::group(d.alloc_id(), children);
+    (alone, output_bounds(&holding(d, group)).unwrap())
+}
+
+/// [`wide_nib_doc`] with its line as the symbol Nib, and an instance of it.
+fn nib_instance() -> (Document, Node) {
+    let mut d = wide_nib_doc();
+    let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+    let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
+    (d, n)
+}
+
+/// Past the first 4,096 placements, a symbol instance and a repeat whose Transform effect scales their
+/// strokes, once or in copies or on the instance's stroke, have the room their brush art takes when it
+/// is measured by itself.
+#[test]
+fn output_bounds_hold_the_brush_art_a_transform_effect_scales_after_the_placement_budget() {
+    let scaled = serde_json::json!({"scaleH": 500, "scaleV": 500, "strokes": true});
+    let copied = serde_json::json!({"scaleH": 300, "scaleV": 300, "strokes": true, "copies": 2});
+    for (what, params) in [("an instance", &scaled), ("copies", &copied), ("a repeat", &scaled), ("a stroke of an instance", &scaled)] {
+        let (mut d, mut n) = nib_instance();
+        if what == "a repeat" {
+            let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+            n = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 100.0, 100.0)));
+        }
+        let (alone, b) = transformed_bounds(d, n, params.clone(), what == "a stroke of an instance");
+        // The nib's 50 pt reach grows 5 times, or 9 times in the second copy.
+        assert!(alone.width() >= 490.0, "{what} by itself: {alone:?}");
+        let held = b.x0 <= alone.x0 + 0.5 && b.y0 <= alone.y0 + 0.5 && b.x1 >= alone.x1 - 0.5 && b.y1 >= alone.y1 - 0.5;
+        assert!(held, "{what}: {b:?} leaves out part of {alone:?}");
+    }
+}
+
+/// Past the first 4,096 placements, a symbol instance whose Transform effect keeps the stroke weights
+/// has room for an art brush with Scale Proportionately, which widens as its path gets longer.
+#[test]
+fn output_bounds_hold_a_proportional_art_brush_a_transform_effect_widens_after_the_placement_budget() {
+    let (mut d, n) = nib_instance();
+    let (black, clear) = (Paint::solid(Color::BLACK), Paint::None);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -50.0, 10.0, 50.0)), Appearance::basic(black, clear, 0.0));
+    let art = vectorcraft_brush::ArtBrush { art: square, scale: vectorcraft_brush::ArtScale::Proportional, ..Default::default() };
+    let mut lib = vectorcraft_brush::library(&d);
+    lib.push(vectorcraft_brush::Brush { name: "Grows".into(), kind: vectorcraft_brush::BrushKind::Art(art) });
+    vectorcraft_brush::store(&mut d, &lib);
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().brush = Some("Grows".into());
+    let (alone, b) = transformed_bounds(d, n, serde_json::json!({"scaleH": 500, "scaleV": 500}), false);
+    // The art is 200 pt wide on the 20 pt line, and 1,000 pt wide on the 100 pt line the effect draws.
+    assert!(alone.width() >= 990.0, "by itself: {alone:?}");
+    assert!(b.x0 <= alone.x0 + 0.5 && b.x1 >= alone.x1 - 0.5, "{b:?} leaves out part of {alone:?}");
+}
+
+/// Past the first 4,096 placements, a Transform effect that leaves the strokes of a symbol instance at
+/// their weight adds little room: one without Scale Strokes & Effects, and one whose copies stretch as
+/// much as they shrink.
+#[test]
+fn a_transform_effect_that_keeps_the_strokes_adds_little_room_after_the_placement_budget() {
+    let stretched = serde_json::json!({"scaleH": 200, "scaleV": 50, "strokes": true, "copies": 10});
+    for (what, params) in [("strokes kept", serde_json::json!({"scaleH": 500, "scaleV": 500})), ("stretched copies", stretched)] {
+        let (d, n) = nib_instance();
+        let (alone, b) = transformed_bounds(d, n, params, false);
+        let extra = b.height() - alone.height();
+        // Five times the nib's 50 pt reach would add 400 pt.
+        assert!(extra <= 380.0, "{what}: {b:?} is {extra} pt taller than {alone:?}");
+    }
+}
+
+/// The brush art in a template sublayer counts for a file that writes template layers when an effect of
+/// the layer around it, or of an instance of a symbol with that layer, reads the sublayer, and not when
+/// the layer has no effect or only a shadow. A file without template layers leaves it out.
+#[test]
+fn output_bounds_hold_the_brush_art_of_a_template_sublayer_an_effect_reads() {
+    let transform = Some("distort.transform");
+    for (look, reads, placed) in [(None, false, false), (Some("stylize.dropShadow"), false, false), (transform, true, false), (transform, true, true)]
+    {
+        let mut d = nib_doc();
+        let square = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(100.0, 45.0, 110.0, 55.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.push(Arc::new(line));
+        }
+        let mut d = holding(holding(d, square), notes);
+        if let Some(id) = look {
+            let mut dressed = d.layers[0].id;
+            if placed {
+                let art = std::mem::replace(&mut d.layers[0], Arc::new(Node::layer(dressed, "Art", vectorcraft_doc::LayerColor::Preset(0))));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+                let kind = NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY };
+                let instance = Node::new(d.alloc_id(), kind);
+                dressed = instance.id;
+                d = holding(d, instance);
+            }
+            let params = serde_json::json!({"moveV": 200});
+            d.node_mut(dressed).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        }
+        let held = output_bounds_as_held(&d).unwrap();
+        // The nib paints from x 40, and a shadow of the square starts past x 60.
+        assert_eq!(held.x0 < 41.0, reads, "{look:?}, placed: {placed}: {held:?}");
+        assert!(output_bounds(&d).unwrap().x0 > 60.0, "{look:?}, placed: {placed}: a file without template layers");
+    }
+}
+
 /// Past the first 4,096 placements, a blend between two hidden keys counts the brush art of the
 /// step it draws between them.
 #[test]

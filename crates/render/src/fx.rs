@@ -87,7 +87,7 @@ pub(crate) use brush_reach::{brush_art_bounds, pieces_bounds, pieces_outline};
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
 pub(crate) use pixels::{DrawWork, paint_names};
-pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
+pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, keeps_undrawn, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
     draws_in_bands, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
