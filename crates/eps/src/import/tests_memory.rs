@@ -117,7 +117,8 @@ fn what_a_program_holds_is_limited() {
 
 /// Each object drawn in a gradient, and each run of its type, holds a copy of the gradient, which
 /// counts for the program's 1 GiB of memory, as an image mask's or a gradient's copies of the name
-/// of its ink do. Type added to the path leaves no copy.
+/// of its ink do, once each. Type added to the path and an image mask that paints nothing leave no
+/// copy.
 #[test]
 fn the_paints_of_the_art_drawn_are_counted() {
     // Is less than 2 MB of the memory left?
@@ -134,22 +135,57 @@ fn the_paints_of_the_art_drawn_are_counted() {
     let changed = format!("0 setgray {{ pop pop 0 1 rmoveto S2 setpattern }} ({characters}) kshow");
     let gradient = format!("{GRADIENT} /S2 << /PatternType 2 /Shading S >> matrix makepattern def");
     let outlines = "/Ryumin-Light-90ms-RKSJ-H findfont 20 scalefont setfont 20 { <4142> false charpath newpath 0 0 moveto } repeat".to_string();
-    for drawing in ["", &outlines] {
+    for drawing in ["", &outlines, "20 { 1 1 true [1 0 0 1 0 0] { <00> } imagemask } repeat"] {
         assert!(!nearly_all(&gradient, drawing), "{drawing}");
     }
-    for drawing in
-        ["20 { 0 0 9 9 rectfill } repeat", "20 { 0 0 9 9 rectstroke } repeat", "20 { S shfill } repeat", "20 { (A) show } repeat", &tracked, &changed]
-    {
+    for drawing in [
+        "20 { 0 0 9 9 rectfill } repeat",
+        "20 { 0 0 9 9 rectstroke } repeat",
+        "20 { S shfill } repeat",
+        "20 { (A) show } repeat",
+        "20 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat",
+        "20 { 2 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat",
+        &tracked,
+        &changed,
+    ] {
         assert!(nearly_all(&gradient, drawing), "{drawing}");
     }
     // An ink with a name of 60,000 characters.
     let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
     let linear = "<< /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
     let patterns = format!("20 {{ << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern }} repeat");
-    assert!(!nearly_all(ink, ""));
-    for drawing in ["40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat", &patterns] {
+    // A gradient of two stops has two copies of the name: 120,000 bytes.
+    let shfills = |n: usize| format!("{n} {{ {linear} shfill }} repeat");
+    for drawing in ["", &shfills(9)] {
+        assert!(!nearly_all(ink, drawing), "{drawing}");
+    }
+    for drawing in ["40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat", &patterns, &shfills(20)] {
         assert!(nearly_all(ink, drawing), "{drawing}");
     }
+}
+
+/// A dictionary that a tint transform fills for the colors between two stops is as small as before
+/// once they are worked out, and counts for no more.
+#[test]
+fn a_dictionary_filled_between_the_stops_counts_as_before() {
+    let held = |value: &str| {
+        let before = live_bytes();
+        // Red goes from 1 to 0, so only the colors in the middle fill the dictionary.
+        let src = format!(
+            "/d 1 dict def << /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+             {{ pop dup 0.4 gt 1 index 0.6 lt and {{ 0 1 2000 {{ {value} }} for }} if 0 0 }}] /Coords [0 0 100 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill"
+        );
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{value}");
+        assert!(!it.out.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{value}: {:?}", it.out.warnings);
+        let held = live_bytes() - before;
+        it.release();
+        held
+    };
+    // The table for the 2,000 entries takes about 100 KB.
+    let (filled, unchanged) = (held("d exch 1 put"), held("d length pop pop"));
+    assert!(filled < unchanged + 10_000, "{filled} and {unchanged} bytes");
 }
 
 /// The gradient the program paints in counts once for as long as it does, however it was set, and

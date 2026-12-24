@@ -621,6 +621,35 @@ fn live_text_keeps_run_languages() {
     }
 }
 
+/// Runs keep their languages when their SVG is opened again, in area type and on a path, also a
+/// language the list lacks; a run in the default language stays without one.
+#[test]
+fn run_languages_read_back() {
+    let languages = [("Grün ", Some("de")), ("colour ", Some("en-GB")), ("other ", Some("x-unknown")), ("default", None)];
+    let runs: Vec<_> = languages.iter().map(|&(text, l)| run(text, CharStyle { language: l.map(Into::into), ..style(12.0) })).collect();
+    let area = area_doc(runs.clone(), 280.0, Justify::Left);
+    let mut line = BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((280.0, 100.0));
+    let mut text = TextObject::point(Point::ZERO, "", style(12.0));
+    text.runs = runs;
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    let mut on_path = Document::new(300.0, 200.0);
+    let node = Node::new(on_path.alloc_id(), NodeKind::Text(Box::new(text)));
+    on_path.insert(Some(on_path.layers[0].id), 0, node).unwrap();
+
+    for (name, doc) in [("area", &area), ("path", &on_path)] {
+        for fewer_tspans in [false, true] {
+            let svg = export(doc, &ExportOptions { fewer_tspans, ..Default::default() });
+            let back = the_text(&vectorcraft_svg::import(&svg).unwrap_or_else(|e| panic!("{name}: {e}\n{svg}")));
+            for (part, language) in languages {
+                let read = back.runs.iter().find(|r| r.text.contains(part.trim())).map(|r| r.style.language.as_deref());
+                assert_eq!(read, Some(language), "{name}, fewer tspans {fewer_tspans}, {part}: {:?}\n{svg}", back.runs);
+            }
+        }
+    }
+}
+
 /// Character Direction: live text writes each run set Left to Right as a bidi embedding
 /// (`direction` and `unicode-bidi`). Type with a run set Right to Left is written as outlines.
 #[test]
