@@ -88,6 +88,9 @@ pub(super) fn image_underlap(rect: Rect, clip: Option<PathData>, regions: &Regio
 
 /// [`image_underlap`], `None` when nothing is added or the clip is too complex to resolve.
 fn extended_image(rect: Rect, clip: Option<&PathData>, regions: &Regions, px: f64) -> Option<(Rect, Option<PathData>)> {
+    if !regions.iter().any(|(_, fill)| fill.covers()) {
+        return None;
+    }
     // A clip can be made of several areas that share edges, or cross itself. What it is made into
     // is resolved as well, since the clip is still grown by a pixel.
     let resolved = |path: &PathData| po::try_unite_all(&[(path, FillRule::NonZero)]).ok();

@@ -367,15 +367,18 @@ impl Outline {
             for i in 0..if sp.anchors.len() > 1 { sp.anchors.len() } else { 0 } {
                 let mut cubic = sp.segment(i);
                 let straight = sp.segment_is_line(i);
+                if !cubic.is_finite() {
+                    return Some(Self::default());
+                }
                 let mut steps = 1;
                 if straight {
                     (cubic.p1, cubic.p2) = (cubic.p0.lerp(cubic.p3, 1.0 / 3.0), cubic.p0.lerp(cubic.p3, 2.0 / 3.0));
                 } else {
                     let bend = |a: Point, b: Point, c: Point| ((a - b) + (c - b)).hypot();
                     let most = bend(cubic.p0, cubic.p1, cubic.p2).max(bend(cubic.p1, cubic.p2, cubic.p3));
-                    steps = ((0.75 * most / FLAT).sqrt().ceil() as usize).clamp(1, 512);
+                    steps = ((0.75 * most / FLAT).sqrt().ceil() as usize).max(1);
                 }
-                if lines.len() + steps > most_lines || vectorcraft_doc::cancel::is_cancelled() {
+                if steps > most_lines.saturating_sub(lines.len()) || vectorcraft_doc::cancel::is_cancelled() {
                     return None;
                 }
                 let mut from = (0.0, cubic.p0);
@@ -1447,6 +1450,34 @@ mod tests {
         assert!(arc.iter().map(off).all(|d| d <= HIDDEN + 1e-6));
         let turn = [Point::new(0.0, 0.0), Point::new(5.0, 0.0), Point::new(0.0, 0.0)];
         assert_eq!(simplified(&turn, REACH), turn);
+    }
+
+    /// The straight lines that stand for a curve stay near it however large it is, and a large curve
+    /// that needs more of them than there may be is left out.
+    #[test]
+    fn a_large_curve_gets_as_many_lines_as_it_needs() {
+        for radius in [100.0, 50_000.0] {
+            let circle = shapes::ellipse(Rect::new(-radius, -radius, radius, radius));
+            let outline = Outline::new(&circle, MAX_LINES).unwrap();
+            let off = |l: &Line| outline.curves[l.curve].cubic.eval(f64::midpoint(l.t.0, l.t.1)).distance(l.a.midpoint(l.b));
+            let most = outline.lines.iter().map(off).fold(0.0, f64::max);
+            assert!(most <= FLAT + 1e-6, "{most} off a circle of radius {radius} in {} lines", outline.lines.len());
+            assert!(Outline::new(&circle, outline.lines.len() - 1).is_none(), "radius {radius}");
+        }
+    }
+
+    /// An outline with a handle that isn't finite has no lines, and takes none from the other areas.
+    #[test]
+    fn a_handle_that_is_not_finite_leaves_only_its_own_outline_out() {
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let (left, right) = (square(0.0), square(10.0));
+        for far in [f64::INFINITY, f64::NAN] {
+            let mut path = shapes::ellipse(Rect::new(0.0, 50.0, 10.0, 60.0));
+            path.subpaths[0].anchors[0].h_out.x = far;
+            assert!(Outline::new(&path, MAX_LINES).unwrap().lines.is_empty(), "{far}");
+            let mut areas = Areas::new([(&left, 0), (&right, 0), (&path, 0)].into_iter(), 0, 0.25);
+            assert!(areas.extended(0, &left, &mut 1_000_000).is_some(), "{far}");
+        }
     }
 
     /// An outline with a coordinate that isn't finite has no lines, and nothing lies in it.
