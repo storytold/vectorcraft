@@ -18,7 +18,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, runs, source, unborrowed};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, never_runs, path_start, runs, source, unborrowed};
 use super::shared_process::{Scope, ignored, isolated, literal, one_item};
 use super::{
     File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
@@ -249,6 +249,9 @@ impl Search<'_> {
     /// and the key, and `through` those of every route.
     fn tests(&self, at: usize, held: &BTreeSet<String>, route: &mut Vec<usize>, through: &mut Vec<Span>) -> Tests {
         let file = self.file;
+        if never_runs(file, &self.all, at) {
+            return Tests::new();
+        }
         let own = holder(&self.all, at);
         // Code in a closure or a function of the test counts where that runs.
         let direct = |open: usize| own.is_none_or(|own| self.all[own].body.0 <= open);
@@ -684,6 +687,11 @@ mod tests {
             ("let unused = put;", 0),
             ("let _ = put;", 0),
             ("let kept = &put;\ndrop(kept);", 0),
+            ("let unused = Some(put);", 0),
+            ("let kept = Some(Box::new(put));\ndrop(kept);", 0),
+            ("let kept = Some(put);\nkept.unwrap()();", 1),
+            ("mod mem {\npub fn drop(f: impl FnOnce()) {\nf();\n}\n}\nmem::drop(put);", 1),
+            ("use std::mem;\nmem::drop(put);", 0),
             ("let kept = put;\nkept();", 1),
             ("let kept = put;\nlet again = &kept;\nlist.iter().for_each(again);", 1),
             ("let put = noop;\nput();", 0),
@@ -707,6 +715,8 @@ mod tests {
         assert_eq!(with(&own_process), 0, "in a process of its own");
         assert_eq!(with("let put = |key: &str| {\nlet late = || prime(&file(key), bytes, read);\n};\nput(\"k\");"), 0);
         assert_eq!(with(&format!("list.iter().for_each(|_| {k});").replace(";)", ")")), 1, "a closure without a name");
+        let closure = format!("|| {}", k.trim_end_matches(';'));
+        assert_eq!([with(&format!("let unused = Some({closure});")), with(&format!("run(Some({closure}));"))], [0, 1], "one in a `Some`");
     }
 
     #[test]

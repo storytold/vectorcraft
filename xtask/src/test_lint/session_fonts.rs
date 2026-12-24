@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, source};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, never_runs, source};
 use super::{File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, is_ident, norm, statement_start, words};
 
 /// Ways to name composite fonts.
@@ -54,7 +54,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         // The functions that lay out for the test: one that loses its loan is a change of the test.
         let mut through = vec![];
         for &at in &layouts {
-            let Some(own) = holder(&all, at) else { continue };
+            let Some(own) = holder(&all, at).filter(|_| !never_runs(file, &all, at)) else { continue };
             if all[own].body == body {
                 laid_out.push((at, arguments(m, at)));
             } else if !lends(all[own].span) {
@@ -62,7 +62,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                 // in the test, which it can call.
                 let nested = |call: usize| all.iter().any(|c| c.scope.is_none() && t.open < c.span.0 && c.span.0 < call && call < c.span.1);
                 let runs = |call: usize| t.open < call && call < t.close && (file.exec[call] == m[call] || nested(call));
-                let calls = calls_of(file, &all, own).into_iter().filter(|(call, _)| runs(*call));
+                let calls = calls_of(file, &all, own).into_iter().filter(|(call, _)| runs(*call) && !never_runs(file, &all, *call));
                 let from = laid_out_params(m, &all, own, at);
                 // A closure can also lay out a local of the test around it.
                 let captured = if all[own].scope.is_some() { arguments(m, at) } else { vec![] };
@@ -261,8 +261,14 @@ mod tests {
             ("{\nb.check(n);\ntext_of_a\n}", "draw(1);", 0),
             ("text_of_b", "let unused = || {\ndraw(1);\n};", 0),
             ("text_of_b", "let used = || {\ndraw(1);\n};\nused();", 1),
+            ("text_of_b", "let unused = Some(|| draw(1));", 0),
+            ("text_of_b", "let used = Some(|| draw(1));\nused.unwrap()();", 1),
         ] {
             assert_eq!(drawn(body, run), found, "{body} and {run:?}");
+        }
+        for (run, found) in [("let unused = Some(|| text_of_b);", 0), ("run(Some(|| text_of_b));", 1)] {
+            let run = run.replace("text_of_b", "vectorcraft_text::layout(FontDb::global(), &text(&b, 1))");
+            assert_eq!(drawn("n", &run), found, "{run}");
         }
         let given = |draw: &str| drawn(&format!("n;\nlet draw = |s: &Session| {draw}"), "draw(&a);");
         assert_eq!(given("vectorcraft_text::layout(FontDb::global(), &text(s, b.count()))"), 0, "`b` gives a number");

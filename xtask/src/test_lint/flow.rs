@@ -3,9 +3,9 @@
 
 use super::shared_process::{Scope, type_head};
 use super::{
-    File, angle_end, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start, closure_param_patterns,
-    closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, norm, skip_turbofish,
-    skip_ws, split_args, statement_end, statement_start, words,
+    File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
+    closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
+    matching, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -269,49 +269,166 @@ pub(super) fn runs(file: &File, all: &[Callable], own: usize) -> Vec<usize> {
         Some(_) => false,
         None => m[span.0..].starts_with(b"fn"),
     };
-    let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at));
+    let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at) && !binds(m, *at));
     let mut found: Vec<usize> = calls_of(file, all, own).into_iter().map(|(at, _)| at).collect();
-    found.extend(values.flat_map(|(at, _)| value_runs(file, all, name, at, 0)));
+    found.extend(values.flat_map(|(at, _)| value_runs(file, all, (at, at + name.len()), 0)));
     // A call through a local that renames it is found both ways.
     found.sort_unstable();
     found.dedup();
     found
 }
 
-/// Where the function or the closure runs that `name` at `at` is as a value: at `at`, or where the
-/// local that a `let` gives it to runs. `drop(put)` and a local that nothing uses do not run it.
-fn value_runs(file: &File, all: &[Callable], name: &str, at: usize, steps: usize) -> Vec<usize> {
-    let m = &file.m;
-    let own = (at, at + name.len());
-    let head = m[..at].trim_ascii_end();
+/// Whether the name at `at` is in the pattern of a `let`, which gives it to another value.
+fn binds(m: &[u8], at: usize) -> bool {
     // The name after `let` or `let mut`; `&mut put` is a value.
-    let bound = head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let");
-    let mutable = head.strip_suffix(b"mut").map(|head| head.trim_ascii_end()).filter(|head| head.ends_with(b"&"));
-    let borrowed = mutable.unwrap_or(head);
-    let given = borrowed.strip_suffix(b"&").map_or(borrowed, |head| head.trim_ascii_end());
-    let dropped = given.strip_suffix(b"(").is_some_and(|head| {
-        let end = head.trim_ascii_end().len();
-        let from = path_start(m, end);
-        let method = m[..from].trim_ascii_end().ends_with(b".");
-        m.get(skip_ws(m, own.1)) == Some(&b')') && !method && std_drop(file, all, (from, end))
-    });
+    let head = m[..at].trim_ascii_end();
     let start = skip_ws(m, statement_start(m, 0, at));
-    // `let (put, n) = …` gives the name to another value.
-    let pattern = m[start..].starts_with(b"let ") && at < let_pattern_end(m, start + "let".len());
-    if bound || pattern || dropped || steps > STEPS {
+    head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let")
+        || m[start..].starts_with(b"let ") && at < let_pattern_end(m, start + "let".len())
+}
+
+/// The innermost closure around `at` that no `let` binds to a name, inside its [`holder`]: from its
+/// parameters or its `move` to the end of its body.
+pub(super) fn unnamed(m: &[u8], all: &[Callable], at: usize) -> Option<Span> {
+    let from = holder(all, at).map_or(0, |own| all[own].body.0 + 1);
+    (from..at).rev().filter(|&pipe| m[pipe] == b'|').find_map(|pipe| {
+        let head = m[..pipe].trim_ascii_end();
+        let moved = head.strip_suffix(b"move").filter(|head| !head.last().copied().is_some_and(is_ident));
+        // `a | b` and `a || b` come after an operand.
+        let opens = matches!(head.last(), Some(b'(' | b'[' | b'{' | b',' | b'=' | b';' | b':' | b'&'))
+            || [&b"=>"[..], b"&mut", b"return"].iter().any(|before| head.ends_with(before));
+        if moved.is_none() && !opens {
+            return None;
+        }
+        let end = closure_params_end(m, pipe, at)?;
+        let close = closure_body_end(m, pipe, m.len())?;
+        (end < at && at <= close).then_some((moved.map_or(pipe, <[u8]>::len), close + 1))
+    })
+}
+
+/// Whether the code at `at` is in a closure without a name that nothing runs: `Some(|| put());`.
+pub(super) fn never_runs(file: &File, all: &[Callable], at: usize) -> bool {
+    unnamed(&file.m, all, at).is_some_and(|own| value_runs(file, all, own, 0).into_iter().all(|run| never_runs(file, all, run)))
+}
+
+/// Where the function or the closure that is the expression `value` runs: where it is written, or where
+/// the local that a `let` gives it to runs, also in a `Some(…)`, a `Box::new(…)`, a tuple, a list or a
+/// field. `drop(put)`, a statement of its own and a local that nothing uses do not run it.
+pub(super) fn value_runs(file: &File, all: &[Callable], value: Span, steps: usize) -> Vec<usize> {
+    let m = &file.m;
+    let written = vec![value.0];
+    if steps > STEPS {
         return vec![];
     }
-    let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
-    let Some((alias, value)) = given.filter(|&(_, value)| unborrowed(m, value) == own) else { return vec![at] };
-    if alias == "_" {
-        return vec![];
+    let (mut from, mut to) = value;
+    loop {
+        let mut head = m[..from].trim_ascii_end();
+        let mutable = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end).filter(|head| head.ends_with(b"&"));
+        head = mutable.unwrap_or(head);
+        head = head.strip_suffix(b"&").map_or(head, <[u8]>::trim_ascii_end);
+        // `Box::new(put) as Box<dyn Fn()>`
+        to = skip_ws(m, to);
+        if m[to..].starts_with(b"as ") {
+            while m.get(to).is_some_and(|c| !matches!(c, b',' | b';' | b')' | b']' | b'}')) {
+                to = if matches!(m[to], b'(' | b'[' | b'{') { matching(m, to).map_or(m.len(), |close| close + 1) } else { to + 1 };
+            }
+        }
+        let after = m.get(to).copied();
+        let last = head.last().copied();
+        // Anything else around it can run it: `put()`, `kept.unwrap()()`, `if let Some(put) = kept {`.
+        if !matches!(last, None | Some(b'(' | b'[' | b',' | b':' | b'=' | b';' | b'{' | b'}'))
+            || !matches!(after, Some(b',' | b')' | b']' | b'}' | b';'))
+        {
+            return written;
+        }
+        if after == Some(b';') && last == Some(b'=') {
+            let start = skip_ws(m, statement_start(m, 0, from));
+            let given = m[start..].starts_with(b"let ") && let_pattern_end(m, start + "let".len()) + 1 == head.len();
+            return if given { local_runs(file, all, start, to, steps) } else { written };
+        }
+        if after == Some(b';') && matches!(last, None | Some(b';' | b'{' | b'}')) {
+            return vec![];
+        }
+        let Some((open, close)) = enclosing_open(m, from).and_then(|open| Some((open, matching(m, open)?))) else { return written };
+        let end = m[..open].trim_ascii_end().len();
+        let path = path_start(m, end);
+        if m[open] == b'{' {
+            // `Kit { put: put }`, not a block.
+            if last != Some(b':') || !keeps(m, &norm(&m[path..end])) {
+                return written;
+            }
+            from = path;
+        } else if m[..end].ends_with(b"vec!") {
+            from = end - "vec!".len();
+        } else if path == end {
+            // A tuple, a list or parentheses, not `kept[0](put)`.
+            if m[..end].last().is_some_and(|c| matches!(c, b')' | b']' | b'>' | b'?' | b'!')) {
+                return written;
+            }
+            from = open;
+        } else if m[open] == b'[' || m[..path].trim_ascii_end().ends_with(b".") {
+            return written;
+        } else if std_drop(file, all, (path, end)) {
+            return vec![];
+        } else if keeps(m, &norm(&m[path..end])) {
+            from = path;
+        } else {
+            return written;
+        }
+        to = close + 1;
     }
-    let scope = (value.1, block_close(m, start));
-    let same = |at: usize| source(m, all, &alias, at) == Some(Source::Let(value));
-    let calls = calls_at(m, scope.0, scope.1).into_iter().filter(|(at, name, method)| !method && *name == alias && path_start(m, *at) == *at);
-    let mut found: Vec<usize> = calls.map(|(at, ..)| at).filter(|&at| same(at)).collect();
-    for (at, _) in locals(m, scope).into_iter().filter(|(at, name)| *name == alias && same(*at)) {
-        found.extend(value_runs(file, all, &alias, at, steps + 1));
+}
+
+/// Whether what the path makes only keeps what it gets: `Some`, the `new` of a type of the standard
+/// library, or a struct or an enum of the file. One with a `Drop` can run it, such as a guard, and so
+/// can a type of another file.
+fn keeps(m: &[u8], path: &str) -> bool {
+    let mut parts = path.rsplit("::");
+    let (name, owner) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    if matches!(name, "Some" | "Ok" | "Err") {
+        return true;
+    }
+    if name == "new" {
+        return matches!(owner, "Box" | "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock");
+    }
+    // `Kit::run(put)` can run it.
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return false;
+    }
+    // `Kit::Put` is a variant of `Kit`.
+    let kind = if owner.starts_with(|c: char| c.is_ascii_uppercase()) { owner } else { name };
+    let named = |from: usize| {
+        let from = skip_ws(m, from);
+        let path = &m[from..from + m[from..].iter().take_while(|&&c| is_ident(c) || c == b':').count()];
+        path.rsplit(|&c| c == b':').next() == Some(kind.as_bytes())
+    };
+    let declared = [&b"struct"[..], b"enum"].iter().any(|word| words(m, word, 0, m.len()).into_iter().any(|at| named(at + word.len())));
+    let drops = |at: usize| {
+        let after = skip_ws(m, at + "Drop".len());
+        m[after..].starts_with(b"for") && named(after + "for".len())
+    };
+    declared && !words(m, b"Drop", 0, m.len()).into_iter().any(drops)
+}
+
+/// Where what the `let` at `start` gives its locals runs, from the end of the statement at `end` on.
+fn local_runs(file: &File, all: &[Callable], start: usize, end: usize, steps: usize) -> Vec<usize> {
+    let m = &file.m;
+    let pattern = start + "let".len();
+    let pattern = String::from_utf8_lossy(&m[pattern..annotation_start(m, pattern, let_pattern_end(m, pattern))]);
+    let mut found = vec![];
+    for name in pattern_names(&pattern) {
+        // Not a field, a method, a label or an item of a path, nor another local of the name.
+        let own = |at: &usize| {
+            let (head, after) = (m[..*at].trim_ascii_end(), skip_ws(m, at + name.len()));
+            let member = head.ends_with(b".") && !head.ends_with(b"..") || head.ends_with(b"::");
+            let label = m[after..].starts_with(b":") || m[after..].starts_with(b"!") && !m[after..].starts_with(b"!=");
+            // `fix = None;`, which can be in an `if`, does not run it.
+            let set = is_assignment(m, after) && matches!(head.last(), Some(b';' | b'{' | b'}'));
+            !member && !label && !set && !binds(m, *at) && binding(m, all, &name, *at).is_some_and(|(at, _)| at == start)
+        };
+        for at in words(m, name.as_bytes(), end, block_close(m, start)).into_iter().filter(own) {
+            found.extend(value_runs(file, all, (at, at + name.len()), steps + 1));
+        }
     }
     found
 }
@@ -319,18 +436,25 @@ fn value_runs(file: &File, all: &[Callable], name: &str, at: usize, steps: usize
 /// Whether the path names the `drop` of the standard library, and not one that can run its argument.
 fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
     let m = &file.m;
-    match norm(&m[from..to]).trim_start_matches("::") {
-        "drop" => {
-            let at = to - "drop".len();
-            // A function `drop` or an import of the name counts where this call can see it. The `drop` of
-            // an `impl Drop` runs only by a path.
-            let scope = Scope::of_functions(file, "drop");
-            let led = scope.leads_to(file, "drop", at).map(|path| path.join("::"));
-            let std = led.map_or_else(|| !scope.imports(file, "drop", at), |path| matches!(path.as_str(), "std::mem::drop" | "core::mem::drop"));
-            std && binding(m, all, "drop", at).is_none()
-        }
-        path => matches!(path, "mem::drop" | "std::mem::drop" | "core::mem::drop"),
+    let text = norm(&m[from..to]);
+    let std = |path: &str| matches!(path, "std::mem::drop" | "core::mem::drop");
+    // `::std` is the crate also where the file has a module of that name.
+    if let Some(path) = text.strip_prefix("::") {
+        return std(path);
     }
+    let (first, last) = (text.split("::").next().unwrap_or_default(), text.rsplit("::").next());
+    if last != Some("drop") {
+        return false;
+    }
+    // A function `drop`, a module `mem` or an import of the first name counts where this call can see it.
+    // The `drop` of an `impl Drop` runs only by a path.
+    let scope = Scope::of_functions(file, "drop");
+    match scope.leads_to(file, &text, from) {
+        Some(path) if !std(&path.join("::")) => return false,
+        None if !std(&text) && !matches!(text.as_str(), "drop" | "mem::drop") || scope.imports(file, first, from) => return false,
+        _ => {}
+    }
+    text != "drop" || binding(m, all, "drop", from).is_none()
 }
 
 /// The arguments of the call whose name starts at `at`, after its generic arguments.
