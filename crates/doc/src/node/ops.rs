@@ -81,8 +81,9 @@ impl Node {
 
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
-    /// Pathfinder effect, which does nothing on type ([`crate::Effect::goes_on_art`]). Frame
-    /// effects enclose only the path.
+    /// Pathfinder effect, which does nothing on flat type ([`crate::Effect::goes_on_art`]). Frame
+    /// effects enclose only the path. Type whose 3D effect builds faces is drawn from the frame and
+    /// the characters together, not as this group.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -111,18 +112,47 @@ impl Node {
         if !group && self.runs_pathfinder() { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
     }
 
+    /// The effects that a group of flat pieces of this object, which is no group or layer, carries:
+    /// type as its outlines, a symbol instance as its art. A visible 3D effect on the object itself
+    /// builds faces from the pieces, and the object's Pathfinder effects then combine those, so the
+    /// group carries all of its effects. Otherwise it carries the ones that go on its art
+    /// ([`Appearance::effects_on_art`]): with a 3D effect only on a fill or stroke, the group would
+    /// combine the flat pieces before their faces are built.
+    pub(crate) fn effects_on_pieces(&self) -> Vec<crate::Effect> {
+        if has_three_d(&self.appearance.effects) && self.runs_pathfinder() {
+            self.appearance.effects.clone()
+        } else {
+            self.appearance.effects_on_art()
+        }
+    }
+
+    /// Give this group of flat pieces the effects of `from`, the object they are pieces of
+    /// ([`Self::effects_on_pieces`]), marked so that a Pathfinder effect among them combines only
+    /// faces ([`crate::NodeExtras::object_pieces`]).
+    pub(crate) fn take_effects_on_pieces(&mut self, from: &Node) {
+        self.appearance.effects = from.effects_on_pieces();
+        if !self.appearance.effects.iter().all(crate::Effect::goes_on_art) {
+            self.extras_mut().object_pieces = true;
+        }
+    }
+
+    /// Does this group hold the flat pieces of one object, with a visible 3D effect still to build
+    /// faces from them ([`crate::NodeExtras::object_pieces`])?
+    pub fn awaits_faces(&self) -> bool {
+        self.extras().object_pieces && has_three_d(&self.appearance.effects)
+    }
+
     /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
     /// is no clip group it combines the members. Any other object gives it something to combine only
     /// with a visible 3D effect that builds faces from the object: one on a path, a compound path or
     /// type, or on a visible fill or stroke of it, and one on a symbol instance, a blend or a clip
     /// group itself. The rest, envelopes and repeats among them, have no faces.
     pub(crate) fn runs_pathfinder(&self) -> bool {
-        let three_d = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id.starts_with("threeD."));
-        let on_object = || three_d(&self.appearance.effects);
+        let on_object = || has_three_d(&self.appearance.effects);
         match self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
-                on_object() || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
+                on_object() || self.appearance.items.iter().any(|i| i.visible() && has_three_d(i.effects()))
             }
             NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } | NodeKind::Group { clip: true, .. } => on_object(),
             _ => false,
@@ -1609,6 +1639,11 @@ pub fn keeps_gradient_fit(a: Affine) -> bool {
     let [m0, m1, m2, m3, _, _] = a.as_coeffs();
     let eps = 1e-12 * m0.abs().max(1.0);
     m0 > 0.0 && m1.abs() <= eps && m2.abs() <= eps && (m0 - m3).abs() <= eps
+}
+
+/// Is a visible 3D effect among `effects`?
+fn has_three_d(effects: &[crate::Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id.starts_with("threeD."))
 }
 
 /// Does `a` flatten what it maps to a line or a point (its determinant 0, within 1e-12 of the

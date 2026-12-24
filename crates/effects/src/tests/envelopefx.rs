@@ -341,6 +341,144 @@ fn a_pathfinder_effect_on_one_object_with_a_geometry_effect_combines_nothing() {
     assert_eq!(art.appearance.effects, [hidden]);
 }
 
+fn extrude() -> Effect {
+    fx("threeD.extrude", json!({ "depth": 20, "position": "isometricTop" }))
+}
+
+/// `n` with Extrude & Bevel on the object itself, or `on_fill` on a red fill of its own.
+fn extruded(n: &Node, on_fill: bool) -> Node {
+    let mut n = n.clone();
+    if on_fill {
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        n.appearance.items[0].effects_mut().push(extrude());
+    } else {
+        n.appearance.effects.push(extrude());
+    }
+    n
+}
+
+/// What the 3D effects in `art` paint, as the canvas draws it: the faces of each object with one,
+/// combined by the Pathfinder effects that object has.
+fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
+    let mut rows = vec![];
+    art.walk(&mut |n| {
+        if crate::has_solid(n) {
+            let faces = crate::solid_art_drawn_in(Some(doc), n).expect("the solids build");
+            rows.extend(painted(&evaluate_container(Some(doc), &faces).unwrap_or(faces)));
+        }
+    });
+    rows
+}
+
+/// A Pathfinder effect combines the faces that a 3D effect builds from an object in an envelope,
+/// as from the object outside one: on the object itself, and on a fill of type.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
+    let (doc, instance) = with_instance();
+    for (what, object, on_fill) in
+        [("type", two_run_type(102), false), ("a symbol instance", instance, false), ("type, on its fill", two_run_type(102), true)]
+    {
+        let without = extruded(&object, on_fill);
+        let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+        let drawn = |n: Node| expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+        let (art, plain) = (drawn(with), drawn(without));
+        assert_eq!(combining(&art), 0, "{what}: its flat pieces are not combined");
+        let (combined, apart) = (painted_faces(&doc, &art), painted_faces(&doc, &plain));
+        assert!(!combined.is_empty() && combined.len() < apart.len(), "{what}: {} and {}", combined.len(), apart.len());
+
+        // Expanded into a document, it draws the same faces.
+        let mut settled = art;
+        crate::settle_object_pieces(&doc, &mut settled);
+        assert_eq!(painted_faces(&doc, &settled), combined, "{what}");
+
+        // A second 3D effect after the one that is drawn leaves the faces combined.
+        if !on_fill {
+            let later = [fx("pathfinder.add", json!({})), fx("threeD.rotate", json!({}))];
+            let twice = painted_faces(&doc, &drawn(with_effects(&extruded(&object, false), &later)));
+            assert_eq!(twice, combined, "{what}, with a second 3D effect");
+        }
+    }
+}
+
+/// When the 3D effect of a bent symbol instance builds nothing (its art holds an image), the
+/// instance's Pathfinder effect leaves the flat shapes of its art apart, as outside an envelope.
+#[test]
+fn a_pathfinder_effect_leaves_the_flat_pieces_of_a_bent_object_apart() {
+    let (mut doc, instance) = with_instance();
+    let image = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut art = two_squares(120);
+    art.children_mut().unwrap().push(Arc::new(Node::new(NodeId(125), NodeKind::Image(Box::new(image)))));
+    doc.symbols[0].art = Arc::new(art);
+    let bent = with_effects(&extruded(&instance, false), &[fx("pathfinder.add", json!({}))]);
+    let art = expand_live_deep(Some(&doc), &squeezed(bent, EnvelopeOptions::default()));
+
+    let mut drawn = vec![];
+    art.walk(&mut |n| {
+        if crate::has_solid(n) {
+            assert!(crate::solid_art_drawn_in(Some(&doc), n).is_none(), "an image has no faces");
+            drawn.push(painted(&evaluate_container(Some(&doc), n).unwrap_or_else(|| n.clone())).len());
+        }
+    });
+    assert_eq!(drawn, [2], "both squares are left");
+
+    // Expanded into a document, which saves no mark of the pieces, the group has no Pathfinder effect.
+    let mut settled = art;
+    crate::settle_object_pieces(&doc, &mut settled);
+    let mut left = vec![];
+    settled.walk(&mut |n| {
+        assert!(!n.extras().object_pieces);
+        left.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+    });
+    assert_eq!(left, ["threeD.extrude"]);
+}
+
+/// Area type with a painted frame that has an effect of its own is exported with the faces the
+/// canvas draws, built from the frame and the characters together and combined by the type's
+/// Pathfinder effect. Without a 3D effect that builds faces, its frame and characters are separate.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
+    let mut area = two_run_type(102);
+    let NodeKind::Text(t) = &mut area.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+    let mut frame = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    frame.effects.push(fx("path.offsetPath", json!({ "offset": 10 })));
+    t.type_path_paint = Some(Box::new(frame));
+    let mut doc = Document::new(400.0, 400.0);
+    doc.raise_next_id(10_000);
+    let layer = doc.layers[0].id;
+
+    assert!(crate::separate_type_path(&doc, &area).is_some());
+    let mut hidden = extruded(&area, false);
+    hidden.appearance.effects[0].visible = false;
+    assert!(crate::separate_type_path(&doc, &hidden).is_some());
+
+    for (what, on_fill) in [("on the type", false), ("on its fill", true)] {
+        let without = extruded(&area, on_fill);
+        let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+        assert!(crate::separate_type_path(&doc, &with).is_none(), "{what}");
+        let (canvas, apart) = (painted_faces(&doc, &with), painted_faces(&doc, &without));
+        assert!(!canvas.is_empty() && canvas.len() < apart.len(), "{what}: {} and {}", canvas.len(), apart.len());
+
+        let mut exported = doc.clone();
+        exported.insert(Some(layer), 0, with).unwrap();
+        let exported = painted(&bake_document(&exported).unwrap().layers[0]);
+        assert_eq!(exported.len(), canvas.len(), "{what}: {exported:?} and {canvas:?}");
+        for ((b, stroke), (want, want_stroke)) in exported.iter().zip(&canvas) {
+            let edges = [b.x0 - want.x0, b.x1 - want.x1, b.y0 - want.y0, b.y1 - want.y1];
+            assert!(edges.iter().all(|e| e.abs() < 1e-6), "{what}: {b:?} and {want:?}");
+            assert_eq!(stroke, want_stroke, "{what}");
+        }
+    }
+}
+
 /// An envelope in a linked opacity mask is projected with its strokes bent, in print artwork, which
 /// charges what it makes, as on the canvas.
 #[test]

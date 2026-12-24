@@ -1147,7 +1147,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         return Some(prepared);
     }
     if n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1237,7 +1237,7 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.

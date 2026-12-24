@@ -750,6 +750,44 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     Some(out)
 }
 
+/// Type `n` as a group of its painted frame or path and its characters
+/// ([`Node::separate_type_path`]), each to be prepared on its own. `None` also when a 3D effect of
+/// `n` or of its fills and strokes builds art: the canvas builds that from the frame and the
+/// characters together, and the Pathfinder effects of `n` combine its faces.
+pub fn separate_type_path(doc: &Document, n: &Node) -> Option<Node> {
+    if crate::three_d_bounds_art_in(Some(doc), n).is_some() { None } else { n.separate_type_path() }
+}
+
+/// Settle the groups of an object's flat pieces in `art` and its opacity masks
+/// ([`vectorcraft_doc::NodeExtras::object_pieces`]) for a document, which does not save their mark: a
+/// group whose 3D effect builds nothing loses its visible Pathfinder effects, which would combine the
+/// flat pieces.
+pub fn settle_object_pieces(doc: &Document, art: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        n.extras().object_pieces
+            || n.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art))
+            || n.children().into_iter().flatten().any(|child| holds(child))
+    }
+    fn settle(doc: &Document, art: &mut Node) {
+        if art.extras().object_pieces {
+            if art.awaits_faces() && crate::three_d_bounds_art_in(Some(doc), art).is_none() {
+                art.appearance.effects.retain(Effect::goes_on_art);
+            }
+            art.extras_mut().object_pieces = false;
+        }
+        if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+            settle(doc, Arc::make_mut(&mut mask.art));
+        }
+        for child in art.children_mut().into_iter().flatten() {
+            settle(doc, Arc::make_mut(child));
+        }
+    }
+    // Most art holds none, and keeps the objects it shares.
+    if holds(art) {
+        settle(doc, art);
+    }
+}
+
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`].
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
@@ -771,7 +809,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return charged_to_repeaters(|| bake_object(d, n));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        && let Some(group) = n.separate_type_path()
+        && let Some(group) = separate_type_path(d, n)
     {
         let mut baked = bake_node(d, &group).unwrap_or(group);
         // Separation shares the source id; keep it through evaluation for id-seeded effects.

@@ -1586,6 +1586,7 @@ fn separate_in_place(
     keep_sublayers(&mut separated);
     let mut out = OutlinedInPlace { id: text.id, painted: vec![], moved: None };
     outline_parts(d, &mut separated, text, outline, finish, &mut out);
+    effects::settle_object_pieces(d, &mut separated);
     *d.node_mut(holder)? = separated;
     Some(out)
 }

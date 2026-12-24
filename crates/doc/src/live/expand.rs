@@ -292,8 +292,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its art
-/// ([`crate::Effect::goes_on_art`]).
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that go on its
+/// pieces ([`dress_pieces`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -307,8 +307,37 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.appearance.effects_on_art();
+    dress_pieces(from, &mut to);
     to
+}
+
+/// Give `to`, the group of the flat pieces of `from`, the effects of `from`
+/// ([`Node::effects_on_pieces`]). With a 3D effect only on a fill or stroke of `from`, each piece
+/// that carries it builds faces of its own, and the visible Pathfinder effects of `from` go on
+/// those pieces and combine the faces of each.
+fn dress_pieces(from: &Node, to: &mut Node) {
+    to.take_effects_on_pieces(from);
+    if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
+        let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
+        combine_item_faces(to, &combining);
+    }
+}
+
+/// Put `effects` on each path and compound path in `n` that has a visible 3D effect on a visible
+/// fill or stroke. The art of inline graphics and of pattern tiles (clip groups) keeps its own effects.
+fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
+    if n.clips() || n.extras().inline_art {
+        return;
+    }
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        if n.runs_pathfinder() {
+            n.appearance.effects.extend_from_slice(effects);
+        }
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        combine_item_faces(Arc::make_mut(c), effects);
+    }
 }
 
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
@@ -660,7 +689,7 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
-/// of `n` that go on its art ([`crate::Effect::goes_on_art`]). `None` without a pattern fill whose
+/// of `n` that go on its pieces ([`dress_pieces`]). `None` without a pattern fill whose
 /// definition `pattern` finds.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
@@ -727,11 +756,9 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     if !rest.is_empty() {
         pieces.push(plain(rest, usize::from(pieces.is_empty()))?);
     }
-    Some(Node {
-        kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.appearance.effects_on_art(), ..Default::default() }.into(),
-        ..n.clone()
-    })
+    let mut art = Node { kind: NodeKind::Group { children: pieces, clip: false }, appearance: Appearance::default().into(), ..n.clone() };
+    dress_pieces(n, &mut art);
+    Some(art)
 }
 
 // =====================================================================================
