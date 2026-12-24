@@ -135,6 +135,7 @@ pub(crate) use save_open::with_extension;
 pub(super) use text::selection::ToolText;
 
 pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
+pub(super) use text::selection::selects_objects;
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
 /// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
@@ -353,10 +354,17 @@ pub(super) fn start_text_selection(h: &Host) -> std::result::Result<(), HostErro
     text::selection::start(h)
 }
 
-/// Forgets the text the script selected when the command `id` changed what it rests on
-/// ([`text::selection::after`]). A call that runs several commands looks once, after the last.
-pub(super) fn follow_text_selection(h: &Host, id: &str) -> std::result::Result<(), HostError> {
-    if h.dom.saving() { Ok(()) } else { text::selection::after(h, id) }
+/// Forgets the text the script selected when the command `id`, which ran with `params` and gave
+/// `reply`, changed what it rests on ([`text::selection::after`]). A call that runs several
+/// commands looks once, after the last.
+pub(super) fn follow_text_selection(h: &Host, id: &str, params: &Value, reply: &Value) -> std::result::Result<(), HostError> {
+    if h.dom.saving() { Ok(()) } else { text::selection::after(h, id, params, reply) }
+}
+
+/// The uid of the document the script has text selected in, with that document's selection. `None`
+/// with no text selected, and inside an object-model call, which sets the selected text itself.
+pub(super) fn held_text_selection(h: &Host) -> Option<(u64, crate::Selection)> {
+    if h.dom.saving() { None } else { text::selection::rests_on(h) }
 }
 
 /// Keeps the text that is selected when the script ends for the Type tool.
@@ -1141,13 +1149,16 @@ fn ends_run(e: &HostError) -> bool {
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
 /// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
-/// removed.
+/// removed. No text is selected any more after a batch with a step that ended the text selection.
 pub(super) fn after_kept_command(h: &Host) {
-    let (taken, scanned) = {
+    let (taken, scanned, ends_text_selection) = {
         let mut s = h.session.borrow_mut();
         let trail = &mut s.script_style_trail;
-        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
+        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned), trail.ends_text_selection)
     };
+    if ends_text_selection {
+        text::selection::end_for_objects(h, None);
+    }
     {
         let mut gone = h.dom.resources_gone.borrow_mut();
         gone.0.extend(taken);

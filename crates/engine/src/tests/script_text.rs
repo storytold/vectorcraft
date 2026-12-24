@@ -829,6 +829,20 @@ fn text_put_next_to_a_range_does_not_join_it() {
     assert_eq!(plain(&s, id), "c\nb\na\na\n");
 }
 
+/// Text put inside a range joins it, also when it is a copy of the range itself, and the copy's
+/// range holds the copy only.
+#[test]
+fn a_range_duplicated_inside_itself_takes_the_copy_in() {
+    let (mut s, id) = doc_with("abc d");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], w = t.textRange.words[0], d = t.textRange.words[1];\
+         var c = w.duplicate(w.characters[0]); vc.log([c.contents, c.start, w.contents, w.start, d.contents, d.start]);",
+    );
+    assert_eq!(out, [json!(["abc", 1, "aabcbc", 0, "d", 7])]);
+    assert_eq!(plain(&s, id), "aabcbc d");
+}
+
 /// The paragraph after the one a move takes away keeps its own attributes.
 #[test]
 fn moving_a_paragraph_leaves_the_attributes_of_the_one_after_it() {

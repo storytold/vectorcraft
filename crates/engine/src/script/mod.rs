@@ -1475,6 +1475,9 @@ fn note_ids(s: &mut Session) {
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
     s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host));
+    if id == "command.batch" {
+        s.script_style_trail.text_selection = dom::held_text_selection(host);
+    }
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
     // query that fills the clipboard (`clipboard.importSvg`) takes one too, for the clipboard.
@@ -1654,7 +1657,7 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     // The resource names the command's steps compared are charged whoever ran it.
     dom::charge_scanned(host)?;
     if crossed.is_ok() {
-        dom::follow_text_selection(host, id)?;
+        dom::follow_text_selection(host, id, params, &value)?;
     }
     crossed.map(|data| (data, value))
 }
@@ -1667,7 +1670,8 @@ pub(crate) type StyleLists =
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
 /// documents a step reverted. It also holds each open document as the last step left it, and the
-/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+/// swatches, symbols, graphic styles and brushes a step removed or renamed, and whether a step of
+/// a batch ended the run's text selection ([`note_selecting_step`]).
 #[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
@@ -1679,6 +1683,11 @@ pub(crate) struct StyleTrail {
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
+    /// For a batch: the uid of the document the run has text selected in, and that document's
+    /// selection.
+    text_selection: Option<(u64, crate::Selection)>,
+    /// Whether a step of the batch selected or deselected objects of that document.
+    ends_text_selection: bool,
 }
 
 impl StyleTrail {
@@ -1722,6 +1731,21 @@ pub(crate) fn note_style_lists(s: &mut Session) {
         *last = (st.uid, st.reverts, c.clone(), p.clone());
     }
     note_resources(s);
+}
+
+/// After the step `id` of a batch, which ran with `params` and gave `reply`: notes whether the step
+/// ends the text selection of the script that runs the batch ([`dom::after_kept_command`]), as the
+/// same command on its own does. It does when it changed the selection of the text's document, also
+/// when a later step puts it back, or selected the objects that were selected already. A preview's
+/// steps are not noted: a script's preview is canceled, which puts the selection back.
+pub(crate) fn note_selecting_step(s: &mut Session, id: &str, params: &Value, reply: &Value) {
+    if !s.script_in_run || s.previewing || s.script_style_trail.ends_text_selection {
+        return;
+    }
+    let Some((uid, objects)) = &s.script_style_trail.text_selection else { return };
+    let changed = s.docs.iter().find(|d| d.uid == *uid).is_none_or(|st| st.selection != *objects);
+    let ends = changed || (s.active().is_some_and(|st| st.uid == *uid) && dom::selects_objects(id, params, reply));
+    s.script_style_trail.ends_text_selection = ends;
 }
 
 /// After a step of a batch a script runs, and after each command it runs: notes the swatches,
