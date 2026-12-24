@@ -3169,14 +3169,18 @@ fn a_nested_groups_own_fill_has_the_transparency_it_is_drawn_with() {
 /// each fill inside it. A fill that an opaque one hides does not show through that one.
 #[test]
 fn a_fill_hidden_inside_a_nested_group_does_not_show_through_its_transparency() {
-    let (multiply, outer) = (BlendMode::Multiply, (1.0, BlendMode::Normal));
-    for (fill_opacity, want) in [(1.0, vec![(0.5, multiply), outer]), (0.5, vec![(0.5, multiply), (0.25, multiply), outer])] {
+    let (black, green) = (Color::BLACK, Color::rgb(0.0, 1.0, 0.0));
+    let (multiply, outer) = (BlendMode::Multiply, (Some(green), 1.0, BlendMode::Normal));
+    for (fill_opacity, want) in [
+        (1.0, vec![(Some(green), 0.5, multiply), outer]),
+        (0.5, vec![(Some(black), 0.5, multiply), (Some(green), 0.25, multiply), outer]),
+    ] {
         let mut inner = with_green_fill(Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK)]));
         inner.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, fill_opacity, BlendMode::Normal));
         let around = with_green_fill(Node::group(NodeId(12), vec![Arc::new(half(inner))]));
         let out = operands(&around, None);
         assert_eq!(out.len(), 1);
-        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.paint().color(), i.opacity(), i.blend())).collect();
         assert_eq!(got, want, "the fills inside, then the fill of the group around");
     }
 }
@@ -3187,12 +3191,15 @@ fn a_fill_hidden_inside_a_nested_group_does_not_show_through_its_transparency() 
 #[test]
 fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
     let shadow = |visible: bool| Effect { visible, ..effect("stylize.dropShadow", serde_json::json!({})) };
-    let looks = |member: Node| -> Vec<(f32, BlendMode)> {
+    // The color, opacity and blend mode of each fill: the lower one is black and the upper one green.
+    let looks = |member: Node| -> Vec<(Option<Color>, f32, BlendMode)> {
         let out = operands(&with_green_fill(Node::group(NodeId(12), vec![Arc::new(member)])), None);
         assert_eq!(out.len(), 1);
-        out[0].appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect()
+        out[0].appearance.items.iter().map(|i| (i.paint().color(), i.opacity(), i.blend())).collect()
     };
-    let (once, outer) = ((0.5, BlendMode::Multiply), (1.0, BlendMode::Normal));
+    let (lower, upper) = (Some(Color::BLACK), Some(Color::rgb(0.0, 1.0, 0.0)));
+    let once = |fill| (fill, 0.5, BlendMode::Multiply);
+    let (whole, outer) = ((lower, 1.0, BlendMode::Normal), (upper, 1.0, BlendMode::Normal));
     let two = |on: &[usize], visible: bool| {
         let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
         // `sq` has a stroke without paint above its fill, which would be the second item.
@@ -3203,8 +3210,8 @@ fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
         n
     };
     for on in [&[0][..], &[1], &[0, 1]] {
-        assert_eq!(looks(half(two(on, false))), [once, outer], "a hidden effect on the fills {on:?}");
-        assert_eq!(looks(half(two(on, true))), [once, once, outer], "a visible effect on the fills {on:?}");
+        assert_eq!(looks(half(two(on, false))), [once(upper), outer], "a hidden effect on the fills {on:?}");
+        assert_eq!(looks(half(two(on, true))), [once(lower), once(upper), outer], "a visible effect on the fills {on:?}");
 
         let isolated = |visible: bool| {
             let mut n = two(on, visible);
@@ -3212,8 +3219,9 @@ fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
             n.isolate = true;
             n
         };
-        assert_eq!(looks(isolated(false)), [outer, once, outer], "isolated, with a hidden effect on the fills {on:?}");
-        assert_eq!(looks(isolated(true)), [outer, (0.5, BlendMode::Normal), outer], "isolated, with a visible effect on the fills {on:?}");
+        assert_eq!(looks(isolated(false)), [whole, once(upper), outer], "isolated, with a hidden effect on the fills {on:?}");
+        let normal = (upper, 0.5, BlendMode::Normal);
+        assert_eq!(looks(isolated(true)), [whole, normal, outer], "isolated, with a visible effect on the fills {on:?}");
     }
 }
 
@@ -3371,9 +3379,9 @@ fn a_member_that_isolates_its_blending_keeps_the_blend_modes_inside_it() {
     // With the fill of a group further out, on the same path, above the contents.
     let mut on_opaque = (*sq(1, 0.0, Color::BLACK)).clone();
     on_opaque.appearance.items.extend(multiplied_fill.appearance.items.clone());
-    // An isolated path of two opaque fills, the top one in Multiply, at 50% and in Screen.
-    let mut covering = (*sq(1, 0.0, Color::BLACK)).clone();
-    let mut top = covering.appearance.items[0].clone();
+    // An isolated path of two opaque fills, red below black in Multiply, at 50% and in Screen.
+    let mut covering = (*sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0))).clone();
+    let mut top = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
     item_drawn_in(&mut top, 1.0, multiply);
     covering.appearance.items.push(top);
     covering.isolate = true;
@@ -3398,6 +3406,9 @@ fn a_member_that_isolates_its_blending_keeps_the_blend_modes_inside_it() {
         assert!(!out[0].isolate);
         let got: Vec<_> = out[0].appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
         assert_eq!(got, want, "the member's fills, then the group's");
+        if got.len() == 2 {
+            assert_eq!(out[0].appearance.items[0].paint().color(), Some(Color::BLACK), "the member's top fill");
+        }
     }
 }
 
