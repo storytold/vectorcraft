@@ -28,10 +28,11 @@
 //! - Notes: the text of the footnotes and then of the endnotes is placed after the text boxes, each
 //!   note from a new paragraph, in the order of their references ([`notes`]). The references of
 //!   automatically numbered notes, and the places of the numbers in the notes' own text, are placed
-//!   as numbers in their own formatting: 1, 2, 3 for footnotes and i, ii, iii for endnotes. A note
+//!   as numbers in their own formatting, with the number format, the starting number and the
+//!   restarts the document gives the notes of each section ([`numbers`]). A note
 //!   referred to in hidden or deleted text or in a field's instructions is left out with that
 //!   reference. When the notes of one kind can't be read, the rest is placed without them. This
-//!   order and numbering are VectorCraft's own.
+//!   order is VectorCraft's own.
 //! - Headers and footers: the text of each header and footer the document's sections use is placed
 //!   once after the notes, each from a new paragraph ([`headers`]): section after section, first the
 //!   headers and then the footers, of the first page, of odd pages (every page, when even pages have
@@ -102,6 +103,8 @@ use super::{EngineError, Paint, Result, bad, fileio};
 mod boxes;
 mod headers;
 mod notes;
+mod numbers;
+mod sections;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -179,8 +182,15 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let main = text.len();
     let anchors = boxes::anchor_places(&text);
     let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, cmd)?;
-    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
-    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;
+    // Only notes, headers and footers need the sections.
+    let [footnotes, headers, _, endnotes, ..] = fib.stories;
+    let sections = match [footnotes, headers, endnotes] {
+        [0, 0, 0] => None,
+        _ => sections::read((&wd, &table), &fib, &mut prl_left, cmd)?,
+    };
+    let numbering = numbers::Numbering::of(&table, &fib, sections.as_ref(), cmd);
+    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &numbering, cmd)?;
+    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, sections.as_ref(), cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {
         Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, cmd)?,
@@ -266,6 +276,8 @@ fn bytes_at(b: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 
 /// What the reader takes from the file information block.
 struct Fib {
+    /// The version of the file format (§2.5.14).
+    nfib: u16,
     /// The table stream is `1Table` (else `0Table`).
     table_one: bool,
     /// The main document's length in characters.
@@ -306,9 +318,12 @@ impl Fib {
         let pair = |i: usize| Some((u32_at(wd, 154 + 8 * i)?, u32_at(wd, 158 + 8 * i)?));
         let fc_lcb =
             (0..usize::from(count)).map(pair).collect::<Option<Vec<_>>>().ok_or_else(|| damaged(cmd, "its file information block is cut short"))?;
+        // The pairs are followed by cswNew and, when that isn't 0, nFibNew, which replaces nFib.
+        let new = 154 + 8 * usize::from(count);
+        let nfib = u16_at(wd, new).filter(|csw| *csw != 0).and_then(|_| u16_at(wd, new + 2)).unwrap_or(field(2)?);
         // FibRgLw97 starts at 64: ccpText is its fourth value.
         let lw = |i: usize| u32_at(wd, 64 + 4 * i).unwrap_or_default();
-        Ok(Self { table_one: flags & 0x0200 != 0, ccp_text: lw(3), stories: [lw(4), lw(5), lw(7), lw(8), lw(9), lw(10)], fc_lcb })
+        Ok(Self { nfib, table_one: flags & 0x0200 != 0, ccp_text: lw(3), stories: [lw(4), lw(5), lw(7), lw(8), lw(9), lw(10)], fc_lcb })
     }
 
     /// The structure FibRgFcLcb's pair `index` locates in the table stream `table`; None when it
@@ -1730,6 +1745,10 @@ impl<'a> Reader<'a> {
     /// Character `c` of the text in formatting `chars`; `mark`: it ends its paragraph's
     /// properties (a page or section break that does is a paragraph's end).
     fn character(&mut self, c: char, chars: Chars, mark: bool) {
+        // Text past a limit is refused, and the rest of its paragraph isn't read.
+        if self.full {
+            return;
+        }
         let symbol = chars.symbol;
         // The runs of other characters aren't split where it changes.
         let chars = Chars { symbol: None, ..chars };
@@ -1921,10 +1940,12 @@ impl<'a> Reader<'a> {
         if self.seen.unread_anchors {
             out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
         }
-        for ((name, notes), _) in notes::NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
-            // The document may number them in another way.
-            let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
-            out.push(format!("the Word document's {name} were placed after its text{numbered}"));
+        for (kind, ((name, notes), placed)) in notes::NAMES.iter().zip(&self.notes).zip(self.seen.notes).enumerate() {
+            if placed {
+                let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
+                out.push(format!("the Word document's {name} were placed after its text{numbered}"));
+            }
+            out.extend(notes.number_warnings(kind));
         }
         for (name, _) in notes::NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
             out.push(format!("the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out"));

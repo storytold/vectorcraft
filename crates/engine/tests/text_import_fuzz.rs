@@ -635,9 +635,13 @@ fn arb_notes() -> impl Strategy<Value = Notes> {
 struct Headers {
     /// How many characters are left to the main text, and then to the headers and footers.
     split: [prop::sample::Index; 2],
-    /// Each section's properties: whether its first page has its own headers and footers, or None
-    /// for the default ones.
-    sections: Vec<Option<bool>>,
+    /// Each section's properties: whether its first page has its own headers and footers, and the
+    /// Prls of the numbers of its notes; or None for the default ones.
+    sections: Vec<Option<(bool, Vec<u8>)>>,
+    /// `nFibNew`, or 0 for none, and the values the Dop has at 2, 52, 492 and 494: the numbers of the
+    /// document's notes.
+    nfib_new: u16,
+    numbers: [u16; 4],
     /// The CPs the stories start at.
     cps: Vec<u32>,
     /// A CP starts each story of every section, and the last one ends where the stories do.
@@ -659,12 +663,14 @@ impl Headers {
         let headers = self.split[1].index(main - left + 1);
         let boxes = main - left - headers;
         let dwords = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        // The sections, and their properties: a Sepx with sprmSFTitlePage.
+        // The sections, and their properties: a Sepx with sprmSFTitlePage and the notes' numbers.
         let mut sections = dwords(&(0..=self.sections.len() as u32).collect::<Vec<_>>());
-        for title_page in &self.sections {
-            let at = title_page.map_or(u32::MAX, |_| wd.len() as u32);
-            if let Some(on) = title_page {
-                wd.extend([3, 0, 0x0A, 0x30, u8::from(*on)]);
+        for properties in &self.sections {
+            let at = properties.as_ref().map_or(u32::MAX, |_| wd.len() as u32);
+            if let Some((title_page, numbers)) = properties {
+                wd.extend((3 + numbers.len() as u16).to_le_bytes());
+                wd.extend([0x0A, 0x30, u8::from(*title_page)]);
+                wd.extend(numbers);
             }
             sections.extend([&[0; 2][..], &at.to_le_bytes(), &[0; 6]].concat());
         }
@@ -693,7 +699,14 @@ impl Headers {
         put(80, 0);
         put(84, headers as u32);
         put(104, boxes as u32);
-        for (index, part) in [(6, sections), (11, dwords(&cps)), (31, vec![u8::from(self.facing); 4]), (41, anchors), (58, texts)] {
+        // cswNew and nFibNew.
+        put(898, if self.nfib_new == 0 { 0 } else { 2 | (u32::from(self.nfib_new) << 16) });
+        let mut dop = vec![0; 500];
+        dop[0] = u8::from(self.facing);
+        for (at, value) in [2, 52, 492, 494].into_iter().zip(self.numbers) {
+            dop[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, part) in [(6, sections), (11, dwords(&cps)), (31, dop), (41, anchors), (58, texts)] {
             put(154 + 8 * index, table.len() as u32);
             put(158 + 8 * index, part.len() as u32);
             table.extend(part);
@@ -703,7 +716,17 @@ impl Headers {
 
 /// Headers and footers of up to three sections, with CPs mostly in order.
 fn arb_headers() -> impl Strategy<Value = Headers> {
-    let sections = prop::collection::vec(prop::option::of(any::<bool>()), 1..4);
+    // Numbers in the formats of the MSONFC or in any, from any number.
+    let format = || prop_oneof![3 => 0u16..0x3C, 1 => any::<u16>()];
+    let prl = prop_oneof![
+        (prop::sample::select(vec![0x303Cu16, 0x303E]), 0u8..4).prop_map(|(sprm, rnc)| [&sprm.to_le_bytes()[..], &[rnc]].concat()),
+        (prop::sample::select(vec![0x503Fu16, 0x5041]), any::<u16>()).prop_map(|(sprm, n)| [sprm.to_le_bytes(), n.to_le_bytes()].concat()),
+        (prop::sample::select(vec![0x5040u16, 0x5042]), format()).prop_map(|(sprm, nfc)| [sprm.to_le_bytes(), nfc.to_le_bytes()].concat()),
+    ];
+    let numbers = prop::collection::vec(prl, 0..5).prop_map(|prls| prls.concat());
+    let sections = prop::collection::vec(prop::option::of((any::<bool>(), numbers)), 1..4);
+    let document = (prop::sample::select(vec![0u16, 0x00D9, 0x0101]), (any::<[u16; 2]>(), [format(), format()]));
+    let document = document.prop_map(|(nfib_new, ([footnotes, endnotes], [f, e]))| (nfib_new, [footnotes, endnotes, f, e]));
     let stories = (prop::collection::vec(0u32..60, 1..26), prop::bool::weighted(0.8), any::<bool>());
     let box_cps = prop::collection::vec(0u32..30, 1..6).prop_map(|mut cps| {
         cps.sort_unstable();
@@ -713,9 +736,20 @@ fn arb_headers() -> impl Strategy<Value = Headers> {
         cps
     });
     let boxes = (box_cps, prop::collection::vec(0u32..4, 6), prop::collection::vec((0u32..30, 0u32..4), 0..4));
-    (any::<[prop::sample::Index; 2]>(), sections, stories, boxes).prop_map(|(split, sections, (cps, whole, facing), (box_cps, shapes, anchors))| {
-        Headers { split, sections, cps, whole, facing, box_cps, shapes, anchors }
-    })
+    (any::<[prop::sample::Index; 2]>(), (sections, document), stories, boxes).prop_map(
+        |(split, (sections, (nfib_new, numbers)), (cps, whole, facing), (box_cps, shapes, anchors))| Headers {
+            split,
+            sections,
+            nfib_new,
+            numbers,
+            cps,
+            whole,
+            facing,
+            box_cps,
+            shapes,
+            anchors,
+        },
+    )
 }
 
 /// A well-formed paragraph, or a table row of two such paragraphs.

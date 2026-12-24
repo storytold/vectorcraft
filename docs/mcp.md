@@ -17407,8 +17407,11 @@ font, the paragraph style and the character style (and the styles each is based 
 text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
-the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
-for endnotes, whatever number format, starting number or restarts the document sets. The headers and footers come last,
+the number in the note's text, are placed as the note's number, with the number format, the starting number and the
+restarts the document gives the notes of each section, or 1, 2, 3 for footnotes and i, ii, iii for endnotes when it
+gives none. The placed notes are counted. With a warning, numbers in a format other than digits (01, 02, 03 included),
+letters and roman numerals are placed as 1, 2, 3 or i, ii, iii, and numbers that restart on each page restart at each
+section instead. The headers and footers come last,
 each from a new paragraph and each one once, not once for each page: for each section its headers and then its footers,
 those of the first page, of odd pages (every page, when even pages have none of their own) and of even pages. One that a
 section takes from the section before it is not placed again, a header that several sections each hold a copy of places
