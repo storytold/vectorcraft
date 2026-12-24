@@ -6371,7 +6371,13 @@ fn inline_at(xf: craft_geom::Affine) -> InlinePlacement {
 #[test]
 fn the_stroke_of_a_small_inline_graphic_takes_clicks_past_its_shape() {
     let mut d = Document::new(300.0, 300.0);
-    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0);
+    // The corners of a mitered stroke may reach several times its width.
+    for i in &mut stroke.items {
+        if let crate::AppearanceItem::Stroke(s) = i {
+            s.join = crate::appearance::LineJoin::Round;
+        }
+    }
     let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), stroke);
     d.unknown.insert(crate::SYMBOL_SIZES.into(), serde_json::json!({ "Dot": [2.0, 2.0] }));
     let placement = d.inline_placement("Dot", craft_geom::Affine::scale(4.0));

@@ -1488,6 +1488,7 @@ fn a_stroked_open_path_builds_a_ribbon() {
         n.appearance.effects.push(fx(id, json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "volume": 0})));
         let art = solid_art(&n).unwrap();
         let faces = faces(&art);
+        assert!(!faces.is_empty(), "{id}");
         assert!(faces.iter().all(|f| blue(f)), "{id}");
         assert_rect(extent(&faces), 100.0, 97.0, 203.0, 200.0);
         let area: f64 = faces.iter().map(|f| f.path_data().unwrap().to_bezpath().area().abs()).sum();
@@ -1538,6 +1539,7 @@ fn an_objects_solids_count_their_faces_together() {
         let counts: Vec<usize> = solid_faces(id, &n, MAX_OBJECT_FACES).into_iter().map(|c| c.unwrap().unwrap()).collect();
         assert!(counts.len() == 3 && counts.iter().all(|c| *c > 0), "{id}: {counts:?}");
         let total: usize = counts.iter().sum();
+        assert_eq!(solid_faces(id, &n, total).len(), 3, "{id}: at the limit");
         assert!(solid_faces(id, &n, total).iter().all(Result::is_ok), "{id}: at the limit");
         let past = solid_faces(id, &n, total - 1);
         assert_eq!(past.last(), Some(&Err(vectorcraft_three_d::TOO_COMPLEX_SOLID.to_string())), "{id}");
@@ -2068,6 +2070,7 @@ fn an_earlier_light_direction_shades_as_its_rotation_and_height() {
             let new = with(json!({"lightRotation": r, "lightHeight": h, "lightBehind": behind}));
             assert!(!old.is_empty() && old.len() == new.len(), "{id}");
             for (a, b) in old.iter().zip(&new) {
+                // test-lint: allow all-unguarded a color is always three channels
                 assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "{id} {azimuth} {elevation}: {a:?} against {b:?}");
             }
         }

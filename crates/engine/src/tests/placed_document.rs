@@ -610,6 +610,7 @@ fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
 
 #[cfg(windows)]
 #[test]
+// test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
 fn print_preview_recovers_a_nested_image_after_a_locked_copy_becomes_readable() {
     use crate::cmd::print::{PreviewArtCache, preview_with_art};
     use std::os::windows::fs::OpenOptionsExt;

@@ -614,6 +614,7 @@ fn a_scale_left_in_the_transform_folds_into_the_size() {
     assert_eq!(live_of(&n).3, legacy, "folded() leaves the shape alone");
     let LiveShape::Rectangle { w, h, radii, xf, .. } = &folded else { panic!("not a rectangle") };
     // Drawn 200 × 80 with 80 × 20 corners; folded, the corners are circles of the mean radius.
+    // test-lint: allow all-unguarded a rectangle has [f64; 4] radii
     assert!(near(*w, 200.0) && near(*h, 80.0) && radii.iter().all(|r| near(*r, 40.0)), "{w} × {h} r {radii:?}");
     assert!(near_xf(*xf, Affine::translate((5.0, 5.0))));
     let (a, b) = (folded.to_path().bounds().unwrap(), live.to_path().bounds().unwrap());
