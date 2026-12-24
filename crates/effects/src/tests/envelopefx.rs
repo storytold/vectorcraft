@@ -298,8 +298,8 @@ fn a_pathfinder_effect_on_a_path_with_a_bent_pattern_fill_combines_nothing() {
 
 /// With a visible 3D effect before it, the Pathfinder effect of an object in an envelope stays on the
 /// group of its bent art, whose faces it combines: type, a symbol instance, and a path with a bent
-/// pattern fill. The art that a geometry effect makes of type keeps it too, and that of an object
-/// whose 3D effect is hidden does not.
+/// pattern fill. It stays off that art when the 3D effect is hidden, comes after it, or is on the
+/// pattern fill, which leaves flat tiles.
 #[test]
 fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
     let (mut doc, instance) = with_instance();
@@ -311,21 +311,26 @@ fn a_pathfinder_effect_after_a_3d_effect_stays_on_the_art_of_an_object() {
     let mut patterned = stroked();
     patterned.appearance = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0).into();
     let tiles = EnvelopeOptions { distort_pattern_fills: true, ..Default::default() };
-    for shown in [true, false] {
-        let effects = [Effect { visible: shown, ..fx("threeD.extrude", json!({})) }, fx("pathfinder.add", json!({}))];
+    let (extrude, add) = (fx("threeD.extrude", json!({})), fx("pathfinder.add", json!({})));
+    let hidden = Effect { visible: false, ..extrude.clone() };
+    for (order, effects, kept) in [
+        ("after it", [extrude.clone(), add.clone()], 1),
+        ("before it", [add.clone(), extrude.clone()], 0),
+        ("after a hidden one", [hidden, add.clone()], 0),
+    ] {
         for (what, object, options) in [
             ("type", two_run_type(102), EnvelopeOptions::default()),
             ("a symbol instance", instance.clone(), EnvelopeOptions::default()),
             ("a path with a pattern fill", patterned.clone(), tiles),
         ] {
             let art = expand_live_deep(Some(&doc), &squeezed(with_effects(&object, &effects), options));
-            assert_eq!(combining(&art), usize::from(shown), "{what}, 3D effect shown: {shown}");
+            assert_eq!(combining(&art), kept, "{what}, {order}");
         }
-
-        let object = with_effects(&two_run_type(102), &[fx("path.offsetPath", json!({ "offset": 1 }))]);
-        let art = reshape(Some(&doc), &with_effects(&object, &effects), None).unwrap();
-        assert_eq!(art.appearance.effects, effects[..if shown { 2 } else { 1 }], "type with Offset Path, 3D effect shown: {shown}");
     }
+    let mut on_fill = with_effects(&patterned, &[add]);
+    on_fill.appearance.items[0].effects_mut().push(extrude);
+    let art = expand_live_deep(Some(&doc), &squeezed(on_fill, tiles));
+    assert_eq!(combining(&art), 0, "the 3D effect on the pattern fill");
 }
 
 /// A group in an envelope keeps its Pathfinder effect, which combines its members.

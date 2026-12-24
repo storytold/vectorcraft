@@ -292,8 +292,8 @@ impl Warper<'_> {
 }
 
 /// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
-/// transparency, opacity mask, mark of a graph's copy of a design and the effects that a group in
-/// its place carries ([`Node::effects_as_group`]).
+/// transparency, opacity mask, mark of a graph's copy of a design and the effects that a group of its
+/// pieces carries ([`Node::effects_on_pieces`]).
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
     to.visible = from.visible;
@@ -307,7 +307,7 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
-    to.appearance.effects = from.effects_as_group();
+    to.appearance.effects = from.effects_on_pieces();
     to
 }
 
@@ -660,7 +660,7 @@ fn grown_triangle(t: [Point; 3], g: f64) -> Vec<Point> {
 /// Distort Pattern Fills: path or compound path `n` with each visible pattern fill turned into the
 /// tiles it paints in a clip group shaped like `n` (with the fill's opacity and blend mode), its
 /// other fills and strokes on copies of it, in paint order, under `n`'s transparency and the effects
-/// that a group in its place carries ([`Node::effects_as_group`]). `None` without a pattern fill
+/// that a group of its pieces carries ([`Node::effects_on_pieces`]). `None` without a pattern fill
 /// whose definition `pattern` finds.
 fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     let (path, rule, _) = crate::blend::node_path(n)?;
@@ -729,7 +729,7 @@ fn pattern_art(n: &Node, tiles: PatternTiles) -> Option<Node> {
     }
     Some(Node {
         kind: NodeKind::Group { children: pieces, clip: false },
-        appearance: Appearance { effects: n.effects_as_group(), ..Default::default() }.into(),
+        appearance: Appearance { effects: n.effects_on_pieces(), ..Default::default() }.into(),
         ..n.clone()
     })
 }

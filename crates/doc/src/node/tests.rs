@@ -1770,10 +1770,15 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
 
     // The faces of a visible 3D effect are combined.
-    let faces = [effect("threeD.extrude", true), add];
+    let extrude = effect("threeD.extrude", true);
+    let faces = [extrude.clone(), add.clone()];
     n.appearance.effects = faces.to_vec();
     assert_eq!(n.separate_type_path().unwrap().appearance.effects, faces);
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, faces);
+
+    // An effect before the 3D effect would combine the flat type instead.
+    n.appearance.effects = vec![add, extrude.clone()];
+    assert_eq!(n.separate_type_path().unwrap().appearance.effects, [extrude]);
 }
 
 /// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
