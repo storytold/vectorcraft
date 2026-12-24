@@ -1197,7 +1197,7 @@ fn brush_preview_retains_brushes_used_by_symbols() {
     let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
     let brush =
         Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art: instance, colorization: Colorization::None, ..Default::default() }) };
-    let mut dependency = vectorcraft_brush::defaults()[0].clone();
+    let mut dependency = vectorcraft_brush::find(&doc, "3 pt. Round").unwrap();
     dependency.name = "preview".into();
     vectorcraft_brush::store(&mut doc, &[dependency.clone(), brush.clone()]);
     let mut def = serde_json::to_value(&brush).unwrap();
@@ -1281,7 +1281,7 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
     use vectorcraft_color::cms;
 
     let mut doc = Document::new(100.0, 100.0);
-    let def = serde_json::to_value(&vectorcraft_brush::defaults()[0]).unwrap();
+    let def = serde_json::to_value(vectorcraft_brush::find(&doc, "3 pt. Round").unwrap()).unwrap();
     let original = preview_key(&doc, &def, vec![]).0;
     doc.unknown.insert("unrelated".into(), json!(true));
     assert_eq!(preview_key(&doc, &def, vec![]).0, original);

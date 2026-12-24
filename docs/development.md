@@ -544,6 +544,12 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 `default-swatch` reports a test that adds a swatch under such a name with `d.swatches.push(…)` or `d.swatches.extend(…)` on a new document, or with `swatch.new` when the test uses the name again after the command in a statement that mentions a swatch. Use a name the default palette lacks ("Brand", "Lagoon"). When the name itself is under test, put the swatch first with `d.swatches.insert(0, …)`, or delete the default one before the new one is added. A test that writes the numbered name ("Teal 2") is not reported, and neither is a document or a name that the rule cannot follow, such as a document from a helper of another file. To exempt a line, write `// test-lint: allow default-swatch <reason>` on it or on the line above.
 
+### Brushes a test takes
+
+`vectorcraft_brush::defaults()[0]` is "3 pt. Round" until someone adds a brush in front of it. The test then runs on a brush of another type, and `if let BrushKind::Calligraphic(c) = &mut lib[0].kind` skips its edit without a message. The lint also fails on a hit of `default-brush`, which reports a test that takes a brush by its position (`[0]`, `first()`, `last()`, `remove(0)`, `iter().next()`) from `defaults()` or from the `library(&d)` of a new document. It also reports an `if let` without an `else` on the `kind` of such an entry of any document's library. Look the brush up by its name, `vectorcraft_brush::find(&d, "3 pt. Round").unwrap()`, or by its kind.
+
+The rule does not report an assertion about the name of the entry, a list that the test has changed, or a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
