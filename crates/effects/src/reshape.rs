@@ -8260,6 +8260,61 @@ mod inline_frame_tests {
         }
     }
 
+    /// The member limit leaves the linked mask of an object in an inline graphic as it was. The art
+    /// is incomplete when the mask holds a geometry effect or live art that would be applied, and
+    /// complete when only a hidden member or an unlinked mask in it holds one. The root of the mask's
+    /// art draws, shown or hidden.
+    #[test]
+    fn an_inline_mask_past_the_member_limit_is_incomplete_only_with_art_it_draws() {
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let turned = |id| {
+            let mut n = square(id);
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30.0}), visible: true });
+            n
+        };
+        let repeat = |id| Node::new(NodeId(id), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square(id + 1))], 0.0, 0.0)));
+        let hidden = |mut n: Node| {
+            n.visible = false;
+            n
+        };
+        let group = |n: Node| Node::group(NodeId(20), vec![Arc::new(n), Arc::new(square(21))]);
+        let clipping = |n: Node| {
+            let mut g = group(n);
+            g.set_clips(true);
+            g
+        };
+        let masked = |art: Node, linked: bool| {
+            let mut n = square(30);
+            let mut mask = vectorcraft_doc::OpacityMask::new(art, true);
+            mask.linked = linked;
+            n.extras_mut().mask = Some(Box::new(mask));
+            n
+        };
+        for (case, art, complete) in [
+            ("no effect", group(square(1)), true),
+            ("effect", group(turned(1)), false),
+            ("hidden effect", group(hidden(turned(1))), true),
+            ("effect in a hidden group", group(hidden(Node::group(NodeId(2), vec![Arc::new(turned(1))]))), true),
+            ("effect on hidden mask art", hidden(turned(1)), false),
+            ("effect in hidden mask art", hidden(group(turned(1))), false),
+            ("effect on a hidden clipping path", clipping(hidden(turned(1))), false),
+            ("live art", group(repeat(1)), false),
+            ("hidden live art", group(hidden(repeat(1))), true),
+            ("hidden live clipping path", clipping(hidden(repeat(1))), false),
+            ("effect in a linked mask", group(masked(turned(1), true)), false),
+            ("effect in an unlinked mask", group(masked(turned(1), false)), true),
+            ("hidden effect in a linked mask", group(masked(group(hidden(turned(1))), true)), true),
+        ] {
+            let mut art = Node::group(NodeId(40), vec![Arc::new(masked(art, true))]);
+            let _frame = InlineFrame::enter().unwrap();
+            let kept = with_complete_inlines(|| {
+                crate::group::with_members_spent(|| crate::group::members_as_drawn(None, &mut art));
+                Some(square(41))
+            });
+            assert_eq!(kept.is_some(), complete, "{case}");
+        }
+    }
+
     /// The art of type `n` is made whatever the generation limit, and is complete only when the limit
     /// takes its live art.
     fn complete_within_the_generation_limit(doc: &Document, n: &Node, case: &str) {

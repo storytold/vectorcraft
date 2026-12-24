@@ -1561,8 +1561,9 @@ fn each_transform_copy_of_a_masked_member_with_its_own_effect_carries_its_mask()
 
 /// The objects in a member's linked mask take their own effects before the group's effects reshape the
 /// mask with the member: a path, a member of a group and the source of a Repeat, 100 pt wide, are
-/// offset by 10 pt and then doubled to 240 pt, as the member is. So is the mask of an image, 10 pt
-/// wide, with a document. Without one, where an image keeps its own effects, its mask does too.
+/// offset by 10 pt and then doubled to 240 pt, as the member is, and so is a hidden path or group that
+/// is the whole mask, which draws and stays hidden. So is the mask of an image, 10 pt wide, with a
+/// document. Without one, where an image keeps its own effects, its mask does too.
 #[test]
 fn the_objects_in_a_masked_members_mask_take_their_own_effects_first() {
     let offset = || with_effect(square_at_100(), offset_10());
@@ -1570,13 +1571,24 @@ fn the_objects_in_a_masked_members_mask_take_their_own_effects_first() {
     if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
         (*rows, *cols) = (1, 1);
     }
-    for (what, mask_art) in
-        [("path", offset()), ("group", Node::group(NodeId(4), vec![Arc::new(offset())])), ("Repeat", Node::new(NodeId(4), NodeKind::Repeat(grid)))]
-    {
+    let group = || Node::group(NodeId(4), vec![Arc::new(offset())]);
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    for (what, mask_art) in [
+        ("path", offset()),
+        ("group", group()),
+        ("Repeat", Node::new(NodeId(4), NodeKind::Repeat(grid))),
+        ("hidden path", hidden(offset())),
+        ("hidden group", hidden(group())),
+    ] {
+        let shown = mask_art.visible;
         let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_by(offset(), mask_art, true))]), scaled(200.0));
         let art = evaluate_container(None, &g).unwrap();
         let member = &art.children().unwrap()[0];
         let mask = &member.extras().mask.as_deref().unwrap().art;
+        assert_eq!(mask.visible, shown, "{what}: the mask keeps its visibility");
         for (of, n) in [("member", member), ("mask", mask)] {
             let w = n.geometric_bounds().unwrap().width();
             assert!((w - 240.0).abs() < 1e-6, "{what}: the {of} is {w} pt wide");

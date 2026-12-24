@@ -1636,11 +1636,12 @@ pub(crate) fn has_placed_mask(n: &Node) -> bool {
     })
 }
 
-/// Does the art of the linked opacity mask of `n`, or of a mask inside it, hold a live object or an
-/// object with geometry or Pathfinder effects of its own? `false` when `n` itself keeps its own
-/// geometry effects past the effects around it (3D art), so that its mask keeps its effects as `n`
-/// does. The callers ask only about the images and symbol instances with effects of their own that
-/// take them first ([`DrawnPlaced::stays`]).
+/// Does the art of the linked opacity mask of `n` hold a live object ([`holds_live`]) or an object
+/// that [`members_as_drawn`] replaces ([`is_undrawn`]), itself or in a linked mask inside it? Hidden
+/// members of the art and unlinked masks inside it do not count; the art's own root draws, shown or
+/// hidden. `false` when `n` itself keeps its own geometry effects past the effects around it (3D art),
+/// so that its mask keeps its effects as `n` does. The callers ask only about the images and symbol
+/// instances with effects of their own that take them first ([`DrawnPlaced::stays`]).
 fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
@@ -1648,39 +1649,43 @@ fn has_undrawn_mask(n: &Node) -> bool {
         || (!is_container(n)
             && !crate::reshape::has_own_effects_art(n)
             && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n)));
-    if keeps {
-        return false;
-    }
-    let mut any = false;
-    vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| {
-        any |= if vectorcraft_doc::live::is_live(c) {
-            true
-        } else if is_container(c) {
-            has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty()
-        } else {
-            crate::reshape::has_own_effects_art(c)
-        };
-    });
-    any
+    !keeps && (holds_live(&mask.art) || is_undrawn_shown(&mask.art))
+}
+
+/// Is `n` a live object, or does it hold one that is drawn or that gives a clipping path or compound
+/// path its shape, which hidden paths do too?
+fn holds_live(n: &Node) -> bool {
+    let shapes = if matches!(n.kind, NodeKind::Compound { .. }) { usize::MAX } else { usize::from(n.clips()) };
+    vectorcraft_doc::live::is_live(n) || n.children().into_iter().flatten().enumerate().any(|(i, c)| (c.visible || i < shapes) && holds_live(c))
 }
 
 /// Replace the art of the linked opacity mask of `n` by the art it draws, type and live objects
-/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]).
+/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]). The
+/// root of a mask's art draws whether it is shown or hidden, and keeps its visibility.
 fn draw_mask(doc: Option<&Document>, n: &mut Node) {
     let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) else { return };
+    let visible = mask.art.visible;
+    if !visible {
+        Arc::make_mut(&mut mask.art).visible = true;
+    }
     let art = crate::reshape::outlined_mask_art(doc, &mask.art, None);
     let mut holder = Node::group(art.id, vec![Arc::new(art)]);
     members_as_drawn(doc, &mut holder);
     if let Some([drawn]) = holder.children().map(Vec::as_slice) {
         mask.art = drawn.clone();
     }
+    if !visible {
+        Arc::make_mut(&mut mask.art).visible = false;
+    }
 }
 
 /// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?
 fn is_undrawn(n: &Node) -> bool {
-    if !n.visible {
-        return false;
-    }
+    n.visible && is_undrawn_shown(n)
+}
+
+/// [`is_undrawn`] for `n` as if it were visible.
+fn is_undrawn_shown(n: &Node) -> bool {
     if has_undrawn_mask(n) {
         return true;
     }
