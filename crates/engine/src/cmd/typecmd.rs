@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Type Path Handle",
             [],
             None,
-            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; independent and symmetric cannot both be true; both default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
+            "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, proportional?: bool, drawn?: bool (false; true: as in path.moveAnchor)} move a direction handle of an anchor of type on a path's path to (x, y), as path.setHandle moves a path's (independent: that side only, the anchor becomes a corner; symmetric: mirror the other handle about the anchor without changing its kind, except at an open end of the path; proportional: keep the handle on its line, at the point nearest (x, y), and scale the other along its own by the same factor; no two of the three can be true; all default false); the start and end brackets keep their fractions of the path and the text reflows along it (what Direct Selection does dragging a handle of the path); no undo step when the handle is already there and the path does not change",
             has_doc,
             |s, p| on_canvas(s, p, "text.setPathHandle", set_path_handle)
         ),
@@ -806,19 +806,20 @@ fn complete_plane_strokes<T>(prepare: impl FnOnce() -> T) -> Result<T> {
 /// ([`vectorcraft_render::effects::reshape_type_checked`]). Its inline graphics stay symbol
 /// instances while the type's geometry effects are all Transform effects, which place an instance
 /// as they move its letters; any other geometry effect bends them, so they become their art
-/// reshaped with the letters, as the canvas draws them. Type in a clipping path has no graphics in
-/// `outlines` ([`outline_children`]), so only its glyphs give the clipping region.
+/// reshaped with the letters, as the canvas draws them. Type in a clipping path (`clipping`) has no
+/// graphics in `outlines` ([`outline_children`]), and its color glyphs give their outlines in place
+/// of their art, so only its glyphs give the clipping region.
 /// The group keeps the type's name, transparency, opacity mask, raster effects and plane
 /// attachment. Returns an error when reshaping fails, its geometry effects cannot be applied in
 /// full, or a limit leaves the art of an inline graphic out.
-fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node> {
+fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, clipping: bool) -> Result<Node> {
     use vectorcraft_render::effects;
 
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
     let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
     let reshape_inline_art = has_instances && bends_inline_graphics(n);
-    let runs =
-        if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(|| effects::outline_text(n))? } else { None };
+    let flat = || if clipping { effects::clipping_text_runs(n) } else { effects::outline_text(n) };
+    let runs = if !reshape_inline_art && effects::has_geometry(&n.appearance.effects) { complete_plane_strokes(flat)? } else { None };
     let mut g = if reshape_inline_art {
         effects::reshape_type_with_inline_art_checked(d, n).ok_or_else(incomplete)?
     } else if let Some(mut runs) = runs {
@@ -1354,7 +1355,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             } else if on_plane {
                 // The separated paint still uses the original type's id for random effects.
                 n.id = seed;
-                outlines_on_plane(d, &n, &g)?
+                outlines_on_plane(d, &n, &g, clipping)?
             } else {
                 super::flatten::carry(&n, g)
             };
@@ -1607,7 +1608,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let size = size.map(|v| local_type_value(t, v, (0.1, 1296.0), false, C)).transpose()?;
             let leading = leading.map(|v| v.map(|v| local_type_value(t, v, (0.1, 5000.0), false, C)).transpose()).transpose()?;
             // The stroke weight is in document points, as stroke.set gives it; the character stroke is drawn in text space.
-            let k = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+            let k = stroke_weight.char_scale(t, C)?;
             let before = protect.then(|| t.as_ref().clone());
             style_chars(t, range, |st| {
                 change_font(st, font.as_deref(), style.as_deref());
@@ -2116,24 +2117,37 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     if symmetric && independent {
         return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
     }
+    let proportional = super::path::is_proportional(p, pos, C)?;
     let node = s.doc()?.doc.node(id);
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
         return Err(bad(C, "not type on a path outside perspective"));
     }
+    if proportional
+        && let Some(path) = node.and_then(|n| n.anchor_path())
+        && let Some(a) = path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai))
+        && !(if out { a.has_out() } else { a.has_in() })
+    {
+        return Err(super::path::no_handle_to_scale(C));
+    }
     // A handle moved to where it is is no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let before = t.kind.clone();
         let within = |t: &TextObject| {
             t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
         };
-        if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
-            t.kind = before;
-            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
+        let placed = if proportional {
+            t.scale_path_handles((si, ai), out, pos)
+        } else {
+            t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)
+        };
+        if placed && within(t) {
+            refresh_bounds(t);
+            if crate::sanity::objects_in_range(doc, &[id]) {
+                return Ok(((), false));
+            }
         }
-        refresh_bounds(t);
-        Ok(((), false))
+        Err(bad(C, "no such path anchor, or the path would reach past the canvas"))
     })?;
     ok()
 }

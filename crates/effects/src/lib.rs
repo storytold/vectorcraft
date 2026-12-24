@@ -108,7 +108,7 @@ pub use raster::{
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
-    clipping_text_outline, clipping_text_runs, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
+    clipping_text_outline, clipping_text_runs, clipping_type_art, expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape,
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
     has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
     outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
@@ -133,7 +133,7 @@ pub use solids::{
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
-    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol,
+    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MapSurface, SurfaceKind, SurfaceMap, map_surfaces_at,

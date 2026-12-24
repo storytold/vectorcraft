@@ -480,33 +480,21 @@ impl Document {
     }
 
     /// Whether stored object `id` ([`Self::stored_node`]) is the clipping path of a clip group or
-    /// clipping layer, or in one, and clips there as stored. The art that a clip group in a clipping
-    /// path clips is not. Neither is an object that a live object there evaluates into other art: one
-    /// in an envelope, or in a blend, repeat or Intertwine group that is a clipping path or in one.
+    /// clipping layer, or in one. The art that a clip group in a clipping path clips is not.
     pub fn stored_in_clipping_path(&self, id: NodeId) -> bool {
         let Some((place, steps)) = self.stored_path(id) else { return false };
         let Some((mut n, _)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
-        let (mut clips, mut in_envelope, mut in_live) = (false, false, false);
+        let mut clips = false;
         for step in &steps {
-            match step {
-                Step::Mask => {
-                    // Of live objects, only an envelope evaluates mask art, that of linked masks.
-                    in_envelope &= n.extras().mask.as_ref().is_some_and(|m| m.linked);
-                    (clips, in_live) = (false, false);
-                }
-                Step::Child(i) => {
-                    // An envelope evaluates everything in it, and other live objects what clips.
-                    in_envelope |= matches!(n.kind, crate::NodeKind::Envelope { .. });
-                    in_live |= clips && crate::live::is_live(n);
-                    if n.clips() {
-                        clips = *i == 0;
-                    }
-                }
-            }
+            clips = match step {
+                Step::Mask => false,
+                Step::Child(i) if n.clips() => *i == 0,
+                Step::Child(_) => clips,
+            };
             let Some(next) = at(n, std::slice::from_ref(step)) else { return false };
             n = next;
         }
-        clips && !in_envelope && !in_live
+        clips
     }
 
     /// Gives the objects outside the layer tree (in opacity-mask art and in the art of symbols,
@@ -669,8 +657,8 @@ mod tests {
         assert!(in_layer.stored_in_clipping_path(NodeId(30)) && !in_layer.stored_in_clipping_path(NodeId(38)));
         assert!(!in_layer.stored_in_clipping_path(NodeId(37)), "clipped by its own group");
 
-        // A repeat in a clipping path, and an envelope anywhere, clip by the art they evaluate. A
-        // clip group in any other repeat clips by the object stored in it.
+        // What a repeat or an envelope in a clipping path holds is in it, and a clip group in one
+        // clips by its first object.
         let repeat =
             |id: u64, source: Node| Node::new(NodeId(id), crate::NodeKind::Repeat(crate::RepeatSpec::mirror(vec![source.into()], 90.0, 0.0)));
         let envelope = |id: u64, content: Node| {
@@ -692,15 +680,13 @@ mod tests {
             clip_group(44, vec![envelope(45, rect(46)), rect(47)]),
             envelope(48, clip_group(49, vec![rect(50), rect(51)])),
             repeat(52, clip_group(53, vec![rect(54), rect(55)])),
-            // The clip groups in linked mask art: an envelope bends it, a repeat does not.
+            // Clip groups in linked mask art.
             clip_group(56, vec![repeat(57, masked(58, clip_group(59, vec![rect(60), rect(61)]))), rect(62)]),
             envelope(63, masked(64, clip_group(65, vec![rect(66), rect(67)]))),
         ] {
             live.insert(Some(layer), 0, art).unwrap();
         }
-        for (id, want) in
-            [(41, true), (42, false), (45, true), (46, false), (50, false), (51, false), (54, true), (55, false), (60, true), (66, false)]
-        {
+        for (id, want) in [(41, true), (42, true), (45, true), (46, true), (50, true), (51, false), (54, true), (55, false), (60, true), (66, true)] {
             assert_eq!(live.stored_in_clipping_path(NodeId(id)), want, "object {id}");
         }
     }
