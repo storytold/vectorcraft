@@ -225,6 +225,10 @@ fn only_file_open_s_dialog_lists_an_importer_s_files() {
         lists(&filters)
     };
     assert!(shown(&mut app, "file.open"), "File › Open");
+    let names: Vec<String> = picker.requests().last().map(|r| r.filters.iter().map(|f| f.name.clone()).collect()).unwrap_or_default();
+    assert_eq!(names[..2], ["All readable files", "VectorCraft"]);
+    let at = |name: &str| names.iter().position(|n| n == name).unwrap_or_else(|| panic!("no {name} filter: {names:?}"));
+    assert!(at("WMF") < at("3D materials") && at("3D materials") < at("Composite fonts"), "the other files follow by name: {names:?}");
     for cmd in ["file.newFromTemplate", "ui.loadCharStyles", "ui.loadParaStyles", "ui.loadAllStyles"] {
         assert!(!shown(&mut app, cmd), "{cmd}");
     }
