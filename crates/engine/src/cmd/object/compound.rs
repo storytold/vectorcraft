@@ -1,17 +1,14 @@
 use super::{
     Appearance, Arc, Document, EngineError, FillRule, Node, NodeId, NodeKind, Paint, PathData, Result, Session, Value, json, ok, selected_roots,
 };
-
-/// A closed contour smaller than this (in square document units) has no usable winding direction,
-/// so Make Compound Path leaves its orientation alone rather than flipping it on noise.
-const MIN_WINDING_AREA: f64 = 1e-6;
+use craft_geom::SubPath;
 
 pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let Some(backmost) = ids.first().copied() else { return Err(EngineError::Other("nothing selected".into())) };
     let id = s.edit("Make Compound Path", |d, sel| {
         d.node(backmost).ok_or(EngineError::NoNode(backmost))?;
-        let mut units: Vec<Vec<Arc<Node>>> = vec![];
+        let mut units: Vec<Unit> = vec![];
         let mut backmost = None;
         // The compound path is pixel-aligned when any of its paths was, or any compound path whose
         // paths it takes; its paths snap with its stroke, so they do not keep the property themselves.
@@ -25,7 +22,9 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             compound_members(n, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
-        let mut c = Node::new(cid, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
+        // Under the even-odd rule the paths cut holes where they overlap whichever way they run.
+        let rule = if !units.is_empty() && units.iter().all(|u| u.rule == FillRule::EvenOdd) { FillRule::EvenOdd } else { FillRule::NonZero };
+        let mut c = Node::new(cid, NodeKind::Compound { children: vec![], rule });
         // The compound path takes the paint and the transparency of the backmost object, its opacity
         // mask included. A backmost path gives its mask up: mask art is stored art, and its ids are
         // in the document once.
@@ -36,20 +35,23 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             mask_from = matches!(b.kind, NodeKind::Path { .. }).then_some(b.id);
         }
         let ch = c.children_mut().ok_or(EngineError::NoNode(cid))?;
-        // The paths in front run against the backmost one, so where they overlap it they cut holes
-        // under the non-zero fill rule (#1197). A compound path's paths turn together, by its
-        // first: its own holes (a letter's counters) stay holes.
-        let direction = |n: &Node| {
-            n.path_data()
-                .and_then(|pd| pd.subpaths.first())
-                .filter(|sp| sp.closed && sp.signed_area().abs() > MIN_WINDING_AREA)
-                .map_or(0.0, |sp| sp.signed_area().signum())
-        };
-        let first = |unit: &[Arc<Node>]| unit.first().map_or(0.0, |p| direction(p));
-        let back = units.first().map_or(0.0, |u| first(u));
-        for (i, unit) in units.into_iter().enumerate() {
-            let flip = i > 0 && back != 0.0 && first(&unit) == back;
-            for mut p in unit {
+        // Paths that overlap run opposite ways, so they cut holes under the non-zero fill rule
+        // (#1197), and one apart from the others keeps its direction, and with it the holes in it
+        // (#14160). The contours of a compound path turn together, so its own holes (a letter's
+        // counters) stay holes; an even-odd one among non-zero ones has holes whichever way they
+        // run, so each turns on its own.
+        let mut turning: Vec<Vec<&SubPath>> = vec![];
+        for unit in units.iter().filter(|_| rule == FillRule::NonZero) {
+            let contours = unit.paths.iter().filter_map(|p| p.path_data()).flat_map(|pd| &pd.subpaths);
+            match unit.rule {
+                FillRule::NonZero => turning.push(contours.collect()),
+                FillRule::EvenOdd => turning.extend(contours.map(|sp| vec![sp])),
+            }
+        }
+        let mut reversed = super::directions::reversals(&turning).into_iter();
+        for unit in units {
+            let together = (unit.rule == FillRule::NonZero).then(|| reversed.next().unwrap_or(false));
+            for mut p in unit.paths {
                 let pn = Arc::make_mut(&mut p);
                 pn.appearance = Appearance::default().into();
                 pn.extras_mut().pixel_aligned = false;
@@ -58,8 +60,10 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 }
                 if let NodeKind::Path { path, live, .. } = &mut pn.kind {
                     *live = None;
-                    if flip {
-                        path.reverse();
+                    for sp in &mut path.subpaths {
+                        if together.unwrap_or_else(|| reversed.next().unwrap_or(false)) {
+                            sp.reverse();
+                        }
                     }
                 }
                 ch.push(p);
@@ -76,16 +80,22 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "id": id.0 }))
 }
 
+/// Paths that Make Compound Path takes together, and the fill rule they were painted with.
+struct Unit {
+    paths: Vec<Arc<Node>>,
+    rule: FillRule,
+}
+
 /// The paths in `n` (a path, a compound path, or a group searched in depth) onto `out`, in paint
 /// order: each path alone, a compound path's paths together. Into `backmost` goes the backmost
 /// path or compound path found so far, whose appearance and transparency are what painted it. A
 /// group has no paint of its own to give: a group of outlined type made a compound path that drew
 /// nothing. A group's transparency applies to all of its members, so the backmost found in it
 /// takes that transparency too (see [`take_group_transparency`]).
-fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Vec<Arc<Node>>>) {
+fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
     match (&n.kind, n.children()) {
-        (NodeKind::Path { .. }, _) => out.push(vec![Arc::new(n.clone())]),
-        (NodeKind::Compound { .. }, Some(paths)) if !paths.is_empty() => out.push(paths.clone()),
+        (NodeKind::Path { rule, .. }, _) => out.push(Unit { paths: vec![Arc::new(n.clone())], rule: *rule }),
+        (NodeKind::Compound { rule, .. }, Some(paths)) if !paths.is_empty() => out.push(Unit { paths: paths.clone(), rule: *rule }),
         (_, children) => {
             let found = backmost.is_some();
             children.into_iter().flatten().for_each(|c| compound_members(c, backmost, out));

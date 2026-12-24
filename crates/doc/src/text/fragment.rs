@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -50,12 +50,7 @@ impl TypeFragment {
         if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) && stroke_scale == 1.0 {
             return Some(self);
         }
-        // Remove ordinary rounding noise only when it is negligible relative to the dimension.
-        let round_near = |v: f64, tolerance: f64| {
-            let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
-            if (rounded - v).abs() <= v.abs() * tolerance { rounded } else { v }
-        };
-        let near = |v| round_near(v, 1e-9);
+        let near = round_drawn_length;
         let near_placement = |v| round_near(v, 16.0 * f64::EPSILON);
         let across = scale.points * scale.horizontal;
         let paint_scale = Affine::scale_non_uniform(across, scale.points);
@@ -115,21 +110,46 @@ impl TypeFragment {
     }
 }
 
+/// `v` rounded to a millionth when that moves it by `tolerance` of it at most: this removes ordinary
+/// rounding noise and nothing else.
+fn round_near(v: f64, tolerance: f64) -> f64 {
+    let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
+    if (rounded - v).abs() <= v.abs() * tolerance { rounded } else { v }
+}
+
+/// A length multiplied by the scale of its type, without the noise of the multiplication: 0.1 pt
+/// at 150% is 0.15.
+pub fn round_drawn_length(v: f64) -> f64 {
+    round_near(v, 1e-9)
+}
+
 /// Put every number that places `paint` (a pattern's matrix, a placed gradient's geometry and
-/// freeform points) through `f`.
+/// freeform points) through the rounding `f`. Far from the origin `f` could put points that are
+/// very close together on one point, so a gradient's geometry stays as it is when `f` would move a
+/// point by more than a millionth of the gradient's length, and freeform points stay as they are
+/// when `f` would merge two of them.
 fn map_placement(paint: &mut Paint, f: impl Fn(f64) -> f64) {
     let point = |p: Point| Point::new(f(p.x), f(p.y));
     match paint {
         Paint::Pattern { xf, .. } => *xf = Affine::new(xf.as_coeffs().map(&f)),
         Paint::Gradient(g) => {
             if let Some(geom) = &mut g.geom {
-                geom.start = point(geom.start);
-                geom.end = point(geom.end);
-                geom.focal = geom.focal.map(point);
+                let length = geom.start.distance(geom.end);
+                let negligible = |p: Point| length == 0.0 || point(p).distance(p) <= length * 1e-6;
+                if [Some(geom.start), Some(geom.end), geom.focal].into_iter().flatten().all(negligible) {
+                    geom.start = point(geom.start);
+                    geom.end = point(geom.end);
+                    geom.focal = geom.focal.map(point);
+                }
                 geom.aspect = f(geom.aspect);
             }
             if let Some(freeform) = &mut g.freeform {
-                freeform.map_points(point);
+                let bits = |p: Point| (p.x.to_bits(), p.y.to_bits());
+                let stored: HashSet<_> = freeform.points.iter().map(|p| bits(p.at)).collect();
+                let rounded: HashSet<_> = freeform.points.iter().map(|p| bits(point(p.at))).collect();
+                if rounded.len() == stored.len() {
+                    freeform.map_points(point);
+                }
             }
         }
         Paint::None | Paint::Solid { .. } => {}
@@ -159,13 +179,22 @@ fn matching_indices<T: Serialize + PartialEq>(own: impl Iterator<Item = T>, copi
 }
 
 impl TextObject {
-    /// The square root of the absolute determinant, with orthogonal axes kept exact.
+    /// The square root of the absolute determinant, with orthogonal axes kept exact. It is exactly 1
+    /// within 1e-9 of it, as in [`crate::Scaling::factor`]: a shear leaves the lengths as they are.
     fn fragment_stroke_scale(&self, scale: TextStyleScale) -> f64 {
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         let (sx, sy) = (a.hypot(b), c.hypot(d));
         let determinant = ((a / sx) * (d / sy) - (b / sx) * (c / sy)).abs();
         let angle_factor = if (determinant - 1.0).abs() <= 1e-12 { 1.0 } else { determinant.sqrt() };
-        scale.points * scale.horizontal.sqrt() * angle_factor
+        let k = scale.points * scale.horizontal.sqrt() * angle_factor;
+        if (k - 1.0).abs() <= 1e-9 { 1.0 } else { k }
+    }
+
+    /// Document points per text-space point of the character strokes, which
+    /// [`Self::fragment_to_document`] multiplies them by: the square root of the transform's
+    /// absolute determinant. `None` when [`Self::style_scale`] is.
+    pub fn stroke_scale(&self) -> Option<f64> {
+        self.style_scale().map(|s| self.fragment_stroke_scale(s))
     }
 
     /// `f`, copied from this object, at the size it has in the document: the object's scale is

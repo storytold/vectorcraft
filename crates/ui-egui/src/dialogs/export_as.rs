@@ -325,11 +325,19 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
     let use_artboards = fields.bool("useArtboards").unwrap_or(false) && plugin.is_none();
     let all = is_all(fields);
     let range = fields.text("range").unwrap_or_default().to_string();
-    if use_artboards && !all {
-        // A bad range keeps the dialog open.
+    let range = if all { "all".to_string() } else { range };
+    let suggested_artboard = if use_artboards && (!all || f.raster) {
+        // A bad range keeps the dialog open. A raster export fixes the artboard choice here;
+        // when it writes one file the engine keeps the chosen path, so suggest its suffix.
         let n = app.session.active().map_or(0, |s| s.doc.artboards.len());
-        ArtboardPick { range: Some(range.clone()), ..Default::default() }.resolve(n)?;
-    }
+        let boards = ArtboardPick { range: Some(range.clone()), ..Default::default() }.resolve(n)?;
+        match boards.as_deref() {
+            Some([i]) if f.raster => Some(*i),
+            _ => None,
+        }
+    } else {
+        None
+    };
     // Nothing to export keeps the dialog open too (before the save dialog, not after it). An
     // exporter plug-in decides for itself what it can write.
     if !use_artboards
@@ -338,7 +346,6 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
     {
         return Err("nothing to export: the document has no visible art (or turn on Use Artboards)".into());
     }
-    let range = if all { "all".to_string() } else { range };
     let raster = raster_format(fields).filter(|_| fields.contains("__rasterDefaults")).map(|format| {
         let mut options = fields.clone();
         png_options::normalize(format.id, &mut options);
@@ -355,7 +362,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
     let pages = Pages { use_artboards, all, range, selection: false };
     Ok(Some(Box::new(move |app| {
         require_source(app, document)?;
-        io::export_path(app, None, f, move |app, path| {
+        io::export_path(app, None, f, suggested_artboard, move |app, path| {
             require_source(app, document)?;
             let scope = Scope::new(app, use_artboards);
             scoped(app, Some(scope), |app| {
