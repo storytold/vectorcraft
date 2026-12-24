@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
 use crate::appearance::{AppearanceItem, StrokeLayer};
-use crate::node::{Node, NodeId, NodeKind};
+use crate::node::{Node, NodeId, NodeKind, Scaling};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name};
@@ -400,15 +400,28 @@ impl PatternDef {
         (before, after)
     }
     /// Instances covering `region` (document space) as plain nodes for a pattern painted with
-    /// `paint_xf` (pattern space → document), fresh-id-less (id 0). Used by exporters and Distort
-    /// Pattern Fills; Expand uses [`Self::instances_in_with`].
+    /// `paint_xf` (pattern space → document), fresh-id-less (id 0). The pattern paints of the art
+    /// move with it, as the canvas draws them, and its strokes keep their weight: a writer draws the
+    /// art of a scaled pattern under [`Self::instance_xf`] instead, and Expand uses
+    /// [`Self::instances_in_with`].
     pub fn instances_in(&self, paint_xf: Affine, region: Rect) -> Vec<Node> {
-        self.instances_in_with(paint_xf, region, false)
+        self.instances_in_with(paint_xf, region, Scaling { patterns: true, ..Default::default() })
     }
     /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
     /// besides geometry).
-    pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<crate::node::Scaling>) -> Vec<Node> {
+    pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
         self.place_tiles(paint_xf, region, scaling.into(), false).unwrap_or_default()
+    }
+
+    /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
+    /// [`Self::instance_xf`] maps it to each offset of [`Self::offsets_covering`].
+    pub fn tile_art(&self) -> Vec<Node> {
+        let bare = |a: &Arc<Node>| {
+            let mut n = (**a).clone();
+            zero_ids(&mut n);
+            n
+        };
+        self.art.iter().map(bare).collect()
     }
 
     /// Whether [`Self::instances_in`] gives no instances for the same arguments because the walk over
@@ -420,16 +433,17 @@ impl PatternDef {
     }
 
     /// One paint for a fill whose tiles aren't placed ([`Self::exceeds_tile_limit`]): the first solid
-    /// fill or stroke its art shows, or the first visible stop of a gradient. `Paint::None` for art
-    /// that paints nothing, and `None` for art whose color isn't looked up (images, symbols, type,
-    /// brushed strokes and other patterns). `brushed` tells whether a stroke draws with a brush: one
-    /// that names a brush the document lacks draws as a plain line. In a document separated for one
-    /// plate (`plate`), an overprinting item without a paint is one that puts no ink on that plate,
-    /// and is the first there too, so that every plate takes the same item.
+    /// fill or stroke its art shows, or the first visible stop of a gradient (the first visible point
+    /// of a freeform one that has its own). `Paint::None` for art that paints nothing, and `None` for
+    /// art whose color isn't looked up (images, symbols, type, brushed strokes, other patterns and
+    /// art with an opacity mask). `brushed` tells whether a stroke draws with a brush: one that names
+    /// a brush the document lacks draws as a plain line. In a document separated for one plate
+    /// (`plate`), an overprinting item without a paint is one that puts no ink on that plate, and is
+    /// the first there too, so that every plate takes the same item.
     pub fn stand_in_paint(&self, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool) -> Option<StandIn> {
-        let mut other = false;
-        let first = self.art.iter().find_map(|a| first_paint(a, plate, brushed, &mut other));
-        first.or_else(|| (!other).then(|| StandIn::plain(Paint::None)))
+        let mut search = StandInSearch { plate, brushed, other: false };
+        let first = self.art.iter().find_map(|a| search.object(a, None));
+        first.or_else(|| (!search.other).then(|| StandIn::plain(Paint::None)))
     }
 
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded
@@ -439,7 +453,7 @@ impl PatternDef {
         self.place_tiles(paint_xf, region, false.into(), true).filter(|tiles| !tiles.is_empty() || !self.exceeds_tile_limit(paint_xf, region))
     }
 
-    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: crate::node::Scaling, bounded: bool) -> Option<Vec<Node>> {
+    fn place_tiles(&self, paint_xf: Affine, region: Rect, scaling: Scaling, bounded: bool) -> Option<Vec<Node>> {
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
         if bounded
             && !crate::live::reserve_placement_work(|| {
@@ -482,62 +496,134 @@ impl StandIn {
     }
 }
 
-/// The first color `n` shows, for [`PatternDef::stand_in_paint`]; `other` is set where it shows art
-/// that has none to give, such as a stroke that is `brushed`.
-fn first_paint(n: &Node, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool, other: &mut bool) -> Option<StandIn> {
-    if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
-        return None;
-    }
-    let mut found = first_paint_inside(n, plate, brushed, other)?;
-    // Blending inside an object reaches what is below it unless the object has a mode of its own or
-    // isolates it. An opaque object that isn't a group draws straight on what is below.
-    let grouped = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    if n.blend != BlendMode::Normal || (n.isolate && (grouped || n.opacity < 1.0)) {
-        found.blend = n.blend;
-    }
-    found.opacity *= n.opacity;
-    Some(found)
+/// The search for the first color a pattern's art shows, in paint order
+/// ([`PatternDef::stand_in_paint`]). Each step takes the box of the clips around the art, if any.
+struct StandInSearch<'a> {
+    plate: bool,
+    brushed: &'a dyn Fn(&StrokeLayer) -> bool,
+    /// Whether art that has no color to give shows, such as a brushed stroke.
+    other: bool,
 }
 
-/// [`first_paint`] without the blending mode and opacity of `n` itself.
-fn first_paint_inside(n: &Node, plate: bool, brushed: &dyn Fn(&StrokeLayer) -> bool, other: &mut bool) -> Option<StandIn> {
-    // An instance's own fill only stains its symbol's art.
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        *other = true;
-        return None;
-    }
-    // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
-    let image = matches!(n.kind, NodeKind::Image(_));
-    let shows = |i: &&AppearanceItem| {
-        i.visible()
-            && i.opacity() > 0.0
-            && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-            && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
-    };
-    for i in n.appearance.items.iter().filter(shows) {
-        let shown = |paint: Paint, opacity: f32| Some(StandIn { paint, overprint: i.overprint(), blend: i.blend(), opacity: i.opacity() * opacity });
-        match i.paint() {
-            Paint::None if plate && i.overprint() => return shown(Paint::None, 1.0),
-            Paint::None => {}
-            _ if matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && brushed(s)) => *other = true,
-            p @ Paint::Solid { .. } => return shown(p.clone(), 1.0),
-            Paint::Gradient(g) => {
-                if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
-                    // A spot ink mixed with process inks is written as the mix looks.
-                    let (swatch, tint) = if s.plates.is_some() { (None, 1.0) } else { (s.swatch.clone(), s.tint) };
-                    return shown(Paint::Solid { color: s.color, swatch, tint }, s.opacity);
-                }
-            }
-            Paint::Pattern { .. } => *other = true,
+impl StandInSearch<'_> {
+    /// The first color `n` shows.
+    fn object(&mut self, n: &Node, clip: Option<Rect>) -> Option<StandIn> {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() {
+            return None;
         }
+        // Effects can move the art they draw.
+        let mut found = self.inside(n, clip.filter(|_| n.appearance.effects.is_empty()))?;
+        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+            // The mask decides how much of the color shows, and where.
+            self.other = true;
+            return None;
+        }
+        // Blending inside an object reaches what is below it unless the object has a mode of its own or
+        // isolates it. An opaque object that isn't a group draws straight on what is below.
+        let grouped = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if n.blend != BlendMode::Normal || (n.isolate && (grouped || n.opacity < 1.0)) {
+            found.blend = n.blend;
+        }
+        found.opacity *= n.opacity;
+        Some(found)
     }
-    match &n.kind {
-        // A compound path's members are drawn with its own paints.
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().find_map(|c| first_paint(c, plate, brushed, other)),
-        _ => {
-            *other = true;
-            None
+
+    /// [`Self::object`] without the blending mode, opacity and mask of `n` itself.
+    fn inside(&mut self, n: &Node, clip: Option<Rect>) -> Option<StandIn> {
+        // An instance's own fill only stains its symbol's art.
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            self.other = true;
+            return None;
+        }
+        let empty = |path: &craft_geom::PathData| path.subpaths.iter().all(|s| s.anchors.is_empty());
+        let drawn = match &n.kind {
+            NodeKind::Path { path, .. } => !empty(path),
+            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|p| !empty(p)),
+            // The rows of a group paint the shapes in it.
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => n.geometric_bounds().is_some(),
+            _ => true,
+        };
+        let reaches = clip.is_none_or(|c| {
+            let in_clip = |b: Rect| b.x0 < c.x1 && c.x0 < b.x1 && b.y0 < c.y1 && c.y0 < b.y1;
+            n.visual_bounds().is_none_or(in_clip)
+        });
+        let (below, above) = n.appearance.split_contents();
+        self.rows(n, below, drawn, reaches)
+            .or_else(|| if drawn { self.contents(n, clip, reaches) } else { None })
+            .or_else(|| self.rows(n, above, drawn, reaches))
+    }
+
+    /// The first color the fills and strokes `items` of `n` show, where `n` has a shape to paint
+    /// (`drawn`) and it reaches the clips around it.
+    fn rows(&mut self, n: &Node, items: &[AppearanceItem], drawn: bool, reaches: bool) -> Option<StandIn> {
+        // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
+        let image = matches!(n.kind, NodeKind::Image(_));
+        let shows = |i: &&AppearanceItem| {
+            i.visible()
+                && i.opacity() > 0.0
+                && drawn
+                && (reaches || !i.effects().is_empty())
+                && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+                && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
+        };
+        for i in items.iter().filter(shows) {
+            let shown =
+                |paint: Paint, opacity: f32| Some(StandIn { paint, overprint: i.overprint(), blend: i.blend(), opacity: i.opacity() * opacity });
+            match i.paint() {
+                Paint::None if self.plate && i.overprint() => return shown(Paint::None, 1.0),
+                Paint::None => {}
+                _ if matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (self.brushed)(s)) => self.other = true,
+                p @ Paint::Solid { .. } => return shown(p.clone(), 1.0),
+                // A freeform gradient with points of its own is drawn from them, not from its stops.
+                Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.has_freeform_points() => {
+                    if let Some(p) = g.freeform.iter().flat_map(|f| &f.points).find(|p| p.opacity > 0.0) {
+                        return shown(Paint::solid(p.color), p.opacity);
+                    }
+                }
+                Paint::Gradient(g) => {
+                    if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
+                        // A spot ink mixed with process inks is written as the mix looks.
+                        let (swatch, tint) = if s.plates.is_some() { (None, 1.0) } else { (s.swatch.clone(), s.tint) };
+                        return shown(Paint::Solid { color: s.color, swatch, tint }, s.opacity);
+                    }
+                }
+                Paint::Pattern { .. } => self.other = true,
+            }
+        }
+        None
+    }
+
+    /// The first color the contents of `n` show, between its rows.
+    fn contents(&mut self, n: &Node, clip: Option<Rect>, reaches: bool) -> Option<StandIn> {
+        match &n.kind {
+            // A compound path's members are drawn with its own paints.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
+                let (path, clipped) = children.split_first()?;
+                let paint = path.clip_paint();
+                if let Some(found) = paint.background.and_then(|b| self.object(&b, clip)) {
+                    return Some(found);
+                }
+                // Nothing to clip by hides the clipped art.
+                if !path.has_clip_shapes() {
+                    return None;
+                }
+                let area = match (path.clip_shapes_box(&|n| n.geometric_bounds()), clip) {
+                    (Some(b), Some(c)) => Some(b.intersect(c)),
+                    (b, c) => b.or(c),
+                };
+                if area.is_none_or(|a| !a.is_zero_area())
+                    && let Some(found) = paint.fill.and_then(|f| self.object(&f, area)).or_else(|| clipped.iter().find_map(|c| self.object(c, area)))
+                {
+                    return Some(found);
+                }
+                paint.stroke.and_then(|s| self.object(&s, clip))
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().find_map(|c| self.object(c, clip)),
+            _ => {
+                self.other |= reaches;
+                None
+            }
         }
     }
 }
@@ -5464,6 +5550,87 @@ mod tests {
         assert_eq!(stand_in(vec![clear, faded]), Some(Paint::None));
     }
 
+    /// A freeform gradient is drawn from its points, so its stand-in paint is the first visible one,
+    /// not a stop. One without points of its own takes the colors of its stops.
+    #[test]
+    fn the_stand_in_paint_of_a_freeform_gradient_is_its_first_visible_point() {
+        use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop};
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let stand_in = |points: Vec<FreeformPoint>| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, stops));
+            g.freeform = Some(Freeform { points, ..Freeform::default() });
+            let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+            let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false, &|_| false)
+        };
+        let clear = FreeformPoint { opacity: 0.0, ..FreeformPoint::new(Point::new(2.0, 5.0), blue) };
+        let shown = FreeformPoint { opacity: 0.5, ..FreeformPoint::new(Point::new(8.0, 5.0), red) };
+        assert_eq!(stand_in(vec![clear, shown]), Some(StandIn { opacity: 0.5, ..StandIn::plain(Paint::solid(red)) }));
+        assert_eq!(stand_in(vec![clear]), Some(StandIn::plain(Paint::None)));
+        assert_eq!(stand_in(vec![]), Some(StandIn::plain(Paint::solid(Color::WHITE))));
+    }
+
+    /// Guides, paths without anchors and art that a clip hides give no paint, and art with an opacity
+    /// mask gives none to use.
+    #[test]
+    fn the_stand_in_paint_skips_art_that_does_not_show() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let square = |x: f64, fill: &Paint| {
+            let shape = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+            Node::path(NodeId(1), shape, Appearance::basic(fill.clone(), Paint::None, 0.0))
+        };
+        let clip_group =
+            |members: Vec<Node>| Node::new(NodeId(2), NodeKind::Group { children: members.into_iter().map(Arc::new).collect(), clip: true });
+        let stand_in =
+            |art: Vec<Node>| PatternDef::new("p", art.into_iter().map(Arc::new).collect()).stand_in_paint(false, &|_| false).map(|found| found.paint);
+        let blank = Some(Paint::None);
+        let mut path_guide = square(0.0, &red);
+        let NodeKind::Path { guide, .. } = &mut path_guide.kind else { panic!("a path") };
+        *guide = true;
+        let ruler_guide = Node::new(NodeId(3), NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None });
+        for guide in [&path_guide, &ruler_guide] {
+            assert_eq!(stand_in(vec![guide.clone()]), blank, "guides are not art");
+        }
+        let empty = Node { kind: Node::path(NodeId(4), craft_geom::PathData::default(), Appearance::default()).kind, ..square(0.0, &red) };
+        assert_eq!(stand_in(vec![empty.clone()]), blank, "no anchors");
+        assert_eq!(stand_in(vec![empty.clone(), square(0.0, &blue)]), Some(blue.clone()));
+        let empty_group = Node { appearance: square(0.0, &red).appearance, ..Node::group(NodeId(5), vec![]) };
+        assert_eq!(stand_in(vec![empty_group]), blank, "a group paints the shapes in it");
+
+        let frame = square(0.0, &Paint::None);
+        assert_eq!(stand_in(vec![clip_group(vec![frame.clone(), square(5.0, &red)])]), Some(red.clone()));
+        assert_eq!(stand_in(vec![clip_group(vec![frame.clone(), square(50.0, &red)])]), blank, "outside the clip");
+        assert_eq!(stand_in(vec![clip_group(vec![frame.clone(), square(50.0, &red), square(5.0, &blue)])]), Some(blue.clone()));
+        assert_eq!(stand_in(vec![clip_group(vec![ruler_guide, square(0.0, &red)])]), blank, "nothing to clip by");
+        // The group inside is clipped by both paths, which do not meet.
+        let inner = clip_group(vec![square(20.0, &Paint::None), square(20.0, &red)]);
+        assert_eq!(stand_in(vec![clip_group(vec![frame, inner])]), blank, "outside the outer clip");
+        assert_eq!(stand_in(vec![clip_group(vec![square(0.0, &blue), square(5.0, &red)])]), Some(blue.clone()), "the fill of the clipping path");
+
+        let mut masked = square(0.0, &red);
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(square(0.0, &blue), true)));
+        assert_eq!(stand_in(vec![masked.clone()]), None, "the mask decides what shows");
+        masked.extras_mut().mask.as_mut().unwrap().disabled = true;
+        assert_eq!(stand_in(vec![masked]), Some(red));
+    }
+
+    /// The fills and strokes of a group are found where they are painted: below or above its contents.
+    #[test]
+    fn the_stand_in_paint_follows_the_order_in_a_group() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let mut inside = Node::clone(&sq(0.0, 0.0, 10.0));
+        inside.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+        for (contents_at, want) in [(1, &red), (0, &blue)] {
+            let mut group = Node::group(NodeId(2), vec![Arc::new(inside.clone())]);
+            group.appearance = Appearance { items: Appearance::basic(red.clone(), Paint::None, 0.0).items, ..Appearance::default() }.into();
+            group.appearance.items.truncate(1);
+            group.appearance.set_contents_at(contents_at);
+            let found = PatternDef::new("p", vec![Arc::new(group)]).stand_in_paint(false, &|_| false).unwrap();
+            assert_eq!(&found.paint, want, "the contents above {contents_at} rows");
+        }
+    }
+
     #[test]
     fn instances_follow_paint_xf() {
         let def = PatternDef::new("p", vec![sq(100.0, 100.0, 10.0)]);
@@ -5471,6 +5638,29 @@ mod tests {
         let xs: Vec<f64> = n.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x0).collect();
         assert!(xs.contains(&3.0) && xs.contains(&-7.0) && xs.contains(&13.0), "{xs:?}");
         assert!(n.iter().all(|n| n.id == NodeId(0)));
+    }
+
+    /// The canvas draws a tile's art under the tile's placement, the patterns painting that art
+    /// included, wherever in pattern space the tile starts.
+    #[test]
+    fn instances_move_the_patterns_in_the_tile_with_its_art() {
+        let mut art = (*sq(33.0, 0.0, 20.0)).clone();
+        art.appearance.set_fill(pattern_paint("inner"));
+        let def = PatternDef::new("p", vec![Arc::new(art)]);
+        let paint_xf = Affine::translate((100.0, 50.0)) * Affine::rotate(0.5) * Affine::scale(2.0);
+        let region = paint_xf.transform_rect_bbox(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let placed = def.instances_in(paint_xf, region);
+        assert!(placed.len() > 1, "{}", placed.len());
+        let close = |a: Affine, b: Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9);
+        // The square's corner is at the start of the tile.
+        for n in &placed {
+            let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("a pattern fill") };
+            let corner = n.path_data().unwrap().subpaths[0].anchors[0].p;
+            assert!((xf * Point::new(33.0, 0.0)).distance(corner) < 1e-9, "{xf:?} does not place the corner at {corner:?}");
+        }
+        let first = paint_xf * Affine::translate((-33.0, 0.0));
+        let at_origin = |n: &Node| matches!(n.appearance.fill_paint(), Paint::Pattern { xf, .. } if close(xf, first));
+        assert!(placed.iter().any(at_origin), "the instance at the pattern's origin");
     }
 
     #[test]

@@ -1135,6 +1135,39 @@ fn ruby_prints_as_outlines_where_the_canvas_draws_it() {
     }
 }
 
+/// Type shown through the job's fonts prints its underline and strikethrough bars as paths, where
+/// type printed as outlines has them.
+#[test]
+fn underline_and_strikethrough_print_with_the_jobs_fonts() {
+    let style = CharStyle {
+        font_family: vectorcraft_text::FALLBACK_FAMILY.into(),
+        size: 24.0,
+        fill: Paint::solid(Color::BLACK),
+        underline: true,
+        strikethrough: true,
+        ..CharStyle::default()
+    };
+    // Wide spaces: the middle of a bar is clear of the letters.
+    let t = TextObject::point(Point::new(20.0, 60.0), "I        I", style);
+    let middles = crate::tests::bar_middles(&t);
+    assert_eq!(middles.len(), 2, "an underline and a strikethrough");
+    let mut d = Document::new(200.0, 100.0);
+    let layer = d.layers[0].id;
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(layer), 0, n).unwrap();
+    for fonts in [PrintFonts::Outlines, PrintFonts::Subset, PrintFonts::Complete] {
+        let out = print(&[page(&d, None)], &[0], &fonts_job(fonts)).unwrap();
+        assert_eq!(text(&out).contains("> show"), fonts != PrintFonts::Outlines, "{fonts:?}: the letters show through the font");
+        // The artboard's corner is 36 pt into the sheet.
+        let img = render_region(&crate::import(&out.bytes).unwrap().document, Rect::new(36.0, 36.0, 236.0, 136.0), 4.0);
+        for p in &middles {
+            let got = img.over_white((p.x * 4.0) as u32, (p.y * 4.0) as u32);
+            let lightest = got.into_iter().max().unwrap();
+            assert!(lightest < 64, "{fonts:?}: a bar's middle is black: {got:?}");
+        }
+    }
+}
+
 /// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,
 /// and what the page draws before the next image stays (#13948).
 #[test]

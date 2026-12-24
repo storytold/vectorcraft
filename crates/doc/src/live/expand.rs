@@ -75,6 +75,9 @@ pub struct Hooks<'a> {
     pub mark_repeater_copies: bool,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// How finely distorted images are cut (`None`: [`crate::image_quad::Density::PAGE`]), for art
+    /// that is drawn larger or smaller than it is.
+    pub density: Option<crate::image_quad::Density>,
 }
 
 impl Hooks<'_> {
@@ -767,7 +770,8 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         }
         NodeKind::Intertwine { children } => crate::intertwine::expand_budgeted(children, hooks.reserve),
         NodeKind::Image(_) if n.is_distorted_image() => {
-            crate::image_quad::distorted_art_budgeted(n, crate::image_quad::Density::PAGE, hooks.reserve).into_iter().collect()
+            let density = hooks.density.unwrap_or(crate::image_quad::Density::PAGE);
+            crate::image_quad::distorted_art_budgeted(n, density, hooks.reserve).into_iter().collect()
         }
         _ => vec![n.clone()],
     }

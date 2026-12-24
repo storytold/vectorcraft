@@ -404,6 +404,10 @@ impl<'a> Separator<'a> {
                 AppearanceItem::Stroke(l) => l.blend == BlendMode::Normal,
             };
             if normal && inkless(it.overprint(), it.paint()) {
+                // A gradient that shows on no plate isn't counted on this one either.
+                if matches!(it.paint(), Paint::Gradient(g) if !vectorcraft_doc::coverage::gradient_has_positive_opacity(g)) {
+                    *it.overprint_mut() = false;
+                }
                 *it.paint_mut() = Paint::None;
             } else if normal && it.overprint() {
                 self.clear_inkless_stops(plate, it.paint_mut());
@@ -1510,6 +1514,34 @@ mod mask_tests {
         assert!(cyan.overprint && matches!(cyan.paint, Paint::Solid { .. }), "{cyan:?}");
         let magenta = stand_in("Magenta").unwrap();
         assert!(magenta.overprint && magenta.paint.is_none(), "{magenta:?}");
+    }
+
+    /// An overprinting gradient whose stops are all at 0% opacity shows on no plate, so each plate
+    /// takes a dense pattern's color from the row after it.
+    #[test]
+    fn plates_skip_a_clear_gradient_for_the_stand_in_paint_of_a_pattern() {
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, paint: Paint| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = true;
+            Arc::new(n)
+        };
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        for opacity in [0.0, 1.0] {
+            let stops = [0.0, 1.0].map(|at| GradientStop { opacity, ..GradientStop::new(at, cyan) }).to_vec();
+            let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let mut d = Document::new(100.0, 100.0);
+            d.color_mode = ColorMode::Cmyk;
+            let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+            d.patterns.push(PatternDef::new("Tile", vec![square(901, ramp), square(902, magenta)]));
+            let separator = Separator::new(&d, &PrintSettings::default(), false);
+            let blank = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true, &|_| false).unwrap().paint.is_none();
+            // The magenta square puts no ink on the cyan plate, and the visible gradient none on the magenta one.
+            assert_eq!([blank("Cyan"), blank("Magenta")], [opacity == 0.0, opacity > 0.0], "at {opacity}");
+        }
     }
 
     #[test]
