@@ -522,7 +522,8 @@ pub struct ArtResources {
 /// ([`Used`]): images, symbols (their 9-slice guides and natural size too), patterns (tile type,
 /// overlap and spacing too), swatches (linked colours, tints, gradient swatches; colour groups'
 /// included), character and paragraph styles,
-/// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
+/// brushes, graph designs and graphic styles, and the document's Spot Colors and Don't Fill Open
+/// Paths options. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
 /// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
 pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a Node>) -> ArtResources {
@@ -588,6 +589,8 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
     if used.names.contains_key(&Res::Swatch) {
         doc.spot_use_lab.hash(&mut h);
     }
+    // Decides whether the art's open paths show their fills.
+    doc.setup.dont_fill_open_paths.hash(&mut h);
     ArtResources { key: h.finish(), _kept: kept }
 }
 
@@ -1452,6 +1455,18 @@ impl Clipboard {
                 });
             }
         }
+        // The swatches of the Normal styles stay apart from those a paste brings.
+        let mut normal_type = super::NormalType::of(src);
+        let normal: Vec<_> = [&normal_type.char_style, &normal_type.para_style]
+            .into_iter()
+            .flatten()
+            .flat_map(|s| [Source::Attrs(&s.attrs), Source::Attrs(&s.char_attrs)])
+            .collect();
+        if !normal.is_empty() {
+            let mut under = Used::default();
+            under.follow(&Defs::of(src, library), normal);
+            normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
+        }
         Self {
             composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
@@ -1467,11 +1482,12 @@ impl Clipboard {
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
             char_styles: pick(Res::CharStyle, &src.char_styles),
             para_styles: pick(Res::ParaStyle, &src.para_styles),
-            normal_type: super::NormalType::of(src),
+            normal_type,
             brushes,
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
+            dont_fill_open_paths: src.setup.dont_fill_open_paths,
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()

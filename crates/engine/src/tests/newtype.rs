@@ -615,15 +615,45 @@ fn settings_lie_over_the_normal_paragraph_styles_character_attributes() {
     assert_eq!((st.size, st.char_align), (24.0, CharAlign::RomanBaseline));
 }
 
-/// A setting chosen stays in the returned `attrs` when a style later gives the same value, until a
-/// setting is chosen again.
+/// A setting chosen stays when a style later gives the same value and another setting is chosen, so
+/// that new type keeps it when the style changes again. A new value or `reset` takes it out.
 #[test]
 fn a_chosen_setting_stays_when_a_style_later_gives_it() {
     let mut s = session();
+    let normal = |s: &mut Session, chars: Value| {
+        run(s, "paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": chars}));
+    };
     run(&mut s, ID, json!({"size": 30}));
-    run(&mut s, "paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"size": 30.0}}));
+    normal(&mut s, json!({"size": 30.0}));
     assert_eq!(chosen(&mut s), json!({"size": 30.0}));
-    assert_eq!(run(&mut s, ID, json!({"tracking": 50}))["attrs"], json!({"tracking": 50.0}));
+    assert_eq!(run(&mut s, ID, json!({"tracking": 50}))["attrs"], json!({"size": 30.0, "tracking": 50.0}));
+    normal(&mut s, json!({"size": 18.0}));
+    drag(&mut s, "type", (400.0, 400.0), (400.0, 400.0));
+    let st = only_style(&s);
+    assert_eq!((st.size, st.tracking), (30.0, 50.0));
+    assert_eq!(run(&mut s, ID, json!({"size": 18}))["attrs"], json!({"tracking": 50.0}));
+    normal(&mut s, json!({"tracking": 50.0}));
+    assert_eq!(run(&mut s, ID, json!({"reset": true}))["attrs"], json!({}));
+}
+
+/// A font chosen stays whole when a style later gives it, and none of it stays when the font the
+/// styles give is chosen instead.
+#[test]
+fn a_chosen_font_stays_or_goes_whole() {
+    let mut s = session();
+    let normal = |s: &mut Session, font: &str| {
+        let chars = json!({"font_family": font, "font_style": "Regular"});
+        run(s, "paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": chars}));
+    };
+    normal(&mut s, "Source Sans 3");
+    let inter = run(&mut s, ID, json!({"font": "Inter"}))["attrs"].clone();
+    assert_eq!((&inter["font_family"], &inter["font_style"]), (&json!("Inter"), &json!("Regular")));
+    normal(&mut s, "Inter");
+    let mut kept = inter;
+    kept["tracking"] = json!(50.0);
+    assert_eq!(run(&mut s, ID, json!({"tracking": 50}))["attrs"], kept);
+    normal(&mut s, "Source Sans 3");
+    assert_eq!(run(&mut s, ID, json!({"font": "Source Sans 3"}))["attrs"], json!({"tracking": 50.0}));
 }
 
 /// A discarded batch leaves the settings as they were, and another document has its own.

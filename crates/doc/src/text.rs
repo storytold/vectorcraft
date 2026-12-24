@@ -45,7 +45,7 @@ pub use para_style::{
 };
 pub use runs::PATH_LEAD_MAX;
 pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
-pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, font_change};
+pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, font_change, same_attr};
 pub use tabs_lists::{
     Bullet, DEFAULT_TAB_INTERVAL, LIST_HANGING_INDENT, LIST_LEVEL_INDENT, LIST_LEVELS, ListAlign, ListCounts, MAX_LIST_START, NumberStyle, ParaList,
     TabAlign, TabStop,

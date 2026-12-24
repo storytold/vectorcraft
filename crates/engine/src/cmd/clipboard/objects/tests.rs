@@ -384,6 +384,38 @@ fn a_copied_character_style_has_nothing_of_the_normal_paragraph_style() {
     assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 0.0, 3.0));
 }
 
+/// A copied style keeps the spot ink that a Normal style gives it where no copied character shows
+/// that ink, and a paste does not bring the ink. Without the swatches of
+/// [`super::super::NormalType`] the style's fill names no ink.
+#[test]
+fn a_copied_style_keeps_the_spot_ink_of_the_normal_style() {
+    for (kind, normal, param) in [("charStyle", "[Normal Character Style]", "attrs"), ("paraStyle", "[Normal Paragraph Style]", "charAttrs")] {
+        let mut s = crate::Session::new();
+        let run = |s: &mut crate::Session, id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let id = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff8000", "spot": true}));
+        let Paint::Solid { color, .. } = s.doc().unwrap().doc.swatch("Ink").unwrap().paint else { panic!("not a color") };
+        let ink = Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 };
+        run(&mut s, &format!("{kind}.setAttrs"), json!({"name": normal, param: {"fill": ink}}));
+        run(&mut s, "paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+        run(&mut s, "paraStyle.apply", json!({"name": "Body", "id": id}));
+        run(&mut s, "charStyle.new", json!({"name": "Red", "attrs": {"fill": Paint::solid(Color::rgb(1.0, 0.0, 0.0))}}));
+        run(&mut s, "charStyle.apply", json!({"name": "Red", "id": id}));
+        let doc = &s.doc().unwrap().doc;
+        let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+        assert!(clip.swatches.iter().all(|w| w.name != "Ink"), "{normal}: a paste does not bring the ink");
+        for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+            let payload = to_objects(&clip);
+            let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+            let CoPaint::Solid(fill) = &chars.fill else { panic!("{normal}: {:?}", chars.fill) };
+            assert_eq!(fill.colour.spot.as_deref(), Some("Ink"), "{normal}");
+            let swatch = fill.swatch.map(|id| &payload.swatches[id.0 as usize]).unwrap();
+            assert_eq!((swatch.name.as_str(), swatch.spot), ("Ink", true), "{normal}");
+        }
+    }
+}
+
 fn styled(size: f64, color: Color) -> CharStyle {
     CharStyle { size, fill: Paint::solid(color), ..CharStyle::default() }
 }

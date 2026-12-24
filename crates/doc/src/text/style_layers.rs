@@ -48,6 +48,14 @@ pub fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Va
     st
 }
 
+/// Whether the value `own` that type has for attribute `key` is the one its style gives, `given`.
+/// Dynamic Text's Block sets a leading as the size plus the line gap, which can differ from the
+/// style's leading in the last bits.
+pub fn same_attr(key: &str, own: Option<&Value>, given: Option<&Value>) -> bool {
+    let number = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|_| key == "leading");
+    own == given || number(own).zip(number(given)).is_some_and(|(a, b)| (a - b).abs() < 1e-6)
+}
+
 /// The attributes of `st` as its saved form writes them: one at its default can be left out.
 fn saved(st: &CharStyle) -> Map<String, Value> {
     match serde_json::to_value(st) {
@@ -296,7 +304,7 @@ impl TypeChanges {
             for (k, was, now, own) in layers.values.iter().filter(|v| FONT_SETTINGS.contains(&v.0.as_str()) == settings) {
                 let has = m.get(k);
                 let unset = k == LANGUAGE && has.is_some() && has == layers.old_language.as_ref();
-                if has == now.as_ref() || !(clear || (!own && (has == was.as_ref() || unset))) {
+                if same_attr(k, has, now.as_ref()) || !(clear || (!own && (same_attr(k, has, was.as_ref()) || unset))) {
                     continue;
                 }
                 set(m, k, now);

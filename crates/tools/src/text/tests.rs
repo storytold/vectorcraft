@@ -2897,6 +2897,56 @@ fn deleting_two_breaks_keeps_an_override_of_the_last_paragraph() {
     assert_eq!((tool.caret, tool.anchor), (3, 3));
 }
 
+/// Joining two paragraphs in one typing session keeps a size set on characters of the last one that
+/// is also the size of the paragraph style between them, whichever way the breaks go, and the
+/// session's text is what its preview gives the document. Without the replay in [`Typing::preview`]
+/// the second join takes "Th" to 12 points, while the document keeps it at 24.
+#[test]
+fn paragraphs_joined_in_one_session_keep_an_override() {
+    let (mut d, id, _) = editing("One\nTwo\nThree");
+    for (name, size) in [("Mid", 24.0), ("Body", 36.0)] {
+        let chars = json!({"size": size}).as_object().cloned().unwrap();
+        d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    let (normal, mid, body) = (styles.base(None), styles.base(Some("Mid")), styles.base(Some("Body")));
+    assert_eq!((normal.size, mid.size, body.size), (12.0, 24.0, 36.0));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs =
+        vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two\n", mid.clone()), TextRun::new("Th", mid.clone()), TextRun::new("ree", body)];
+    let para = |name: Option<&str>| vectorcraft_doc::ParaStyle { style_name: name.map(str::to_string), ..Default::default() };
+    t.set_paragraph_styles(vec![para(None), para(Some("Mid")), para(Some("Body"))]);
+    let base = t.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    let previewed = |actions: &[Action]| {
+        let Some(Action::Preview(_, params)) = actions.last() else { panic!("preview") };
+        let byte = |key: &str| usize::try_from(params[key].as_u64().unwrap()).unwrap();
+        let runs: Vec<TextRun> = serde_json::from_value(params["runs"].clone()).unwrap();
+        let paras = serde_json::from_value(params["paras"].clone()).unwrap();
+        let mut t = base.clone();
+        let new = edit::Replacement { runs: Some(&runs), paras: Some(paras), ..Default::default() };
+        edit::replace_styled(&mut t, byte("start"), byte("end"), new, &styles);
+        t.runs
+    };
+    let joined = [TextRun::new("OneTwo", normal.clone()), TextRun::new("Th", mid), TextRun::new("ree", normal)];
+    for keys in [true, false] {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        let actions = if keys {
+            (tool.caret, tool.anchor) = (8, 8);
+            let first = tool.key(&c, ToolKey::Backspace, Mods::default());
+            assert_eq!(tool.current(&c).unwrap().runs, previewed(&first), "after the first join");
+            (tool.caret, tool.anchor) = (4, 4);
+            tool.key(&c, ToolKey::Backspace, Mods::default())
+        } else {
+            tool.delete_ranges(&c, &[(3, 4), (7, 8)])
+        };
+        assert_eq!(tool.current(&c).unwrap().runs, joined, "keys: {keys}");
+        assert_eq!(previewed(&actions), joined, "keys: {keys}");
+    }
+}
+
 /// A character inserted in a font of its own at the start of a paragraph takes the rest of its look
 /// from that paragraph's style, as a typed one does, not from the paragraph above. Copied type
 /// pasted there keeps its look.

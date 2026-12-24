@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
-use vectorcraft_doc::text::{TypeChanges, TypeStyles, font_change};
+use vectorcraft_doc::text::{TypeChanges, TypeStyles, font_change, same_attr};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
 use vectorcraft_text::edit::restyle_paragraphs;
 
@@ -104,7 +104,7 @@ pub(crate) fn attr_pattern(attrs: &Map<String, Value>, key: &str) -> Option<Stri
 
 /// The keys of the attributes that go with one font, each with its value for none: the version, the
 /// PostScript name and the Variable Font settings.
-fn font_selectors() -> [(&'static str, Value); 3] {
+pub(crate) fn font_selectors() -> [(&'static str, Value); 3] {
     [("font_version", Value::Null), (FONT_POSTSCRIPT, Value::Null), ("fontAxes", json!({}))]
 }
 
@@ -427,13 +427,13 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     let (own_font, own_postscript) = (FONT.map(|k| m.get(k).cloned()), m.get(FONT_POSTSCRIPT).cloned());
     let own_selectors = font_selectors().map(|(k, _)| m.get(k).cloned());
     for (k, v) in new {
-        if m.get(k) == old.get(k).or_else(|| old_base.get(k)) {
+        if same_attr(k, m.get(k), old.get(k).or_else(|| old_base.get(k))) {
             m.insert(k.clone(), v.clone());
         }
     }
     for (k, v) in old {
         if !new.contains_key(k)
-            && m.get(k) == Some(v)
+            && same_attr(k, m.get(k), Some(v))
             && let Some(base_value) = base.get(k)
         {
             m.insert(k.clone(), base_value.clone());
@@ -1612,7 +1612,7 @@ pub(crate) fn redefine_normal_char(d: &mut Document, attrs: &Map<String, Value>)
 fn differing_chars(mut chars: Map<String, Value>, normal: &Map<String, Value>) -> Map<String, Value> {
     let font: Vec<&str> = FONT.into_iter().chain(font_selectors().map(|(k, _)| k)).collect();
     let own_font = font.iter().any(|k| chars.get(*k) != normal.get(*k));
-    chars.retain(|k, v| (own_font && font.contains(&k.as_str())) || normal.get(k) != Some(v));
+    chars.retain(|k, v| (own_font && font.contains(&k.as_str())) || !same_attr(k, Some(v), normal.get(k)));
     chars
 }
 

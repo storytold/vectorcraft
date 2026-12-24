@@ -34,6 +34,30 @@ fn styled_session() -> (Session, u64) {
     (s, id)
 }
 
+/// Type whose leading differs from its style's only in the last bits, as Dynamic Text's Block can
+/// leave it, follows a change of the style, and `[Normal Paragraph Style]` redefined from it does not
+/// take that leading. Compared exactly, the type stays at its own leading and the style takes it.
+#[test]
+fn a_leading_off_by_rounding_follows_its_style() {
+    for (kind, attrs) in [("paraStyle", "charAttrs"), ("charStyle", "attrs")] {
+        let (mut s, id) = session_with_text("One");
+        let leading = |s: &Session| runs(s, id)[0].style.leading;
+        s.execute(&format!("{kind}.new"), &json!({"name": "Lead", "attrs": {}, attrs: {"leading": 30.0}})).unwrap();
+        s.execute(&format!("{kind}.apply"), &json!({"name": "Lead", "id": id})).unwrap();
+        for (own, style, expected) in [(30.0_f64.next_up(), 36.0, 36.0), (36.01, 40.0, 36.01)] {
+            s.execute("text.setRangeStyle", &json!({"id": id, "leading": own})).unwrap();
+            assert_eq!(leading(&s), Some(own), "{kind}: the leading is stored as given");
+            s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Lead", attrs: {"leading": style}})).unwrap();
+            assert_eq!(leading(&s), Some(expected), "{kind}: from {own}");
+        }
+    }
+    let (mut s, id) = session_with_text("One");
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": {"leading": 30.0}})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id, "leading": 30.0_f64.next_up()})).unwrap();
+    s.execute("paraStyle.redefine", &json!({"name": NORMAL_PARA, "id": id})).unwrap();
+    assert_eq!(given(&s, NORMAL_PARA).get("leading"), None);
+}
+
 /// Applying a paragraph style gives the characters of its paragraphs its character attributes, but
 /// those a character's own style sets and those set on the character stay. It is one undo step, and
 /// the other paragraphs keep their look.
