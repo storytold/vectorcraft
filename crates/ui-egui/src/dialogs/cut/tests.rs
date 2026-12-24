@@ -896,18 +896,15 @@ fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::n
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
         Err(e) => panic!("{e}"),
     };
-    loop {
-        if let Some(cutter) = accept() {
-            return cutter;
-        }
+    let mut cutter = None;
+    vectorcraft_testkit::wait_until("the send to connect or to end", || {
+        cutter = accept();
         // A send the dialog shows as ended, or whose thread has returned, may have connected just
         // before it ended.
         let sending = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref());
-        if sending.is_none_or(|s| s.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished)) {
-            return accept().unwrap_or_else(|| panic!("no send connected: {:?}", fields_of(app).and_then(|f| f.get(SENT).cloned())));
-        }
-        std::thread::yield_now();
-    }
+        cutter.is_some() || sending.is_none_or(|s| s.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished))
+    });
+    cutter.or_else(accept).unwrap_or_else(|| panic!("no send connected: {:?}", fields_of(app).and_then(|f| f.get(SENT).cloned())))
 }
 
 #[test]
@@ -1598,9 +1595,7 @@ fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
     assert!(start_send(&mut app).is_err(), "a second send reached a destination still owned by the canceled send");
     assert!(app.cut_dialog.as_ref().unwrap().sending.is_none());
     release.send(()).unwrap();
-    while app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the canceled worker to end", || app.canceled_cut_worker.as_ref().is_none_or(|worker| worker.is_finished()));
     confirm(&mut app);
     assert!(!std::fs::read(&file).unwrap().is_empty(), "export proceeds after the canceled worker finishes");
 }
