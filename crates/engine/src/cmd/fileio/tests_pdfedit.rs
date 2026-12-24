@@ -3,6 +3,7 @@
 //! `.ait` templates open from it untitled.
 
 use serde_json::{Value, json};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use super::tests_svgedit::{comparable, rich};
 use super::*;
@@ -89,6 +90,49 @@ fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
 
     assert_eq!(open(&mut s, "pasteboard.pdf", &pdf)["restored"], true);
     assert_eq!(s.doc().unwrap().doc.art_bounds(), Some(artwork));
+}
+
+/// #14556: PDF import leaves a page-sized image that reaches past its page by rounding unclipped,
+/// so exporting the imported pages adds no editing copy.
+#[test]
+fn page_sized_images_of_an_opened_pdf_add_no_editing_copy() {
+    // The image is as large as the page, then 0.01 pt wider.
+    for (page, image) in [((595.32, 841.92), (595.32, 841.92)), ((595.0, 842.0), (595.01, 842.0))] {
+        let content = format!("q {} 0 0 {} 0 0 cm /I Do Q", image.0, image.1);
+        let page = PdfPage { resources: format!("/XObject << /I {} 0 R >>", first_extra(2)), ..PdfPage::new(page.0, page.1, &content) };
+        let pixel = "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 7 >>\nstream\n336699>\nendstream";
+        let mut s = Session::new();
+        open(&mut s, "scan.pdf", &pdf_with(&[page.clone(), page], &[pixel], None));
+        let doc = &s.doc().unwrap().doc;
+        let (mut images, mut clips) = (0, 0);
+        doc.walk(|n| {
+            images += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)));
+            clips += usize::from(n.clips());
+        });
+        assert_eq!((images, clips), (2, 0), "{image:?}: an image on each page, unclipped");
+        let edges = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap();
+        assert!(!edges.inflate(1e-6, 1e-6).contains_rect(doc.art_bounds().unwrap()), "{image:?}: the images reach past the pages");
+
+        let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+        assert!(vectorcraft_pdf::editing(&pdf).is_some(), "{image:?}");
+        assert!(!vectorcraft_pdf::has_illustrator_data(&pdf, None), "{image:?}");
+    }
+}
+
+#[test]
+fn an_editable_pdf_copies_art_that_reaches_visibly_past_an_edge() {
+    // 0.01 pt is what PDF import leaves unclipped; 0.1 pt is art outside the artboard.
+    for (past, copied) in [(0.01, false), (0.1, true)] {
+        for (side, x, y) in [("left", -past, 28.0), ("right", 160.0 + past, 28.0), ("top", 20.0, -past), ("bottom", 20.0, 68.0 + past)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 32})).unwrap();
+            let pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+            assert!(vectorcraft_pdf::editing(&pdf).is_some(), "{past} pt past the {side}");
+            assert_eq!(vectorcraft_pdf::has_illustrator_data(&pdf, None), copied, "{past} pt past the {side}");
+        }
+    }
 }
 
 #[test]
@@ -1140,14 +1184,14 @@ fn gradient_session() -> Session {
     s.execute("paint.setFill", &json!({"ids": [e], "gradient": glow})).unwrap();
     let c = rect(&mut s, 190.0, 10.0, 90.0, 40.0);
     let two = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffff00"}, {"offset": 1, "color": "#000000"}]});
-    s.execute("paint.setStroke", &json!({"ids": [c], "gradient": two, "width": 6})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [c], "gradient": two})).unwrap();
     let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     s.execute("paint.setFill", &json!({"ids": [tile], "color": "#ff0000"})).unwrap();
     s.execute("paint.setStroke", &json!({"ids": [tile], "none": true})).unwrap();
     s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Dots", "edit": false})).unwrap();
     let p = rect(&mut s, 10.0, 70.0, 80.0, 40.0);
     s.execute("paint.setFill", &json!({"ids": [p], "swatch": "Dots"})).unwrap();
-    s.execute("paint.setStroke", &json!({"ids": [p], "swatch": "Dots", "width": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [p], "swatch": "Dots"})).unwrap();
     let turned = rect(&mut s, 100.0, 70.0, 80.0, 40.0);
     s.execute("paint.setFill", &json!({"ids": [turned], "swatch": "Dots"})).unwrap();
     // Turned 30° and scaled to half about (140, 90).
