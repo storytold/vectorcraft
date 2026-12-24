@@ -494,17 +494,23 @@ On the desktop, click **Install** at the end of **Create Font** to build the fon
 export and install it in the font store the Craft apps share. The font is in VectorCraft's font lists at once, and
 in the other apps that read the store. It is a TTF, or an OTF when the drawing keeps CFF bearings from an import.
 
-The start of that row shows the status of the installed font, and a screen reader announces each change of it once:
+The start of that row shows the status of the installed font. A screen reader announces each change of it once, the
+start of a job that you asked for included. It does not announce the status that the window finds when it opens, the
+wait for a comparison, or an update that **Keep installed font up to date** makes, unless that update fails or leaves
+something for you to do.
 
 - **Not installed**: **Install** adds the font.
 - **Installing**, **Updating** or **Removing** with the font's name: the job runs. **Cancel** stops an install or an
   update that has not written the font yet, and the store stays as it was, also while the installed font is kept up
-  to date: the next change is installed again. A removal can't be canceled.
+  to date: the next change is installed again. A removal can't be canceled. After a change of the family name or the
+  style, a job goes on with the font it started with. The status bar then says what it did, and the window shows the
+  cause when it fails. A job that you canceled shows neither.
 - **Installed, up to date**: the installed font matches the drawing. **Remove** takes it out of the store.
 - **Changed since install**: **Update** replaces the installed font with the drawing as it is now. Create Font
   compares the two when it opens and one second after the last change, so taking a change back shows
   **Installed, up to date** again. Until the comparison ends, the status is **Installed**, and **Update** can be
-  clicked already.
+  clicked already. While **Keep installed font up to date** is on and its update waits or runs, the button is
+  **Remove**, because the update needs no click.
 - **Other programs have an earlier copy**: **Update** brings the copy that other programs use up to date.
 - The cause of a failure: **Try Again** repeats what failed. When the cause is about one glyph, **Show** with the
   glyph goes to its artboard.
@@ -522,7 +528,8 @@ More about installed fonts:
   since, the setting turns off and the store stays as it is. For a font that differs from the drawing and that Create
   Font has not installed for it, the status asks you to click **Update** first.
 - **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
-  uses it. When type in open documents is set in it, a question names up to ten of those documents first.
+  uses it. When type in open documents is set in it, also by its full or PostScript name, a question names up to ten
+  of those documents first.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
 - A change that a dialog previews is left out until you confirm it.

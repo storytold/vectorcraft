@@ -208,6 +208,8 @@ struct Running {
     automatic: bool,
     /// What the status line says while the job runs, unless the job is automatic.
     work: Work,
+    /// The family name of the job's font, which the settings can leave while the job runs.
+    family: String,
 }
 
 /// The font that the updates that follow the drawing replace. Settings of another family or style are not installed over
@@ -249,6 +251,8 @@ pub(super) struct Install {
     pub(super) failed: Option<Failed>,
     /// The last state that was known, with the cause of a failure: a screen reader hears a new one once.
     said: Option<(State, Option<String>)>,
+    /// A job that was asked for started, or its cancel did, and a screen reader has not heard it.
+    starts: bool,
     /// When Remove took the place of another button, on the clock of egui's input.
     removal: Option<f64>,
     /// The menu's button and the state's button in the last frame, without the ones that could not take the focus.
@@ -294,6 +298,7 @@ impl Install {
         self.fresh = Fresh::Unknown;
         self.removed = false;
         self.said = None;
+        self.starts = false;
         self.footer = [None; 2];
         self.left = None;
         self.removal = None;
@@ -385,20 +390,25 @@ impl Install {
         now - *self.removal.get_or_insert(now) >= SETTLE
     }
 
-    /// Has a screen reader say a new state once. The state found when the window opens and the updates that follow the
-    /// drawing are not said, and neither is the wait for a comparison.
+    /// Has a screen reader say a new state once, the start of a job that was asked for included. The state found when the
+    /// window opens and the updates that follow the drawing are not said, and neither is the wait for a comparison.
     fn say(&mut self, ctx: &egui::Context, shown: Option<&Shown>) {
+        // Two jobs in a row can have one state, and the wait for a comparison between them is not said.
+        let starts = std::mem::take(&mut self.starts);
         let state = shown.map(|shown| (shown.state, shown.failed.as_ref().map(|failed| failed.error.clone())));
-        if shown.is_some_and(|shown| shown.state == State::Installed) || self.said == state {
+        if shown.is_some_and(|shown| shown.state == State::Installed) || self.said == state && !starts {
             return;
         }
         let before = std::mem::replace(&mut self.said, state);
-        let (Some(shown), Some((before, _))) = (shown, before) else { return };
+        let Some(shown) = shown else { return };
+        let worked = matches!(before, Some((State::Working(_), _)));
         let says = match shown.state {
-            State::Working(_) | State::Installed => false,
+            State::Working(_) => starts,
+            _ if before.is_none() => false,
+            State::Installed => false,
             State::Removed | State::CopiesBehind | State::NotThisDrawing | State::Failed => true,
-            State::Changed => matches!(before, State::Working(_)) || !shown.updates_itself(),
-            State::Missing | State::UpToDate => matches!(before, State::Working(_)) || !shown.follows,
+            State::Changed => worked || !shown.updates_itself(),
+            State::Missing | State::UpToDate => worked || !shown.follows,
         };
         if says {
             announce(ctx, shown.text(crate::i18n::current()), Politeness::Polite);
@@ -424,9 +434,11 @@ pub(super) fn shown(studio: &mut Studio, app: &VectorcraftApp) -> Option<Shown> 
     let installed = studio.install.installed(&fonts, &studio.family, studio.features.style);
     let keep = studio.install.kept(&studio.family, studio.features.style).is_some();
     let compares = !app.jobs().runs_inline();
+    // A job that was asked for goes on with its own font after a change of the name.
+    let job = studio.install.running.as_ref().filter(|running| !running.automatic);
     Some(Shown {
         state: studio.install.state(installed),
-        family: studio.family.clone(),
+        family: job.map_or(&studio.family, |running| &running.family).clone(),
         installed,
         keep,
         follows: keep && compares,
@@ -558,6 +570,7 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
         if asked == Asked::Cancel {
             if let Some(running) = studio.install.running.as_ref().filter(|running| !running.automatic && running.work != Work::Removing) {
                 running.canceled.store(true, Ordering::Release);
+                studio.install.starts = true;
                 // Cancel loses the focus while it waits for the job.
                 let focused = ctx.memory(|memory| memory.focused());
                 studio.install.left = focused.filter(|_| studio.install.footer.contains(&focused));
@@ -706,6 +719,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     let (ticket, canceled) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
     let font = studio.font();
     let last = studio.install.last.get(&font).cloned();
+    let family = font.0.clone();
     let report = Report {
         uid,
         ticket: Arc::downgrade(&ticket),
@@ -725,7 +739,8 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     };
     studio.install.rescanned = false;
     studio.install.due = None;
-    studio.install.running = Some(Running { ticket, canceled, automatic, work });
+    studio.install.starts = !automatic;
+    studio.install.running = Some(Running { ticket, canceled, automatic, work, family });
     studio.install.changed = false;
     let colors = vectorcraft_color::cms::active();
     let mut settings = studio.font_settings();
@@ -849,7 +864,7 @@ impl Report {
     }
 
     /// Takes up the changed fonts, and shows what the job did in its drawing's window, or in the status bar when the
-    /// window is closed or shows another drawing. `stored` is the fingerprint of the build when the store has it.
+    /// window is closed or shows another drawing or font. `stored` is the fingerprint of the build when the store has it.
     fn finish(self, app: &mut VectorcraftApp, result: Result<Done, Failure>, stored: Option<String>) {
         let revision = |app: &VectorcraftApp| app.session.documents().iter().find(|doc| doc.uid == self.uid).map(|doc| doc.revision);
         let before = revision(app);
@@ -866,6 +881,8 @@ impl Report {
         let canceled = self.canceled();
         let gone = matches!(result, Ok(Done::Installed { installed: Installed::Gone, .. }));
         let message = match &result {
+            // Stopped by the person before the cause mattered.
+            Err(_) if canceled && !wrote => None,
             Err(failure) => Some(failure.error.replace('\n', " ")),
             Ok(Done::Removed) => Some(tl_later!("The installed font was removed.").into()),
             Ok(Done::Compared { .. } | Done::Installed { installed: Installed::Canceled, .. }) => None,
@@ -875,8 +892,13 @@ impl Report {
             Ok(Done::Installed { .. }) => Some(tl_later!("The font was installed.").into()),
         };
         let uid = Some(self.uid);
-        let shown = app.ui.font_studio.as_ref().is_some_and(|studio| studio.open && studio.uid == uid);
-        if let Some(message) = message.filter(|_| !self.automatic && !shown) {
+        // The settings can name another font by now, which is the one that the window's status is about.
+        let window = app.ui.font_studio.as_ref().filter(|studio| studio.open && studio.uid == uid);
+        let (open, shown) = (window.is_some(), window.is_some_and(|studio| studio.font() == self.font));
+        // The open window shows the cause of a failure itself, also while the status bar is hidden.
+        let elsewhere = message.filter(|_| !self.automatic && !shown && !(open && result.is_err()));
+        let told = elsewhere.is_some();
+        if let Some(message) = elsewhere {
             app.status(message);
         }
         let studio = app.ui.font_studio.as_mut().filter(|studio| studio.uid == uid).or_else(|| app.ui.font_drafts.get_mut(&self.uid));
@@ -913,6 +935,23 @@ impl Report {
             return;
         }
         if self.automatic && canceled {
+            return;
+        }
+        if studio.font() != self.font {
+            studio.install.fresh = Fresh::Unknown;
+            let failure = result.err().filter(|_| open && !self.automatic && (wrote || !canceled));
+            if told || failure.is_some() {
+                // The state that shows next is that of another font, not what the job did, which is said already.
+                let installed = studio.install.installed(&self.fonts, &studio.family, studio.features.style);
+                studio.install.said = Some((studio.install.state(installed), None));
+            }
+            if let Some(Failure { error, .. }) = failure {
+                let family = &self.font.0;
+                studio.fail(match error.split_once('\n') {
+                    Some((cause, detail)) => format!("{cause}\n{detail} ({family})"),
+                    None => format!("{error}\n({family})"),
+                });
+            }
             return;
         }
         // An update that nobody asked for leaves the view on the edit, unless it leaves something to do.
@@ -1193,6 +1232,121 @@ mod tests {
         assert!(states(&mut panel).is_empty(), "an update that follows the drawing says nothing");
         click(&mut panel, "Remove");
         assert_eq!(states(&mut panel), [REMOVED]);
+    }
+
+    /// A screen reader hears once what a job that was asked for does, also when its button is clicked before the installed
+    /// font was compared with the drawing. The updates that follow the drawing say nothing.
+    #[test]
+    fn a_job_that_was_asked_for_is_announced_when_it_starts() {
+        let (mut panel, fonts, _dir) = window();
+        let jobs = |panel: &mut Panel| {
+            panel.frame();
+            panel.take_said().into_iter().filter(|said| said.ends_with(" Proof…") || said == "Canceling…").collect::<Vec<_>>()
+        };
+        let held = hold(&fonts, build(&panel));
+        press(&mut panel, "Install");
+        assert_eq!(jobs(&mut panel), ["Installing Proof…"]);
+        press(&mut panel, "Cancel");
+        assert_eq!(jobs(&mut panel), ["Canceling…"]);
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+        assert!(jobs(&mut panel).is_empty());
+
+        click(&mut panel, "Install");
+        assert_eq!(jobs(&mut panel), ["Installing Proof…"]);
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        settle(&mut panel);
+        assert!(up_to_date(&panel, &fonts) && jobs(&mut panel).is_empty(), "nobody asked for this update");
+        font_action(&mut panel, KEEP);
+
+        // The window opens again on a drawing that is not compared yet.
+        edit(&mut panel, |studio| {
+            studio.install.window_closed();
+            studio.baseline = Some(710);
+        });
+        assert!(panel.shows("Installed"));
+        // An edit during the first update leaves the font uncompared, and the second update is another job.
+        for baseline in [720, 730] {
+            let held = hold(&fonts, build(&panel));
+            press(&mut panel, "Update");
+            edit(&mut panel, |studio| studio.baseline = Some(baseline));
+            assert_eq!(jobs(&mut panel), ["Updating Proof…"], "before the baseline of {baseline}");
+            let_go(held);
+            crate::background::wait_lookups(&mut panel.app());
+            panel.frame();
+            assert!(panel.shows("Installed"));
+        }
+
+        // The window opens again while a job runs, which is the status that it finds.
+        let held = hold(&fonts, build(&panel));
+        press(&mut panel, "Update");
+        assert_eq!(jobs(&mut panel), ["Updating Proof…"]);
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.install.window_closed();
+        }
+        assert!(jobs(&mut panel).is_empty() && panel.shows("Updating Proof…"));
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        click(&mut panel, "Remove");
+        assert_eq!(jobs(&mut panel), ["Removing Proof…"]);
+    }
+
+    /// The status of a job names the font that the job installs, also after a change of the family name. The status is then
+    /// about the new name, and the result of the job is in the status bar.
+    #[test]
+    fn the_status_names_the_font_of_the_job() {
+        let (mut panel, fonts, _dir) = window();
+        let held = hold(&fonts, build(&panel));
+        press(&mut panel, "Install");
+        edit(&mut panel, |studio| studio.family = "Other".into());
+        assert!(panel.shows("Installing Proof…") && !panel.shows("Installing Other…"));
+        panel.take_said();
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        assert!(fonts.installed("Proof", Style::Regular) && !fonts.installed("Other", Style::Regular));
+        assert!(panel.shows("Not installed"), "the status is about the family name of the settings again");
+        assert_eq!(panel.app().ui.status, "The font was installed.");
+        assert!(!panel.take_said().iter().any(|said| said == "Not installed"), "the job did not fail");
+
+        // A canceled job that fails leaves the status bar alone, and the state that follows is said.
+        let held = hold(&fonts, build(&panel));
+        press(&mut panel, "Install");
+        let report = report(&panel, &fonts, super::Job::Install);
+        press(&mut panel, "Cancel");
+        edit(&mut panel, |studio| studio.family = "Third".into());
+        report.finish(&mut panel.app(), Err(super::Failure::other("The font store is busy.".into())), None);
+        panel.frame();
+        assert_eq!(panel.app().ui.status, "The font was installed.");
+        assert!(panel.take_said().iter().any(|said| said == "Not installed"));
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+    }
+
+    /// The window shows why a job failed whose font the settings left, and still says how the font that they name now
+    /// compares with the drawing.
+    #[test]
+    fn a_failure_of_another_font_shows_with_its_name() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        edit(&mut panel, |studio| studio.family = "Other".into());
+        let held = hold(&fonts, build(&panel));
+        press(&mut panel, "Install");
+        let report = report(&panel, &fonts, super::Job::Install);
+        edit(&mut panel, |studio| (studio.family, studio.baseline) = ("Proof".into(), Some(700)));
+        report.finish(&mut panel.app(), Err(super::Failure::other("The font store is busy.".into())), None);
+        panel.frame();
+        assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().error, "The font store is busy.\n(Other)");
+        assert!(failed(&panel).is_none(), "Try Again would install the font that the settings name now");
+        panel.take_said();
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+        settle(&mut panel);
+        assert!(panel.shows(CHANGED));
+        assert!(panel.take_said().iter().any(|said| said == CHANGED));
     }
 
     /// Cancel stops an install that has not written the font, and nothing is installed.
@@ -1931,7 +2085,10 @@ mod tests {
         };
         let done = |installed| Ok(super::Done::Installed { installed, generation: 1, lists_behind: false, copies_behind: false });
         let keep = |family: &str| Some(super::Keep { caller: Caller::User, family: family.into(), style: Style::Regular });
-        let running = |automatic| Some(super::Running { ticket: ticket.clone(), canceled: stop.clone(), automatic, work: super::Work::Updating });
+        let running = |automatic| {
+            let (ticket, canceled, family) = (ticket.clone(), stop.clone(), font.0.clone());
+            Some(super::Running { ticket, canceled, automatic, work: super::Work::Updating, family })
+        };
         let error = |install: &super::Install| install.failed.as_ref().map(|failed| failed.error.clone());
 
         // A click on Update took over from an update that then wrote the font: its build is this drawing's.
