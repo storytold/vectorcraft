@@ -1,0 +1,231 @@
+//! Exports that name their files themselves (after an artboard, an asset, an image…) don't write
+//! over the file the document was read from when reading it left things out, unless
+//! `acknowledgeLoss` is given.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use vectorcraft_testkit::TempDir;
+
+use crate::*;
+
+const SCREENS: &str = "document.exportForScreens";
+
+fn run(s: &mut Session, id: &str, p: &Value) -> Value {
+    s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// A document with a star, collected as a picture asset, and an extruded box, collected as a 3D
+/// asset of two files.
+fn session() -> Session {
+    let mut s = Session::new();
+    run(&mut s, "file.new", &json!({"width": 200, "height": 100}));
+    let star = run(&mut s, "shape.star", &json!({"cx": 50, "cy": 50, "radius1": 30, "radius2": 15}))["id"].clone();
+    run(&mut s, "assets.add", &json!({"ids": [star], "name": "Star"}));
+    let solid = run(&mut s, "shape.rectangle", &json!({"x": 120, "y": 20, "width": 40, "height": 30}))["id"].clone();
+    run(&mut s, "select.set", &json!({"ids": [solid]}));
+    run(&mut s, "effect.apply", &json!({"effect": "threeD.extrude", "params": {"depth": 20}}));
+    run(&mut s, "assets.add3D", &json!({"ids": [solid], "format": "obj"}));
+    s
+}
+
+/// As if the document had been read from `source` without its hidden layers.
+fn read_with_losses(s: &mut Session, source: &Path) {
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(source.to_string_lossy().into_owned());
+    st.import_losses = vec!["hidden layers".into()];
+}
+
+/// The files under `dir`.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { found.extend(files_under(&path)) } else { found.push(path) }
+    }
+    found
+}
+
+/// The last file the reply `r` of an export says it wrote: the ZIP, or the last of its files.
+fn last_file(r: &Value) -> PathBuf {
+    let last = |key: &str| r[key].as_array().and_then(|files| files.last()).and_then(Value::as_str);
+    let zip = r["path"].as_str().filter(|path| path.ends_with(".zip"));
+    zip.or_else(|| last("images")).or_else(|| last("files")).expect("the export wrote a file").into()
+}
+
+#[test]
+fn an_export_that_names_its_files_does_not_replace_a_lossy_source_unacknowledged() {
+    let rows = json!([{"format": "svg"}, {"format": "png", "suffix": ""}]);
+    let cases = [
+        (SCREENS, json!({"formats": rows})),
+        (SCREENS, json!({"formats": rows, "folders": "format"})),
+        (SCREENS, json!({"formats": rows, "zip": true})),
+        ("assets.export", json!({"formats": rows})),
+        ("assets.export3D", json!({})),
+        ("assets.export3D", json!({"zip": true})),
+        ("document.exportForWeb", json!({"format": "png24", "output": "html"})),
+        ("css.export", json!({"scope": "all", "rasterize": true})),
+    ];
+    for (id, mut p) in cases {
+        let dir = TempDir::new("lossy-exports");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match id {
+            "document.exportForWeb" => p["path"] = json!(out.join("page.html").to_string_lossy()),
+            "css.export" => p["path"] = json!(out.join("page.css").to_string_lossy()),
+            _ => p["folder"] = json!(out.to_string_lossy()),
+        }
+        let mut s = session();
+        // A lossy source the export doesn't write doesn't stop it.
+        let elsewhere = dir.join("elsewhere.eps");
+        std::fs::write(&elsewhere, b"the original").unwrap();
+        read_with_losses(&mut s, &elsewhere);
+        let source = last_file(&run(&mut s, id, &p));
+        assert!(source.starts_with(&out), "{id} {p}: {}", source.display());
+
+        // The last file it writes is the source, and the only file there.
+        std::fs::remove_dir_all(&out).unwrap();
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, b"the original").unwrap();
+        read_with_losses(&mut s, &source);
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains(id) && e.contains("left things out") && e.contains("acknowledgeLoss"), "{id} {p}: {e}");
+        p["acknowledgeLoss"] = json!("yes");
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains("`acknowledgeLoss` must be true or false"), "{id} {p}: {e}");
+        assert_eq!(files_under(&out), [source.as_path()], "{id} {p}: nothing is written before the check");
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id} {p}");
+
+        p["acknowledgeLoss"] = json!(true);
+        run(&mut s, id, &p);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id} {p}");
+    }
+}
+
+/// A folder that is not there yet, followed by `..`, does not hide the source file: the export
+/// would make that folder, and its files would then land on the source.
+#[test]
+fn a_folder_still_to_be_made_does_not_hide_a_lossy_source() {
+    let dir = TempDir::new("lossy-exports-through");
+    let mut s = session();
+    let mut p = json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]});
+    let source = last_file(&run(&mut s, SCREENS, &p));
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &source);
+    p["folder"] = json!(dir.join("new").join("deeper").join("..").join("..").to_string_lossy());
+    let e = s.execute(SCREENS, &p).unwrap_err().to_string();
+    assert!(e.contains("left things out"), "{e}");
+    assert_eq!(files_under(&dir), [source.as_path()]);
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert!(!dir.join("new").exists(), "no folder is made before the check");
+}
+
+/// `acknowledgeLoss` holds for the export it is given to: the settings Export for Screens remembers
+/// leave it out, and the next export is refused again.
+#[test]
+fn export_for_screens_does_not_remember_acknowledge_loss() {
+    let dir = TempDir::new("lossy-exports-remembered");
+    let mut s = session();
+    let p = json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]});
+    let source = last_file(&run(&mut s, SCREENS, &p));
+    read_with_losses(&mut s, &source);
+    let mut acknowledged = p.clone();
+    acknowledged["acknowledgeLoss"] = json!(true);
+    run(&mut s, SCREENS, &acknowledged);
+    let settings = run(&mut s, "document.exportSettings", &json!({}))["settings"].clone();
+    assert_eq!((&settings["folder"], settings.get("acknowledgeLoss")), (&p["folder"], None));
+    assert!(s.execute(SCREENS, &settings).unwrap_err().to_string().contains("left things out"));
+}
+
+/// An export prepared to be written later checks its files when it is written, unless its writer
+/// keeps them for a caller that asks about the source itself.
+#[test]
+fn a_prepared_export_makes_a_lossy_source_only_for_a_caller_that_asks() {
+    let dir = TempDir::new("lossy-exports-prepared");
+    let out = dir.join("out");
+    let mut s = session();
+    let p = json!({"folder": out.to_string_lossy(), "formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]});
+    let written = run(&mut s, SCREENS, &p)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let [_, source] = written.as_slice() else { panic!("a file per row: {written:?}") };
+    read_with_losses(&mut s, Path::new(source));
+    for writes in [false, true] {
+        let mut export = s.prepare_screen_export(SCREENS, &p).unwrap();
+        if writes {
+            export.keep_for_caller();
+        }
+        let mut given = vec![];
+        let r = export.write(&mut |path, _| {
+            given.push(path.to_string());
+            Ok(())
+        });
+        assert_eq!(r.is_ok(), writes, "{r:?}");
+        assert_eq!(given, if writes { written.clone() } else { vec![] });
+    }
+}
+
+/// Exports that write their files themselves check each one again too: the last file comes to lead
+/// to the source while the first is written.
+#[test]
+fn a_web_or_3d_export_checks_each_file_right_before_writing_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (id, mut p) in [("document.exportForWeb", json!({"format": "png24", "output": "html"})), ("assets.export3D", json!({}))] {
+        let dir = TempDir::new("lossy-exports-late-files");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match id {
+            "document.exportForWeb" => p["path"] = json!(out.join("page.html").to_string_lossy()),
+            _ => p["folder"] = json!(out.to_string_lossy()),
+        }
+        let mut s = session();
+        let written = run(&mut s, id, &p)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let [first, .., last] = written.as_slice() else { panic!("{id} writes several files: {written:?}") };
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        read_with_losses(&mut s, &source);
+        // Asked about the first file before anything is written, then as it is written.
+        let (first, link, original, asked) = (first.clone(), last.clone(), source.clone(), AtomicUsize::new(0));
+        s.replace_check = Some(Arc::new(move |path| {
+            if path == first && asked.fetch_add(1, Ordering::Relaxed) == 1 {
+                std::fs::remove_file(&link).unwrap();
+                std::fs::hard_link(&original, &link).unwrap();
+            }
+            false
+        }));
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains(id) && e.contains("left things out") && e.contains(last.as_str()), "{id}: {e}");
+        assert_eq!(std::fs::read(last).unwrap(), b"the original", "{id}");
+    }
+}
+
+/// A file that comes to lead to the source while the earlier files are encoded and written is
+/// refused when its turn comes.
+#[test]
+fn a_prepared_export_checks_each_file_right_before_writing_it() {
+    let dir = TempDir::new("lossy-exports-late");
+    let out = dir.join("out");
+    let mut s = session();
+    let p = json!({"folder": out.to_string_lossy(), "formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]});
+    let written = run(&mut s, SCREENS, &p)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let [first, second] = written.as_slice() else { panic!("a file per row: {written:?}") };
+    let source = dir.join("source.eps");
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &source);
+    std::fs::remove_file(second).unwrap();
+    let mut given = vec![];
+    let e = s
+        .prepare_screen_export(SCREENS, &p)
+        .unwrap()
+        .write(&mut |path, _| {
+            if given.is_empty() {
+                std::fs::hard_link(&source, second).unwrap();
+            }
+            given.push(path.to_string());
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("left things out") && e.contains(second.as_str()), "{e}");
+    assert_eq!(given, [first.as_str()]);
+}
