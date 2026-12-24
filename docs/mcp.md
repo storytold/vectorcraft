@@ -7045,11 +7045,12 @@ rules for these objects:
   item is empty, starts or ends with a space, starts with a quote or holds a separator, and doubles the quotes in it. Semicolons,
   commas, tabs, carriage returns, line feeds and two or more spaces separate items, and `SEPARATE_ALLOW_COMMAS` leaves commas
   in them. A `separator` of other characters throws. A missing array gives `''`.
-- `XMPUtils.separateArrayItems(meta, ns, array, options, text)` splits such a text and adds the items whose text the array lacks. A
-  missing array is made unordered. `APPEND_REPLACE_OLD_VALUES` makes the items those of the text, and
-  `APPEND_DELETE_EMPTY_VALUES` drops empty items and deletes the property when the text has no other. A run of separators
-  counts as one. A language alternative and an array with items that are not simple throw. An internal property, such as
-  `dc:relation`, is neither made nor changed unless `APPEND_ALL_PROPERTIES` is given.
+- `XMPUtils.separateArrayItems(meta, ns, array, options, text)` splits such a text and adds the items whose text the array lacks,
+  a repeated one once. A missing array is made unordered, and only when the text gives it an item. `APPEND_REPLACE_OLD_VALUES`
+  makes the items those of the text, and `APPEND_DELETE_EMPTY_VALUES` drops empty items and deletes the property when the
+  text has no other. A run of separators counts as one. A text with 65,536 items or more, empty ones included, throws. A
+  language alternative and an array with items that are not simple throw. An internal property, such as `dc:relation`, is
+  neither made nor changed unless `APPEND_ALL_PROPERTIES` is given.
 - `XMPUtils.appendProperties(source, dest, options?)` copies the external properties of `source`, and the internal ones too with
   `APPEND_ALL_PROPERTIES`. Internal properties are the ones an application sets, as chapter 4 of the
   [XMP Specification Part 2](https://raw.githubusercontent.com/adobe/XMP-Toolkit-SDK/main/docs/XMPSpecificationPart2.pdf)

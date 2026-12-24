@@ -379,15 +379,16 @@ fn separate_array_items(i: &mut Interp, _: Value, args: &[Value], _: bool) -> Js
     }
     // The text is read once to count its items and once for their texts.
     spend(i, joined.len().saturating_mul(8))?;
-    let pieces = || separate(&joined, commas).filter(|p| !(how.delete_empty && p.raw.is_empty()));
-    let count = pieces().count();
+    // The empty items count too, also when they are dropped.
+    let count = separate(&joined, commas).count();
     if count >= MAX_TREE_NODES {
         return Err(xmp_error(i, what, XmpError::TooLarge, ""));
     }
     let bytes = count.saturating_mul(std::mem::size_of::<Field>()).saturating_add(joined.len());
     held.add(i, bytes)?;
     count_made(count);
-    let items: Vec<Tree> = pieces().map(|p| Tree::leaf(p.text(), false)).collect();
+    let pieces = separate(&joined, commas).filter(|p| !(how.delete_empty && p.raw.is_empty()));
+    let items: Vec<Tree> = pieces.map(|p| Tree::leaf(p.text(), false)).collect();
     let plain = plain_array(i, o, &t)?;
     let there = match plain {
         Some(at) => {
@@ -424,15 +425,15 @@ fn separate_array_items(i: &mut Interp, _: Value, args: &[Value], _: bool) -> Js
     let room = |tree: &Tree| bytes.saturating_add(tree.heap_bytes()).saturating_mul(2);
     nodes::edit_within(i, o, &t, what, true, room, |tree, fresh| {
         let (node, made) = tree.make(&t.steps)?;
-        if made || fresh {
-            node.data = Data::Array { form: Form::Bag, items };
-            return Ok(true);
+        let new = made || fresh;
+        if new {
+            node.data = Data::Array { form: Form::Bag, items: Vec::new() };
         }
         let Data::Array { items: old, .. } = &mut node.data else { return Err(Fault::NotArray) };
         if !how.replace {
-            return Ok(add_texts(old, items));
+            return Ok(add_texts(old, items) || new);
         }
-        let changed = *old != items;
+        let changed = new || *old != items;
         *old = items;
         Ok(changed)
     })?;

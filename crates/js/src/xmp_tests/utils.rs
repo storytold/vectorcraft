@@ -186,6 +186,11 @@ fn separated_items_are_added_or_replace_the_array() {
         "m.setQualifier(DC, 'subject[1]', C.NS_XML, 'lang', 'en'); U.separateArrayItems(m, DC, 'subject', 0, U.catenateArrayItems(m, DC, 'subject'));
          m.countArrayItems(DC, 'subject') === 2 && m.getQualifier(DC, 'subject[1]', C.NS_XML, 'lang').value === 'en'",
     );
+    // A repeated text is added once, to a missing array as to an empty one, and replaces the items as it is.
+    for (made, options, items) in [("", "0", 2), ("n.setProperty(DC, 'subject', null, C.PROP_IS_ARRAY); ", "0", 2), ("", "REPLACE", 3)] {
+        let src = format!("{made}U.separateArrayItems(n, DC, 'subject', {options}, 'a; a; b'); n.countArrayItems(DC, 'subject') === {items}");
+        holds(&src);
+    }
     // A missing array is made unordered, and an array that is there stays in its form.
     holds("U.separateArrayItems(n, DC, 'subject', 0, 'a; b'); n.getProperty(DC, 'subject').options === C.PROP_IS_ARRAY");
     holds(
@@ -492,4 +497,8 @@ fn too_many_separated_items_are_refused() {
     let result = realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {src}"));
     assert_eq!(result.ok(), Some(JsValue::String("RangeError|".into())));
     assert_eq!(MADE.with(std::cell::Cell::get), 0);
+    // Empty items that would be dropped count, and the array stays.
+    let src = "var name; try { U.separateArrayItems(m, DC, 'subject', EMPTY, new Array(65537).join('\"\";')); } catch (e) { name = e.name; }
+        name + '|' + U.catenateArrayItems(m, DC, 'subject')";
+    assert_eq!(text(src), "RangeError|one; two");
 }

@@ -1190,15 +1190,15 @@ pub struct PacketSpan {
 }
 
 /// The characters of whitespace padding just before the `<?xpacket end=` trailer of `packet` (XMP
-/// Specification Part 1, 7.3), or 0 when it has no trailer.
+/// Specification Part 1, 7.3), or 0 when it has no trailer or no metadata before it.
 pub(crate) fn pad_size(packet: &str) -> usize {
     let before = trailer(packet).ok().flatten().map_or("", |(before, _)| before);
     before.len() - before.trim_end_matches([' ', '\t', '\r', '\n']).len()
 }
 
 /// Does the wrapper around the whole text `packet` leave it writable? One with no wrapper has no mark
-/// that makes it read only. A text that is not well-formed is searched for its marks as [`find_packet`]
-/// does.
+/// that makes it read only. A text that is not well-formed or has no `rdf:RDF` is searched for its marks
+/// as [`find_packet`] does.
 pub fn is_packet_writeable(packet: &str) -> bool {
     match trailer(packet) {
         Ok(found) => found.is_none_or(|(_, writeable)| writeable),
@@ -1209,11 +1209,15 @@ pub fn is_packet_writeable(packet: &str) -> bool {
 /// The text before the `<?xpacket end=` trailer of the wrapper around the metadata of `packet`, and
 /// whether the trailer is `end="w"`. The marks in a comment, in a CDATA section, inside the metadata or
 /// around another element are not the wrapper's. `None` when there is none, and an error when the text
-/// before it is not well-formed.
+/// before it is not well-formed or no metadata is found.
 fn trailer(packet: &str) -> Result<Option<(&str, bool)>, XmpError> {
     let options = Options { names: Names::AsWritten, doctype: Doctype::Reject, unknown_entity: UnknownEntity::Error, ..Options::default() }.strict();
     let mut events = options.events(packet.as_bytes());
     let mut depth = 0usize;
+    // For each prefix whether it stands for the RDF namespace, innermost last, and the prefixes with the
+    // depth that declares them. One lookup finds a prefix, however many are in scope.
+    let mut bound: HashMap<String, Vec<bool>> = HashMap::new();
+    let mut declared: Vec<(usize, String)> = Vec::new();
     // The depth of the wrapper's header, and whether the metadata has started.
     let (mut wrapper, mut rooted): (Option<usize>, bool) = (None, false);
     loop {
@@ -1223,11 +1227,21 @@ fn trailer(packet: &str) -> Result<Option<(&str, bool)>, XmpError> {
             Err(error) => Err(error),
         };
         match event {
-            Ok(craft_xml::Event::Start { name, .. }) => {
+            Ok(craft_xml::Event::Start { name, attrs }) => {
                 depth += 1;
-                rooted |= name.rsplit(':').next() == Some("RDF");
+                for (key, uri) in attrs.iter().filter(|(key, _)| is_decl(key)) {
+                    let prefix = key.strip_prefix("xmlns:").unwrap_or_default().to_string();
+                    bound.entry(prefix.clone()).or_default().push(uri == RDF);
+                    declared.push((depth, prefix));
+                }
+                let (prefix, local) = name.split_once(':').unwrap_or(("", &name));
+                // A prefix that nothing declares may be meant for RDF.
+                rooted |= local == "RDF" && bound.get(prefix).and_then(|all| all.last()).map_or(!prefix.is_empty(), |rdf| *rdf);
             }
             Ok(craft_xml::Event::End { .. }) => {
+                while let Some((_, prefix)) = declared.pop_if(|(at, _)| *at == depth) {
+                    bound.get_mut(&prefix).and_then(Vec::pop);
+                }
                 depth = depth.saturating_sub(1);
                 wrapper = wrapper.filter(|at| *at <= depth);
             }
@@ -1253,7 +1267,7 @@ fn trailer(packet: &str) -> Result<Option<(&str, bool)>, XmpError> {
             _ => {}
         }
     }
-    if depth == 0 { Ok(None) } else { Err(XmpError::Malformed) }
+    if depth == 0 && rooted { Ok(None) } else { Err(XmpError::Malformed) }
 }
 
 /// The first UTF-8 packet in `bytes` that has both ends of its wrapper (XMP Specification Part 1,
