@@ -482,10 +482,11 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 carry.apply(&mut art.appearance);
             }
             (art.opacity, art.blend, art.isolate) = (n.opacity, n.blend, n.isolate);
-            // `carry` lists the effects left out by their place in the whole list.
-            let mut effects = n.appearance.effects.clone();
-            carry.hide_skipped(&mut effects);
-            art.appearance.effects = effects_for_art(&effects);
+            // `carry` tells the skipped effects by their index in `n`'s list, before the Pathfinder effects
+            // leave it.
+            let mut shown = n.clone();
+            carry.hide_skipped(&mut shown.appearance.effects);
+            art.appearance.effects = effects_for_art(&shown);
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
@@ -497,10 +498,10 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     }
 }
 
-/// The `effects` of a symbol instance for the group of its art: all but its visible Pathfinder effects,
+/// The effects of symbol instance `n` for the group of its art: all but its visible Pathfinder effects,
 /// which do nothing on an instance and would combine the members of the group.
-pub(crate) fn effects_for_art(effects: &[vectorcraft_doc::Effect]) -> Vec<vectorcraft_doc::Effect> {
-    effects.iter().filter(|e| !(e.visible && is_pathfinder(&e.id))).cloned().collect()
+pub(crate) fn effects_for_art(n: &Node) -> Vec<vectorcraft_doc::Effect> {
+    n.appearance.effects.iter().filter(|e| !(e.visible && is_pathfinder(&e.id))).cloned().collect()
 }
 
 /// `src`, a path, compound path or compound shape's area, as one path reshaped by the visible

@@ -1533,12 +1533,14 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 *xf = Affine::IDENTITY;
             }
             let before_placed = crate::group::PlacedTotal::placed();
+            let before_nested = crate::bake::nested_counts();
             let mut complete = true;
             let result = as_art_opts(None, doc, &in_place, Some(&art), &outline_text, (nodes, &[], None), (false, Some(&mut complete)));
             if complete {
                 return result;
             }
             crate::group::PlacedTotal::restore(before_placed);
+            crate::bake::restore_nested(before_nested);
             INLINES_DROPPED.set(true);
             as_art_with(None, doc, &in_place, Some(&art), &outline_text, nodes)
         }
@@ -1664,9 +1666,10 @@ fn visible_live_geometry_effects(n: &Node) -> bool {
 /// When the checked effect pass reports incomplete artwork, record it to prevent Expand
 /// Appearance. Before rebuilding with [`as_art_with`], restore the previous symbol art count
 /// if it was within the limit, the previous count of placed art
-/// ([`crate::group::PlacedTotal::placed`]) and the previous object count for `frame`. Any limit
-/// refusal recorded in [`INLINES_DROPPED`] stays recorded. If the unchecked pass returns `None`,
-/// keep the live object and charge for its source subtree, including masks. Deduct the frame
+/// ([`crate::group::PlacedTotal::placed`]), the previous counts of nested symbol art in an export
+/// ([`crate::bake::nested_counts`]) and the previous object count for `frame`. Any limit refusal
+/// recorded in [`INLINES_DROPPED`] stays recorded. If the unchecked pass returns `None`, keep the
+/// live object and charge for its source subtree, including masks. Deduct the frame
 /// charges from the pass used for drawing from the final count.
 /// Returns `false` and records incomplete inline artwork when a limit stops the prepass.
 fn live_effects_as_drawn(
@@ -1688,6 +1691,7 @@ fn live_effects_as_drawn(
         let before_expansion = INLINES.get().1;
         let before_nodes = nodes.count();
         let before_placed = crate::group::PlacedTotal::placed();
+        let before_nested = crate::bake::nested_counts();
         let mut complete = true;
         let art = as_art_opts(doc, doc, n, None, outline, (nodes, &[], None), (false, Some(&mut complete)));
         let art = if complete {
@@ -1695,6 +1699,7 @@ fn live_effects_as_drawn(
         } else {
             nodes.restore(before_nodes);
             crate::group::PlacedTotal::restore(before_placed);
+            crate::bake::restore_nested(before_nested);
             let (frames, _) = INLINES.get();
             INLINES.set((frames, before_expansion));
             INLINES_DROPPED.set(true);
@@ -2527,7 +2532,7 @@ fn instances_as_art(
                     crate::group::transparency_onto_members(&mut art);
                 }
                 if matches!(effects, InstanceEffects::Carry) && !geometry_effects(c).is_empty() {
-                    art.appearance.effects = crate::group::effects_for_art(&c.appearance.effects);
+                    art.appearance.effects = crate::group::effects_for_art(c);
                 }
                 *c = Arc::new(art);
             }
@@ -5724,6 +5729,19 @@ fn without_empty_subpaths(n: &mut Node) {
 /// art that has bounds fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
 /// Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<usize>) -> Budget {
+    copy_art_counting(art, m, copies, scaling, budget, (room, 0))
+}
+
+/// [`copy_art`], where the caller takes `around` nodes out of each copy after, which take nothing
+/// from `room`.
+fn copy_art_counting(
+    art: &mut Node,
+    m: Affine,
+    copies: usize,
+    scaling: vectorcraft_doc::Scaling,
+    budget: Budget,
+    (room, around): (&Cell<usize>, usize),
+) -> Budget {
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));
@@ -5741,7 +5759,8 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     room.set(room.get().saturating_sub(1));
     let mut drawn = original.clone();
     without_guides(&mut drawn);
-    let one = drawn.count_with_masks();
+    let made_nodes = drawn.count_with_masks();
+    let one = made_nodes.saturating_sub(around);
     let mut placements: Vec<Arc<Node>> = vec![];
     let mut xf = Affine::IDENTITY;
     for _ in 0..copies {
@@ -5749,7 +5768,7 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         if scaling.strokes && vectorcraft_doc::Scaling::factor(xf).is_some_and(|k| !(k.is_finite() && k <= MAX_STROKE_SCALE)) {
             break;
         }
-        if one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
+        if one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| made_nodes) {
             break;
         }
         #[cfg(test)]
@@ -5794,8 +5813,8 @@ fn copy_object(
 ) -> (Budget, usize) {
     let mut drawn = object.clone();
     without_empty_subpaths(&mut drawn);
-    // [`copy_art`] counts the group that holds the copies and a group around each copy.
-    if drawn.count_with_masks().saturating_add(2) > room.get() {
+    // A copy, and the group that holds the copies.
+    if drawn.count_with_masks() >= room.get() {
         crate::note_incomplete_effect();
         return (copy_cost(object), 0);
     }
@@ -5805,18 +5824,16 @@ fn copy_object(
     if let Some(children) = object.children_mut() {
         children.push(Arc::new(one));
     }
-    let made = copy_art(object, m, copies, scaling, budget, room);
+    // Each copy is a group of the object's one member, which is taken out of the group below.
+    let made = copy_art_counting(object, m, copies, scaling, budget, (room, 1));
     let count = object.children().map_or(0, |c| c.len().saturating_sub(1));
-    // [`copy_art`] makes each copy a group of the object's one member, and leaves the object itself
-    // when it makes none.
+    // [`copy_art`] leaves the object itself when it makes no copy.
     for c in object.children_mut().into_iter().flatten().filter(|c| !c.extras().drawn_object) {
         if let Some([one]) = c.children().map(Vec::as_slice) {
             let one = one.clone();
             *c = one;
         }
     }
-    // The groups around the copies are gone.
-    room.set(room.get().saturating_add(count));
     (made, count)
 }
 
@@ -8030,6 +8047,25 @@ mod review11_marks {
         assert_eq!((count, placed_count(&drawn)), (3, 4));
     }
 
+    /// The copies of an object that is copied whole take the room of the nodes they add: those of the
+    /// copies and one for the group around them all.
+    #[test]
+    fn copies_of_a_whole_object_take_only_the_nodes_they_add() {
+        let pixels =
+            ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels)));
+        // An image drawn with its own effects: 3 nodes.
+        let mut drawn = Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(1), vec![Arc::new(image)]))]);
+        drawn.extras_mut().drawn_object = true;
+        assert_eq!(drawn.count_with_masks(), 3);
+        for (nodes, kept) in [(3, 0), (4, 1), (6, 1), (7, 2), (10, 3), (100, 3)] {
+            let (mut art, room) = (drawn.clone(), Cell::new(nodes));
+            let (_, count) = copy_object(&mut art, Affine::translate((1.0, 0.0)), 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
+            assert_eq!((count, placed_count(&art)), (kept, kept + 1), "room for {nodes}");
+            assert_eq!(nodes - room.get(), art.count_with_masks() - 3, "what the copies take of room for {nodes}");
+        }
+    }
+
     #[test]
     fn unmark_inlines_clears_marks_in_opacity_mask_art() {
         let mut inline = Node::group(NodeId(4), vec![]);
@@ -8866,6 +8902,50 @@ mod inline_member_tests {
         assert!(live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true));
         assert!(INLINES_DROPPED.replace(false), "the Warp cannot bend the mask");
         assert_eq!(crate::group::PlacedTotal::placed().0 - before, made);
+    }
+
+    /// The art of an instance with an effect of its own, in a live object of a graphic in another
+    /// symbol, counts once toward an export's limit on nested symbol art, also when the live object is
+    /// drawn a second time because its Warp cannot bend the mask of the image beside it.
+    #[test]
+    fn nested_symbol_art_in_a_live_object_that_is_drawn_again_counts_once() {
+        let counted = |with_mask: bool| {
+            let mut doc = Document::new(100.0, 100.0);
+            let inner = square(&mut doc, 0.0);
+            let inner = Node::group(doc.alloc_id(), vec![inner]);
+            add_symbol(&mut doc, "Inner", inner);
+            let mut offset = instance(&mut doc, "Inner");
+            offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2}), visible: true });
+            let pixels =
+                ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            let mut image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(pixels)));
+            if with_mask {
+                let mask = (*square(&mut doc, 0.0)).clone();
+                image.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            }
+            let members = Node::group(doc.alloc_id(), vec![Arc::new(image), Arc::new(offset)]);
+            let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(members)], 0.0, 0.0);
+            if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+                (*rows, *cols) = (1, 1);
+            }
+            let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+            repeat.appearance.effects.push(arc());
+
+            let frame = InlineFrame::enter().unwrap();
+            INLINES_DROPPED.set(false);
+            let _total = crate::group::PlacedTotal::enter();
+            let (drawn, counted) = crate::bake::counting_nested(|| {
+                crate::group::in_symbols(&["Outer".to_string()], || {
+                    live_effects_as_drawn(Some(&doc), &mut repeat, &outline_text, &SymbolNodes::default(), &frame, true)
+                })
+            });
+            assert!(drawn);
+            assert_eq!(INLINES_DROPPED.replace(false), with_mask, "the Warp cannot bend the mask");
+            counted
+        };
+        let once = counted(false);
+        assert!(once.0 > 0 && once.1 == 0, "{once:?}");
+        assert_eq!(counted(true), once);
     }
 
     /// The opacity mask art of a nested symbol counts against the allowance of the graphic that
