@@ -27,17 +27,21 @@
 //!
 //! Type is a text object that names a story of the text document, which is read after the layers. A
 //! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
-//! steps in the same way, with the characters, font, size and paint of its type compared too
-//! ([`same_type`]). It is only live where its steps also have the sizes and turns drawn.
+//! steps in the same way, with the characters, font, size and paint of its type ([`same_type`]) and
+//! the place, transparency, fills and strokes of each part of a step ([`same_parts`]) compared too. It
+//! is only live where its steps also have the sizes and turns drawn, and keeps its steps where one has
+//! paint the check can't compare (a gradient, a pattern).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{ParamCurve, PathData, Point, SubPath};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_expand, blend_steps, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{AppearanceItem, AreaOptions, CharStyle, Dash, Document, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject};
+use vectorcraft_doc::{
+    AppearanceItem, AreaOptions, CharStyle, Dash, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject,
+};
 
 /// The plugin that writes blends.
 pub(crate) const PLUGIN: &str = "Adobe Path Blends"; // brand-ok: the plugin name the files use
@@ -782,6 +786,8 @@ fn drawn_as(n: &Node) -> Option<Drawn<'_>> {
 const TYPE_TOLERANCE: f64 = 0.05;
 /// How far the turns of two text objects (the parts of a matrix without its scale) may be apart.
 const TURN_TOLERANCE: f64 = 0.01;
+/// How far the opacities (0 to 1) of two objects, fills or strokes of a blend of type may be apart.
+const OPACITY_TOLERANCE: f32 = 0.01;
 
 /// Do two text objects hold the same type: the same characters, of one kind (point type, area type
 /// or type on a path at the same brackets), its paragraphs set alike ([`same_paragraphs`]), its Area
@@ -901,22 +907,149 @@ fn same_para_style((a, ka): (&ParaStyle, f64), (b, kb): (&ParaStyle, f64)) -> bo
         && a.korean_line_break_anywhere == b.korean_line_break_anywhere
 }
 
-/// Are the frames or paths of two text objects painted alike: as many fills and strokes with paint, in
-/// one order, each the same solid color ([`same_fill`]), strokes of one weight?
+/// Are the frames or paths of two text objects painted alike ([`same_items`])?
 fn same_frame_paint(a: &TextObject, b: &TextObject) -> bool {
-    let painted = |t: &TextObject| {
-        let items = t.type_path_appearance().into_iter().flat_map(|a| &a.items).filter(|i| !i.paint().is_none());
-        let weight = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None };
-        items.map(|i| (paint(i.paint()), weight(i))).collect::<Vec<_>>()
+    fn items(t: &TextObject) -> &[AppearanceItem] {
+        t.type_path_appearance().map_or(&[], |a| a.items.as_slice())
+    }
+    same_items(items(a), items(b))
+}
+
+/// Do two stacks of fills and strokes draw alike: as many with paint, in one order, each the same
+/// solid color ([`same_fill`]) of one transparency, strokes with the same line?
+fn same_items(a: &[AppearanceItem], b: &[AppearanceItem]) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() <= TYPE_TOLERANCE;
+    let line = |x: &AppearanceItem, y: &AppearanceItem| match (x, y) {
+        (AppearanceItem::Fill(_), AppearanceItem::Fill(_)) => true,
+        (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => {
+            near(x.width, y.width)
+                && near(x.miter_limit, y.miter_limit)
+                && (x.cap, x.join, x.align) == (y.cap, y.join, y.align)
+                && same_dashes((x.dash.as_ref(), 1.0), (y.dash.as_ref(), 1.0))
+                && x.start_arrow == y.start_arrow
+                && x.end_arrow == y.end_arrow
+                && x.arrow_align == y.arrow_align
+                && near(x.arrow_scale.0, y.arrow_scale.0)
+                && near(x.arrow_scale.1, y.arrow_scale.1)
+                && x.profile == y.profile
+                && x.brush == y.brush
+                && x.brush_options == y.brush_options
+        }
+        _ => false,
     };
-    let (a, b) = (painted(a), painted(b));
+    let painted = |items: &[AppearanceItem]| items.iter().filter(|i| !i.paint().is_none()).count();
+    painted(a) == painted(b)
+        && a.iter().filter(|i| !i.paint().is_none()).zip(b.iter().filter(|i| !i.paint().is_none())).all(|(x, y)| {
+            same_fill(paint(x.paint()), paint(y.paint()))
+                && x.visible() == y.visible()
+                && (x.opacity() - y.opacity()).abs() <= OPACITY_TOLERANCE
+                && x.blend() == y.blend()
+                && x.overprint() == y.overprint()
+                && x.effects() == y.effects()
+                && line(x, y)
+        })
+}
+
+/// A part of a step of a blend that holds type, as the check compares it, in painting order.
+enum Part<'a> {
+    /// An object whose transparency, effects or paint changes how all that is in it draws starts.
+    Open(&'a Node),
+    /// That object ends.
+    Shut,
+    /// An object that is no group, with its center and its width and height, measured once.
+    Leaf(&'a Node, Option<Point>, Point),
+}
+
+/// Is `n` a group: are its fills and strokes those of all its members?
+fn is_group(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+}
+
+/// The parts of `n`, in order. Groups that change nothing about their members are left out, so that
+/// type at 50% opacity and type in a group at 50% opacity are the same parts.
+fn parts_of(n: &Node) -> Vec<Part<'_>> {
+    fn add<'a>(n: &'a Node, out: &mut Vec<Part<'a>>) {
+        let group = is_group(n);
+        let changes = !n.visible
+            || n.opacity < 1.0
+            || n.blend != BlendMode::Normal
+            || n.knockout_shape
+            || !n.appearance.effects.is_empty()
+            || n.extras().mask.is_some()
+            || (group
+                && (n.isolate
+                    || n.knockout == Knockout::On
+                    || matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
+                    || n.appearance.items.iter().any(|i| !i.paint().is_none())));
+        if changes {
+            out.push(Part::Open(n));
+        }
+        if group {
+            n.children().into_iter().flatten().for_each(|c| add(c, out));
+        } else {
+            let bounds = n.geometric_bounds();
+            let at = bounds.map(|b| b.center()).filter(|p| p.x.is_finite() && p.y.is_finite());
+            out.push(Part::Leaf(n, at, bounds.map_or(Point::ZERO, |b| Point::new(b.width(), b.height()))));
+        }
+        if changes {
+            out.push(Part::Shut);
+        }
+    }
+    let mut out = vec![];
+    add(n, &mut out);
+    out
+}
+
+/// The parts ([`parts_of`]) of each of `steps`.
+fn parts_of_each<'a>(steps: &[Drawn<'a>]) -> Vec<Vec<Part<'a>>> {
+    steps.iter().map(|d| parts_of(d.node)).collect()
+}
+
+/// Do two objects change how what is in them draws alike: with the same transparency and effects and,
+/// when both are groups, clipping, knocking out and painting their members alike? Opacity masks aren't
+/// compared: an object with one is the same as no other.
+fn same_state(a: &Node, b: &Node) -> bool {
+    let clips = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
+    let items = |n: &Node| is_group(n) && n.appearance.items.iter().any(|i| !i.paint().is_none());
+    a.visible == b.visible
+        && (a.opacity - b.opacity).abs() <= OPACITY_TOLERANCE
+        && a.blend == b.blend
+        && a.knockout_shape == b.knockout_shape
+        && a.appearance.effects == b.appearance.effects
+        && a.extras().mask.is_none()
+        && b.extras().mask.is_none()
+        && clips(a) == clips(b)
+        && items(a) == items(b)
+        && (!is_group(a)
+            || !is_group(b)
+            || (a.isolate == b.isolate
+                && (a.knockout == Knockout::On) == (b.knockout == Knockout::On)
+                && same_items(&a.appearance.items, &b.appearance.items)))
+}
+
+/// Are the parts of two steps ([`parts_of`]) as many, each in its place in the page within twice the
+/// tolerance, with the same transparency, fills and strokes, and those that aren't type of one size?
+/// What type says and how it is set is compared by [`same_type`].
+fn same_parts(a: &[Part], b: &[Part]) -> bool {
+    let near = |x: Point, y: Point| (x.x - y.x).abs() <= 2.0 * PLACE_TOLERANCE && (x.y - y.y).abs() <= 2.0 * PLACE_TOLERANCE;
+    let place = |a: Option<Point>, b: Option<Point>| match (a, b) {
+        (Some(x), Some(y)) => near(x, y),
+        (x, y) => x.is_none() && y.is_none(),
+    };
+    // A path of several subpaths is read back as a compound path.
+    let shape = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let kind = |a: &Node, b: &Node| (shape(a) && shape(b)) || std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind);
     a.len() == b.len()
-        && a.into_iter().zip(b).all(|((p, x), (q, y))| {
-            same_fill(p, q)
-                && match (x, y) {
-                    (Some(x), Some(y)) => (x - y).abs() <= TYPE_TOLERANCE,
-                    (x, y) => x == y,
-                }
+        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+            (Part::Open(x), Part::Open(y)) => same_state(x, y),
+            (Part::Shut, Part::Shut) => true,
+            (Part::Leaf(x, at, size), Part::Leaf(y, other_at, other_size)) => {
+                kind(x, y)
+                    && place(*at, *other_at)
+                    && (matches!(x.kind, NodeKind::Text(_)) || near(*size, *other_size))
+                    && same_items(&x.appearance.items, &y.appearance.items)
+            }
+            _ => false,
         })
 }
 
@@ -1173,7 +1306,8 @@ fn same_fill(a: Fill, b: Fill) -> bool {
 /// so each finds its neighbours without looking at them all), when they are as many and each
 /// matches in place and fill, and with `turned` also in width and height and, for at most
 /// [`MAX_OUTLINE_CHECKS`] drawn objects spread from the first to the last, in the outline of its
-/// paths (each within twice the tolerance), which turning an object changes; else `None` (also when
+/// paths (each within twice the tolerance), which turning an object changes, and where one of the drawn
+/// objects holds type, in the place and drawing of each part ([`same_parts`]); else `None` (also when
 /// that matching leaves one out, and when it would take more than [`MAX_OUTLINE_COMPARISONS`]
 /// outline comparisons).
 fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
@@ -1225,6 +1359,18 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
         type_compared.set(type_compared.get().saturating_add(l.type_work).saturating_add(d.type_work));
         type_compared.get() <= MAX_TYPE_COMPARED && l.texts.iter().zip(&d.texts).all(|(a, b)| same_type(a, b, turned))
     };
+    // A live blend of type takes the place of its drawn steps after the layers are compared with the
+    // page, so all that its steps draw is compared here, in the steps without type too.
+    let by_parts = turned && drawn.iter().any(|d| !d.texts.is_empty());
+    let (laid_parts, drawn_parts) = if by_parts { (parts_of_each(&laid), parts_of_each(drawn)) } else { (vec![], vec![]) };
+    let same_drawing = |i: usize, k: usize| {
+        if !by_parts {
+            return true;
+        }
+        let (Some(l), Some(d)) = (laid_parts.get(i), drawn_parts.get(k)) else { return false };
+        type_compared.set(type_compared.get().saturating_add(l.len().saturating_add(d.len()).saturating_mul(MEMBER_WORK)));
+        type_compared.get() <= MAX_TYPE_COMPARED && same_parts(l, d)
+    };
     let mut used = vec![false; laid.len()];
     let mut worst: f64 = 0.0;
     for (k, d) in drawn.iter().enumerate() {
@@ -1243,13 +1389,13 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
                 BLEND_WORK.with(|w| w.set((w.get().0, w.get().1.saturating_add(1))));
                 (l.centre - c).hypot() <= PLACE_TOLERANCE && same_fill(l.fill, f) && l.texts.len() == d.texts.len()
             });
-        let (i, near) = if (turned && compare) || !d.texts.is_empty() {
+        let (i, near) = if (turned && compare) || by_parts || !d.texts.is_empty() {
             // Outlines and type are tried nearest first, so that steps crowded in one place don't
             // spend the comparisons on candidates farther off.
             let mut nearest: Vec<(usize, f64)> =
                 candidates.filter(|(_, l)| !turned || close(l.size, d.size)).map(|(i, l)| (i, (l.centre - c).hypot())).collect();
             nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
-            nearest.into_iter().find(|(i, _)| laid.get(*i).is_some_and(|l| same_types(l, d) && same_turn(l, d, compare)))?
+            nearest.into_iter().find(|(i, _)| laid.get(*i).is_some_and(|l| same_types(l, d) && same_drawing(*i, k) && same_turn(l, d, compare)))?
         } else {
             candidates.filter(|(_, l)| same_turn(l, d, false)).map(|(i, l)| (i, (l.centre - c).hypot())).min_by(|a, b| a.1.total_cmp(&b.1))?
         };
@@ -1467,7 +1613,7 @@ mod tests {
             t
         };
         let plain = area(|_| {});
-        let changes: [(&str, bool, Change); 37] = [
+        let changes: [(&str, bool, Change); 38] = [
             ("nothing", true, |_| {}),
             ("the default language by name", true, |t| t.runs[0].style.language = Some("en-US".into())),
             ("the settings of no warichu", true, |t| t.runs[0].style.warichu_lines = 3),
@@ -1500,6 +1646,7 @@ mod tests {
                 let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
                 t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(red, Paint::None, 1.0)));
             }),
+            ("the stroke of the frame", false, |t| stroke_frame(t, |_| {})),
             ("Insert Aki", false, |t| t.runs[0].style.aki_left = 250.0),
             ("a dashed stroke", false, |t| stroke_type(t, Some(3.0))),
             ("a stroke", false, |t| stroke_type(t, None)),
@@ -1519,7 +1666,16 @@ mod tests {
             assert_eq!(same_type(&area(change), &plain, true), alike, "{what}, the other way");
         }
         // Settings that count once what they are of is on.
-        let settings: [(&str, Change, Change); 9] = [
+        let settings: [(&str, Change, Change); 18] = [
+            ("the frame's dashes", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.dash = dash(3.0))),
+            ("the length of the frame's dashes", |t| stroke_frame(t, |s| s.dash = dash(3.0)), |t| stroke_frame(t, |s| s.dash = dash(9.0))),
+            ("the frame's caps", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.cap = vectorcraft_doc::LineCap::Round)),
+            ("the frame's corners", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.join = vectorcraft_doc::LineJoin::Bevel)),
+            ("the frame's miter limit", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.miter_limit = 2.0)),
+            ("the frame's alignment", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.align = vectorcraft_doc::StrokeAlign::Inside)),
+            ("the frame's opacity", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.opacity = 0.5)),
+            ("the frame's blending mode", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.blend = BlendMode::Multiply)),
+            ("the frame's overprint", |t| stroke_frame(t, |_| {}), |t| stroke_frame(t, |s| s.overprint = true)),
             ("the stroke's alignment", |t| stroke_type(t, None), |t| t.runs[0].style.stroke_align = vectorcraft_doc::StrokeAlign::Inside),
             ("up and down", |t| t.runs[0].style.tate_chu_yoko = true, |t| t.runs[0].style.tcy_up_down = 2.0),
             ("left and right", |t| t.runs[0].style.tate_chu_yoko = true, |t| t.runs[0].style.tcy_left_right = 2.0),
@@ -1559,6 +1715,107 @@ mod tests {
         }
         assert_eq!(half.runs[0].style.leading, plain.runs[0].style.leading, "leading follows the size");
         assert!(same_type(&plain, &half, true), "half the lengths at twice the scale");
+    }
+
+    /// Dashes of `length` pt.
+    fn dash(length: f64) -> Option<Dash> {
+        Some(Dash { pattern: vec![length], offset: 0.0, align_corners: false })
+    }
+
+    /// Give the frame of `t` a 1 pt blue stroke, changed by `change`.
+    fn stroke_frame(t: &mut TextObject, change: fn(&mut vectorcraft_doc::StrokeLayer)) {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 1.0);
+        change(&mut stroke);
+        let items = vec![AppearanceItem::Stroke(stroke)];
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance { items, ..Default::default() }));
+    }
+
+    /// A blend of groups, each a square with "Word" in it, keeps its drawn steps when a part of one of
+    /// them lies elsewhere in the step or draws otherwise, though the step keeps its place, its size and
+    /// its characters. The transparency of type counts the same on the type and on a group round it.
+    #[test]
+    fn a_blend_of_groups_with_type_is_checked_part_by_part() {
+        type Change = fn(&mut Node);
+        fn part(n: &mut Node, i: usize) -> &mut Node {
+            n.children_mut().and_then(|c| c.get_mut(i)).map(Arc::make_mut).expect("a part")
+        }
+        fn in_group(n: &mut Node, change: fn(&mut Node)) {
+            let word = n.children_mut().and_then(|c| c.pop()).expect("type");
+            let mut group = Node::group(NodeId(0), vec![word]);
+            change(&mut group);
+            n.children_mut().expect("a group").push(Arc::new(group));
+        }
+        // Each key and step of `two_keys` as a group of a 60 pt square and the type in its middle.
+        let of_groups = |n: &mut Node, change: Change| {
+            for c in n.children_mut().into_iter().flatten().filter(|c| c.id != NodeId(3)) {
+                let at = centre(c).expect("bounds");
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::from_center_size(at, (60.0, 60.0)));
+                let square = Node::path(NodeId(1_000 + c.id.0), path, vectorcraft_doc::Appearance::default_art());
+                let mut word = TextObject::point(at - kurbo::Vec2::new(15.0, 0.0), "Word", CharStyle::default());
+                crate::import::file_fonts::remeasure(&mut word);
+                let word = Node::new(NodeId(2_000 + c.id.0), NodeKind::Text(Box::new(word)));
+                *c = Arc::new(Node::group(c.id, vec![Arc::new(square), Arc::new(word)]));
+                change(Arc::make_mut(c));
+            }
+        };
+        let steps = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        // The blend with `all` done to its keys and steps, and `one` to its third step.
+        let live = |all: Change, one: Change| {
+            let (mut edit, mut drawn, roles) = two_keys();
+            of_groups(&mut edit, all);
+            of_groups(&mut drawn, all);
+            one(part(&mut drawn, 2));
+            live_blend(&edit, &drawn, &steps, &roles, &mut 1_000).is_some()
+        };
+        let odd: [(&str, bool, Change, Change); 10] = [
+            ("as laid out", true, |_| {}, |_| {}),
+            (
+                "the type moved",
+                false,
+                |_| {},
+                |n| {
+                    let NodeKind::Text(t) = &mut part(n, 1).kind else { panic!("type") };
+                    t.xf = kurbo::Affine::translate((0.0, 15.0)) * t.xf;
+                    crate::import::file_fonts::remeasure(t);
+                },
+            ),
+            ("the type at 50%", false, |_| {}, |n| part(n, 1).opacity = 0.5),
+            ("the type in a group at 50%", false, |_| {}, |n| in_group(n, |g| g.opacity = 0.5)),
+            ("the step at 50%", false, |_| {}, |n| n.opacity = 0.5),
+            ("the type multiplied", false, |_| {}, |n| part(n, 1).blend = BlendMode::Multiply),
+            ("the square with a wide stroke", false, |_| {}, |n| part(n, 0).appearance.stroke_mut().expect("a stroke").width = 6.0),
+            ("the type in a plain group", true, |_| {}, |n| in_group(n, |_| {})),
+            ("all the type at 50%", true, |n| part(n, 1).opacity = 0.5, |_| {}),
+            (
+                "the group round the type at 50% in one step",
+                true,
+                |n| part(n, 1).opacity = 0.5,
+                |n| {
+                    part(n, 1).opacity = 1.0;
+                    in_group(n, |g| g.opacity = 0.5);
+                },
+            ),
+        ];
+        for (what, alike, all, one) in odd {
+            assert_eq!(live(all, one), alike, "{what}");
+        }
+    }
+
+    /// A step without type is compared part by part too when another step holds type.
+    #[test]
+    fn steps_without_type_in_a_blend_of_type_are_checked_too() {
+        let (_, drawn, _) = two_type_keys("Word");
+        let (_, squares, _) = two_keys();
+        let both: Vec<Node> = [&drawn, &squares].into_iter().filter_map(|n| n.children()?.first()).map(|n| Node::clone(n)).collect();
+        let check = |laid: &[Node], drawn: &[Node]| {
+            let drawn: Vec<Drawn> = drawn.iter().map(|d| drawn_as(d).expect("bounds")).collect();
+            how_far(laid, &drawn, true).is_some()
+        };
+        assert!(check(&both, &both));
+        let mut faded = both.clone();
+        faded[1].opacity = 0.5;
+        assert!(!check(&both, &faded));
+        assert!(check(&both[1..], &faded[1..]), "a blend without type is compared with the page instead");
     }
 
     /// Give the characters of `t` a 1 pt blue stroke, with dashes of `dash` pt.

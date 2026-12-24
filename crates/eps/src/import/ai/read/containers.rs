@@ -1341,6 +1341,19 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The blends that wait for their type in a styled object that goes (`object`) no longer do, nor
+    /// do those in its look, the last object read, whose own art goes with the look's other copies on
+    /// `%_` lines: they keep their drawn steps. A look that is itself `hidden` keeps its copies.
+    pub(super) fn drop_styled_blends(&mut self, object: Option<&mut Node>, hidden: bool) {
+        if let Some(object) = object {
+            drop_waiting_blends(object, &mut self.typed_blends, &mut self.blend_art);
+        }
+        let Some(f) = self.frames.last_mut().filter(|_| !hidden) else { return };
+        if drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art) > 0 {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+    }
+
     /// Is `id` the drawn steps of the blend that was last to wait for its type?
     pub(super) fn waits_as_blend(&self, id: NodeId) -> bool {
         self.typed_blends.last().is_some_and(|b| b.drawn == id)
@@ -1426,7 +1439,9 @@ impl<'a> Reader<'a> {
             && let Some(slot) = f.children.get_mut(at)
         {
             let id = envelope.id;
-            let drawn = std::mem::replace(slot, envelope);
+            let mut drawn = std::mem::replace(slot, envelope);
+            // Should the drawn art take its place again, its blends of type are as drawn.
+            drop_waiting_blends(&mut drawn, &mut self.typed_blends, &mut self.blend_art);
             self.envelopes_drawn.push((id, drawn));
         }
     }
@@ -1524,6 +1539,22 @@ fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend:
         take_out(n, &gone, &holders);
     }
     gone.len()
+}
+
+/// [`drop_waiting_blends`] for the last of `children`. Where that is itself the drawn steps of a
+/// blend that waits, the blend's own art goes from beside it.
+pub(super) fn drop_waiting_blends_in_last(
+    children: &mut Vec<Node>,
+    waiting: &mut Vec<crate::import::ai::blend::TypedBlend>,
+    art: &mut BlendArt,
+) -> usize {
+    let Some(last) = children.last_mut() else { return 0 };
+    let own = waiting.iter().find(|b| b.drawn == last.id).map(|b| b.edit);
+    let count = drop_waiting_blends(last, waiting, art);
+    if let Some(at) = own.and_then(|own| children.iter().rposition(|n| n.id == own)) {
+        children.remove(at);
+    }
+    count
 }
 
 /// Does `node` hold a text slot?
