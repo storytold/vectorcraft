@@ -290,6 +290,11 @@ fn paint_stack(n: &Node) -> bool {
     own || fills > 1 || strokes > 1
 }
 
+/// Is `n` a stack ([`paint_stack`]) with a gradient fill?
+fn graded_stack(n: &Node) -> bool {
+    paint_stack(n) && n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)))
+}
+
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
 /// ([`paint_stack`]): without live effects, a graphic style or a brush?
 pub(super) fn only_stacked(n: &Node) -> bool {
@@ -1087,8 +1092,9 @@ impl Writer<'_> {
                 return false;
             }
             let Some(name) = self.object_style(n, orig) else { return false };
-            self.styled_object(n, orig, &name, None);
-            return true;
+            // Without room for it, an object is left out, but for a stack with a gradient fill, which
+            // is then written without a style.
+            return self.styled_object(n, orig, &name, None) || !graded_stack(orig);
         };
         self.styled.remove(&orig.id);
         let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
@@ -1146,7 +1152,9 @@ impl Writer<'_> {
     /// one; a group with its members; an image with its pixels, or on the layers a linked image as
     /// a placed file with its path, folder and preview; type as the text object of its story,
     /// `typed`), its name, opacity mask and visibility variables and, for type, text variables; then
-    /// `1 (name) XW`.
+    /// `1 (name) XW`. A stack with a gradient fill ([`graded_stack`]) whose look and object don't
+    /// both fit within the object limit is taken out again ([`Self::undo_style`]; false), to be written
+    /// without a style: the reader takes the places of its gradients from the look.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
     /// room for them, nothing is written (false), and the object counts neither as written with its
     /// graphic style nor as written with a brush on its stroke. An image written as an image takes
@@ -1158,7 +1166,11 @@ impl Writer<'_> {
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
             _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
         };
+        let start = graded_stack(orig).then(|| self.style_start());
         if !self.take_objects(1 + own) {
+            if let Some(start) = start {
+                self.undo_style(orig.id, start, "");
+            }
             return false;
         }
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
@@ -1238,16 +1250,54 @@ impl Writer<'_> {
                 }
             }
         }
+        // An opacity mask that doesn't fit is left out, and the object keeps its style.
+        let cut = start.filter(|start| self.left_out_since(start.charges));
         self.lent_bound = bound.map(|names| (orig.id, names));
         self.dictionary(orig);
         self.bound_type = None;
         self.hidden -= 1;
         self.shown = shown_by;
         let part = std::mem::replace(&mut self.body, saved);
+        if let Some(start) = cut {
+            self.undo_style(orig.id, start, &part);
+            return false;
+        }
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         true
+    }
+
+    /// Where an object starts, for [`Self::undo_style`].
+    fn style_start(&self) -> StyleStart {
+        StyleStart {
+            charges: self.charges(),
+            body: self.body.len(),
+            lists: (self.bound.len(), self.asset_order.len(), self.defined_symbols.len()),
+            texts: self.texts.written(),
+            state: (self.state, self.gs),
+        }
+    }
+
+    /// Take object `id`, written with an art style since `start`, out again: its drawn look, in the
+    /// body, and the object itself, `part`. Symbols defined since stay. The object is written without
+    /// a style from here on, so objects nested in one another's masks aren't each tried again.
+    fn undo_style(&mut self, id: NodeId, start: StyleStart, part: &str) {
+        let (bound, assets, defined) = start.lists;
+        let mut lines = self.body.split_off(start.body);
+        lines.push_str(part);
+        self.give_back(start.charges, &lines);
+        self.left_out = start.charges.left_out;
+        self.bound.truncate(bound);
+        self.assets_back(assets);
+        // A definition written since may name some of the stories.
+        if self.defined_symbols.len() == defined {
+            self.texts.take_back(start.texts);
+        }
+        (self.state, self.gs) = start.state;
+        self.block_end = usize::MAX;
+        self.instance_entries = None;
+        self.styled.remove(&id);
     }
 
     /// The text object of type written with an art style ([`texts::stub`]), and the warning
@@ -1322,6 +1372,18 @@ struct StyledType<'t> {
     fitted: bool,
     /// Its story in the text document.
     story: usize,
+}
+
+/// What was written when an object with an art style started ([`Writer::style_start`]).
+struct StyleStart {
+    charges: super::Charges,
+    /// Where the body ended.
+    body: usize,
+    /// How many objects were bound to variables, objects of assets written and symbols defined.
+    lists: (usize, usize, usize),
+    texts: texts::TextMark,
+    /// The lock and hidden state, and the transparency, in force.
+    state: (Option<(bool, bool)>, Option<Xy>),
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.

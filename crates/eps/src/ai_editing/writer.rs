@@ -182,6 +182,9 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// [`Writer::checks_left`], and the checks that the definitions written took.
+    checks_left: usize,
+    kept_checks: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +254,8 @@ pub(super) struct Writer<'a> {
     definition_links: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
     definition_undistorted: usize,
+    /// The reader's checks that those definitions took ([`Self::checks_left`]).
+    definition_checks: usize,
     /// The most objects written ([`Self::take_objects`]): the most the reader reads,
     /// [`crate::import::MAX_EDITING_OBJECTS`].
     pub(super) max_objects: usize,
@@ -528,6 +533,7 @@ impl<'a> Writer<'a> {
             definition_objects: 0,
             definition_links: 0,
             definition_undistorted: 0,
+            definition_checks: 0,
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
@@ -606,6 +612,8 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            checks_left: self.checks_left,
+            kept_checks: self.definition_checks,
         }
     }
 
@@ -621,13 +629,13 @@ impl<'a> Writer<'a> {
         self.definition_symbol_nodes = c.kept_symbol_nodes + (self.symbol_nodes - c.symbol_nodes);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
+        self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.painted = c.painted;
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
-    /// definitions written since, and the images `lines` marks
-    /// are emptied (the others keep their indices). An image whose whole copy is among them is no
+    /// Art written since `c` as `lines` is not used: the objects, symbol art and reader's checks
+    /// charged since, and the objects counted as written with their graphic style, are given back,
+    /// except those of the definitions written since, and the images `lines` marks are emptied (the others keep their indices). An image whose whole copy is among them is no
     /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
     /// when no Repeater it is about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
@@ -635,6 +643,7 @@ impl<'a> Writer<'a> {
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
+        self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.painted = c.painted;
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);

@@ -3660,6 +3660,57 @@ fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
     }
 }
 
+/// A stack with gradient fills whose drawn look, outline and style don't all fit in the object limit is
+/// written as its drawn look alone, with all its fills, where that fits: the reader places the
+/// gradients of a style where the look has them.
+#[test]
+fn a_graded_stack_whose_art_style_does_not_fit_is_its_drawn_look() {
+    let half = |g: Gradient| clear_fill(gradient_paint(g, None, None), 0.5, BlendMode::Normal);
+    // Without its style, each stack takes two objects less: the look's group and the outline.
+    for items in [vec![half(sunset())], vec![half(sunset()), half(two_stops(Color::WHITE))]] {
+        let fills = items.len();
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), items);
+        n.appearance.effects = vec![drop_shadow()];
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(shown(&all.program).contains("\n1 (Anon 1) XW\n") && all.warnings.is_empty(), "{fills}: {:?}", all.warnings);
+        let read = crate::import::objects_read(&all.program).unwrap();
+        for less in 1..=2 {
+            let what = format!("{fills} fills, {less} less");
+            let out = export_within(&doc, &opts(), read - less).unwrap();
+            for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+                assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+            }
+            assert!(!shown(&out.program).contains("\n1 (Anon 1) XW\n"), "{what}");
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let mut graded = 0;
+            back.layers[0].walk(&mut |m| graded += m.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
+            assert_eq!(graded, fills, "{what}: {:#?}", back.layers[0]);
+        }
+    }
+}
+
+/// A stack with gradient fills whose opacity mask alone doesn't fit in the object limit keeps its style
+/// and its effect, without the mask.
+#[test]
+fn a_graded_stack_whose_mask_does_not_fit_keeps_its_art_style() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let fills = [sunset(), two_stops(Color::WHITE)].map(|g| AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None))));
+    let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), fills.to_vec());
+    n.appearance.effects = vec![drop_shadow()];
+    let squares = (0..5).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 40.0), LEAF)).collect();
+    let art = group(&mut doc, squares, false);
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    put(&mut doc, n);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let out = export_within(&doc, &opts(), read - 1).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let n = &back.layers[0].children().unwrap()[0];
+    assert_eq!((n.appearance.items.len(), n.appearance.effects.len(), n.extras().mask.is_some()), (2, 1, false), "{n:#?}");
+}
+
 /// On a large canvas a stack of two gradient fills with a drop shadow has no art style: it is its
 /// drawn look, with the warning.
 #[test]
@@ -16718,6 +16769,38 @@ fn warped_images_past_the_readers_checks_are_written_as_their_drawn_look() {
     assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
+}
+
+/// Art that is taken out again gives back the check that an image with a Warp in it took: with one
+/// check left, an image after an opacity mask that doesn't fit in the object limit keeps its Warp.
+#[test]
+fn a_warped_image_in_art_taken_out_gives_its_check_back() {
+    // GUARDS: the image in the mask kept its check, and the image after it lost its Warp.
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for _ in 0..crate::import::ENVELOPE_CHECKS - 1 {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    let arc = || vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    // The mask takes more objects than the image after it, which then has room without the mask.
+    let mut art = vec![warped_photo(&mut doc, arc())];
+    art.extend((0..3).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 10.0, f64::from(i) * 10.0 + 8.0, 40.0), LEAF)));
+    let art = group(&mut doc, art, false);
+    let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 110.0, 90.0), LEAF);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    put(&mut doc, masked);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let photo = warped_photo(&mut doc, arc());
+    put(&mut doc, photo);
+    let out = export_within(&doc, &opts(), read - 1).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", out.warnings);
+    // With the mask written, the image after it is past the checks.
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(all.warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{:?}", all.warnings);
 }
 
 /// An image with a Warp whose pixels can't be read is written as its gray outline, which the reader

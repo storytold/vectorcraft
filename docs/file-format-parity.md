@@ -301,7 +301,8 @@ private editing data. VectorCraft:
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
-  stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
+  stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
+  4,000,000 objects for both its drawn look and its outline. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
