@@ -919,12 +919,19 @@ fn hidden_members(n: &Node, doc: &mut Document, room: Option<Rect>, lost: &mut V
     }
 }
 
-/// The containers of `doc`'s art, by id, whose hidden members [`with_hidden_members`] keeps without a
-/// geometry effect that their other members have (one of the container, of a group or layer around
-/// it, or of one in it around the hidden member), or that [`hidden_in`] leaves out of a symbol's or
-/// a pattern's art.
+/// Has `n` a visible effect that moves or reshapes the art of its members when it is baked: a geometry
+/// effect, a 3D effect or Vector Halftone?
+fn moves_members(n: &Node) -> bool {
+    use vectorcraft_effects::{addons::halftone::HALFTONE, is_geometry, is_three_d};
+    n.appearance.effects.iter().any(|e| e.visible && (is_geometry(&e.id) || is_three_d(&e.id) || e.id == HALFTONE))
+}
+
+/// The containers of `doc`'s art, by id, whose hidden members [`with_hidden_members`] keeps without an
+/// effect that moves or reshapes their other members ([`moves_members`]: one of the container, of a
+/// group or layer around it, or of one in it around the hidden member), or that [`hidden_in`] leaves
+/// out of a symbol's or a pattern's art.
 fn moved_from_hidden(doc: &Document) -> HashSet<NodeId> {
-    /// `moved`: an object around `n` has a geometry effect, or keeps its hidden members out of a
+    /// `moved`: an object around `n` has such an effect, or keeps its hidden members out of a
     /// definition. `cut`: the container whose operation replaces `n`, a member of it. `room`:
     /// [`hidden_in`]'s.
     fn walk(n: &Node, mut moved: bool, mut cut: Option<NodeId>, room: Option<Rect>, out: &mut HashSet<NodeId>) {
@@ -941,8 +948,7 @@ fn moved_from_hidden(doc: &Document) -> HashSet<NodeId> {
             out.insert(id);
         }
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return };
-        moved |= vectorcraft_effects::has_geometry(&n.appearance.effects)
-            || (room.is_some() && (n.clips() || (cut.is_some() && n.extras().mask.is_some())));
+        moved |= moves_members(n) || (room.is_some() && (n.clips() || (cut.is_some() && n.extras().mask.is_some())));
         if cut.is_none() && vectorcraft_effects::cuts_members(n) {
             cut = Some(n.id);
         }

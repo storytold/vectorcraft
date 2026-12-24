@@ -11694,9 +11694,55 @@ fn hidden_members_stay_beside_the_pieces_of_a_pathfinder_effect() {
     }
 }
 
+/// The group at the root of an opacity mask's art is written as its members, and the warnings are the
+/// ones it gives on the layers: about its hidden member, which its Transform effect doesn't move, and
+/// about a Gaussian Blur. In a symbol's art, the hidden type in such a group is left out with the
+/// warning.
+#[test]
+fn a_masks_art_warns_about_the_effects_its_group_loses() {
+    use serde_json::json;
+    let trim = || fx("pathfinder.trim", json!({}));
+    let moves = || fx("distort.transform", json!({"moveH": 40.0}));
+    for (effects, warns) in [(vec![trim(), moves()], true), (vec![trim()], false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        // With type in it, the group isn't one that may be written with its art style.
+        let label = ann(&mut doc);
+        let art = with_member(&mut doc, label, effects);
+        let art = with_hidden(&mut doc, art, "Unseen", false);
+        let n = masked_square(&mut doc, art);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), warns, "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(hidden_named(&mask_art_in(&back.layers[0]), "Unseen"), 1);
+    }
+
+    let mut doc = Document::new(200.0, 100.0);
+    let label = ann(&mut doc);
+    let art = with_member(&mut doc, label, vec![fx("blur.gaussian", json!({}))]);
+    let n = masked_square(&mut doc, art);
+    put(&mut doc, n);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+
+    let mut doc = Document::new(200.0, 100.0);
+    let mut art = stroked_with(&mut doc, true, vec![trim()]);
+    let mut label = ann(&mut doc);
+    label.visible = false;
+    art.children_mut().unwrap().push(Arc::new(label));
+    let masked = masked_square(&mut doc, art);
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(masked) });
+    let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    put(&mut doc, placed);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::HIDDEN_EFFECTS), "{:?}", out.warnings);
+}
+
 /// The hidden member of a group whose Pathfinder effect is written applied stays where it is when a
-/// Transform effect of the group, or of a group around it, moves the pieces, and a warning says so.
-/// Without a hidden member, or with a shadow alone, there is no warning.
+/// Transform effect of the group, or of a group around it, moves the pieces, or a 3D effect of the
+/// group turns them, and a warning says so. Without a hidden member, or with a shadow alone, there is
+/// no warning.
 #[test]
 fn a_hidden_member_without_the_effect_that_moves_the_pieces_is_warned_about() {
     use serde_json::json;
@@ -11705,6 +11751,7 @@ fn a_hidden_member_without_the_effect_that_moves_the_pieces_is_warned_about() {
     for (own, around, hidden, warns) in [
         (vec![trim(), moves()], None, true, true),
         (vec![trim()], Some(moves()), true, true),
+        (vec![trim(), fx("threeD.rotate", json!({}))], None, true, true),
         (vec![trim(), moves()], None, false, false),
         (vec![trim(), drop_shadow()], None, true, false),
     ] {

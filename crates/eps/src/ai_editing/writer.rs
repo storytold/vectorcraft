@@ -1326,7 +1326,11 @@ impl<'a> Writer<'a> {
             && !self.styled.contains_key(&art.id)
             && (art.appearance.effects.is_empty() || !self.applied_groups.contains(&art.id));
         let members = match art.children() {
-            Some(c) if plain && c.len() != 1 => c.as_slice(),
+            Some(c) if plain && c.len() != 1 => {
+                // What the group itself loses: it isn't written as an object, which warns about it.
+                self.effects(&art);
+                c.as_slice()
+            }
             _ => std::slice::from_ref(&art),
         };
         self.nest += 1;
