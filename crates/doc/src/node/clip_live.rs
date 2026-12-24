@@ -17,6 +17,8 @@ pub(crate) struct EvaluatedShapes {
     pub(crate) bounds: Option<Rect>,
     /// The [`art_size`] of the sources.
     pub(crate) size: usize,
+    /// The [`art_size`] of all the evaluated art, with the parts of it that do not clip.
+    pub(crate) made: usize,
 }
 
 /// A live object measured by [`Node::evaluated_clip`]: the object and the inputs of its type's
@@ -149,10 +151,11 @@ impl Node {
             source = region_source(self, false, &mut limited.iter().copied());
         }
         let art = crate::live::expanded_for_measuring(&source, Some(&type_box), LIVE_KEPT_SIZE)?;
+        let made = art_size(std::slice::from_ref(&art));
         let sources: Vec<Arc<Node>> = art.clip_sources()?.into_iter().map(without_masks).collect();
         let size = sources.iter().map(|n| art_size(std::slice::from_ref(&**n))).fold(0, usize::saturating_add);
         let bounds = sources.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(None)));
-        Some(EvaluatedShapes { sources, bounds, size })
+        Some(EvaluatedShapes { sources, bounds, size, made })
     }
 
     /// The objects this object is measured by as the clipping path of a clip group:
@@ -679,11 +682,11 @@ mod tests {
         }
     }
 
-    /// The wrap work of a layer counts the evaluation of the live objects that clip in it, alone and
-    /// as members of an overlap. Those that the layer's limit has no room for count by the box of the
-    /// whole object, and once one has no room no later one is evaluated.
+    /// Text Wrap evaluates the live clipping paths of a layer from the top down until their limit has no
+    /// room, and those past it count by the box of the whole object. The evaluations are no part of
+    /// the wrap work, and overlaps below keep the whole of theirs.
     #[test]
-    fn wrap_work_counts_the_evaluation_of_live_clipping_paths() {
+    fn text_wrap_evaluates_the_live_clipping_paths_of_a_layer_up_to_a_limit() {
         let mask = |k: u64| {
             let mut mask = grid(vec![dense(k + 1, 18_000), instance(k + 2, 300.0)]);
             mask.id = NodeId(k + 50);
@@ -704,32 +707,43 @@ mod tests {
             }
             doc
         };
-        let measured = |m: &Node| m.clip_evaluation_size().unwrap() + m.evaluated_clip().unwrap().size;
-        // One has room in a layer's limit of 300,000 and two do not.
-        let one = measured(&mask(1_000));
-        assert!((150_001..=LIVE_KEPT_SIZE).contains(&one), "{one}");
+        // Two have room in a layer's limit of 500,000 and three do not.
+        let one = mask(1_000).clip_evaluation_size().unwrap() + mask(1_000).evaluated_clip().unwrap().made;
+        assert!((166_667..=250_000).contains(&one), "{one}");
 
-        // Each outline has the 4 anchors of a box, one for the shape and one for its member boundary.
-        assert_eq!(crate::text::wrap_work(&above_type(vec![clip(1_000, mask(1_000))])), 6 + one);
-        let three = above_type([2_000, 3_000, 4_000].map(|k| clip(k, mask(k))).to_vec());
+        // The box that two squares share, 10 pt wide, below three live clipping paths.
+        let mut group = Node::group(NodeId(5_060), vec![square(5_061, 0.0, 0.0, 20.0), square(5_062, 10.0, 0.0, 20.0)]);
+        group.extras_mut().clip_intersect = true;
+        let squares = clip(5_000, Arc::new(group));
+        let outline = crate::text::wrap_outline(&squares).anchor_count();
+        let clips = std::iter::once(squares).chain([2_000, 3_000, 4_000].map(|k| clip(k, mask(k)))).collect();
+        let doc = above_type(clips);
         let evaluated = CLIPS_EVALUATED.with(std::cell::Cell::get);
-        assert_eq!(crate::text::wrap_work(&three), 3 * 6 + 300_000);
-        assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get) - evaluated, 2);
+        // Each outline counts its anchors, one for the shape and one for its member boundary, and the
+        // overlap of 8 anchors counts 73.
+        assert_eq!(crate::text::wrap_work(&doc), 3 * 6 + outline + 2 + 73);
+        assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get) - evaluated, 3);
         let mut widths = vec![];
-        crate::text::wrap_sources(&three, |_, _, shapes| widths.extend(shapes.iter().map(|s| s.path.bounds().unwrap().width())));
+        crate::text::wrap_sources(&doc, |_, _, shapes| widths.extend(shapes.iter().map(|s| s.path.bounds().unwrap().width())));
         widths.sort_by(f64::total_cmp);
         let (page, whole) = (region(&mask(1_000), Affine::IDENTITY).unwrap().width(), mask(1_000).geometric_bounds().unwrap().width());
         assert!(page + 10.0 < whole, "{page} in {whole}");
-        assert_eq!(widths.len(), 3);
-        for (width, want) in widths.into_iter().zip([page, whole, whole]) {
+        assert_eq!(widths.len(), 4);
+        for (width, want) in widths.into_iter().zip([10.0, page, page, whole]) {
             assert!((width - want).abs() < 1e-3, "{width} for {want}");
         }
+    }
 
-        // An overlap of the live object and a square is charged 73 for its 8 anchors as well.
-        let mut group = Node::group(NodeId(5_060), vec![mask(5_000), square(5_061, -1000.0, -1000.0, 3000.0)]);
-        group.extras_mut().clip_intersect = true;
-        let clip = clip(5_000, Arc::new(group));
-        let outline = crate::text::wrap_outline(&clip).anchor_count();
-        assert_eq!(crate::text::wrap_work(&above_type(vec![clip])), outline + 2 + one + 73);
+    /// The art an evaluation makes counts whole, with the copies of a guide that clip nothing.
+    #[test]
+    fn an_evaluation_counts_the_art_that_does_not_clip() {
+        let mut guide = dense(2, 1_000);
+        if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut guide).kind {
+            *guide = true;
+        }
+        let shapes = grid(vec![square(1, 0.0, 0.0, 20.0), guide]).evaluated_clip().unwrap();
+        // Nine squares, each an object with 4 anchors, and nine guides.
+        assert_eq!(shapes.size, 9 * 5);
+        assert!(shapes.made >= 9 * 5 + 9 * 1_001, "{}", shapes.made);
     }
 }

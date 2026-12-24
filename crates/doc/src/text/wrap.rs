@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{FillRule, PathData, Rect, shapes, union_opt};
 
 use super::{TextKind, TextObject, WrapShape};
+use crate::hit::LIVE_KEPT_SIZE;
 use crate::{Document, Node, NodeId, NodeKind};
 
 #[cfg(test)]
@@ -39,10 +40,15 @@ pub const MAX_WRAP_WORK: usize = 2_000_000;
 pub(super) const MAX_OVERLAP_ANCHORS: usize = 4096;
 
 /// The most [`overlap_work`] that goes into the clip groups and clipping paths of one stack of wrap
-/// objects, such as a layer, with the evaluation of the live objects that clip in them. It is less than
-/// [`MAX_WRAP_WORK`], so this work alone never refuses an edit of one layer. It is more than
-/// [`crate::hit::LIVE_KEPT_SIZE`], so one live object always has room.
+/// objects, such as a layer. It is less than [`MAX_WRAP_WORK`], so overlaps alone never refuse an
+/// edit of one layer.
 pub(super) const MAX_OVERLAP_WORK: usize = 300_000;
+
+/// The most objects and anchors that the live objects which clip only in part ([`Node::clips_in_part`])
+/// hold and make when they are evaluated for one stack of wrap objects. One such object holds and
+/// makes [`LIVE_KEPT_SIZE`] each at most, so the first one always has room. This is a limit of its own
+/// and no part of the wrap work, so it never refuses a document or an edit.
+const MAX_EVALUATION_WORK: usize = 2 * LIVE_KEPT_SIZE;
 
 /// The [`overlap_work`] of any overlap, however simple its members are.
 const OVERLAP_BASE_WORK: usize = 64;
@@ -192,13 +198,14 @@ thread_local! {
 }
 
 /// The [`MAX_OVERLAP_WORK`] of one stack of wrap objects. Each overlap is charged by the anchors of
-/// its members, and each live object that clips only in part by its size and that of the shapes it
-/// clips by, whether they are kept or not, so equal stacks always get equal outlines. The passes that
-/// count and outline a stack go through its wrap objects in the same order.
+/// its members, whether its area is kept or not, so equal stacks always get equal outlines. The
+/// passes that count and outline a stack go through its wrap objects in the same order.
 struct OverlapBudget {
     left: usize,
-    /// The work charged so far.
+    /// The [`overlap_work`] charged so far.
     spent: usize,
+    /// What is left of [`MAX_EVALUATION_WORK`]. It is charged for kept evaluations too.
+    evaluations_left: usize,
     /// An overlap or a live object that the whole budget has room for did not fit in what was left of
     /// it.
     exceeded: bool,
@@ -206,14 +213,14 @@ struct OverlapBudget {
     /// [`Self::clip_object_box`] evaluates no more live objects.
     stopped: bool,
     /// Overlaps are charged and not measured: [`Self::area`] gives the box that the members' boxes
-    /// share. Live objects are still evaluated, since the size of their shapes is what they are
-    /// charged.
+    /// share. Live objects are not evaluated and count by their whole boxes, so an overlap can be
+    /// charged here that has no area.
     charge_only: bool,
 }
 
 impl OverlapBudget {
     fn new() -> Self {
-        Self { left: MAX_OVERLAP_WORK, spent: 0, exceeded: false, stopped: false, charge_only: false }
+        Self { left: MAX_OVERLAP_WORK, spent: 0, evaluations_left: MAX_EVALUATION_WORK, exceeded: false, stopped: false, charge_only: false }
     }
 
     /// Charge no more than `most` in all, with what is charged already.
@@ -223,29 +230,29 @@ impl OverlapBudget {
 
     /// The box that an object in a clipping path counts by when its shape is not used: its geometric
     /// bounds, or the box of what clips for a live object that clips only in part
-    /// ([`Node::clips_in_part`]). Such an object with no room in what is left of the budget takes all
-    /// of it and counts by its geometric bounds, as one too large to evaluate does. At most one object
-    /// of a stack is evaluated without the room for it, because the size of its shapes shows only then.
+    /// ([`Node::clips_in_part`]). Such an object counts by its geometric bounds too when it is too
+    /// large to evaluate or has no room in what is left of [`MAX_EVALUATION_WORK`]. What an evaluation
+    /// makes shows only after it, so one that turns out to have no room takes all that is left.
     fn clip_object_box(&mut self, n: &Node) -> Option<Rect> {
-        if self.stopped || !n.clips_in_part() {
+        if self.stopped || self.charge_only || !n.clips_in_part() {
             return n.geometric_bounds();
         }
         // Too large: it is not evaluated.
         let Some(own) = n.clip_evaluation_size() else { return n.geometric_bounds() };
-        if own <= self.left {
-            let shapes = n.evaluated_clip();
-            // An evaluation that gives nothing has stopped at the limit.
-            let work = shapes.as_ref().map_or(crate::hit::LIVE_KEPT_SIZE, |shapes| own.saturating_add(shapes.size));
-            if let Some(left) = self.left.checked_sub(work) {
-                self.left = left;
-                self.spent += work;
-                return shapes.map_or_else(|| n.geometric_bounds(), |shapes| shapes.bounds);
-            }
+        if own > self.evaluations_left {
+            self.exceeded = true;
+            return n.geometric_bounds();
         }
-        self.exceeded = true;
-        self.spent += self.left;
-        self.left = 0;
-        n.geometric_bounds()
+        let shapes = n.evaluated_clip();
+        // An evaluation that gives nothing can have made as much as its limit.
+        let work = own.saturating_add(shapes.as_ref().map_or(LIVE_KEPT_SIZE, |shapes| shapes.made.min(LIVE_KEPT_SIZE)));
+        let Some(left) = self.evaluations_left.checked_sub(work) else {
+            self.exceeded = true;
+            self.evaluations_left = 0;
+            return n.geometric_bounds();
+        };
+        self.evaluations_left = left;
+        shapes.map_or_else(|| n.geometric_bounds(), |shapes| shapes.bounds)
     }
 
     /// The area text wraps around for a clip group with the clipping path `clip`, or for `clip` with
@@ -524,8 +531,7 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:
 /// each wrap object's outline (its anchors, group member boundaries, plus one for the shape)
 /// once for each area text object below it in its layer. The work of finding where the members of a
-/// clipping path overlap counts once for each clip group or clipping path that wraps by that, and so
-/// does the evaluation of a live object that clips only in part ([`Node::clips_in_part`]). Past
+/// clipping path overlap counts once for each clip group or clipping path that wraps by that. Past
 /// [`MAX_WRAP_WORK`] no more overlaps are measured, and each counts as the largest there can be.
 pub fn wrap_work(doc: &Document) -> usize {
     work(doc, false)
