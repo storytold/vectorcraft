@@ -181,6 +181,32 @@ fn headers_hold_what_the_main_text_holds() {
     assert_eq!(widths, [[30], [20]], "each picture is that of its own part's relationship");
 }
 
+/// The lists of the main text start again in each header or footer and in its text boxes, a list
+/// instance with a start of its own at that start.
+#[test]
+fn lists_start_again_in_each_header_and_footer() {
+    let numbering = format!(
+        concat!(
+            r#"<w:numbering xmlns:w="{}"><w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>"#,
+            r#"<w:suff w:val="space"/><w:lvlText w:val="%1)"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#,
+            r#"</w:numbering>"#
+        ),
+        TRANSITIONAL[0]
+    );
+    let item =
+        |num: u32, inside: &str| format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{num}"/></w:numPr></w:pPr>{inside}</w:p>"#);
+    let side = run(&boxed(&item(1, &words("Side"))));
+    let head = notes_part("hdr", &[item(1, &[words("Head"), side].concat()), item(2, &words("Next"))].concat());
+    let foot = notes_part("ftr", &item(1, &words("Foot")));
+    let ends = last(&[refers("header", "default", "h"), refers("footer", "default", "f")].concat());
+    let body = [item(1, &words("One")), item(2, &words("Two")), ends].concat();
+    let rels = [relationship("header", "h", "head.xml"), relationship("footer", "f", "foot.xml")].concat();
+    let files = [("word/numbering.xml", numbering.as_bytes()), ("word/head.xml", head.as_bytes()), ("word/foot.xml", foot.as_bytes())];
+    let (text, _) = placed(&package(&body, &rels, &files));
+    assert_eq!(text, "1) One\n5) Two\n1) Head\n5) Next\n1) Foot\n1) Side");
+}
+
 /// The text box of a header without other text places, with the warnings of both.
 #[test]
 fn a_header_with_only_a_text_box_places_its_text() {

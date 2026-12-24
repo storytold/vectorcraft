@@ -17445,7 +17445,8 @@ The headers and footers of a Word document come after its notes with their forma
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd
 pages (every page, when even pages have none of their own) and of even pages. One that a section takes from the section
 before it, or that another section refers to again, is not placed again. The text of the text boxes anchored in them
-follows after the last one. One for the first page places only when a section that has it, or takes it from the section
+follows after the last one. A list starts again in each header or footer, and in the text boxes of each one, instead of
+counting on from the main text. One for the first page places only when a section that has it, or takes it from the section
 before, has a different first page (`w:titlePg`), and one for even pages only when the document's settings give even pages
 their own (`w:evenAndOddHeaders`); the others are left out, with a warning when one has text or a picture. A page number
 places as the result its field holds. Of two references of a section for the same pages, the first is read. A section

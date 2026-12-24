@@ -13,12 +13,13 @@
 //! paragraph: section after section, first the headers and then the footers, of the first page, of odd
 //! pages and of even pages. A part is placed once, at the first reference to it that a page shows,
 //! however many sections refer to it or take it from the section before. The text boxes anchored in
-//! the headers and footers come after all of them. One that no page shows is left out with its text
-//! boxes. Of two references in a section for the same pages, the first is read. A `w:type` that
-//! §17.18.36 doesn't list, or none, is read as `default`. A `w:sectPr` in a table, a text box, a note,
-//! a header or a footer ends no section, and neither does one whose paragraph mark was deleted or
-//! moved away with Track Changes: its text belongs to the next section, which takes its headers and
-//! footers where it has none of its own.
+//! the headers and footers come after all of them. The lists start again in each header or footer, and
+//! in the text boxes of each one. One that no page shows is left out with its text boxes. Of two
+//! references in a section for the same pages, the first is read. A `w:type` that §17.18.36 doesn't
+//! list, or none, is read as `default`. A `w:sectPr` in a table, a text box, a note, a header or a
+//! footer ends no section, and neither does one whose paragraph mark was deleted or moved away with
+//! Track Changes: its text belongs to the next section, which takes its headers and footers where it
+//! has none of its own.
 
 use std::collections::HashSet;
 
@@ -280,6 +281,7 @@ impl<'a> Reader<'a> {
                 break;
             }
             self.pictures.enter(&part.name, cmd);
+            self.lists.start_again();
             self.block(&part.doc, 0);
             self.end_story();
             if !self.boxes.is_empty() {
@@ -289,6 +291,7 @@ impl<'a> Reader<'a> {
         for (name, found) in boxes {
             // The pictures in a text box are its part's.
             self.pictures.enter(name, cmd);
+            self.lists.start_again();
             self.boxes = found;
             self.text_boxes();
         }

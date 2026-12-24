@@ -62,6 +62,8 @@ struct Definition {
     stands_for: Option<String>,
     /// The number of the last paragraph at each level.
     counts: [Option<u32>; LIST_LEVELS],
+    /// The [`Lists::story`] that `counts` are of.
+    story: u32,
 }
 
 /// A list instance (`w:num`), which paragraphs name.
@@ -72,6 +74,8 @@ struct Num {
     starts: [Option<u32>; LIST_LEVELS],
     /// The levels of [`Self::starts`] a paragraph has started at.
     started: [bool; LIST_LEVELS],
+    /// The [`Lists::story`] that `started` is of.
+    story: u32,
     /// The levels it replaces.
     levels: Vec<Level>,
 }
@@ -83,6 +87,8 @@ pub(super) struct Lists {
     nums: Vec<Num>,
     /// The place in [`Self::nums`] of each `w:numId`.
     num_ids: HashMap<u32, usize>,
+    /// How many times every list has started again ([`Self::start_again`]).
+    story: u32,
     /// The bytes `definitions` and `nums` take.
     kept: usize,
     /// A marker's number is in Arabic digits instead of its own format ([`Format::Other`]).
@@ -116,6 +122,12 @@ impl Lists {
         }
         self.kept = kept;
         true
+    }
+
+    /// Every list starts again at its next paragraph. [`Self::count`] forgets a list's numbers when it
+    /// counts one, so this costs the same for any number of lists.
+    pub(super) fn start_again(&mut self) {
+        self.story = self.story.saturating_add(1);
     }
 
     /// What the markers written changed.
@@ -158,8 +170,15 @@ impl Lists {
         let restarts: [bool; LIST_LEVELS] =
             std::array::from_fn(|l| l > index && index < self.level(num, l).and_then(|v| v.restart).filter(|&r| r <= l).unwrap_or(l));
         let n = self.nums.get_mut(num)?;
+        if n.story != self.story {
+            (n.started, n.story) = ([false; LIST_LEVELS], self.story);
+        }
         let starts = n.starts.get(index)?.is_some() && !std::mem::replace(n.started.get_mut(index)?, true);
-        let counts = &mut self.definitions.get_mut(n.definition)?.counts;
+        let definition = self.definitions.get_mut(n.definition)?;
+        if definition.story != self.story {
+            (definition.counts, definition.story) = ([None; LIST_LEVELS], self.story);
+        }
+        let counts = &mut definition.counts;
         let count = counts.get_mut(index)?;
         let number = match *count {
             Some(c) if !starts => c.saturating_add(1),
@@ -392,7 +411,7 @@ impl Reader<'_> {
             if !self.lists.keep(size_of::<(Num, u32, usize)>()) {
                 break;
             }
-            let mut num = Num { definition, starts: [None; LIST_LEVELS], started: [false; LIST_LEVELS], levels: vec![] };
+            let mut num = Num { definition, starts: [None; LIST_LEVELS], started: [false; LIST_LEVELS], story: 0, levels: vec![] };
             for over in n.elements().filter(|n| local(n) == Some("lvlOverride")) {
                 if let Some(start) = level_index(over).and_then(|i| num.starts.get_mut(i)) {
                     *start = start.or(number(over, "startOverride"));
