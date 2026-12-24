@@ -17425,8 +17425,8 @@ character when the font isn't installed or doesn't have the character (`text.mis
 available). The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in
 Symbol, Wingdings, Wingdings 2, Wingdings 3 or Webdings, is text. A symbol without a font, or whose code isn't one to
 four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so; it
-also says when the font table was needed and can't be read. A symbol in alternate content (`mc:AlternateContent`) that is
-not in a text box there is not read. These rules are VectorCraft's own.
+also says when a symbol that needs the font table was placed without it, because it can't be read. A symbol in alternate
+content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are VectorCraft's own.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
