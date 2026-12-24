@@ -910,26 +910,24 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
-        let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
-            let paints = StylePaints {
-                gradients: &self.gradients,
-                patterns: &self.pattern_tiles,
-                names: &self.global_names,
-                v7_patterns: &self.v7_patterns,
-                brushes: &self.brush_drafts,
-                kept: &self.brushes_kept.kept,
-                sections: &self.brush_art,
-                art: &self.brushes_kept.art,
-                arrowheads: &self.arrowheads,
-                space,
-            };
+        let paints = StylePaints {
+            gradients: &self.gradients,
+            patterns: &self.pattern_tiles,
+            names: &self.global_names,
+            v7_patterns: &self.v7_patterns,
+            brushes: &self.brush_drafts,
+            kept: &self.brushes_kept.kept,
+            sections: &self.brush_art,
+            art: &self.brushes_kept.art,
+            arrowheads: &self.arrowheads,
+            space,
+        };
+        let read = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st)));
+        let appearance = read.and_then(|st| {
             // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
             let copies = (!hidden).then_some(&self.hidden_ids);
             let appearance =
                 styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
-            if appearance.is_some() {
-                paints.take_art(st);
-            }
             appearance.map(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
@@ -977,6 +975,7 @@ impl<'a> Reader<'a> {
             other => other,
         };
         if let Some(appearance) = appearance {
+            paints.take_art(read);
             let Some(mut object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
@@ -1248,9 +1247,9 @@ impl StylePaints<'_> {
 
     /// Note that an object opens with style `st`, on the art of the Art brush its stroke has
     /// ([`super::super::brush::BrushArt::take`]).
-    fn take_art(&self, st: &crate::import::ai::style::ArtStyle) {
+    fn take_art(&self, st: Option<&crate::import::ai::style::ArtStyle>) {
         use crate::import::ai::brush::DraftKind;
-        for item in &st.items {
+        for item in st.into_iter().flat_map(|st| &st.items) {
             if let crate::import::ai::style::StyleItem::Stroke { brush: Some((name, _)), .. } = item
                 && let Some(DraftKind::Art { art, .. }) = self.brush(name).map(|d| &d.kind)
                 && let Some(art) = self.art.get(art)
@@ -1266,8 +1265,10 @@ impl StylePaints<'_> {
 /// brush gives its art, unless the path has no length and the brush draws nothing, and no solid
 /// color that none of the style's fills and strokes paints: each as it displays (within 1/50 per
 /// channel) and linked to the same swatch or none. It has a gradient or a pattern only where the
-/// style does. What the look doesn't draw is left out: hidden members (unless the look is hidden
-/// itself) and the copies on `%_` lines, `copies`. No, once the import has spent `left`
+/// style does, and draws nothing but paths, compound paths and groups in their own fills and strokes:
+/// an image's or type's colors aren't compared. What the look doesn't draw is left out: hidden
+/// members (unless the look is hidden itself), hidden fills and strokes, members, fills and strokes
+/// with an opacity of 0, guides and the copies on `%_` lines, `copies`. No, once the import has spent `left`
 /// ([`super::super::brush::MAX_LOOK_COMPARISONS`]). [`styled`] takes a style with such a stroke only
 /// where it is the style's one stroke, so the colors are those of one brush and a fill.
 fn shaded_as_look(
@@ -1278,7 +1279,7 @@ fn shaded_as_look(
     copies: Option<&HashSet<NodeId>>,
     left: &mut usize,
 ) -> bool {
-    use crate::import::ai::brush::{PathBrush, drawn_paints, paint_work, shades, spend, walk_painted};
+    use crate::import::ai::brush::{PathBrush, drawn_paints, paint_work, paints_alone, points_alone, shades, shown_paints, spend, walk_painted};
     use crate::import::ai::style::StyleItem;
     use std::ops::ControlFlow;
     fn solid(p: &Paint) -> Option<([f32; 3], Option<&str>)> {
@@ -1316,7 +1317,8 @@ fn shaded_as_look(
     let has_length = object.geometric_bounds().is_some_and(|b| b.width().max(b.height()) > 1e-9);
     let swatched = st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Pattern { .. }));
     let mut found = vec![false; painted.len()];
-    let undrawn = |n: &Node| (look.visible && !n.visible) || copies.is_some_and(|c| c.contains(&n.id));
+    let undrawn =
+        |n: &Node| (look.visible && !n.visible) || (n.opacity <= 0.0 && n.id != look.id) || n.is_guide() || copies.is_some_and(|c| c.contains(&n.id));
     let known = walk_painted(look, &mut |n| {
         if !spend(left, 1) {
             return ControlFlow::Break(());
@@ -1324,7 +1326,12 @@ fn shaded_as_look(
         if undrawn(n) {
             return ControlFlow::Continue(false);
         }
-        for p in vectorcraft_doc::swatches::node_paints(n).filter(|p| !p.is_none()) {
+        // What else draws has colors that nothing here compares.
+        if !paints_alone(n) || slot_of(n.name.as_deref()).is_some() {
+            return ControlFlow::Break(());
+        }
+        let shows = !points_alone(n);
+        for p in shown_paints(n) {
             let Some((rgb, swatch)) = solid(p) else {
                 if swatched {
                     continue;
@@ -1337,7 +1344,7 @@ fn shaded_as_look(
             let mut any = false;
             for (((want, linked), _), found) in painted.iter().zip(&mut found) {
                 if rgb.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.02) && swatch == linked.as_deref() {
-                    (*found, any) = (true, true);
+                    (*found, any) = (*found || shows, true);
                 }
             }
             if !any {

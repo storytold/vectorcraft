@@ -14804,6 +14804,148 @@ fn brush_art_defined_again_replaces_only_art_no_path_opened_with() {
     assert_eq!(read("Later", &paths), (vec![true, true, false], grays(second)));
 }
 
+/// The art a brush keeps when its section is defined again, and that of every other section, stay
+/// apart whatever the sections are named: here one ends in a NUL and the number of the section that
+/// takes the name again, and one is named as the first art is kept.
+#[test]
+fn brush_art_kept_from_a_section_defined_again_replaces_no_other_art() {
+    let grays = [0.0, 0.25];
+    let look = blocks(&grays.map(shade_of_red));
+    let file = shaded_ribbon(&grays, &look, "0 0 0 0 k\n0 0 Xd");
+    let (start, end) = (file.find("0 Ae\nu\n").unwrap(), file.rfind("\nLB\n").unwrap());
+    let path = &file[start..end];
+    let section = |name: &str, v: f64| format!("%AI8_BeginBrushPattern\n({name})\n0 A\n{}%AI8_EndBrushPattern\n", blocks(&[[v; 3]]));
+    let fills = |name: &str, body: &str| {
+        let r = read_ok(&format!("{}{body}{}", &file[..start], &file[end..]));
+        assert!(matches!(art(&r.doc)[0].kind, NodeKind::Path { .. }), "the path opens with the brush");
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&lib, name) else { panic!("art") };
+        let mut fills = vec![];
+        brush.art.walk(&mut |n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        fills
+    };
+    let gray = |v: f64| Color::rgb(v as f32, v as f32, v as f32);
+    let (other, again) = ("Ribbon art\u{0}3", section("Ribbon art", 1.0));
+    let brush = plugin_object(ART_BRUSH, "Other", &RIBBON.replace("Ribbon art", other));
+    let body = format!("{}{brush}{path}{again}", section(other, 0.75));
+    assert_eq!(fills("Other", &body), [gray(0.75)]);
+    assert_eq!(fills("Ribbon", &body), grays.map(gray));
+    let body = format!("{path}{again}{}", section("Ribbon art/2", 0.75));
+    assert_eq!(fills("Ribbon", &body), grays.map(gray));
+}
+
+/// A path like [`styled_square`]'s in the style `Stacked`, whose drawn look is black.
+fn stacked_block() -> String {
+    let own = rect_path(0.0, 0.0, 2.0, 4.0).replace('\n', "\n%_");
+    format!("0 Ae\nu\n{}U\n%_{own}n\n1 (Stacked) XW\n", blocks(&[[0.0; 3]]))
+}
+
+/// The style `Stacked` of two fills, black under one that `paint` paints, whose fill is shown when
+/// `visible` is 1 and has opacity `opacity`.
+fn black_under(paint: &str, visible: u8, opacity: f64) -> String {
+    let top = fill_filter(paint).replace("1 /Visible ,", &format!("{visible} /Visible ,"));
+    let top = format!(
+        "/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{top}\
+         /BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         /BlendStyle : 0 {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n"
+    );
+    stacked_style(&[top, fill_filter("1 1 1 0 0 0 0 Xa")])
+}
+
+/// A drawn look has a color of a brush in Tints and Shades only where it draws it: not in a hidden
+/// fill, in a fill, an object or a group with an opacity of 0, in a guide or in a path that is one
+/// point.
+#[test]
+fn a_look_has_only_the_colors_it_draws_of_a_brush_in_tints_and_shades() {
+    let grays = [0.0, 0.75];
+    let [black, pink] = grays.map(|v| blocks(&[shade_of_red(v)]));
+    let no_fill = "0 0 0 0 k\n0 0 Xd";
+    let is_live = |file: &str| matches!(art(&read_ok(file).doc)[0].kind, NodeKind::Path { .. });
+    let live = |look: &str| is_live(&shaded_ribbon(&grays, look, no_fill));
+    let grouped = |opacity: u8| format!("{black}0 Ae\nu\n{pink}U\n0 {opacity} 0 0 0 Xy\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n");
+    let alone = |opacity: u8| format!("{black}0 {opacity} 0 0 0 Xy\n{pink}0 1 0 0 0 Xy\n");
+    assert!(live(&grouped(1)) && live(&alone(1)));
+    assert!(!live(&grouped(0)), "a group with an opacity of 0");
+    assert!(!live(&alone(0)), "an object with an opacity of 0");
+    let guide = pink.strip_suffix("f\n").unwrap();
+    assert!(!live(&format!("{black}{guide}(f) *\n")), "a guide");
+    let color = pink.split_inclusive('\n').next().unwrap();
+    assert!(!live(&format!("{black}{color}{}f\n", rect_path(2.0, 2.0, 2.0, 2.0))), "a point");
+    // The opacity of the whole look is the path's own.
+    let clear = shaded_ribbon(&grays, &format!("{black}{pink}"), no_fill).replace("U\n0 0 Xd\n", "U\n0 0 0 0 0 Xy\n0 0 Xd\n");
+    let doc = read_ok(&clear).doc;
+    assert!(matches!(art(&doc)[0].kind, NodeKind::Path { .. }));
+    assert_eq!(art(&doc)[0].opacity, 0.0);
+    // An object in the look that comes in with its own style.
+    let file = shaded_ribbon(&grays, &stacked_block(), no_fill);
+    let styled = |visible: u8, opacity: f64| {
+        let stacked = black_under(color.trim_end(), visible, opacity);
+        let stacked = stacked.strip_suffix("%AI9_EndArtStyles\n").unwrap();
+        is_live(&file.replacen("%AI9_BeginArtStyles\n", stacked, 1))
+    };
+    assert!(styled(1, 1.0));
+    assert!(!styled(0, 1.0), "a hidden fill");
+    assert!(!styled(1, 0.0), "a fill with an opacity of 0");
+    // An effect on such an object draws colors that aren't compared, unless it is hidden.
+    let file = shaded_ribbon(&grays, &format!("{black}{pink}{}", stacked_block()), no_fill);
+    let shadowed = |visible: u8| {
+        let filter = "(Adobe Drop Shadow) 1 0 /Filter ,\n";
+        let style = shadow_style("Stacked").replace(&format!("{filter}1 /Visible"), &format!("{filter}{visible} /Visible"));
+        is_live(&file.replacen("%AI9_BeginArtStyles\n", &format!("%AI9_BeginArtStyles\n{style}"), 1))
+    };
+    assert!(shadowed(0), "a hidden shadow");
+    assert!(!shadowed(1), "a shadow");
+}
+
+/// What the art of a brush in Tints and Shades doesn't draw is not looked for: a hidden fill, a guide,
+/// and a fill or an object with an opacity of 0.
+#[test]
+fn undrawn_paint_in_the_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
+    let grays = [0.0, 0.75];
+    let file = shaded_ribbon(&grays, &blocks(&grays.map(shade_of_red)), "0 0 0 0 k\n0 0 Xd");
+    let brushed = |styles: &str, more: &str| {
+        let end = "%AI8_EndBrushPattern\n";
+        let r = read_ok(&format!("{styles}{}", file.replace(end, &format!("{more}{end}"))));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    let dark = blocks(&[[0.25; 3]]);
+    let alone = |opacity: u8| format!("0 {opacity} 0 0 0 Xy\n{dark}0 1 0 0 0 Xy\n");
+    assert!(brushed("", &alone(0)), "an object with an opacity of 0");
+    assert!(!brushed("", &alone(1)));
+    assert!(brushed("", &format!("{}(f) *\n", dark.strip_suffix("f\n").unwrap())), "a guide");
+    let styled = |visible: u8, opacity: f64| {
+        let paint = dark.lines().next().unwrap();
+        brushed(&black_under(paint, visible, opacity), &stacked_block())
+    };
+    assert!(styled(0, 1.0), "a hidden fill");
+    assert!(styled(1, 0.0), "a fill with an opacity of 0");
+    assert!(!styled(1, 1.0));
+}
+
+/// A path in Tints and Shades whose drawn look holds an image or type beside the brush's colors keeps
+/// that look: their colors aren't compared. Those on `%_` lines, which don't draw, don't count.
+#[test]
+fn a_look_with_an_image_or_type_stays_for_a_brush_in_tints_and_shades() {
+    let grays = [0.0, 0.75];
+    let look = blocks(&grays.map(shade_of_red));
+    let read = |more: &str| read_ok(&shaded_ribbon(&grays, &format!("{look}{more}"), "0 0 0 0 k\n0 0 Xd")).doc;
+    let live = |doc: &Document| matches!(art(doc)[0].kind, NodeKind::Path { .. });
+    assert!(live(&read("")));
+    let m = "[ 1 0 0 1 2 2 ]";
+    let image = format!(
+        "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n{m} 2 1 0 Xh\n{m} 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n\
+         %%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n"
+    );
+    let doc = read(&image);
+    let mut images = 0;
+    doc.visit_images(|_, _| images += 1);
+    assert_eq!((images, live(&doc)), (1, false), "an image");
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    assert!(!live(&read(text)), "type");
+    let copy: String = text.lines().map(|l| format!("%_{l}\n")).collect();
+    assert!(live(&read(&copy)), "a copy of type");
+}
+
 /// A hidden object in the art of a brush in Tints and Shades is in no look: a path whose look has the
 /// colors of the rest comes in brushed, and one whose look lacks a shown object's color doesn't.
 #[test]

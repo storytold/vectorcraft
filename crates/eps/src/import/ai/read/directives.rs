@@ -990,8 +990,9 @@ impl<'a> Reader<'a> {
         if !self.brushes_kept.art.get(name).is_some_and(brush::BrushArt::taken) {
             return;
         }
-        // How many sections were read makes it one no other art was put under.
-        let aside = format!("{name}\0{}", self.brush_art_sections);
+        // How many sections were read makes it one no other art was put under. A brush's parameters
+        // are split at slashes, so no brush in the file names it, and art of that name isn't used.
+        let aside = format!("{name}/{}", self.brush_art_sections);
         fn rename<T>(map: &mut HashMap<String, T>, name: &str, to: &str) {
             if let Some(v) = map.remove(name) {
                 map.insert(to.to_string(), v);

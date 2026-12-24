@@ -294,8 +294,7 @@ pub(super) enum PathBrush {
 pub(super) fn art_bends(art: &Node) -> bool {
     let mut bends = art.geometric_bounds().is_some_and(|b| b.width() > 1e-9);
     art.walk(&mut |n| {
-        bends &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
-            && n.extras().mask.is_none()
+        bends &= paints_alone(n)
             && n.appearance.effects.is_empty()
             && n.appearance.items.iter().all(|i| i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none()))
             && vectorcraft_doc::swatches::node_paints(n).all(|p| matches!(p, Paint::Solid { .. } | Paint::None));
@@ -320,7 +319,8 @@ pub(super) struct BrushArt {
 }
 
 /// Solid paints, each once: the first [`Self::shown`] of [`Self::paints`] draw, and the others are
-/// only in hidden objects and points alone.
+/// only in hidden objects and points alone. What draws nowhere, not even in a hidden look, is in
+/// neither: guides, hidden fills and strokes, and those or objects with an opacity of 0.
 #[derive(Clone, Debug)]
 pub(super) struct ArtPaints {
     pub(super) paints: Vec<Paint>,
@@ -383,6 +383,26 @@ pub(super) fn walk_painted<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> Cont
     ControlFlow::Continue(())
 }
 
+/// Do the fills and strokes of `n` give every color it draws, apart from what the objects in it draw?
+/// Not those of an image, type, a symbol instance and other such objects, nor under an opacity mask
+/// or effects that are shown.
+pub(super) fn paints_alone(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+        && n.extras().mask.is_none()
+        && n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).all(|e| !e.visible)
+}
+
+/// What the fills and strokes of `n` paint with, without those that are hidden, have an opacity of 0
+/// or paint nothing.
+pub(super) fn shown_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+    n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0).map(AppearanceItem::paint).filter(|p| !p.is_none())
+}
+
+/// Is `n` a path or a compound path with no length and no height, which fills nothing?
+pub(super) fn points_alone(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| b.width().max(b.height()) <= 1e-9)
+}
+
 impl BrushArt {
     fn of(art: &Node) -> Self {
         let length = art.geometric_bounds().map(|b| b.width()).filter(|_| art_bends(art));
@@ -428,10 +448,7 @@ impl BrushArt {
 
     fn collect_paints(art: &Node, left: &mut usize) -> Option<ArtPaints> {
         // Hidden objects and points alone leave nothing in a look.
-        let undrawn = |n: &Node| {
-            let size = |b: craft_geom::Rect| b.width().max(b.height());
-            !n.visible || (!matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| size(b) <= 1e-9))
-        };
+        let undrawn = |n: &Node| !n.visible || points_alone(n);
         let (mut paints, mut shown): (Vec<Paint>, usize) = (vec![], 0);
         // What draws first, then the rest where there is any.
         for rest in [false, true] {
@@ -440,11 +457,15 @@ impl BrushArt {
                 if !spend(left, 1) {
                     return ControlFlow::Break(());
                 }
+                // A guide, or at an opacity of 0, it draws in no look, not even a hidden one.
+                if n.opacity <= 0.0 || n.is_guide() {
+                    return ControlFlow::Continue(false);
+                }
                 if !rest && undrawn(n) {
                     left_out = true;
                     return ControlFlow::Continue(false);
                 }
-                for p in vectorcraft_doc::swatches::node_paints(n).filter(|p| !p.is_none()) {
+                for p in shown_paints(n) {
                     if !spend(left, paints.len().saturating_mul(paint_work(p))) {
                         return ControlFlow::Break(());
                     }
