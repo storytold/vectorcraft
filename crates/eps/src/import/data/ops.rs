@@ -106,7 +106,7 @@ impl Interp<'_> {
         use Op::*;
         match op {
             CurrentFile => {
-                let stream = self.running.last().unwrap_or(&self.own_file).clone();
+                let stream = self.running.last().unwrap_or(&self.program_file).clone();
                 self.push(Obj::File { stream, exec: false })?;
             }
             Filter => self.filter()?,

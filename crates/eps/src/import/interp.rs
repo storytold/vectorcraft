@@ -113,7 +113,7 @@ pub(crate) struct Interp<'a> {
     /// The names the scanner made that the program can keep ([`Interp::count_name`]).
     names_scanned: super::obj::Names,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
-    pub own_file: Rc<RefCell<Stream>>,
+    pub program_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
     /// The files being run (`cvx exec`), innermost last: the program reads from the last one, and
     /// it is `currentfile` while it runs.
@@ -348,7 +348,7 @@ impl<'a> Interp<'a> {
             made,
             live_before,
             names_scanned: super::obj::Names::default(),
-            own_file: Rc::new(RefCell::new(Stream::Current)),
+            program_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
             stack: vec![],
