@@ -616,6 +616,30 @@ fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
     }
 }
 
+/// An envelope makes a 4 point square 80 points wide and high, from 20 to 100 points. A zoom Radial
+/// Blur on the square paints past the bent square, farther than it would past the 4 point one, and
+/// draws in a view that holds only that part.
+#[test]
+fn an_envelope_draws_the_zoom_blur_of_the_art_it_enlarges() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(58.0, 58.0, 62.0, 62.0)), black);
+    square.appearance.effects.push(fx("blur.radial", json!({"method": "zoom", "amount": 100})));
+    let points = vectorcraft_doc::live::grid_points(Rect::new(20.0, 20.0, 100.0, 100.0), 1, 1);
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square)],
+        kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let d = doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), envelope));
+    assert!(lum(render(&d).pixel(10, 60)) < 700, "the blur paints 10 points past the bent square");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 4, 4, Affine::translate((-8.0, -58.0)), &opts);
+    assert!(lum(part.pixel(2, 2)) < 700, "it is drawn in a view of it alone");
+}
+
 /// The shadow of an Intertwine group deeper in an envelope draws in a view that holds only the
 /// shadow: in a group, in a repeat and in a symbol's art. With a second shadow 40 points down on the
 /// object around the Intertwine group, the shadow's own shadow draws there too.
