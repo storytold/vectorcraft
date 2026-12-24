@@ -22,7 +22,15 @@
 //! CMYK ICC profile; so does a solid color fill drawn over the canvas in a CMYK color, at 8 bits.
 //! Layers with transparency, layers of more than [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels,
 //! layers whose inks need more memory than allowed, and the images merges make come in as RGB,
-//! their inks converted through the color settings.
+//! their inks converted through the CMYK profile the file embeds or, when it has no usable one,
+//! through the color settings.
+//!
+//! In an RGB file, the images of the layers and of the merges carry the RGB ICC profile the file
+//! embeds (image resource 1039) and keep the file's color numbers, and a fill's CMYK, Lab or
+//! Grayscale color, taken as sRGB, is converted into that profile. The images of layer masks carry
+//! none. A profile that is damaged, too large, or not one of RGB colors is left out, as is that of
+//! a 32-bit file ([`rgb_profile`]). Merges, blend modes and adjustments work on the file's color
+//! numbers, whatever its profile.
 //!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment
@@ -46,10 +54,10 @@
 //! An Invert, Threshold or Posterize adjustment layer, as the import option describes for
 //! adjustment layers, is merged with the visible layers below it in its group, which it changes;
 //! clipped to a layer, it changes only the layers merged into that one. The rules are VectorCraft's
-//! own: each color channel is taken as an 8-bit value of the sRGB color the layers are drawn in,
+//! own: each color channel is taken as an 8-bit value of the RGB color the layers are drawn in,
 //! Invert turns `v` into `255 − v`, Threshold makes a pixel white when the luminance of its color
-//! (Rec. 709 weights on linear sRGB, encoded back to 0..255) is above the level and black
-//! otherwise, and Posterize maps each channel to the nearest of its evenly spaced levels, the higher
+//! (Rec. 709 weights on its channels read as sRGB and made linear, encoded back to 0..255) is above
+//! the level and black otherwise, and Posterize maps each channel to the nearest of its evenly spaced levels, the higher
 //! one on a tie. The adjusted color is composited over the color below in the layer's blend mode,
 //! at its opacity times its fill opacity, through its layer mask; transparency stays as it was. One
 //! with nothing visible below it in its group that draws (a layer that stores no pixels, other than
@@ -79,7 +87,9 @@
 //! the merges make and the copies of the CMYK profile the images kept as inks carry must fit
 //! [`TOTAL_DECODED`] times that. A merge being tried may take that much
 //! past what was read before it. What the merges that aren't made, or that a hidden layer would
-//! need, decoded and made is counted apart, against the same limit.
+//! need, decoded and made is counted apart, against the same limit. The copies of the RGB profile
+//! the images carry are counted apart too: together they take at most the memory allowed for one
+//! image, and the images past that are converted to sRGB instead.
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -89,12 +99,15 @@ use image::RgbaImage;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_color::blend::{blend_rgb, composite};
-use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
+use vectorcraft_color::cms::{IccProfile, Intent, Lab, lab::lab_to_srgb};
+use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb};
 use vectorcraft_doc::{Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
 
 use super::load::{RasterImage, as_png, stored};
 use super::psdcomps::{LayerComp, layer_settings};
-use super::psdread::{Header, Mode, Reader, byte, cmyk_profile, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};
+use super::psdread::{
+    Header, Mode, Reader, byte, cmyk_profile, header, ink_converter, layer_channel, layer_info, long_key, rgb_profile, row_bytes, sample, to_rgb,
+};
 use crate::cmd::Session;
 use crate::cmd::place::text::mac_roman;
 
@@ -322,8 +335,10 @@ impl Adjust {
 /// A solid color fill layer's color.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Paint {
-    /// sRGB, 0..1.
+    /// The document's RGB numbers, 0..1.
     Rgb([f32; 3]),
+    /// sRGB, 0..1.
+    Srgb([f32; 3]),
     /// Ink amounts, 0..1.
     Cmyk([f32; 4]),
 }
@@ -610,11 +625,11 @@ fn solid_color(data: &[u8]) -> Option<Paint> {
         return Some(Paint::Cmyk([c, m, y, k].map(|v| unit(v / 100.0))));
     }
     if let Some(g) = value(b"Gry ") {
-        return Some(Paint::Rgb([unit(1.0 - g / 100.0); 3]));
+        return Some(Paint::Srgb([unit(1.0 - g / 100.0); 3]));
     }
     if let (Some(l), Some(a), Some(b)) = (value(b"Lmnc"), value(b"A   "), value(b"B   ")) {
         let [r, g, b] = lab_to_srgb(Lab { l: l as f32, a: a as f32, b: b as f32 });
-        return Some(Paint::Rgb([r, g, b].map(|v| v.clamp(0.0, 1.0))));
+        return Some(Paint::Srgb([r, g, b].map(|v| v.clamp(0.0, 1.0))));
     }
     let (h, s, b) = (value(b"H   ")?, value(b"Strt")?, value(b"Brgh")?);
     Some(Paint::Rgb(hsb(h, unit(s / 100.0), unit(b / 100.0))))
@@ -1000,6 +1015,10 @@ struct Builder<'a, F> {
     cmyk: F,
     /// The file's CMYK ICC profile, which the images kept as inks carry.
     icc: Option<&'a [u8]>,
+    /// The RGB ICC profile the file's RGB numbers are in, as stored and as read ([`rgb_profile`]).
+    rgb: Option<(&'a [u8], IccProfile)>,
+    /// Bytes of the copies of [`Self::rgb`] the images made so far carry.
+    tagged: u64,
     doc: Document,
     /// Canvas pixels to points.
     to_doc: Affine,
@@ -1112,6 +1131,27 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(())
     }
 
+    /// sRGB color `rgb` in the numbers of the file's RGB profile, which its layers' pixels are in;
+    /// `rgb` itself without a profile, or with one that has no conversion from sRGB.
+    fn file_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.in_profile(rgb).unwrap_or(rgb)
+    }
+
+    /// sRGB color `rgb` converted into the file's RGB profile; `None` without a profile, or with
+    /// one that has no conversion from sRGB.
+    fn in_profile(&self, rgb: [f32; 3]) -> Option<[f32; 3]> {
+        let (_, profile) = self.rgb.as_ref()?;
+        profile.from_srgb(rgb, Intent::RelativeColorimetric)?.try_into().ok()
+    }
+
+    /// Whether record `i` is a fill over the canvas in sRGB numbers rather than the file's:
+    /// [`Self::file_rgb`] couldn't convert its color.
+    fn srgb_fill(&self, i: usize) -> Result<bool, String> {
+        let rec = self.record(i)?;
+        let converted = matches!(rec.content, Content::Solid(Some(Paint::Srgb(_) | Paint::Cmyk(_))));
+        Ok(converted && rec.color_over_canvas() && self.in_profile([1.0; 3]).is_none())
+    }
+
     /// Record `i`'s pixels as straight RGBA, at their place on the canvas; `None` when it has none.
     fn image(&self, i: usize) -> Result<Option<(i64, i64, RgbaImage)>, String> {
         self.image_with(i, None)
@@ -1133,7 +1173,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 self.spend(4 * w as u64 * rows as u64)?;
                 let rgb = match paint {
                     Paint::Rgb(rgb) => rgb,
-                    Paint::Cmyk(ink) => (self.cmyk)(ink),
+                    Paint::Srgb(rgb) => self.file_rgb(rgb),
+                    Paint::Cmyk(ink) => self.file_rgb((self.cmyk)(ink)),
                 };
                 let px = image::Rgba([byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), 255]);
                 self.painted.set(self.painted.get() + 1);
@@ -2592,9 +2633,29 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         n
     }
 
-    /// `img` at `left`, `top` on the canvas as an image of the document named `name`.
-    fn image_node(&mut self, name: &str, left: i64, top: i64, img: RgbaImage) -> Result<Node, String> {
-        let raster = as_png(img, None, self.ppi).map_err(|e| e.to_string())?;
+    /// `img`, colors as [`Self::image`] gives them, at `left`, `top` on the canvas as an image of
+    /// the document named `name`, carrying the file's RGB ICC profile. The copies the images carry
+    /// take at most the memory allowed for one image together; past that, an image's colors are
+    /// converted to sRGB and it carries none.
+    fn image_node(&mut self, name: &str, left: i64, top: i64, mut img: RgbaImage) -> Result<Node, String> {
+        let mut icc = None;
+        if let Some((bytes, profile)) = &self.rgb {
+            let total = self.tagged.saturating_add(bytes.len() as u64);
+            if total <= self.max_alloc {
+                self.tagged = total;
+                icc = Some(bytes.to_vec());
+            } else {
+                // `rgb_profile` keeps only profiles that convert to sRGB.
+                let _converted = rgba_in_srgb(img.as_chunks_mut::<4>().0, profile, false, &mut Scratch::default());
+            }
+        }
+        self.png_node(name, left, top, img, icc)
+    }
+
+    /// `img` at `left`, `top` on the canvas as an image of the document named `name`, with the ICC
+    /// profile `icc`.
+    fn png_node(&mut self, name: &str, left: i64, top: i64, img: RgbaImage, icc: Option<Vec<u8>>) -> Result<Node, String> {
+        let raster = as_png(img, icc, self.ppi).map_err(|e| e.to_string())?;
         Ok(self.raster_node(name, left, top, raster))
     }
 
@@ -2658,7 +2719,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     Some((left, top, img)) => {
                         // Only final nodes count: merge trials draw through `image`, not `node`.
                         self.notes.rgb_inks += usize::from(limited);
-                        vec![Arc::new(self.image_node(&u.name, left, top, img)?)]
+                        let image =
+                            if self.srgb_fill(*i)? { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
+                        vec![Arc::new(image?)]
                     }
                     None => return Ok(None),
                 },
@@ -2686,7 +2749,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     }
 
     /// Record `i`'s layer mask as an opacity mask: a gray image, outside which the layer is hidden
-    /// or shown as the mask's default color says (a mask of no pixels hides all of it, or none).
+    /// or shown as the mask's default color says (a mask of no pixels hides all of it, or none). Its
+    /// values are amounts of coverage, so the image carries no profile.
     fn opacity_mask(&mut self, i: usize) -> Result<Option<OpacityMask>, String> {
         let disabled = self.record(i)?.mask.is_some_and(|m| m.disabled);
         let Some((left, top, gray, default)) = self.mask(i, true)? else { return Ok(None) };
@@ -2695,14 +2759,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 return Ok(None);
             }
             let black = RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
-            (self.image_node("Layer Mask", left, top, black)?, true)
+            (self.png_node("Layer Mask", left, top, black, None)?, true)
         } else {
             self.fits(5 * u64::from(gray.width()) * u64::from(gray.height()))?;
             let rgba = RgbaImage::from_fn(gray.width(), gray.height(), |x, y| {
                 let v = gray.get_pixel(x, y).0[0];
                 image::Rgba([v, v, v, 255])
             });
-            (self.image_node("Layer Mask", left, top, rgba)?, default == 0)
+            (self.png_node("Layer Mask", left, top, rgba, None)?, default == 0)
         };
         let mut mask = OpacityMask::new(art, clip);
         mask.disabled = disabled;
@@ -2943,6 +3007,8 @@ pub(super) fn import_comp(
         held: 0,
         cmyk,
         icc: cmyk_profile(&h),
+        rgb: rgb_profile(&h),
+        tagged: 0,
         doc,
         to_doc: Affine::scale_non_uniform(sx, sy),
         ppi,
@@ -3011,11 +3077,12 @@ pub(super) fn import(
     import_comp(bytes, hidden, None, max_alloc, cmyk)
 }
 
-/// [`import_comp`] within the memory allowed for one image, CMYK converted with the active color
-/// settings: what `document.open` and `file.place` read a PSD or PSB file's layers with.
+/// [`import_comp`] within the memory allowed for one image, CMYK converted with the CMYK profile
+/// the file embeds or the active color settings ([`ink_converter`]): what `document.open` and
+/// `file.place` read a PSD or PSB file's layers with.
 pub(crate) fn import_active(bytes: &[u8], hidden: bool, comp: Option<&LayerComp>) -> Result<Option<(Document, Vec<String>)>, String> {
-    let cms = vectorcraft_color::cms::active();
-    import_comp(bytes, hidden, comp, super::MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false))
+    let h = header(&mut Reader::new(bytes))?;
+    import_comp(bytes, hidden, comp, super::MAX_RASTER_ALLOC, ink_converter(&h))
 }
 
 /// Applies the visibility, position and appearance settings recorded for `comp`. A layer's

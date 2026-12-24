@@ -1968,11 +1968,13 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// Decode an image's header (and, for formats stored as PNG, its pixels). CMYK TIFFs are kept as
 /// they are, with their ink amounts ([`ImageBlob::cmyk`]), except that ones storing one plane per
 /// ink are written again with their inks together ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]);
-/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA in the active color
-/// settings' CMYK, whichever of their extra channels is the alpha
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]). Opaque CMYK PSD/PSB merged images retain
-/// 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the native CMYK pixel and allocation limits;
-/// other CMYK composites use the RGBA decoder's allocation limit ([`psdread`]).
+/// CMYK TIFFs with an alpha channel, which the decoder can't read, become RGBA through the CMYK
+/// profile they embed or, without a usable one, the active color settings' CMYK, whichever of their
+/// extra channels is the alpha ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]). Opaque CMYK
+/// PSD/PSB merged images retain 8- or 16-bit inks and their CMYK ICC profile as TIFF, within the
+/// native CMYK pixel and allocation limits; other CMYK composites use the RGBA decoder's allocation
+/// limit and convert as those TIFFs do, and RGB ones keep the RGB ICC profile their file embeds
+/// ([`psdread::decode_tagged`]).
 /// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
 /// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
 /// Grayscale TIFFs with an alpha channel or other extra channels, which the decoder can't read
@@ -2022,8 +2024,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             img.clip = clip;
             return Ok(img);
         }
-        let cms = vectorcraft_color::cms::active();
-        let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
+        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+        let img = samples_png(img.into(), icc, ppi)?;
         return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
     }
     if jxlread::is_jxl(bytes) {
@@ -2072,10 +2074,7 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
         return stored(kept, f.mime, size, ppi);
     }
-    let extra_samples = || {
-        let cms = vectorcraft_color::cms::active();
-        vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))
-    };
+    let extra_samples = || vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes);
     // The ICC profile of the samples the image decoder reads; the other readers give sRGB pixels.
     let mut icc = None;
     let mut img = match (f.id == "tiff").then(extra_samples).flatten() {

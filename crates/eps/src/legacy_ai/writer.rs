@@ -1399,7 +1399,8 @@ impl<'a> Writer<'a> {
         self.raster(m, &format!("0 0 {w} {h} {w} {h} 8 3 0 0 0 0"), &samples);
     }
 
-    /// The pixels of `blob`, decoded once for images that follow one another with the same data.
+    /// The pixels of `blob` in sRGB, converted from the profile it embeds, decoded once for images
+    /// that follow one another with the same data.
     fn decoded(&mut self, blob: &ImageBlob) -> Option<Arc<image::DynamicImage>> {
         if let Some((last, img)) = &self.last_image
             && Arc::ptr_eq(&last.bytes, &blob.bytes)
@@ -1414,7 +1415,7 @@ impl<'a> Writer<'a> {
             vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8))
                 .ok()
                 .flatten()
-                .map(|(img, _)| img)
+                .map(|(img, icc)| vectorcraft_doc::source_icc::in_srgb(img, icc.as_deref()))
                 .filter(|img| !too_large(img.width(), img.height()))
         }
         .map(Arc::new);

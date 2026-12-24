@@ -1591,9 +1591,10 @@ fn recover_output_image(
         && (check != OutputImageCheck::Original || sidecars || saved_dcs)
         && !matches_output_image(key, link, original, blob, proxy_bytes)
     {
-        // SVG imports key the stored pixels and the path separately. The stored link hash
-        // identifies the source even when the importer converted the pixels before storing them.
-        let same_svg_source = !sidecars && !saved_dcs && svg_link_key(key) && link.hash.as_ref() == Some(hash);
+        // The stored link hash identifies the source even when its pixels were converted another
+        // way before they were stored, and in SVG imports, which key the stored pixels and the
+        // path separately.
+        let same_source = !sidecars && !saved_dcs && link.hash.as_ref() == Some(hash);
         // Legacy previews lack the timestamps needed to reproduce the TIFF key. Print can use
         // readable plates at the original path, but SVG must warn when it cannot verify the href.
         let legacy_original = check == OutputImageCheck::Original
@@ -1603,7 +1604,7 @@ fn recover_output_image(
             && proxy_bytes.is_some_and(|p| p.starts_with(b"\x89PNG\r\n\x1a\n"))
             && !saved_dcs
             && link.hash.as_ref() == Some(hash);
-        if !same_svg_source && !legacy_original {
+        if !same_source && !legacy_original {
             return None;
         }
     }
@@ -4987,6 +4988,23 @@ mod tests {
         let found = read_output_image(&key, &link, file(), None, OutputImageCheck::Alternate, &mut cache).unwrap();
         assert_eq!(found.image.blob.content_key(), key);
         assert!(Arc::ptr_eq(&first, &cache.cached(&mut file()).unwrap()));
+    }
+
+    /// A file found away from its stored path is the source when its bytes hash as the link's do,
+    /// though its pixels were stored under another key; one with other bytes isn't.
+    #[test]
+    fn output_takes_an_alternate_file_with_the_links_hash() {
+        let dir = Folder::new("output-alternate-hash");
+        let path = dir.file("photo.png");
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        let mut cache = OutputImageCache::new();
+        let mut read = |hash: String| {
+            let link = LinkInfo { hash: Some(hash), ..LinkInfo::new(path.clone()) };
+            read_output_image("img0123456789abcdef", &link, found_at(path.clone()).unwrap(), None, OutputImageCheck::Alternate, &mut cache)
+        };
+        assert_eq!(read(hash_bytes(&bytes)).unwrap().image.key, "img0123456789abcdef");
+        assert!(read(hash_bytes(b"another file")).is_none());
     }
 
     #[test]

@@ -2203,6 +2203,164 @@ fn cmyk_profile_resource() -> (std::sync::Arc<[u8]>, Vec<u8>) {
     (profile, resources)
 }
 
+/// The images of an RGB file's layers and merges, PSD and PSB, 8 and 16 bits, keep the file's color
+/// numbers and carry the profile it embeds; the image of a layer mask carries none. A CMYK or Lab
+/// fill's color is converted into the profile, and an RGB fill's numbers stay. Opened and placed
+/// alike.
+#[test]
+fn rgb_layers_carry_the_embedded_profile() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
+    let icc = swapped_rgb_profile();
+    let fill = |name: &'static str, values: &[(&[u8], f64)]| {
+        let mut l = layer(name, [0, 0, 0, 0], [0; 4]);
+        l.blocks.push((*b"SoCo", descriptor(values)));
+        l
+    };
+    let mut plain = layer("Plain", [0, 0, 2, 2], [200, 40, 90, 128]);
+    plain.mask = Some(([0, 0, 1, 1], 0, 0, vec![200]));
+    let layers = [
+        plain,
+        layer("Base", [0, 0, 2, 2], [10, 200, 30, 255]),
+        L { clipped: true, ..layer("Clipped", [0, 0, 2, 2], [200, 40, 90, 255]) },
+        fill("Rgb", &[(b"redFloat", 0.0), (b"greenFloat", 1.0), (b"blueFloat", 0.0)]),
+        fill("Cmyk", &[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 60.0), (b"Blck", 20.0)]),
+        fill("Lab", &[(b"Lmnc", 60.0), (b"A   ", 50.0), (b"B   ", 30.0)]),
+    ];
+    let bytes = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    // An sRGB color in the profile's numbers: red and green trade places.
+    let in_file = |[r, g, b]: [u8; 3]| [g, r, b, 255];
+    let [cmyk, lab] =
+        [vectorcraft_color::cms::active().cmyk_to_srgb([0.0, 1.0, 0.6, 0.2], false), lab_to_srgb(Lab { l: 60.0, a: 50.0, b: 30.0 })].map(bytes);
+    assert!(cmyk[0].abs_diff(cmyk[1]) > 40 && lab[0].abs_diff(lab[1]) > 40, "{cmyk:?} {lab:?}");
+    let want = [
+        ("Plain", [200, 40, 90, 128]),
+        ("Base + Clipped", [200, 40, 90, 255]),
+        ("Rgb", [0, 255, 0, 255]),
+        ("Cmyk", in_file(cmyk)),
+        ("Lab", in_file(lab)),
+    ];
+    for (depth, psb) in [(8, false), (16, false), (8, true)] {
+        let what = format!("{depth} bits, PSB {psb}");
+        let f = file_in(4, 4, &layers, depth, (false, psb), 3, &icc_resource(&icc));
+        let check = |d: &vectorcraft_doc::Document, images: &[std::sync::Arc<Node>]| {
+            assert_eq!(images.len(), want.len(), "{what}");
+            for (n, (title, color)) in images.iter().zip(want) {
+                assert_eq!(name(n), title, "{what}");
+                let (stored, px) = tagged_png(cmyk_blob(d, n));
+                assert!(stored.as_ref() == Some(&icc), "{what}, {title}: carries the profile");
+                let got = px.get_pixel(0, 0).0;
+                assert!(near(got, color, 1), "{what}, {title}: {got:?}, not {color:?}");
+            }
+        };
+        let (s, _) = open(&f, json!({}));
+        let d = &s.doc().unwrap().doc;
+        check(d, &d.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect::<Vec<_>>());
+        let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+        let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+        assert_eq!((stored, px.get_pixel(0, 0).0), (None, [200, 200, 200, 255]), "{what}: the mask");
+        let (s, r) = place(&f, json!({"layers": true}));
+        check(&s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
+    }
+}
+
+/// A Grayscale fill keeps its tone in a file tagged with a profile of another curve: 50% black is
+/// half of sRGB's range, linear 0.214, which ProPhoto RGB's gamma of 1.8 stores as 108.
+#[test]
+fn a_gray_fill_is_converted_into_the_embedded_profile() {
+    use super::tests_psdread::{icc_resource, near, tagged_png};
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::PROPHOTO_RGB).unwrap();
+    let mut fill = layer("Gray", [0, 0, 0, 0], [0; 4]);
+    fill.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    let (s, _) = open(&file_in(1, 1, &[fill], 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "carries the profile");
+    let got = px.get_pixel(0, 0).0;
+    assert!(near(got, [108, 108, 108, 255], 1), "{got:?}");
+}
+
+/// With a profile nothing converts into, a fill in a color other than RGB keeps its sRGB numbers
+/// and carries no profile, while an RGB fill and a layer's pixels carry it.
+#[test]
+fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let fill = |title, block| L { blocks: vec![(*b"SoCo", block)], ..layer(title, [0, 0, 0, 0], [0; 4]) };
+    let layers = [
+        layer("Pixels", [0, 0, 1, 1], [200, 40, 90, 255]),
+        fill("Rgb", descriptor(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)])),
+        fill("Gray", descriptor(&[(b"Gry ", 50.0)])),
+    ];
+    let (s, _) = open(&file_in(1, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+    let d = &s.doc().unwrap().doc;
+    let want = [("Pixels", true, [200, 40, 90, 255]), ("Rgb", true, [200, 40, 90, 255]), ("Gray", false, [128, 128, 128, 255])];
+    assert_eq!(d.layers.len(), want.len());
+    for (l, (title, tagged, color)) in d.layers.iter().zip(want) {
+        let (stored, px) = tagged_png(cmyk_blob(d, &l.children().unwrap()[0]));
+        assert!(stored.as_deref() == tagged.then_some(&icc[..]), "{title}: the profile");
+        assert_eq!(px.get_pixel(0, 0).0, color, "{title}");
+    }
+}
+
+/// The copies of the RGB profile the layers carry take at most the memory allowed for one image:
+/// with room for two and a half, two of four layers carry it, and the others hold sRGB pixels.
+#[test]
+fn layer_profiles_fit_the_allowance_for_one_image() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    let icc = swapped_rgb_profile();
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let layers = [60, 90, 120, 150].map(|b| layer("Layer", [0, 0, 1, 1], [200, 40, b, 255]));
+    let f = file_in(1, 1, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let tagged = |allowed: usize| {
+        let (doc, warnings) = psdlayers::import(&f, false, allowed as u64, cms).unwrap().unwrap();
+        assert_eq!((doc.layers.len(), warnings), (4, vec![]));
+        let mut tagged = 0;
+        for (l, b) in doc.layers.iter().zip([60, 90, 120, 150]) {
+            let (stored, px) = tagged_png(cmyk_blob(&doc, &l.children().unwrap()[0]));
+            let got = px.get_pixel(0, 0).0;
+            if let Some(stored) = stored {
+                assert!(stored == icc);
+                assert_eq!(got, [200, 40, b, 255]);
+                tagged += 1;
+            } else {
+                assert!(near(got, [40, 200, b, 255], 1), "{got:?} for blue {b}");
+            }
+        }
+        tagged
+    };
+    assert_eq!(tagged(icc.len() * 5 / 2), 2);
+    assert_eq!(tagged(icc.len() * 4), 4);
+}
+
+/// A CMYK layer with transparency converts its inks through the CMYK profile the file embeds, and
+/// through the active color settings with a damaged one.
+#[test]
+fn cmyk_layers_with_transparency_convert_through_the_embedded_profile() {
+    use super::tests_psdread::{black_ink_only_profile, icc_resource, near, tagged_png};
+    let icc = black_ink_only_profile();
+    let mut broken = icc.clone();
+    broken[36] = b'x';
+    let layers = [
+        L { inks: Some([0, 255, 255, 255]), ..layer("Cyan", [0, 0, 1, 1], [0, 0, 0, 128]) },
+        L { inks: Some([255, 255, 255, 127]), ..layer("Gray", [0, 0, 1, 1], [0, 0, 0, 128]) },
+    ];
+    let colors = |icc: &[u8]| {
+        let (s, _) = open(&cmyk_file(1, 1, &layers, 8, &icc_resource(icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        [0, 1].map(|i| {
+            let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[i].children().unwrap()[0]));
+            assert_eq!(stored, None, "the pixels are sRGB");
+            px.get_pixel(0, 0).0
+        })
+    };
+    // The profile's cyan prints nothing; black ink at 128 of 255 is L 49.8, sRGB gray 118.
+    let [cyan, gray] = colors(&icc);
+    assert!(near(cyan, [255, 255, 255, 128], 1) && near(gray, [118, 118, 118, 128], 2), "{cyan:?} {gray:?}");
+    let [cyan, _] = colors(&broken);
+    assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
+}
+
 /// Every layer kept as inks holds its own copy of the file's profile, which counts against the
 /// import's memory allowance (eight times the allowance for one image): as many 1 × 1 layers as
 /// that allowance holds, with 4 bytes of inks and a profile each, fit, and one more doesn't.
