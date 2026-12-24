@@ -418,6 +418,7 @@ impl<'p> Builder<'p> {
             && let Some(left) = self.objects_left.checked_sub(1)
         {
             self.objects_left = left;
+            open_blended_glyphs(&mut nodes);
             let mut glyph = Node::group(self.id(), nodes);
             glyph.knockout = Knockout::Off;
             self.plain_groups.insert(glyph.id, vec![None; glyph.children().map_or(0, Vec::len)]);
@@ -544,21 +545,20 @@ impl<'p> Builder<'p> {
                     Some(MaskSpec::Mask(m)) => (opacity, Some(m.clone())),
                     None => (opacity, None),
                 };
-                // The glyphs of a Type 3 font alone in it knock each other out. In a knockout group with
-                // nothing of its own, straight in another one, they do that as elements of the outer one.
-                // Blended ones go to the outer one from any depth: their blend modes do not reach the art
-                // below it from a group in it.
+                // The glyphs of a Type 3 font alone in a knockout group knock each other out. When it has
+                // nothing of its own and is drawn straight in another one, they do that as elements of the
+                // outer one.
                 let own = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
-                let glyphs = own
-                    || !self.open_groups.in_knockout()
-                    || (knockout && !self.open_groups.draws_elements() && !Node::children_blend(&children, &mut |c| c.blends_through()));
+                let (_, art) = clip_chain(&children);
+                let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art);
+                let knockout = knockout && !outer;
                 // A clip round all of a knockout group's art (its form's box) goes round the group: the
                 // art in the clip is the group's elements.
-                let clips = if knockout { take_clips(&mut children, glyphs) } else { vec![] };
+                let clips = if knockout { take_clips(&mut children) } else { vec![] };
                 // Isolation only shows with blending or overprinting inside; knockout with several
                 // objects.
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
-                let knockout = knockout && several(&children, glyphs);
+                let knockout = knockout && several(&children);
                 if knockout {
                     self.keep_groups(&children);
                     children = self.knockout_elements(children, 0);
@@ -566,8 +566,9 @@ impl<'p> Builder<'p> {
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
                 let node = if children.is_empty() {
                     None
-                } else if plain && self.open_groups.draws_elements() && self.shows_through_itself(&children) {
+                } else if plain && !outer && self.open_groups.draws_elements() && self.shows_through_itself(&children) {
                     // One element of the knockout group round it.
+                    open_blended_glyphs(&mut children);
                     let mut g = Node::group(self.id(), children);
                     g.knockout = Knockout::Off;
                     self.plain_groups.insert(g.id, child_groups.into_iter().map(|g| g.or(rest)).collect());
@@ -608,11 +609,15 @@ impl<'p> Builder<'p> {
                     (only.opacity, only.blend, only.isolate) = (opacity, blend, isolate);
                     Some(only)
                 } else {
+                    let off = !knockout && self.open_groups.in_knockout();
+                    if off {
+                        open_blended_glyphs(&mut children);
+                    }
                     let mut g = Node::group(self.id(), children);
                     (g.opacity, g.blend, g.isolate) = (opacity, blend, isolate);
                     if knockout {
                         g.knockout = Knockout::On;
-                    } else if self.open_groups.in_knockout() {
+                    } else if off {
                         g.knockout = Knockout::Off;
                     }
                     g.extras_mut().mask = mask.map(|m| Box::new(self.fresh_mask(m)));
@@ -769,6 +774,10 @@ impl<'p> Builder<'p> {
     /// glyphs of a Type 3 font, nested no deeper than the readings of glyphs ([`MAX_NESTED`]), and the
     /// patches of a shading, which hold no group.
     ///
+    /// Glyphs with a blend mode that are all the art of a knockout group are elements of this one
+    /// ([`blended_glyphs`]). In a clip group they take the place of their neutral group, so that the clip
+    /// group takes the blend mode.
+    ///
     /// The objects of a group of [`Self::plain_groups`] take its place, so that they replace the art
     /// below them, and each other too.
     fn knockout_elements(&mut self, children: Vec<Arc<Node>>, depth: usize) -> Vec<Arc<Node>> {
@@ -783,12 +792,19 @@ impl<'p> Builder<'p> {
                 out.extend(self.knockout_elements(art, depth));
                 continue;
             }
+            if let Some(glyphs) = blended_glyphs(&n) {
+                n = glyphs;
+            }
             lift_opacity(Arc::make_mut(&mut n));
             let neutral = n.passes_knockout_through();
             if neutral && let Some(art) = Arc::make_mut(&mut n).children_mut() {
                 *art = self.knockout_elements(std::mem::take(art), depth);
                 if depth == 0 {
                     out.push(n);
+                    continue;
+                }
+                if art.iter().any(|c| c.blend != BlendMode::Normal) {
+                    out.append(art);
                     continue;
                 }
             }
@@ -988,8 +1004,8 @@ impl<'p> Builder<'p> {
         };
         self.below_frames_left = left;
         let knocks_out = |f: &Frame| matches!(f.kind, FrameKind::Group { knockout: true, .. });
-        let Some(first) = self.stack.iter().position(knocks_out) else {
-            // In a glyph's art, whose reading does not have the frames of the knockout group.
+        let Some(first) = self.stack.iter().position(knocks_out).filter(|_| !self.open_groups.read_in_knockout()) else {
+            // In a glyph's art, whose reading does not have the frames of the knockout group round it.
             below.add(everywhere);
             return below;
         };
@@ -2691,17 +2707,55 @@ fn open_neutral_groups(art: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     out
 }
 
-/// Are there two objects or more in `art`? With `glyphs`, those of a plain neutral group alone in it
-/// count, such as the glyphs of a Type 3 font. The opaque patches of one shading have nothing to knock
-/// out. Neither do glyphs with a mask, whose knockout shapes would leave the mask out: such a glyph
-/// would also take away the art under what its mask hides.
-fn several(art: &[Arc<Node>], glyphs: bool) -> bool {
+/// The plain neutral group with a blend mode in it, such as the glyphs of a Type 3 font, that is all the
+/// art of the knockout group `n` with nothing else of its own. From `n`, the blend mode does not reach the
+/// art below a knockout group round it.
+fn blended_glyphs(n: &Node) -> Option<Arc<Node>> {
+    let plain = n.knockout == Knockout::On && !n.isolate && n.opacity >= 0.999 && n.blend == BlendMode::Normal && n.extras().mask.is_none();
+    let NodeKind::Group { children, clip: false } = &n.kind else { return None };
+    let [only] = children.as_slice() else { return None };
+    (plain && only.passes_knockout_through() && only.blends_through()).then(|| only.clone())
+}
+
+/// Puts [`blended_glyphs`] in place of their knockout groups among the art `children` of a group that does
+/// not knock out, in a knockout group: from a group in it, their blend modes do not reach its other art.
+/// They then show through each other. Alone in it they stay a knockout group.
+fn open_blended_glyphs(children: &mut [Arc<Node>]) {
+    fn open(children: &mut [Arc<Node>], depth: usize) {
+        for n in children {
+            if let Some(glyphs) = blended_glyphs(n) {
+                *n = glyphs;
+            } else if (matches!(n.kind, NodeKind::Group { clip: true, .. }) || n.passes_knockout_through())
+                && depth < vectorcraft_doc::MAX_DEPTH
+                && let Some(art) = Arc::make_mut(n).children_mut()
+            {
+                open(art, depth + 1);
+            }
+        }
+    }
+    let mut art = clip_chain(children).1;
+    while let [only] = art
+        && only.passes_knockout_through()
+        && let Some(inner) = only.children()
+    {
+        art = clip_chain(inner).1;
+    }
+    if art.len() > 1 {
+        open(children, 0);
+    }
+}
+
+/// Are there two objects or more in `art`? Those of a plain neutral group alone in it count, such as the
+/// glyphs of a Type 3 font. The opaque patches of one shading have nothing to knock out. Neither do
+/// glyphs with a mask, whose knockout shapes would leave the mask out: such a glyph would also take away
+/// the art under what its mask hides.
+fn several(art: &[Arc<Node>]) -> bool {
     let patch = |n: &Arc<Node>| matches!(n.kind, NodeKind::Mesh(_)) && n.has_default_transparency();
     match art {
         [] => false,
         [only] => {
-            let apart = |c: &Vec<Arc<Node>>| several(c, true) && !c.iter().all(patch) && !c.iter().any(holds_mask);
-            glyphs && only.passes_knockout_through() && only.children().is_some_and(apart)
+            let apart = |c: &Vec<Arc<Node>>| several(c) && !c.iter().all(patch) && !c.iter().any(holds_mask);
+            only.passes_knockout_through() && only.children().is_some_and(apart)
         }
         _ => true,
     }
@@ -2749,9 +2803,9 @@ fn clip_chain(children: &[Arc<Node>]) -> (usize, &[Arc<Node>]) {
 /// Takes the clip groups round all of the art of `children` ([`clip_chain`]) off it, when they hold two
 /// objects or more ([`several`]), and leaves that art in `children`. Gives them outermost first, each
 /// with its clipping path alone.
-fn take_clips(children: &mut Vec<Arc<Node>>, glyphs: bool) -> Vec<Node> {
+fn take_clips(children: &mut Vec<Arc<Node>>) -> Vec<Node> {
     let (depth, art) = clip_chain(children);
-    if !several(art, glyphs) {
+    if !several(art) {
         return vec![];
     }
     let mut clips = Vec::with_capacity(depth);
@@ -3173,6 +3227,46 @@ mod tests {
         assert_eq!(of(true, &[&[1.0, 1.0], &[1.0]]), [(on, 100, vec![(100, 100); 3])], "nothing to move");
     }
 
+    /// Blended glyphs alone in a knockout group come out of it in a group that does not knock out, beside
+    /// other art of it, in its clips and in its glyphs. Alone there, or with an opacity, they stay in it.
+    #[test]
+    fn blended_glyphs_come_out_of_a_knockout_group_beside_other_art() {
+        // How many knockout groups are left in `beside` and a knockout group of `opacity` and `blend` glyphs,
+        // all in a group as `round` makes it.
+        let left = |beside: usize, opacity: f32, blend: BlendMode, round: &dyn Fn(&mut Builder<'_>, Vec<Arc<Node>>) -> Node| {
+            with_builder(100, usize::MAX, |b| {
+                let square = |b: &mut Builder<'_>, blend: BlendMode| {
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
+                    n.blend = blend;
+                    Arc::new(n)
+                };
+                let mut art: Vec<_> = (0..beside).map(|_| square(b, BlendMode::Normal)).collect();
+                let glyphs = vec![square(b, blend), square(b, blend)];
+                let glyphs = Node::group(b.id(), glyphs);
+                let mut group = Node::group(b.id(), vec![Arc::new(glyphs)]);
+                (group.knockout, group.opacity) = (Knockout::On, opacity);
+                art.push(Arc::new(group));
+                let mut children = [Arc::new(round(b, art))];
+                open_blended_glyphs(&mut children);
+                let mut on = 0;
+                children[0].walk(&mut |n| on += usize::from(n.knockout == Knockout::On));
+                on
+            })
+        };
+        let clip = |b: &mut Builder<'_>, art: Vec<Arc<Node>>| {
+            let mut clip = clip_group(b, &[]);
+            clip.children_mut().unwrap().extend(art);
+            clip
+        };
+        let glyph = |b: &mut Builder<'_>, art: Vec<Arc<Node>>| Node::group(b.id(), art);
+        for round in [&clip as &dyn Fn(&mut Builder<'_>, Vec<Arc<Node>>) -> Node, &glyph] {
+            assert_eq!(left(1, 1.0, BlendMode::Multiply, round), 0);
+            assert_eq!(left(0, 1.0, BlendMode::Multiply, round), 1, "alone");
+            assert_eq!(left(1, 0.5, BlendMode::Multiply, round), 1, "an opacity");
+            assert_eq!(left(1, 1.0, BlendMode::Normal, round), 1, "no blend mode");
+        }
+    }
+
     /// Glyphs in glyphs are looked into as deep as they are nested, each once.
     #[test]
     fn neutral_groups_in_each_other_count_by_their_objects() {
@@ -3187,16 +3281,16 @@ mod tests {
             for _ in 0..MAX_NESTED {
                 art = vec![Arc::new(Node::group(b.id(), art))];
             }
-            assert!(!several(&art, true), "one object, however deep");
+            assert!(!several(&art), "one object, however deep");
             assert!(holds_opacity(&art[0]));
             assert_eq!(open_neutral_groups(art.clone())[0].opacity, 0.5);
             let two = vec![Arc::new(Node::group(b.id(), vec![a.clone(), c.clone()]))];
-            assert_eq!([true, false].map(|glyphs| several(&two, glyphs)), [true, false]);
+            assert!(several(&two));
             assert_eq!(open_neutral_groups(two), [a.clone(), c.clone()]);
             let mut masked = Node::clone(&c);
             masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::clone(&a), true)));
-            assert!(!several(&[Arc::new(Node::group(b.id(), vec![a, Arc::new(masked)]))], true), "a glyph with a mask");
-            assert_eq!([true, false].map(|glyphs| several(&[], glyphs)), [false, false]);
+            assert!(!several(&[Arc::new(Node::group(b.id(), vec![a, Arc::new(masked)]))]), "a glyph with a mask");
+            assert!(!several(&[]));
             // The patches of one shading, opaque or not.
             let patches = |b: &mut Builder<'_>, opacity: f32| {
                 let patch =
@@ -3208,7 +3302,7 @@ mod tests {
                 });
                 [Arc::new(Node::group(b.id(), art.to_vec()))]
             };
-            assert_eq!([1.0, 0.5].map(|o| several(&patches(b, o), true)), [false, true]);
+            assert_eq!([1.0, 0.5].map(|o| several(&patches(b, o))), [false, true]);
         });
     }
 
@@ -3313,6 +3407,17 @@ mod tests {
                 (below.meets(near), below.meets(far), b.below_frames_left)
             };
             assert_eq!([look(), look(), look(), look()], [(true, false, 150), (true, false, 50), (true, true, 50), (true, true, 50)]);
+            // In a glyph drawn in a knockout group, whose art is not in the glyph's frames, art may be
+            // anywhere below a knockout group of the glyph.
+            let page = std::mem::take(&mut b.open_groups);
+            for (in_glyph, anywhere) in [(false, false), (true, true)] {
+                b.open_groups = if in_glyph { page.inside() } else { Default::default() };
+                b.open_groups.push();
+                b.open_groups.set_knockout();
+                b.below_frames_left = 100;
+                assert_eq!((b.art_below().meets(far), b.below_frames_left), (anywhere, 0));
+            }
+            b.open_groups = page;
             // The two squares of a group with no art below them stay one element while there is room.
             for (left, whole) in [(100, true), (99, false)] {
                 b.below_frames_left = left;

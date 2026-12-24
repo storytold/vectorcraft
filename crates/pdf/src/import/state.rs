@@ -167,6 +167,11 @@ impl OpenGroups {
         self.groups.last().is_some_and(|(knockout, inside)| *knockout || *inside)
     }
 
+    /// Are these the groups of a reading whose art goes in a knockout group outside it ([`Self::inside`])?
+    pub(super) fn read_in_knockout(&self) -> bool {
+        self.groups.first().is_some_and(|(_, inside)| *inside)
+    }
+
     /// The interpreter is about to draw a transparency group (`Device::knockout_erase_wanted`).
     pub(super) fn ask(&mut self) {
         self.asked = self.draws_elements();
