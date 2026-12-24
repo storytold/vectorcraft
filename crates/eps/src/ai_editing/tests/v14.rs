@@ -117,6 +117,22 @@ fn type_with_a_pattern_fill_or_stroke_of_its_own_stays_type() {
     }
 }
 
+/// Type with a Calligraphic brush on a stroke of its own stays type in this form too, and its brush
+/// comes back at its settings.
+#[test]
+fn type_with_a_calligraphic_brush_stays_type() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    vectorcraft_brush::store(&mut doc, &nibs());
+    let mut n = label(&mut doc, 20.0, 60.0, "Brushed");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("Nib", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n.clone());
+    let (program, back, warnings) = written(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}: {program}");
+    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{program}") };
+    assert_type_appearance(got, &n, "version 14");
+    assert_eq!(vectorcraft_brush::library(&back), nibs());
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]

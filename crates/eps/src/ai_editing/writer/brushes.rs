@@ -509,7 +509,8 @@ impl Writer<'_> {
         Some(format!("%AI8_BeginBrushPattern\n{}\n{text}%AI8_EndBrushPattern\n", ps::bytes(name.as_bytes())))
     }
 
-    /// The written brush named `name` that a path can be written with live.
+    /// The written brush named `name` that a path, or type for a Calligraphic brush, can be written
+    /// with live.
     pub(super) fn live_brush(&self, name: &str) -> Option<&BrushOut> {
         self.brush_set.written.iter().find(|b| b.live && b.brush.name == name)
     }

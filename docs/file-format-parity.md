@@ -232,10 +232,10 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning; no brush is written on a large canvas. A path or compound path with a Calligraphic brush, or
+  out with a warning; no brush is written on a large canvas. Type on the layers and a path or compound path with a Calligraphic brush, or a path or compound path
   with an Art brush whose art bends along the path and that doesn't scale its art proportionately, keeps the brush
   on its stroke; other brushed strokes are
-  written as their brush's art. A document that uses a new document's brushes writes none until a path keeps one on
+  written as their brush's art. A document that uses a new document's brushes writes none until a path or type keeps one on
   its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
   drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
@@ -289,7 +289,7 @@ private editing data. VectorCraft:
   contents or with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
   is in perspective, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (patterns
   that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
-  brushes, dashes aligned to corners, Warps, gradients on strokes in version 14 data, and gradients that are freeform or
+  brushes other than Calligraphic ones in the Brushes panel at its settings, dashes aligned to corners, Warps, gradients on strokes in version 14 data, and gradients that are freeform or
   contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
   a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand
   among them) or that has attributes the text document leaves out (underlines and a painted

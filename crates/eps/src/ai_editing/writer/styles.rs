@@ -15,6 +15,7 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Shape};
 use serde_json::Value;
+use vectorcraft_brush::BrushKind;
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::{BlendMode, GradientPaint, Paint};
 use vectorcraft_doc::{
@@ -225,19 +226,6 @@ fn holds_type(n: &Node) -> bool {
 /// Has type `n` fills or strokes of its own, apart from its characters' colors, shown or hidden?
 fn painted_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| !i.paint().is_none())
-}
-
-/// Does the reader give type `n` an art style of its appearance without weighing it against the drawn
-/// look: without a Warp, a brush on a stroke that paints, or dashes aligned to corners and path ends
-/// (such type may come in as its drawn look)? Not type in perspective: its text object is flat.
-fn type_style_reads(n: &Node) -> bool {
-    let ap = &n.appearance;
-    let warp = |e: &Effect| e.id.starts_with("warp.");
-    let plain_line = |i: &AppearanceItem| match i {
-        AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.is_none() && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()),
-        _ => true,
-    };
-    n.projection().is_none() && !ap.effects.iter().any(warp) && ap.items.iter().all(|i| plain_line(i) && !i.effects().iter().any(warp))
 }
 
 /// Is `n` an image, embedded or linked, without an opacity mask whose appearance is one Warp, with
@@ -1152,6 +1140,29 @@ impl Writer<'_> {
         false
     }
 
+    /// Does the reader give type `n` an art style of its appearance without weighing it against the
+    /// drawn look: without a Warp or dashes aligned to corners and path ends (such type may come in as
+    /// its drawn look), or a brush on a stroke that paints, unless it is a Calligraphic brush written
+    /// live ([`Self::live_brush`]; the reader reads no other brush on type)? Not type in perspective:
+    /// its text object is flat.
+    fn type_style_reads(&mut self, n: &Node) -> bool {
+        let ap = &n.appearance;
+        let warp = |e: &Effect| e.id.starts_with("warp.");
+        if n.projection().is_some() || ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects)).any(warp) {
+            return false;
+        }
+        if brushed(n) {
+            self.brush_set();
+        }
+        let nib = |name: &str| self.live_brush(name).is_some_and(|b| matches!(b.brush.kind, BrushKind::Calligraphic(_)));
+        ap.items.iter().all(|i| match i {
+            AppearanceItem::Stroke(s) if !s.paint.is_none() => {
+                s.brush.as_deref().is_none_or(nib) && !s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())
+            }
+            _ => true,
+        })
+    }
+
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
     /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
@@ -1178,7 +1189,7 @@ impl Writer<'_> {
         }
         self.styled.remove(&orig.id);
         let mut name = None;
-        if on_layers && type_style_reads(orig) {
+        if on_layers && self.type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
             // Gradients and patterns are defined for the style only with room for the objects it is
@@ -1265,12 +1276,8 @@ impl Writer<'_> {
         // On the layers (objects of opacity masks' art are in `styled` too), outside graphs.
         let on_layers = |id: NodeId| doc.ancestry(id).is_some_and(|ids| !ids.iter().filter_map(|a| doc.node(*a)).any(|a| a.extras().graph.is_some()));
         // The frames that may have a style, as they are before baking.
-        let own: HashMap<NodeId, Arc<Node>> = thread
-            .iter()
-            .filter_map(|id| self.styled.get(id))
-            .filter(|n| type_style_reads(n) && on_layers(n.id))
-            .map(|n| (n.id, n.clone()))
-            .collect();
+        let frames: Vec<Arc<Node>> = thread.iter().filter_map(|id| self.styled.get(id).cloned()).collect();
+        let own: HashMap<NodeId, Arc<Node>> = frames.into_iter().filter(|n| on_layers(n.id) && self.type_style_reads(n)).map(|n| (n.id, n)).collect();
         let member = |id: &NodeId| own.get(id).map(|n| &**n).or_else(|| doc.node(*id));
         let texts: Vec<&TextObject> = thread.iter().filter_map(member).filter_map(type_of).collect();
         if !self.paints_held(&texts, in_document) {

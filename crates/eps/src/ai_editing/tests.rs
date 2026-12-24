@@ -9976,6 +9976,185 @@ fn threaded_type_keeps_patterns_of_its_own() {
     assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 2, "{text}");
 }
 
+/// A red stroke `width` wide with the brush `brush`.
+fn brush_line(brush: &str, width: f64) -> StrokeLayer {
+    StrokeLayer { brush: Some(brush.into()), ..StrokeLayer::new(solid(Color::rgb(0.9, 0.2, 0.1)), width) }
+}
+
+/// Calligraphic brushes: `Nib`, which follows the pen, `Flat`, which doesn't vary, and `Loose`, whose
+/// diameter varies at random.
+fn nibs() -> Vec<vectorcraft_brush::Brush> {
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
+    let fixed = [Variation::Fixed; 3];
+    let flat = Calligraphic { angle: 45.0, roundness: 15.0, size: 6.0, variation: [0.0; 3], modes: Some(fixed) };
+    let loose = Calligraphic { variation: [0.0, 0.0, 2.0], modes: Some([Variation::Fixed, Variation::Fixed, Variation::Random]), ..flat.clone() };
+    let brush = |name: &str, c| Brush { name: name.into(), kind: BrushKind::Calligraphic(c) };
+    vec![brush_library().remove(0), brush("Flat", flat), brush("Loose", loose)]
+}
+
+/// The bounds of the brush art that the shown brushed strokes of type `n` of `doc` draw: none when
+/// they draw nothing.
+fn brush_art_bounds(doc: &Document, n: &Node) -> Option<[f64; 4]> {
+    let lib = vectorcraft_brush::library(doc);
+    let mut all: Option<Rect> = None;
+    vectorcraft_effects::outline_text(n).unwrap().walk(&mut |piece| {
+        let Some(path) = piece.path_data() else { return };
+        for item in piece.appearance.items.iter() {
+            let AppearanceItem::Stroke(s) = item else { continue };
+            let Some(b) = lib.iter().find(|b| s.visible && s.brush.as_deref() == Some(b.name.as_str())) else { continue };
+            for art in vectorcraft_brush::stroke_pieces(doc, b, &path.to_bezpath(), s) {
+                if let Some(r) = art.geometric_bounds() {
+                    all = Some(all.map_or(r, |a| a.union(r)));
+                }
+            }
+        }
+    });
+    all.map(|r| [r.x0, r.y0, r.x1, r.y1])
+}
+
+/// Type with a Calligraphic brush on strokes of its own is written as type with an art style and
+/// comes back as the same type with the same appearance, its brushes in the Brushes panel at their
+/// settings: at several weights, over and under the characters, beside a fill and a plain stroke, at
+/// half opacity, hidden, with a drop shadow and with a brush that varies at random, on point type,
+/// area type, vertical type, type on a path and type turned and scaled. The strokes of a brush that
+/// doesn't vary at random draw where they did.
+#[test]
+fn type_keeps_a_calligraphic_brush_on_strokes_of_its_own() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut doc = one_swatch_document(400.0, 460.0);
+    vectorcraft_brush::store(&mut doc, &nibs());
+    let line = AppearanceItem::Stroke;
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+    let plain = || line(StrokeLayer::new(solid(Color::WHITE), 0.5));
+    let of = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
+    let stacks = [
+        ("Nib", of(vec![line(brush_line("Nib", 1.0))])),
+        ("Thin", of(vec![line(brush_line("Flat", 0.25))])),
+        ("Heavy", of(vec![line(brush_line("Flat", 2.0))])),
+        ("Random", of(vec![line(brush_line("Loose", 0.5))])),
+        ("Several", of(vec![fill(), line(brush_line("Flat", 1.0)), plain(), line(brush_line("Nib", 0.5))])),
+        ("Under", Appearance { contents_index: Some(1), ..of(vec![line(brush_line("Flat", 1.0)), fill()]) }),
+        ("See-through", of(vec![line(StrokeLayer { opacity: 0.5, blend: BlendMode::Multiply, ..brush_line("Flat", 1.0) })])),
+        ("Hidden", of(vec![fill(), line(StrokeLayer { visible: false, ..brush_line("Flat", 1.0) })])),
+        ("Shadow", Appearance { effects: vec![drop_shadow()], ..of(vec![line(brush_line("Flat", 1.0))]) }),
+    ];
+    let mut count = stacks.len();
+    for (i, (name, ap)) in stacks.into_iter().enumerate() {
+        let mut n = label(&mut doc, 20.0, 30.0 + 40.0 * i as f64, name);
+        n.appearance = ap.into();
+        put(&mut doc, n);
+    }
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "Area type on two lines", style(16.0, Color::BLACK));
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(220.0, 20.0, 340.0, 80.0)) };
+    area.xf = Affine::IDENTITY;
+    let mut down = TextObject::point(craft_geom::Point::new(370.0, 30.0), "Down", style(18.0, Color::BLACK));
+    down.vertical = true;
+    let mut on_path = TextObject::point(craft_geom::Point::ZERO, "On a path", style(16.0, Color::BLACK));
+    on_path.kind = TextKind::OnPath { path: shapes::line((220.0, 160.0).into(), (340.0, 130.0).into()), start: 0.0, end: None };
+    on_path.xf = Affine::IDENTITY;
+    let mut spun = TextObject::point(craft_geom::Point::ZERO, "Turned", style(16.0, Color::BLACK));
+    spun.xf = Affine::translate((220.0, 260.0)) * Affine::rotate(0.5) * Affine::scale(1.5);
+    let kinds = [("Area", area), ("Down", down), ("On a path", on_path), ("Turned", spun)];
+    count += kinds.len();
+    for (name, t) in kinds {
+        let mut n = named(text_node(&mut doc, t), name);
+        n.appearance = of(vec![line(brush_line("Flat", 0.5))]).into();
+        put(&mut doc, n);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
+    let back = read_back(&doc);
+    same_lines(&type_lines(&back), &type_lines(&doc));
+    assert_eq!(vectorcraft_brush::library(&back), nibs());
+    let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(want) {
+        let what = want.name.as_deref().unwrap_or_default();
+        assert_type_appearance(got, want, what);
+        let (drawn, was) = (brush_art_bounds(&back, got), brush_art_bounds(&doc, want));
+        assert_eq!((drawn.is_some(), was.is_some()), (what != "Hidden", what != "Hidden"), "{what}");
+        if what != "Random" {
+            for (a, b) in drawn.into_iter().flatten().zip(was.into_iter().flatten()) {
+                assert!((a - b).abs() < 0.1, "{what}: {drawn:?} for {was:?}");
+            }
+        }
+    }
+}
+
+/// Type with one of a new document's Calligraphic brushes writes the brushes, as a path with one does,
+/// and keeps its brush. A second brush of the same name at other settings doesn't change which one a
+/// stroke names: the type keeps the first.
+#[test]
+fn type_keeps_the_first_brush_of_its_name() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 60.0, "Round");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("3 pt. Round", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n.clone());
+    let round = vectorcraft_brush::defaults().iter().find(|b| b.name == "3 pt. Round").unwrap();
+    let vectorcraft_brush::BrushKind::Calligraphic(settings) = &round.kind else { panic!("a Calligraphic brush: {round:?}") };
+    let check = |doc: &Document, what: &str| {
+        let out = export_ai_editing(doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::BRUSHES], "{what}");
+        let back = read_back(doc);
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:?}", back.layers) };
+        assert_type_appearance(got, &n, what);
+        let lib = vectorcraft_brush::library(&back);
+        let named: Vec<_> = lib.iter().filter(|b| b.name == round.name).collect();
+        let [kept] = named.as_slice() else { panic!("{what}: {named:?}") };
+        let vectorcraft_brush::BrushKind::Calligraphic(c) = &kept.kind else { panic!("{what}: {kept:?}") };
+        assert_eq!((c.size, c.roundness, c.angle, c.modes()), (settings.size, settings.roundness, settings.angle, settings.modes()), "{what}");
+    };
+    check(&doc, "a new document's brushes");
+    let mut other = settings.clone();
+    other.size = 9.0;
+    let second = vectorcraft_brush::Brush { name: round.name.clone(), kind: vectorcraft_brush::BrushKind::Calligraphic(other) };
+    vectorcraft_brush::store(&mut doc, &[round.clone(), second]);
+    check(&doc, "two brushes of one name");
+}
+
+/// The frames of a thread keep Calligraphic brushes of their own: one on the first, one over a fill
+/// on the second and none on the third.
+#[test]
+fn threaded_type_keeps_calligraphic_brushes_of_its_own() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    vectorcraft_brush::store(&mut doc, &nibs());
+    let fill = AppearanceItem::Fill(FillLayer::new(solid(SKY)));
+    let stacks = [vec![AppearanceItem::Stroke(brush_line("Nib", 0.5))], vec![fill, AppearanceItem::Stroke(brush_line("Flat", 0.5))]];
+    for (id, items) in ids.iter().zip(stacks) {
+        doc.node_mut(*id).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+    }
+    let text = assert_thread_kept(&doc, &ids, &[], "brushes on two frames");
+    assert_eq!(text.matches("(Calligraphic Brush) /Title ,").count(), 2, "a brush's filter in each frame's style: {text}");
+}
+
+/// With room for only some of its objects, type with one of a new document's brushes is written
+/// within the limit, and the brushes are written only when the type is written with its style.
+#[test]
+fn type_with_a_brush_past_the_object_limit_writes_no_unused_brushes() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 60.0, "Limit");
+    n.appearance = Appearance { items: vec![AppearanceItem::Stroke(brush_line("3 pt. Round", 1.0))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    let read = crate::import::objects_read(&whole.program).unwrap();
+    assert_eq!(export_within(&doc, &opts(), read).unwrap().program, whole.program);
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "room for {max}");
+        let text = shown(&out.program);
+        let typed = text.matches("/AI11Text :").count();
+        assert_eq!(typed > 0, text.contains("1 (Anon 1) XW"), "room for {max}: {text}");
+        assert_eq!(typed > 0, text.contains("%AI8_BeginPluginObject"), "room for {max}: {text}");
+        crate::ai_alone(&out.program).unwrap();
+        seen.insert(typed);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of what it is written with");
+}
+
 /// With room for only some of its objects, type with a pattern is written within the limit, and the
 /// pattern is defined only when what is written paints with it.
 #[test]
@@ -10200,7 +10379,9 @@ fn type_with_an_effect_keeps_its_variable() {
 /// wouldn't read back (a freeform or contour gradient, one of too many stops or no length, one that
 /// repeats, one along a stroke, one on a fill and a stroke, one that an effect moves, a hidden one
 /// placed by hand, a pattern that isn't in the document, can't be written as a pattern or placed,
-/// lies at two places or is moved by an effect, a Warp, a brush, dashes aligned to corners), its
+/// lies at two places or is moved by an effect, a Warp, an Art or Scatter brush, a brush that isn't in
+/// the document or whose name an earlier brush has, a Calligraphic brush at settings of the stroke's
+/// own or painting with a gradient, dashes aligned to corners), its
 /// story leaves out what it paints (an underline, its type path's fill, a character's pattern that can't be written
 /// as a pattern), it is in a thread with a frame whose appearance is one of these, or it is somewhere a
 /// style isn't written on type (in perspective, an opacity mask's art, a symbol, a large canvas, a
@@ -10213,7 +10394,12 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
         n.appearance = Appearance { items, effects, contents_index: None }.into();
         n
     }
-    let cases: [(&str, Make); 28] = [
+    fn with_brush(doc: &mut Document, lib: &[vectorcraft_brush::Brush], stroke: StrokeLayer) {
+        vectorcraft_brush::store(doc, lib);
+        let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
+        put(doc, n);
+    }
+    let cases: [(&str, Make); 33] = [
         ("characters with a pattern in rows like bricks", |doc| {
             *doc = named_patterns(&["Dots"], vec![]);
             for def in doc.patterns.iter_mut() {
@@ -10341,11 +10527,22 @@ fn type_whose_appearance_a_style_cant_hold_is_written_as_its_outlines() {
             let n = with(doc, vec![], vec![fx("warp.arc", serde_json::json!({}))]);
             put(doc, n);
         }),
-        ("a brush", |doc| {
-            vectorcraft_brush::store(doc, &brush_library());
-            let stroke = StrokeLayer { brush: Some("Nib".into()), ..StrokeLayer::new(black_fill(), 1.0) };
-            let n = with(doc, vec![AppearanceItem::Stroke(stroke)], vec![]);
-            put(doc, n);
+        ("an Art brush", |doc| with_brush(doc, &brush_library(), brush_line("Ribbon", 1.0))),
+        ("a Scatter brush", |doc| with_brush(doc, &brush_library(), brush_line("Spray", 1.0))),
+        ("a brush the document doesn't have", |doc| with_brush(doc, &brush_library(), brush_line("Gone", 1.0))),
+        ("a Calligraphic brush at the stroke's own settings", |doc| {
+            let mut own = brush_line("Nib", 1.0);
+            own.brush_options.insert("size".into(), serde_json::json!(9.0));
+            with_brush(doc, &brush_library(), own);
+        }),
+        ("a Calligraphic brush painting with a gradient", |doc| {
+            let graded = StrokeLayer { paint: gradient_paint(sunset(), None, None), ..brush_line("Nib", 1.0) };
+            with_brush(doc, &brush_library(), graded);
+        }),
+        ("a Calligraphic brush after a Pattern brush of its name", |doc| {
+            let rail = vectorcraft_brush::defaults().iter().find(|b| matches!(b.kind, vectorcraft_brush::BrushKind::Pattern(_))).unwrap();
+            let rail = vectorcraft_brush::Brush { name: "Nib".into(), ..rail.clone() };
+            with_brush(doc, &[rail, brush_library().remove(0)], brush_line("Nib", 1.0));
         }),
         ("dashes aligned to corners", |doc| {
             let dash = Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: true };
@@ -10608,7 +10805,12 @@ fn a_thread_with_a_frame_no_style_holds_is_written_as_its_outlines() {
             other => panic!("type: {other:?}"),
         }
     }
-    let cases: [(&str, Change); 5] = [
+    let cases: [(&str, Change); 6] = [
+        ("an Art brush", |doc, ids| {
+            vectorcraft_brush::store(doc, &brush_library());
+            let items = vec![AppearanceItem::Stroke(brush_line("Ribbon", 0.5))];
+            doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        }),
         ("one gradient on a fill and a stroke", |doc, ids| {
             let items = vec![graded_fill(sunset()), graded_stroke(sunset(), 2.0)];
             doc.node_mut(ids[2]).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
