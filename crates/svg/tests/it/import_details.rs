@@ -434,6 +434,26 @@ fn links_set_by_rules_hide_no_deep_masks() {
     }
 }
 
+/// `<use>`s in one another are each filled with a pattern whose art takes the fill of the `<use>`
+/// around it. The tree holds the patterns in one another, past the depth cap, though neither they nor
+/// the `<use>`s are too deep alone.
+#[test]
+fn patterns_taken_as_context_paints_are_measured_in_one_another() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |n: usize, fill: &str| {
+        let (open, close) = ("<g>".repeat(n), "</g>".repeat(n));
+        let art = format!("{open}<rect width='2' height='2' fill='{fill}'/>{close}");
+        let patterns: String =
+            (0..n).map(|i| format!("<pattern id='p{i}' width='4' height='4' patternUnits='userSpaceOnUse'>{art}</pattern>")).collect();
+        let uses: String = (0..n).map(|i| format!("<g id='u{i}'><use href='#u{}' fill='url(#p{i})'/></g>", i + 1)).collect();
+        svg(&format!("<defs>{patterns}{uses}<rect id='u{n}' width='9' height='9' fill='context-fill'/></defs><use href='#u0'/>"))
+    };
+    assert!(import_with_report(&file(3, "context-fill")).is_ok());
+    assert!(import_with_report(&file(most / 12, "red")).is_ok());
+    let result = import_with_report(&file(most / 12, "context-fill"));
+    assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
+}
+
 const SVG_NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
 
 /// An image showing `svg`, from a base64 data URL of type `mime` (none when empty).
@@ -484,6 +504,28 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
     let (d, w) = import_with_report(&svg(&image_of("image/svg+xml", &chain))).unwrap();
     assert_eq!(rects(&d), 0);
     assert!(left_out(&w), "{w:?}");
+}
+
+/// Two markers that draw each other nest in one another once. In an SVG image they count with what
+/// is around the image.
+#[test]
+fn a_circle_of_markers_in_an_svg_image_shares_the_depth_cap() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let nest = |n: usize, inner: &str| format!("{}{inner}{}", "<g>".repeat(n), "</g>".repeat(n));
+    let line = |marker: &str| format!("<path d='M0 0h2v2' stroke='red' marker-start='url(#{marker})'/>");
+    // Marker `a` draws a line with marker `next[0]`, and marker `b` one with `next[1]`.
+    let image = |next: [&str; 2]| {
+        let marker = |id: &str, next: &str| format!("<marker id='{id}' markerWidth='4' markerHeight='4'>{}</marker>", nest(most / 4, &line(next)));
+        let art = format!("<defs>{}{}</defs>{}", marker("a", next[0]), marker("b", next[1]), line("a"));
+        image_of("image/svg+xml", &format!(r#"<svg {SVG_NS} width="20" height="10">{art}</svg>"#))
+    };
+    let left_out = |around: usize, next: [&str; 2]| {
+        let (_, w) = import_with_report(&svg(&nest(around, &image(next)))).unwrap();
+        w.iter().any(|w| w.contains("SVG images were left out"))
+    };
+    assert!(!left_out(0, ["b", "a"]), "the circle alone");
+    assert!(!left_out(most / 2, ["none", "none"]), "the markers without the circle");
+    assert!(left_out(most / 2, ["b", "a"]));
 }
 
 #[test]
