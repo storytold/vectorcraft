@@ -924,9 +924,12 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
         return;
     }
     typed.drawn_at(k);
-    let mut back = drawn.put_back(&mut doc.layers, k, own_size);
+    let mut left = ai::MAX_RESCALED_OBJECTS;
+    let mut layers = std::mem::take(&mut doc.layers);
+    let mut back = drawn.put_back(&mut layers, k, own_size, &mut left, &mut |n| reid_page_art(doc, n));
+    doc.layers = layers;
     if !own_size {
-        back |= drawn.put_back(doc.symbols.iter_mut().map(|s| &mut s.art), k, false);
+        back |= put_back_in_symbols(doc, drawn, k, &mut left);
     }
     if !back {
         return;
@@ -941,6 +944,15 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
         limited.retain(|n| !notes.contains(n));
         notes.append(&mut limited);
     }
+}
+
+/// The blends of `doc`'s symbols that would make another number of steps `k` times as large are their
+/// steps `drawn` again ([`ai::DrawnSteps::put_back`], laying out at most `left` objects). Is there one?
+pub(crate) fn put_back_in_symbols(doc: &mut Document, drawn: &ai::DrawnSteps, k: f64, left: &mut usize) -> bool {
+    let mut symbols = std::mem::take(&mut doc.symbols);
+    let back = drawn.put_back(symbols.iter_mut().map(|s| &mut s.art), k, false, left, &mut |n| reid_page_art(doc, n));
+    doc.symbols = symbols;
+    back
 }
 
 /// Make the blends of type of `doc` live where they come out as their drawn steps

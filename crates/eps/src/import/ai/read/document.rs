@@ -695,7 +695,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
         return None;
     }
     let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
-    let steps_back = scale.is_some_and(|k| r.drawn_steps.put_back(r.doc.symbols.iter_mut().map(|s| &mut s.art), k, false));
+    let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
+    let steps_back = scale.is_some_and(|k| crate::import::put_back_in_symbols(&mut r.doc, &r.drawn_steps, k, &mut left));
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
     ids.retain(|name, id| visible.graphic_style_by_id(*id).is_some_and(|style| style.name == *name));
@@ -1279,7 +1280,8 @@ impl<'a> Reader<'a> {
     /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too. The
     /// blends of the symbols that would then make another number of steps are their drawn steps again.
     fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
-        let back = self.drawn_steps.put_back(doc.symbols.iter_mut().map(|s| &mut s.art), k, false);
+        let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
+        let back = crate::import::put_back_in_symbols(doc, &self.drawn_steps, k, &mut left);
         if crate::import::scale_read_symbols(doc, k) || back {
             self.warn(crate::import::ai::blend::DRAWN);
         }

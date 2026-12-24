@@ -13355,6 +13355,11 @@ fn a_smooth_color_blend_comes_in_with_its_drawn_steps() {
     }
 }
 
+/// The drawn steps `steps` put back in `art`, `k` times as large, with no steps laid out.
+fn put_back<'a>(steps: &super::DrawnSteps, art: impl IntoIterator<Item = &'a mut Arc<Node>>, k: f64, own_size: bool) -> bool {
+    steps.put_back(art, k, own_size, &mut 0, &mut Node::clone)
+}
+
 /// On a large canvas (`%AI24_LargeCanvasScale: 10`), a record's distance is at the art's written
 /// scale: it is read ten times as large where the art is, and as written where the art is drawn ten
 /// times as large later. Smooth Color between squares 20 points apart makes 160 steps, and more at
@@ -13378,7 +13383,7 @@ fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
         assert_eq!(vectorcraft_doc::blend::blend_steps(children, spec), [3], "{at_full_size}");
     }
     let mut s = structure(&large(&spaced), false);
-    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 10.0, false), "as many steps at ten times the size");
+    assert!(!put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false), "as many steps at ten times the size");
     let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
     let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
     let drawn = |n: &Node, what: &str| {
@@ -13403,12 +13408,12 @@ fn a_blend_on_a_large_canvas_is_live_where_its_steps_stay_as_many() {
         masked.extras_mut().mask = Some(Box::new(mask));
         let what = format!("own size {own_size}, linked {linked}, compact {compact}");
         let mut masked = Arc::new(masked);
-        assert_eq!(s.drawn_steps.put_back([&mut masked], 10.0, own_size), back, "{what}");
+        assert_eq!(put_back(&s.drawn_steps, [&mut masked], 10.0, own_size), back, "{what}");
         let kept = matches!(masked.extras().mask.as_ref().expect("a mask").art.kind, NodeKind::Blend { .. });
         assert_eq!(kept, !back, "{what}");
     }
-    assert!(!s.drawn_steps.put_back(&mut s.doc.layers, 1.0, false), "at the size it was read at");
-    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0, false));
+    assert!(!put_back(&s.drawn_steps, &mut s.doc.layers, 1.0, false), "at the size it was read at");
+    assert!(put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false));
     let back = art(&s.doc).into_iter().next().expect("an object");
     drawn(&back, "put back");
     assert_eq!(back.id, blend.id);
@@ -13432,7 +13437,7 @@ fn drawn_steps_put_back_keep_their_links() {
     let mut s = read_ok(&format!("{gradient}{palette}{styles}{}{}", asset_record(&[("1", "Step", &[2])]), layer(&near)));
     let blend = art(&s.doc).into_iter().next().expect("an object");
     assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
-    assert!(s.drawn_steps.put_back(&mut s.doc.layers, 10.0, false));
+    assert!(put_back(&s.drawn_steps, &mut s.doc.layers, 10.0, false));
     let back = art(&s.doc).into_iter().next().expect("an object");
     let steps = back.children().expect("the drawn steps");
     let (first, last) = (steps.first().expect("the first step"), steps.last().expect("the last step"));
@@ -13484,7 +13489,7 @@ fn drawn_steps_put_back_are_held_to_the_depth_cap() {
     assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
     assert!(!s.doc.too_deep(None), "the live blend's key objects aren't nested");
     let mut unlimited = s.doc.clone();
-    assert!(s.drawn_steps.put_back(&mut unlimited.layers, 10.0, false));
+    assert!(put_back(&s.drawn_steps, &mut unlimited.layers, 10.0, false));
     assert!(unlimited.too_deep(None), "the steps are as the file nests them");
 
     // A document that already has the note for merged groups has it once.
@@ -13558,6 +13563,54 @@ fn a_blend_in_a_symbol_is_live_where_its_steps_stay_as_many() {
             let expected = if what != "as many steps" { vec![] } else { vec![if at_full_size { 250.0 } else { 25.0 }] };
             assert_eq!(distances, expected, "{what}, {at_full_size}");
         }
+    }
+}
+
+/// The symbols of data VectorCraft wrote are at their own size: a blend in one stays live when the page
+/// is ten times as large as the layers, with no note, where the blend of a symbol that is drawn larger
+/// too becomes its drawn steps.
+#[test]
+fn a_blend_in_a_symbol_at_its_own_size_stays_live_on_a_larger_page() {
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let data = stream(&(symbols(&symbol("Blend", &near, 5)) + &layer(&dot())));
+    for own_size in [true, false] {
+        let mut s = super::read(data.as_bytes(), false).unwrap_or_else(|e| panic!("{own_size}: {e}"));
+        assert_eq!(s.doc.symbols.len(), 1, "{own_size}: {:?}", s.warnings);
+        crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, own_size, &mut s.warnings);
+        assert_eq!(s.doc.symbols.len(), 1, "{own_size}: {:?}", s.warnings);
+        assert_eq!(blends_and_steps(&s.doc.symbols[0].art), if own_size { (1, 0) } else { (0, 1) }, "{own_size}: {:?}", s.warnings);
+        assert_eq!(s.warnings.iter().any(|w| w == super::blend::DRAWN), !own_size, "{own_size}: {:?}", s.warnings);
+    }
+}
+
+/// Drawn steps with a pattern, which a symbol's art can't have, aren't kept for a blend in a symbol
+/// (here it is in the first step's opacity mask): the symbol isn't kept where the blend becomes them at
+/// the scale the file declares, and at a scale it doesn't declare the blend is the steps it makes itself.
+#[test]
+fn the_steps_a_blend_in_a_symbol_becomes_hold_no_pattern() {
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
+    assert_eq!(near.matches(&red).count(), 1, "the first step");
+    let dotted = format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(-2.0, -2.0, 2.0, 2.0));
+    for (what, shown, declared, kept, drawn) in
+        [("a pattern", &dotted, 10, 0, false), ("a pattern", &dotted, 1, 1, false), ("a color", &dot(), 10, 1, true), ("a color", &dot(), 1, 1, true)]
+    {
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", commented(shown));
+        let defs = symbols(&symbol("Blend", &near.replacen(&red, &format!("{red}{mask}"), 1), 5));
+        let header = format!("%AI24_LargeCanvasScale: {declared}\n%%EndComments");
+        let data = stream(&format!("{DOTS}{defs}{}", layer(&dot()))).replacen("%%EndComments", &header, 1);
+        let mut s = super::read(data.as_bytes(), false).unwrap_or_else(|e| panic!("{what}, {declared}: {e}"));
+        assert_eq!(s.doc.symbols.len(), kept, "{what}, {declared}: {:?}", s.warnings);
+        if kept == 0 {
+            continue;
+        }
+        assert_eq!(blends_and_steps(&s.doc.symbols[0].art), (1, 0), "{what}, {declared}: {:?}", s.warnings);
+        assert_eq!(s.drawn_steps.at_scale(&s.doc.symbols[0].art, 10.0).is_some(), drawn, "{what}, {declared}");
+        crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, false, &mut s.warnings);
+        assert_eq!(crate::import::scale_read_symbols(&mut s.doc, 10.0), !drawn, "{what}, {declared}: the steps it makes itself");
+        assert_eq!(blends_and_steps(&s.doc.symbols[0].art), (0, 1), "{what}, {declared}: {:?}", s.warnings);
     }
 }
 
@@ -13719,6 +13772,74 @@ fn a_blend_whose_keys_become_their_steps_keeps_its_own_count() {
     let back = s.drawn_steps.at_scale(&outer, 10.0).expect("blends that are their steps again");
     assert_eq!(back.children().map(|c| c.len()), Some(3));
     assert_eq!(blends_and_steps(&back), (0, 3));
+}
+
+/// A blend of two blends that has no drawn steps to become is the steps it makes itself where the
+/// steps its keys become would change its count, both where the keys have drawn steps and where they
+/// are laid out too. Its keys are then where it had them on its spine. Without room for its steps it
+/// stays live, with live keys.
+#[test]
+fn a_blend_of_blends_without_drawn_steps_keeps_its_own_count() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let [one, other] =
+        [(red, blue), (blue, red)].map(|(from, to)| blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, from, to, 20.0, 160));
+    let mut s = read_ok(&layer(&format!("{one}{other}")));
+    let keys = art(&s.doc);
+    assert_eq!(keys.iter().map(|n| blends_and_steps(n)).collect::<Vec<_>>(), [(1, 0), (1, 0)], "{:?}", s.warnings);
+    // The second key at the end of a spine that turns, where Align to Path turns it a quarter round.
+    let mut apart = keys.clone();
+    Arc::make_mut(&mut apart[1]).transform(Affine::translate((100.0, 100.0)), false);
+    let corner = PathData::single(SubPath::polyline(&[Point::new(20.0, 50.0), Point::new(120.0, 50.0), Point::new(120.0, 150.0)], false));
+    let turning = BlendSpec { orientation: BlendOrientation::AlignToPath, spine: Some(corner), key_anchors: vec![0, 2], ..BlendSpec::default() };
+    for (what, keys, spec, drawn, turned) in [
+        ("drawn keys", &keys, BlendSpec::default(), true, false),
+        ("laid out keys", &keys, BlendSpec::default(), false, false),
+        ("turned keys", &apart, turning, false, true),
+    ] {
+        assert_eq!(spec.spacing, BlendSpacing::SmoothColor);
+        let laid = vectorcraft_doc::blend::blend_expand(keys, &spec);
+        let outer = Arc::new(Node::new(s.doc.alloc_id(), NodeKind::Blend { children: keys.clone(), spec: Box::new(spec) }));
+        assert!(super::same_steps_scaled(&outer.kind, 10.0), "{what}: with live keys the count stays");
+        let run = |mut left: usize| {
+            let mut n = outer.clone();
+            let back = match drawn {
+                true => s.drawn_steps.put_back([&mut n], 10.0, false, &mut left, &mut Node::clone),
+                false => super::keep_rescaled_steps(&mut n, 10.0, &mut left, &mut Node::clone),
+            };
+            (n, back)
+        };
+        let (n, back) = run(super::MAX_RESCALED_OBJECTS);
+        assert!(back && matches!(n.kind, NodeKind::Group { .. }), "{what}: {:?}", n.id);
+        let steps = n.children().expect("the steps");
+        assert_eq!(steps.len(), laid.len(), "{what}");
+        for (i, step) in steps.iter().enumerate() {
+            let mut left_live = false;
+            step.walk(&mut |n| left_live |= !super::same_steps_scaled(&n.kind, 10.0));
+            assert!(!left_live, "{what}, {i}: a blend that would make another number of steps");
+        }
+        let last = laid.len() - 1;
+        for (i, key) in [(0, &keys[0]), (last, &keys[1])] {
+            assert_eq!((steps[i].id, blends_and_steps(&steps[i])), (key.id, (0, 1)), "{what}, {i}");
+            let [end, live] = [&*steps[i], &laid[i]].map(|n| n.geometric_bounds().expect("a box"));
+            assert!((end.x0 - live.x0).abs() < 0.5 && (end.y1 - live.y1).abs() < 0.5, "{what}, {i}: {end:?} {live:?}");
+            assert_eq!(live.width() < live.height(), turned && i == last, "{what}, {i}: {live:?}");
+            if drawn {
+                assert_eq!(Some(&steps[i]), s.drawn_steps.at_scale(key, 10.0).as_ref(), "{what}, {i}: the steps the file draws");
+            }
+        }
+        // Room for the steps of the keys alone.
+        let mut room = 0;
+        for key in keys.iter().filter(|_| !drawn) {
+            let (mut key, mut left) = (key.clone(), super::MAX_RESCALED_OBJECTS);
+            assert!(super::keep_rescaled_steps(&mut key, 10.0, &mut left, &mut Node::clone), "{what}");
+            room += super::MAX_RESCALED_OBJECTS - left;
+        }
+        let (n, back) = run(room);
+        assert!(!back && n == outer, "{what}: no room");
+    }
 }
 
 /// The drawn steps kept for a blend in a symbol are checked with the symbols: an instance of the
