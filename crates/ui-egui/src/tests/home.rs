@@ -768,6 +768,17 @@ fn reopening_an_open_file_moves_it_to_the_top_of_open_recent() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// With two documents open from one file, asking for the file again stays on the one in front.
+#[test]
+fn reopening_a_file_open_twice_stays_on_the_copy_in_front() {
+    let (mut app, d, path) = saved_and_another("twice");
+    app.run("document.open", json!({"path": path})).unwrap();
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(2)));
+    assert_eq!(app.run("file.open", json!({"path": path})).unwrap()["activated"], true);
+    assert_eq!((app.session.documents().len(), app.session.active_index()), (3, Some(2)));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A document opened at once, by path or dropped with its bytes, goes on Open Recent with one note
 /// of its path, not one from the open and another from its caller.
 #[test]
