@@ -179,18 +179,25 @@ impl Art {
             return out;
         }
         let mut tmp = vec![0.0; out.len()];
+        // Each row goes on past the raster in its end pixels, as far as the passes read. The sums
+        // leave out the value of its first pixel, which keeps them short.
+        let past: usize = boxes.iter().sum();
         for (len, other) in [(self.w, self.h), (self.h, self.w)] {
-            // The share of each window that lies inside the raster.
-            let (mut inside, mut next) = (vec![1.0f32; len], vec![0.0f32; len]);
-            for r in boxes {
-                box_plane(&out, &mut tmp, len, r);
-                std::mem::swap(&mut out, &mut tmp);
-                box_plane(&inside, &mut next, len, r);
-                std::mem::swap(&mut inside, &mut next);
-            }
+            let wide = len + 2 * past;
+            let (mut line, mut next) = (vec![0.0f32; wide], vec![0.0f32; wide]);
             for row in out.chunks_exact_mut(len) {
-                for (v, i) in row.iter_mut().zip(&inside) {
-                    *v /= i.max(1e-6);
+                let (first, last) = (row[0], row[len - 1]);
+                line[..past].fill(0.0);
+                for (l, v) in line[past..].iter_mut().zip(row.iter()) {
+                    *l = v - first;
+                }
+                line[past + len..].fill(last - first);
+                for r in boxes {
+                    box_plane(&line, &mut next, wide, r);
+                    std::mem::swap(&mut line, &mut next);
+                }
+                for (v, l) in row.iter_mut().zip(&line[past..]) {
+                    *v = l + first;
                 }
             }
             transpose(&out, &mut tmp, len, other);
@@ -256,18 +263,6 @@ impl Art {
         });
     }
 
-    /// The colors on white paper painted back over `px`, whose coverage stays: a translucent pixel
-    /// takes the color that shows as they do over white.
-    fn paint_off_paper(mut self, px: &mut [[u8; 4]]) {
-        for color in &mut self.color {
-            for (v, p) in color.iter_mut().zip(px.iter()).filter(|(_, p)| (1..255).contains(&p[3])) {
-                let alpha = f32::from(p[3]);
-                *v = ((*v - (255.0 - alpha)) * 255.0 / alpha).clamp(0.0, 255.0);
-            }
-        }
-        self.paint(px);
-    }
-
     /// The colors painted back over `px`, whose coverage stays.
     fn paint(&self, px: &mut [[u8; 4]]) {
         let [r, g, b] = &self.color;
@@ -298,7 +293,10 @@ pub(super) fn colored_pencil(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     let press = (pressure.clamp(0.0, 15.0) / 9.0) as f32;
     let paper = (paper.clamp(0.0, 50.0) / 50.0 * 255.0) as f32;
     let tone = art.grey();
-    let band = 4.5 + 0.7 * width;
+    // A band narrower than a pixel is drawn a pixel wide and fainter.
+    let narrow = 4.5 + 0.7 * width;
+    let band = narrow.max(art.place.px);
+    let press = press * (narrow / band) as f32;
     let len = w * h;
     let mut drawn = [0, 1, 2].map(|_| vec![0.0f32; len]);
     let mut covered = vec![0.0f32; len];
@@ -483,7 +481,7 @@ pub(super) fn plastic_wrap(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         (0.25 + 0.95 * facing) / (1.0 + off * off).powi(2)
     });
     let folds = art.soft(&folds, 0.5 + 0.05 * smooth);
-    let around = art.soft(&tone, 34.0);
+    let around = art.soft(&tone, AMONG);
     let dim = if art.black_ink() { 0.0 } else { 0.14 * (3.0 * light).min(1.0) };
     let shine = art.map(|_, _, k| {
         // A bulge shines less among lighter colors, over near black and where it is very wide.
@@ -564,7 +562,13 @@ pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     if ![length, detail].iter().all(|v| v.is_finite()) || !surface.usable() {
         return;
     }
-    let Some(mut art) = Art::on_paper(px, w, h, space) else { return };
+    // The object's straight colors, translucent or not, with white paper where it covers nothing.
+    let Some(mut art) = Art::grown(px, w, h, space) else { return };
+    for color in &mut art.color {
+        for (v, _) in color.iter_mut().zip(px.iter()).filter(|(_, p)| p[3] == 0) {
+            *v = 255.0;
+        }
+    }
     let length = length.clamp(0.0, 40.0);
     let detail = detail.clamp(1.0, 20.0) as f32;
     let relief = surface.relief.clamp(0.0, 50.0) as f32;
@@ -605,7 +609,7 @@ pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
             shaded(v + shades[k] * rough[k].min(30.0) * relief / 20.0, 2.0 * (up - 0.5) * level)
         })
     });
-    art.paint_off_paper(px);
+    art.paint(px);
 }
 
 /// The colors `color` dragged `length` (document units) along [`DRAG`]: the mean of those behind
@@ -624,6 +628,14 @@ fn dragged(art: &Art, color: &[f32], length: f64) -> Plane {
         *m = 0.65 * *m + 0.35 * h;
     }
     mean
+}
+
+/// How widely (document units) Plastic Wrap averages the tones among which a bulge shines.
+const AMONG: f64 = 34.0;
+
+/// How far (document units) Plastic Wrap carries tones across an object.
+pub(super) fn plastic_wrap_carry() -> f64 {
+    3.0 * AMONG
 }
 
 /// The width (points) of the window whose median color Underpainting paints with.

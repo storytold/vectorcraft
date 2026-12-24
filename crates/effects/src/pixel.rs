@@ -706,8 +706,9 @@ impl PixelFx {
     }
 
     /// How far (document units) the effect carries the colors of content that covers `bounds`:
-    /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Rough Pastels,
-    /// Underpainting and the Sketch filters that smear or soften, within the object's shape.
+    /// past it ([`Self::outset`]) or, for the Brush Strokes filters, Colored Pencil, Neon Glow,
+    /// Plastic Wrap, Poster Edges, Rough Pastels, Underpainting and the Sketch filters that smear or
+    /// soften, within the object's shape.
     pub fn carries(&self, bounds: Rect) -> f64 {
         match *self {
             PixelFx::ChalkCharcoal { .. } => sketch::chalk_carry(),
@@ -721,10 +722,13 @@ impl PixelFx {
             PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
             PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
             PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
+            PixelFx::PlasticWrap { .. } => drawn::plastic_wrap_carry(),
             PixelFx::AccentedEdges { .. }
             | PixelFx::AngledStrokes { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::Crosshatch { .. }
+            | PixelFx::NeonGlow { .. }
+            | PixelFx::PosterEdges { .. }
             | PixelFx::RoughPastels { .. }
             | PixelFx::Spatter { .. }
             | PixelFx::SprayedStrokes { .. }

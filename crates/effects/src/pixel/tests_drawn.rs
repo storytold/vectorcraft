@@ -197,11 +197,47 @@ fn underpainting_keeps_the_color_of_a_thin_line_by_itself() {
     assert_eq!(run("artistic.underpainting", json!({}), &line, 40, 40), line);
 }
 
+/// Black pixels along an antialiased outline would show as a line over a colored ground.
+#[test]
+fn rough_pastels_keep_a_half_covered_outline_from_turning_black() {
+    let inside = |v: usize| (8..32).contains(&v);
+    let src = image(40, 40, |x, y| match (x, y) {
+        (32, y) if inside(y) => [50, 50, 50, 128],
+        (x, y) if inside(x) && inside(y) => grey(100),
+        _ => [0; 4],
+    });
+    let out = run("artistic.roughPastels", json!({"relief": 0}), &src, 40, 40);
+    for y in 14..26 {
+        assert!(at(&out, 40, 32, y)[0] > 8, "{y}: {:?}", at(&out, 40, 32, y));
+    }
+}
+
+/// The view leaves two pixels around an object, however far it is zoomed in.
+#[test]
+fn poster_edges_outline_is_as_dark_zoomed_in() {
+    let line = |side: usize, px: f64| {
+        let mut out = image(side, side, |x, y| if (2..side - 2).contains(&x) && (2..side - 2).contains(&y) { grey(100) } else { [0; 4] });
+        fx("artistic.posterEdges", json!({})).apply(&mut out, side, side, &PixelSpace { px, to_doc: Affine::scale(px), ..space(side, side) });
+        at(&out, side, 2 + (1.5 / px) as usize, side / 2)[0]
+    };
+    let (normal, zoomed) = (line(24, 1.0), line(164, 0.125));
+    assert!(normal < 30 && zoomed < 30, "{normal} and {zoomed}");
+}
+
+#[test]
+fn colored_pencil_lines_show_in_coarse_pixels() {
+    let (w, h) = (40, 20);
+    let mut out = halves(w, h, w / 2, grey(20), grey(250));
+    fx("artistic.coloredPencil", json!({})).apply(&mut out, w, h, &PixelSpace { px: 12.0, to_doc: Affine::scale(12.0), ..space(w, h) });
+    let (line, paper) = (at(&out, w, w / 2 - 1, h / 2)[0], at(&out, w, 2, h / 2)[0]);
+    assert!(paper == 128 && line < 100, "{line} on {paper}");
+}
+
 /// Flattening keeps a gradient's color this far from it, inside the object as well.
 #[test]
-fn brushes_carry_colors_within_the_object() {
+fn drawn_filters_carry_colors_within_the_object() {
     let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0);
-    for id in ["artistic.coloredPencil", "artistic.roughPastels", "artistic.underpainting"] {
+    for id in FILTERS {
         let f = fx(id, json!({}));
         assert!(f.outset(bounds) == 0.0 && f.carries(bounds) > 5.0, "{id}: {}", f.carries(bounds));
     }
