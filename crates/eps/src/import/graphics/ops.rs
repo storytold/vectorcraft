@@ -1,4 +1,4 @@
-use super::paint::{is_mesh, polygon, shading_extent};
+use super::paint::{EXTENT_ARRAYS, is_mesh, polygon, shading_extent};
 use super::state::{GState, Space};
 use super::{
     Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_DASHES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
@@ -271,6 +271,7 @@ impl Interp<'_> {
             MakePattern => {
                 let m = self.pop_matrix()?;
                 let d = self.pop_dict()?;
+                self.spend_entries(&d)?;
                 let mut copy = d.borrow().clone();
                 copy.insert(Key::name("VCMatrix"), matrix_obj(self.g.ctm * m));
                 self.push(Obj::dict(copy))?;
@@ -300,6 +301,7 @@ impl Interp<'_> {
                 self.pop()?;
             }
             SetUCacheParams => {
+                self.spend_bytes(self.stack.len())?;
                 let at = self.stack.iter().rposition(|o| matches!(o, Obj::Mark)).ok_or(PsError::Ps("unmatchedmark", String::new()))?;
                 self.stack.truncate(at);
             }
@@ -325,6 +327,7 @@ impl Interp<'_> {
             }
             FindEncoding => {
                 self.pop()?;
+                self.alloc(256 * std::mem::size_of::<Obj>())?;
                 self.push(Obj::array(vec![Obj::name(".notdef"); 256]))?;
             }
             CurrentFlat => self.push(Obj::Real(1.0))?,
@@ -547,6 +550,7 @@ impl Interp<'_> {
         if let Some(g) = self.gradient(&d, m)? {
             let area = self.clip_bounds()?;
             // Not extended, it paints only between its ends.
+            self.spend_numbers(&d, &EXTENT_ARRAYS)?;
             let extent = shading_extent(&d, m, area);
             let path = match &extent {
                 Some(pts) if pts.len() < 3 => return Ok(()),

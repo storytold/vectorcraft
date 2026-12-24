@@ -272,6 +272,7 @@ impl Interp<'_> {
     /// pattern space, one cell of `XStep` × `YStep` from the corner of its `BBox`; `m` maps pattern
     /// space onto the document.
     fn tiling(&mut self, d: &DictRef, under: Option<Paint>, m: Affine) -> Res<Paint> {
+        self.spend_numbers(d, &["BBox"])?;
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
         let bbox: Vec<f64> = get("BBox").and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
         let [x0, y0, x1, y1] = bbox[..] else { return ps_err("rangecheck", "BBox") };
@@ -462,12 +463,10 @@ impl Interp<'_> {
             return Ok(None);
         }
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
+        self.spend_numbers(sh, &["Coords", "Domain"])?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
-        // Its arrays are read whole too (`Extend` by [`shading_extent`]).
-        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
-        self.spend_bytes(["Coords", "Domain", "Extend"].iter().map(read).sum())?;
         let coords = nums(get("Coords"));
         let domain = nums(get("Domain"));
         let (d0, d1) = (domain.first().copied().unwrap_or(0.0), domain.get(1).copied().unwrap_or(1.0));
@@ -632,9 +631,15 @@ impl Interp<'_> {
             _ => return ps_err("typecheck", "Function"),
         };
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
-        // Each evaluation reads the function's arrays, whatever their length.
-        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
-        self.spend_bytes(["Domain", "Range", "Size", "Encode", "Decode", "C0", "C1", "Bounds"].iter().map(read).sum())?;
+        let kind = get("FunctionType").and_then(|o| o.as_num());
+        // Each evaluation reads the arrays of the function's type, whatever their length.
+        let read: &[&str] = match kind {
+            Some(0.0) => &["Domain", "Range", "Size", "Encode", "Decode"],
+            Some(2.0) => &["Domain", "C0", "C1"],
+            Some(3.0) => &["Domain", "Bounds", "Encode"],
+            _ => &["Domain", "Range"],
+        };
+        self.spend_numbers(&d, read)?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
@@ -644,7 +649,7 @@ impl Interp<'_> {
             [a, b, ..] => clamp_between(t, *a, *b),
             _ => t,
         };
-        match get("FunctionType").and_then(|o| o.as_num()) {
+        match kind {
             Some(0.0) => self.sampled(&d, x),
             Some(2.0) => {
                 let c0 = nums(get("C0"));
@@ -703,6 +708,9 @@ fn is_gradient(sh: &DictRef) -> bool {
 const RING_TOLERANCE: f64 = 0.01;
 /// Most sides of that polygon.
 const MAX_RING: usize = 1024;
+
+/// The arrays of a shading that [`shading_extent`] reads whole.
+pub(super) const EXTENT_ARRAYS: [&str; 2] = ["Extend", "Coords"];
 
 /// The part of `area` (in the document) that axial or radial shading `sh`, mapped into the
 /// document by `m`, paints, as a convex polygon; `None` when it paints all of it. Without
@@ -888,7 +896,9 @@ fn linear_points(f: &Obj, depth: u32, visits: &mut usize) -> Option<Vec<f64>> {
             if !fs.iter().all(|g| linear_points(g, depth + 1, visits).is_some_and(|p| p.is_empty())) {
                 return None;
             }
-            d.get(&Key::name("Bounds"))?.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())
+            // The caller samples a function of more bounds than the cap: they aren't read.
+            let bounds = d.get(&Key::name("Bounds"))?.items().filter(|b| b.len() <= MAX_STITCH_STOPS)?;
+            Some(bounds.borrow().iter().filter_map(Obj::as_num).collect())
         }
         _ => None,
     }

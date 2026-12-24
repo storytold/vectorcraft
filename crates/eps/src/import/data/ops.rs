@@ -137,10 +137,10 @@ impl Interp<'_> {
             }
             File => {
                 self.pop()?;
-                let name = self.pop()?.text().unwrap_or_else(|| Rc::from(""));
+                let name = self.pop()?;
                 // The standard files take what programs print (and give nothing); there is no
                 // file system to open others in.
-                if !matches!(&*name, "%stdout" | "%stderr" | "%stdin" | "%lineedit" | "%statementedit") {
+                if !["%stdout", "%stderr", "%stdin", "%lineedit", "%statementedit"].iter().any(|f| name.is(f)) {
                     return ps_err("invalidfileaccess", "file");
                 }
                 self.alloc(std::mem::size_of::<Stream>())?;
@@ -223,13 +223,15 @@ impl Interp<'_> {
                     let bytes = s.borrow();
                     let mut lex = Lexer::new(&bytes);
                     // The whitespace after the token is read with it.
-                    lex.next()?.map(|o| {
+                    lex.next().map(|o| {
                         let immediate = lex.immediate;
                         let rest = lex.data().len();
-                        (o, immediate, bytes.len() - rest, rest)
+                        o.map(|o| (o, immediate, bytes.len() - rest, rest))
                     })
                 };
-                let Some((o, immediate, used, rest)) = read else { return self.push(Obj::Bool(false)) };
+                // The bytes gone through: up to the end when there is no token, or a broken one.
+                self.spend_bytes(if let Ok(Some((_, _, used, _))) = &read { *used } else { s.len() })?;
+                let Some((o, immediate, used, rest)) = read? else { return self.push(Obj::Bool(false)) };
                 let o = self.scanned(o, immediate)?;
                 self.push_interval(Obj::Str(s), used, rest)?;
                 self.push(o)?;
@@ -253,17 +255,29 @@ impl Interp<'_> {
     /// after it, and whether it has `//name`s in it.
     pub(in super::super) fn next_in(&mut self, f: &Rc<RefCell<Stream>>) -> Res<(Option<Obj>, bool)> {
         self.materialize(f)?;
-        Ok(match &mut *f.borrow_mut() {
-            Stream::Current => (self.lex.next()?, self.lex.immediate),
+        let (o, immediate, scanned) = match &mut *f.borrow_mut() {
+            Stream::Current => {
+                let left = self.lex.rest().len();
+                let o = self.lex.next();
+                let scanned = if o.is_ok() { left.saturating_sub(self.lex.rest().len()) } else { left };
+                (o, self.lex.immediate, scanned)
+            }
             Stream::Buf { data, pos, .. } => {
                 let rest = data.get(*pos..).unwrap_or_default();
                 let mut lex = Lexer::new(rest);
-                let o = lex.next()?;
-                *pos += rest.len() - lex.data().len();
-                (o, lex.immediate)
+                let o = lex.next();
+                // A broken token leaves the file where it was, after a scan of up to all the rest.
+                let mut scanned = rest.len();
+                if o.is_ok() {
+                    scanned -= lex.data().len();
+                    *pos += scanned;
+                }
+                (o, lex.immediate, scanned)
             }
-            Stream::Pending { .. } => (None, false),
-        })
+            Stream::Pending { .. } => return Ok((None, false)),
+        };
+        self.spend_bytes(scanned)?;
+        Ok((o?, immediate))
     }
 
     /// Up to `n` bytes of file `f`.
@@ -273,6 +287,7 @@ impl Interp<'_> {
             Stream::Current => {
                 let rest = self.lex.data();
                 let k = n.min(rest.len());
+                self.spend_bytes(k)?;
                 let v = rest.get(..k).unwrap_or_default().to_vec();
                 self.lex.advance(k);
                 v
@@ -280,6 +295,7 @@ impl Interp<'_> {
             Stream::Buf { data, pos, .. } => {
                 let start = (*pos).min(data.len());
                 let end = start.saturating_add(n).min(data.len());
+                self.spend_bytes(end - start)?;
                 *pos = end;
                 data.get(start..end).unwrap_or_default().to_vec()
             }
@@ -288,23 +304,26 @@ impl Interp<'_> {
     }
 
     /// Run `scan` over the bytes left in file `f`, in one slice, and consume as many of them as
-    /// it says it used. A file still pending after `materialize` has no bytes left.
+    /// it says it used, which count against the operation budget. A file still pending after
+    /// `materialize` has no bytes left.
     fn scan<T>(&mut self, f: &Rc<RefCell<Stream>>, scan: impl FnOnce(&[u8]) -> (T, usize)) -> Res<T> {
         self.materialize(f)?;
-        Ok(match &mut *f.borrow_mut() {
+        let (found, used) = match &mut *f.borrow_mut() {
             Stream::Current => {
                 let (found, used) = scan(self.lex.data());
                 self.lex.advance(used);
-                found
+                (found, used)
             }
             Stream::Buf { data, pos, .. } => {
                 let start = (*pos).min(data.len());
                 let (found, used) = scan(data.get(start..).unwrap_or_default());
                 *pos = start.saturating_add(used).min(data.len());
-                found
+                (found, used)
             }
-            Stream::Pending { .. } => scan(&[]).0,
-        })
+            Stream::Pending { .. } => scan(&[]),
+        };
+        self.spend_bytes(used)?;
+        Ok(found)
     }
 
     /// `readline` from `f` into a string of `n` bytes: the line, and whether it ended at a line
@@ -359,13 +378,14 @@ impl Interp<'_> {
     pub(in super::super) fn skip_hex_end(&mut self, f: &Rc<RefCell<Stream>>) -> Res {
         self.materialize(f)?;
         let blank = |b: &u8| b.is_ascii_whitespace() || *b == 0;
-        match &mut *f.borrow_mut() {
+        let blanks = match &mut *f.borrow_mut() {
             Stream::Current => {
                 let rest = self.lex.data();
                 let n = rest.iter().take_while(|b| blank(b)).count();
                 if rest.get(n) == Some(&b'>') {
                     self.lex.advance(n + 1);
                 }
+                n
             }
             Stream::Buf { data, pos, .. } => {
                 let rest = data.get(*pos..).unwrap_or_default();
@@ -373,10 +393,11 @@ impl Interp<'_> {
                 if rest.get(n) == Some(&b'>') {
                     *pos += n + 1;
                 }
+                n
             }
-            Stream::Pending { .. } => {}
-        }
-        Ok(())
+            Stream::Pending { .. } => 0,
+        };
+        self.spend_bytes(blanks)
     }
 
     /// Read bytes `got` into string `s` and push the part of `s` they fill.
@@ -412,9 +433,16 @@ impl Interp<'_> {
     /// `filter`: a file that decodes its source. Over the program's own data it decodes when
     /// first read (the data follows the operator that reads it); over other data, at once.
     fn filter(&mut self) -> Res {
-        let name = self.pop()?.text().ok_or(PsError::Ps("typecheck", "filter".into()))?;
+        // The filter keeps its name and its delimiter: both are counted before they are copied.
+        let name = self.pop()?;
+        self.alloc(name.text_len())?;
+        self.spend_bytes(name.text_len())?;
+        let name = name.text().ok_or(PsError::Ps("typecheck", "filter".into()))?;
         let sub = if &*name == "SubFileDecode" {
-            let eod = self.pop_str()?.to_vec();
+            let eod = self.pop_str()?;
+            self.alloc(eod.len())?;
+            self.spend_bytes(eod.len())?;
+            let eod = eod.to_vec();
             // The count bounds what the filter reads, not what it allocates: a stream of several
             // megabytes read through `currentfile N () /SubFileDecode filter` gives its length.
             let count = usize::try_from(self.pop_int()?).map_err(|_| PsError::Ps("rangecheck", "a count".into()))?;
@@ -509,7 +537,11 @@ impl Interp<'_> {
     pub(in super::super) fn peek_all(&mut self, f: &Rc<RefCell<Stream>>) -> Res<Vec<u8>> {
         self.materialize(f)?;
         Ok(match &*f.borrow() {
-            Stream::Buf { data, pos, .. } => data.get(*pos..).unwrap_or_default().to_vec(),
+            Stream::Buf { data, pos, .. } => {
+                let left = data.get(*pos..).unwrap_or_default();
+                self.spend_bytes(left.len())?;
+                left.to_vec()
+            }
             _ => vec![],
         })
     }
@@ -838,10 +870,11 @@ impl Interp<'_> {
                     }
                     Source::Proc(p) => {
                         self.call(p.clone())?;
-                        let s = self.pop_str()?.to_vec();
+                        let s = self.pop_str()?;
                         self.alloc(s.len())?;
+                        self.spend_bytes(s.len())?;
                         copied = s.len();
-                        s
+                        s.to_vec()
                     }
                 };
                 *e = chunk.is_empty();
@@ -863,9 +896,12 @@ impl Interp<'_> {
         let src = self.pop()?;
         let mut font = None;
         if let Some(Obj::Dict(d)) = self.stack.last().cloned() {
-            let name = d.borrow().get(&Key::name("FontName")).cloned();
-            if let Some(k) = name.and_then(|n| n.key()) {
+            let name = d.borrow().get(&Key::name("FontName")).cloned().unwrap_or(Obj::Null);
+            if let Some(k) = self.key_of(&name)? {
                 self.pop()?;
+                if !self.fonts.borrow().contains_key(&k) {
+                    self.keep_key(&name, &k)?;
+                }
                 self.fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
                 font = Some(d);
             }
@@ -882,25 +918,31 @@ impl Interp<'_> {
         // Copied only when the font can still be kept (it is dropped otherwise).
         let room = font.is_some() && self.type1_room();
         let keep = |part: &[u8]| (room && part.len() <= super::super::type1::MAX_PROGRAM).then(|| part.to_vec());
-        let (encrypted, scanned) = match &mut *f.borrow_mut() {
+        // The part of `rest` before `cleartomark`, and how much of `rest` the search for it read.
+        let split = |rest: &[u8]| match find(rest, b"cleartomark") {
+            Some(at) => (Some(keep(rest.get(..at).unwrap_or_default())), at),
+            None => (None, rest.len()),
+        };
+        let (part, scanned) = match &mut *f.borrow_mut() {
             Stream::Buf { data, pos, .. } => {
-                let rest = data.get(*pos..).unwrap_or_default();
-                let at = find(rest, b"cleartomark").ok_or_else(missing)?;
-                let part = keep(rest.get(..at).unwrap_or_default());
-                *pos += at;
-                (part, at)
+                let (part, scanned) = split(data.get(*pos..).unwrap_or_default());
+                if part.is_some() {
+                    *pos += scanned;
+                }
+                (part, scanned)
             }
             _ => {
-                let rest = self.lex.data();
-                let at = find(rest, b"cleartomark").ok_or_else(missing)?;
-                let part = keep(rest.get(..at).unwrap_or_default());
-                self.lex.advance(at);
-                (part, at)
+                let (part, scanned) = split(self.lex.data());
+                if part.is_some() {
+                    self.lex.advance(scanned);
+                }
+                (part, scanned)
             }
         };
-        // The search for `cleartomark` read the part: charged by its length (as `search` is), so `eexec` on a
-        // large reusable file in a loop runs out of the budget.
+        // Charged by its length (as `search` is), found or not, so `eexec` on a large reusable
+        // file in a loop runs out of the budget.
         self.spend((scanned / 64) as u64)?;
+        let encrypted = part.ok_or_else(missing)?;
         if let (Some(d), Some(part)) = (font, encrypted) {
             self.attach_type1(&d, &part)?;
         }
@@ -1061,6 +1103,7 @@ impl Interp<'_> {
         if kind != 1.0 && kind != 4.0 {
             return ps_err("rangecheck", "ImageType");
         }
+        self.spend_numbers(d, if kind == 4.0 { &["Decode", "MaskColor"] } else { &["Decode"] })?;
         let size = |k: &str| num(k).filter(|v| *v >= 1.0 && *v <= 65_535.0).map(|v| v as usize).ok_or(PsError::Ps("rangecheck", k.to_string()));
         let (w, h) = (size("Width")?, size("Height")?);
         let bpc = if mask { 1 } else { num("BitsPerComponent").unwrap_or(8.0) as u8 };
@@ -1073,8 +1116,14 @@ impl Interp<'_> {
             (None, _) => vec![],
             // An image has a data source for each of its components, so many more is no image: refused before any copy.
             (Some(Obj::Array { items, exec: false }), true) if items.len() > MAX_SOURCES => return ps_err("rangecheck", "DataSource"),
-            (Some(Obj::Array { items, exec: false }), true) => items.borrow().iter().map(source).collect::<Res<Vec<_>>>()?,
-            (Some(src), _) => vec![source(&src)?],
+            (Some(Obj::Array { items, exec: false }), true) => {
+                self.spend_bytes(items.borrow().iter().map(Obj::text_len).sum())?;
+                items.borrow().iter().map(source).collect::<Res<Vec<_>>>()?
+            }
+            (Some(src), _) => {
+                self.spend_bytes(src.text_len())?;
+                vec![source(&src)?]
+            }
         };
         let mask_color: Option<Vec<u32>> = (kind == 4.0)
             .then(|| {
@@ -1105,6 +1154,7 @@ impl Interp<'_> {
         let mut sources = vec![];
         for _ in 0..if multi { n } else { 1 } {
             let o = self.pop()?;
+            self.spend_bytes(o.text_len())?;
             sources.push(source(&o)?);
         }
         sources.reverse();

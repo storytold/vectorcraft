@@ -1914,11 +1914,21 @@ fn big_operators_in_a_loop_run_out_of_the_budget() {
     for body in [
         format!("{strings} {{ a 0 b putinterval }} loop"),
         format!("{strings} {{ b a copy pop }} loop"),
+        format!("{strings} {{ a b eq pop }} loop"),
         "99990 { 0 } repeat { 99990 1 roll } loop".to_string(),
         "mark 99990 { 0 } repeat { counttomark pop } loop".to_string(),
     ] {
         runs_out_of_budget(&body);
     }
+}
+
+/// A dictionary keeps a copy of a string it is given as a key, and the copies count against the
+/// memory budget as the strings do: 300 keys of 4 MiB are over it.
+#[test]
+fn long_string_keys_count_against_the_memory_budget() {
+    let r = read_soon("0 0 10 10 rectfill /s 4194304 string def 300 { 1 dict s 0 put } repeat");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
 }
 
 /// #3568: an image dictionary with more data sources than colour components is a `rangecheck`.

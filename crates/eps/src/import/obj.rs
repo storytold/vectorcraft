@@ -442,7 +442,40 @@ impl Obj {
         }
     }
 
-    /// The key this is in a dictionary.
+    /// How many bytes the text of a name or a string has (0 for any other object): what
+    /// [`Self::text`] and [`Self::key`] read, and copy from a string.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Name(n) | Self::Exec(n) => n.len(),
+            Self::Str(s) | Self::ExecStr(s) => s.len(),
+            _ => 0,
+        }
+    }
+
+    /// Is `name` this object's [`Self::text`]? A string is read in place up to the first difference,
+    /// and one longer than `name` not at all: its text is at least as long as it is.
+    pub fn is(&self, name: &str) -> bool {
+        match self {
+            Self::Name(n) | Self::Exec(n) => **n == *name,
+            Self::Str(s) | Self::ExecStr(s) if s.len() <= name.len() => {
+                let mut rest = Some(name);
+                for chunk in s.borrow().utf8_chunks() {
+                    rest = rest.and_then(|r| r.strip_prefix(chunk.valid()));
+                    if !chunk.invalid().is_empty() {
+                        rest = rest.and_then(|r| r.strip_prefix(char::REPLACEMENT_CHARACTER));
+                    }
+                    if rest.is_none() {
+                        break;
+                    }
+                }
+                rest == Some("")
+            }
+            _ => false,
+        }
+    }
+
+    /// The key this is in a dictionary. Not counted against the budgets: the operators take it from
+    /// `Interp::key_of`, and count a key that is kept with `Interp::keep_key`.
     pub fn key(&self) -> Option<Key> {
         match self {
             Self::Int(i) => Some(Key::Int(*i)),
