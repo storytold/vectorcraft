@@ -1132,6 +1132,8 @@ pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: Hi
     if opt.outline {
         return false;
     }
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let (Some(nodes), Some(shown)) = (lineage(doc, id), drawn_object(doc, id)) else { return false };
     let symbols = doc.kept_symbol_boxes();
     let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
@@ -1233,6 +1235,8 @@ pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip
 /// ([`click_reaches_clipped`]).
 pub fn selected_hidden_at(doc: &Document, p: Point, opt: HitOptions, selected: &[NodeId]) -> Option<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
     let symbols = doc.kept_symbol_boxes().keeping(&locks.symbols);
@@ -1310,6 +1314,8 @@ thread_local! {
 /// first: what clicks there select, one below the other (Cmd/Ctrl-click selects behind).
 pub fn objects_at(doc: &Document, p: Point, opt: HitOptions, scope: Option<NodeId>) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let opt = HitOptions { scope: scope.or(opt.scope), ..opt };
     // Normally one hit test per *object* suffices: layers and sublayers aren't selectable,
     // while a group (including a clipping group) is selected as one object. Repeatedly
@@ -1446,6 +1452,8 @@ pub const MAX_LEAVES_AT: usize = 256;
 /// inside the isolated group or object.
 pub fn leaves_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<Hit> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     // A clipping mask, or a group drawn with its own geometry effects, hits by rules the single
     // traversal leaves to the hit test: the repeated hit test finds the rest, after the hits found
     // above them, which the art walked for them already counted against.
@@ -1613,6 +1621,8 @@ pub const MAX_LOCKED_AT: usize = 20;
 /// (`opt.scope`) only what is inside the isolated group or object.
 pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let symbols = doc.kept_symbol_boxes();
     let mut out = Vec::new();
     if let Some(scope) = opt.scope
@@ -1973,6 +1983,8 @@ fn hit_test_skipping_with_unfilled_interior_origin(
     skip: &dyn Fn(NodeId) -> bool,
     editable_only: bool,
 ) -> (Option<Hit>, bool) {
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let (painted, passed_interior) = hit_test_walk_noting_interiors(doc, p, opt, skip, editable_only);
     if !passed_interior {
         return (painted, false);
@@ -2001,6 +2013,8 @@ fn hit_test_walk_noting_interiors(
 /// One walk of [`hit_test_skipping`], with `opt` as given.
 fn hit_test_walk(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Hit> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let finish = |mut h: Hit| {
         h.contents_of = h.ancestry.iter().rev().copied().find(|a| doc.node(*a).is_some_and(edits_contents));
         h.layers = h.ancestry.iter().take_while(|a| doc.node(**a).is_some_and(Node::is_layer)).count();
@@ -3969,6 +3983,8 @@ fn moved(n: &Node, xf: craft_geom::Affine) -> Node {
 /// symbol instance or no editable object of its art is under `p`.
 pub fn symbol_part_at(doc: &Document, inst: &Node, p: Point, opt: HitOptions) -> Option<Vec<u32>> {
     let walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let outline = opt.outline || below_preview_off(doc, inst, opt.scope);
     let art = InstanceArt::drawn(doc, inst, outline)?;
     let symbols = doc.kept_symbol_boxes();
@@ -5418,6 +5434,8 @@ fn previews_off(n: &Node) -> bool {
 
 fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: bool, rules: Rules, outline: bool) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
     let mut out = Vec::new();
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
