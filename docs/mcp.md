@@ -16554,7 +16554,9 @@ window of its own. Clicks between the bars go to what is behind them, and with n
 view instead of Home. The bars and docked panels are hidden while another app is active; the document windows stay.
 `on: true` makes one window of it again, and the documents that floated for it go back under their tabs. Without `on`
 it toggles. A full screen mode shows the window until the mode ends; each document is then in its own window again, at the
-zoom it had there. While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAllWindows` fail.
+zoom it had there. The macOS Window › Zoom fills the room between the bars with a document window, a document window
+let go of under the bars comes out from under them, and Window › Minimize takes the current document's window.
+While the frame is off, `window.arrange.tile` and `window.arrange.consolidateAllWindows` fail.
 `window.applicationBar {on}` (Window › Application Bar) shows or hides the bar at the top while the frame is off, and
 fails while it is on. Each returns whether its item is on, and both are saved with the preferences. On other platforms,
 and when the app draws its window with OpenGL, both fail and the Window menu does not list them.

@@ -1017,6 +1017,32 @@ fn a_document_window_stays_put_while_the_application_frame_goes_and_comes_back()
     assert_eq!(pass(&mut app, framed, false), place, "the frame is back");
 }
 
+/// A minimized main window reports no place. The document windows, which are placed from it, count from its last one.
+#[test]
+fn a_main_window_without_a_place_leaves_the_document_windows_where_they_are() {
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(1);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+    let at = vec2(0.0, 39.0);
+    let mut origin = |inner_rect: Option<egui::Rect>| {
+        let root = egui::ViewportInfo { inner_rect, ..main_window(screen) };
+        let raw =
+            egui::RawInput { screen_rect: Some(screen), viewports: std::iter::once((egui::ViewportId::ROOT, root)).collect(), ..Default::default() };
+        let mut found = egui::Vec2::ZERO;
+        let mut out = ctx.run_ui(raw, |ui| found = last_desktop_origin(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        (found, WindowHost::of(&ctx).viewports_available())
+    };
+    let (shown, os_windows) = origin(Some(screen.translate(at)));
+    if !os_windows {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    assert_eq!(shown, at);
+    assert_eq!(origin(None).0, at, "minimized");
+}
+
 /// Where the last frame drew the title of `title`'s tab in the tab strip.
 fn tab_at(shapes: &[Shape], title: &str) -> Pos2 {
     shapes

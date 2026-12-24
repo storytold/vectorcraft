@@ -42,7 +42,7 @@ pub(crate) const CASCADE_STEP: f32 = 30.0;
 /// clear of the tab strip.
 const CASCADE_MARGIN: f32 = 24.0;
 /// The smallest size of a document window, in points.
-const MIN_SIZE: egui::Vec2 = egui::vec2(240.0, 180.0);
+pub(crate) const MIN_SIZE: egui::Vec2 = egui::vec2(240.0, 180.0);
 
 /// A document's view in a floating window.
 #[derive(Clone, Debug)]
@@ -68,11 +68,13 @@ pub struct DocWindow {
     os: bool,
     /// A display that shows its OS window has been read since it opened.
     was_read: bool,
+    /// The title the last frame gave its OS window; empty while it has none.
+    pub(crate) title: String,
 }
 
 impl DocWindow {
     fn new((uid, view): (u64, u32), place: egui::Rect) -> Self {
-        Self { uid, view, place, number: 0, generation: 0, focused: false, ppi: None, os: false, was_read: false }
+        Self { uid, view, place, number: 0, generation: 0, focused: false, ppi: None, os: false, was_read: false, title: String::new() }
     }
 }
 
@@ -369,6 +371,23 @@ fn desktop_origin(ctx: &egui::Context) -> Option<egui::Vec2> {
     WindowHost::of(ctx).viewports_available().then(|| at.to_vec2())
 }
 
+/// [`desktop_origin`], or where it was last while the OS does not say: a minimized main window leaves the
+/// document windows where they are.
+fn last_desktop_origin(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::Vec2 {
+    let zoom = ctx.zoom_factor();
+    if let Some(at) = desktop_origin(ctx) {
+        app.canvas.windows.main_at = Some(at * zoom);
+        return at;
+    }
+    let known = app.canvas.windows.main_at.filter(|_| WindowHost::of(ctx).viewports_available());
+    known.map_or(egui::Vec2::ZERO, |at| at / zoom)
+}
+
+/// The current window's key, whether it floats or not.
+pub(crate) fn current_key(app: &VectorcraftApp) -> Option<(u64, u32)> {
+    key(app, current(app)?)
+}
+
 /// The floating windows among `keys` ([`views::key`]) back under the tab strip, each fitted there.
 pub(crate) fn dock_keys(app: &mut VectorcraftApp, keys: &[(u64, u32)]) {
     for w in keys.iter().filter_map(|key| find(app, *key)).collect::<Vec<_>>() {
@@ -423,11 +442,6 @@ pub(crate) fn unshelve(app: &mut VectorcraftApp, shelved: Vec<Shelved>) -> Vec<(
     back
 }
 
-/// Whether a floating document's OS window has the keyboard.
-pub(crate) fn has_keyboard(app: &VectorcraftApp) -> bool {
-    app.ui.floating.iter().any(|w| w.focused)
-}
-
 /// `window.arrange.cascade`: every window floating, stacked from the document area's upper left to
 /// its lower right (upper right to lower left in a right-to-left interface) in tab order, each
 /// fitted to its window, the current window in front. Returns `{floating}`.
@@ -462,7 +476,7 @@ pub(crate) fn dock_all(app: &mut VectorcraftApp) {
 /// Gives the main window the keyboard when a floating document's OS window has it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
-    if WindowHost::of(ctx).viewports_available() && has_keyboard(app) {
+    if WindowHost::of(ctx).viewports_available() && app.ui.floating.iter().any(|w| w.focused) {
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 }
@@ -530,7 +544,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.canvas.windows.current = current;
     }
     // An OS window's place is in desktop points: the main window's own origin shifts it.
-    let origin = desktop_origin(&ctx).unwrap_or_default();
+    let origin = last_desktop_origin(app, &ctx);
     let mut close = None;
     let mut activate = None;
     let mut tab_command: Option<crate::chrome::TabCommand> = None;
@@ -542,7 +556,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let mut pressed = false;
         let mut tab_close = None;
         let mut found = (None, None, false);
-        let window = DocumentWindow::new(title).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
+        let window = DocumentWindow::new(title.clone()).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
         let window = if raise == Some((w.uid, w.view)) { window.raise() } else { window };
         let out = window.show(ui, |ui, _| {
             // In an OS window of its own, a Copy or Cut that the window's labels copy nothing for runs on the art.
@@ -602,6 +616,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         take_window_ppi(app, &ctx, ((w.uid, w.view), os_windows), win, found);
         if let Some(x) = app.ui.floating.iter_mut().find(|x| x.uid == w.uid && x.view == w.view) {
             x.focused = out.focused;
+            x.title = if os_windows { title } else { String::new() };
             // A move or resize of the fallback layer is where the window opens from now on.
             if let Some(placed) = out.placed {
                 x.place = placed.translate(-origin);

@@ -207,8 +207,134 @@ fn a_dialog_over_the_open_middle_takes_the_pointer_until_it_closes() {
     window.run("file.newDialog", json!({})).unwrap();
     window.settle();
     let middle = window.app.pointer_area().hole.expect("the middle is open").center();
-    assert!(window.app.frame_gives_way());
     assert!(window.app.pointer_area().takes(middle));
+    assert!(!window.app.frame_gives_way(), "the main window draws it, in front of the documents");
+}
+
+/// The save question is drawn in the main window, which stays in front of every document for it.
+#[test]
+fn the_save_question_keeps_the_bars_in_front_of_the_documents() {
+    let mut window = Window::new(2);
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.settle();
+    window.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 50, "height": 40 })).unwrap();
+    window.run("file.close", json!({})).unwrap();
+    window.settle();
+    assert!(window.app.modal_pending(), "it asks to save");
+    assert!(!window.app.frame_gives_way());
+}
+
+/// The bars go behind a dialog that has a window of its own, and come back when it closes.
+#[test]
+fn the_bars_give_way_to_a_dialog_in_a_window_of_its_own() {
+    let mut window = Window::new(1);
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.settle();
+    assert!(!window.app.frame_gives_way());
+    window.run("edit.preferences", json!({})).unwrap();
+    window.settle();
+    assert!(window.app.frame_gives_way(), "Preferences");
+    window.app.prefs = None;
+    window.settle();
+    assert!(!window.app.frame_gives_way());
+    window.run("edit.keyboardShortcuts", json!({})).unwrap();
+    assert!(window.app.frame_gives_way(), "Keyboard Shortcuts, until the main window has drawn it");
+    window.settle();
+    assert!(window.app.shortcuts_dialog.is_some() && !window.app.frame_gives_way());
+}
+
+/// A document window let go of under the bars comes out from under them, at the size it has.
+#[test]
+fn a_document_window_keeps_its_title_bar_between_the_bars() {
+    let middle = Rect::from_min_max(pos2(50.0, 40.0), pos2(1000.0, 700.0));
+    let size = vec2(500.0, 400.0);
+    let settled = |at: Pos2, size: Vec2| DocumentPlace::default().follow(Rect::from_min_size(at, size), false, middle, 1.0);
+    let clear = Rect::from_min_size(pos2(200.0, 100.0), size);
+    assert_eq!(settled(clear.min, size), clear, "a window that is clear stays");
+
+    let dragged = settled(pos2(200.0, 5.0), size);
+    assert_eq!((dragged.min, dragged.size()), (pos2(200.0, middle.top()), size), "it stops below the application bar");
+    for at in [pos2(-470.0, 100.0), pos2(990.0, 100.0), pos2(200.0, 695.0)] {
+        let kept = settled(at, size);
+        let title = Rect::from_min_size(kept.min, vec2(kept.width(), 20.0)).intersect(middle);
+        assert!(title.width() > 50.0 && title.height() >= 20.0, "let go at {at:?}: {kept:?}");
+        assert_eq!(kept.size(), size);
+    }
+    let large = settled(pos2(0.0, 0.0), vec2(1600.0, 1200.0));
+    assert_eq!((large.top(), large.size()), (middle.top(), vec2(1600.0, 1200.0)), "a window larger than the room keeps its size");
+    // The bottom of the second less its height is, rounded, above its top.
+    for (top, bottom) in [(40.0, 60.0), (1.1, 3.5)] {
+        let narrow = Rect::from_min_max(pos2(300.0, top), pos2(360.0, bottom));
+        let kept = DocumentPlace::default().follow(clear, false, narrow, 1.0);
+        assert!(kept.top() == narrow.top() && kept.intersects(narrow), "a small screen leaves little room: {kept:?}");
+    }
+}
+
+/// Zoom fills the room between the bars and follows it, and a second Zoom gives the window its place back.
+#[test]
+fn a_zoomed_document_window_fills_the_room_between_the_bars() {
+    let middle = Rect::from_min_max(pos2(50.0, 40.0), pos2(1000.0, 700.0));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+    let own = Rect::from_min_size(pos2(200.0, 100.0), vec2(500.0, 400.0));
+    let mut place = DocumentPlace::default();
+    assert_eq!(place.follow(own, false, middle, 1.0), own);
+    assert_eq!(place.follow(screen, true, middle, 1.0), middle);
+    assert_eq!(place.follow(middle, false, middle, 1.0), middle, "it stays there");
+    let wider = Rect::from_min_max(middle.min, pos2(1300.0, 700.0));
+    assert_eq!(place.follow(middle, false, wider, 1.0), wider, "a panel closed beside it");
+    assert_eq!(place.follow(screen, true, wider, 1.0), own, "Zoom again");
+
+    assert_eq!(place.follow(screen, true, middle, 1.0), middle);
+    let moved = own.translate(vec2(30.0, 60.0));
+    assert_eq!(place.follow(moved, false, middle, 1.0), moved, "the user moves it away");
+    assert_eq!(place.follow(screen, true, middle, 1.0), middle, "and zooms it from there");
+    assert_eq!(place.follow(screen, true, middle, 1.0), moved);
+}
+
+/// UI Scaling makes the bars larger and moves the document windows; a zoomed one still fills the room.
+#[test]
+fn a_zoomed_document_window_stays_zoomed_when_ui_scaling_changes() {
+    let middle = Rect::from_min_max(pos2(50.0, 40.0), pos2(1000.0, 700.0));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+    let own = Rect::from_min_size(pos2(200.0, 100.0), vec2(500.0, 400.0));
+    let mut place = DocumentPlace::default();
+    place.follow(own, false, middle, 1.0);
+    place.follow(screen, true, middle, 1.0);
+    let smaller = Rect::from_min_max(pos2(75.0, 60.0), pos2(900.0, 650.0));
+    let shifted = middle.translate(vec2(25.0, 20.0));
+    assert_eq!(place.follow(shifted, false, smaller, 1.5), smaller);
+    assert_eq!(place.follow(screen, true, smaller, 1.5), own);
+}
+
+/// A window that the OS had zoomed before the frame went off has no known place to go back to.
+#[test]
+fn a_second_zoom_makes_a_window_smaller_that_was_zoomed_from_the_start() {
+    let middle = Rect::from_min_max(pos2(50.0, 40.0), pos2(1000.0, 700.0));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+    let mut place = DocumentPlace::default();
+    assert_eq!(place.follow(screen, true, middle, 1.0), middle);
+    let back = place.follow(screen, true, middle, 1.0);
+    assert!(middle.contains_rect(back) && back.width() < middle.width() && back.height() < middle.height(), "{back:?}");
+}
+
+/// The host finds each document's window by its title and place, and keeps what it knows of the window until
+/// the document closes, a full-screen mode included.
+#[test]
+fn a_documents_window_is_known_until_the_document_closes() {
+    let mut window = Window::new(2);
+    window.run(FRAME, json!({ "on": false })).unwrap();
+    window.settle();
+    let documents: Vec<_> = window.app.ui.floating.iter().map(|w| w.uid).collect();
+    assert_eq!(documents.len(), 2);
+    window.run("view.presentation", json!({})).unwrap();
+    window.settle();
+    assert!(window.app.ui.floating.is_empty(), "Presentation Mode shows the document in the main window");
+    assert!(documents.iter().all(|uid| window.app.keeps_document_window(*uid)));
+    window.run("view.presentation", json!({})).unwrap();
+    window.settle();
+    window.run("file.close", json!({})).unwrap();
+    window.settle();
+    assert_eq!(documents.iter().filter(|uid| window.app.keeps_document_window(**uid)).count(), 1);
 }
 
 /// The bars stay in front of the documents while an icon column's panel shows in its flyout.
@@ -246,7 +372,9 @@ fn the_menu_of_a_documents_window_does_not_offer_to_consolidate() {
     let mut window = Window::new(1);
     window.run(FRAME, json!({ "on": false })).unwrap();
     let out = window.settle();
-    let strip = named(&out, "Window").into_iter().find(|rect| rect.width() > 100.0).expect("the tab strip of the window");
+    // A group around the whole main window has the strip's name too.
+    let strips = named(&out, "Window").into_iter().filter(|rect| rect.width() > 100.0);
+    let strip = strips.min_by(|a, b| a.height().total_cmp(&b.height())).expect("the tab strip of the window");
     let at = pos2(strip.right() - 6.0, strip.center().y);
     let secondary = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
     window.frame(vec![Event::PointerMoved(at), secondary(true)]);

@@ -14,7 +14,7 @@ use craft::ui::runtime::overlay::{self, OpenFilter};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::{EDGE_REVEAL_STRIP, ScreenMode, chrome_state};
 use craft::ui::style::StyleCx;
-use egui::{Order, Pos2, Rect, Shape};
+use egui::{Order, Pos2, Rect, Shape, Vec2, vec2};
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
@@ -70,6 +70,100 @@ impl PointerArea {
     pub fn takes(&self, at: Pos2) -> bool {
         self.hole.is_none_or(|hole| !hole.contains(at)) || self.over.iter().any(|rect| rect.contains(at))
     }
+
+    /// The room between the bars and the docked panels, which shows what is behind the window.
+    pub fn middle(&self) -> Option<Rect> {
+        self.hole
+    }
+}
+
+/// A document's OS window, for the host to find among the app's windows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentOsWindow {
+    /// The document and its view. They keep the key when the window closes and opens again, but the last view
+    /// left of a document gets another number.
+    pub key: (u64, u32),
+    /// Two documents can have the same title.
+    pub title: String,
+    /// The window's top left corner, in the main window's points.
+    pub at: Pos2,
+    /// It shows the current document.
+    pub current: bool,
+}
+
+/// The part of a document window's title bar that stays between the bars: enough to drag it by.
+const TITLE_PART: Vec2 = vec2(crate::doc_windows::MIN_SIZE.x / 2.0, crate::chrome::APP_BAR_HEIGHT);
+
+/// The part of the room between the bars that a window takes after Zoom when its place before is not known.
+const PART_OF_ROOM: f32 = 0.75;
+
+/// The place of a document's window as the host last left it, in points of the desktop, which stay the same
+/// when UI Scaling changes or the main window moves. The host asks [`DocumentPlace::follow`] where the window
+/// goes while the Application Frame is off, so that the bars and the docked panels leave its title bar free
+/// and Zoom fills the room between them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DocumentPlace {
+    at: Option<Rect>,
+    /// Where Zoom put the window, and its place before.
+    zoomed: Option<(Rect, Rect)>,
+    /// UI Scaling at the last look. The document windows move when it changes.
+    scale: f32,
+}
+
+impl DocumentPlace {
+    /// Where the window at `now` goes, with `middle` open between the bars ([`PointerArea::middle`]) of an
+    /// interface drawn at `scale`. `zoomed` says that the OS zoomed it: it then fills the whole screen, under
+    /// the bars too.
+    pub fn follow(&mut self, now: Rect, zoomed: bool, middle: Rect, scale: f32) -> Rect {
+        if !middle.is_positive() {
+            return now;
+        }
+        let last = self.at;
+        let smallest = crate::doc_windows::MIN_SIZE * scale;
+        let room = Rect::from_min_size(middle.min, middle.size().max(smallest));
+        let stood = |place: Rect| last.is_some_and(|last| same_place(last, place));
+        let scaled = std::mem::replace(&mut self.scale, scale) != scale;
+        let to = match self.zoomed {
+            // The bars or the docked panels changed around a zoomed window.
+            Some((filled, before)) if same_place(now, filled) || (scaled && !zoomed && stood(filled)) => {
+                self.zoomed = Some((room, before));
+                room
+            }
+            // Zoom, chosen again, gives the window its place back.
+            Some((filled, before)) if zoomed && stood(filled) => {
+                self.zoomed = None;
+                within_reach(before, middle, scale)
+            }
+            _ if zoomed => {
+                let part = || Rect::from_center_size(room.center(), (room.size() * PART_OF_ROOM).max(smallest)).round();
+                self.zoomed = Some((room, last.unwrap_or_else(part)));
+                room
+            }
+            _ => {
+                self.zoomed = None;
+                within_reach(now, middle, scale)
+            }
+        };
+        // Moved by less than a point, the window stays where the OS rounded it to.
+        let to = if same_place(now, to) { now } else { to };
+        self.at = Some(to);
+        to
+    }
+}
+
+/// Whether `a` and `b` are the same but for the OS's rounding.
+fn same_place(a: Rect, b: Rect) -> bool {
+    (a.min - b.min).abs().max_elem() < 1.0 && (a.max - b.max).abs().max_elem() < 1.0
+}
+
+/// `window` moved as little as it takes for [`TITLE_PART`] of its title bar, at `scale`, to be inside `middle`.
+/// Its size stays the user's.
+fn within_reach(window: Rect, middle: Rect, scale: f32) -> Rect {
+    let part = (TITLE_PART * scale).min(middle.size()).min(window.size());
+    // Not `clamp`, which panics when rounding puts the two ends of a small room the wrong way round.
+    let left = window.left().min(middle.right() - part.x).max(middle.left() + part.x - window.width());
+    let top = window.top().min(middle.bottom() - part.y).max(middle.top());
+    Rect::from_min_size(Pos2::new(left, top), window.size())
 }
 
 impl VectorcraftApp {
@@ -90,14 +184,30 @@ impl VectorcraftApp {
         self.frame.phase
     }
 
-    /// Whether a modal dialog is open, which the bars and panels must not cover in its own window.
+    /// Whether a dialog is open in a window of its own, which the bars and panels must not cover:
+    /// Preferences, a file dialog, or Keyboard Shortcuts and any other modal dialog that the main window does
+    /// not draw. A dialog the main window draws is in front of the documents with it.
     pub fn frame_gives_way(&self) -> bool {
-        self.modal_pending() || self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, OpenFilter::Modal))
+        let modal = self.shortcuts_dialog.is_some() || self.modal_pending();
+        let drawn_here = || self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, OpenFilter::Modal));
+        self.file_dialog_open() || crate::prefs_dialog::is_open(self) || (modal && !drawn_here())
     }
 
-    /// Whether the window with the keys shows a document: the bars and panels stay in front of it.
-    pub fn document_window_has_keys(&self) -> bool {
-        crate::doc_windows::has_keyboard(self)
+    /// The documents' OS windows, as the last pass drew them.
+    pub fn document_windows(&self) -> Vec<DocumentOsWindow> {
+        let current = crate::doc_windows::current_key(self);
+        let drawn = self.ui.floating.iter().filter(|window| !window.title.is_empty());
+        let shown = drawn.map(|window| {
+            let key = (window.uid, window.view);
+            DocumentOsWindow { key, title: window.title.clone(), at: window.place.min, current: current == Some(key) }
+        });
+        shown.collect()
+    }
+
+    /// Whether the document `uid` has a window of its own, or gets one back when a full-screen mode ends.
+    pub fn keeps_document_window(&self, uid: u64) -> bool {
+        let shelved = self.frame.shelved.iter().map(|shelved| &shelved.window);
+        self.ui.floating.iter().chain(shelved).any(|window| window.uid == uid)
     }
 
     /// Follows the host at the start of the main window's pass: `fullscreen` while the OS shows the
