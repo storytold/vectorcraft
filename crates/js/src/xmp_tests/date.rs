@@ -4,7 +4,7 @@ use proptest::prelude::*;
 
 use super::realm;
 use crate::xmp::date::{DateTime, Field, MAX_TEXT, Zone};
-use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
+use crate::{JsValue, Limits, Realm};
 
 const HOUR: f64 = 3_600_000.0;
 
@@ -283,6 +283,8 @@ fn dates_are_compared_by_their_instants() {
         ("2021-02", "2021-01-31", "1"),
         ("2021-01-01T01:00", "2021-01-01T00:00Z", "0"),
         ("2021-07-02T02:00", "2021-07-02T00:00Z", "0"),
+        // The clocks skip from 01:00 to 02:00, and the first of these is the later instant, 00:50Z and 00:10Z.
+        ("2021-07-01T01:50", "2021-07-01T02:10", "-1"),
     ];
     for (a, b, order) in cases {
         assert_eq!(text(&format!("new D('{a}').compareTo(new D('{b}'))")), order, "{a} {b}");
@@ -361,22 +363,24 @@ fn a_date_is_read_from_every_place_a_path_reaches() {
 }
 
 #[test]
-fn dates_count_toward_the_heap_and_the_fuel_of_a_script() {
-    let mut r = realm();
-    r.run("new ExternalObject('lib:AdobeXMPScript'); var kept = []; 0").unwrap();
-    let before = r.interp().settled_heap_bytes();
-    r.run("for (var n = 0; n < 1000; n++) kept.push(new XMPDateTime('2020-01-01')); 0").unwrap();
-    let grown = r.interp().settled_heap_bytes() - before;
-    let least = 1000 * (crate::heap::OBJECT_BYTES + std::mem::size_of::<DateTime>());
-    assert!(grown >= least, "1,000 dates took {grown} bytes, less than {least}");
-    for (kind, limits) in [
-        (LimitKind::Heap, Limits { heap_bytes: r.interp().settled_heap_bytes() + 4096, ..Limits::default() }),
-        (LimitKind::Fuel, Limits { fuel: 5_000, ..Limits::default() }),
-    ] {
-        r.set_limits(limits);
-        let result = r.run("for (;;) kept.push(new XMPDateTime());");
-        assert!(matches!(result, Err(ref e) if e.kind == RunErrorKind::Limit(kind)), "{result:?}");
-    }
+fn the_date_of_a_property_is_enumerable_and_read_only() {
+    let src = "(function () { m.setProperty(XMP, 'ModifyDate', '2007-04'); var p = m.getProperty(XMP, 'ModifyDate', 'xmpdate');
+         p.value = 5; var removed = delete p.value; return [removed, p.value instanceof D, p.value, p.propertyIsEnumerable('value')].join('|'); })()";
+    assert_eq!(text(src), "false|true|2007-04|true");
+}
+
+#[test]
+fn collections_at_each_reservation_keep_the_dates() {
+    let mut r = Realm::with_options(crate::Options::default(), Limits::default());
+    crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(true));
+    let installed = r.define_external_object();
+    let result = r.run(&format!(
+        "{SETUP}m.setProperty(XMP, 'ModifyDate', new D('2007-04-10T17:54Z'), 0, 'xmpdate'); var p = m.getProperty(XMP, 'ModifyDate', 'xmpdate');
+         [p.path, p, p.value instanceof D, p.value, new D(p.value.getDate())].join('|')"
+    ));
+    crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(false));
+    installed.unwrap();
+    assert_eq!(result.unwrap(), JsValue::String("ModifyDate|2007-04-10T17:54:00Z|true|2007-04-10T17:54:00Z|2007-04-10T17:54:00Z".into()));
 }
 
 fn date() -> impl Strategy<Value = DateTime> {

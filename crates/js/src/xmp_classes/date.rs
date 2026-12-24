@@ -262,3 +262,51 @@ pub(super) fn members(i: &mut Interp, proto: ObjId) -> JsResult<()> {
     accessor(i, proto, FIELDS[8].0, get_field::<8>, set_field::<8>)?;
     accessor(i, proto, FIELDS[9].0, get_field::<9>, set_field::<9>)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LimitKind, Limits, Options};
+
+    fn interp() -> Interp {
+        let mut i = Interp::new(Options::default(), Limits::default());
+        crate::xmp_classes::install(&mut i).unwrap();
+        i
+    }
+
+    #[test]
+    fn a_date_is_charged_its_object_and_its_value() {
+        let mut i = interp();
+        i.collect_garbage();
+        let before = i.settled_heap_bytes();
+        let charged = before + OBJECT_BYTES + std::mem::size_of::<DateTime>();
+        let date = new_date(&mut i, DateTime::default()).unwrap();
+        assert_eq!(i.settled_heap_bytes(), charged);
+        i.rooted(&[date], |i| {
+            i.collect_garbage();
+            assert_eq!(i.settled_heap_bytes(), charged, "after a collection");
+            Ok(())
+        })
+        .unwrap();
+        i.collect_garbage();
+        assert_eq!(i.settled_heap_bytes(), before);
+
+        i.limits.heap_bytes = charged - 1;
+        let result = new_date(&mut i, DateTime::default());
+        assert!(matches!(result, Err(Abrupt::Limit(LimitKind::Heap))), "{result:?}");
+        i.limits.heap_bytes = charged;
+        new_date(&mut i, DateTime::default()).unwrap();
+    }
+
+    #[test]
+    fn reading_the_text_of_a_date_takes_fuel() {
+        let mut i = interp();
+        let text = [Value::str("2020-01-01")];
+        i.fuel = 1;
+        ctor(&mut i, Value::Undefined, &text, true).unwrap();
+        assert_eq!(i.fuel, 0);
+        ctor(&mut i, Value::Undefined, &[], true).unwrap();
+        let result = ctor(&mut i, Value::Undefined, &text, true);
+        assert!(matches!(result, Err(Abrupt::Limit(LimitKind::Fuel))), "{result:?}");
+    }
+}
