@@ -1952,15 +1952,16 @@ h2 span {{ font-weight: 400; color: #6c7480; }}\n\
 .card .imgs {{ display: flex; align-items: center; justify-content: center; gap: 10px; height: 52px; margin: 3px 0; }}\n\
 .card img {{ display: block; }}\n\
 .card img.one {{ width: 24px; height: 24px; }}\n\
-.card img.two {{ width: 48px; height: 48px; }}\n\
+.card img.two {{ width: 24px; height: 24px; }}\n\
 .card .meta {{ font-size: 10px; text-align: center; opacity: 0.88; }}\n\
 </style>\n</head>\n<body>\n\
 <header>\n<h1>Cursor kit — test in action</h1>\n\
-<p>Hover any card to try that cursor directly. Click a card to apply it to the test surface. Normal rasters are 24×24; retina rasters are 48×48.</p>\n\
+<p>Hover any card to try that cursor directly. Click a card to apply it to the test surface. Both previews sit in a 24×24 CSS px box; the 48×48 raster supplies 2× density on HiDPI displays without changing the cursor size.</p>\n\
 <div class=\"controls\">\n\
-<label><input type=\"radio\" name=\"res\" value=\"1x\" checked> Normal 24px (1×)</label>\n\
-<label><input type=\"radio\" name=\"res\" value=\"2x\"> Retina 48px (2×)</label>\n\
+<label><input type=\"radio\" name=\"res\" value=\"1x\" checked> 1× raster (24×24)</label>\n\
+<label><input type=\"radio\" name=\"res\" value=\"2x\"> Retina 2× (48×48, same size on HiDPI)</label>\n\
 <span>Selected: <span id=\"selName\">{}</span></span>\n\
+<span id=\"device\"></span>\n\
 </div>\n\
 <div id=\"stage\" class=\"stage\">\n\
 <div class=\"band b1\">white</div><div class=\"band b2\">mid gray</div><div class=\"band b3\">dark</div>\n\
@@ -1970,11 +1971,20 @@ h2 span {{ font-weight: 400; color: #6c7480; }}\n\
 const state = {{ res: '1x', sel: 0 }};\n\
 const stage = document.getElementById('stage');\n\
 const selName = document.getElementById('selName');\n\
+const dataUrl = (b) => 'url(\"data:image/png;base64,' + b + '\")';\n\
+const probe = dataUrl('AAAA');\n\
+const supports = (fn) => typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('cursor', fn + '(' + probe + ' 1x) 0 0, auto');\n\
+const imageSet = supports('image-set') ? 'image-set' : supports('-webkit-image-set') ? '-webkit-image-set' : '';\n\
+const device = document.getElementById('device');\n\
+const dpr = window.devicePixelRatio || 1;\n\
+device.textContent = dpr > 1.01 ? 'Display ' + dpr + '× (retina raster is sharper at the same size)' : 'Display 1× (retina raster needs a 2× display for extra sharpness)';\n\
+if (!imageSet) device.textContent += ' · this browser has no cursor image-set(), so the 1× raster keeps the size';\n\
 const cursorCss = (i) => {{\n\
   const c = CURSORS[i];\n\
-  const b = state.res === '1x' ? c[2] : c[3];\n\
-  const h = state.res === '1x' ? c[4] : c[5];\n\
-  return 'url(\"data:image/png;base64,' + b + '\") ' + h[0] + ' ' + h[1] + ', crosshair';\n\
+  const h = c[4];\n\
+  const one = dataUrl(c[2]);\n\
+  if (state.res === '1x' || !imageSet) return one + ' ' + h[0] + ' ' + h[1] + ', crosshair';\n\
+  return imageSet + '(' + one + ' 1x, ' + dataUrl(c[3]) + ' 2x) ' + h[0] + ' ' + h[1] + ', crosshair';\n\
 }};\n\
 const cards = [];\n\
 let curGroup = '';\n\
@@ -2001,7 +2011,7 @@ for (let i = 0; i < CURSORS.length; i++) {{\n\
   imgs.className = 'imgs';\n\
   const one = document.createElement('img'); one.className = 'one'; one.width = 24; one.height = 24;\n\
   one.src = 'data:image/png;base64,' + c[2]; one.alt = '';\n\
-  const two = document.createElement('img'); two.className = 'two'; two.width = 48; two.height = 48;\n\
+  const two = document.createElement('img'); two.className = 'two'; two.width = 24; two.height = 24;\n\
   two.src = 'data:image/png;base64,' + c[3]; two.alt = '';\n\
   imgs.appendChild(one); imgs.appendChild(two);\n\
   const meta = document.createElement('div');\n\
@@ -2278,6 +2288,9 @@ mod tests {
         }
         assert!(html.contains("<style>") && html.contains("<script>"), "CSS and JS stay inline");
         assert!(html.contains("data:image/png;base64,"), "the PNGs use data URLs");
+        assert!(html.contains("image-set(") && html.contains("const h = c[4];"), "Retina uses density image-set at the 1× CSS size and hotspot");
+        assert!(html.contains(".card img.two { width: 24px; height: 24px; }"), "both raster previews sit in the same 24px box");
+        assert!(html.contains("two.width = 24; two.height = 24;"), "the 2× preview is drawn at 24 CSS px");
         for bytes in [base64(&rasters[0].one), base64(&rasters[0].two)] {
             assert!(html.contains(&bytes), "every raster is embedded as base64 in the inline table");
         }
