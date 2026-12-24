@@ -877,7 +877,25 @@ struct PlacedNode {
     extent: OnceCell<Option<Rect>>,
     /// The outline its own raster stack clips to ([`Drawn::raster_clip`]).
     clip: OnceCell<Option<BezPath>>,
+    /// Its copies with some of its fills and strokes ([`Drawn::with_items`]).
+    items: RefCell<HashMap<Items, Arc<Node>>>,
+    /// Whether it is itself such a copy, whose art and outline are kept up to [`MAX_KEPT_BYTES`].
+    limited: bool,
 }
+
+/// Which fills and strokes a copy of an object has ([`Drawn::with_items`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Items {
+    /// The one at this index ([`with_item_alone`]).
+    One(usize),
+    /// Those that paint and are not at 0% opacity.
+    Shown,
+}
+
+/// The most heap, estimated ([`Node::held_bytes`]), that the copies of objects with some of their
+/// fills and strokes, their art and their outlines take at a time while the places of an image share
+/// them. Past it, each place makes its own again.
+const MAX_KEPT_BYTES: usize = 128 << 20;
 
 impl PlacedNode {
     fn of(node: Arc<Node>) -> Self {
@@ -890,6 +908,8 @@ impl PlacedNode {
             page: OnceCell::new(),
             extent: OnceCell::new(),
             clip: OnceCell::new(),
+            items: RefCell::default(),
+            limited: false,
         }
     }
 }
@@ -912,6 +932,8 @@ struct Drawn<'s, 'd> {
     /// What the places of the image being measured share, by the address of the node it is about
     /// ([`Self::placing`]). Empty outside a placed image.
     placed: RefCell<HashMap<*const Node, Rc<PlacedNode>>>,
+    /// The bytes held of [`MAX_KEPT_BYTES`].
+    kept: Cell<usize>,
     three_d: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
     trim: bool,
@@ -927,6 +949,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
             placed: RefCell::default(),
+            kept: Cell::new(0),
             three_d: true,
             trim: stroke::trims_inner_lobes(),
         }
@@ -965,10 +988,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.shared(node).is_some() {
             return pass();
         }
-        let around = self.placed.take();
+        // What the places around these keep counts on.
+        let (around, kept) = (self.placed.take(), self.kept.get());
         self.share(node);
         let out = pass();
         self.placed.replace(around);
+        self.kept.set(kept);
         out
     }
 
@@ -1027,9 +1052,63 @@ impl<'s, 'd> Drawn<'s, 'd> {
         )
     }
 
+    /// Whether `bytes` more stay within [`MAX_KEPT_BYTES`], and counts them if so.
+    fn keeps(&self, bytes: usize) -> bool {
+        let kept = self.kept.get().saturating_add(bytes);
+        let fits = kept <= MAX_KEPT_BYTES;
+        if fits {
+            self.kept.set(kept);
+        }
+        fits
+    }
+
+    /// As [`Self::once`] for something that takes `size` bytes, as many as the art of `n`: made of a
+    /// copy with some of an object's fills and strokes, it is kept only within [`MAX_KEPT_BYTES`].
+    fn once_within_limit<T: Clone>(
+        &self,
+        n: &Node,
+        part: fn(&PlacedNode) -> &OnceCell<T>,
+        size: impl FnOnce(&T) -> usize,
+        make: impl FnOnce() -> T,
+    ) -> T {
+        let Some(shared) = self.shared(n).filter(|p| p.limited) else { return self.once(n, part, make) };
+        if let Some(kept) = part(&shared).get() {
+            return kept.clone();
+        }
+        let made = make();
+        if self.keeps(size(&made)) {
+            part(&shared).get_or_init(|| made.clone());
+        }
+        made
+    }
+
+    /// The copy of `n` with only `items` of its fills and strokes, which `make` makes: once for the
+    /// places that share `n`, within [`MAX_KEPT_BYTES`]. They then share what is made of the copy.
+    fn with_items(&self, n: &Node, items: Items, make: impl FnOnce() -> Node) -> Arc<Node> {
+        let shared = self.shared(n);
+        if let Some(kept) = shared.as_ref().and_then(|p| p.items.borrow().get(&items).cloned()) {
+            return kept;
+        }
+        let copy = Arc::new(make());
+        if let Some(shared) = shared
+            && self.keeps(copy.held_bytes())
+        {
+            let placed = PlacedNode { limited: true, ..PlacedNode::of(copy.clone()) };
+            self.placed.borrow_mut().insert(Arc::as_ptr(&copy), Rc::new(placed));
+            shared.items.borrow_mut().insert(items, copy.clone());
+        }
+        copy
+    }
+
     /// The [`Self::drawn_art`] of `n`, for its boxes.
     fn art_of(&self, n: &Node) -> Option<Arc<Node>> {
-        self.once(n, |p| &p.art, || self.drawn_art(n).map(Arc::new))
+        let size = |art: &Option<Arc<Node>>| art.as_ref().map_or(0, |art| art.held_bytes());
+        self.once_within_limit(n, |p| &p.art, size, || self.drawn_art(n).map(Arc::new))
+    }
+
+    /// The box on the page of `alone`, a copy of an object with one of its fills and strokes.
+    fn item_box(&self, alone: &Node) -> Option<Rect> {
+        self.once(alone, |p| &p.page, || self.visual_bounds(alone))
     }
 
     fn charge_instance(&self) -> Option<()> {
@@ -1171,10 +1250,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 } else if n.appearance.items.iter().filter(|i| paints(i)).all(shown) {
                     own_box()
                 } else {
-                    let mut painted = n.clone();
-                    painted.appearance.items.retain(shown);
-                    painted.appearance.contents_index = None;
-                    measure(&painted)
+                    measure(&self.with_items(n, Items::Shown, || {
+                        let mut painted = n.clone();
+                        painted.appearance.items.retain(shown);
+                        painted.appearance.contents_index = None;
+                        painted
+                    }))
                 };
             }
             _ if whole => out.bounds = own_box(),
@@ -1183,11 +1264,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let ppi = self.symbols.document().raster_ppi();
         for (j, fx) in &own.items {
             let Some(item) = n.appearance.items.get(*j) else { continue };
-            let alone = with_item_alone(n, item);
-            let clip = self.raster_clip(n, Some(item), fx);
+            // The copy, its art, its box on the page and its clip are the same in every frame.
+            let alone = self.with_items(n, Items::One(*j), || with_item_alone(n, item));
+            let clip_size = |clip: &Option<BezPath>| clip.as_ref().map_or(0, |g| std::mem::size_of_val(g.elements()));
+            let clip = self.once_within_limit(&alone, |p| &p.clip, clip_size, || self.raster_clip(n, Some(item), fx));
             let clipped_stroke = !item.is_fill() && has_raster_clip(fx);
-            let page = needs_raster_page(fx, a, clip.is_some() || clipped_stroke).then(|| self.visual_bounds(&alone)).flatten();
-            let extent = needs_extent(fx).then(|| page.or_else(|| self.visual_bounds(&alone))).flatten();
+            let page = needs_raster_page(fx, a, clip.is_some() || clipped_stroke).then(|| self.item_box(&alone)).flatten();
+            let extent = needs_extent(fx).then(|| page.or_else(|| self.item_box(&alone))).flatten();
             let frame = measure(&alone).filter(|_| item.opacity() > 0.0);
             let Some(base) = RasterBounds::painted(frame, page, extent, a) else { continue };
             let clip =
@@ -1364,11 +1447,15 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
             _ => self.visual_bounds(n),
         }?;
-        let rows = n.appearance.items.iter().filter(|i| evaluated.is_none() && paints(i) && i.effects().iter().any(|e| e.visible));
-        Some(
-            rows.filter_map(|i| Some(self.grown_extent(self.visual_bounds(&with_item_alone(n, i))?, &item_raster(n, i))))
-                .fold(b, |acc, r| acc.union(r)),
-        )
+        let rows = n.appearance.items.iter().enumerate();
+        let rows = rows.filter(|(_, i)| evaluated.is_none() && paints(i) && i.effects().iter().any(|e| e.visible));
+        let grown = |(j, i): (usize, &AppearanceItem)| {
+            let fx = item_raster(n, i);
+            // Without raster effects, the copy is measured only here ([`own_raster`]).
+            let alone = if fx.is_empty() { Arc::new(with_item_alone(n, i)) } else { self.with_items(n, Items::One(j), || with_item_alone(n, i)) };
+            Some(self.grown_extent(self.item_box(&alone)?, &fx))
+        };
+        Some(rows.filter_map(grown).fold(b, |acc, r| acc.union(r)))
     }
 
     /// The area `n` takes in the [`Self::raster_extent`] of a group around it: its own, with its own
@@ -2342,6 +2429,129 @@ mod tests {
             assert_eq!(both, a.0.and_then(|x| Ok(union_opt(x, b.0?))), "in a symbol: {symbol}");
             assert_eq!(work.groups, a.1.groups + b.1.groups, "in a symbol: {symbol}");
             assert_eq!(work.stages, a.1.stages + b.1.stages, "in a symbol: {symbol}");
+        }
+    }
+
+    /// A black fill with `effects` of its own, ids with their params.
+    fn filled(effects: &[(&str, serde_json::Value)]) -> FillLayer {
+        use vectorcraft_doc::Effect;
+        use vectorcraft_doc::color::Color;
+
+        let effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) }
+    }
+
+    /// Three fills with an Offset Path effect and an image of their own, on white or, with `clipped`,
+    /// clipped to the fill.
+    fn three_fills(clipped: bool) -> Vec<AppearanceItem> {
+        use serde_json::json;
+
+        let background = if clipped { "transparent" } else { "white" };
+        let image = json!({"useDocumentResolution": false, "resolution": 72, "background": background, "clippingMask": clipped});
+        [2, 5, 8].map(|offset| AppearanceItem::Fill(filled(&[("path.offsetPath", json!({"offset": offset})), ("rasterize", image.clone())]))).to_vec()
+    }
+
+    /// [`squares`] with one square that `items` paint, and its id or that of the instance in its place.
+    fn painted_square(items: Vec<AppearanceItem>, effects: &[(&str, serde_json::Value)], symbol: bool) -> (Document, Vec<NodeId>) {
+        let (mut doc, ids) = squares(&[effects], symbol, false);
+        let square = if symbol { Arc::make_mut(&mut doc.symbols[0].art) } else { doc.node_mut(ids[0]).unwrap() };
+        square.appearance.items = items;
+        (doc, ids)
+    }
+
+    /// An image on white of the square, in `copies` more places, each turned further.
+    fn turned_image(copies: u32) -> [(&'static str, serde_json::Value); 2] {
+        use serde_json::json;
+
+        [
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveV": 3, "rotate": 10, "copies": copies})),
+        ]
+    }
+
+    /// The paint of [`three_fills`] in the places of a [`turned_image`], and how many subpaths Offset
+    /// Path was applied to for it, when `kept` bytes are held before it.
+    fn fills_in_places(clipped: bool, copies: u32, kept: usize) -> (Rect, usize) {
+        let (doc, ids) = painted_square(three_fills(clipped), &turned_image(copies), false);
+        let symbols = doc.symbol_boxes();
+        let drawn = Drawn::new(&symbols);
+        drawn.kept.set(kept);
+        let offsets = || crate::geometry::OFFSET_SUBPATHS.with(Cell::get);
+        let before = offsets();
+        let bounds = drawn.staged_paint(doc.node(ids[0]).unwrap(), Affine::IDENTITY).flatten().unwrap();
+        assert_eq!(drawn.kept.get(), kept, "what the places kept is let go");
+        assert!(drawn.placed.borrow().is_empty(), "what the places kept is let go");
+        (bounds, offsets() - before)
+    }
+
+    /// The geometry of each fill with raster effects of its own is made once for all the places of an
+    /// image, and so is the outline its own image clips to.
+    #[test]
+    fn the_places_of_an_image_share_the_art_of_each_fill() {
+        for (clipped, each) in [(false, 1), (true, 2)] {
+            for copies in [1, 10] {
+                let (_, offsets) = fills_in_places(clipped, copies, 0);
+                // The three fills together, then each by itself.
+                assert_eq!(offsets, 3 + 3 * each, "clipped: {clipped}, {copies} copies");
+            }
+        }
+    }
+
+    /// Past the limit on the bytes kept, each place makes the art of the fills again, and the box is
+    /// the same.
+    #[test]
+    fn fills_past_the_limit_on_kept_bytes_keep_the_bounds() {
+        for clipped in [false, true] {
+            let (doc, ids) = painted_square(three_fills(clipped), &turned_image(10), false);
+            let symbols = doc.symbol_boxes();
+            let stage = Drawn::new(&symbols).raster_stage(doc.node(ids[0]).unwrap()).unwrap();
+            let copy = with_item_alone(&stage.node, &stage.node.appearance.items[0]).held_bytes();
+            let (bounds, all) = fills_in_places(clipped, 10, 0);
+            // Room for the copy of one fill without its art, and for nothing.
+            let (one_bounds, one) = fills_in_places(clipped, 10, MAX_KEPT_BYTES - copy);
+            let (none_bounds, none) = fills_in_places(clipped, 10, MAX_KEPT_BYTES);
+            assert_eq!([one_bounds, none_bounds], [bounds; 2], "clipped: {clipped}");
+            assert!(all < one && one <= none, "clipped: {clipped}: {all}, {one}, {none}");
+            // Each of the 11 places makes the art of each fill at least once.
+            assert!(none >= 3 + 3 * 11, "clipped: {clipped}: {none}");
+        }
+    }
+
+    /// Sharing the art of the fills and strokes with raster effects of their own, and of the paint
+    /// without a fill at 0% opacity, leaves the box exactly as measuring each place by itself does.
+    #[test]
+    fn places_that_share_their_fills_and_strokes_keep_the_bounds() {
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let image = |background: &str| ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+        let clip = ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true}));
+        let offset = |by: i32| ("path.offsetPath", json!({"offset": by}));
+        let flood = (crate::SVG_FILTER, json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##}));
+        let stroke = |effects: &[(&str, serde_json::Value)]| {
+            AppearanceItem::Stroke(StrokeLayer { effects: filled(effects).effects, ..StrokeLayer::new(Paint::solid(Color::BLACK), 6.0) })
+        };
+        let faint = |effects: &[(&str, serde_json::Value)]| AppearanceItem::Fill(FillLayer { opacity: 0.0, ..filled(effects) });
+        let paints = [
+            ("fills on white", three_fills(false)),
+            ("clipped fills", three_fills(true)),
+            ("transparent image", vec![AppearanceItem::Fill(filled(&[offset(4), image("transparent")]))]),
+            ("filter", vec![AppearanceItem::Fill(filled(&[offset(4), flood]))]),
+            ("strokes", vec![stroke(&[offset(3), clip]), stroke(&[image("white")])]),
+            ("fills at 0%", vec![faint(&[offset(9), image("white")]), faint(&[offset(20)]), AppearanceItem::Fill(filled(&[offset(2)]))]),
+        ];
+        let shadow = ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 3}));
+        let lists = [turned_image(4).to_vec(), places_in_places(false, shadow.clone(), 4).to_vec(), places_in_places(true, shadow, 4).to_vec()];
+        for (case, items) in &paints {
+            for (i, list) in lists.iter().enumerate() {
+                for symbol in [false, true] {
+                    let (doc, ids) = painted_square(items.clone(), list, symbol);
+                    let (alone, _) = preview_work(&doc, &ids, true);
+                    let (together, _) = preview_work(&doc, &ids, false);
+                    assert_eq!(together, alone, "{case}, list {i}, in a symbol: {symbol}");
+                    assert_ne!(together, Ok(None), "{case}, list {i}, in a symbol: {symbol}");
+                }
+            }
         }
     }
 
