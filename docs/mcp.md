@@ -5788,7 +5788,7 @@ through `$`:
   `createOutline()` (Type › Create Outlines, giving the group of outlines, or `null` when the type has nothing to
   outline and the command removes it), `convertPointObjectToAreaObject()` and
   `convertAreaObjectToPointObject()`. Its layout reads and sets too, a value the frame already has running no command
-  (except an `endTValue` that adds a bracket):
+  (except an `endTValue` that adds a bracket, and a `startTValue` of 0 for type that starts before an open path):
   - `rowCount`, `columnCount` (whole numbers from 1 to 100), `rowGutter` and `columnGutter` (0 to 10000 pt) are the
     rows, columns and gutters of area type, set with `text.areaOptions`; setting one gutter leaves the other as it is.
   - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts
@@ -5797,11 +5797,12 @@ through `$`:
     number of segments is the end of the path. A value below 0 or past that number throws. `endTValue` of type with no
     end bracket reads the number of segments on an open path and the start's place on a closed one, where it moves with
     the start; setting `endTValue` on a closed path always gives it a bracket, which stays. Type that starts
-    before an open path's start reads 0, and setting `startTValue` to 0 brings it to the path's start.
+    before an open path's start reads 0, and setting `startTValue` to 0 runs the command and brings it to the path's
+    start.
   - `anchor` is `[x, y]`, where point type's first baseline starts, in script coordinates; setting it moves the type
     with `object.move`. Type in perspective gives the place it is drawn at.
   - `opticalAlignment` is Optical Margin Alignment (`type.opticalMarginAlignment`), set on every frame of the frame's
-    thread; when one of them is hidden or locked, it throws.
+    thread; when one of them is hidden or locked, it throws, unless every frame has the value already.
   - `antialias` is the frame's anti-aliasing method, a `TextAntialias` value (`NONE`, `SHARP`, `CRISP`, `STRONG`), set
     with `text.setFormat`.
   - `matrix` is read-only: a `Matrix` record (https://ai-scripting.docsforadobe.dev/jsobjref/Matrix/) from the type's own

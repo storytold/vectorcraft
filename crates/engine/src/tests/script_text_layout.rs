@@ -175,6 +175,10 @@ fn optical_alignment_sets_every_frame_of_the_thread() {
     refused(&mut s, &format!("{frame} t.opticalAlignment = 1;"), "opticalAlignment must be true or false");
     // The other frame of the thread is locked.
     refused(&mut s, &format!("{frame} app.activeDocument.textFrames[2].locked = true; t.opticalAlignment = false;"), "Cannot edit TextFrame");
+    // It does not stop a value every frame has already.
+    log(&mut s, "app.activeDocument.textFrames[2].locked = true;");
+    no_step(&mut s, &format!("{frame} t.opticalAlignment = true;"));
+    refused(&mut s, &format!("{frame} t.opticalAlignment = false;"), "Cannot edit TextFrame");
 }
 
 #[test]
@@ -353,6 +357,25 @@ fn path_text_takes_its_start_and_end() {
     s.execute("path.create", &path).unwrap();
     let source = "var d = app.activeDocument, t = d.layers[0].textFrames.pathText(d.pathItems[0], 1, 2); vc.log([t.startTValue, t.endTValue]);";
     assert_eq!(numbers(&mut s, source), [1.0, 2.0]);
+}
+
+/// The T values of `pathText` count the segments of the path as the script has it, the ones its
+/// point changes just before the call added or took away among them.
+#[test]
+fn path_text_counts_the_segments_of_the_scripts_point_changes() {
+    let mut s = new_doc();
+    let path = json!({"anchors": [{"x": 50, "y": 50}, {"x": 150, "y": 50}, {"x": 150, "y": 250}], "closed": false});
+    let find = "var d = app.activeDocument, p = d.pathItems[0];";
+    s.execute("path.create", &path).unwrap();
+    let gone = format!("{find} p.pathPoints[2].remove(); d.textFrames.pathText(p, 1.5);");
+    refused(&mut s, &gone, "startTValue must be 0 to 1");
+    // A new point lies on the last one until it is moved: here 100 pt to its left.
+    let added = format!(
+        "{find} var q = p.pathPoints.add(); q.anchor = q.leftDirection = q.rightDirection = [50, 150];\
+         var t = d.textFrames.pathText(p, 1, 2.5); vc.log([t.startTValue, t.endTValue]);"
+    );
+    let read = numbers(&mut s, &added);
+    assert!(near(read[0], 1.0) && near(read[1], 2.5), "{read:?}");
 }
 
 /// Area type, and a path of 100 pt across and then 200 pt down.
