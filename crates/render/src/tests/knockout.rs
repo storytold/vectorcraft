@@ -139,7 +139,7 @@ fn the_ink_dots_of_a_halftoned_blend_do_not_knock_out() {
         d.insert(Some(d.layers[0].id), 0, blend).unwrap();
         render(&d).pixels
     });
-    assert!(pixels[1].chunks_exact(4).any(|p| p != [255; 4]), "the dots are drawn");
+    assert!(pixels[1].iter().any(|p| *p != 255), "the dots are drawn");
     assert!(pixels[0] == pixels[1], "the knockout setting changed the dots");
 }
 

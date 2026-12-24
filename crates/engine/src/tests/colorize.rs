@@ -1132,6 +1132,36 @@ fn flattening_rasterizes_an_overprinting_colorized_image_in_a_knockout_group() {
     assert_eq!(colorized_images(&flattened(&s)), [], "rasterized inside one");
 }
 
+/// An overprinting colorized image in a blend object whose translucent steps knock each other out
+/// stays transparency, as in a knockout group. Opaque steps, or steps that show through each other,
+/// leave it in its ink.
+#[test]
+fn an_overprinting_colorized_image_in_a_blend_that_knocks_out_stays_transparency() {
+    use vectorcraft_doc::{BlendSpec, Knockout};
+
+    let mut s = session();
+    let id = overprinting_image(&mut s);
+    let square = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    let kept = |knockout: Knockout, opacity: f32| {
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut square = d.node(NodeId(square)).unwrap().clone();
+        square.opacity = opacity;
+        let children = vec![d.node(id).unwrap().clone().into(), square.into()];
+        let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(BlendSpec::default()) });
+        blend.knockout = knockout;
+        let (blend_id, layer) = (blend.id, d.layers[0].id);
+        d.insert(Some(layer), 0, blend).unwrap();
+        let options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+        let mut out = Default::default();
+        let white = vectorcraft_doc::overprint::DiscardWhite::of(&d);
+        options.overprinting_colorize_of(&d, blend_id, &white, &mut Default::default(), &mut out);
+        out.contains_key(&id)
+    };
+    assert!(!kept(Knockout::On, 0.5), "the steps knock out");
+    assert!(kept(Knockout::On, 1.0), "opaque steps");
+    assert!(kept(Knockout::Off, 0.5), "steps that show through each other");
+}
+
 /// Preserve Overprints keeps an overprinting colorized image in its ink over art that prints on
 /// other plates, and rasterizes it when art reaching it prints on one of its plates: made opaque,
 /// its white pixels would hide that ink.
