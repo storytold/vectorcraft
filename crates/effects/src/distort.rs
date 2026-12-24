@@ -221,7 +221,15 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
-/// [`transform`] whose copies make at most `max` anchors of the path, the original included.
+/// Remove the subpaths of `path` that have no anchors. They draw nothing, and a limit on anchors does
+/// not count them, so a Transform effect that makes copies leaves them out of the path and of each
+/// copy. Roughen and Tweak number the subpaths, so they give a copy the shape they give the original.
+pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
+    path.subpaths.retain(|sp| !sp.anchors.is_empty());
+}
+
+/// [`transform`] whose copies make at most `max` anchors of the path, the original included. With
+/// copies, the result has no subpath without anchors ([`drop_empty_subpaths`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -232,7 +240,8 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
     let each = path.anchor_count();
     let mut anchors = each;
     let mut out = path.clone();
-    let mut cur = path.clone();
+    drop_empty_subpaths(&mut out);
+    let mut cur = out.clone();
     for _ in 0..copies {
         anchors = anchors.saturating_add(each);
         if anchors > max {
