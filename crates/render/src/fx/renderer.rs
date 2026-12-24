@@ -814,6 +814,9 @@ impl Renderer {
                 if let Some((_, bounds)) = self.three_d_bounds.remove(&(Arc::as_ptr(&art) as usize)) {
                     self.three_d_bounds.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), bounds));
                 }
+                if let Some(ran) = self.outer_ran(&art).map(<[_]>::to_vec) {
+                    self.outer_ran.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), ran));
+                }
                 if cache
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
@@ -854,7 +857,7 @@ impl Renderer {
         let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
-            effects::raster_effects(effects::outer_effects(a))
+            effects::raster_effects(self.outer_ran(&art).unwrap_or_else(|| effects::outer_effects(a)))
         };
         match cull_bounds(f.symbols, &art) {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
@@ -1041,6 +1044,13 @@ impl Renderer {
         art
     }
 
+    /// The effects to draw around `art`, art [`Self::fx_art`] made for an object, when they differ
+    /// from the object's own ([`Renderer::outer_ran`]).
+    fn outer_ran(&self, art: &Arc<Node>) -> Option<&[vectorcraft_doc::Effect]> {
+        let (made, ran) = self.outer_ran.get(&(Arc::as_ptr(art) as usize))?;
+        std::ptr::eq(made.as_ptr(), Arc::as_ptr(art)).then_some(ran.as_slice())
+    }
+
     /// The bounds of `art`, art [`Self::fx_art`] made for an object, when it is a 3D effect's art
     /// ([`super::three_d_art_bounds`]), measured once while it is kept; `None` for any other art.
     pub(crate) fn three_d_art_bounds(&mut self, symbols: &SymbolBoxes, art: &Arc<Node>) -> Option<Option<Rect>> {
@@ -1107,6 +1117,7 @@ impl Renderer {
             None if matches!(a.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::Path { .. } | NodeKind::Compound { .. }) => (**a).clone(),
             None => effects::outline_art(Some(doc), a, symbol.as_ref()).unwrap_or_else(|| Node::group(a.id, vec![])),
         };
+        let outer_ran = effects::outer_effects_ran(a, &art).map(<[_]>::to_vec);
         let has_three_d = effects::has_revolve(a) || effects::has_solid(a);
         let mut art = if has_three_d { effects::evaluate_container(Some(doc), &art).unwrap_or(art) } else { art };
         // A 3D effect on a fill or stroke that built nothing (Revolve after Roughen, a solid too
@@ -1131,6 +1142,10 @@ impl Renderer {
         // knockout setting says).
         art.knockout = if container { a.knockout } else { vectorcraft_doc::Knockout::Off };
         let art = Arc::new(art);
+        if let Some(ran) = outer_ran {
+            self.outer_ran.retain(|_, e| e.0.strong_count() > 0);
+            self.outer_ran.insert(Arc::as_ptr(&art) as usize, (Arc::downgrade(&art), ran));
+        }
         if three_d {
             // A renderer that only measures (an export, Fit to Artwork Bounds) ends no frame: what
             // it no longer holds is let go here too.

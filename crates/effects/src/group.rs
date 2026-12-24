@@ -1026,22 +1026,26 @@ fn take_sublayer_guides(n: &mut Node, out: &mut Vec<Arc<Node>>, is_guide: &impl 
 /// or art made from it: they are not drawn. `art` then holds only what the group draws and is no
 /// Shaper group. Other art stays as it is, the Shaper groups among its members included.
 pub(crate) fn drop_shaper_sources(art: &mut Node) {
-    if art.extras().shaper.is_none() {
-        return;
-    }
+    take_shaper_sources(art);
+}
+
+/// [`drop_shaper_sources`] that returns the original shapes it takes out.
+fn take_shaper_sources(art: &mut Node) -> Option<Arc<Node>> {
+    art.extras().shaper.as_ref()?;
     art.extras_mut().shaper = None;
-    if !art.clips()
-        && let Some(ch) = art.children_mut().filter(|ch| !ch.is_empty())
-    {
-        ch.remove(0);
+    if art.clips() {
+        return None;
     }
+    art.children_mut().filter(|ch| !ch.is_empty()).map(|ch| ch.remove(0))
 }
 
 /// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group with own
 /// fills or strokes that become art (`paint`) still has its original shapes, whose geometry they
-/// paint too.
+/// paint too. When only hidden ones do and a Transform effect makes copies, those shapes are in
+/// `sources` instead, reshaped as the art was.
 struct PreparedContainer {
     m: Node,
+    sources: Option<Node>,
     guides: Vec<Arc<Node>>,
     paint: bool,
     carry: crate::Carry,
@@ -1065,6 +1069,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
         drop_shaper_sources(&mut m);
     }
     let mut carry = crate::Carry::default();
+    let mut sources = None;
     // Its ruler guides take no part: they go back above the evaluated art at the end. With effects
     // that replace or copy the art, so do its guides among the art and those in its sublayers and
     // groups, which would otherwise go with that art: they stay on `n`, in order, hidden and
@@ -1085,6 +1090,17 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
             let _later = crate::raster::LaterGroups::enter(&n.appearance.effects);
             members_as_drawn(doc, &mut m);
         }
+        // Art without a visible fill or stroke of its own can be copied whole, which leaves out the
+        // original shapes that the hidden ones paint too: the shapes take the effects on their own.
+        if paint
+            && !has_own_paint(n)
+            && crate::reshape::geometry_makes_copies(&n.appearance.effects)
+            && let Some(shapes) = take_shaper_sources(&mut m)
+        {
+            let mut shapes = Node::group(n.id, vec![shapes]);
+            crate::reshape::reshape_leaves_as(&mut shapes, m.clone(), &fx, &n.appearance.effects, doc);
+            sources = Some(shapes);
+        }
         carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
         // The group's own fills and strokes paint the members as a whole: their gradients follow
         // the effects as the members' do.
@@ -1094,7 +1110,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    Some(PreparedContainer { m, guides, paint, carry })
+    Some(PreparedContainer { m, sources, guides, paint, carry })
 }
 
 /// `n`, a group or layer, as plain art: its Pathfinder effects evaluated, its geometry effects
@@ -1125,13 +1141,14 @@ pub fn evaluate_container_rows(doc: Option<&Document>, n: &Node, keep: fn(&Appea
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t, keep));
     }
-    let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n, keep)?;
+    let PreparedContainer { mut m, sources, guides, paint, .. } = prepare_container(doc, n, keep)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
-        let shapes = member_shapes(doc, &m);
+        let mut shapes = sources.map_or_else(Vec::new, |s| member_shapes(doc, &s));
+        shapes.extend(member_shapes(doc, &m));
         drop_shaper_sources(&mut m);
         let bounds = crate::reshape::clip_bounds(&m);
         let art = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {

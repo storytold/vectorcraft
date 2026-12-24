@@ -2810,6 +2810,30 @@ pub fn outer_effects(n: &Node) -> &[Effect] {
     }
 }
 
+/// The effects that paint around `art`, the art that [`reshape`] or [`crate::evaluate_container`]
+/// made of `n`, when `n`'s copies carry raster effects and a Transform effect after the copies was
+/// left out past the effect budget: the raster effects among [`outer_effects`], which do not follow
+/// that Transform effect. `None` when they paint as [`outer_effects`] does.
+pub fn outer_effects_ran<'a>(n: &Node, art: &'a Node) -> Option<&'a [Effect]> {
+    let (outer, ran) = (outer_effects(n), &art.appearance.effects);
+    let copied = outer.len() < n.appearance.effects.len() && !crate::has_geometry(ran);
+    (copied && crate::raster_effects(outer) != crate::raster_effects(ran)).then_some(ran.as_slice())
+}
+
+/// [`outer_effects`] of `n`, a group or layer, as they paint around its art ([`outer_effects_ran`]).
+/// The art is made only when a Transform effect after the copies moves a raster effect.
+pub fn container_outer_effects<'a>(doc: Option<&Document>, n: &'a Node) -> Cow<'a, [Effect]> {
+    let outer = outer_effects(n);
+    let moved = outer.len() < n.appearance.effects.len()
+        && outer.iter().skip(1).any(|e| e.visible && e.id == "distort.transform")
+        && !crate::raster_effects(outer).is_empty();
+    let art = if moved { crate::evaluate_container(doc, n) } else { None };
+    match art.as_ref().and_then(|art| outer_effects_ran(n, art)) {
+        Some(ran) => Cow::Owned(ran.to_vec()),
+        None => Cow::Borrowed(outer),
+    }
+}
+
 /// A group with `n`'s id holding `n` without its lock, transparency, opacity mask and effects: the
 /// one piece that `n`'s own geometry effects reshape. The art made of it takes `n`'s lock
 /// ([`dressed`]), so its copies are unlocked.

@@ -1599,6 +1599,39 @@ fn an_effect_after_copies_that_carry_a_shadow_counts_what_the_groups_own_fill_ma
     }
 }
 
+/// A shadow listed after the copies stays at its own offset when the Transform effect after it is
+/// left out: Zig Zag, whose 100 ridges a side pass the effect budget in the 1,000 copies that the
+/// group's own fill makes in each of its 6 copies, takes one of the 8 trials and seven moves by 0
+/// take the others, so the last effect, scaling 200%, never runs. The effects around the art, and
+/// the white background of a Rasterize effect on a group around it, place the shadow 60 pt to the
+/// right, not 120 pt.
+#[test]
+fn a_shadow_after_the_copies_does_not_follow_a_transform_left_out_of_them() {
+    let mut effects = vec![
+        shadow(1.0, 0.0, 0.0),
+        transform(json!({"moveV": 10, "copies": 5})),
+        shadow(60.0, 0.0, 0.0),
+        fx("distort.zigZag", json!({"size": 1, "ridges": 100, "points": "corner"})),
+    ];
+    effects.extend(std::iter::repeat_with(|| transform(json!({"moveH": 0}))).take(7));
+    effects.push(transform(json!({"scaleH": 200, "scaleV": 200})));
+    let g = own_paint(group(441, vec![square(442, vec![])], effects), false, vec![transform(json!({"moveH": 0.001, "copies": 1000}))]);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    // The square is 50 pt across, and the last of the fill's copies lies 1 pt to its right.
+    let made = own_art_bounds(&art, 441);
+    assert!(made.len() == 6 && made.iter().all(|b| (b.x1 - 51.0).abs() < 0.01), "the last effect is left out: {made:?}");
+    assert!(close(drawn_shadow(crate::outer_effects(&g)), (120.0, 0.0, 0.0)), "the list as it stands");
+    assert!(close(drawn_shadow(&art.appearance.effects), (60.0, 0.0, 0.0)), "the art: {:?}", drawn_shadow(&art.appearance.effects));
+    let around = crate::container_outer_effects(None, &g);
+    assert!(close(drawn_shadow(&around), (60.0, 0.0, 0.0)), "around the art: {:?}", drawn_shadow(&around));
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group(440, vec![g], vec![fx("rasterize", json!({"background": "white"}))])).unwrap();
+    // 51 pt, 1 pt for the copies' shadow and 60 pt for the one around them.
+    let b = crate::preview::bounds_of(&d, &[NodeId(440)], true).unwrap();
+    assert!((111.9..115.0).contains(&b.x1), "the white background: {b:?}");
+}
+
 /// A Shaper group `id` that draws two red faces, 25 by 50 pt each and 25 pt apart (75 pt across
 /// together). Its original shapes, in the group `id` + 1, reach 175 pt across.
 fn shaper(id: u64, effects: Vec<Effect>) -> Node {
@@ -1718,6 +1751,15 @@ fn a_groups_only_fill_makes_hidden_paths_when_it_is_hidden() {
             assert_eq!(drawn.as_ref().map(hidden_in).unwrap_or_default().0, 0, "{kind}, {what}: only visible rows");
         }
     }
+    // Copies without a raster effect to carry: the original shapes reach 175 pt across, the faces 75.
+    let mut g = shaper(430, vec![transform(json!({"moveH": 100, "copies": 1}))]);
+    let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    fill.visible = false;
+    g.appearance.items = vec![AppearanceItem::Fill(fill)];
+    let art = crate::evaluate_container_rows(None, &g, crate::paints_when_shown).unwrap();
+    let bounds = hidden_in(&art).1;
+    assert!(rects_close(bounds.as_slice(), &[Rect::new(0.0, 0.0, 275.0, 50.0)]), "copied without a shadow: {bounds:?}");
+    assert_eq!(shaper_leftovers(&art, 430), 0, "the original shapes are only painted");
 }
 
 /// The copies of a Shaper group with a fill of its own are placed about the faces, with a shadow

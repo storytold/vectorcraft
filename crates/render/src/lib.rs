@@ -332,6 +332,11 @@ pub struct Renderer {
     /// How many times `three_d_bounds` was swept for art no longer held between frames.
     #[cfg(test)]
     three_d_sweeps: usize,
+    /// The effects to draw around art that `fx_art` made of an object whose copies carry raster
+    /// effects, by the art's address, with the art (weakly), when they differ from the object's own
+    /// ([`effects::outer_effects_ran`]). Entries whose art is gone are swept when a frame ends
+    /// (`let_go_of_measured`) and when an entry is added.
+    outer_ran: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// Symbol art as instances and inline graphics draw it (see [`Self::placed_art`]).
     placed_arts: FrameCache<PlacedKey, PlacedEntry>,
     /// The bitmap clock of [`placed_document`] when this frame first drew a placed document from

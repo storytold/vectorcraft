@@ -7574,8 +7574,9 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a fill
-or stroke of the group's own) or a perspective. The group's Pathfinder effects combine those faces and strokes and leave
+Rasterize or an SVG filter also listed before the Transform effect, and one with a linked opacity mask, a 3D effect,
+Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a fill or stroke of the group's own) or a
+perspective. The group's Pathfinder effects combine those faces and strokes and leave
 the original shapes out. `effect.expandAppearance` on a group with a geometry or Pathfinder effect, or with a painted
 fill or stroke of its own, turns it into an ordinary group without its original shapes.
 
@@ -8532,8 +8533,9 @@ already walks Image Trace. Short agent entry points:
   geometry effects stay live on that row's path in each copy, except that a painted row with a Transform effect that
   has Random on becomes the art it draws. The command is refused when that row's effects cannot be applied in full.
   When no brushed stroke draws brush art, for want of a paint, a width or painted art in its brush,
-  no copies are made: a shape with a fill or a stroke without a brush, as above, stays editable with all its effects,
-  and one without either leaves an empty group. A shape too complex to evaluate is refused
+  no copies are made: a shape with a fill or a stroke without a brush, as above, stays editable. It keeps all its
+  effects when its copies carry a raster effect. Otherwise it keeps its geometry and Pathfinder effects, and the
+  others, such as Rasterize, go on the group that replaces it. A shape without either leaves an empty group. A shape too complex to evaluate is refused
   with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.
