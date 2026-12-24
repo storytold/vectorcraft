@@ -11849,10 +11849,11 @@ object is written without that effect too, and a compound shape as a group of it
 group, layer or compound shape itself then paint its objects without the effect. When such an object, or a Repeater in
 it, is at 0% opacity or is hidden and left out of the file, the Repeater does not count, unless a blend's steps can show
 it: in a blend of two or more keys, they can show a key that is hidden or at 0% opacity, and such an object in a group
-that is a key. A Repeater at 0% opacity that is in no such object does count. The limit does not count what is expanded
-only to find the shapes that the fill or stroke of a group or layer paints, or for a 3D or Vector Halftone effect. It
-also leaves out what a symbol instance with an effect of its own expands, Repeaters that are only in an opacity mask,
-and those that a Pathfinder effect or compound shape finds only in the art of symbols. Print as Bitmap draws each
+that is a key. A Repeater at 0% opacity that is in no such object does count when the file includes it. In a document
+whose raster effects are drawn before the file is written, hidden Repeaters take nothing from the shown ones. The limit
+does not count what is expanded only to find the shapes that the fill or stroke of a group or layer paints, or for a 3D
+or Vector Halftone effect. It also leaves out what a symbol instance with an effect of its own expands, Repeaters that
+are only in an opacity mask, and those that a Pathfinder effect or compound shape finds only in the art of symbols. Print as Bitmap draws each
 Repeater with its distortion and effects, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each
 distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents that
 way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
@@ -11862,9 +11863,10 @@ instance that the separations recolor. It is expanded before the transparency is
 distortion, and `warnings` says so. Where the Repeater is drawn, a group, layer or compound shape around it with a fill
 or stroke of its own still loses its geometry and Pathfinder effects. When no warning about a Repeater covers that, the
 reply has a warning that such effects can be missing, in `warnings`, or in `warningDetails` for
-`object.flattenTransparency`. An export or a print job gives it for every shown group of the document, also one outside
-the pages it writes. A native file or template keeps the effects, so exporting or saving one does not give this warning,
-also when the PDF copy in the file lacks them.
+`object.flattenTransparency`. It is given once, however many groups lost their effects. An export or a print job also
+gives it for a shown group outside the pages it writes, but not for one on a layer that a print job leaves out. A native
+file or template keeps the effects, so exporting or saving one does not give this warning, also when
+the PDF copy in the file lacks them.
 The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
 `fixedTileCount`), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,

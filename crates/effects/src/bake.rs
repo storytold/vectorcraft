@@ -153,6 +153,10 @@ thread_local! {
     /// generate ([`charged_to_repeaters`], [`with_repeaters_charged`]), out of
     /// [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How many objects the hidden Repeaters that [`charged_to_repeaters`] does not take from
+    /// [`REPEATER_LEFT`] have generated in the bake that started it: at most
+    /// [`vectorcraft_doc::live::MAX_GENERATED`].
+    static HIDDEN_REPEATERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
     /// distorted Repeaters are charged to that Repeater's allowance, or [`with_repeaters_charged`]
     /// is evaluating an object, which charges every distorted Repeater in it.
@@ -270,6 +274,7 @@ impl Drop for RepeaterBudget {
     fn drop(&mut self) {
         if self.0 {
             REPEATER_LEFT.with(|c| c.set(None));
+            HIDDEN_REPEATERS.with(|c| c.set(0));
         }
     }
 }
@@ -654,17 +659,28 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
 /// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
 /// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
 /// then stays as it is, which fails an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]).
+/// ([`crate::try_whole_effects`]). In a bake that places no symbols, one that is hidden or in a hidden
+/// object takes nothing from what the shown ones may generate ([`HIDDEN_REPEATERS`]).
 fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
-    let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
+    let shared = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
+    let hidden = PLACING.with(|p| p.borrow().is_none())
+        && PLACE.with(std::cell::Cell::get) == Place::Undrawn
+        && SHOWS.with(std::cell::Cell::get) == Shows::Hidden;
+    let by_hidden = HIDDEN_REPEATERS.with(std::cell::Cell::get);
+    let before = if hidden { shared.min(vectorcraft_doc::live::MAX_GENERATED.saturating_sub(by_hidden)) } else { shared };
+    let mut left = before;
     let _inside = InRepeater::enter();
     let baked = vectorcraft_doc::live::with_placement_work(&mut left, || {
         let m = bake();
         let used = m.as_ref().map_or(0, Node::count_with_masks);
         (m, used)
     });
-    REPEATER_LEFT.with(|c| c.set(Some(left)));
+    if hidden {
+        HIDDEN_REPEATERS.with(|c| c.set(by_hidden + (before - left)));
+    } else {
+        REPEATER_LEFT.with(|c| c.set(Some(left)));
+    }
     if baked.is_none() {
         crate::note_incomplete_effect();
     }
@@ -781,10 +797,10 @@ fn writes_hidden() -> bool {
 
 /// Does `n` draw nothing outside a blend, so that a bake leaves it and everything in it out of what
 /// distorted Repeaters may generate? An object at 0% opacity and what the export does not write
-/// ([`unwritten`]). A bake that places no symbols does not know which layers its caller writes, so
-/// it leaves out the other hidden objects only.
+/// ([`unwritten`]). A bake that places no symbols does not know what its caller writes, so it leaves
+/// out all hidden objects and layers: they take nothing from the shown art.
 fn undrawn(n: &Node) -> bool {
-    let left_out = if PLACING.with(|p| p.borrow().is_some()) { unwritten(n) } else { !(n.visible || matches!(n.kind, NodeKind::Layer { .. })) };
+    let left_out = if PLACING.with(|p| p.borrow().is_some()) { unwritten(n) } else { !n.visible };
     left_out || n.opacity <= 0.0
 }
 
