@@ -170,6 +170,14 @@ struct Server {
     sides: [Option<bool>; 2],
 }
 
+impl Server {
+    /// This one with what it lacks from `linked`, the one it links to.
+    fn or(self, linked: Self) -> Self {
+        let ([width, height], [linked_width, linked_height]) = (self.sides, linked.sides);
+        Self { content: self.content || linked.content, sides: [width.or(linked_width), height.or(linked_height)] }
+    }
+}
+
 /// The ids of the paint servers of `xml` that paint. usvg uses the fallback for the others: gradients
 /// without a stop, and patterns without content or a size, neither their own nor of one they link to.
 fn servers<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
@@ -183,26 +191,28 @@ fn servers<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
     let mut found: HashMap<&str, Server> = HashMap::new();
     for start in all.keys().copied() {
         // Each link leads to one of the same kind, and is followed once.
-        let mut chain = vec![];
+        let mut chain: Vec<(&str, Server)> = vec![];
         let mut at = Some(start);
         let mut linked = Server::default();
         while let Some((id, (n, pattern))) = at.and_then(|id| Some((id, all.get(id).copied()?))) {
             if let Some(known) = found.get(id) {
-                linked = *known;
+                // In a circle of links, each has what the others have, from the next one on.
+                linked = match chain.iter().position(|(entered, _)| *entered == id) {
+                    Some(at) => chain.iter().skip(at).rev().fold(Server::default(), |linked, (_, own)| own.or(linked)),
+                    None => *known,
+                };
                 break;
             }
             // usvg doesn't read a `<title>` or an element it doesn't know.
             let content = n.children().filter_map(budget::svg_name).any(|name| if pattern { name != "style" } else { name == "stop" });
             let own = Server { content, sides: ["width", "height"].map(|name| n.attribute(name).map(side)) };
-            // A circle of links ends here.
+            // Entered: a circle of links ends here.
             found.insert(id, own);
             chain.push((id, own));
             at = href(n).and_then(|h| h.trim().strip_prefix('#')).filter(|id| all.get(id).is_some_and(|(_, p)| *p == pattern));
         }
         for (id, own) in chain.into_iter().rev() {
-            let [width, height] = own.sides;
-            let sides = [width.or(linked.sides[0]), height.or(linked.sides[1])];
-            linked = Server { content: own.content || linked.content, sides };
+            linked = own.or(linked);
             found.insert(id, linked);
         }
     }
@@ -753,8 +763,19 @@ impl<'a> Given<'a> {
 /// `currentColor`, and a `drop-shadow()` that names none. Which elements those are isn't asked: a rule
 /// usvg matches and [`Styles`] doesn't may say so.
 fn paints_current(xml: &roxmltree::Document) -> bool {
-    let text = xml.input_text().to_ascii_lowercase();
-    ["currentcolor", "drop-shadow"].iter().any(|k| text.contains(k))
+    has_word(xml, &["currentcolor", "drop-shadow"])
+}
+
+/// Does the value of an attribute or a style sheet in `xml` hold one of `words` (in lowercase), in any
+/// case? An SVG may write its characters as references (`current&#67;olor`), which its text doesn't
+/// show.
+pub(crate) fn has_word(xml: &roxmltree::Document, words: &[&str]) -> bool {
+    let holds = |value: &str| {
+        let value = value.to_ascii_lowercase();
+        words.iter().any(|word| value.contains(word))
+    };
+    xml.descendants().any(|n| n.attributes().any(|a| holds(a.value())))
+        || sheets(xml).flat_map(|n| n.children()).filter(XNode::is_text).filter_map(|t| t.text()).any(holds)
 }
 
 /// The warning for an SVG that can't be read with the colors [`readable`] writes: too large then. It is
@@ -1011,7 +1032,7 @@ mod tests {
     fn a_fallback_for_a_paint_server_that_is_missing_is_named() {
         let named = |link: &str| {
             let svg = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"><stop/></linearGradient><radialGradient id="linked" href="#g"/><linearGradient id="empty"/><pattern id="p"/><pattern id="round" href="#p"/><linearGradient id="self" href="#self"/><pattern id="mixed" href="#g"/><pattern id="tile" width="5" height="5"><path/></pattern><pattern id="tiled" href="#tile"/><pattern id="flat" width="0" href="#tile"/><pattern id="sizeless"><path/></pattern><pattern id="titled" width="5" height="5"><title/></pattern><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"><stop/></linearGradient><radialGradient id="linked" href="#g"/><linearGradient id="empty"/><pattern id="p"/><pattern id="round" href="#p"/><linearGradient id="self" href="#self"/><pattern id="mixed" href="#g"/><pattern id="tile" width="5" height="5"><path/></pattern><pattern id="tiled" href="#tile"/><pattern id="flat" width="0" href="#tile"/><pattern id="sizeless"><path/></pattern><pattern id="titled" width="5" height="5"><title/></pattern><pattern id="wide" width="5" href="#high"/><pattern id="high" height="5" href="#full"/><pattern id="full" href="#wide"><path/></pattern><pattern id="round-full" href="#full"/><pattern id="round-flat" width="5" href="#flat-2"/><pattern id="flat-2" href="#round-flat"><path/></pattern><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"##
             );
             let before = roxmltree::Document::parse(&svg).unwrap();
             let text = readable(&svg, &before).0.unwrap();
@@ -1025,8 +1046,11 @@ mod tests {
         assert!(named("#linked").is_empty(), "it has the stops of the one it links to");
         assert!(named("#tile").is_empty());
         assert!(named("#tiled").is_empty(), "it has the content and size of the one it links to");
+        for id in ["wide", "high", "full", "round-full"] {
+            assert!(named(&format!("#{id}")).is_empty(), "#{id} has what the others of its circle of links have");
+        }
         // One without stops, content or a size has the fallback's color.
-        for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless", "titled"] {
+        for id in ["empty", "p", "round", "self", "mixed", "flat", "sizeless", "titled", "round-flat", "flat-2"] {
             assert_eq!(named(&format!("#{id}")), [format!("url(#{id}) lab(1 2 3)")]);
         }
     }

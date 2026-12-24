@@ -198,6 +198,9 @@ fn an_unreadable_current_color_is_named_only_where_it_paints() {
         r##"<style>path:first-child{fill:currentColor}</style><g><path d="M0 0h9v9z"/></g>"##,
         r##"<path d="M0 0h9v9z" color="currentColor" fill="currentColor"/>"##,
         r##"<path d="M0 0h9v9z" fill="#00f" style="filter:drop-shadow(2px 2px 2px)"/>"##,
+        // Written with a character reference.
+        r##"<path d="M0 0h9v9z" fill="current&#67;olor"/>"##,
+        r##"<style>path{fill:current&#67;olor}</style><path d="M0 0h9v9z"/>"##,
     ] {
         let (_, warnings) = open(&format!(r##"<g color="lab(1 2 3)">{inside}</g>"##));
         assert!(warnings.iter().any(|w| w.contains("lab(1 2 3)")), "{inside}: {warnings:?}");

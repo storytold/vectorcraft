@@ -40,7 +40,7 @@ mod importer;
 mod layers;
 mod prepass;
 
-pub(crate) use colors::{is_color, sheet_edits};
+pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
 use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};

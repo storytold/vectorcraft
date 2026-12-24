@@ -96,6 +96,25 @@ fn current_color_and_context_colours_are_the_texts() {
             assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{doc}: {art:?}");
         }
     }
+    // A selector's value changes only with the attribute it selects, wherever the keyword is in it.
+    for (attribute, value) in
+        [("class", "x CONTEXT-FILL"), ("class", "x context-stroke y"), ("data-k", "fill: context-fill"), ("style", "stroke:context-stroke")]
+    {
+        let sheet = format!("<style>/* [it's] */[{attribute}=\"{value}\"]{{fill:#0f0}}.b{{fill:context-fill}}</style>");
+        let doc = plain.replace("fill=\"#f00\"", &format!(r#"{attribute}="{value}""#)).replace("<g id", &format!("{sheet}<g id"));
+        let doc = doc.replace("</g>", r#"<path class="b" d="M0 0h5v-5z"/></g>"#);
+        let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art)).unwrap();
+        assert!(art.contains(&Paint::solid(Color::rgb8(0, 255, 0))), "{doc}: {art:?}");
+        assert!(art.contains(&Paint::solid(BLUE)), "a value after the selector: {doc}: {art:?}");
+    }
+    // Written with character references.
+    for keyword in ["current&#67;olor", "context&#45;fill"] {
+        for (fill, sheet) in [(format!(r#"fill="{keyword}""#), String::new()), (String::new(), format!("<style>path{{fill:{keyword}}}</style>"))] {
+            let doc = plain.replace("fill=\"#f00\"", &fill).replace("<g id", &format!("{sheet}<g id"));
+            let (art, coloured) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
+            assert!(coloured && fills(&art).contains(&Paint::solid(BLUE)), "{doc}: {coloured} {:?}", fills(&art));
+        }
+    }
     // An entity's text and an attribute with a prefix are values too.
     for (fill, sheet) in [("class=\"a\"", "<style>.a{fill:&c;}</style>"), ("fill=\"&c;\"", ""), ("s:fill=\"context-fill\"", "")] {
         let doc = plain.replace("fill=\"#f00\"", fill).replace("<g id", &format!("{sheet}<g id"));
