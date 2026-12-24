@@ -1053,7 +1053,7 @@ pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
-pub(crate) use paint::painting_tool_of;
+pub(crate) use paint::{colorized_images, painting_tool_of};
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
 pub(crate) use vectorcraft_doc::range::parse_range;

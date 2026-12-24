@@ -511,7 +511,7 @@ const KEEP_PATHS: &[&str] = &["paint.setFill", "paint.setStroke", "stroke.set", 
 
 /// Runs `f`, then puts back the paint for new art, the active Fill or Stroke proxy, the last color
 /// and gradient and the recent colors as they were before it.
-fn keeping_paint<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
+pub(super) fn keeping_paint<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
     let kept = {
         let s = h.session.borrow();
         (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone())

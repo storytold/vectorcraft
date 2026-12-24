@@ -740,8 +740,287 @@ fn stale_and_foreign_placed_items_are_refused() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A document in color mode `mode` with an embedded 2 × 1 image of `blob`.
+fn with_image(mode: &str, blob: vectorcraft_doc::ImageBlob) -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": mode})).unwrap();
+    let id = s
+        .edit("Place", |d, _| {
+            d.images.insert("pixels".into(), blob);
+            let id = d.alloc_id();
+            let im = vectorcraft_doc::ImageObject {
+                key: "pixels".into(),
+                width: 2,
+                height: 1,
+                xf: Default::default(),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            d.insert(d.default_layer(), 0, vectorcraft_doc::Node::new(id, NodeKind::Image(Box::new(im))))?;
+            Ok(id)
+        })
+        .unwrap();
+    (s, id)
+}
+
+/// A 2 × 1 PNG with `layout`'s channels, each sample mid gray.
+fn png_of(layout: craft_image_codecs::ChannelLayout, channels: usize) -> vectorcraft_doc::ImageBlob {
+    let img = craft_image_codecs::Image::from_raw(2, 1, layout, craft_image_codecs::SampleType::U8, vec![128; 2 * channels]).unwrap();
+    vectorcraft_doc::ImageBlob::png(
+        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap(),
+    )
+}
+
+fn gray_blob() -> vectorcraft_doc::ImageBlob {
+    vectorcraft_doc::ImageBlob::png(gray_png(2, 1))
+}
+
+/// The color image `id` is drawn in.
+fn colorize_of(s: &Session, id: NodeId) -> Option<vectorcraft_color::Paint> {
+    s.active().unwrap().doc.node(id).unwrap().extras().colorize.as_deref().cloned()
+}
+
+/// How many `paint.setFill` commands the journal holds.
+fn fills_run(s: &Session) -> usize {
+    s.journal.iter().filter(|(id, _)| id == "paint.setFill").count()
+}
+
+/// The writes of one run share its undo step.
 #[test]
-fn members_not_available_yet_check_the_image_first() {
+fn colorize_and_overprint_in_one_run_make_one_undo_step() {
+    let base = folder("color-one-run");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let before = undo_steps(&s);
+    log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255; r.colorize(c); r.overprint = true;");
+    assert!(colorize_of(&s, id).is_some());
+    assert!(s.active().unwrap().doc.node(id).unwrap().colorize_overprints());
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(colorize_of(&s, id), None);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorize_draws_a_gray_image_in_the_color_in_one_undo_step() {
+    use vectorcraft_color::{Color, Paint};
+    let base = folder("colorize");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let (before, new_art, recent) = (undo_steps(&s), s.paint.fill.clone(), s.recent_colors.clone());
+    let red = "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255;";
+    let out = log(&mut s, &base, &format!("{red} vc.log(r.colorizedGrayscale); vc.log(r.colorize(c) === undefined); vc.log(r.colorizedGrayscale);"));
+    assert_eq!(out, [json!(false), json!(true), json!(true)]);
+    assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!((s.paint.fill.clone(), s.recent_colors.clone()), (new_art, recent), "the paint for new art stays");
+
+    // The color the image has records nothing and runs no command.
+    assert_eq!(fills_run(&s), 1);
+    log(&mut s, &base, &format!("{red} r.colorize(c);"));
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(fills_run(&s), 1);
+
+    log(&mut s, &base, "var c = new CMYKColor(); c.magenta = 100; app.activeDocument.rasterItems[0].colorize(c);");
+    assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 })));
+    assert_eq!(undo_steps(&s), before + 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(colorize_of(&s, id), Some(Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 })));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An RGB color is stored as CMYK in a CMYK document, and giving it again records nothing.
+#[test]
+fn colorize_with_an_rgb_color_in_a_cmyk_document_repeats_without_a_step() {
+    use vectorcraft_color::{Color, Paint};
+    let base = folder("colorize-cmyk");
+    let (mut s, id) = with_image("cmyk", gray_blob());
+    let before = undo_steps(&s);
+    let text = "var c = new RGBColor(); c.red = 200; c.green = 30; c.blue = 60; app.activeDocument.rasterItems[0].colorize(c);";
+    log(&mut s, &base, text);
+    let first = colorize_of(&s, id);
+    assert!(matches!(first, Some(Paint::Solid { color: Color::Cmyk { .. }, .. })), "{first:?}");
+    assert_eq!(undo_steps(&s), before + 1);
+    log(&mut s, &base, text);
+    assert_eq!(colorize_of(&s, id), first);
+    assert_eq!(undo_steps(&s), before + 1);
+    assert_eq!(fills_run(&s), 1, "the second run runs no command");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorize_refuses_other_colors_and_images_without_changing_them() {
+    use craft_image_codecs::ChannelLayout;
+    let base = folder("colorize-refused");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let before = undo_steps(&s);
+    for color in ["new GrayColor()", "new LabColor()", "new NoColor()", "new SpotColor()", "new GradientColor()"] {
+        let e = failure(&mut s, &base, &format!("app.activeDocument.rasterItems[0].colorize({color});"));
+        assert!(e.contains("must be an RGBColor or a CMYKColor"), "{color}: {e}");
+    }
+    for (value, message) in [("5", "must be a color object"), ("", "must be a color object"), ("{typename: 'RGBColor', red: 300}", "from 0 to 255")] {
+        let e = failure(&mut s, &base, &format!("app.activeDocument.rasterItems[0].colorize({value});"));
+        assert!(e.contains(message), "{value}: {e}");
+    }
+    assert_eq!(colorize_of(&s, id), None);
+    assert_eq!(undo_steps(&s), before);
+
+    let red = "var c = new RGBColor(); c.red = 255; app.activeDocument.rasterItems[0].colorize(c);";
+    for (blob, message) in [
+        (png_of(ChannelLayout::Rgb, 3), "only a grayscale or 1-bit image can be colorized"),
+        (png_of(ChannelLayout::GrayA, 2), "a process color can't colorize a grayscale image with transparency"),
+    ] {
+        let (mut s, id) = with_image("rgb", blob);
+        let before = undo_steps(&s);
+        let e = failure(&mut s, &base, red);
+        assert!(e.contains(message), "{e}");
+        assert_eq!(colorize_of(&s, id), None, "{message}");
+        assert!(s.active().unwrap().doc.node(id).unwrap().appearance.items.is_empty(), "{message}: no fill was added");
+        assert_eq!(undo_steps(&s), before, "{message}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An image with an alpha channel takes black, which in a CMYK document is the black ink alone.
+#[test]
+fn colorize_takes_black_on_an_image_with_an_alpha_channel() {
+    use vectorcraft_color::{Color, Paint};
+    let base = folder("colorize-alpha");
+    let rgb = ("rgb", "var c = new RGBColor();", Color::Rgb { r: 0.0, g: 0.0, b: 0.0 });
+    let cmyk = ("cmyk", "var c = new CMYKColor(); c.black = 100;", Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 });
+    for (mode, color, stored) in [rgb, cmyk] {
+        let (mut s, id) = with_image(mode, png_of(craft_image_codecs::ChannelLayout::GrayA, 2));
+        log(&mut s, &base, &format!("{color} app.activeDocument.rasterItems[0].colorize(c);"));
+        assert_eq!(colorize_of(&s, id), Some(Paint::solid(stored)), "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn raster_overprint_follows_the_color_of_a_colorized_image() {
+    let base = folder("overprint");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    let before = undo_steps(&s);
+    let overprints = |s: &Session| s.active().unwrap().doc.node(id).unwrap().colorize_overprints();
+    let set = |on: bool| format!("var r = app.activeDocument.rasterItems[0]; r.overprint = {on}; vc.log(r.overprint);");
+    let e = failure(&mut s, &base, &set(true));
+    assert!(e.contains("only a colorized grayscale image can overprint"), "{e}");
+    assert_eq!(log(&mut s, &base, &set(false)), [json!(false)]);
+    assert_eq!(undo_steps(&s), before);
+
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+    let before = undo_steps(&s);
+    for (on, steps) in [(false, 0), (true, 1), (true, 1), (false, 2)] {
+        assert_eq!(log(&mut s, &base, &set(on)), [json!(on)]);
+        assert_eq!(overprints(&s), on);
+        assert_eq!(undo_steps(&s), before + steps, "overprint = {on}");
+    }
+    let e = failure(&mut s, &base, "app.activeDocument.rasterItems[0].overprint = 1;");
+    assert!(e.contains("overprint must be true or false"), "{e}");
+
+    // A fill added to the image follows the property, and one that differs from the color reads false.
+    let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+    let mut fill = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black));
+    *fill.overprint_mut() = true;
+    s.edit("Fill", |d, _| {
+        d.node_mut(id).unwrap().appearance.items.push(fill);
+        Ok(())
+    })
+    .unwrap();
+    let fills = |s: &Session| s.active().unwrap().doc.node(id).unwrap().appearance.items.iter().map(|i| i.overprint()).collect::<Vec<_>>();
+    let before = undo_steps(&s);
+    assert_eq!(log(&mut s, &base, "vc.log(app.activeDocument.rasterItems[0].overprint);"), [json!(false)]);
+    for (on, steps) in [(false, 1), (true, 2), (true, 2)] {
+        assert_eq!(log(&mut s, &base, &set(on)), [json!(on)]);
+        assert_eq!((overprints(&s), fills(&s)), (on, vec![on]), "overprint = {on}");
+        assert_eq!(undo_steps(&s), before + steps, "overprint = {on}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorize_and_overprint_refuse_a_locked_or_hidden_image() {
+    let base = folder("color-locked");
+    let (mut s, id) = with_image("rgb", gray_blob());
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+    let color = colorize_of(&s, id);
+    let refused = |s: &mut Session, message: &str| {
+        let before = undo_steps(s);
+        for text in ["r.colorize(new CMYKColor());", "r.overprint = true;"] {
+            let e = failure(s, &base, &format!("var r = app.activeDocument.rasterItems[0]; {text}"));
+            assert!(e.contains(&format!("Cannot edit RasterItem {}", id.0)) && e.contains(message), "{text}: {e}");
+        }
+        // The color and the overprint the image has are not a change.
+        log(s, &base, "var r = app.activeDocument.rasterItems[0], c = new RGBColor(); c.red = 255; r.colorize(c); r.overprint = false;");
+        assert_eq!(colorize_of(s, id), color, "{message}");
+        assert!(!s.active().unwrap().doc.node(id).unwrap().colorize_overprints(), "{message}");
+        assert_eq!(undo_steps(s), before, "{message}");
+    };
+    for (field, set_to) in [("locked", true), ("visible", false)] {
+        s.execute("object.setProps", &json!({"ids": [id.0], field: set_to})).unwrap();
+        refused(&mut s, "is hidden or locked");
+        s.execute("object.setProps", &json!({"ids": [id.0], field: !set_to})).unwrap();
+    }
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    refused(&mut s, "on a locked artboard");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn colorants_name_the_inks_of_the_image() {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let base = folder("colorants");
+    let plate = |name: &str, cmyk| InkPlate { name: name.into(), cmyk, data: vec![255, 0] };
+    let plates = vec![plate("Harbor Blue", [1.0, 0.4, 0.0, 0.0]), plate("Black", [0.0, 0.0, 0.0, 1.0])];
+    let separated = ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap();
+    let cmyk = ImageBlob::cmyk_tiff(&vectorcraft_doc::cmyk::Inks { width: 2, height: 1, data: vec![0; 8] }).unwrap();
+    let read = "vc.log(app.activeDocument.rasterItems[0].colorants);";
+    for (blob, names) in [
+        (separated, json!(["Harbor Blue", "Black"])),
+        (cmyk, json!(["Cyan", "Magenta", "Yellow", "Black"])),
+        (png_of(craft_image_codecs::ChannelLayout::Rgb, 3), json!([])),
+        (gray_blob(), json!([])),
+        // Its header is not read, so `channels` throws, but it has no inks to name.
+        (ImageBlob::new("image/webp", b"RIFF\x0c\0\0\0WEBPVP8L\0\0\0\0".to_vec()), json!([])),
+    ] {
+        let (mut s, _) = with_image("cmyk", blob);
+        assert_eq!(log(&mut s, &base, read), [names]);
+    }
+
+    // A colorized image names the spot swatch its color is linked to, and no ink for a process color.
+    let (mut s, id) = with_image("cmyk", gray_blob());
+    let ink = json!({"name": "Harbor Blue", "color": {"c": 100, "m": 40, "y": 0, "k": 0}, "spot": true});
+    s.execute("swatch.new", &ink).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Harbor Blue"})).unwrap();
+    assert_eq!(log(&mut s, &base, read), [json!(["Harbor Blue"])]);
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 40, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(log(&mut s, &base, read), [json!([])]);
+    // A global process swatch is linked to the color as a spot swatch is, and is not an ink.
+    let global = json!({"name": "Dock Red", "color": {"c": 0, "m": 90, "y": 80, "k": 0}, "global": true});
+    s.execute("swatch.new", &global).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Dock Red"})).unwrap();
+    let paint = colorize_of(&s, id);
+    assert!(matches!(&paint, Some(vectorcraft_color::Paint::Solid { swatch: Some(name), .. }) if name == "Dock Red"), "{paint:?}");
+    assert_eq!(log(&mut s, &base, read), [json!([])]);
+
+    // Colorizing in the components of the linked swatch takes the link off once, and then changes nothing.
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Harbor Blue"})).unwrap();
+    let before = undo_steps(&s);
+    let same = "var c = new CMYKColor(); c.cyan = 100; c.magenta = 40; app.activeDocument.rasterItems[0].colorize(c);";
+    for _ in 0..2 {
+        assert_eq!(log(&mut s, &base, &format!("{same} {read}")), [json!([])]);
+        assert_eq!(colorize_of(&s, id), Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::Cmyk { c: 1.0, m: 0.4, y: 0.0, k: 0.0 })));
+        assert_eq!(undo_steps(&s), before + 1);
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn image_members_check_the_image_first() {
     let base = folder("later");
     let a = base.join("main/a.png");
     std::fs::write(&a, gray_png(4, 4)).unwrap();
@@ -753,11 +1032,14 @@ fn members_not_available_yet_check_the_image_first() {
         "var d = app.activeDocument, p = d.placedItems[0], n = d.placedItems.add(), m = [];\
          try { n.contentVariable; } catch (e) { m.push(e.message); }\
          p.embed(); try { p.contentVariable; } catch (e) { m.push(e.message); }\
-         var r = d.rasterItems[0]; try { r.colorize; } catch (e) { m.push(e.message); }\
-         r.remove(); try { r.overprint; } catch (e) { m.push(e.message); }\
+         var r = d.rasterItems[0]; r.remove();\
+         try { r.colorize(5); } catch (e) { m.push(e.message); }\
+         try { r.overprint = 5; } catch (e) { m.push(e.message); }\
+         try { r.colorants; } catch (e) { m.push(e.message); }\
          vc.log(m);",
     );
-    assert_eq!(out, vec![json!(["PlacedItem.file is required", "Stale page item", "RasterItem.colorize is not available yet", "Stale page item"])]);
+    let stale = "Stale page item";
+    assert_eq!(out, vec![json!(["PlacedItem.file is required", stale, stale, stale, stale])]);
     let _ = std::fs::remove_dir_all(base);
 }
 
