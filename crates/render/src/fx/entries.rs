@@ -1,4 +1,5 @@
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
 use super::renderer::PlacedOutline;
@@ -116,8 +117,9 @@ pub(crate) struct PlacedReach {
 
 /// What the places of a path's Rasterize image share while [`Renderer::draw_staged`] draws them: what
 /// is made of its stage, the node the image is made from, the same way in each place. One draw of
-/// the places makes it and lets go of it. The caches of a stage that is kept across frames hold its
-/// geometry and its group.
+/// the places makes it and lets go of it. When the places are drawn inside those of another image,
+/// the draw of the outermost places does that for the stages kept across frames
+/// ([`Self::inside`]). The caches of such a stage hold its geometry and its group.
 pub(crate) struct StagePlaces {
     pub(super) stage: Arc<Node>,
     /// Whether the stage is kept across frames.
@@ -135,7 +137,12 @@ pub(crate) struct StagePlaces {
     /// The outline of the images in the group, and whether a trimmed stroke fell back to keeping its
     /// lobes in it.
     pub(super) outline: OnceCell<(PlacedOutline, bool)>,
+    /// The places of the kept stages drawn inside these places.
+    inside: RefCell<HashMap<StageKey, std::rc::Rc<Self>>>,
 }
+
+/// The address of a kept stage, and the raster effects resolution and the brushes it is drawn with.
+type StageKey = (usize, (u64, u64));
 
 impl StagePlaces {
     pub(super) fn of(stage: Arc<Node>, kept: bool) -> Self {
@@ -148,7 +155,16 @@ impl StagePlaces {
             art: OnceCell::new(),
             reach: RefCell::default(),
             outline: OnceCell::new(),
+            inside: RefCell::default(),
         }
+    }
+
+    /// The places of `stage`, a stage kept across frames that is drawn inside these places with the
+    /// resolution and the brushes `at`: the same for each of these places.
+    pub(super) fn inside(&self, stage: &Arc<Node>, at: (u64, u64)) -> std::rc::Rc<Self> {
+        // The entry holds the stage, so no other node takes its address.
+        let key = (Arc::as_ptr(stage) as usize, at);
+        self.inside.borrow_mut().entry(key).or_insert_with(|| std::rc::Rc::new(Self::of(stage.clone(), true))).clone()
     }
 
     /// Whether `group` is the group made of the stage.

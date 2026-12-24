@@ -65,8 +65,25 @@ impl FxArtWarnings {
     }
 }
 
+impl StagePlaces {
+    /// The art of the group made of the stage, which `make` makes for the first place. The warnings
+    /// recorded while it was made are repeated in each later place.
+    pub(super) fn shared_art(&self, make: impl FnOnce() -> Arc<Node>) -> Arc<Node> {
+        if let Some((art, warnings)) = self.art.get() {
+            warnings.replay();
+            return art.clone();
+        }
+        let (art, warnings) = FxArtWarnings::capture(make);
+        let _ = self.art.set((art.clone(), warnings));
+        art
+    }
+}
+
 #[cfg(test)]
 thread_local! {
+    /// How many times effect art was made on this thread ([`Renderer::make_fx_art`]).
+    pub(crate) static FX_ARTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// How many silhouettes of drop shadows and outer glows renderers on this thread have drawn:
     /// one per shadow or glow raster made ([`Renderer::shadow_raster`]) and per one drawn through a
     /// filter layer ([`Renderer::draw_shadow_filter`]).
@@ -697,6 +714,8 @@ impl Renderer {
     /// that charge no symbols and no band pixels, outside Rasterize bands ([`PlacedImages`]); each
     /// placement keeps its own rasters in its own cache slots. The painted bounds of `stage`, and
     /// what is made of one that is not kept, are made once for all of them too ([`StagePlaces`]).
+    /// Drawn inside the placements of another image, a kept `stage` has its painted bounds taken
+    /// once for all of those as well.
     fn draw_staged(
         &mut self,
         ctx: &mut RenderContext,
@@ -710,8 +729,15 @@ impl Renderer {
         let colors = (f.ink, f.plates.is_some(), self.bitmap_ink_pass);
         let (shared, placed) = images.as_ref().map(|images| images.drawn_in(colors)).unzip();
         let place = self.fx_place;
-        let places = (maps.len() > 1).then(|| std::rc::Rc::new(StagePlaces::of(stage.clone(), kept)));
-        let outer_places = std::mem::replace(&mut self.fx_places, places);
+        let outer_places = self.fx_places.take();
+        self.fx_places = match &outer_places {
+            Some(outer) if kept => {
+                let doc = f.symbols.document();
+                Some(outer.inside(&stage, (doc_raster_ppi(doc).to_bits(), self.brushes.library_key(doc, self.stamp))))
+            }
+            // The one place of an image can hold the places of others.
+            _ => (maps.len() > 1 || outer_places.is_some()).then(|| std::rc::Rc::new(StagePlaces::of(stage.clone(), kept))),
+        };
         for (k, map) in maps.iter().enumerate() {
             let det = map.determinant();
             if !(det.is_finite() && det.abs() > 1e-12) {
@@ -989,18 +1015,9 @@ impl Renderer {
         let (image, inside) = (self.fx_placement.take(), self.fx_placed.take());
         let images = placed.then_some(GroupImages { image, inside });
         let places = self.fx_places.clone().filter(|p| p.holds(a));
-        let art = match places.as_ref().and_then(|p| p.art.get()) {
-            Some((art, warnings)) => {
-                warnings.replay();
-                art.clone()
-            }
-            None => {
-                let (art, warnings) = FxArtWarnings::capture(|| self.group_art(f, a, cache));
-                if let Some(places) = &places {
-                    let _ = places.art.set((art.clone(), warnings));
-                }
-                art
-            }
+        let art = match &places {
+            Some(places) => places.shared_art(|| self.group_art(f, a, cache)),
+            None => self.group_art(f, a, cache),
         };
         self.with_placed_resources(f, a, |r, f| r.draw_made_fx_art(ctx, f, a, cache, &art, images));
     }
@@ -1320,6 +1337,8 @@ impl Renderer {
 
     /// The art [`Self::fx_art`] draws for `a`, made now.
     fn make_fx_art(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Arc<Node> {
+        #[cfg(test)]
+        FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
         let placed = crate::placed_document::shown_resources(symbols, a);
         let placed_symbols = placed.as_deref().map(|d| d.symbol_boxes().quick());
         let symbols = placed_symbols.as_ref().unwrap_or(symbols);

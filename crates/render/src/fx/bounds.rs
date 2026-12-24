@@ -103,7 +103,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn geometry_evaluations() -> usize {
+pub(crate) fn geometry_evaluations() -> usize {
     GEOMETRY_EVALUATIONS.get()
 }
 

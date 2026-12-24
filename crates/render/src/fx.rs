@@ -103,6 +103,8 @@ pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, shape_bounds_measures, silhouettes};
 pub(crate) use work::WorkAsked;
+#[cfg(test)]
+pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};
 
 #[cfg(test)]
 mod tests;

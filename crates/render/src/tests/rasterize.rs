@@ -917,13 +917,14 @@ fn in_symbol(d: &Document) -> Document {
     d
 }
 
-/// A Rasterize image in 11 places, `last` around them, and all of that in 11 places.
-fn places_in_places(last: (&'static str, Value)) -> [(&'static str, Value); 4] {
+/// A Rasterize image in 11 places, `last` around them, and all of that in one place more than
+/// `copies`.
+fn places_in_places(last: (&'static str, Value), copies: u32) -> [(&'static str, Value); 4] {
     [
         ("rasterize", hard(json!({"background": "white"}))),
         ("distort.transform", json!({"moveH": 1, "copies": 10})),
         last,
-        ("distort.transform", json!({"moveV": 1, "copies": 10})),
+        ("distort.transform", json!({"moveV": 1, "copies": copies})),
     ]
 }
 
@@ -932,35 +933,111 @@ fn hard_shadow() -> (&'static str, Value) {
     ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 0, "color": "#00ff00"}))
 }
 
-/// `d` drawn by a renderer of its own, how many groups of placed images it measured, how many
-/// outlines of them it made and how many paths' painted bounds it took.
-fn measured(d: &Document) -> (Rendered, [usize; 3]) {
-    let counts = || [crate::fx::PLACED_MEASURES.get(), crate::fx::PLACED_OUTLINES.get(), crate::fx::shape_bounds_measures()];
+/// What a renderer worked out to draw a document once.
+struct Work {
+    /// The groups of placed images measured.
+    groups: usize,
+    /// The outlines of placed images made.
+    outlines: usize,
+    /// The painted bounds of paths taken.
+    painted: usize,
+    /// The times geometry effects were applied to a path.
+    geometry: usize,
+    /// The times the art of an object with effects was made.
+    arts: usize,
+}
+
+/// `d` drawn by a renderer of its own, and the work that took.
+fn measured(d: &Document) -> (Rendered, Work) {
+    let counts = || Work {
+        groups: crate::fx::PLACED_MEASURES.get(),
+        outlines: crate::fx::PLACED_OUTLINES.get(),
+        painted: crate::fx::shape_bounds_measures(),
+        geometry: crate::fx::geometry_evaluations(),
+        arts: crate::fx::FX_ARTS_MADE.get(),
+    };
     let mut renderer = Renderer::new();
     renderer.threads = 1;
     let before = counts();
     let r = renderer.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
     let after = counts();
-    (r, std::array::from_fn(|i| after[i] - before[i]))
+    let work = Work {
+        groups: after.groups - before.groups,
+        outlines: after.outlines - before.outlines,
+        painted: after.painted - before.painted,
+        geometry: after.geometry - before.geometry,
+        arts: after.arts - before.arts,
+    };
+    (r, work)
 }
 
-/// The 11 places of a group of 11 placed images share its measurements, its outline and the
-/// geometry of the path in one draw, for a path that is the art of a symbol as for one in a layer,
+/// The 11 places of a group of 11 placed images share its measurements, its outline and the painted
+/// bounds of the image in one draw, for a path that is the art of a symbol as for one in a layer,
 /// and both draw the same.
 #[test]
 fn the_places_of_a_symbols_path_share_the_placed_image_group() {
     let feather = ("stylize.feather", json!({"radius": 2}));
     for (last, outlines) in [(hard_shadow(), 0), (feather, 1)] {
         let id = last.0;
-        let d = doc(triangle(), &places_in_places(last), 72.0);
+        let d = doc(triangle(), &places_in_places(last, 10), 72.0);
         let (alone, in_layer) = measured(&d);
         let (placed, in_art) = measured(&in_symbol(&d));
-        assert_eq!((in_layer[0], in_layer[1]), (1, outlines), "{id}, in a layer");
-        assert_eq!((in_art[0], in_art[1]), (1, outlines), "{id}, in a symbol");
+        assert_eq!((in_layer.groups, in_layer.outlines, in_layer.painted), (1, outlines, 1), "{id}, in a layer");
+        assert_eq!((in_art.groups, in_art.outlines, in_art.painted), (1, outlines, 1), "{id}, in a symbol");
         assert_eq!(alone.pixels.len(), placed.pixels.len());
         assert_eq!(alone.pixels.iter().zip(&placed.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0, "{id}");
         assert!(placed.pixels.iter().any(|v| *v > 0), "{id}");
     }
+}
+
+/// A group of placed images in 11 places has its art made as often in one draw as one in 2 places.
+#[test]
+fn the_places_of_a_placed_image_group_share_its_art() {
+    for symbol in [false, true] {
+        let arts = |copies| {
+            let d = doc(triangle(), &places_in_places(hard_shadow(), copies), 72.0);
+            measured(&if symbol { in_symbol(&d) } else { d }).1.arts
+        };
+        let few = arts(1);
+        assert!(few > 0, "in a symbol: {symbol}");
+        assert_eq!(arts(10), few, "in a symbol: {symbol}");
+    }
+}
+
+/// The geometry effects before a Rasterize effect are applied as often in one draw for an image in
+/// 11 places as for one in 2.
+#[test]
+fn the_places_of_a_path_share_its_geometry() {
+    for symbol in [false, true] {
+        let geometry = |copies: u32| {
+            let fx = [
+                ("path.offsetPath", json!({"offset": 2})),
+                ("rasterize", hard(json!({"background": "white"}))),
+                ("distort.transform", json!({"moveH": 2, "copies": copies})),
+            ];
+            let d = doc(triangle(), &fx, 72.0);
+            measured(&if symbol { in_symbol(&d) } else { d }).1.geometry
+        };
+        let few = geometry(1);
+        assert!(few > 0, "in a symbol: {symbol}");
+        assert_eq!(geometry(10), few, "in a symbol: {symbol}");
+    }
+}
+
+/// An image placed inside the one place of a second image, itself inside the 11 places of a third,
+/// has its painted bounds taken once in one draw.
+#[test]
+fn painted_bounds_are_shared_through_an_image_in_one_place() {
+    let fx = [
+        ("rasterize", hard(json!({"background": "white"}))),
+        ("distort.transform", json!({"moveH": 1, "copies": 10})),
+        hard_shadow(),
+        ("distort.transform", json!({"moveH": 5})),
+        hard_shadow(),
+        ("distort.transform", json!({"moveV": 1, "copies": 10})),
+    ];
+    let d = doc(triangle(), &fx, 72.0);
+    assert_eq!((measured(&d).1.painted, measured(&in_symbol(&d)).1.painted), (1, 1));
 }
 
 /// The painted bounds that a path's Rasterize image is made over are taken once for all its places
@@ -971,7 +1048,7 @@ fn the_places_of_a_path_share_its_painted_bounds() {
     let d = doc(triangle(), &fx, 72.0);
     let (alone, in_layer) = measured(&d);
     let (placed, in_art) = measured(&in_symbol(&d));
-    assert_eq!((in_layer[2], in_art[2]), (1, 1));
+    assert_eq!((in_layer.painted, in_art.painted), (1, 1));
     assert_eq!(alone.pixels.len(), placed.pixels.len());
     assert_eq!(alone.pixels.iter().zip(&placed.pixels).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0);
     // The original, on top, shows its art, and the last copy, 20 pt to the right and lowest, the
@@ -985,7 +1062,7 @@ fn the_places_of_a_path_share_its_painted_bounds() {
 fn placed_image_groups_of_two_symbols_are_not_shared() {
     use vectorcraft_doc::{NodeKind, Symbol};
 
-    let mut d = in_symbol(&doc(triangle(), &places_in_places(hard_shadow()), 72.0));
+    let mut d = in_symbol(&doc(triangle(), &places_in_places(hard_shadow(), 10), 72.0));
     let mut blue = Node::clone(&d.symbols[0].art);
     let effects = std::mem::take(&mut blue.appearance.effects);
     blue.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
@@ -993,8 +1070,8 @@ fn placed_image_groups_of_two_symbols_are_not_shared() {
     d.symbols.push(Symbol { dynamic: false, name: "Blue".into(), art: std::sync::Arc::new(blue) });
     let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blue".into(), xf: Affine::translate((50.0, 0.0)) });
     d.insert(Some(d.layers[0].id), 0, instance).unwrap();
-    let (r, counts) = measured(&d);
-    assert_eq!(counts[0], 2);
+    let (r, work) = measured(&d);
+    assert_eq!((work.groups, work.painted), (2, 2));
     // The first place of each: the others start 1 pt further right or down.
     assert_eq!((pixel(&r, 10, 10), pixel(&r, 60, 10)), ([255, 0, 0, 255], [0, 0, 255, 255]));
 }
@@ -1003,7 +1080,7 @@ fn placed_image_groups_of_two_symbols_are_not_shared() {
 /// new renderer does.
 #[test]
 fn a_symbols_placed_image_group_is_made_again_when_the_symbol_is_edited() {
-    let fx = places_in_places(hard_shadow());
+    let fx = places_in_places(hard_shadow(), 10);
     let mut d = in_symbol(&doc(triangle(), &fx, 72.0));
     let edited = in_symbol(&doc(shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), &fx, 72.0));
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };

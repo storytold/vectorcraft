@@ -3533,6 +3533,34 @@ fn a_nested_rasterize_grid_uses_a_separate_raster_cache_key() {
     });
 }
 
+/// The places of a placed image share the art of its group, and each place records the warnings of
+/// making it.
+#[test]
+fn shared_group_art_repeats_its_warnings_in_each_place() {
+    use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
+    use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+
+    let mut d = Document::new(100.0, 100.0);
+    let group = Arc::new(Node::group(d.alloc_id(), vec![]));
+    let places = super::StagePlaces::of(group.clone(), false);
+    let mut made = 0;
+    for place in 0..3 {
+        let before = uncut_strokes();
+        let (art, lobe_fallback) = with_lobe_fallback(|| {
+            places.shared_art(|| {
+                made += 1;
+                note_lobe_fallback();
+                add_uncut_strokes(2);
+                group.clone()
+            })
+        });
+        assert!(Arc::ptr_eq(&art, &group), "place {place}");
+        assert!(lobe_fallback, "place {place}");
+        assert_eq!(uncut_strokes() - before, 2, "place {place}");
+    }
+    assert_eq!(made, 1);
+}
+
 /// A stroke outline fallback in a Rasterize band reaches the draw only when the bands are kept,
 /// not when they are discarded for the frame-resolution retry.
 #[test]
