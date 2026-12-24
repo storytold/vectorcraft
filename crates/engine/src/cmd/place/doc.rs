@@ -10,7 +10,7 @@
 //!   (`fComplex`) included; older ones and encrypted or obfuscated ones are refused.
 //! - Text: the main document's `ccpText` characters, from the pieces the Clx's PlcPcd lists
 //!   (§2.9.38, §2.8.35) in their order, each in 16-bit Unicode or in compressed 8-bit text with the
-//!   mapping §2.9.73 gives; 16-bit text with half of a surrogate pair is refused. Text no
+//!   mapping §2.9.73 gives; a document with half of a surrogate pair in this text is refused. Text no
 //!   piece lists, which a fast save can leave in the stream, is not read. A paragraph mark
 //!   (U+000D) ends a paragraph, and so does a page or section break (U+000C) at the end of a
 //!   paragraph's properties (PapxFkp); a line break
@@ -69,7 +69,9 @@
 //! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
 //! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
 //! a structure that lies outside its stream, property pages whose runs are listed twice or
-//! overlap, and styles based on each other in a loop.
+//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind whose own
+//! structures or text are damaged are left out instead, and ones whose lists are missing or damaged
+//! don't count toward the characters.
 
 use std::borrow::Cow;
 
