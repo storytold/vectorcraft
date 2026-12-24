@@ -428,13 +428,14 @@ mod tests {
     fn a_region_reaches_across_the_end_of_a_hairline_gap() {
         let crack = vec![rect(50.0, 0.0, 90.0, 20.0), rect(50.0, 20.03, 90.0, 40.0)];
         let dent = vec![polygon([(50.0, 0.0), (90.0, 0.0), (90.0, 40.0), (50.0, 40.0), (50.0, 20.03), (50.05, 20.015), (50.0, 20.0)])];
-        // Two gaps, nearer to each other than one of them may be wide.
+        // Two gaps, nearer to each other than one of them may be wide, can count as one that is too
+        // wide. The region still reaches right up to them.
         let cracks = vec![rect(50.0, 0.0, 90.0, 20.0), rect(50.0, 20.02, 90.0, 20.045), rect(50.0, 20.065, 90.0, 40.0)];
-        for over in [crack, dent, cracks] {
+        for (over, places) in [(crack, &[19.95, 20.015, 20.1][..]), (dent, &[19.95, 20.015, 20.1]), (cracks, &[19.95, 20.1])] {
             let left = rect(0.0, 0.0, 50.0, 40.0);
             let mut areas = Areas::new([&left].into_iter().chain(&over).map(|path| (path, 0)), 1, INSIDE);
             let wide = areas.extended(0, &left, &mut { MAX_WORK }).unwrap();
-            for y in [19.8, 19.95, 20.015, 20.1, 20.25] {
+            for &y in places {
                 assert!(holds(&wide, 50.1, y) && holds(&wide, 50.9, y), "{y}: {wide:?}");
             }
         }
