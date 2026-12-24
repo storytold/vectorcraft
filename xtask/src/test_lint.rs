@@ -194,6 +194,8 @@
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
+//! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
+//!   to another object ([`written_id`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -255,6 +257,7 @@ mod shared_state;
 mod tag_count;
 mod unbounded_wait;
 mod value_skip;
+mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -351,10 +354,11 @@ pub enum Rule {
     DroppedParse,
     MessageBorrow,
     DroppedFrame,
+    WrittenId,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 49] = [
+    pub const ALL: [Rule; 50] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -404,6 +408,7 @@ impl Rule {
         Rule::DroppedParse,
         Rule::MessageBorrow,
         Rule::DroppedFrame,
+        Rule::WrittenId,
     ];
 
     pub fn id(self) -> &'static str {
@@ -457,6 +462,7 @@ impl Rule {
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
+            Rule::WrittenId => "written-id",
         }
     }
 
@@ -564,6 +570,9 @@ impl Rule {
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::WrittenId => {
+                "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
             }
         }
     }
@@ -2944,6 +2953,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(written_id::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
