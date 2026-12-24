@@ -201,7 +201,7 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
     s.execute("text.create", &json!({"x": 25, "y": 65, "text": "Hi", "size": 38})).unwrap();
-    s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#d03020"})).unwrap();
     s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 16, "vSpacing": 12})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
     let outer = id_of(&s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 35})).unwrap());
