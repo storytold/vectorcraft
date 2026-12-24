@@ -8773,30 +8773,40 @@ fn an_envelope_with_type_in_its_opacity_mask_is_read_back_live() {
 
 /// A mask that doesn't fit within the object limit takes the story of its type out of the text
 /// document with it: the document holds the story at most once, and only with a stub that names it.
+/// So does a mask that is the first to use a symbol, whose definition stays.
 #[test]
 fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
-    let mut doc = Document::new(200.0, 100.0);
-    let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
-    for i in 0..6 {
-        let x = f64::from(i) * 10.0;
-        art.push(square(&mut doc, Rect::new(x, 42.0, x + 8.0, 48.0), Color::BLACK));
+    for symbol in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = vec![black_type(&mut doc, (12.0, 40.0), "Masked words")];
+        if symbol {
+            let boxed = square(&mut doc, Rect::new(0.0, 0.0, 8.0, 6.0), Color::BLACK);
+            doc.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(boxed) });
+            art.push(instance(&mut doc, "Box", Affine::translate((60.0, 42.0))));
+        }
+        for i in 0..6 {
+            let x = f64::from(i) * 10.0;
+            art.push(square(&mut doc, Rect::new(x, 42.0, x + 8.0, 48.0), Color::BLACK));
+        }
+        let art = group(&mut doc, art, false);
+        let masked = masked_square(&mut doc, art);
+        put(&mut doc, masked);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(text_document(&String::from_utf8_lossy(&all.program).replace("\r\n", "\n")).contains("Masked words"));
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let (mut limited, mut defined_alone) = (0, 0);
+        for max in 1..read {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            let stubs = text.matches("/AI11Text :").count();
+            defined_alone += usize::from(stubs == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
+            let decoded = text_document(&text);
+            assert!(decoded.matches("Masked words").count() <= stubs.min(1), "symbol {symbol}, room for {max}: {stubs} stubs, {decoded}");
+        }
+        assert!(limited > 0);
+        assert_eq!(defined_alone > 0, symbol, "a mask left out after its symbol is defined");
     }
-    let art = group(&mut doc, art, false);
-    let masked = masked_square(&mut doc, art);
-    put(&mut doc, masked);
-    let all = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(text_document(&String::from_utf8_lossy(&all.program).replace("\r\n", "\n")).contains("Masked words"));
-    let read = crate::import::objects_read(&all.program).unwrap();
-    let mut limited = 0;
-    for max in 1..read {
-        let out = export_within(&doc, &opts(), max).unwrap();
-        limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
-        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-        let stubs = text.matches("/AI11Text :").count();
-        let decoded = text_document(&text);
-        assert!(decoded.matches("Masked words").count() <= stubs.min(1), "room for {max}: {stubs} stubs, {decoded}");
-    }
-    assert!(limited > 0);
 }
 
 /// Type with an opacity mask of its own is written as its outlines, which keep the mask.

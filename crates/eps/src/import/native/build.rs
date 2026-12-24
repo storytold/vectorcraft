@@ -277,9 +277,9 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     // The symbols' type is made too: the page isn't there to draw it.
     let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
-    let Some(mask_text) = mask_type_made(&structure.doc.layers, &mut read, places, MAX_TEXT - symbol_text) else { return false };
     // Each slot needs its story, and the layers, symbols and masks share the text limit.
-    if read.size_of_all(&infos).saturating_add(symbol_text).saturating_add(mask_text) > MAX_TEXT {
+    let Some(text_left) = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)) else { return false };
+    if !mask_type_made(&structure.doc.layers, &mut read, places, text_left) {
         return false;
     }
     let stories = read.stories(&infos);
@@ -671,6 +671,8 @@ pub(super) fn build_weighing(
         &mut page_fonts,
         &mut warnings,
     )?;
+    // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
+    let text_left = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)).ok_or("it has too much text")?;
     // Before the layers' slots are filled: a text object's own opacity mask goes to its type with it.
     let mask_type = take_mask_type(
         &mut doc,
@@ -679,7 +681,7 @@ pub(super) fn build_weighing(
         MaskPlaces { own: &slot_frames, scanned: &scanned, template: center, to_doc },
         &slot_names,
         &type_clips,
-        MAX_TEXT.saturating_sub(symbol_text),
+        text_left,
         &mut page_fonts,
         &mut warnings,
     )?;
@@ -690,10 +692,6 @@ pub(super) fn build_weighing(
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
     take_type_proportions(&mut doc.setup, texts);
-    // The stories' sizes are held to the limit before any is decoded.
-    if read.size_of_all(&infos).saturating_add(symbol_text).saturating_add(mask_type.size) > MAX_TEXT {
-        return Err("it has too much text".into());
-    }
     let stories = read.stories(&infos);
     let template = center;
     let mut notes = warnings;

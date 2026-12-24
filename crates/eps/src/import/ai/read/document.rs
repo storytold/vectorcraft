@@ -3,7 +3,7 @@ use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
+use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Unit, V, obj,
@@ -1814,7 +1814,7 @@ impl<'a> Reader<'a> {
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
-            type_left_plain: self.type_left_plain,
+            type_left_plain: self.type_left_plain.into_iter().map(|(slot, beside)| TypeLeftPlain { slot, beside }).collect(),
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,

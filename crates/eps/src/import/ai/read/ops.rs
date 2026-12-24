@@ -2,8 +2,7 @@ use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, TypeLeftPlain, URL_TAG,
-    line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, URL_TAG, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -1059,7 +1058,7 @@ impl<'a> Reader<'a> {
                     Some(left) => self.type_beside = left,
                     None => beside = vec![],
                 }
-                self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
+                self.type_left_plain.insert(object.id, beside);
             }
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =

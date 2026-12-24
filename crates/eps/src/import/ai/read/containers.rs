@@ -705,8 +705,8 @@ impl<'a> Reader<'a> {
         weight
     }
 
-    /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint
-    /// and clipped groups that those of `read` have.
+    /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint,
+    /// clipped groups and unread styles that those of `read` have.
     pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
@@ -725,6 +725,17 @@ impl<'a> Reader<'a> {
             copied(&mut self.ungrouped_looks, from, to);
             if let Some(slot) = self.type_clips.get(&from).and_then(|slot| ids.get(slot)).copied() {
                 self.type_clips.insert(to, slot);
+            }
+            if let Some(beside) = self.type_left_plain.get(&from) {
+                // Past the budget the type is noted whatever is beside it ([`Self::style_marker`]).
+                let beside = match self.type_beside.checked_sub(beside.len()) {
+                    Some(left) => {
+                        self.type_beside = left;
+                        beside.iter().map(|slot| ids.get(slot).copied().unwrap_or(*slot)).collect()
+                    }
+                    None => vec![],
+                };
+                self.type_left_plain.insert(to, beside);
             }
         }
     }

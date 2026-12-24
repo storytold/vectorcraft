@@ -33,34 +33,19 @@ pub(super) struct MaskPlaces<'a> {
 impl MaskPlaces<'_> {
     /// What each text slot in mask art `art` takes, leaving out the slots of the masks in it, and how
     /// many of them are left out: type of an unknown story, a frame of threaded type, type that a look
-    /// draws, and type the text document doesn't make. `None` without slots. Each slot's story size
-    /// ([`StoryReads::size`]) and its frame's path elements count against `budget` before any story is
-    /// decoded or any path copied: an error past it.
+    /// draws, and type the text document doesn't make. `None` without slots. This decodes stories: the
+    /// caller first checks that those of all the masks [`Self::fit`].
     fn content(
         &self,
         art: &Arc<Node>,
         read: &mut StoryReads<'_>,
-        budget: &mut usize,
         bind: &mut dyn FnMut(&mut TextObject) -> bool,
         notes: &mut Vec<String>,
-    ) -> Result<Option<MaskContent>, &'static str> {
-        let mut infos: Vec<SlotInfo> = vec![];
-        collect_slots(std::slice::from_ref(art), true, &mut infos);
+    ) -> Option<MaskContent> {
+        let (mut infos, _) = self.slots(art, read);
         if infos.is_empty() {
-            return Ok(None);
+            return None;
         }
-        let mut length = 0usize;
-        for info in &mut infos {
-            let alone = info.look.is_none() && info.frame == 0;
-            match read.size(info).filter(|(frames, _)| alone && *frames == 1) {
-                Some((_, size)) => {
-                    let path = frame_path(info, self.own, self.scanned).map_or(0, |p| p.elements().len());
-                    length = length.saturating_add(size).saturating_add(path);
-                }
-                None => info.story = None,
-            }
-        }
-        *budget = budget.checked_sub(length).ok_or(MASK_TYPE_TOO_LONG)?;
         let stories = read.stories(&infos);
         for info in infos.iter_mut().filter(|i| i.story.is_some()) {
             info.art_path = frame_path(info, self.own, self.scanned).map(|p| PathData::from_bezpath(&(self.to_doc * p.clone())));
@@ -79,8 +64,48 @@ impl MaskPlaces<'_> {
                 }
             });
         }
-        Ok(Some(MaskContent { infos, content, left_out }))
+        Some(MaskContent { infos, content, left_out })
     }
+
+    /// The text slots in mask art `art`, leaving out those of the masks in it, and what they count
+    /// towards the text limit: each one's story size ([`StoryReads::size`]) and its frame's path
+    /// elements. A slot whose type isn't made names no story and counts nothing. No story is decoded.
+    fn slots(&self, art: &Arc<Node>, read: &mut StoryReads<'_>) -> (Vec<SlotInfo>, usize) {
+        let mut infos: Vec<SlotInfo> = vec![];
+        collect_slots(std::slice::from_ref(art), true, &mut infos);
+        let mut length = 0usize;
+        for info in &mut infos {
+            let alone = info.look.is_none() && info.frame == 0;
+            match read.size(info).filter(|(frames, _)| alone && *frames == 1) {
+                Some((_, size)) => {
+                    let path = frame_path(info, self.own, self.scanned).map_or(0, |p| p.elements().len());
+                    length = length.saturating_add(size).saturating_add(path);
+                }
+                None => info.story = None,
+            }
+        }
+        (infos, length)
+    }
+
+    /// Whether the text slots in all of `arts` together count no more than `budget` towards the text
+    /// limit ([`Self::slots`]).
+    fn fit(&self, arts: &[&Arc<Node>], read: &mut StoryReads<'_>, budget: usize) -> bool {
+        let mut left = Some(budget);
+        for art in arts {
+            left = left.and_then(|left| left.checked_sub(self.slots(art, read).1));
+        }
+        left.is_some()
+    }
+}
+
+/// The art of the opacity masks on `nodes` and the objects in them, the masks in that art included.
+/// Art that several objects share is there once.
+fn mask_arts<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<&'a Arc<Node>> {
+    let (mut arts, mut seen) = (vec![], HashSet::new());
+    for node in nodes {
+        walk_with_masks(node, &mut |n| arts.extend(n.extras().mask.as_deref().map(|m| &m.art).filter(|a| seen.insert(Arc::as_ptr(a)))));
+    }
+    arts
 }
 
 /// What the text slots of one mask's art take ([`MaskPlaces::content`]).
@@ -106,27 +131,17 @@ pub(super) fn masks_show_type(n: &Node) -> bool {
     n.visible && (n.extras().mask.as_deref().is_some_and(masked) || n.children().into_iter().flatten().any(|c| masks_show_type(c)))
 }
 
-/// The story sizes and frame path elements that the slots in the masks of `layers` take, as
-/// [`take_mask_type`] counts them. `None` when any slot's type isn't made or they are more than `budget`.
-pub(super) fn mask_type_made(layers: &[Arc<Node>], read: &mut StoryReads<'_>, places: MaskPlaces<'_>, budget: usize) -> Option<usize> {
-    let mut arts = vec![];
-    for layer in layers {
-        walk_with_masks(layer, &mut |n| arts.extend(n.extras().mask.as_deref().map(|m| &m.art)));
-    }
-    let (mut seen, mut left) = (HashSet::new(), budget);
-    for art in arts.into_iter().filter(|a| seen.insert(Arc::as_ptr(a))) {
-        if let Some(MaskContent { left_out: 1.., .. }) = places.content(art, read, &mut left, &mut |_| false, &mut vec![]).ok()? {
-            return None;
-        }
-    }
-    Some(budget - left)
+/// Is the type of every slot in the masks of `layers` made, with story sizes and frame path elements of
+/// no more than `budget`, as [`take_mask_type`] counts them?
+pub(super) fn mask_type_made(layers: &[Arc<Node>], read: &mut StoryReads<'_>, places: MaskPlaces<'_>, budget: usize) -> bool {
+    let arts = mask_arts(layers.iter().map(|l| &**l));
+    places.fit(&arts, read, budget)
+        && arts.iter().all(|art| !matches!(places.content(art, read, &mut |_| false, &mut vec![]), Some(MaskContent { left_out: 1.., .. })))
 }
 
 /// What [`take_mask_type`] filled.
 #[derive(Default)]
 pub(super) struct MaskType {
-    /// The story sizes and frame path elements that the slots take.
-    pub(super) size: usize,
     /// The text objects made: the story, the frame's place in it, and the object's id.
     pub(super) made: Vec<(u32, usize, NodeId)>,
     /// How many text objects are left out.
@@ -171,7 +186,8 @@ impl MaskType {
 /// art kept aside for live envelopes), with the type that the text document makes of their stories
 /// ([`MaskPlaces::content`]), named by `names` and set in the fonts `fonts` has for it. A clipping
 /// group that its type clips (`type_clips`) clips by it. Mask art that several objects share stays
-/// shared, and counts once. An error when the slots take more than `budget`.
+/// shared, and counts once. An error, before any story is decoded, when the slots of all the masks take
+/// more than `budget`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn take_mask_type(
     doc: &mut Document,
@@ -187,12 +203,15 @@ pub(super) fn take_mask_type(
     if !doc.layers.iter().any(|l| masks_hold_type(l)) && !drawn.iter().any(|(_, n)| masks_hold_type(n)) {
         return Ok(MaskType::default());
     }
+    let arts = mask_arts(doc.layers.iter().map(|l| &**l).chain(drawn.iter().map(|(_, n)| n)));
+    if !places.fit(&arts, read, budget) {
+        return Err(MASK_TYPE_TOO_LONG.into());
+    }
     // How deep each envelope is, which the drawn art can take the place of.
     let depths: HashMap<NodeId, usize> = doc.index_paths(drawn.iter().map(|(id, _)| *id)).into_iter().map(|(id, at)| (id, at.len())).collect();
     let mut layers = std::mem::take(&mut doc.layers);
     let clipping = type_clips.values().copied().collect();
-    let mut fill =
-        Fill { doc, read, places, names, type_clips, clipping, left: budget, fonts, notes, done: HashMap::new(), taken: MaskType::default() };
+    let mut fill = Fill { doc, read, places, names, type_clips, clipping, fonts, notes, done: HashMap::new(), taken: MaskType::default() };
     for l in &mut layers {
         if let Some(filled) = fill.node(l, 1)? {
             *l = filled;
@@ -204,7 +223,7 @@ pub(super) fn take_mask_type(
             *n = Arc::unwrap_or_clone(filled);
         }
     }
-    let taken = MaskType { size: budget - fill.left, ..fill.taken };
+    let taken = fill.taken;
     doc.layers = layers;
     Ok(taken)
 }
@@ -218,7 +237,6 @@ struct Fill<'a, 'r, 'f> {
     type_clips: &'a HashMap<NodeId, NodeId>,
     /// The slots of `type_clips`.
     clipping: BTreeSet<NodeId>,
-    left: usize,
     fonts: &'a mut SlotFonts<'f>,
     notes: &'a mut Vec<String>,
     /// The mask art passed so far by its address, held so that no other takes it, and what it became
@@ -254,8 +272,8 @@ impl Fill<'_, '_, '_> {
         }
         let inner = self.node(art, depth + 1)?;
         let from = inner.clone().unwrap_or_else(|| art.clone());
-        let Self { doc, read, places, names, type_clips, clipping, left, fonts, notes, taken, .. } = self;
-        let content = places.content(&from, read, left, &mut |t| fonts.bind(t, &mut doc.images), notes)?;
+        let Self { doc, read, places, names, type_clips, clipping, fonts, notes, taken, .. } = self;
+        let content = places.content(&from, read, &mut |t| fonts.bind(t, &mut doc.images), notes);
         let filled = match content {
             None => inner,
             Some(MaskContent { infos, mut content, left_out }) => {

@@ -1279,6 +1279,26 @@ impl<'a> Writer<'a> {
         art
     }
 
+    /// Writes the definitions of the symbols that the instances in mask art `art` ask for, when it has
+    /// type. They outlive a mask that is left out, so they are written before its type's stories,
+    /// which go with it ([`Self::mask`]).
+    fn define_mask_symbols(&mut self, art: &Node) {
+        // The art of a pattern's tile, and of a large canvas's layers, holds no live instances. A
+        // symbol's definition has written those of the symbols in its art's masks already.
+        if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
+            return;
+        }
+        let (mut typed, mut used) = (false, vec![]);
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| match &n.kind {
+            NodeKind::Text(_) => typed = true,
+            NodeKind::SymbolInstance { symbol, xf } if self.needs_definition(n, symbol, *xf) => used.push(symbol.as_str()),
+            _ => {}
+        });
+        for symbol in used.into_iter().filter(|_| typed) {
+            self.define_symbol(symbol);
+        }
+    }
+
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
     /// lines (from the state a dictionary's art starts in: unlocked, shown, opaque), `X+`, `(Art) ,`,
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
@@ -1286,6 +1306,7 @@ impl<'a> Writer<'a> {
     /// nothing, when some of the art is left out for the object limit ([`Self::take_objects`]): a
     /// mask without all its art would change what it shows.
     fn mask(&mut self, m: &OpacityMask) -> bool {
+        self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);

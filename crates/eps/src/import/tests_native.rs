@@ -2489,11 +2489,16 @@ fn a_painted_frame_too_deep_in_an_opacity_mask_leaves_the_mask() {
 }
 
 /// The type of all the file's opacity masks counts towards one text limit, by its story's size and its
-/// frame's path, before any story is decoded: in one mask, and one text object in each of many masks.
+/// frame's path, before any story is decoded: in one mask, one text object in each of many masks, and
+/// one mask before layers whose own type is past the limit.
 #[test]
 fn type_in_opacity_masks_past_the_limit_is_turned_down_before_its_story_is_decoded() {
     let doc = document_of(&[many_segment_frame(1 << 14)], &[story("Hi\\r", &[0], "/0 0", "/1 8.0")]);
-    for (what, spare) in [("one mask", masked_by(&text_object(0).repeat(1025))), ("many masks", masked_by(&text_object(0)).repeat(1025))] {
+    for (what, spare) in [
+        ("one mask", masked_by(&text_object(0).repeat(1025))),
+        ("many masks", masked_by(&text_object(0)).repeat(1025)),
+        ("the layers' type", masked_by(&text_object(0)) + "\n" + &text_object(0).repeat(1025)),
+    ] {
         let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
         let file = eps(&page_square(10, 10), &art);
         crate::import::ate::STORIES_DECODED.set(0);
