@@ -373,21 +373,31 @@ fn switching_documents_ends_the_edit_of_sampled_new_type() {
 }
 
 /// Select All in new type that holds no text gives the Eyedropper nothing to sample into: the type is discarded,
-/// and with Select Newly Drawn Objects off the objects from before it are selected.
+/// and with Select Newly Drawn Objects off the objects from before it are selected. So is type whose characters
+/// were typed and deleted, with the typing still in progress.
 #[test]
 fn choosing_the_eyedropper_with_empty_new_type_selected_discards_it() {
-    let mut s = session();
-    s.prefs.select_newly_drawn_objects = false;
-    let rect = red_rectangle(&mut s);
-    let steps = undo_labels(&s);
-    s.select_tool("type", ViewInfo::default()).unwrap();
-    click(&mut s, 100.0, 100.0);
-    s.execute("select.all", &json!({})).unwrap();
-    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
-    assert!(texts(&s).is_empty());
-    assert!(s.tool_options()["editing"].is_null());
-    assert_eq!(s.doc().unwrap().selection.objects, [rect]);
-    assert_eq!(undo_labels(&s), steps);
+    for typed in [false, true] {
+        let mut s = session();
+        s.prefs.select_newly_drawn_objects = false;
+        let rect = red_rectangle(&mut s);
+        let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_labels(&s));
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        click(&mut s, 100.0, 100.0);
+        if typed {
+            s.tool_text("Hi", ViewInfo::default()).unwrap();
+            key(&mut s, ToolKey::Backspace);
+            key(&mut s, ToolKey::Backspace);
+        }
+        s.execute("select.all", &json!({})).unwrap();
+        assert_eq!(s.tool_options()["typing"], typed);
+        s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+        assert!(texts(&s).is_empty(), "typed: {typed}");
+        assert!(s.tool_options()["editing"].is_null(), "typed: {typed}");
+        assert_eq!(s.doc().unwrap().selection.objects, [rect], "typed: {typed}");
+        assert_eq!(undo_labels(&s), steps, "typed: {typed}");
+        assert!(s.doc().unwrap().doc == doc, "the document is as it was before the type, typed: {typed}");
+    }
 }
 
 #[test]
