@@ -9,16 +9,20 @@
 //! The rule follows the document of a lookup back through locals to the bake and to `Document::new`,
 //! also through the functions of the file that make a document, look an object up or count. An id is
 //! written out as a number, or as a list of numbers that a loop or a closure goes through. A document
-//! that it cannot follow, and one that the test takes an id from (`alloc_id`), is not reported.
+//! that it cannot follow, and one that the test takes an id from (`alloc_id`), is not reported. What a
+//! closure does to the document counts when something runs the closure before the lookup or the bake.
 //!
 //! An object that a test inserts into a new document as `NodeId(1)` has the id of the layer, so a
 //! lookup of 1 finds the layer. That is reported without a bake too.
 
 use std::collections::BTreeMap;
 
-use super::flow::{Callable, Source, Span, arguments, binding, callables, called, calls_of, locals, receiver, source, unborrowed, whole_call};
+use super::flow::{
+    Callable, Source, Span, arguments, binding, callables, called, calls_of, holder, locals, receiver, runs, source, unborrowed, whole_call,
+};
 use super::{
-    File, Hit, Rule, calls_at, closure_body_start, contains, enclosing_open, in_regions, is_ident, matching, norm, skip_ws, split_args, words,
+    File, Hit, Rule, calls_at, closure_body_start, contains, enclosing_open, in_regions, int_literal, is_ident, matching, norm, skip_ws, split_args,
+    words,
 };
 
 /// The functions that give a copy of a document with the art of its effects in it.
@@ -44,6 +48,21 @@ struct Kept {
     through: Vec<Span>,
 }
 
+/// A call that a document or an id is followed through: the function or the closure that it runs, and
+/// where it is. In a list the outermost call is first.
+type Call = (usize, usize);
+
+/// A bake that gives a document.
+struct Bake {
+    at: usize,
+    /// The document that it reads.
+    new: Span,
+    /// The calls that lead to the code with `new`.
+    calls: Vec<Call>,
+    /// The functions between.
+    through: Vec<Span>,
+}
+
 struct Search<'a> {
     file: &'a File<'a>,
     all: Vec<Callable>,
@@ -65,10 +84,12 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let id = search.inner(id).unwrap_or(id);
         let (helper, places) = search.places(at, receiver(m, at), id);
         for (place, doc, id) in places {
-            let Some((document, note, through)) = search.numbers(id).into_iter().find_map(|id| search.reused(doc, id)) else { continue };
+            // The call that gives the id also gives what the document of the helper gets.
+            let calls: Vec<Call> = helper.map(|callee| (callee, place)).into_iter().collect();
+            let Some((document, note, through)) = search.numbers(id).into_iter().find_map(|id| search.reused(doc, id, &calls)) else { continue };
             let mut hit = file.hit(place, Rule::WrittenId, file.test_at(place), note);
             let around = file.tests.iter().find(|t| t.open < place && place < t.close).map(|t| (t.attr, t.close));
-            for (from, to) in through.into_iter().chain(helper).chain(around) {
+            for (from, to) in through.into_iter().chain(helper.map(|callee| search.all[callee].span)).chain(around) {
                 hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
             }
             let first = found.entry((document, around.map(|(from, _)| from))).or_insert_with(|| hit.clone());
@@ -83,7 +104,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 impl Search<'_> {
     /// Where the document and the number of a lookup at `at` are given: there, or in each call of the
     /// function or the closure that takes one of them as a parameter, which comes first.
-    fn places(&self, at: usize, doc: Span, id: Span) -> (Option<Span>, Vec<(usize, Span, Span)>) {
+    fn places(&self, at: usize, doc: Span, id: Span) -> (Option<usize>, Vec<(usize, Span, Span)>) {
         let parameter = |span: Span| {
             let (from, name) = self.name(span)?;
             let Some(Source::Param(callee, index)) = source(&self.file.m, &self.all, &name, from) else { return None };
@@ -97,22 +118,23 @@ impl Search<'_> {
             _ => Some(own),
         };
         let places = calls.filter_map(|(call, args)| Some((call, given(doc_from, doc, &args)?, given(id_from, id, &args)?)));
-        (Some(self.all[callee].span), places.collect())
+        (Some(callee), places.collect())
     }
 
     /// The document of the lookup, when an object other than the one the test means can have the id
-    /// `id` in it: where the document is made, what to say, and the functions between.
-    fn reused(&self, doc: Span, id: u64) -> Option<(usize, String, Vec<Span>)> {
+    /// `id` in it: where the document is made, what to say, and the functions between. `calls` leads to
+    /// the lookup.
+    fn reused(&self, doc: Span, id: u64, calls: &[Call]) -> Option<(usize, String, Vec<Span>)> {
         let bake = self.bake(doc, 0);
         if id == LAYER {
-            let (new, mut through) = bake.map_or((doc, vec![]), |(_, new, through)| (new, through));
-            through.extend(self.kept(new, id, 0)?.through);
+            let (new, inner, mut through) = bake.map_or((doc, vec![], vec![]), |Bake { new, calls, through, .. }| (new, calls, through));
+            through.extend(self.kept(new, id, &[calls, &inner].concat(), 0)?.through);
             through.extend(self.inserted(new, 0)?.into_iter().find_map(|node| self.makes_one(node, None, 0))?);
             let note = "inserts an object as `NodeId(1)`, which is the id of the layer of a new document, and looks 1 up".to_owned();
             return Some((new.0, note, through));
         }
-        let (at, new, mut through) = bake?;
-        let kept = self.kept(new, id, 0).filter(|kept| id > LAYER && !kept.raised && !kept.fixed)?;
+        let Bake { at, new, calls: inner, mut through } = bake?;
+        let kept = self.kept(new, id, &[calls, &inner].concat(), 0).filter(|kept| id > LAYER && !kept.raised && !kept.fixed)?;
         through.extend(kept.through);
         Some((at, format!("looks up the object {id} after a bake that can give other art that id"), through))
     }
@@ -126,48 +148,68 @@ impl Search<'_> {
         }
     }
 
-    /// The bake that gives the document of the expression: where it is, the document that it reads, and
-    /// the functions between.
-    fn bake(&self, span: Span, steps: usize) -> Option<(usize, Span, Vec<Span>)> {
+    /// The bake that gives the document of the expression.
+    fn bake(&self, span: Span, steps: usize) -> Option<Bake> {
         let m = &self.file.m;
         if let Some((from, name)) = self.name(span) {
             let Source::Let(value) = source(m, &self.all, &name, from).filter(|_| steps < STEPS)? else { return None };
             return self.bake(value, steps + 1);
         }
         let (from, to) = unborrowed(m, span);
-        if let Some((at, ..)) = calls_at(m, from, to).into_iter().find(|(_, name, method)| !method && BAKES.contains(&name.as_str())) {
-            return Some((at, *arguments(m, at).first()?, vec![]));
+        // The call can have an `.unwrap()` after it or a function around it.
+        let bake = calls_at(m, from, to).into_iter().find(|(_, name, method)| !method && BAKES.contains(&name.as_str()));
+        let named = bake.is_some();
+        let (at, name) = bake.map(|(at, name, _)| (at, name)).or_else(|| whole_call(m, span)).filter(|_| steps < STEPS)?;
+        let callees = called(self.file, &self.all, &name, at);
+        // A function or a closure of the file with the name of a bake is followed like any other.
+        if named && callees.is_empty() {
+            return Some(Bake { at, new: *arguments(m, at).first()?, calls: vec![], through: vec![] });
         }
-        let (at, name) = whole_call(m, span).filter(|_| steps < STEPS)?;
-        let [callee] = called(self.file, &self.all, &name, at)[..] else { return None };
-        let (bake, new, mut through) = self.bake(self.result(callee)?, steps + 1)?;
+        let [callee] = callees[..] else { return None };
+        let Bake { at: bake, new, calls: inner, mut through } = self.bake(self.result(callee)?, steps + 1)?;
         through.push(self.all[callee].span);
         let given = self.given(callee, at, new)?;
         // The function can change the document that it gets before the bake.
         if let Some((from, name)) = self.name(new).filter(|_| given != new) {
             let changes = |at: usize| {
                 let rest = norm(&m[at + name.len()..from]);
-                !rest.starts_with('.') || [".alloc_id(", ".fix_next_id(", ".raise_next_id("].iter().any(|call| rest.starts_with(call))
+                let changes = !rest.starts_with('.') || [".alloc_id(", ".fix_next_id(", ".raise_next_id("].iter().any(|call| rest.starts_with(call));
+                changes && self.runs_before(at, from, 0)
             };
             if words(m, name.as_bytes(), self.all[callee].body.0, from).into_iter().any(changes) {
                 return None;
             }
         }
-        Some((bake, given, through))
+        // The document that the call gives is written outside the function.
+        let calls = if given == new { [&[(callee, at)][..], &inner].concat() } else { vec![] };
+        Some(Bake { at: bake, new: given, calls, through })
+    }
+
+    /// Whether the code at `at` runs before `to`, as far as the closures around it tell: a closure that
+    /// is not run first (`let unused = || d.fix_next_id();`) changes nothing.
+    fn runs_before(&self, at: usize, to: usize, steps: usize) -> bool {
+        let Some(own) = holder(&self.all, at) else { return true };
+        let Callable { body, scope, .. } = self.all[own];
+        scope.is_none()
+            || contained(body, to)
+            || steps < STEPS && runs(self.file, &self.all, own).into_iter().any(|run| run < to && self.runs_before(run, to, steps + 1))
     }
 
     /// Whether the document of the expression keeps `id` for the object that has it. `None` when the
     /// expression does not lead to `Document::new`, the document gives an id out for the test, or a
-    /// function can change it (`add(&mut d)`).
-    fn kept(&self, span: Span, id: u64, steps: usize) -> Option<Kept> {
+    /// function can change it (`add(&mut d)`). `calls` leads to the expression.
+    fn kept(&self, span: Span, id: u64, calls: &[Call], steps: usize) -> Option<Kept> {
         let m = &self.file.m;
         if steps > STEPS {
             return None;
         }
         if let Some((from, name)) = self.name(span) {
             let Source::Let(value) = source(m, &self.all, &name, from)? else { return None };
-            let mut kept = self.kept(value, id, steps + 1)?;
-            let lent = |at: usize| m[..at].trim_ascii_end().strip_suffix(b"mut").is_some_and(|head| head.trim_ascii_end().ends_with(b"&"));
+            let mut kept = self.kept(value, id, calls, steps + 1)?;
+            let lent = |at: usize| {
+                let head = m[..at].trim_ascii_end().strip_suffix(b"mut");
+                head.is_some_and(|head| head.trim_ascii_end().ends_with(b"&")) && self.runs_before(at, from, 0)
+            };
             if words(m, name.as_bytes(), value.1, from).into_iter().any(lent) {
                 return None;
             }
@@ -179,7 +221,7 @@ impl Search<'_> {
                         let next = arguments(m, at).first().and_then(|&(from, to)| number(&m[from..to]));
                         kept.raised |= next.is_none_or(|next| next > id);
                     }
-                    "insert" => kept.fixed &= !arguments(m, at).get(2).is_some_and(|&node| self.writes(node, id, 0)),
+                    "insert" => kept.fixed &= !arguments(m, at).get(2).is_some_and(|&node| self.writes(node, id, calls, 0)),
                     _ => {}
                 }
             }
@@ -190,18 +232,19 @@ impl Search<'_> {
             return Some(Kept::default());
         }
         let [callee] = called(self.file, &self.all, &name, at)[..] else { return None };
-        let mut kept = self.kept(self.result(callee)?, id, steps + 1)?;
+        let mut kept = self.kept(self.result(callee)?, id, &[calls, &[(callee, at)]].concat(), steps + 1)?;
         kept.through.push(self.all[callee].span);
         Some(kept)
     }
 
-    /// The methods called before `to` on the local `name` that has this value.
+    /// The methods called before `to` on the local `name` that has this value, without those in a
+    /// closure that nothing runs first.
     fn methods(&self, name: &str, value: Span, to: usize) -> impl Iterator<Item = (usize, String)> {
         let m = &self.file.m;
         let own = calls_at(m, value.1, to).into_iter().filter(move |&(at, _, method)| {
             method && {
-                let (from, to) = receiver(m, at);
-                &m[from..to] == name.as_bytes() && source(m, &self.all, name, from) == Some(Source::Let(value))
+                let (from, end) = receiver(m, at);
+                &m[from..end] == name.as_bytes() && source(m, &self.all, name, from) == Some(Source::Let(value)) && self.runs_before(at, to, 0)
             }
         });
         own.map(|(at, call, _)| (at, call))
@@ -237,16 +280,24 @@ impl Search<'_> {
 
     /// Whether the expression makes an object with the id `id`: `NodeId(id)`, or a function that gets
     /// the number first (`group(id)`), also in the `let` of a local, in what a call gives a parameter,
-    /// or in a function of the file.
-    fn writes(&self, span: Span, id: u64, steps: usize) -> bool {
+    /// or in a function of the file. A parameter has what the call in `calls` gives it, and what every
+    /// call gives it when `calls` has none of its function.
+    fn writes(&self, span: Span, id: u64, calls: &[Call], steps: usize) -> bool {
         let m = &self.file.m;
         let first = |at: usize| arguments(m, at).first().is_some_and(|&arg| self.numbers(arg).contains(&id));
         let here = calls_at(m, span.0, span.1).into_iter().any(|(at, _, method)| !method && first(at));
         let local = |(at, name): (usize, String)| match source(m, &self.all, &name, at) {
-            Some(Source::Let(value)) => self.writes(value, id, steps + 1),
-            Some(Source::Param(callee, index)) => calls_of(self.file, &self.all, callee)
-                .into_iter()
-                .any(|(_, args)| args.get(index).is_some_and(|&arg| self.numbers(arg).contains(&id) || self.writes(arg, id, steps + 1))),
+            Some(Source::Let(value)) => self.writes(value, id, calls, steps + 1),
+            Some(Source::Param(callee, index)) => {
+                let written = |args: &[Span], calls: &[Call]| {
+                    args.get(index).is_some_and(|&arg| self.numbers(arg).contains(&id) || self.writes(arg, id, calls, steps + 1))
+                };
+                match calls.iter().rposition(|&(own, _)| own == callee) {
+                    // Its arguments are written where the calls before it lead.
+                    Some(last) => written(&arguments(m, calls[last].1), &calls[..last]),
+                    None => calls_of(self.file, &self.all, callee).into_iter().any(|(_, args)| written(&args, calls)),
+                }
+            }
             None => false,
         };
         let function = |(call, callee): (usize, usize)| {
@@ -288,7 +339,7 @@ impl Search<'_> {
                 set || one.is_none() && ![".len()", ".iter()", ".first()", ".last()"].iter().any(|call| rest.starts_with(call))
             })
         };
-        if words(m, name.as_bytes(), value.1, from).into_iter().any(replaced) {
+        if words(m, name.as_bytes(), value.1, from).into_iter().any(|at| replaced(at) && self.runs_before(at, from, 0)) {
             return None;
         }
         let mut nodes = self.inserted(value, steps + 1)?;
@@ -383,11 +434,9 @@ fn contained((from, to): Span, at: usize) -> bool {
     from <= at && at <= to
 }
 
-/// The number that the text is: `900`, `10_000` or `7u64`.
+/// The number that the text is: `900`, `10_000`, `7u64` or `0x384`.
 fn number(text: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(text.trim_ascii()).ok()?;
-    let digits = text.strip_suffix("u64").unwrap_or(text);
-    digits.replace('_', "").parse().ok().filter(|_| digits.starts_with(|c: char| c.is_ascii_digit()))
+    int_literal(std::str::from_utf8(text.trim_ascii()).ok()?)?.try_into().ok()
 }
 
 #[cfg(test)]
@@ -430,6 +479,10 @@ mod tests {
             "let [a, b] = [900, 910].map(|id| out.node(NodeId(id)).unwrap());",
             "let live = |id: u64| out.node(NodeId(id)).is_some();\nassert!(live(900));",
             "assert_eq!(bounds(&out, 900), Rect::ZERO);",
+            "let look = bounds;\nassert_eq!(look(&out, 900), Rect::ZERO);",
+            "assert!(out.node(NodeId(0x384)).is_some());",
+            "assert_eq!(bounds(&out, 0b11_1000_0100_u64), Rect::ZERO);",
+            "for id in [900usize, 0o1616] {\nassert!(out.node(NodeId(id)).is_some());\n}",
             "assert!(out.node(NodeId(900)).is_some());\nassert!(out.node(NodeId(901)).is_some());",
         ] {
             assert_eq!(notes(&format!("{NEW}{BAKED}{lookup}")), after_a_bake(900), "{lookup}");
@@ -441,6 +494,9 @@ mod tests {
             "let make = |n: Node| {\nlet mut d = Document::new(9.0, 9.0);\nd.insert(None, 0, n).unwrap();\nd\n};\nlet out = bake(&make(group(900)), None).unwrap();",
             "let baked = |n: Node| bake_document(&doc_with(n)).unwrap();\nlet out = baked(group(900));",
             "let baked = |d: &Document| {\nlet out = bake_document(d).unwrap();\nout\n};\nlet out = baked(&doc_with(group(900)));",
+            "let bake = |d: &Document| bake(d, None).unwrap();\nlet out = bake(&doc_with(group(900)));",
+            "let bake = |d: &Document| bake_document(d);\nlet out = bake(&doc_with(group(900))).unwrap();",
+            "let bake = |d: &Document| bake_document(d);\nlet d = doc_with(group(900));\nlet out = with_allowance(0, || bake(&d)).unwrap();",
             "let d = Document::new(9.0, 9.0);\nlet d = bake_document_placing_symbols(&d, true, ALL).unwrap();\nlet out = d.clone();",
         ] {
             assert_eq!(notes(&format!("{made}\nassert!(out.node(NodeId(900)).is_some());")), after_a_bake(900), "{made}");
@@ -458,6 +514,21 @@ mod tests {
             ("d.raise_next_id(901);\n", 0),
             ("d.raise_next_id(900);\n", 1),
             ("d.raise_next_id(next);\n", 0),
+            ("d.raise_next_id(0x2);\n", 1),
+            ("d.raise_next_id(0x2710);\n", 0),
+            // A closure counts when something runs it before the bake.
+            ("let unused = || d.fix_next_id();\n", 1),
+            ("let _ = || d.fix_next_id();\n", 1),
+            ("let unused = || d.raise_next_id(10_000);\n", 1),
+            ("let unused = || d.alloc_id();\n", 1),
+            ("let unused = || add(&mut d, group(910));\n", 1),
+            ("let mut fix = || d.fix_next_id();\nlet unused = || fix();\n", 1),
+            ("let mut fix = || d.fix_next_id();\nfix();\n", 0),
+            ("let mut fix = || d.fix_next_id();\nlet mut run = || fix();\nrun();\n", 0),
+            ("let mut fix = || d.fix_next_id();\nlet run = &mut fix;\nrun();\n", 0),
+            ("[1].iter().for_each(|_| d.fix_next_id());\n", 0),
+            ("d.fix_next_id();\nlet unused = || d.insert(Some(l), 0, group(900)).unwrap();\n", 0),
+            ("d.fix_next_id();\nlet mut add = || d.insert(Some(l), 0, group(900)).unwrap();\nadd();\n", 1),
             ("d.fix_next_id();\nd.insert(Some(l), 0, group(910)).unwrap();\n", 0),
             ("d.fix_next_id();\nd.insert(Some(l), 0, group(900)).unwrap();\n", 1),
             ("d.fix_next_id();\nlet n = group(900);\nd.insert(Some(l), 0, n).unwrap();\n", 1),
@@ -485,9 +556,20 @@ mod tests {
             assert_eq!(hits(&format!("{fixed}#[test]\nfn t() {{\n{made}\n{looked_up}\n}}\n")).len(), found, "{fixed}");
         }
         // In the function that bakes the document it gets.
-        for (first, found) in [("", 1), ("d.walk(|_| ());", 1), ("d.raise_next_id(10_000);", 0), ("fix(&mut d);", 0)] {
-            let baked = format!("let baked = |mut d: Document| {{\n{first}\nbake_document(&d).unwrap()\n}};\nlet out = baked(doc_with(group(900)));");
-            assert_eq!(notes(&format!("{baked}\n{looked_up}")).len(), found, "{first}");
+        for (first, found) in [
+            ("", 1),
+            ("d.walk(|_| ());", 1),
+            ("d.raise_next_id(10_000);", 0),
+            ("fix(&mut d);", 0),
+            ("let unused = || d.fix_next_id();", 1),
+            ("let mut run = || d.fix_next_id();\nrun();", 0),
+        ] {
+            // The name of a function that bakes makes no difference.
+            for name in ["baked", "bake"] {
+                let baked =
+                    format!("let {name} = |mut d: Document| {{\n{first}\nbake_document(&d).unwrap()\n}};\nlet out = {name}(doc_with(group(900)));");
+                assert_eq!(notes(&format!("{baked}\n{looked_up}")).len(), found, "{name}: {first}");
+            }
         }
         for body in [
             format!("{NEW}assert!(d.node(NodeId(900)).is_some());"),
@@ -502,6 +584,27 @@ mod tests {
         assert_ne!(raised, HELPERS);
         let test = format!("#[test]\nfn t() {{\nlet out = bake_document(&doc_with(group(900))).unwrap();\n{looked_up}\n}}\n");
         assert_eq!([hits(&format!("{HELPERS}{test}")).len(), hits(&format!("{raised}{test}")).len()], [1, 0], "in the function that makes it");
+    }
+
+    /// `make` and `check` insert an object after the count is fixed, with the id that they get.
+    #[test]
+    fn an_object_that_another_call_of_the_function_inserts_does_not_count() {
+        let insert = "let mut d = Document::new(9.0, 9.0);\nlet l = d.layers[0].id;\nd.insert(Some(l), 0, group(900)).unwrap();\n\
+                      d.fix_next_id();\nd.insert(Some(l), 0, n).unwrap();\n";
+        let tests = |helper: &str, a: &str, b: &str| {
+            let found = hits(&format!("{HELPERS}{helper}#[test]\nfn a() {{\n{a}\n}}\n#[test]\nfn b() {{\n{b}\n}}\n"));
+            found.iter().map(|hit| hit.test.clone()).collect::<Vec<_>>()
+        };
+        let make = format!("fn make(n: Node) -> Document {{\n{insert}d\n}}\nfn outer(n: Node) -> Document {{\nmake(n)\n}}\n");
+        let baked = "fn baked(n: Node) -> Document {\nbake_document(&make(n)).unwrap()\n}\n";
+        for made in ["bake_document(&make(ID)).unwrap()", "bake_document(&outer(ID)).unwrap()", "baked(ID)"] {
+            let test = |id: &str| format!("let out = {};\nassert!(out.node(NodeId(900)).is_some());", made.replace("ID", id));
+            let found = tests(&format!("{make}{baked}"), &test("group(910)"), &test("group(900)"));
+            assert_eq!(found, ["b"], "{made}");
+        }
+        let check =
+            format!("fn check(id: u64, n: Node) {{\n{insert}let out = bake_document(&d).unwrap();\nassert!(out.node(NodeId(id)).is_some());\n}}\n");
+        assert_eq!(tests(&check, "check(900, group(910));", "check(900, group(900));"), ["b"]);
     }
 
     #[test]
@@ -519,6 +622,8 @@ mod tests {
             "d.insert(None, 1, layer(5)).unwrap();\nd.insert(Some(l), 0, square()).unwrap();",
             "d.insert(Some(l), 0, group(10)).unwrap();\nd.insert(Some(NodeId(10)), 0, square()).unwrap();",
             "let one = |id: u64| Node::group(NodeId(id), vec![]);\nd.insert(Some(l), 0, one(1)).unwrap();",
+            "d.insert(Some(l), 0, Node::group(NodeId(0x1), vec![])).unwrap();",
+            "let unused = || d.layers.clear();\nd.insert(Some(l), 0, square()).unwrap();",
         ] {
             assert_eq!(notes(&format!("{d}{insert}\n{looked_up}")), one, "{insert}");
         }
@@ -527,6 +632,7 @@ mod tests {
         for passes in [
             "d.insert(Some(l), 0, Node::group(NodeId(10), vec![])).unwrap();",
             "let n = square();",
+            "let unused = || d.insert(Some(l), 0, square()).unwrap();",
             "d.insert(Some(NodeId(1)), 0, Node::group(NodeId(10), vec![])).unwrap();",
             "d.insert(None, 0, square()).unwrap();",
             "let top = d.insert(None, 0, layer(5)).unwrap();\nd.insert(Some(top), 0, square()).unwrap();",

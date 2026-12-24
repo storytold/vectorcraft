@@ -545,7 +545,7 @@ A new document counts ids from 2, and `Document::insert` does not raise the coun
 - A lookup by an id written out in the test, in a document that a bake made from a `Document::new`. Call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document. The first also gives new ids to objects outside the layers, such as symbol art, when two have the same id. The second changes no id.
 - A lookup of the id 1 after the test inserts an object as `NodeId(1)`. The layer of a new document has the id 1 and is found first. Give the object another id.
 
-The rule follows a document through locals and through the functions of the file, and an id through a local, a list of numbers and a parameter. It does not report a document that it cannot follow to `Document::new`, or one that the test takes an id from with `alloc_id`.
+The rule follows a document through locals and through the functions of the file, and an id through a local, a list of numbers and a parameter. It does not report a document that it cannot follow to `Document::new`, or one that the test takes an id from with `alloc_id`. A call in a closure, such as `d.fix_next_id()`, counts only when the closure runs before the bake.
 
 ### Swatches a test adds
 

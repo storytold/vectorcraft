@@ -4,11 +4,14 @@
 use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start, closure_param_patterns,
-    closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, skip_turbofish,
-    skip_ws, split_args, statement_end, words,
+    closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end, matching, norm, skip_turbofish,
+    skip_ws, split_args, statement_end, statement_start, words,
 };
 
 pub(super) type Span = (usize, usize);
+
+/// How many locals a function or a closure is followed through as a value.
+const STEPS: usize = 8;
 
 /// Words that [`locals`] does not take for names.
 const KEYWORDS: &[&str] = &[
@@ -224,16 +227,110 @@ pub(super) fn path_start(m: &[u8], at: usize) -> usize {
 }
 
 /// The arguments of each call of the function or closure `callee` of `all`, with the offset of the name.
+/// A call by the name of a local that renames it (`let run = check;`) is one of them.
 pub(super) fn calls_of(file: &File, all: &[Callable], callee: usize) -> Vec<(usize, Vec<Span>)> {
-    let (m, own) = (&file.m, &all[callee].name);
+    let m = &file.m;
     let (from, to) = all[callee].scope.unwrap_or((0, m.len()));
+    let mut names = vec![all[callee].name.clone()];
+    let mut next = 0;
+    while let Some(name) = names.get(next).cloned() {
+        next += 1;
+        for at in words(m, name.as_bytes(), from, to) {
+            let start = skip_ws(m, statement_start(m, 0, at));
+            let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
+            // The value is the name alone, or a path that ends with it.
+            let renames = |value: Span| unborrowed(m, value) == (path_start(m, at), at + name.len());
+            if let Some((alias, _)) = given.filter(|(alias, value)| renames(*value) && !names.contains(alias)) {
+                names.push(alias);
+            }
+        }
+    }
     calls_at(m, from, to)
         .into_iter()
         .filter(|(at, name, method)| {
-            !method && name == own && !m[..*at].trim_ascii_end().ends_with(b"fn") && called(file, all, own, *at).contains(&callee)
+            !method && names.contains(name) && !m[..*at].trim_ascii_end().ends_with(b"fn") && called(file, all, name, *at).contains(&callee)
         })
         .map(|(at, _, _)| (at, arguments(m, at)))
         .collect()
+}
+
+/// Where the function or the closure `own` runs: its calls, and for one in a function of the file
+/// also where its name is a value (`list.iter().for_each(put)`).
+pub(super) fn runs(file: &File, all: &[Callable], own: usize) -> Vec<usize> {
+    let (m, Callable { name, span, body, scope, .. }) = (&file.m, &all[own]);
+    // `let _ = || …;` drops the closure.
+    if name == "_" {
+        return vec![];
+    }
+    let nested = || all.iter().any(|c| c.body.0 < span.0 && span.1 < c.body.1);
+    let scope = scope.or_else(|| enclosing_open(m, span.0).filter(|_| nested()).map(|open| (open + 1, block_close(m, span.0))));
+    let value = |at: usize| match binding(m, all, name, at) {
+        Some((_, Some(Source::Let((from, to))))) => from <= body.0 && body.0 < to,
+        Some(_) => false,
+        None => m[span.0..].starts_with(b"fn"),
+    };
+    let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at));
+    let mut found: Vec<usize> = calls_of(file, all, own).into_iter().map(|(at, _)| at).collect();
+    found.extend(values.flat_map(|(at, _)| value_runs(file, all, name, at, 0)));
+    // A call through a local that renames it is found both ways.
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Where the function or the closure runs that `name` at `at` is as a value: at `at`, or where the
+/// local that a `let` gives it to runs. `drop(put)` and a local that nothing uses do not run it.
+fn value_runs(file: &File, all: &[Callable], name: &str, at: usize, steps: usize) -> Vec<usize> {
+    let m = &file.m;
+    let own = (at, at + name.len());
+    let head = m[..at].trim_ascii_end();
+    // The name after `let` or `let mut`; `&mut put` is a value.
+    let bound = head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let");
+    let mutable = head.strip_suffix(b"mut").map(|head| head.trim_ascii_end()).filter(|head| head.ends_with(b"&"));
+    let borrowed = mutable.unwrap_or(head);
+    let given = borrowed.strip_suffix(b"&").map_or(borrowed, |head| head.trim_ascii_end());
+    let dropped = given.strip_suffix(b"(").is_some_and(|head| {
+        let end = head.trim_ascii_end().len();
+        let from = path_start(m, end);
+        let method = m[..from].trim_ascii_end().ends_with(b".");
+        m.get(skip_ws(m, own.1)) == Some(&b')') && !method && std_drop(file, all, (from, end))
+    });
+    let start = skip_ws(m, statement_start(m, 0, at));
+    // `let (put, n) = …` gives the name to another value.
+    let pattern = m[start..].starts_with(b"let ") && at < let_pattern_end(m, start + "let".len());
+    if bound || pattern || dropped || steps > STEPS {
+        return vec![];
+    }
+    let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
+    let Some((alias, value)) = given.filter(|&(_, value)| unborrowed(m, value) == own) else { return vec![at] };
+    if alias == "_" {
+        return vec![];
+    }
+    let scope = (value.1, block_close(m, start));
+    let same = |at: usize| source(m, all, &alias, at) == Some(Source::Let(value));
+    let calls = calls_at(m, scope.0, scope.1).into_iter().filter(|(at, name, method)| !method && *name == alias && path_start(m, *at) == *at);
+    let mut found: Vec<usize> = calls.map(|(at, ..)| at).filter(|&at| same(at)).collect();
+    for (at, _) in locals(m, scope).into_iter().filter(|(at, name)| *name == alias && same(*at)) {
+        found.extend(value_runs(file, all, &alias, at, steps + 1));
+    }
+    found
+}
+
+/// Whether the path names the `drop` of the standard library, and not one that can run its argument.
+fn std_drop(file: &File, all: &[Callable], (from, to): Span) -> bool {
+    let m = &file.m;
+    match norm(&m[from..to]).trim_start_matches("::") {
+        "drop" => {
+            let at = to - "drop".len();
+            // A function `drop` or an import of the name counts where this call can see it. The `drop` of
+            // an `impl Drop` runs only by a path.
+            let scope = Scope::of_functions(file, "drop");
+            let led = scope.leads_to(file, "drop", at).map(|path| path.join("::"));
+            let std = led.map_or_else(|| !scope.imports(file, "drop", at), |path| matches!(path.as_str(), "std::mem::drop" | "core::mem::drop"));
+            std && binding(m, all, "drop", at).is_none()
+        }
+        path => matches!(path, "mem::drop" | "std::mem::drop" | "core::mem::drop"),
+    }
 }
 
 /// The arguments of the call whose name starts at `at`, after its generic arguments.
@@ -494,6 +591,32 @@ mod tests {
             let at = src.find("make();").unwrap();
             assert_eq!(called(&file, &all, "make", at), if found { vec![0] } else { vec![] }, "{rename}");
         }
+    }
+
+    #[test]
+    fn a_call_through_a_local_that_renames_the_callable_is_one_of_its_calls() {
+        let calls = |body: &str| {
+            let src = format!("fn check(id: u64) {{}}\nfn t() {{\n{body}\n}}\nfn u() {{\n    run(910);\n}}\n");
+            let file = File::new("src/kit.rs", &src);
+            let all = callables(&file.m);
+            let given = calls_of(&file, &all, 0).into_iter().flat_map(|(_, args)| args);
+            given.map(|(from, to)| src[from..to].to_owned()).collect::<Vec<_>>()
+        };
+        for (body, given) in [
+            ("let run = check;\nrun(900);", vec!["900"]),
+            ("let run: fn(u64) = &self::check;\nrun(900);\ncheck(901);", vec!["900", "901"]),
+            ("let run = check;\nlet again = run;\nagain(900);", vec!["900"]),
+            ("let run = check;\nlet run = other;\nrun(900);", vec![]),
+            ("let run = other(check);\nrun(900);", vec![]),
+            ("let run = far::other;\nrun(900);", vec![]),
+        ] {
+            assert_eq!(calls(body), given, "{body}");
+        }
+        let src = "fn t() {\n    let put = |n: u8| n;\n    let kept = &put;\n    kept(1);\n}\n";
+        let file = File::new("src/kit.rs", src);
+        let all = callables(&file.m);
+        let put = all.iter().position(|c| c.name == "put").unwrap();
+        assert_eq!(calls_of(&file, &all, put).into_iter().map(|(at, _)| file.lines.of(at)).collect::<Vec<_>>(), [4], "a closure");
     }
 
     #[test]

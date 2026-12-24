@@ -18,10 +18,8 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{
-    Callable, Source, Span, arguments, binding, callables, called, calls_of, holder, locals, path_start, plain_let, source, unborrowed,
-};
-use super::shared_process::{Scope, ignored, isolated, literal, one_item, type_head};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, runs, source, unborrowed};
+use super::shared_process::{Scope, ignored, isolated, literal, one_item};
 use super::{
     File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
     skip_ws, split_args, statement_end, statement_start, words,
@@ -242,82 +240,9 @@ impl Search<'_> {
             return Some(held);
         }
         route.push(own);
-        let around = self.runs(own).into_iter().filter_map(|run| self.held(callee, run, route)).reduce(|a, b| &a & &b);
+        let around = runs(self.file, &self.all, own).into_iter().filter_map(|run| self.held(callee, run, route)).reduce(|a, b| &a & &b);
         route.pop();
         around.map(|around| &around | &held)
-    }
-
-    /// Where the function or the closure `own` runs: its calls, and for one in a function of the file
-    /// also where its name is a value (`list.iter().for_each(put)`).
-    fn runs(&self, own: usize) -> Vec<usize> {
-        let (m, Callable { name, span, body, scope, .. }) = (&self.file.m, &self.all[own]);
-        let nested = || self.all.iter().any(|c| c.body.0 < span.0 && span.1 < c.body.1);
-        let scope = scope.or_else(|| enclosing_open(m, span.0).filter(|_| nested()).map(|open| (open + 1, block_close(m, span.0))));
-        let value = |at: usize| match binding(m, &self.all, name, at) {
-            Some((_, Some(Source::Let((from, to))))) => from <= body.0 && body.0 < to,
-            Some(_) => false,
-            None => m[span.0..].starts_with(b"fn"),
-        };
-        let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at));
-        let calls = calls_of(self.file, &self.all, own).into_iter().map(|(at, _)| at);
-        calls.chain(values.flat_map(|(at, _)| self.value_runs(name, at, 0))).collect()
-    }
-
-    /// Where the function or the closure runs that `name` at `at` is as a value: at `at`, or where the
-    /// local that a `let` gives it to runs. `drop(put)` and a local that nothing uses do not run it.
-    fn value_runs(&self, name: &str, at: usize, steps: usize) -> Vec<usize> {
-        let m = &self.file.m;
-        let own = (at, at + name.len());
-        let head = m[..at].trim_ascii_end();
-        // The name after `let` or `let mut`; `&mut put` is a value.
-        let bound = head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let");
-        let mutable = head.strip_suffix(b"mut").map(|head| head.trim_ascii_end()).filter(|head| head.ends_with(b"&"));
-        let borrowed = mutable.unwrap_or(head);
-        let given = borrowed.strip_suffix(b"&").map_or(borrowed, |head| head.trim_ascii_end());
-        let dropped = given.strip_suffix(b"(").is_some_and(|head| {
-            let end = head.trim_ascii_end().len();
-            let from = path_start(m, end);
-            let method = m[..from].trim_ascii_end().ends_with(b".");
-            m.get(skip_ws(m, own.1)) == Some(&b')') && !method && self.std_drop((from, end))
-        });
-        let start = skip_ws(m, statement_start(m, 0, at));
-        // `let (put, n) = …` gives the name to another value.
-        let pattern = m[start..].starts_with(b"let ") && at < let_pattern_end(m, start + "let".len());
-        if bound || pattern || dropped || steps > STEPS {
-            return vec![];
-        }
-        let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
-        let Some((alias, value)) = given.filter(|&(_, value)| unborrowed(m, value) == own) else { return vec![at] };
-        if alias == "_" {
-            return vec![];
-        }
-        let scope = (value.1, block_close(m, start));
-        let same = |at: usize| source(m, &self.all, &alias, at) == Some(Source::Let(value));
-        let calls = calls_at(m, scope.0, scope.1).into_iter().filter(|(at, name, method)| !method && *name == alias && path_start(m, *at) == *at);
-        let mut found: Vec<usize> = calls.map(|(at, ..)| at).filter(|&at| same(at)).collect();
-        for (at, _) in locals(m, scope).into_iter().filter(|(at, name)| *name == alias && same(*at)) {
-            found.extend(self.value_runs(&alias, at, steps + 1));
-        }
-        found
-    }
-
-    /// Whether the path names the `drop` of the standard library, and not one that can run its argument.
-    fn std_drop(&self, (from, to): Span) -> bool {
-        let m = &self.file.m;
-        match norm(&m[from..to]).trim_start_matches("::") {
-            "drop" => {
-                let other = |at: usize| {
-                    let import = (at, statement_end(m, at));
-                    !words(m, b"drop", import.0, import.1).is_empty() && words(m, b"mem", import.0, import.1).is_empty()
-                };
-                let at = to - "drop".len();
-                binding(m, &self.all, "drop", at).is_none()
-                    // The `drop` of an `impl Drop` runs only by a path.
-                    && called(self.file, &self.all, "drop", at).into_iter().all(|i| type_head(m, self.all[i].span.0).is_some())
-                    && !words(m, b"use", 0, m.len()).into_iter().any(other)
-            }
-            path => matches!(path, "mem::drop" | "std::mem::drop" | "core::mem::drop"),
-        }
     }
 
     /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
@@ -346,7 +271,7 @@ impl Search<'_> {
         let held = held | &self.guards(&file.m, (body.0, at));
         let mut found = Tests::new();
         route.push(own);
-        for run in self.runs(own) {
+        for run in runs(self.file, &self.all, own) {
             add(&mut found, self.tests(run, &held, route, through));
         }
         route.pop();
@@ -767,6 +692,18 @@ mod tests {
             assert_eq!(with(&format!("fn put() {{\n{k}\n}}\n{run}")), found, "a function and {run:?}");
         }
         let own_process = format!("let put = || {{\nif in_own_process(\"tests::b\") {{\n{k}\n}}\n}};\nput();");
+        // An import or a function that the call does not see leaves `drop` the one of the standard library.
+        let dropped = format!("let put = || {{\n{k}\n}};\ndrop(put);");
+        for (other, found) in [
+            ("mod other {\nuse core::ptr::drop_in_place as drop;\n}\n", 0),
+            ("fn other() {\nuse callbacks::drop;\n}\n", 0),
+            ("mod other {\nfn drop(f: impl FnOnce()) {\nf();\n}\n}\n", 0),
+            ("use std::mem::drop;\n", 0),
+            ("use callbacks::drop;\n", 1),
+            ("fn drop(f: impl FnOnce()) {\nf();\n}\n", 1),
+        ] {
+            assert_eq!(pair(&format!("{LOCKS}{other}"), k, &dropped), found, "{other}");
+        }
         assert_eq!(with(&own_process), 0, "in a process of its own");
         assert_eq!(with("let put = |key: &str| {\nlet late = || prime(&file(key), bytes, read);\n};\nput(\"k\");"), 0);
         assert_eq!(with(&format!("list.iter().for_each(|_| {k});").replace(";)", ")")), 1, "a closure without a name");
