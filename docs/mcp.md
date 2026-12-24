@@ -3323,7 +3323,8 @@ its artwork; an artboard without a fill stays transparent. A blank page in a PDF
 placed. `clipboard.importPdf` takes every object of its editing data.
 
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
-the backdrop colour gives Clip, an inverting transfer function Invert), transparency groups keep isolation and knockout,
+the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
+art, with a warning where that isn't exact), transparency groups keep isolation and knockout,
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
 their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
