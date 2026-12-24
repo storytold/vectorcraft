@@ -17107,6 +17107,35 @@ fn an_envelope_of_type_written_as_its_art_leaves_no_story() {
     assert!(!text.contains("AIDeformOptionsKey") && !text.contains("%AI11_BeginTextDocument"), "{text}");
 }
 
+/// An envelope written as its art gives back the room that the paints of its type took: here the
+/// name of a swatch, before type in its contents with a gradient, which no envelope's contents
+/// hold. The gradient type after the envelope, with room for its one gradient only, stays type.
+#[test]
+fn an_envelope_of_type_written_as_its_art_gives_back_the_room_for_its_paints() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut envelope = typed_envelope_node(&mut doc, kind, false);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let linked = Paint::Solid { color: red, swatch: Some("Red".repeat(20)), tint: 1.0 };
+    for (y, fill) in [(30.0, linked), (50.0, gradient_paint(sunset(), None, None))] {
+        let t = TextObject::point(craft_geom::Point::new(50.0, y), "In", CharStyle { fill, ..style(12.0, red) });
+        content.push(Arc::new(text_node(&mut doc, t)));
+    }
+    put(&mut doc, envelope);
+    let after = CharStyle { fill: gradient_paint(sunset(), None, None), ..style(12.0, red) };
+    let after = TextObject::point(craft_geom::Point::new(20.0, 150.0), "A", after);
+    let after = text_node(&mut doc, after);
+    put(&mut doc, after);
+    // Room for one gradient, with 32 bytes for its name.
+    let limit = crate::import::gradient_size(&GradientPaint::new(sunset())) + 32;
+    let out = crate::import::with_type_paint_limit(limit, || export_ai_editing(&doc, &opts()).unwrap());
+    assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+    assert_eq!(String::from_utf8_lossy(&out.program).matches("/AI11Text :").count(), 1, "the type after the envelope");
+}
+
 /// Type in an envelope that is a symbol's art, or a frame of a thread, keeps the envelope written
 /// as its art: the reader would open its type as drawn art.
 #[test]

@@ -1059,8 +1059,7 @@ impl Writer<'_> {
         if on_layers && type_style_reads(orig) {
             #[cfg(test)]
             TYPE_STYLES_TRIED.set(TYPE_STYLES_TRIED.get() + 1);
-            let before = self.texts.written();
-            let type_paint_room = self.type_paint_room;
+            let before = self.texts_written();
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
@@ -1068,8 +1067,7 @@ impl Writer<'_> {
                 _ => false,
             };
             if !written {
-                self.texts.take_back(before);
-                self.type_paint_room = type_paint_room;
+                self.take_texts_back(before);
             }
         }
         if name.is_none() && !holds_type(n) {

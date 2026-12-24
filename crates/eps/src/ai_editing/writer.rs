@@ -574,6 +574,20 @@ impl<'a> Writer<'a> {
         false
     }
 
+    /// Where the text document written so far ends and the room left for the paints of type, for
+    /// [`Self::take_texts_back`].
+    fn texts_written(&self) -> (texts::TextMark, usize) {
+        (self.texts.written(), self.type_paint_room)
+    }
+
+    /// Take the stories added since [`Self::texts_written`] out again ([`texts::TextDoc::take_back`]),
+    /// and give back the room their paints took. Stories that stay keep theirs.
+    fn take_texts_back(&mut self, (mark, room): (texts::TextMark, usize)) {
+        if self.texts.take_back(mark) {
+            self.type_paint_room = room;
+        }
+    }
+
     /// What has been charged so far, for [`Self::keep_since`] and [`Self::give_back`].
     fn charges(&self) -> Charges {
         Charges {

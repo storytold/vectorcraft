@@ -1692,16 +1692,17 @@ impl TextDoc {
     }
 
     /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
-    /// a thread was planned since, its frames name its story, so nothing is taken out.
-    pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) {
+    /// a thread was planned since, its frames name its story, so nothing is taken out (false).
+    pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) -> bool {
         if self.planned.len() != m.planned {
-            return;
+            return false;
         }
         let (frames, stories, bytes, text, fonts) = m.at;
         self.frames.truncate(frames);
         self.stories.truncate(stories);
         self.fonts.truncate(fonts);
         (self.doc_bytes, self.text_bytes, self.doc_values, self.lost) = (bytes, text, m.values, m.lost);
+        true
     }
 
     /// Whether a thread written since the last call has attributes the text document leaves out.
