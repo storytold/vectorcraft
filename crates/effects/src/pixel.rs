@@ -23,6 +23,7 @@ mod edges;
 mod loaded;
 mod paint;
 mod pixelate;
+mod plaster;
 mod sharpen;
 mod sketch;
 mod sketch_ink;
@@ -264,22 +265,22 @@ pub enum PixelFx {
     ColorHalftone { max_radius: f64, angles: [f64; 4] },
     /// Pixelate › Crystallize: polygons of solid colour around random points about `cell` apart.
     Crystallize { cell: f64 },
-    /// Pixelate › Mezzotint: every colour channel fully on or off against a random pattern.
+    /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern.
     Mezzotint { kind: Mezzotint },
-    /// Pixelate › Pointillize: random dots about `cell` across of the object's colours on a white
-    /// canvas.
+    /// Pixelate › Pointillize: closely packed random dots `cell` across of the object's colours,
+    /// each a little off, on a white canvas.
     Pointillize { cell: f64 },
-    /// Texture › Craquelure: cracked relief plaster, plates about `spacing` apart, cracks as deep
-    /// as `depth` (0..10), lit as brightly as `brightness` (0..10).
+    /// Texture › Craquelure: relief plaster lit from the top, cracks about `spacing` apart, as deep
+    /// as `depth` (0..10) and as light as `brightness` (0..10).
     Craquelure { spacing: f64, depth: f64, brightness: f64 },
     /// Texture › Grain: noise of `kind` as strong as `intensity` (0..100), the image's contrast
     /// set by `contrast` (0..100, 50 leaves it).
     Grain { intensity: f64, contrast: f64, kind: Grain },
-    /// Texture › Mosaic Tiles: irregular tiles about `tile` across with sunken grout `grout` / 2
-    /// wide (1..15), lightened by `lighten` (0..10).
+    /// Texture › Mosaic Tiles: rough square tiles `tile` across with sunken grout `grout` wide
+    /// (1..15), lightened by `lighten` (0..10), in relief lit from the top.
     MosaicTiles { tile: f64, grout: f64, lighten: f64 },
-    /// Texture › Patchwork: squares `square` across of the colour around their centres, raised by
-    /// up to `relief` (0..25).
+    /// Texture › Patchwork: squares `square` + 5 points across of the brightened colour around their
+    /// centres, lit from the top as strongly as `relief` (0..25).
     Patchwork { square: f64, relief: f64 },
     /// Texture › Stained Glass: panes about `cell` across leaded `border` / 2 wide (1..20) in
     /// black, lit at the centre by `light` (0..10).
@@ -588,13 +589,12 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             contrast: num(p, "contrast", 50.0).clamp(0.0, 100.0),
             kind: Grain::parse(text(p, "grainType", "regular")),
         },
-        "texture.mosaicTiles" => PixelFx::MosaicTiles {
-            tile: num(p, "tileSize", 12.0).clamp(2.0, 100.0),
-            grout: num(p, "groutWidth", 3.0).clamp(1.0, 15.0),
-            lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0),
-        },
+        "texture.mosaicTiles" => {
+            PixelFx::MosaicTiles { tile: TILE_SIZE.drawn(p), grout: GROUT_WIDTH.drawn(p), lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0) }
+        }
         "texture.patchwork" => {
-            PixelFx::Patchwork { square: num(p, "squareSize", 4.0).clamp(0.0, 10.0), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
+            let sizes = plaster::PATCH_SIZES;
+            PixelFx::Patchwork { square: SQUARE_SIZE.drawn(p).clamp(*sizes.start(), *sizes.end()), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
         }
         "texture.stainedGlass" => PixelFx::StainedGlass {
             cell: num(p, "cellSize", 10.0).clamp(2.0, 50.0),
@@ -682,13 +682,13 @@ impl PixelFx {
             | PixelFx::Craquelure { .. }
             | PixelFx::Grain { .. }
             | PixelFx::MosaicTiles { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::Pointillize { .. }
             | PixelFx::Texturizer { .. }
             | PixelFx::DeInterlace { .. }
             | PixelFx::NtscColors => 0.0,
-            // A crystal's, dot's or pane's point inside the object reaches out by up to its cell.
-            PixelFx::Crystallize { cell } | PixelFx::Pointillize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
-            // A square whose centre is on the object is drawn whole.
-            PixelFx::Patchwork { square, .. } => square.max(1.0),
+            // A crystal's or pane's point inside the object reaches out by up to its cell.
+            PixelFx::Crystallize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
             PixelFx::Svg(ref f) => f.outset(bounds),
         }
     }
@@ -758,12 +758,14 @@ impl PixelFx {
             PixelFx::PosterEdges { thickness, .. } => Some(3.0 * (0.3 + 0.25 * thickness) + 1.0),
             PixelFx::Underpainting { brush_size, .. } => Some(3.0 * (0.1 * brush_size.max(0.25)) + 1.0),
             // The dots' points, and the softened colour around them.
-            PixelFx::Pointillize { cell } => Some(2.5 * cell),
-            // The softened tones around the pixel.
-            PixelFx::Craquelure { spacing, .. } => Some(3.0 * texture::CONTOUR_SOFTNESS * spacing),
-            PixelFx::Grain { .. } | PixelFx::MosaicTiles { .. } | PixelFx::Texturizer { .. } => Some(0.0),
-            // The square's or pane's point, and the softened colour around it.
-            PixelFx::Patchwork { square, .. } => Some(2.0 * square.max(1.0)),
+            PixelFx::Pointillize { cell } => Some(pixelate::pointillize_reach(cell)),
+            // The softened tones around the pixel, and the slope of the surface there.
+            PixelFx::Craquelure { spacing, .. } => Some(plaster::craquelure_reach(spacing)),
+            PixelFx::MosaicTiles { .. } => Some(plaster::RELIEF_REACH),
+            PixelFx::Grain { .. } | PixelFx::Texturizer { .. } => Some(0.0),
+            // The centres of the squares above and below, and the softened colour around them.
+            PixelFx::Patchwork { square, .. } => Some(plaster::patchwork_reach(square)),
+            // The pane's point, and the softened colour around it.
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
             // The lines above and below.
             PixelFx::DeInterlace { .. } => Some(video::MAX_LINE),
@@ -853,10 +855,10 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
             PixelFx::Mezzotint { kind } => pixelate::mezzotint(px, w, h, space, kind),
             PixelFx::Pointillize { cell } => pixelate::pointillize(px, w, h, space, cell),
-            PixelFx::Craquelure { spacing, depth, brightness } => texture::craquelure(px, w, h, space, spacing, depth, brightness),
+            PixelFx::Craquelure { spacing, depth, brightness } => plaster::craquelure(px, w, h, space, spacing, depth, brightness),
             PixelFx::Grain { intensity, contrast, kind } => texture::grain(px, w, h, space, intensity, contrast, kind),
-            PixelFx::MosaicTiles { tile, grout, lighten } => texture::mosaic_tiles(px, w, h, space, tile, grout, lighten),
-            PixelFx::Patchwork { square, relief } => texture::patchwork(px, w, h, space, square, relief),
+            PixelFx::MosaicTiles { tile, grout, lighten } => plaster::mosaic_tiles(px, w, h, space, tile, grout, lighten),
+            PixelFx::Patchwork { square, relief } => plaster::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
@@ -884,6 +886,82 @@ const TIE: f64 = 1e-9;
 
 /// The intrinsic texture frame kept when geometry effects are expanded.
 const TEXTURE_BASIS: &str = "_textureBasis";
+
+/// The sizes that scaling an object with its effects took past their ranges, by parameter: it tells
+/// them from sizes out of range that someone typed ([`ScaledSize::drawn`]).
+const SCALED: &str = "_scaled";
+
+/// A size that scaling an object with its effects can take past the range the effect documents.
+struct ScaledSize {
+    key: &'static str,
+    default: f64,
+    range: (f64, f64),
+    /// How much longer than the size what it draws is. The whole of it scales.
+    extra: f64,
+}
+
+const TILE_SIZE: ScaledSize = ScaledSize { key: "tileSize", default: 12.0, range: (2.0, 100.0), extra: 0.0 };
+const GROUT_WIDTH: ScaledSize = ScaledSize { key: "groutWidth", default: 3.0, range: (1.0, 15.0), extra: 0.0 };
+const SQUARE_SIZE: ScaledSize = ScaledSize { key: "squareSize", default: 4.0, range: (0.0, 10.0), extra: plaster::PATCH_EXTRA };
+
+fn scaled_sizes(id: &str) -> &'static [ScaledSize] {
+    match id {
+        "texture.mosaicTiles" => &[TILE_SIZE, GROUT_WIDTH],
+        "texture.patchwork" => &[SQUARE_SIZE],
+        _ => &[],
+    }
+}
+
+impl ScaledSize {
+    fn scale(&self, v: f64, s: f64) -> f64 {
+        (v + self.extra) * s - self.extra
+    }
+
+    /// The size that parameters `p` draw: the one they give, held to the range, or to the size that
+    /// scaling reached where that lies further out (at most a thousand times either way).
+    fn drawn(&self, p: &Value) -> f64 {
+        let (lo, hi) = self.range;
+        let reached = p.get(SCALED).and_then(|m| m.get(self.key)).and_then(Value::as_f64);
+        let (from, to) = reached.map_or((lo, hi), |v| {
+            let v = v.clamp(self.scale(lo, 1e-3), self.scale(hi, 1e3));
+            (lo.min(v), hi.max(v))
+        });
+        num(p, self.key, self.default).clamp(from, to)
+    }
+}
+
+/// Distance `v` of parameter `key` of effect `id`, scaled by `s`.
+pub(crate) fn scale_length(id: &str, key: &str, v: f64, s: f64) -> f64 {
+    scaled_sizes(id).iter().find(|size| size.key == key).map_or(v * s, |size| size.scale(v, s))
+}
+
+/// Keep in `p`, the parameters of effect `id` scaled by `s`, how far past their ranges this took
+/// the sizes that the parameters `before` drew.
+pub(crate) fn keep_scaled(id: &str, before: &Value, p: &mut Value, s: f64) {
+    let sizes = scaled_sizes(id);
+    let Some(p) = p.as_object_mut().filter(|_| !sizes.is_empty()) else { return };
+    let mut past = serde_json::Map::new();
+    for size in sizes {
+        let (v, (lo, hi)) = (size.scale(size.drawn(before), s), size.range);
+        // Scaled back to an end of the range but for rounding, a size is in range.
+        if v.is_finite() && !(lo - 1e-9..=hi + 1e-9).contains(&v) {
+            past.insert(size.key.into(), serde_json::json!(v));
+        }
+    }
+    if past.is_empty() {
+        p.remove(SCALED);
+    } else {
+        p.insert(SCALED.into(), Value::Object(past));
+    }
+}
+
+/// Can `v` be the `_scaled` of effect `id`: an object of numbers for the sizes that the effect
+/// draws past their ranges once they are scaled? `None` for an effect without such sizes.
+pub fn valid_scaled(id: &str, v: &Value) -> Option<bool> {
+    let sizes = scaled_sizes(id);
+    let valid = |m: &serde_json::Map<String, Value>| m.iter().all(|(k, v)| v.is_number() && sizes.iter().any(|size| size.key == k));
+    (!sizes.is_empty()).then(|| v.as_object().is_some_and(valid))
+}
 
 /// Read a stored texture frame: four finite linear coefficients with a finite inverse.
 /// Rendering and command validation use the same rule for saved effect parameters.
@@ -1349,6 +1427,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_paint;
+#[cfg(test)]
+mod tests_plaster;
 #[cfg(test)]
 mod tests_relief;
 #[cfg(test)]

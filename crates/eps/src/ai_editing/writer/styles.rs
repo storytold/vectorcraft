@@ -194,9 +194,9 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only link type's colors to their swatches ([`Writer::type_color_style`]):
-    /// written only when the text document names them.
-    type_colors: HashSet<String>,
+    /// The styles that only hold type's paints, its colors' swatch links and its patterns
+    /// ([`Writer::type_paint_style`]): written only when the text document names them.
+    type_paints: HashSet<String>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
 }
@@ -352,37 +352,55 @@ fn flag(p: &Value, key: &str) -> Option<bool> {
 }
 
 impl Writer<'_> {
-    /// What `paint` writes with [`Self::color`] (a color, a spot or global color), as a string.
+    /// What `paint` writes with [`Self::color`] (a color, a spot or global color, a pattern), as a
+    /// string.
     pub(super) fn color_ops(&mut self, paint: &Paint, stroke: bool) -> String {
         let saved = std::mem::take(&mut self.body);
         self.color(paint, stroke);
         std::mem::replace(&mut self.body, saved)
     }
 
-    /// Look at the swatch links of the colors of type `texts` ([`super::texts::TextDoc::set_link`]):
-    /// each is held by an art style of one paint, its color with its swatch at its tint, which key 5
-    /// of a run's paint names ([`Self::type_color_style`]), or by none.
-    pub(super) fn link_type_colors(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    /// Look at the swatch links of the colors of type `texts` and at its patterns
+    /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
+    /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
+    /// paint names ([`Self::type_paint_style`]), or by none.
+    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
         for p in self.texts.unlooked_links(texts) {
-            let style = self.type_color_style(p);
-            self.texts.set_link(p, style);
+            let style = self.type_paint_style(&p);
+            self.texts.set_link(&p, style);
         }
     }
 
-    /// The name of the art style that holds the swatch link of type colored `p`: a style of one
-    /// paint, its fill alone on (`0 1 Xd`), whose paint is `p` as a path's fill writes it (a spot or
-    /// global process color by its name and tint, Registration). The reader gives type whose paint
-    /// names that style the style's color at its tint, linked to its swatch
-    /// ([`crate::import::parsed_type_color`]); `None`, and no style, when it wouldn't give the same
-    /// swatch and tint (a swatch that is neither spot nor global, for one).
-    fn type_color_style(&mut self, p: &Paint) -> Option<String> {
-        let Paint::Solid { swatch: Some(name), tint, .. } = p else { return None };
+    /// The name of the art style that holds the swatch link of type colored `p`, or the pattern `p`
+    /// placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose paint is `p`
+    /// as a path's fill writes it (a spot or global process color by its name and tint, Registration,
+    /// a pattern by its name and matrix). The reader gives type whose paint names that style the
+    /// style's color at its tint, linked to its swatch ([`crate::import::parsed_type_color`]), or its
+    /// pattern ([`crate::import::parsed_type_pattern`]); `None`, and no style, when it wouldn't give
+    /// the same swatch and tint (a swatch that is neither spot nor global, for one) or the same
+    /// pattern (one that can't be defined, [`Self::pattern_writable`]).
+    fn type_paint_style(&mut self, p: &Paint) -> Option<String> {
+        match p {
+            Paint::Solid { swatch: Some(_), .. } => {}
+            Paint::Pattern { pattern, .. } if self.pattern_writable(pattern) => {}
+            _ => return None,
+        }
         let ops = self.color_ops(p, false);
         let text = format!("/SimpleStyle :\n0 O\n{ops}0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n");
-        let back = self.styles.parsed.get(&text).and_then(crate::import::parsed_type_color);
-        let same = matches!(back, Some(Paint::Solid { swatch: Some(n), tint: t, .. }) if n == name && (t - tint).abs() <= 1e-4);
+        let back = self.styles.parsed.get(&text);
+        let same = match p {
+            Paint::Solid { swatch: Some(name), tint, .. } => {
+                let back = back.and_then(crate::import::parsed_type_color);
+                matches!(back, Some(Paint::Solid { swatch: Some(n), tint: t, .. }) if n == name && (t - tint).abs() <= 1e-4)
+            }
+            Paint::Pattern { pattern, .. } => {
+                let back = back.and_then(crate::import::parsed_type_pattern);
+                back.is_some() && back == self.patterns.written_name(pattern)
+            }
+            _ => false,
+        };
         let name = same.then(|| self.styles.object_style(text))?;
-        self.styles.type_colors.insert(name.clone());
+        self.styles.type_paints.insert(name.clone());
         Some(name)
     }
 
@@ -422,13 +440,14 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color, its line style, and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke with a
-    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint or a shifted
-    /// profile that cannot be expressed in path coordinates.
+    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint, a shifted
+    /// profile that cannot be expressed in path coordinates, or any profile in version 14 data, which
+    /// is older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
@@ -1015,12 +1034,12 @@ impl Writer<'_> {
 
     /// The art styles written, in a non-printing block: `%AI9_BeginArtStyles`, each style,
     /// `%AI9_EndArtStyles`.
-    /// A style that only links type's colors is written when the text document names it: type
+    /// A style that only holds a paint of type is written when the text document names it: type
     /// whose story isn't written (written as its outlines instead) leaves none behind.
     pub(in crate::ai_editing) fn art_styles(&self, s: &mut String) {
         let named = self.texts.named_styles();
         let written: Vec<&(String, String)> =
-            self.styles.known.iter().filter(|(name, _)| !self.styles.type_colors.contains(name) || named.contains(name.as_str())).collect();
+            self.styles.known.iter().filter(|(name, _)| !self.styles.type_paints.contains(name) || named.contains(name.as_str())).collect();
         if written.is_empty() {
             return;
         }
