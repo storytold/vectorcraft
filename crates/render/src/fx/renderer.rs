@@ -1506,10 +1506,12 @@ impl Renderer {
             ctx.set_fill_rule(fill_rule(rule));
             ctx.push_clip_layer(g);
             let before = content.loose.then(|| self.draw_work());
-            // The area that the source of the glow is culled to, which can reach past the frame.
+            // The area that the source of the glow is culled to, which can differ from the frame's.
             let mut visible = f.visible;
             self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
-                visible = visible.union(fr.visible);
+                // Objects up to two pixels outside it draw too, and a coarser source has larger pixels.
+                let coarser = 2.0 * (fr.px - f.px).max(0.0);
+                visible = fr.visible.inflate(coarser, coarser);
                 c.set_transform(fr.view);
                 c.push_layer(None, None, None, None, Some(filter));
                 c.set_paint(peniko::Color::BLACK);
