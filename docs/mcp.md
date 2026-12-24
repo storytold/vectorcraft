@@ -8627,7 +8627,8 @@ already walks Image Trace. Short agent entry points:
   Its widths are factors of the brush's own size on each side of the path. A Calligraphic nib keeps its angle and
   roundness, pen-driven ones too, and takes its fixed or random size in place of a pen-driven one.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
-  Older strokes with an unused profile keep their appearance until the profile is edited or enabled.
+  Older strokes with an unused profile keep their appearance until the profile is edited or enabled. A saved Calligraphic
+  stroke already marked as following its profile, such as one whose profile was edited after it got the brush, draws with it.
   Flipping a profile keeps the setting when every width point lands on one with the same widths.
   A stroke inside the art tapers with the profile, its arrowheads with it, and dashes that stay dashes take one size.
   These strokes take one width instead, the profile's at the middle of their object: one with its own brush, a group's own

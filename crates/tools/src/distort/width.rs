@@ -2340,8 +2340,8 @@ mod tests {
         assert!(t.overlays(&c).is_empty());
     }
 
-    /// The brush library is read once per document revision: a brush added to the library under a
-    /// new revision is seen, so a stroke naming it is then left alone.
+    /// The brush library is read once per document revision: a Bristle brush added to the library
+    /// under a new revision is seen, so a stroke naming it is then left alone.
     #[test]
     fn a_brush_added_to_the_library_is_seen_at_the_next_revision() {
         let (mut d, id) = doc_line();
@@ -2352,7 +2352,7 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
         t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 201.0));
         let mut lib = vectorcraft_brush::library(&d);
-        let mut added = lib[0].clone();
+        let mut added = vectorcraft_brush::find(&d, "Bristle Round").unwrap();
         added.name = "Added Later".into();
         lib.push(added);
         vectorcraft_brush::store(&mut d, &lib);
