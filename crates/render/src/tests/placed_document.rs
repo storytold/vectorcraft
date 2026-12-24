@@ -7,6 +7,12 @@ use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, P
 
 use crate::*;
 
+/// A 4×4 CMYK image in magenta and yellow inks.
+static RED_INKS: std::sync::LazyLock<ImageBlob> = std::sync::LazyLock::new(|| {
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 4, [0, 233, 219, 3].repeat(16)).unwrap();
+    ImageBlob::cmyk_tiff(&inks).unwrap()
+});
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -26,6 +32,7 @@ use crate::*;
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `red-inks` also shows [`RED_INKS`] over its left half.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"blank-result") {
         let mut d = Document::new(40.0, 20.0);
@@ -112,6 +119,19 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
             height: 4,
             xf: Affine::scale(5.0),
             link: Some(LinkInfo::new("/art/red.png")),
+            placement: Default::default(),
+            pixels: None,
+        };
+        children.push(Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(im)))));
+    }
+    if bytes.starts_with(b"red-inks") {
+        d.images.insert("red-inks-image".into(), RED_INKS.clone());
+        let im = vectorcraft_doc::ImageObject {
+            key: "red-inks-image".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(5.0),
+            link: None,
             placement: Default::default(),
             pixels: None,
         };
@@ -1349,6 +1369,39 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
     assert_eq!(placed_document::generation(), generation.wrapping_add(1), "the duplicate request makes the bitmap once");
     assert_eq!(placed_document::scheduled("inline-retry-1"), 0, "the pending request queues no job");
     assert!(!placed_document::pending_for("inline-retry-1"), "the make finishes before the job stops being pending");
+}
+
+/// A bitmap made without the memory for the inks of a CMYK image in its file lacks the image and is
+/// out of date: the next frame asks for it again, and it shows the image once there is memory. The
+/// screen isn't told of one that comes out the same again, so it doesn't draw over and over. A frame
+/// that draws it counts the image as left out, so a raster kept with it is drawn again too.
+#[test]
+fn a_bitmap_without_the_memory_for_an_images_inks_is_made_again() {
+    let _serial = serial();
+    settle();
+    std::sync::LazyLock::force(&RED_INKS);
+    let d = doc_with("no-inks-1", b"red-inks bitmap");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let make = |scope| placed_document::make_here(p, d.images["no-inks-1"].clone(), 2.0, scope);
+    let generation = placed_document::generation();
+    let state = || (placed_document::scheduled("no-inks-1"), placed_document::generation().wrapping_sub(generation));
+    make(Box::new(|make| vectorcraft_doc::cmyk::with_image_room(1, make)));
+    assert_eq!(state(), (0, 1), "a bitmap was made");
+    let during = d.clone();
+    make(Box::new(move |make| {
+        // The bitmap is pending, so this frame only draws the one made before.
+        let before = decode_failures();
+        assert_eq!(&render(&during, true).pixel(30, 30)[..3], &[0, 0, 255], "the page without the image");
+        assert!(DecodeFailures::since(before).no_memory_for_inks(), "the frame lacks the image");
+        vectorcraft_doc::cmyk::with_image_room(1, make);
+    }));
+    assert_eq!(state(), (0, 1), "the same bitmap again");
+    placed_document::make_here_for("no-inks-1");
+    let [r, g, b, _] = render(&d, true).pixel(30, 30);
+    assert!(r > 150 && g < 100 && b < 100, "the image is drawn: {r} {g} {b}");
+    assert_eq!(state(), (1, 2), "the frame asked for a new bitmap");
+    render(&d, true);
+    assert_eq!(state(), (1, 2), "the bitmap is up to date");
 }
 
 /// A bitmap asked for again after its drawn inputs become stale is made again before it stops

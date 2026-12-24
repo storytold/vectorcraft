@@ -377,6 +377,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             }
             (ids, vector, rasterized, linked)
         };
+        rasterfx::refuse_without_inks(failed)?;
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);

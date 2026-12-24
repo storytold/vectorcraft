@@ -143,6 +143,7 @@ impl VectorcraftApp {
                 view_sized_bounds: None,
                 patch_renderer: None,
                 reused: None,
+                no_inks: None,
                 isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
                 still: None,

@@ -540,24 +540,24 @@ pub(crate) fn plate_lut_kept(opts: &RenderOptions, doc: &Document, kept: Option<
 /// Image pixels `pm` (kept as `key`, from `blob` when it is a document's image as it is) as the
 /// visible plates show them through `lut`, kept with the images, and their key: a CMYK image shows
 /// its own inks, other pixels their inks separated with the proof's intent. `touch` marks them
-/// used there.
-pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Option<&ImageBlob>, touch: bool) -> (ImageKey, Arc<Pixmap>) {
+/// used there. `None` when there isn't enough memory for the image's own plates or inks: it then
+/// counts as one there was no room for.
+pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Option<&ImageBlob>, touch: bool) -> Option<(ImageKey, Arc<Pixmap>)> {
     let want = ImageKey { plates: lut.generation, ..key.clone() };
     if let Some(p) = lookup(&want, touch) {
-        return (want, p);
+        return Some((want, p));
     }
     // An image placed from a DCS file shows its own plates, spot plates included.
-    if let Some(s) =
-        blob.filter(|b| lut.proof.separations.is_some() && crate::ink::shows_own_inks(key) && b.is_separated()).and_then(ImageBlob::separated)
+    if let Some(b) = blob.filter(|b| lut.proof.separations.is_some() && crate::ink::shows_own_inks(key) && b.is_separated())
+        && let Some(s) = b.try_separated().inspect_err(|_| crate::paint::refuse_inks(&key.content)).ok()?
     {
         let out = images::store().insert(want.clone(), Arc::new(plates_shown(lut, &s, pm)));
-        return (want, out);
+        return Some((want, out));
     }
-    let size = (u32::from(pm.width()), u32::from(pm.height()));
     // A proof that preserves the numbers shows darkened pixels (a shadow's) as they are drawn,
     // not the image's own inks.
     let darkened = lut.proof.separations.is_none() && key.ink.is_darkened();
-    let raw = crate::ink::key_inks(key, blob).filter(|i| !darkened && (i.width, i.height) == size);
+    let raw = if darkened { None } else { crate::ink::sized_key_inks(key, blob, (pm.width(), pm.height())).ok()? };
     let mut out = pm.clone();
     match raw {
         Some(inks) => {
@@ -572,7 +572,7 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
         None => lut.show_rgb_pixels(&mut out),
     }
     let out = images::store().insert(want.clone(), Arc::new(out));
-    (want, out)
+    Some((want, out))
 }
 
 /// The visible plates of separated image `s` drawn at the size of `pm` (each pixel the mean of the
@@ -996,7 +996,8 @@ pub fn plate_sample_center(doc: &Document, at: craft_geom::Point) -> Option<craf
 }
 
 /// Sample the composited coverage of one ink where the preview would draw it. The grayscale
-/// plate uses white for no ink, including empty paper, and does not include editor marks.
+/// plate uses white for no ink, including empty paper, and does not include editor marks. `None` for
+/// a point off the canvas, or when there isn't enough memory for the inks of an image there.
 pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &ProofSetup, plate: &str, at: craft_geom::Point) -> Option<f64> {
     let at = plate_sample_center(doc, at)?;
     let region = craft_geom::Rect::new(at.x - 0.5, at.y - 0.5, at.x + 0.5, at.y + 0.5);
@@ -1007,7 +1008,11 @@ pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &Proo
         proof: Some(ProofSetup { separations: Some(vec![plate.to_string()]), ..setup.clone() }),
         ..Default::default()
     };
+    let failed = crate::decode_failures();
     let sample = renderer.render_region_with(doc, region, 1.0, &opts);
+    if crate::DecodeFailures::since(failed).no_memory_for_inks() {
+        return None;
+    }
     let [gray, _, _, _] = *sample.pixels.as_chunks::<4>().0.first()?;
     Some(f64::from(255 - gray) * 100.0 / 255.0)
 }

@@ -851,7 +851,8 @@ fn raster_warnings(failed: u64, band_fallbacks: u64, uncut_before: u64) -> Vec<&
         .collect()
 }
 
-/// [`render_pixels`] as a PNG, with its width, height, and drawing warnings.
+/// [`render_pixels`] as a PNG, with its width, height, and drawing warnings, for an image that takes
+/// the place of the art ([`rasterfx::refuse_without_inks`](super::rasterfx::refuse_without_inks)).
 fn render_png(
     doc: &vectorcraft_doc::Document,
     region: Rect,
@@ -863,6 +864,7 @@ fn render_png(
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let img = render_pixels(doc, region, scale, opts, color)?;
+    super::rasterfx::refuse_without_inks(failed)?;
     Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, raster_warnings(failed, band_fallbacks, uncut_before)))
 }
 
@@ -1170,7 +1172,9 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
+    let failed = vectorcraft_render::decode_failures();
     let mut image = rasterize_art(&st.doc, nodes, p, C, true, false)?;
+    super::rasterfx::refuse_without_inks(failed)?;
     let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));

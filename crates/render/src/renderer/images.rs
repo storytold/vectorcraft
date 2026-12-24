@@ -271,7 +271,7 @@ impl Renderer {
                 if let Some(window) = in_view(f, im, &key, level, outline, tint.clone()) {
                     return Some(window_pixmap(f, &key, &pm, window, outline, tint.clone(), blob));
                 }
-                Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
+                Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob)?, level, at: (0, 0) })
             })
         };
         let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
@@ -804,7 +804,8 @@ fn kept_level(f: &Frame, im: &vectorcraft_doc::ImageObject, key: &images::ImageK
 /// Image pixels `pm` (kept as `key`) as [`Renderer::draw_image_in`] draws them: in greyscale with
 /// `grey` (the outline view's) or colorized with `tint` as they are, else painted with the frame's
 /// ink and shown through its Separations Preview plates. Kept with the images under
-/// [`shown_key`], and marked used there.
+/// [`shown_key`], and marked used there. `None` when there isn't enough memory for the inks behind
+/// them ([`ink::ink_image`], [`proof::plate_image`]).
 fn shown_pixmap(
     f: &Frame,
     key: images::ImageKey,
@@ -812,7 +813,7 @@ fn shown_pixmap(
     grey: bool,
     tint: Option<images::Tint>,
     blob: Option<&vectorcraft_doc::ImageBlob>,
-) -> Arc<Pixmap> {
+) -> Option<Arc<Pixmap>> {
     let (key, pm) = match tint.clone() {
         Some(tint) => colorized_pixmap(key, &pm, tint),
         None => (key, pm),
@@ -820,12 +821,12 @@ fn shown_pixmap(
     // A colorized image is already in the frame's ink ([`image_tint`]), and with Separations
     // Preview each opaque sample has already been mapped to the visible plates.
     if grey || tint.is_some() {
-        return pm;
+        return Some(pm);
     }
-    let (key, pm) = ink::ink_image(&key, &pm, f.ink, blob, true);
+    let (key, pm) = ink::ink_image(&key, &pm, f.ink, blob, true)?;
     match f.plates {
-        Some(lut) => proof::plate_image(lut, &key, &pm, blob, true).1,
-        None => pm,
+        Some(lut) => proof::plate_image(lut, &key, &pm, blob, true).map(|(_, pm)| pm),
+        None => Some(pm),
     }
 }
 
@@ -932,7 +933,7 @@ fn window_pixmap(
         let (x, y) = (col * t, row * t);
         let made = lookup(&shown_key(f, tile_key.clone(), grey, tint.clone()), true).or_else(|| {
             let part = images::crop(pm, x, y, t.min(w - x), t.min(h - y))?;
-            Some(shown_pixmap(f, tile_key, Arc::new(part), grey, tint.clone(), blob))
+            shown_pixmap(f, tile_key, Arc::new(part), grey, tint.clone(), blob)
         });
         if let Some(made) = made {
             images::paste(&mut window, &made, (x - at.0) as usize, (y - at.1) as usize);

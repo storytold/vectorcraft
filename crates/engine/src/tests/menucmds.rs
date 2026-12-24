@@ -1564,6 +1564,82 @@ fn crop_image_says_when_the_image_could_not_be_decoded() {
     assert!(warns_undecoded(&r), "{r}");
 }
 
+/// An SVG or EMF file whose effects are written as pictures says that a CMYK image is missing from
+/// one, for want of memory for its inks.
+#[test]
+fn vector_files_say_when_an_effect_lacks_a_cmyk_image() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    for (format, key) in [("svg", 71), ("emf", 72)] {
+        let mut s = session();
+        // Each file draws an image that nothing has decoded.
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [199, 95, 41, key].repeat(16)).unwrap()).unwrap();
+        s.edit("Place", |d, _| {
+            d.images.insert("inks".into(), blob);
+            let (id, xf) = (d.alloc_id(), craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::scale(10.0));
+            let im =
+                vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+            let mut n = Node::new(id, NodeKind::Image(Box::new(im)));
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.radial".into(), params: json!({"amount": 10}), visible: true });
+            d.insert(d.default_layer(), usize::MAX, n)?;
+            Ok(())
+        })
+        .unwrap();
+        let warnings = |s: &mut Session| s.execute("document.serialize", &json!({"format": format})).unwrap()["warnings"].to_string();
+        let lacks = |w: &str| w.matches("an image couldn't be decoded and is missing from the picture").count();
+        let short = with_image_room(1, || warnings(&mut s));
+        assert_eq!(lacks(&short), 1, "{format}: {short}");
+        let whole = warnings(&mut s);
+        assert_eq!(lacks(&whole), 0, "{format}: {whole}");
+    }
+}
+
+/// The commands that replace art with a picture of it are refused without the memory for the inks of
+/// a CMYK image in it: the picture would lack the image. With the memory they replace the art.
+#[test]
+fn a_picture_does_not_replace_a_cmyk_image_without_the_memory_for_its_inks() {
+    use vectorcraft_doc::ImageObject;
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let blur = ("effect.apply", json!({"effect": "blur.gaussian", "params": {"radius": 3}}));
+    let see_through = ("transparency.set", json!({"opacity": 50}));
+    let commands = [
+        ("object.rasterize", json!({"ppi": 72}), None),
+        ("object.cropImage", json!({"rect": [100, 100, 20, 20]}), None),
+        ("object.vectorHalftone", json!({"frequency": 18}), None),
+        ("effect.expandAppearance", json!({}), Some(blur)),
+        ("object.flattenTransparency", json!({}), Some(see_through)),
+    ];
+    for (i, (cmd, params, first)) in (0u8..).zip(commands) {
+        let mut s = session();
+        let below = rect(&mut s, 90.0, 90.0, 60.0, 60.0);
+        // Each command draws an image that nothing has decoded.
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [201, 97, 43, 60 + i].repeat(16)).unwrap()).unwrap();
+        let id = s
+            .edit("Place", |d, _| {
+                d.images.insert("inks".into(), blob);
+                let (id, xf) = (d.alloc_id(), craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::scale(10.0));
+                let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+                d.insert(d.default_layer(), usize::MAX, Node::new(id, NodeKind::Image(Box::new(im))))?;
+                Ok(id)
+            })
+            .unwrap();
+        sel(&mut s, &[id]);
+        if let Some((prepare, params)) = first {
+            s.execute(prepare, &params).unwrap();
+        }
+        // Flatten Transparency flattens the image with what shows through it.
+        if cmd == "object.flattenTransparency" {
+            sel(&mut s, &[below, id]);
+        }
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let refused = with_image_room(1, || s.execute(cmd, &params)).unwrap_err().to_string();
+        assert!(refused.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{cmd}: {refused}");
+        assert!(*s.doc().unwrap().doc == *before, "{cmd}: the art is kept");
+        assert_eq!(undo_len(&s), steps, "{cmd}: nothing to undo");
+        s.execute(cmd, &params).unwrap();
+        assert_eq!(undo_len(&s), steps + 1, "{cmd}");
+    }
+}
+
 #[test]
 fn crop_image_to_rect() {
     let mut s = session();

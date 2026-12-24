@@ -11,7 +11,7 @@ use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
 
 use crate::ImageBlob;
-use crate::cmyk::Inks;
+use crate::cmyk::{Inks, TooLarge};
 
 /// Most plates a separated image holds.
 pub const MAX_PLATES: usize = 64;
@@ -377,39 +377,56 @@ impl ImageBlob {
     }
 
     /// The plates of a separated image; `None` for other images, and ones whose plates can't be
-    /// read. The plates of the last image read are kept for the next call (print separates one
-    /// image plate after plate).
+    /// read or are larger than the free memory. The plates of the last image read are kept for the
+    /// next call (print separates one image plate after plate).
     pub fn separated(&self) -> Option<Arc<Separated>> {
+        self.try_separated().ok().flatten()
+    }
+
+    /// [`Self::separated`], with an error when there isn't enough memory for the plates: for callers
+    /// that would otherwise show or write the image's composite in their place.
+    pub fn try_separated(&self) -> Result<Option<Arc<Separated>>, TooLarge> {
         self.read_separated(false)
     }
 
-    /// Decode the image plates, stopping between planes if the current job is canceled.
-    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, crate::cancel::Cancelled> {
-        crate::cancel::check()?;
+    /// [`Self::separated`], stopping between planes if the current job is canceled, with an error
+    /// when it was and when there isn't enough memory for the plates.
+    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, PlatesStopped> {
+        crate::cancel::check().map_err(|_| PlatesStopped::Cancelled)?;
         let plates = self.read_separated(true);
-        crate::cancel::check()?;
-        Ok(plates)
+        crate::cancel::check().map_err(|_| PlatesStopped::Cancelled)?;
+        plates.map_err(|TooLarge| PlatesStopped::TooLarge)
     }
 
-    fn read_separated(&self, cancellable: bool) -> Option<Arc<Separated>> {
+    fn read_separated(&self, cancellable: bool) -> Result<Option<Arc<Separated>>, TooLarge> {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
         }
         if !self.is_separated() {
-            return None;
+            return Ok(None);
         }
         let key = self.content_key();
         if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
-            return Some(cached);
+            return Ok(Some(cached));
         }
-        let plates = Arc::new(read_plates(&self.bytes, cancellable)?);
+        let Some(plates) = read_plates(&self.bytes, cancellable).transpose()?.map(Arc::new) else { return Ok(None) };
         LAST.with_borrow_mut(|last| *last = Some((key, plates.clone())));
-        Some(plates)
+        Ok(Some(plates))
     }
 }
 
-/// The plates of TIFF `bytes`, each the size of its first image.
-fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
+/// Why [`ImageBlob::separated_cancellable`] stopped before it had every plate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatesStopped {
+    /// The job that reads them was canceled.
+    Cancelled,
+    /// There isn't enough memory for them ([`TooLarge`]).
+    TooLarge,
+}
+
+/// The plates of TIFF `bytes`, each the size of its first image. An error when there isn't enough
+/// memory for one.
+fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Result<Separated, TooLarge>> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
@@ -433,7 +450,11 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
         }
-        let data = crate::cmyk::gray_samples(&mut d, n)?.into_iter().map(|v| 255 - v).collect();
+        let mut data = match crate::cmyk::gray_samples(&mut d, n)? {
+            Ok(data) => data,
+            Err(e) => return Some(Err(e)),
+        };
+        data.iter_mut().for_each(|v| *v = 255 - *v);
         plates.push(InkPlate { name, cmyk, data });
         if cancellable {
             crate::cancel::progress_step("Reading image plates");
@@ -442,7 +463,7 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
     if cancellable {
         crate::cancel::check().ok()?;
     }
-    Separated::new(w, h, plates)
+    Separated::new(w, h, plates).map(Ok)
 }
 
 #[cfg(test)]
@@ -473,9 +494,21 @@ mod tests {
             })
         };
         let result = crate::cancel::scope(&token, Some(sink), || blob.separated_cancellable());
-        assert!(matches!(result, Err(crate::cancel::Cancelled)));
+        assert_eq!(result, Err(PlatesStopped::Cancelled));
         assert_eq!(*seen.borrow(), [1]);
         assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    /// Plates without the memory for one of them are refused, and read once there is enough.
+    #[test]
+    fn plates_without_the_memory_for_one_are_refused() {
+        use crate::cmyk::with_image_room;
+        let mut own = two();
+        own.plates[0].data = vec![9, 90];
+        let blob = ImageBlob::separated_tiff(&own, None, &[]).unwrap();
+        assert_eq!(with_image_room(1, || blob.separated_cancellable()), Err(PlatesStopped::TooLarge));
+        assert_eq!(with_image_room(1, || blob.try_separated()), Err(TooLarge));
+        assert_eq!(with_image_room(2, || blob.separated_cancellable()).unwrap().as_deref(), Some(&own));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
 use craft_geom::{Affine, Anchor, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
 use vectorcraft_color::cms::{IccProfile, ProfileKind};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
@@ -944,10 +945,13 @@ fn image_mesh_samples(
     cols: u32,
 ) -> std::result::Result<ImageMeshSamples, &'static str> {
     const UNREADABLE: &str = "the image's pixels can't be read";
+    const NO_MEMORY: &str = "there isn't enough memory for the image's inks";
     const RECOVERED: &str = "The image's inks couldn't be read. The mesh uses the recovered RGB pixels.";
     let unit = |v| f32::from(v) / 255.0;
     let (ink_grid, recovered) = match blob.grid_cmyk_samples(rows, cols) {
         Ok(grid) => (grid, false),
+        // RGB points in place of the inks would be stored in the document.
+        Err(TooLarge::MESSAGE) => return Err(NO_MEMORY),
         Err(_) => (None, true),
     };
     if let Some(grid) = ink_grid {

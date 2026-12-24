@@ -3376,6 +3376,76 @@ fn a_zoomed_in_image_is_separated_only_where_it_shows() {
     }
 }
 
+/// A CMYK image without the memory for its inks isn't drawn in the colors of its RGB pixels: it is
+/// left out, counts as one there was no room for, and is drawn once there is memory for them.
+#[test]
+fn a_cmyk_image_without_the_memory_for_its_inks_is_left_out_until_there_is() {
+    let _fonts = fonts_steady();
+    let inks = vectorcraft_doc::cmyk::Inks::new(8, 8, [204, 13, 7, 51].repeat(64)).unwrap();
+    let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+    let d = cmyk_doc_with("inks", blob.clone(), 8, 8);
+    let middle = || Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 1.0, false).pixel(4, 4);
+    let before = decode_failures();
+    assert_eq!(vectorcraft_doc::cmyk::with_image_room(1, middle)[3], 0, "nothing is drawn");
+    let failed = DecodeFailures::since(before);
+    assert!(failed.no_room_for(&blob), "{failed:?}");
+    let before = decode_failures();
+    let shown = middle();
+    assert_eq!((shown[3], decode_failures()), (255, before));
+    assert!(shown[0] < shown[2], "cyan ink: {shown:?}");
+}
+
+/// The ink planes, darkened pixels and separation previews of a CMYK image are left out without the
+/// memory for its inks, not separated again from its display pixels, and made once there is memory.
+#[test]
+fn planes_of_a_cmyk_image_are_left_out_without_the_memory_for_its_inks() {
+    let inks = vectorcraft_doc::cmyk::Inks::new(8, 8, [0, 11, 5, 102].repeat(64)).unwrap();
+    let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+    let (key, pm) = crate::blobs::blob_pixmap(&blob, false).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let lut = proof::plate_lut(&RenderOptions { proof: Some(proof), ..Default::default() }, &Document::new(8.0, 8.0)).unwrap();
+    let plane = |ink| ink::ink_image(&key, &pm, ink, Some(&blob), false).map(|(_, pm)| pm);
+    let plate = || proof::plate_image(&lut, &key, &pm, Some(&blob), false).map(|(_, pm)| pm);
+    let darker = Ink::Display.darkened(0.25);
+    let before = decode_failures();
+    vectorcraft_doc::cmyk::with_image_room(1, || {
+        assert!(plane(Ink::Cmy).is_none() && plane(Ink::K).is_none() && plane(darker).is_none() && plate().is_none());
+    });
+    assert_eq!(decode_failures(), before + 4);
+    assert!(DecodeFailures::since(before).no_room_for(&blob));
+    // Pixels of another size, decoded reduced, don't use the inks, so nothing is refused.
+    let before = decode_failures();
+    let mip = images::ImageKey { mip: 1, ..key.clone() };
+    vectorcraft_doc::cmyk::with_image_room(1, || {
+        assert!(ink::sized_key_inks(&key, Some(&blob), (4, 4)).unwrap().is_none());
+        assert_eq!(decode_failures(), before);
+        assert!(ink::sized_key_inks(&mip, Some(&blob), (4, 4)).is_err());
+    });
+    let k = plane(Ink::K).unwrap();
+    // 40% black ink leaves 60% of the paper: 153 of 255.
+    assert!(k.data().iter().all(|p| p.r.abs_diff(153) <= 1 && p.a == 255), "{:?}", k.data()[0]);
+    assert!(plane(darker).is_some() && plate().is_some());
+}
+
+/// The separation preview of an image with its own plates is left out without the memory for them,
+/// not shown from its composite inks.
+#[test]
+fn a_separation_preview_is_left_out_without_the_memory_for_an_images_plates() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let own = |name: &str, level: u8| InkPlate { name: name.into(), cmyk: [0.0; 4], data: vec![level; 64] };
+    let plates = Separated::new(8, 8, vec![own("Cyan", 17), own("Black", 89)]).unwrap();
+    let blob = ImageBlob::separated_tiff(&plates, None, &[]).unwrap();
+    let (key, pm) = crate::blobs::blob_pixmap(&blob, false).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let lut = proof::plate_lut(&RenderOptions { proof: Some(proof), ..Default::default() }, &Document::new(8.0, 8.0)).unwrap();
+    let plate = || proof::plate_image(&lut, &key, &pm, Some(&blob), false);
+    let before = decode_failures();
+    assert!(vectorcraft_doc::cmyk::with_image_room(1, plate).is_none());
+    assert!(DecodeFailures::since(before).no_room_for(&blob));
+    assert_eq!(decode_failures(), before + 1, "counted once");
+    assert!(plate().is_some());
+}
+
 /// An image drawn from tiles draws the pixels it draws whole, across the tiles' edges too.
 #[test]
 fn a_tiled_image_draws_what_the_whole_image_draws() {
@@ -3387,7 +3457,7 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     let (x0, x1) = (f64::from(images::TILE) - 150.0, f64::from(images::TILE) + 150.0);
     let drawn = Renderer::new().render_region_inks(&d, Rect::new(x0, 0.0, x1, 40.0), 1.0, &on);
     let (key, full) = crate::blobs::blob_pixmap(&d.images["seams"], false).unwrap();
-    let plane = |ink| ink::ink_image(&key, &full, ink, d.images.get("seams"), false).1;
+    let plane = |ink| ink::ink_image(&key, &full, ink, d.images.get("seams"), false).unwrap().1;
     let bytes = |pm: &Pixmap| pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect::<Vec<u8>>();
     let whole = ink::amounts(&bytes(&plane(Ink::Cmy)), &bytes(&plane(Ink::K)));
     assert_eq!(drawn.len(), 300 * 40 * 4, "300 × 40 pixels of four inks");

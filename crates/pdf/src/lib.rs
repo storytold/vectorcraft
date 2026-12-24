@@ -265,6 +265,10 @@ pub enum PdfError {
     /// The caller asked for the export to stop ([`vectorcraft_doc::cancel`]).
     #[error("cancelled")]
     Cancelled,
+    /// Separations of a document with an image that holds its own plates
+    /// ([`vectorcraft_doc::separated`]), which there isn't enough memory for.
+    #[error("there isn't enough memory for the ink plates of an image")]
+    NoPlateMemory,
     #[error("cannot read PDF: {0}")]
     Parse(String),
     #[error("the PDF has no pages")]

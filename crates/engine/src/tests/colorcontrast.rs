@@ -1052,6 +1052,42 @@ fn contrast_clipped_images_respect_sample_exclusions() {
     assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
 }
 
+/// The contrast with a CMYK image behind the selection, or over it, is refused without the memory
+/// for its inks, not measured as if the image weren't there.
+#[test]
+fn contrast_by_a_cmyk_image_is_refused_without_the_memory_for_its_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    for (over, yellow) in [(false, 193), (true, 194)] {
+        let mut s = session();
+        // Each image is one that nothing has decoded.
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 207, yellow, 12].repeat(16)).unwrap()).unwrap();
+        s.edit("Place", |d, _| {
+            d.images.insert("inks".into(), blob);
+            let (id, xf) = (d.alloc_id(), craft_geom::Affine::translate((50.0, 50.0)) * craft_geom::Affine::scale(25.0));
+            let im =
+                vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+            d.insert(d.default_layer(), usize::MAX, vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im))))?;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 20, "height": 20})).unwrap();
+        if over {
+            s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        }
+        let contrast = |s: &mut Session| s.execute("color.contrast", &json!({"color": "#000000"}));
+        let e = with_image_room(1, || contrast(&mut s)).unwrap_err().to_string();
+        assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "over {over}: {e}");
+        let shown = contrast(&mut s);
+        if over {
+            let e = shown.unwrap_err().to_string();
+            assert!(e.contains("art above the selection"), "{e}");
+        } else {
+            let r = shown.unwrap();
+            assert_ne!(r["against"], "#ffffff", "the image is behind the selection: {r}");
+        }
+    }
+}
+
 /// A clipping group draws its clipping path's stroke after the art it clips, so the stroke covers
 /// a selected object inside the group where it crosses the point read.
 #[test]

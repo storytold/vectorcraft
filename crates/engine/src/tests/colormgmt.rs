@@ -934,6 +934,29 @@ fn sample_plate_reads_ink_coverage_at_the_document_point() {
     assert!((sample(40, "Spot Ink") - 40.0).abs() < 1.0, "the spot plate records its own tint");
 }
 
+/// A plate isn't read as having no ink where a CMYK image is left out for want of memory for its
+/// inks.
+#[test]
+fn sample_plate_is_refused_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 0, 0, 157].repeat(16)).unwrap()).unwrap();
+    s.edit("Place", |d, _| {
+        d.images.insert("inks".into(), blob);
+        let (id, xf) = (d.alloc_id(), craft_geom::Affine::scale(10.0));
+        let im =
+            vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+        d.insert(d.default_layer(), usize::MAX, vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Image(Box::new(im))))?;
+        Ok(())
+    })
+    .unwrap();
+    let sample = |s: &mut Session| s.execute("color.samplePlate", &json!({"x": 20, "y": 20, "plate": "Black"}));
+    let e = with_image_room(1, || sample(&mut s)).unwrap_err().to_string();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    assert!(sample(&mut s).unwrap()["percent"].as_f64().unwrap() > 30.0, "the image's black ink");
+}
+
 #[test]
 fn sample_plate_reads_the_cell_containing_a_fractional_point() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());

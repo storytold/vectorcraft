@@ -693,7 +693,9 @@ fn picture(
     let group = Arc::new(group);
     let (pw, ph) = (u16::try_from(w).map_err(|_| "texture too large")?, u16::try_from(h).map_err(|_| "texture too large")?);
     let view = Affine::scale(scale) * Affine::translate((-frame.x0, -frame.y0));
+    let failed = vectorcraft_render::decode_failures();
     let drawn = renderer.render_node(doc, &group, pw, ph, view).ok_or_else(|| "the graphics could not be drawn".to_string())?;
+    crate::cmd::rasterfx::refuse_without_inks(failed).map_err(|e| e.to_string())?;
     let alpha: Vec<u8> = drawn.pixels.iter().skip(3).step_by(4).copied().collect();
     let opacity = if alpha.iter().all(|a| *a == 255) {
         None

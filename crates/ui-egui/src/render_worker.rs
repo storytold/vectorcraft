@@ -62,6 +62,9 @@ pub struct Done {
     /// The frame drew stacked images each on its own ([`vectorcraft_render::FrameStats::stacks_deferred`]):
     /// it is rendered again once the view is still.
     pub deferred: bool,
+    /// The frame leaves out a CMYK image there isn't enough memory for the inks of: it is rendered
+    /// again later.
+    pub no_inks: bool,
 }
 
 /// What the worker sends back for a job: its frame, or the key of a frame whose pixels were
@@ -101,6 +104,7 @@ pub(crate) fn render(r: &mut Renderer, kept: &mut Option<crate::canvas::KeptFram
         reused: frame.reused,
         view_sized: frame.view_sized,
         deferred: frame.deferred,
+        no_inks: frame.no_inks,
     }
 }
 

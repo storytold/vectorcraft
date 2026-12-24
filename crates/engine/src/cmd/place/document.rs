@@ -463,13 +463,22 @@ fn read_source(
         xf: Affine::IDENTITY,
         placement: PlacementOptions::default(),
     };
+    let failed = vectorcraft_render::decode_failures();
     blob.proxy = preview(&doc, &art, a.frame).map(Arc::new);
+    // A preview without a CMYK image, for want of memory for its inks, isn't kept: it would stand
+    // in for the file. The file isn't remembered then either, so the next read makes its preview.
+    let lacks_inks = vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks();
+    let mut warnings = a.warnings;
+    if lacks_inks {
+        blob.proxy = None;
+        warnings.push(NO_PREVIEW_INKS.into());
+    }
     let (color_mode, editing_data) = (doc.color_mode, a.editing_data);
     // Drawing it needn't read it again.
     vectorcraft_doc::cancel::check()?;
     vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
-    let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
-    if !confined {
+    let s = Source { blob, key, page_box, frame: a.frame, warnings, color_mode, editing_data };
+    if !confined && !lacks_inks {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
         if m.len() >= MEMO_SIZE {
@@ -479,6 +488,9 @@ fn read_source(
     }
     Ok(s)
 }
+
+/// The warning for a placed file kept without a preview ([`read_source`]).
+pub(crate) const NO_PREVIEW_INKS: &str = "the placed file has no saved preview: there isn't enough memory for the inks of a CMYK image in it";
 
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;

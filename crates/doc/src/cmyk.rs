@@ -75,6 +75,12 @@ pub fn with_image_room<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The bytes [`with_image_room`] leaves on this thread, for a thread that works for it.
+#[cfg(any(test, feature = "image-room"))]
+pub(crate) fn image_room() -> usize {
+    IMAGE_ROOM.get()
+}
+
 /// An empty buffer with room for `len` samples of an image, or [`TooLarge`] when there isn't
 /// enough memory, where `Vec::with_capacity` would end the app.
 pub fn reserved<T>(len: usize) -> Result<Vec<T>, TooLarge> {
@@ -628,20 +634,13 @@ fn planar<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>) -
 }
 
 /// The samples of the `n` pixels of the 8-bit gray image the TIFF `d` reads. `None` when they don't
-/// decode to that many samples, which includes images that need more than the decoder's limit (256
-/// MiB of samples), and, before any decoding, files whose samples aren't unsigned integers (a
-/// SampleFormat other than 1) and ones whose samples with the row the decoder reads each strip or
-/// tile into ([`row_buffer`]) take more than [`crate::MAX_RASTER_ALLOC`].
-pub(crate) fn gray_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, n: usize) -> Option<Vec<u8>> {
-    let row = row_buffer(d)?;
-    if u64::try_from(n).ok()?.checked_add(row)? > crate::MAX_RASTER_ALLOC {
-        return None;
-    }
-    let mut buf = tiff::decoder::DecodingResult::U8(Vec::new());
-    d.read_image_to_buffer(&mut buf).ok()?;
-    match buf {
-        tiff::decoder::DecodingResult::U8(v) if v.len() == n => Some(v),
-        _ => None,
+/// decode to that many samples, and for the files [`read_samples_at_depth`] refuses before any
+/// decoding. An error when there isn't enough memory for them.
+pub(crate) fn gray_samples(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, n: usize) -> Option<Result<Vec<u8>, TooLarge>> {
+    match read_samples_at_depth(d, n, 1)? {
+        Ok(Samples::Eight(v)) => Some(Ok(v)),
+        Ok(Samples::Sixteen(_)) => None,
+        Err(e) => Some(Err(e)),
     }
 }
 
@@ -1356,32 +1355,39 @@ impl ImageBlob {
     /// (the Eyedropper samples one image click after click), as [`Self::sample_object`] keeps its
     /// pixels. These are the stored inks, including when alpha is associated.
     pub fn sample_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+        self.try_sample_cmyk_object(x, y, object, size).ok().flatten()
+    }
+
+    /// [`Self::sample_cmyk_object`], with an error for a CMYK image there isn't enough memory to
+    /// read: for callers that would otherwise sample its pixels as RGB.
+    pub fn try_sample_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Result<Option<[u8; 4]>, TooLarge> {
         self.sample_cmyk_with_alpha(x, y, object, size, false)
     }
 
-    /// Like [`Self::sample_cmyk_object`], with associated alpha divided out for Image Trace.
+    /// Like [`Self::try_sample_cmyk_object`], with associated alpha divided out for Image Trace.
     /// Opaque images share their cached inks with the Eyedropper; alpha-bearing images keep separate buffers.
-    pub fn sample_straight_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+    pub fn sample_straight_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Result<Option<[u8; 4]>, TooLarge> {
         self.sample_cmyk_with_alpha(x, y, object, size, true)
     }
 
-    fn sample_cmyk_with_alpha(&self, x: f64, y: f64, object: (u32, u32), size: u32, straight: bool) -> Option<[u8; 4]> {
+    fn sample_cmyk_with_alpha(&self, x: f64, y: f64, object: (u32, u32), size: u32, straight: bool) -> Result<Option<[u8; 4]>, TooLarge> {
         thread_local! {
             static LAST: std::cell::RefCell<InkSampleCache> = const { std::cell::RefCell::new(InkSampleCache([None, None])) };
         }
         if !x.is_finite() || !y.is_finite() || !self.is_cmyk() {
-            return None;
+            return Ok(None);
         }
-        let inks = LAST.with_borrow_mut(|cache| cache.get(self, straight))?;
+        let Some(inks) = LAST.with_borrow_mut(|cache| cache.get(self, straight))? else { return Ok(None) };
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
-        sample_inks(&inks, x * k(inks.width, object.0), y * k(inks.height, object.1), size)
+        Ok(sample_inks(&inks, x * k(inks.width, object.0), y * k(inks.height, object.1), size))
     }
 
     /// The ink amounts of a `rows` × `cols` mesh laid over a CMYK image, as
     /// [`Self::grid_samples`] gives its colors. Each crossing takes the alpha-weighted average of
     /// its straight C, M, Y and K values and the plain average of its alpha. Returns one
     /// sample per crossing, or `None` for an empty grid or a non-CMYK image. Malformed or
-    /// oversized CMYK images and grids beyond 50 rows or columns return an error.
+    /// oversized CMYK images and grids beyond 50 rows or columns return an error:
+    /// [`TooLarge::MESSAGE`] when there isn't enough memory for the image's inks.
     pub fn grid_cmyk_samples(&self, rows: u32, cols: u32) -> Result<Option<Vec<MeshInkSample>>, &'static str> {
         if rows > 50 || cols > 50 {
             return Err("a gradient mesh can have at most 50 rows and columns");
@@ -1392,7 +1398,7 @@ impl ImageBlob {
         let bytes = self.bytes.as_slice();
         let normalized = |inks: [f64; 4], alpha: f64| (inks.map(|ink| (ink / 65_535.0) as f32), (alpha / 65_535.0) as f32);
         if has_cmyk_alpha(bytes) {
-            let image = read_extra_samples(bytes, 0, true).and_then(Result::ok).ok_or("could not decode CMYK alpha samples")?;
+            let image = read_extra_samples(bytes, 0, true).ok_or("could not decode CMYK alpha samples")?.map_err(|_| TooLarge::MESSAGE)?;
             return Ok(crate::pixels::grid_average(
                 image.width,
                 image.height,
@@ -1411,10 +1417,10 @@ impl ImageBlob {
         }
         let (width, height, samples) = if self.is_cmyk16() {
             let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes));
-            let source = source.and_then(Result::ok).ok_or("could not decode CMYK samples")?;
+            let source = source.ok_or("could not decode CMYK samples")?.map_err(|_| TooLarge::MESSAGE)?;
             (source.width, source.height, source.samples)
         } else {
-            let inks = self.cmyk().ok_or("could not decode CMYK samples")?;
+            let inks = self.try_cmyk().map_err(|_| TooLarge::MESSAGE)?.ok_or("could not decode CMYK samples")?;
             (inks.width, inks.height, Samples::Eight(inks.data))
         };
         let index = |x: u32, y: u32| y as usize * width as usize + x as usize;
@@ -1435,26 +1441,31 @@ impl ImageBlob {
 struct InkSampleCache([Option<(String, Arc<Inks>)>; 2]);
 
 impl InkSampleCache {
-    fn get(&mut self, blob: &ImageBlob, straight: bool) -> Option<Arc<Inks>> {
+    /// The inks of `blob`, `None` when they can't be read. A read there isn't enough memory for is
+    /// an error and isn't kept, so the next sample reads them again.
+    fn get(&mut self, blob: &ImageBlob, straight: bool) -> Result<Option<Arc<Inks>>, TooLarge> {
         let key = blob.content_key();
         let slot = usize::from(straight);
         if let Some((_, inks)) = self.0[slot].as_ref().filter(|(k, _)| *k == key) {
-            return Some(Arc::clone(inks));
+            return Ok(Some(Arc::clone(inks)));
         }
         let inks = if straight {
-            match extra_samples_tiff_inks(&blob.bytes).ok()? {
-                Some((inks, _)) => Arc::new(inks),
-                None => {
-                    let stored = self.get(blob, false)?;
+            match extra_samples_tiff_inks(&blob.bytes) {
+                Ok(Some((inks, _))) => Arc::new(inks),
+                Ok(None) => {
+                    let Some(stored) = self.get(blob, false)? else { return Ok(None) };
                     self.0[1] = Some((key, Arc::clone(&stored)));
-                    return Some(stored);
+                    return Ok(Some(stored));
                 }
+                Err(TooLarge::MESSAGE) => return Err(TooLarge),
+                Err(_) => return Ok(None),
             }
         } else {
-            Arc::new(blob.cmyk()?)
+            let Some(inks) = blob.try_cmyk()? else { return Ok(None) };
+            Arc::new(inks)
         };
         self.0[slot] = Some((key, Arc::clone(&inks)));
-        Some(inks)
+        Ok(Some(inks))
     }
 }
 
@@ -3138,21 +3149,44 @@ mod tests {
         let opaque = ImageBlob::cmyk_tiff(&inks()).unwrap();
         for straight_first in [false, true] {
             let mut cache = InkSampleCache([None, None]);
-            let first = cache.get(&opaque, straight_first).unwrap();
-            let second = cache.get(&opaque, !straight_first).unwrap();
+            let first = cache.get(&opaque, straight_first).unwrap().unwrap();
+            let second = cache.get(&opaque, !straight_first).unwrap().unwrap();
             assert!(Arc::ptr_eq(&first, &second), "opaque samplers retain one allocation in either order");
             let alpha = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 1], &[0, 0, 0, 128, 9, 128]));
-            let stored = cache.get(&alpha, false).unwrap();
-            let straight = cache.get(&alpha, true).unwrap();
+            let stored = cache.get(&alpha, false).unwrap().unwrap();
+            let straight = cache.get(&alpha, true).unwrap().unwrap();
             assert!(!Arc::ptr_eq(&stored, &straight));
             assert_eq!(stored.data, [0, 0, 0, 128]);
             assert_eq!(straight.data, [0, 0, 0, 255]);
             let broken = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 128, 9, 128]));
-            assert!(cache.get(&broken, true).is_none(), "failed alpha cannot reuse another image's inks");
-            assert!(Arc::ptr_eq(&straight, &cache.get(&alpha, true).unwrap()), "failure preserves the valid cache");
-            let replaced = cache.get(&opaque, true).unwrap();
+            assert_eq!(cache.get(&broken, true), Ok(None), "failed alpha cannot reuse another image's inks");
+            assert!(Arc::ptr_eq(&straight, &cache.get(&alpha, true).unwrap().unwrap()), "failure preserves the valid cache");
+            let replaced = cache.get(&opaque, true).unwrap().unwrap();
             assert_eq!(replaced.data, first.data);
-            assert!(Arc::ptr_eq(&replaced, &cache.get(&opaque, false).unwrap()));
+            assert!(Arc::ptr_eq(&replaced, &cache.get(&opaque, false).unwrap().unwrap()));
+        }
+    }
+
+    /// Sampling a CMYK image without the memory for its inks is an error in every reader of one
+    /// pixel or a mesh's grid, whether it is opaque, has alpha or holds 16-bit samples. The failure
+    /// isn't kept: with the memory, the same image is sampled.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_not_sampled() {
+        let sixteen = write_cmyk_tiff(1, 1, Samples::Sixteen(vec![65_535, 0, 0, 0]), None, None).unwrap().unwrap();
+        let cases = [
+            ("opaque", ImageBlob::cmyk_tiff(&Inks::new(1, 1, vec![255, 0, 0, 0]).unwrap()).unwrap()),
+            ("with alpha", ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 2], &[255, 0, 0, 0, 9, 255]))),
+            ("16-bit", ImageBlob::new("image/tiff", sixteen)),
+        ];
+        for (what, blob) in cases {
+            let stored = || blob.try_sample_cmyk_object(0.0, 0.0, (1, 1), 1);
+            let straight = || blob.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1);
+            assert_eq!(with_image_room(3, stored), Err(TooLarge), "{what}");
+            assert_eq!(with_image_room(3, straight), Err(TooLarge), "{what}, straight");
+            assert_eq!(with_image_room(3, || blob.grid_cmyk_samples(1, 1)), Err(TooLarge::MESSAGE), "{what}, a mesh");
+            assert_eq!(stored(), Ok(Some([255, 0, 0, 0])), "{what}");
+            assert_eq!(straight(), Ok(Some([255, 0, 0, 0])), "{what}, straight");
+            assert_eq!(blob.grid_cmyk_samples(1, 1), Ok(Some(vec![([1.0, 0.0, 0.0, 0.0], 1.0); 4])), "{what}, a mesh");
         }
     }
 
@@ -3163,19 +3197,19 @@ mod tests {
             let blob = ImageBlob::new("image/tiff", bytes);
             for _ in 0..2 {
                 assert_eq!(blob.sample_cmyk_object(0.0, 0.0, (1, 1), 1), Some([0, 0, 0, 128]));
-                assert_eq!(blob.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), Some([0, 0, 0, if extra == 1 { 255 } else { 128 }]));
+                assert_eq!(blob.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), Ok(Some([0, 0, 0, if extra == 1 { 255 } else { 128 }])));
                 assert_eq!(blob.sample_cmyk_object(1.0, 0.0, (1, 1), 1), None);
-                assert_eq!(blob.sample_straight_cmyk_object(f64::NAN, 0.0, (1, 1), 1), None);
+                assert_eq!(blob.sample_straight_cmyk_object(f64::NAN, 0.0, (1, 1), 1), Ok(None));
             }
         }
         let opaque = ImageBlob::cmyk_tiff(&inks()).unwrap();
-        assert_eq!(opaque.sample_straight_cmyk_object(0.0, 0.0, (3, 2), 1), opaque.sample_cmyk_object(0.0, 0.0, (3, 2), 1));
+        assert_eq!(opaque.sample_straight_cmyk_object(0.0, 0.0, (3, 2), 1), Ok(opaque.sample_cmyk_object(0.0, 0.0, (3, 2), 1)));
         let bytes = extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 128, 9, 128]);
         let missing_alpha = ImageBlob::new("image/tiff", bytes);
         assert!(extra_samples_tiff_inks(&missing_alpha.bytes).is_err());
-        assert_eq!(missing_alpha.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+        assert_eq!(missing_alpha.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), Ok(None));
         let broken = ImageBlob::new("image/tiff", b"broken".to_vec());
-        assert_eq!(broken.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+        assert_eq!(broken.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), Ok(None));
         assert_eq!(broken.sample_cmyk_object(0.0, 0.0, (1, 1), 1), None);
     }
 

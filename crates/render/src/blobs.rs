@@ -62,10 +62,17 @@ pub(crate) fn blob_pixmap_with(
             }
             // Decoded outside the lock: other renderers carry on meanwhile. The inks and the pixels
             // shown from them are admitted together, as other images are, before either is made:
-            // without room the image is read as other images are (which reduces it).
-            let room = || blob.header_size().is_some_and(|(w, h)| paint::within_allowance(w, h.saturating_mul(2)));
+            // without room, or with a side too long for a pixmap, the image is read as other images
+            // are (which reduces it).
+            let long = u32::from(u16::MAX);
+            let room = || blob.header_size().is_some_and(|(w, h)| w <= long && h <= long && paint::within_allowance(w, h.saturating_mul(2)));
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
-            let pm = match lut.filter(|_| room()).and_then(|lut| ink::cmyk_pixmap(blob, &lut, threads)) {
+            // Without the memory for the inks it isn't drawn: its RGB would show other colors.
+            let shown = match lut.filter(|_| room()) {
+                Some(lut) => ink::cmyk_pixmap(blob, &lut, threads).inspect_err(|_| paint::refuse_inks(&key.content)).ok()?,
+                None => None,
+            };
+            let pm = match shown {
                 Some(pm) => pm,
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {
                     Ok(pm) => pm,

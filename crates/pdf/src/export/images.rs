@@ -1,4 +1,4 @@
-use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
+use super::exporter::{UNCONVERTED, UNCONVERTED_NO_MEMORY, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
@@ -219,7 +219,8 @@ impl Exporter<'_> {
     /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
     /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
     /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
+    /// written in its own ([`crate::images::Recoded::unconverted`]), or [`UNCONVERTED_NO_MEMORY`]
+    /// for one whose inks there isn't enough memory for. An image of more pixels than
     /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
     /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
     /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
@@ -242,7 +243,8 @@ impl Exporter<'_> {
         let then = out.converts_tagged_pixels().then_some(&*out);
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
-        let mut unconverted = false;
+        // The warning for an image left out because its colors weren't converted.
+        let mut unconverted = None;
         let mut budget_refused = None;
         let mut oversize = None;
         let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
@@ -280,8 +282,10 @@ impl Exporter<'_> {
             };
             if left_unconverted {
                 // The source image would be written in its own colors: it is left out, with a
-                // warning that names the conversion when it could have been written.
-                unconverted = keep_original && original(profiles).is_some();
+                // warning that names the memory it lacked, or the conversion when it could have
+                // been written.
+                unconverted =
+                    if r.no_memory { Some(UNCONVERTED_NO_MEMORY) } else { (keep_original && original(profiles).is_some()).then_some(UNCONVERTED) };
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
@@ -300,8 +304,8 @@ impl Exporter<'_> {
         });
         if let Some(source) = budget_refused {
             self.warn(over_budget(source));
-        } else if unconverted {
-            self.warn(UNCONVERTED);
+        } else if let Some(warning) = unconverted {
+            self.warn(warning);
         } else if let Some(source) = oversize {
             self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {

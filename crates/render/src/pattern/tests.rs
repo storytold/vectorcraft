@@ -806,6 +806,40 @@ fn a_tile_that_left_out_an_image_is_drawn_again_when_there_is_more_room() {
     assert_eq!(colors, [paper, paper, paper, paper, image, image]);
 }
 
+/// A tile without a CMYK image there wasn't enough memory to read is drawn again once there is, with
+/// the same room for decoded pixels as before.
+#[test]
+fn a_tile_that_left_out_a_cmyk_image_is_drawn_again_once_its_inks_can_be_read() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let mut run = 0;
+    let (short, enough, colors) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        // Each run has an image that nothing has decoded.
+        run += 1;
+        let blob = ImageBlob::cmyk_tiff(&Inks::new(10, 10, [204, 31, 9, run].repeat(100)).unwrap()).unwrap();
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("teal".into(), blob.clone());
+        let im =
+            ImageObject { key: "teal".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let mut colors = vec![];
+        let mut draw = || {
+            let (before, drawn) = (crate::decode_failures(), tiles_rasterized());
+            colors.push(frame(&mut r, &d, 1.0).pixel(5, 5));
+            (tiles_rasterized() - drawn, crate::DecodeFailures::since(before).no_room_for(&blob))
+        };
+        let short = with_image_room(1, &mut draw);
+        let enough = [draw(), draw()];
+        (short, enough, colors)
+    });
+    assert_eq!(short, (1, true));
+    assert_eq!(enough, [(1, false), (0, false)], "drawn again once, then kept");
+    assert_eq!(colors[0], [255; 4], "left out");
+    assert!(colors[1][0] < 128 && colors[1] == colors[2], "cyan ink: {colors:?}");
+}
+
 /// A tile of a pattern without images, drawn again at each new zoom, doesn't add up the bytes of
 /// the shared store's images.
 #[test]

@@ -4096,6 +4096,7 @@ fn cached_frames_keep_their_scale() {
                 reused: false,
                 view_sized: false,
                 deferred: false,
+                no_inks: false,
                 contour_fallback: false,
             })
             .unwrap();
@@ -4249,6 +4250,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -4307,6 +4309,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -4324,6 +4327,7 @@ fn a_pan_fills_the_area() {
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -8575,6 +8579,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -8601,6 +8606,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -8626,6 +8632,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -8651,6 +8658,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             reused: false,
             view_sized: false,
             deferred: false,
+            no_inks: false,
             contour_fallback: false,
         })
         .unwrap();
@@ -8878,6 +8886,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         reused: false,
         view_sized: false,
         deferred: false,
+        no_inks: false,
         contour_fallback: false,
     }
 }
@@ -9014,6 +9023,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 reused,
                 view_sized: false,
                 deferred,
+                no_inks: frame.no_inks,
                 contour_fallback: frame.contour_fallback,
             })
             .unwrap();
@@ -10327,6 +10337,7 @@ fn a_pan_after_the_settling_frame() {
             reused: f.reused,
             view_sized: f.view_sized,
             deferred: f.deferred,
+            no_inks: f.no_inks,
             contour_fallback: f.contour_fallback,
         };
         done_tx.send(done).unwrap();
@@ -11532,6 +11543,7 @@ fn a_frame_that_left_stacks_renders_again() {
         reused: f.reused,
         view_sized: f.view_sized,
         deferred: f.deferred,
+        no_inks: f.no_inks,
         contour_fallback: f.contour_fallback,
     };
     done_tx.send(done).unwrap();
@@ -11812,6 +11824,97 @@ fn a_ui_thread_frame_that_left_stacks_for_later_renders_again() {
     frame(&mut app, 1.0 + STILL_SECS + 0.2);
     super::raster::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "still: the frame rendered whole made the stack");
+}
+
+/// A 400 × 300 document with a CMYK image of inks `ink`, 80 × 80 points at 80, 80.
+fn cmyk_image_doc(ink: [u8; 4]) -> vectorcraft_doc::Document {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind, cmyk::Inks};
+    let mut d = vectorcraft_doc::Document::new(400.0, 300.0);
+    d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, ink.repeat(16)).unwrap()).unwrap());
+    let xf = Affine::translate((80.0, 80.0)) * Affine::scale(20.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    d
+}
+
+/// A frame that leaves out a CMYK image, for want of memory for its inks, says so once and is drawn
+/// again every [`INKS_RETRY_SECS`] until the image shows, though the document doesn't change.
+#[test]
+fn a_frame_without_the_memory_for_an_images_inks_is_drawn_again() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(cmyk_image_doc([0, 191, 13, 57]), None);
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, t: f64| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    app.status("");
+    with_image_room(1, || {
+        frame(&mut app, 1.0);
+        assert_eq!(app.ui.status, "There isn't enough memory for the inks of a CMYK image, so it isn't shown.");
+        app.status("");
+        frame(&mut app, 1.0);
+        let shown = app.canvas.no_inks.expect("the frame lacks the image");
+        frame(&mut app, shown + INKS_RETRY_SECS / 2.0);
+        assert_eq!(app.canvas.no_inks, Some(shown), "not drawn again yet");
+        frame(&mut app, shown + INKS_RETRY_SECS + 0.1);
+        assert!(app.canvas.no_inks.is_some_and(|at| at > shown), "drawn again, still without the image");
+    });
+    assert_eq!(app.ui.status, "", "said once");
+    frame(&mut app, 1.0 + 3.0 * INKS_RETRY_SECS);
+    assert_eq!(app.canvas.no_inks, None, "the image is drawn");
+}
+
+/// The worker keeps no frame that leaves out a CMYK image for want of memory for its inks, and copies
+/// no pixels when a pan exposes one; the canvas asks for the frame again after [`INKS_RETRY_SECS`].
+#[test]
+fn a_worker_frame_without_the_memory_for_an_images_inks_is_drawn_again() {
+    keeping_color_settings(a_worker_frame_without_an_images_inks);
+}
+
+fn a_worker_frame_without_an_images_inks() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(cmyk_image_doc([0, 193, 17, 61]), None);
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp, t: f64| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(t), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(app, ui)).textures_delta.clear();
+    };
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    frame(&mut app, 1.0);
+    let job = jobs.try_recv().expect("the canvas asks for a frame");
+    let done = with_image_room(1, || crate::render_worker::render(&mut r, &mut kept, job));
+    assert!(done.no_inks && !done.reused && kept.is_none(), "not kept for a pan to copy from");
+    done_tx.send(done).unwrap();
+    frame(&mut app, 1.0);
+    assert!(app.canvas.no_inks.is_some() && jobs.try_recv().is_err(), "shown, not asked for again yet");
+    frame(&mut app, 1.0 + INKS_RETRY_SECS + 0.1);
+    let job = jobs.try_recv().expect("the canvas asks for the frame again");
+    let done = crate::render_worker::render(&mut r, &mut kept, job);
+    assert!(!done.no_inks && kept.is_some(), "the image is drawn");
+
+    // A pan left by 40 pixels exposes part of an image that was out of view.
+    let (_, key) = pan_doc();
+    let doc = std::sync::Arc::new(cmyk_image_doc([0, 197, 19, 67]));
+    let at = |x: f64| pan_job(&doc, &key, (x, -40.0));
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    with_image_room(1, || {
+        assert!(!render_job(&mut r, &mut kept, &at(180.0)).no_inks, "the image is out of view");
+        assert!(kept.is_some());
+        let panned = render_job(&mut r, &mut kept, &at(140.0));
+        assert!(panned.no_inks && !panned.reused && kept.is_none());
+    });
 }
 
 /// A change during a render discards that frame, clears it from pending, and lets the next job finish.

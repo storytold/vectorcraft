@@ -1093,11 +1093,8 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len())
-        .filter_map(|p| job.ink(Some(p)))
-        .map(|i| sep.plate_cancellable(&i.name))
-        .collect::<Result<_, _>>()
-        .map_err(|_| PdfError::Cancelled)?;
+    let plates: Vec<Document> =
+        (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate_cancellable(&i.name)).collect::<Result<_, _>>()?;
     let marks = crate::printer_marks(&set.marks);
     let sheets = job
         .sheets

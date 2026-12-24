@@ -203,8 +203,10 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     fit_hex_cell(&spec, &mut geometry, doc, command)?;
     // A boundary without live effects keeps the distortion the target stored, as a refresh does.
     geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary)).or_else(|| target.boundary_distortion.clone());
-    geometry.backdrop.sample =
-        if geometry.needs_backdrop() { spec.boundary().and_then(|boundary| sample_backdrop(doc, boundary)).map(std::sync::Arc::new) } else { None };
+    geometry.backdrop.sample = match spec.boundary().filter(|_| geometry.needs_backdrop()) {
+        Some(boundary) => sample_backdrop(doc, boundary)?.map(std::sync::Arc::new),
+        None => None,
+    };
     let kind = RepeatKind::Repeater(Box::new(geometry));
     let changed = spec.kind != kind;
     spec.kind = kind;

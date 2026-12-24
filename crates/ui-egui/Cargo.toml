@@ -137,7 +137,7 @@ egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }

@@ -1425,6 +1425,58 @@ fn a_cmyk_jpeg_whose_inks_cant_be_read_is_left_out_when_its_colors_are_converted
     }
 }
 
+/// Without the memory for a CMYK image's inks the export's warning names it: a JPEG is written as it
+/// is instead of resampled, a TIFF in RGB, and an image whose colors the Output settings convert is
+/// left out. With the memory each is written without the warning.
+#[test]
+fn an_export_without_the_memory_for_an_images_inks_says_so() {
+    use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_RGB_NO_MEMORY};
+    use vectorcraft_doc::cmyk::with_image_room;
+    let inks = flat([0, 102, 255, 0], 16);
+    let tiff = ImageBlob::cmyk_tiff(&Inks::new(4, 4, inks.clone()).unwrap()).unwrap();
+    let jpeg = ImageBlob::new("image/jpeg", cmyk_jpeg(&inks, 4, 4));
+    let left_out = "there isn't enough memory to convert the inks of a CMYK image to the Output destination: it is missing from the picture";
+    // The JPEG is compressed with ZIP, so its inks are read.
+    let zip = json!({"compression": {"color": {"downsample": "none", "compression": "zip"}}});
+    let converted = json!({"output": {"conversion": "destination", "destination": SRGB}});
+    // (.., whether the image is written in CMYK, if at all)
+    for (what, blob, settings, warning, cmyk) in [
+        ("tiff", &tiff, &json!({}), CMYK_RGB_NO_MEMORY, Some(false)),
+        ("jpeg", &jpeg, &zip, CMYK_KEPT_NO_MEMORY, Some(true)),
+        ("converted", &tiff, &converted, left_out, None),
+    ] {
+        let d = image_doc(blob.clone(), 4, 4);
+        let export = |room| with_image_room(room, || export_with_report(&d, &opts(settings.clone()))).unwrap();
+        let out = export(63);
+        assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+        let images = written(&out.bytes);
+        assert_eq!(images.first().map(|w| w.space == "DeviceCMYK"), cmyk, "{what}: {images:?}");
+        let out = export(64);
+        assert!(!out.warnings.iter().any(|w| w.contains("memory")), "{what}: {:?}", out.warnings);
+        assert_eq!(written(&out.bytes).len(), 1, "{what}");
+    }
+}
+
+/// Separations of an image that holds its own plates are refused without the memory for one of
+/// them: they aren't printed from its composite instead. An image on a layer that doesn't print
+/// stops nothing.
+#[test]
+fn a_separation_without_the_memory_for_an_images_plates_is_refused() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = InkPlate { name: "Cyan".into(), cmyk: [0.0; 4], data: vec![255, 0] };
+    let s = Separated::new(2, 1, vec![plate]).unwrap();
+    let mut d = image_doc(ImageBlob::separated_tiff(&s, None, &[]).unwrap(), 2, 1);
+    let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    let options = PrintOptions { settings, ..Default::default() };
+    let planned = |d: &Document, room| with_image_room(room, || plan(d, &options).map(|p| p.plates.len()));
+    assert!(matches!(planned(&d, 1), Err(PdfError::NoPlateMemory)));
+    Arc::make_mut(&mut d.layers[0]).visible = false;
+    assert_eq!(planned(&d, 1).unwrap(), 4, "nothing prints the image");
+    Arc::make_mut(&mut d.layers[0]).visible = true;
+    assert_eq!(planned(&d, 2).unwrap(), 4);
+}
+
 /// The profile each transparency group of written PDF `bytes` blends in: its ICC-based space's
 /// profile, or `None` for DeviceCMYK.
 fn group_profiles(bytes: &[u8]) -> Vec<Option<Vec<u8>>> {

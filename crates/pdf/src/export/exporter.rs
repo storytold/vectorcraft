@@ -19,6 +19,11 @@ pub(super) const UNDECODED: &str = "an image couldn't be decoded and is missing 
 /// settings ask, although it could be written in its own colors.
 pub(super) const UNCONVERTED: &str = "an image couldn't be converted to the Output destination and is missing from the picture";
 
+/// [`UNCONVERTED`] for a CMYK image whose inks there isn't enough memory for
+/// ([`crate::images::Recoded::no_memory`]).
+pub(super) const UNCONVERTED_NO_MEMORY: &str =
+    "there isn't enough memory to convert the inks of a CMYK image to the Output destination: it is missing from the picture";
+
 /// The warning for an image of `w` × `h` pixels left out because decoding and resampling it
 /// would hold more than the memory budget of one image allows
 /// ([`crate::images::Recoded::budget_refused`]).

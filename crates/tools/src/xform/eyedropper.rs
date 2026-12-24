@@ -50,6 +50,7 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
@@ -164,6 +165,9 @@ struct Sampler<'a> {
     initial_hit: bool,
     /// The work ran out: the sample gives no color.
     exhausted: bool,
+    /// There wasn't enough memory for the inks of a CMYK image: the sample gives no color. Holds the
+    /// work that was left then.
+    no_memory: Option<usize>,
     /// Coverage of the last color returned by nested art sampling.
     alpha: f32,
     /// How many patterns the art being sampled is inside.
@@ -185,6 +189,17 @@ impl Sampler<'_> {
             }
         }
     }
+
+    /// The color [`sample_image_blob`] gives. Without the memory for the image's inks it ends the
+    /// whole sample, so that neither its RGB nor the art below it is taken for its color.
+    fn image_color(&mut self, blob: &ImageBlob, px: Point, object: (u32, u32)) -> Option<Color> {
+        sample_image_blob(blob, px, object, self.raster_sample).unwrap_or_else(|TooLarge| {
+            self.no_memory.get_or_insert(self.work);
+            self.work = 0;
+            self.exhausted = true;
+            None
+        })
+    }
 }
 
 /// The Eyedropper's hit options: a click inside a fill or among characters samples it too,
@@ -201,9 +216,22 @@ pub(crate) fn sample_source(cx: &ToolContext, p: Point) -> Option<(vectorcraft_d
     Some((paint_owner(cx.doc, h.leaf), h.kind))
 }
 
-/// The visible color under `p`, including image pixels, pattern tiles, mesh colors, intermediate
-/// gradient colors, the steps a blend draws and an envelope's distorted contents.
-pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
+/// The status of a click that sampled nothing because of [`TooLarge`].
+pub(crate) const NO_MEMORY: &str = "No color was sampled: there isn't enough memory for the CMYK image's inks";
+
+/// What `acts` does with the visible color under `p`: nothing where nothing shows, and only the
+/// status [`NO_MEMORY`] without the memory for the inks of a CMYK image there. The color includes
+/// image pixels, pattern tiles, mesh colors, intermediate gradient colors, the steps a blend draws
+/// and an envelope's distorted contents.
+pub(crate) fn sample_into(cx: &ToolContext, p: Point, acts: impl FnOnce(Color) -> Vec<Action>) -> Vec<Action> {
+    match try_sample_at(cx, p, true) {
+        Ok(sample) => sample.map_or_else(Vec::new, |(color, _)| acts(color)),
+        Err(TooLarge) => vec![Action::Status(NO_MEMORY.into())],
+    }
+}
+
+#[cfg(test)]
+fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
     sample_at(cx, p, true).map(|(c, _)| c)
 }
 
@@ -288,6 +316,7 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
             work: MAX_WORK,
             initial_hit: false,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -299,16 +328,27 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
     vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
 }
 
-/// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
+/// The color [`sample_into`] samples with the object of the document that gives it: the object hit, the
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
 /// Each sample records newly reached placed documents. Resolve them and sample again within one
 /// shared work budget, using cached art on hover or reading linked files on a click.
-/// Failed lookups are retained within their source document and effective read mode.
+/// Failed lookups are retained within their source document and effective read mode. An error
+/// without the memory for the inks of a CMYK image the sample reaches.
+fn try_sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Result<Option<(Color, NodeId)>, TooLarge> {
+    try_sample_with_work(cx, p, read_files, MAX_WORK)
+}
+
+#[cfg(test)]
 fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
     sample_with_work(cx, p, read_files, MAX_WORK)
 }
 
-fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
+#[cfg(test)]
+fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, work: usize) -> Option<(Color, NodeId)> {
+    try_sample_with_work(cx, p, read_files, work).unwrap()
+}
+
+fn try_sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Result<Option<(Color, NodeId)>, TooLarge> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
     // The sampler thread otherwise cannot see the caller's scoped stroke trimming setting.
     let trim = trims_inner_lobes();
@@ -327,8 +367,19 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
                 read
             };
             let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
-            let mut s =
-                Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work, initial_hit, exhausted: false, alpha: 1.0, patterns: 0 };
+            let mut s = Sampler {
+                doc,
+                placed: &placed,
+                opts,
+                raster_sample,
+                symbol_nodes,
+                work,
+                initial_hit,
+                exhausted: false,
+                no_memory: None,
+                alpha: 1.0,
+                patterns: 0,
+            };
             let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
             let c = color_under(&mut s, doc, &mut levels, p, opts).map(|(c, id)| {
                 if s.alpha >= 1.0 {
@@ -337,8 +388,9 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
                 let paper = if doc.color_mode == ColorMode::Cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
                 (mix_sample(doc_inks(doc).as_deref(), (paper, 1.0), (c, s.alpha)).0, id)
             });
-            let left = s.work;
-            (c.filter(|_| !s.exhausted), unread.into_inner(), left)
+            let left = s.no_memory.unwrap_or(s.work);
+            let c = if s.no_memory.is_some() { Err(TooLarge) } else { Ok(c.filter(|_| !s.exhausted)) };
+            (c, unread.into_inner(), left)
         };
         vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
@@ -359,7 +411,8 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
         let mut resolved = false;
         let mut loaded = HashSet::new();
         for (key, (pd, blob, root)) in pending {
-            work = work.checked_sub(1)?;
+            let Some(left) = work.checked_sub(1) else { return color.and(Ok(None)) };
+            work = left;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
                 if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
@@ -698,6 +751,7 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
         work: s.work,
         initial_hit: false,
         exhausted: false,
+        no_memory: None,
         alpha: 1.0,
         patterns: s.patterns,
     };
@@ -707,11 +761,12 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
     s.alpha = inner.alpha;
     s.work = inner.work;
     s.exhausted |= inner.exhausted;
+    s.no_memory = s.no_memory.or(inner.no_memory);
     c
 }
 
 /// Sample only the placement's own saved preview, including at the art depth limit.
-fn placed_preview_color_at(s: &Sampler, pd: &PlacedDocument, p: Point) -> Option<Color> {
+fn placed_preview_color_at(s: &mut Sampler, pd: &PlacedDocument, p: Point) -> Option<Color> {
     let blob = s.doc.images.get(&pd.key)?;
     let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
     let preview = pd.preview_image(bytes)?;
@@ -720,7 +775,7 @@ fn placed_preview_color_at(s: &Sampler, pd: &PlacedDocument, p: Point) -> Option
     }
     let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
     let preview_blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
-    sample_image_blob(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height), s.raster_sample)
+    s.image_color(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height))
 }
 
 /// The color the art of symbol `name` shows at `p` as instance `inst` draws it: stained by the
@@ -952,8 +1007,8 @@ fn renumber(doc: &mut Document, n: &mut Node) {
 
 /// The color of image `n`'s pixels at `p`, averaged over the raster sample size: a CMYK image's ink
 /// amounts as they are, other images' sRGB pixels in the working RGB space (the color that shows
-/// as that pixel).
-fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
+/// as that pixel). Without the memory for the ink amounts the whole sample gives no color.
+fn image_color_at(s: &mut Sampler, n: &Node, p: Point) -> Option<Color> {
     let NodeKind::Image(im) = &n.kind else { return None };
     // A distorted image's pixel under `p` is found through its projective map.
     let px = if n.is_distorted_image() {
@@ -964,20 +1019,21 @@ fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
         }
         im.xf.inverse() * p
     };
-    let blob = s.doc.images.get(&im.key)?;
-    sample_image_blob(blob, px, (im.width, im.height), s.raster_sample)
+    let doc = s.doc;
+    s.image_color(doc.images.get(&im.key)?, px, (im.width, im.height))
 }
 
 /// The color of `blob`'s pixels at `px`, in the pixel space of an image object `object` pixels in
-/// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it.
-fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sample: u32) -> Option<Color> {
-    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, raster_sample) {
+/// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it. An error without the
+/// memory for a CMYK image's ink amounts.
+fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sample: u32) -> Result<Option<Color>, TooLarge> {
+    if let Some(inks) = blob.try_sample_cmyk_object(px.x, px.y, object, raster_sample)? {
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
-        return Some(Color::cmyk(c, m, y, k));
+        return Ok(Some(Color::cmyk(c, m, y, k)));
     }
-    let [r, g, b, _] = blob.sample_object_srgb(px.x, px.y, object, raster_sample)?;
+    let Some([r, g, b, _]) = blob.sample_object_srgb(px.x, px.y, object, raster_sample) else { return Ok(None) };
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
-    Some(Color::rgb(r, g, b))
+    Ok(Some(Color::rgb(r, g, b)))
 }
 
 /// The selected, editable gradient mesh and its points that an Eyedropper click at `p` recolors
@@ -1015,6 +1071,7 @@ impl Tool for EyedropperTool {
                 // and restores the previous tool only after accepting a color, not on a miss.
                 vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "point": [ev.pos.x, ev.pos.y] }))]
             }
+            Click::NoMemory => vec![Action::Status(NO_MEMORY.into())],
             Click::BrushKeyColor(c, _) => {
                 let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
                 self.brush_key_color = false;
@@ -1206,6 +1263,8 @@ impl Tool for EyedropperTool {
 enum Click {
     /// Image Trace's Ignore Color pick: the panel samples the image with this binding.
     ImageTrace(Value),
+    /// Nothing: there isn't enough memory to sample the CMYK image there. An armed pick stays armed.
+    NoMemory,
     /// Brush Options › Key Color: this color, sampled from this object.
     BrushKeyColor(Color, NodeId),
     /// The pick's target is no longer valid. Return to the previous tool without sampling.
@@ -1226,7 +1285,7 @@ impl Click {
     /// The object of the document the click reads from or writes to.
     fn object(&self) -> Option<NodeId> {
         match self {
-            Click::ImageTrace(_) | Click::Back(_) => None,
+            Click::ImageTrace(_) | Click::NoMemory | Click::Back(_) => None,
             Click::BrushKeyColor(_, id)
             | Click::SamplePoint(_, id, ..)
             | Click::MeshPoints(id, ..)
@@ -1255,17 +1314,20 @@ impl EyedropperTool {
         read_files: bool,
         source: &std::cell::OnceCell<Option<(NodeId, HitKind)>>,
     ) -> Option<Click> {
+        // The click `with` makes of the color shown at `p` and its object.
+        let sampled = |with: &dyn Fn(Color, NodeId) -> Click| match try_sample_at(cx, p, read_files) {
+            Ok(sample) => sample.map(|(color, source)| with(color, source)),
+            Err(TooLarge) => Some(Click::NoMemory),
+        };
         if let Some(back) = &self.point {
             let Some(index) = cx.freeform_point else { return Some(Click::Back(back.clone())) };
-            let (color, source) = sample_at(cx, p, read_files)?;
-            return Some(Click::SamplePoint(color, source, index, back.clone()));
+            return sampled(&|color, source| Click::SamplePoint(color, source, index, back.clone()));
         }
         if let Some(binding) = &self.image_trace_ignore_color {
             return Some(Click::ImageTrace(binding.clone()));
         }
         if self.brush_key_color {
-            let (c, source) = sample_at(cx, p, read_files)?;
-            return Some(Click::BrushKeyColor(c, source));
+            return sampled(&Click::BrushKeyColor);
         }
         // A pick for a stop of the gradient of a tool that paints with the chosen colors (the
         // default paint's: the Live Paint Bucket's, or the Shape Builder's fill) ends without
@@ -1313,8 +1375,7 @@ impl EyedropperTool {
         if !(mods.shift || stop.is_some() || image || !meshes.is_empty()) {
             return Some(Click::CopyFrom(src, None));
         }
-        let (color, source) = sample_at(cx, p, read_files)?;
-        Some(Click::Sample { color, source, meshes, stop })
+        sampled(&|color, source| Click::Sample { color, source, meshes: meshes.clone(), stop: stop.clone() })
     }
 }
 
@@ -1780,7 +1841,7 @@ mod tests {
             let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
             let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
             let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
-            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap().unwrap();
             let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
             let actual = cms::active().rgb_to_srgb([r, g, b]);
             assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
@@ -2231,6 +2292,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                no_memory: None,
                 alpha: 1.0,
                 patterns: 0,
             };
@@ -2774,6 +2836,90 @@ mod tests {
         );
     }
 
+    /// Without the memory for its inks, a CMYK image gives no color, nor does the art below it: a
+    /// click says so, in the Eyedropper and in the Live Paint Bucket's Alt pick, and an armed pick
+    /// stays armed for the next click.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_samples_nothing() {
+        use vectorcraft_doc::ImageObject;
+        use vectorcraft_doc::cmyk::{Inks, with_image_room};
+        let (mut d, _) = doc_with_rect();
+        let l = d.layers[0].id;
+        // The image lies over the rectangle.
+        let below = Point::new(150.0, 150.0);
+        let inks = Inks::new(2, 1, vec![26, 51, 77, 102, 0, 0, 0, 255]).unwrap();
+        d.images.insert("ink".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+        let im = ImageObject {
+            key: "ink".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((100.0, 100.0)) * Affine::scale(100.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        assert_eq!(sample_source(&cx, below).map(|(id, _)| id), Some(id));
+        let click = PointerEvent::new(PointerKind::Down, below.x, below.y);
+        let refused = vec![Action::Status(NO_MEMORY.into())];
+        let color = color_json(&Color::cmyk(26.0 / 255.0, 51.0 / 255.0, 77.0 / 255.0, 102.0 / 255.0));
+
+        let mut tool = EyedropperTool::default();
+        assert_eq!(with_image_room(7, || tool.pointer(&cx, &click)), refused);
+        assert!(with_image_room(7, || tool.hover_object(&cx, below, Mods::default())).is_none());
+        tool.set_option("brushKeyColor", &json!(true));
+        assert_eq!(with_image_room(7, || tool.pointer(&cx, &click)), refused);
+        assert_eq!(tool.options()["brushKeyColor"], true, "the pick stays armed");
+        let picked = with_image_room(8, || tool.pointer(&cx, &click));
+        assert_eq!(picked.first(), Some(&Action::Dialog("brushKeyColor".into(), json!({ "color": color }))));
+
+        for shift in [false, true] {
+            let alt = click.with_mods(Mods { alt: true, shift, ..Default::default() });
+            let mut bucket = crate::builder::LivePaintBucketTool::default();
+            assert_eq!(with_image_room(7, || bucket.pointer(&cx, &alt)), refused, "shift: {shift}");
+            let sampled = with_image_room(8, || bucket.pointer(&cx, &alt));
+            assert!(matches!(&sampled[..], [Action::Exec(cmd, params)] if cmd == "paint.sampleColor" && params["color"] == color), "{sampled:?}");
+        }
+    }
+
+    /// A placed file without a preview, read only once a sample reaches it, gives its color over a
+    /// CMYK image there isn't the memory to read. Where the file paints nothing, the image refuses.
+    #[test]
+    fn a_placed_file_is_read_before_the_cmyk_image_below_it_refuses() {
+        use vectorcraft_doc::ImageObject;
+        use vectorcraft_doc::cmyk::{Inks, with_image_room};
+        let blue = Color::rgb8(0, 0, 255);
+        for (key, art) in [("over-cmyk-page", Some(blue)), ("over-cmyk-empty-page", None)] {
+            let (mut d, _) = doc_with_rect();
+            let layer = Some(d.layers[0].id);
+            d.images.insert("ink".into(), ImageBlob::cmyk_tiff(&Inks::new(2, 1, vec![26, 51, 77, 102, 0, 0, 0, 255]).unwrap()).unwrap());
+            let im = ImageObject {
+                key: "ink".into(),
+                width: 2,
+                height: 1,
+                xf: Affine::translate((100.0, 100.0)) * Affine::scale(100.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let id = d.alloc_id();
+            d.insert(layer, usize::MAX, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+            let mut page = test_page(key);
+            page.xf = Affine::translate((140.0, 140.0));
+            let mut blob = test_page_art(&page, art);
+            blob.proxy = None;
+            d.images.insert(page.key.clone(), blob);
+            let id = d.alloc_id();
+            d.insert(layer, usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page)))).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            let sampled = with_image_room(7, || try_sample_at(&cx(&d, &s, &p), Point::new(150.0, 150.0), false));
+            assert_eq!(sampled, art.map(|color| Some((color, id))).ok_or(TooLarge), "{key}");
+        }
+    }
+
     /// An unstroked rectangle filled with `fill`, with id 0 (as pattern and symbol art is).
     fn filled_rect(r: craft_geom::Rect, fill: Paint) -> std::sync::Arc<Node> {
         let mut a = vectorcraft_doc::Appearance::default();
@@ -3149,6 +3295,7 @@ mod tests {
                 work: MAX_WORK,
                 initial_hit: true,
                 exhausted: false,
+                no_memory: None,
                 alpha: 1.0,
                 patterns: 0,
             };
@@ -3201,6 +3348,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3274,6 +3422,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: false,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3424,6 +3573,7 @@ mod tests {
                                     work: MAX_WORK,
                                     initial_hit: true,
                                     exhausted: false,
+                                    no_memory: None,
                                     alpha: 1.0,
                                     patterns: 0,
                                 };
@@ -3586,6 +3736,7 @@ mod tests {
             work: 1_000,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3964,6 +4115,7 @@ mod tests {
             work: 900,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -3979,6 +4131,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -4025,6 +4178,7 @@ mod tests {
             work: 1_000,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };
@@ -4040,6 +4194,7 @@ mod tests {
             work: MAX_WORK,
             initial_hit: true,
             exhausted: false,
+            no_memory: None,
             alpha: 1.0,
             patterns: 0,
         };

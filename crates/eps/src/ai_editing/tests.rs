@@ -6125,6 +6125,26 @@ fn sixteen_bit_cmyk_images_are_written_at_eight_bits() {
     assert!(program_shown(&doc).contains("/DeviceCMYK XN\n"));
 }
 
+/// A CMYK image whose inks there isn't enough memory for is written in RGB, and the save says so;
+/// with the memory it keeps its inks.
+#[test]
+fn cmyk_images_without_the_memory_for_their_inks_are_written_in_rgb_with_a_warning() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let inks = Inks::new(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 0]).unwrap();
+    let im = image_node(&mut doc, ImageBlob::cmyk_tiff(&inks).unwrap(), (2, 1), Affine::scale(10.0), None);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    let written = |room| {
+        with_image_room(room, || {
+            let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+            (warnings, program_shown(&doc).contains("/DeviceCMYK XN\n"))
+        })
+    };
+    assert_eq!(written(7), (vec![writer::IMAGE_INKS.to_string()], false));
+    assert_eq!(written(8), (vec![], true));
+}
+
 // ---------- type ----------
 
 fn style(size: f64, fill: Color) -> vectorcraft_doc::CharStyle {

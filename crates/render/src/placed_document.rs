@@ -71,7 +71,8 @@ type Images = (bool, bool, bool);
 /// before the art is drawn. A bitmap whose inputs have changed since, also while it was drawn,
 /// is made again, and shown until the new one is ready. A bitmap scaled from the file's saved
 /// preview reads none of these and counts as up to date. It records whether it stands in for a
-/// file that could not be read ([`Bitmaps::keep_drawn`]).
+/// file that could not be read ([`Bitmaps::keep_drawn`]). A bitmap drawn without an image for want
+/// of memory for its inks is never up to date, so the image is drawn once there is memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Inputs {
     plugins: Option<u64>,
@@ -81,13 +82,17 @@ struct Inputs {
     trim: Option<u64>,
     /// Scaled from the preview because the file could not be read.
     unread: bool,
+    /// Drawn without a CMYK image, for want of memory for its inks
+    /// ([`DecodeFailures::no_memory_for_inks`](crate::DecodeFailures::no_memory_for_inks)).
+    no_inks: bool,
 }
 
 impl Inputs {
     /// Are these the plug-in revision, the layout inputs and the stroke trimming key now, where
-    /// the art read them?
+    /// the art read them, and was there memory for the inks of its images?
     fn current(self) -> bool {
-        self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
+        !self.no_inks
+            && self.plugins.is_none_or(|r| r == crate::effects::plugin_revision())
             && self.fonts.is_none_or(|g| g == vectorcraft_text::shared_layout_inputs())
             && self.trim.is_none_or(|g| g == trim_key())
     }
@@ -310,6 +315,12 @@ impl Bitmaps {
         b.inputs.trim = b.inputs.trim.map(|_| trim);
         b.used = self.clock;
         Some(b.inputs)
+    }
+
+    /// Whether bitmap `k` made again as `pm` with `inputs` still lacks an image for want of memory
+    /// for its inks, and shows the same pixels as before.
+    fn still_lacks_inks(&self, k: &BitmapKey, (pm, inputs): &(Pixmap, Inputs)) -> bool {
+        inputs.no_inks && self.map.get(k).is_some_and(|b| b.inputs.no_inks && b.pm.data_as_u8_slice() == pm.data_as_u8_slice())
     }
 
     /// Keep `pm`, drawn with `inputs`, as bitmap `k` (in place of an older one), and past `budget`
@@ -541,13 +552,15 @@ fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, 
     let f = e.frame;
     let (sx, sy) = (w as f64 / f.width(), h as f64 / f.height());
     let view = Affine::scale_non_uniform(sx, sy) * Affine::translate((-f.x0, -f.y0));
+    let failed = crate::decode_failures();
     let img = render_inside_marked(r, &e.doc, &e.art, w, h, view, images)?;
+    let no_inks = crate::DecodeFailures::since(failed).no_memory_for_inks();
     #[cfg(test)]
     if let Some(f) = AFTER_DRAW.take() {
         f();
     }
     let data = img.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| vello_cpu::color::PremulRgba8 { r, g, b, a }).collect();
-    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false }))
+    Some((Pixmap::from_parts(data, w, h), Inputs { plugins, fonts, trim, unread: false, no_inks }))
 }
 
 /// Whether the art read for a file (`e`) draws a plug-in effect and whether it draws type: in its
@@ -568,7 +581,8 @@ fn pixels(v: f64) -> u16 {
 
 /// Make `job`'s bitmap and keep it (or remember that it was not kept), or remember that it can't
 /// be made. The generation changes before the job stops being pending, so a screen that sees
-/// nothing pending sees the change. When the file can't be read and the bitmap drawn from it
+/// nothing pending sees the change. It stays when a bitmap without an image, for want of memory
+/// for the image's inks, comes out the same again ([`Bitmaps::still_lacks_inks`]). When the file can't be read and the bitmap drawn from it
 /// before stays ([`Bitmaps::keep_drawn`]), its inputs are updated without changing the generation,
 /// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
 /// A bitmap asked for again while it is being made, and out of date when it is done (using the
@@ -587,10 +601,15 @@ fn run(r: &mut Renderer, mut job: Job) {
                 (_, Some(inputs)) => Some(inputs),
                 (Some(made_bitmap), None) => {
                     let inputs = made_bitmap.1;
+                    // Telling the screen of it would draw it again, and ask for this bitmap again,
+                    // for as long as memory is short.
+                    let unchanged = lock(&BITMAPS).still_lacks_inks(&job.key, &made_bitmap);
                     if !lock(&BITMAPS).insert(job.key.clone(), made_bitmap, job.step, job.keep, (BUDGET, MAX_BYTES)) {
                         lock(&UNKEPT).insert(job.key.clone());
                     }
-                    made(&job.key.0);
+                    if !unchanged {
+                        made(&job.key.0);
+                    }
                     Some(inputs)
                 }
                 (None, None) => {
@@ -994,6 +1013,11 @@ impl Renderer {
         // longer kept.
         if f.opts.three_d_draft && lock(&DRAFT_SENSITIVE).get(&p.key).copied().unwrap_or(true) {
             return false;
+        }
+        // A raster kept with a bitmap that lacks an image for want of memory for its inks is drawn
+        // again, as one that lacks the image itself is.
+        if lock(&BITMAPS).map.get(&key).is_some_and(|b| b.inputs.no_inks) {
+            crate::paint::refuse_inks(&Arc::from(p.key.as_str()));
         }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);
         match shown {

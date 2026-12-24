@@ -10,6 +10,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData, Rect, Shape};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::cmyk::{Inks, TooLarge};
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 
 use super::{Writer, Xy};
@@ -17,6 +18,8 @@ use crate::{ai_ops, ps};
 
 pub(in crate::ai_editing) const IMAGES: &str = "images that can't be decoded or have more than 33,554,432 pixels are written as their outlines filled mid gray in the editing data for other apps";
 pub(in crate::ai_editing) const IMAGE_DEPTH: &str = "images of 16 bits a channel are written at 8 bits a channel in the editing data for other apps";
+pub(in crate::ai_editing) const IMAGE_INKS: &str =
+    "CMYK images whose inks there isn't enough memory for are written in RGB in the editing data for other apps";
 pub(in crate::ai_editing) const COLORIZED: &str =
     "some images colorized with a process color are written as images of that color, no longer colorized, in the editing data for other apps";
 pub(in crate::ai_editing) const COLORIZED_OVERPRINT: &str =
@@ -42,8 +45,17 @@ pub(in crate::ai_editing) const PAYLOAD: char = '\u{1}';
 /// What starts the line of an image's samples: `XI` and its payload, then `%%EndData`.
 pub(super) const SAMPLES_LINE: &str = "XI\u{1}";
 
-/// An image's pixels as the data holds them, and whether it had 16 bits a channel ([`Samples::of`]).
-pub(super) type Read = Arc<(Samples, bool)>;
+/// An image's pixels as the data holds them, and what they lost of the image's ([`Samples::of`]).
+pub(super) type Read = Arc<(Samples, Lost)>;
+
+/// What the pixels the data holds of an image lost.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lost {
+    /// The image had 16 bits a channel ([`IMAGE_DEPTH`]).
+    depth: bool,
+    /// There wasn't enough memory for a CMYK image's inks, so they are RGB ([`IMAGE_INKS`]).
+    inks: bool,
+}
 
 /// The most bytes of samples a save keeps read ([`SampleCache`]): color and alpha together.
 const KEPT_SAMPLE_BYTES: usize = 256 << 20;
@@ -211,23 +223,25 @@ fn color_samples(color: Color) -> (&'static str, u8, Vec<u8>) {
 
 impl Samples {
     /// The pixels of `blob`: a CMYK image's ink amounts, else gray samples when every pixel is gray
-    /// or RGB samples, with an alpha channel when they need one. `None` when they can't be decoded or are more than
-    /// [`MAX_PIXELS`]; the flag is set when the image had 16 bits a channel.
-    fn of(blob: &ImageBlob) -> Option<(Samples, bool)> {
+    /// or RGB samples, with an alpha channel when they need one, and what they lost. `None` when they
+    /// can't be decoded or are more than [`MAX_PIXELS`].
+    fn of(blob: &ImageBlob) -> Option<(Samples, Lost)> {
         #[cfg(test)]
         SAMPLE_READS.with(|n| n.set(n.get() + 1));
+        let mut lost = Lost::default();
         // The header's size is checked before the inks are decoded.
-        if blob.is_cmyk()
-            && blob.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXELS)
-            && let Some(inks) = blob.cmyk()
-            && u64::from(inks.width) * u64::from(inks.height) <= MAX_PIXELS
-        {
-            let s =
-                Samples { space: "/DeviceCMYK", kind: 4, width: inks.width, height: inks.height, color: inks.data, alpha: None, form: Form::Plain };
-            return Some((s, blob.is_cmyk16()));
+        if blob.is_cmyk() && blob.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_PIXELS) {
+            match blob.try_cmyk() {
+                Ok(Some(Inks { width, height, data })) if u64::from(width) * u64::from(height) <= MAX_PIXELS => {
+                    let s = Samples { space: "/DeviceCMYK", kind: 4, width, height, color: data, alpha: None, form: Form::Plain };
+                    return Some((s, Lost { depth: blob.is_cmyk16(), ..lost }));
+                }
+                Ok(_) => {}
+                Err(TooLarge) => lost.inks = true,
+            }
         }
         let img = super::decode_bounded(&blob.bytes, MAX_PIXELS)?;
-        let deep = matches!(
+        lost.depth = matches!(
             img.color(),
             image::ColorType::L16
                 | image::ColorType::La16
@@ -248,7 +262,7 @@ impl Samples {
         let alpha = (!opaque).then(|| rgba.pixels().map(|p| p.0[3]).collect());
         let color = if gray { rgba.pixels().map(|p| p.0[0]).collect() } else { rgba.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect() };
         let (space, kind) = if gray { ("/DeviceGray", 1) } else { ("/DeviceRGB", 3) };
-        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain }, deep))
+        Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain }, lost))
     }
 
     /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
@@ -359,7 +373,7 @@ impl Writer<'_> {
             _ => None,
         };
         let read = colorized.or(read);
-        let Some((samples, deep)) = read.as_deref() else {
+        let Some((samples, lost)) = read.as_deref() else {
             let bounds = PathData::from_bezpath(&(im.xf * Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)).to_path(0.1)));
             self.warn(IMAGES);
             self.fill_object(&bounds, FillRule::NonZero, &FillLayer::new(Paint::solid(Color::gray(0.5))), xy);
@@ -374,8 +388,11 @@ impl Writer<'_> {
         if !self.take_objects(1 + clipping) {
             return false;
         }
-        if *deep {
+        if lost.depth {
             self.warn(IMAGE_DEPTH);
+        }
+        if lost.inks {
+            self.warn(IMAGE_INKS);
         }
         let cut = self.clip.take();
         // `Q` sets the locked and hidden state back, not the transparency.

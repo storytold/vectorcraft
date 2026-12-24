@@ -1211,6 +1211,30 @@ fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     assert!(fills.iter().any(|c| matches!(c, craft_cdr::model::Color::Spot { name, .. } if name == "Gold")), "{fills:?}");
 }
 
+/// A file placed without the memory for the inks of a CMYK image in it has no preview, since the
+/// image would be missing from it, and says so. Placed again with the memory it has one.
+#[test]
+fn a_placed_file_has_no_preview_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [188, 0, 91, 23].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let warning = crate::cmd::place::document::NO_PREVIEW_INKS;
+    let placed_now = || {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap();
+        let key = placed(&s, NodeId(r["ids"][0].as_u64().unwrap())).key;
+        (s.doc().unwrap().doc.images[&key].proxy.is_some(), r["warnings"].to_string().contains(warning))
+    };
+    assert_eq!(with_image_room(1, placed_now), (false, true), "(a preview, the warning)");
+    assert_eq!(placed_now(), (true, false), "(a preview, the warning)");
+}
+
 #[test]
 fn the_preview_is_saved_so_the_document_shows_it_without_its_file() {
     let dir = Folder::new("placed-saved");

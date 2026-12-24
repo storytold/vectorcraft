@@ -154,6 +154,7 @@ fn halftone(s: &mut Session, p: &Value) -> Result<Value> {
     let failed = vectorcraft_render::decode_failures();
     let uncut_before = uncut_strokes();
     let read = read(&st.doc, nodes, &ht, region, scale, false);
+    super::rasterfx::refuse_without_inks(failed)?;
     let decode_warning = super::rasterfx::undecoded_warning(failed);
     let read = read.ok_or_else(|| EngineError::Other("the art could not be sampled".into()))?;
     let stroke_warning = read.uncut.then_some(UNCUT_STROKES_WARNING).or(super::rasterfx::uncut_strokes_warning(uncut_before));

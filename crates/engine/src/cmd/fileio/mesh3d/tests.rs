@@ -270,6 +270,30 @@ fn a_textured_face_that_is_not_opaque_takes_its_opacity_from_the_picture() {
     assert!(!mtl.contains("map_d") && mtl.contains("Kd 1 1 1\nd 1\n"), "{mtl}");
 }
 
+/// A face's picture isn't made without the memory for the inks of a CMYK image on it, where it would
+/// show the bare face, and is once there is memory.
+#[test]
+fn a_picture_is_refused_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut doc = Document::new(40.0, 40.0);
+    doc.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 177, 163, 31].repeat(16)).unwrap()).unwrap());
+    let im = vectorcraft_doc::ImageObject {
+        key: "inks".into(),
+        width: 4,
+        height: 4,
+        xf: Affine::scale(10.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let art = Node::new(NodeId(3), vectorcraft_doc::NodeKind::Image(Box::new(im)));
+    let mut renderer = vectorcraft_render::Renderer::new();
+    let mut draw = || picture(&doc, &mut renderer, (RED, 1.0, 1.0), art.clone(), (Rect::new(0.0, 0.0, 40.0, 40.0), 1.0), (40, 40));
+    let e = with_image_room(1, &mut draw).unwrap_err();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    assert!(draw().is_ok());
+}
+
 #[test]
 fn parts_sharing_a_picture_write_it_once() {
     let (mut parts, mut pictures) = textured(b"one");

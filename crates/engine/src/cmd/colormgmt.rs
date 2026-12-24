@@ -1777,9 +1777,11 @@ fn sample_plate(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut renderer = vectorcraft_render::Renderer::new();
     // The plate maps the effect inputs, so its draw cannot settle the preview's deferred stages.
+    let failed = vectorcraft_render::decode_failures();
     let percent = vectorcraft_plugins::deferred::Deferrals::new()
-        .view(|| proof::sample_plate(&mut renderer, doc, &proof::view().setup, plate, craft_geom::Point::new(x, y)))
-        .ok_or_else(|| bad(C, "point cannot be sampled"))?;
+        .view(|| proof::sample_plate(&mut renderer, doc, &proof::view().setup, plate, craft_geom::Point::new(x, y)));
+    super::rasterfx::refuse_without_inks(failed)?;
+    let percent = percent.ok_or_else(|| bad(C, "point cannot be sampled"))?;
     Ok(json!({ "plate": plate, "percent": percent }))
 }
 

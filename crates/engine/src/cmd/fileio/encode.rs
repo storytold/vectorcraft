@@ -1157,9 +1157,11 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         enc.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
-    // that silently lacks it.
-    if f.raster
+    // that silently lacks it. The other formats draw effects as pictures, which lack an image whose
+    // inks there isn't enough memory for.
+    if (f.raster || vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks())
         && let Some(w) = crate::cmd::rasterfx::undecoded_warning(failed)
+        && !enc.warnings.iter().any(|note| note == w)
     {
         enc.warnings.push(w.into());
     }

@@ -142,8 +142,9 @@ impl Session {
         if a == 0 {
             return None;
         }
+        // Without the memory for the inks there is no sample: the decoded RGB is not what is traced.
         if cmyk_canvas_size(blob)
-            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1)
+            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1).ok()?
         {
             let source = CmykSource::new(d, node, blob, false);
             return Some(source.sample_shown(inks));
@@ -2521,6 +2522,19 @@ mod cmyk_tests {
         assert_eq!(s.trace_ignore_sample(id, Point::new(3.0, 0.0)), None);
     }
 
+    /// Without the memory for its inks, a CMYK image gives no Ignore Color, rather than the RGB its
+    /// decoder makes of the pixel.
+    #[test]
+    fn ignore_color_is_not_sampled_as_rgb_without_the_memory_for_the_inks() {
+        use vectorcraft_doc::cmyk::with_image_room;
+        let mut s = session(true);
+        let blob = ImageBlob::cmyk_tiff(&Inks::new(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 0]).unwrap()).unwrap();
+        let id = place(&mut s, blob, 2, 1);
+        let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc)).rgb8([255, 0, 0, 0]);
+        assert_eq!(with_image_room(7, || s.trace_ignore_sample(id, Point::new(0.0, 0.0))), None);
+        assert_eq!(with_image_room(8, || s.trace_ignore_sample(id, Point::new(0.0, 0.0))), Some(shown));
+    }
+
     #[test]
     fn cmyk_alpha_survives_tracing_reduction_and_ink_matching() {
         for associated in [false, true] {
@@ -2547,7 +2561,8 @@ mod cmyk_tests {
             let blob = alpha_tiff(3, 1, associated, &[255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255]);
             let (inks, alpha) = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).unwrap().unwrap();
             assert_eq!(inks.data[7], if associated { 255 } else { 128 }, "associated inks are straightened");
-            assert_eq!(blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
+            let sampled = blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap().unwrap();
+            assert_eq!(sampled, inks.data[4..8], "sampling uses the same straight inks");
             let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
             let sample_id = place(&mut s, blob, 3, 1);
             assert_eq!(s.trace_ignore_sample(sample_id, Point::new(1.0, 0.0)), Some(shown.rgb8(inks.data[4..8].try_into().unwrap())));

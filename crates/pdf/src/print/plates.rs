@@ -16,12 +16,14 @@ use vectorcraft_doc::overprint::{
     is_colorized_image, refuses_colorize,
 };
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+use vectorcraft_doc::separated::{PlatesStopped, Separated};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
 
 use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
+use crate::PdfError;
 
 /// The options of [`super::PrintOutput::inks`] by ink name, the first for a name winning: looked
 /// up, not searched for each ink.
@@ -432,18 +434,33 @@ impl<'a> Separator<'a> {
     /// ink's coverage. Opacity masks keep their source pixels. Overprinting fills and strokes
     /// darken so the underlying plate shows through where they have none of this ink.
     pub fn plate(&self, plate: &str) -> Document {
-        self.plate_inner(plate, false)
+        let Ok(document) = self.plate_inner(plate, |_, _, blob| Ok::<_, std::convert::Infallible>(blob.separated()));
+        document
     }
 
-    /// Print planning stops between native plane reads and returns no partial document.
-    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
-        cancel::check()?;
-        let document = self.plate_inner(plate, true);
-        cancel::check()?;
+    /// Print planning stops between native plane reads and returns no partial document. It is
+    /// refused when there isn't enough memory for the own plates of an image its art uses.
+    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, PdfError> {
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
+        let own_plates = |art: &Document, key: &str, blob: &ImageBlob| match blob.separated_cancellable() {
+            Err(PlatesStopped::Cancelled) => Err(PdfError::Cancelled),
+            Err(PlatesStopped::TooLarge) if uses_image(art, key) => Err(PdfError::NoPlateMemory),
+            Err(PlatesStopped::TooLarge) => Ok(None),
+            Ok(plates) => Ok(plates),
+        };
+        let document = self.plate_inner(plate, own_plates)?;
+        cancel::check().map_err(|_| PdfError::Cancelled)?;
         Ok(document)
     }
 
-    fn plate_inner(&self, plate: &str, cancellable: bool) -> Document {
+    /// [`Self::plate`], with `own_plates` reading the plates an image holds itself. It gets the
+    /// plate's art, in which opacity masks and colorized images already use copies of their images
+    /// under other keys, and the key the image is stored as. Its first error ends the plate.
+    fn plate_inner<E>(
+        &self,
+        plate: &str,
+        own_plates: impl Fn(&Document, &str, &ImageBlob) -> Result<Option<Arc<Separated>>, E>,
+    ) -> Result<Document, E> {
         let mask_brushes = self.mask_brushes.get_or_init(|| MaskBrushes::new(self.doc));
         let source = self.doc;
         let mut d = source.clone();
@@ -488,17 +505,9 @@ impl<'a> Separator<'a> {
             }
             None => p.cmyk,
         };
-        for blob in d.images.values_mut() {
-            let separated = if cancellable {
-                match blob.separated_cancellable() {
-                    Ok(planes) => planes,
-                    // The wrapper checks cancellation and discards this unfinished document.
-                    Err(_) => return d,
-                }
-            } else {
-                blob.separated()
-            };
-            if let Some(s) = separated {
+        let mut images = std::mem::take(&mut d.images);
+        for (key, blob) in &mut images {
+            if let Some(s) = own_plates(&d, key, blob)? {
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }
@@ -513,12 +522,33 @@ impl<'a> Separator<'a> {
                 *blob = gray;
             }
         }
+        d.images = images;
         masks.finish(&mut d, colorized);
         // The separated artwork uses RGB gray values. Masks retain their source colors.
         d.color_mode = ColorMode::Rgb;
         d.brush_plate = Some(self.brush_plate(plate, discard_white, brush_symbols));
-        d
+        Ok(d)
     }
+}
+
+/// Whether `doc`'s art uses the image stored as `key`: an image object or a placed document in its
+/// layers, symbols, patterns, graph designs or brushes, drawn from there or not. The images of the
+/// files it places count as used.
+fn uses_image(doc: &Document, key: &str) -> bool {
+    let mut used = key.starts_with(RESOURCE_PREFIX);
+    doc.visit_images(|_, im| used |= im.key == key);
+    doc.visit_placed(|_, p| used |= p.key == key);
+    used || vectorcraft_brush::library(doc).iter().flat_map(|brush| brush.art()).any(|art| {
+        let mut held = false;
+        art.walk(&mut |n| {
+            held |= match &n.kind {
+                NodeKind::Image(im) => im.key == key,
+                NodeKind::PlacedDocument(p) => p.key == key,
+                _ => false,
+            };
+        });
+        held
+    })
 }
 
 /// Retain original paints for live blends and brush colorization before separating them.

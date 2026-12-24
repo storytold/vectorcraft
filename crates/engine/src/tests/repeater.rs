@@ -453,6 +453,56 @@ fn backdrop_recolors_symbol_copies_when_the_boundarys_pattern_changes() {
     assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "undo restores the old definition and color: {pixel:?}");
 }
 
+/// A backdrop isn't sampled without the memory for the inks of a CMYK image in it, where the white
+/// drawn for the image left out would be read, and is once there is memory.
+#[test]
+fn a_backdrop_is_not_sampled_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node};
+
+    let mut d = Document::new_with_mode(40.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 214, 199, 9].repeat(16)).unwrap()).unwrap());
+    let xf = craft_geom::Affine::scale(10.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let boundary = Node::new(NodeId(70), NodeKind::Image(Box::new(im)));
+    let sample = || crate::cmd::repeater::sample_backdrop(&d, &boundary);
+    let e = with_image_room(1, sample).unwrap_err().to_string();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    assert!(sample().unwrap().is_some(), "the image's colors");
+}
+
+/// An edit of a Repeater's boundary made without the memory to sample it is refused, so the copies
+/// don't keep the colors of the earlier boundary, and is made once there is memory.
+#[test]
+fn a_boundary_edit_is_refused_without_the_memory_for_an_images_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+    let before = backdrop_sample(&s, r);
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 215, 199, 9].repeat(16)).unwrap()).unwrap();
+    // The boundary becomes a CMYK image that nothing has decoded.
+    let edit = |s: &mut Session| {
+        let blob = blob.clone();
+        s.edit("Boundary", |d, _| {
+            d.images.insert("inks".into(), blob);
+            let Some(NodeKind::Repeat(spec)) = d.node_mut(r).map(|n| &mut n.kind) else { panic!("a Repeat") };
+            let boundary = std::sync::Arc::make_mut(spec.source.last_mut().unwrap());
+            let xf = craft_geom::Affine::scale(25.0);
+            let im =
+                vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+            boundary.kind = NodeKind::Image(Box::new(im));
+            Ok(())
+        })
+    };
+    let e = with_image_room(1, || edit(&mut s)).unwrap_err().to_string();
+    assert!(e.contains("there isn't enough memory for the inks of a CMYK image in the art"), "{e}");
+    assert!(!s.active().unwrap().doc.images.contains_key("inks"), "the document stays as it was");
+    assert_eq!(backdrop_sample(&s, r), before);
+    edit(&mut s).unwrap();
+    assert_ne!(backdrop_sample(&s, r), before, "the image is sampled");
+}
+
 /// A boundary filled with a pattern of a filled layer is sampled without the shapes of the layer's
 /// template sublayer.
 #[test]

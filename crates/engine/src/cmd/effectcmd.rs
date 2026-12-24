@@ -2602,6 +2602,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         if selected != sel.objects {
             sel.set(selected);
         }
+        rasterfx::refuse_without_inks(failed)?;
         super::dimension::put_back(d, lifted);
         // A dimension whose source was replaced stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);

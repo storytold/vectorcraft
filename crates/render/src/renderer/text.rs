@@ -751,9 +751,10 @@ impl Renderer {
         // Shrunk before it is inked, as images are (`draw_image_in`).
         let unit = f.view * xf * Affine::scale_non_uniform(image.width as f64, image.height as f64);
         let (key, pm) = image_mip(key, pm, unit);
-        let (key, pm) = ink::ink_image(&key, &pm, f.ink, Some(&image.blob), true);
-        let pm = match f.plates {
-            Some(lut) => proof::plate_image(lut, &key, &pm, Some(&image.blob), true).1,
+        let Some((key, pm)) = ink::ink_image(&key, &pm, f.ink, Some(&image.blob), true) else { return };
+        let pm = match f.plates.map(|lut| proof::plate_image(lut, &key, &pm, Some(&image.blob), true)) {
+            Some(Some((_, pm))) => pm,
+            Some(None) => return,
             None => pm,
         };
         let sx = image.width as f64 / pm.width().max(1) as f64;

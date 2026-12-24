@@ -55,7 +55,7 @@ mod widgets;
 
 pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
-pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
+pub use cursor::{HOVER_STILL_SECS, INKS_RETRY_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
 pub use panes::{Layout as TileLayout, Panes};
