@@ -171,6 +171,11 @@ impl<'a> Designs<'a> {
         Self { doc, read: HashMap::new(), copies: Copies::default() }
     }
 
+    /// The document being written.
+    pub(super) fn document(&self) -> &'a Document {
+        self.doc
+    }
+
     /// The copies the graphs written so far have taken.
     pub(super) fn copies(&self) -> Copies {
         self.copies

@@ -344,13 +344,15 @@ pub(crate) fn read_over_page(data: &[u8], large_canvas: bool, names: NameEncodin
 /// format: one of versions 3 and 4 that has a template box but no art size has a US Letter
 /// artboard ([`Reader::sized_board`]).
 pub(crate) fn read_program(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    let mut r = Reader::boxed(data, names);
-    r.legacy_ai = true;
-    r.read_as(large_canvas, page_art)
+    Reader::read_as(large_canvas, page_art, || {
+        let mut r = Reader::boxed(data, names);
+        r.legacy_ai = true;
+        r
+    })
 }
 
 fn read_with(data: &[u8], large_canvas: bool, page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
-    Reader::boxed(data, names).read_as(large_canvas, page_art)
+    Reader::read_as(large_canvas, page_art, || Reader::boxed(data, names))
 }
 
 impl<'a> Reader<'a> {
@@ -361,13 +363,33 @@ impl<'a> Reader<'a> {
         Box::new(Self::with_names(data, encoding))
     }
 
-    /// The structure read, the declared large canvas scale applied when `large_canvas`, the page's
-    /// art replacing the objects not read when `page_art` ([`read_over_page`]).
-    fn read_as(mut self: Box<Self>, large_canvas: bool, page_art: bool) -> Result<Box<Structure>, String> {
-        self.large_canvas = large_canvas.then_some(1.0);
-        self.page_art = page_art;
-        self.run()?;
-        self.finish_boxed()
+    /// The structure the reader `new` gives reads, the declared large canvas scale applied when
+    /// `large_canvas`, the page's art replacing the objects not read when `page_art`
+    /// ([`read_over_page`]).
+    fn read_as(large_canvas: bool, page_art: bool, new: impl Fn() -> Box<Self>) -> Result<Box<Structure>, String> {
+        let r = Self::read_whole(|| {
+            let mut r = new();
+            r.large_canvas = large_canvas.then_some(1.0);
+            r.page_art = page_art;
+            r
+        })?;
+        r.finish_boxed()
+    }
+
+    /// The reader `new` gives, run over its data. When the data has more than [`MAX_NODES`] objects with
+    /// the graph designs the reader made among them, it is read again without making any: the graphs that
+    /// use designs come in as their art, and the designs take no room from the rest.
+    fn read_whole(new: impl Fn() -> Box<Self>) -> Result<Box<Self>, String> {
+        let mut r = new();
+        let read = r.run();
+        if r.design_objects == 0 || r.nodes <= MAX_NODES {
+            return read.map(|()| r);
+        }
+        drop(r);
+        let mut r = new();
+        r.designs_plain = true;
+        r.run()?;
+        Ok(r)
     }
 
     /// [`Self::finish`], apart so that its stack isn't taken while [`Self::run`] reads.
@@ -393,6 +415,17 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
     Ok(r.nodes)
 }
 
+/// [`read`], with `objects` counted against [`MAX_NODES`] before the first of the data's.
+#[cfg(test)]
+pub(crate) fn read_after(data: &[u8], objects: usize) -> Result<Structure, String> {
+    let read = Reader::read_as(false, false, || {
+        let mut r = Reader::boxed(data, NameEncoding::default());
+        r.nodes = objects;
+        r
+    });
+    read.map(|structure| *structure)
+}
+
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
 /// doesn't, and the version that decides whether crop areas are artboards when the editing data has
@@ -400,18 +433,20 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 /// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
-    let mut r = Reader::boxed(data, names);
-    r.large_canvas = large_canvas.then_some(1.0);
-    r.page_art = page_art;
-    // A creator line of the editing data's own replaces this as it is read.
-    r.crops_are_artboards = header.crops_are_artboards;
-    // The program's custom colors have swatches of their names, which no gradient or pattern takes.
-    for n in &header.custom_colors {
-        r.global_names.reserve(&n.name);
-    }
-    r.run()?;
-    r.program_header(header);
-    r.finish_boxed()
+    let mut read = Reader::read_whole(|| {
+        let mut r = Reader::boxed(data, names);
+        r.large_canvas = large_canvas.then_some(1.0);
+        r.page_art = page_art;
+        // A creator line of the editing data's own replaces this as it is read.
+        r.crops_are_artboards = header.crops_are_artboards;
+        // The program's custom colors have swatches of their names, which no gradient or pattern takes.
+        for n in &header.custom_colors {
+            r.global_names.reserve(&n.name);
+        }
+        r
+    })?;
+    read.program_header(header);
+    read.finish_boxed()
 }
 
 /// The names the gradients and patterns of the editing data `data` get in the document
@@ -886,6 +921,10 @@ struct Reader<'a> {
     built_designs: HashMap<String, Option<(Arc<Node>, usize)>>,
     /// Whether a graph's design was not made because the file's objects would be past [`MAX_NODES`].
     design_past_limit: bool,
+    /// The objects counted for the graph designs made.
+    design_objects: usize,
+    /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
+    designs_plain: bool,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
     /// the document, and how many objects its art holds, the art of its opacity masks included.
     graph_designs: HashMap<String, (String, usize)>,
@@ -1144,6 +1183,8 @@ impl<'a> Reader<'a> {
             design_art: HashMap::new(),
             built_designs: HashMap::new(),
             design_past_limit: false,
+            design_objects: 0,
+            designs_plain: false,
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),
             painted_patterns: HashSet::new(),

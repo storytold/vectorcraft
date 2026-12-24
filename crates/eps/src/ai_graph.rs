@@ -21,17 +21,17 @@
 
 mod designs;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, PathData, Rect};
 use kurbo::{ParamCurve, PathSeg, Point, Vec2};
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows, LabelStyles,
-    LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort,
-    SERIES_LINE_WIDTH, SeriesPaint, StrokeLayer, TickLength, ValueAxisSide, default_series_color, graph::graph_art_without_type,
+    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, Document, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelRows,
+    LabelStyles, LineCap, LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort,
+    SERIES_LINE_WIDTH, SeriesPaint, StrokeLayer, TextObject, TickLength, ValueAxisSide, default_series_color, graph::graph_art_without_type,
 };
 use vectorcraft_effects::stroke;
 
@@ -128,9 +128,10 @@ pub(crate) const END: &str = "%_GS";
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
 /// through `to_art` and its graph designs those of `designs`; `None` when the reader would not read
 /// them back as the same graph. They take the graph's copies of its designs from what the file's graphs
-/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `editing`: they go
-/// in the editing data, which keeps the art's opacity.
-pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: bool) -> Option<Records> {
+/// may draw: a writer that doesn't use them gives those back ([`Designs::give_back`]). `kept_instances`:
+/// for the editing data, which keeps the art's opacity, the symbol instances in `n` that stay instances
+/// there, where the graph keeps a stroke for its axis lines; `None` for the version 7 form, which has none.
+pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, kept_instances: Option<&HashSet<NodeId>>) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
@@ -178,6 +179,8 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
         None => None,
         Some(rows) => {
             let (paint, width) = kept_axis_line(rows)?;
+            // Art made of an object may hold lines the reader would take for axis lines.
+            made_art_has_no_lines(designs.document(), n, kept_instances).then_some(())?;
             // The version 7 form has no opacity, so a drop shadow's lines read back solid and count. The
             // current form keeps it, and the reader takes no stroke from a see-through group or line.
             let kept = (paint.clone(), width);
@@ -185,7 +188,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
             let outlined = stroked_type_outlined(n);
             let art = outlined.as_ref().unwrap_or(n);
             let drawn = |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, r, &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
-            (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (!editing || drawn(&as_drawn))).then_some(())?;
+            (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (kept_instances.is_none() || drawn(&as_drawn))).then_some(())?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
@@ -344,6 +347,146 @@ pub(crate) fn axis_stroke(art: &Node, plot: Rect, series: &dyn Fn(&Node) -> bool
         (left, bottom) = (left | l, bottom | b);
     }
     stroke.filter(|_| left && bottom)
+}
+
+/// Whether the art that the writers make of objects in `n`, outside series' groups, adds no lines that
+/// [`axis_stroke`] counts in the file and not in `n`: that of a path or type written as several objects, of
+/// inline graphics, of live objects, and of the symbol instances not in `kept` (see [`records`]).
+fn made_art_has_no_lines(doc: &Document, n: &Node, kept: Option<&HashSet<NodeId>>) -> bool {
+    let legacy = kept.is_none();
+    if legacy && has_pattern(n) {
+        return false;
+    }
+    let made = match &n.kind {
+        // One object, or a compound path whose parts have the fill too.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } if filled_under_stroke(n) => true,
+        NodeKind::Path { path, .. } if stroked(n) => match plain_layers(n) {
+            Some((Some(_), _)) => true,
+            // Each subpath is read as a path of its own, and the stroke of only level ones is compared.
+            Some((None, _)) => {
+                let level = |s: &PathSeg| matches!(s, PathSeg::Line(l) if (l.p0.x - l.p1.x).abs() <= EDGE || (l.p0.y - l.p1.y).abs() <= EDGE);
+                let parts = parts(path);
+                parts.iter().all(|p| p.iter().all(level)) || !parts.iter().any(|p| p.iter().all(level))
+            }
+            None => plain_strokes(n) && all_curved(path),
+        },
+        NodeKind::Compound { children, .. } if stroked(n) => plain_strokes(n) && children.iter().filter_map(|c| c.path_data()).all(all_curved),
+        NodeKind::Text(t) => !framed(t) && t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|i| symbol_has_no_lines(doc, &i.symbol, legacy)),
+        NodeKind::Group { .. } | NodeKind::Image(_) => !stroked(n),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        _ => return kept.is_some_and(|k| k.contains(&n.id)) || has_no_lines(doc, n, legacy),
+    };
+    made && n.children().into_iter().flatten().all(|c| c.extras().series_index.is_some() || made_art_has_no_lines(doc, c, kept))
+}
+
+/// Whether `n` has a visible stroke of its own.
+fn stroked(n: &Node) -> bool {
+    n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && !it.paint().is_none())
+}
+
+/// Whether `n`'s visible strokes are plain lines, which the writers draw along its own path: not brushed.
+fn plain_strokes(n: &Node) -> bool {
+    n.appearance.items.iter().all(|it| !matches!(it, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && !stroke::is_plain(s)))
+}
+
+/// Whether `n` paints an opaque color or a linear or radial gradient under one opaque plain line of a
+/// color, which the writers write as one object with both.
+fn filled_under_stroke(n: &Node) -> bool {
+    let shown: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|it| it.visible() && !it.paint().is_none()).collect();
+    let [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] = shown.as_slice() else { return false };
+    let direct = match &f.paint {
+        Paint::Solid { .. } => true,
+        Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && !g.gradient.stops.is_empty(),
+        _ => false,
+    };
+    direct
+        && matches!(s.paint, Paint::Solid { .. })
+        && stroke::is_plain(s)
+        && shown.iter().all(|it| it.opacity() == 1.0 && it.blend() == BlendMode::Normal && it.effects().is_empty())
+}
+
+/// Whether `n` or its characters are painted with a pattern, whose tiles a legacy `.ai` holds as art.
+fn has_pattern(n: &Node) -> bool {
+    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
+    n.appearance.items.iter().any(|it| it.visible() && pattern(it.paint()))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke))
+            || t.type_path_appearance().is_some_and(|a| a.items.iter().any(|it| it.visible() && pattern(it.paint()))))
+}
+
+/// Whether the frame or path of type `t` has a stroke, which its outlines have as a path.
+fn framed(t: &TextObject) -> bool {
+    t.type_path_appearance().is_some_and(|a| a.items.iter().any(|it| !it.is_fill() && it.visible() && !it.paint().is_none()))
+}
+
+/// The segments of each subpath of `path` that has any.
+fn parts(path: &PathData) -> Vec<Vec<PathSeg>> {
+    let segments = path.subpaths.iter().map(|sp| {
+        let mut bp = kurbo::BezPath::new();
+        sp.to_bezpath_into(&mut bp);
+        bp.segments().collect::<Vec<_>>()
+    });
+    segments.filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether every subpath of `path` has a curve: it draws no axis line, however it is placed.
+fn all_curved(path: &PathData) -> bool {
+    parts(path).iter().all(|p| p.iter().any(|s| !matches!(s, PathSeg::Line(_))))
+}
+
+/// [`has_no_lines`] for the art of symbol `name`; an unknown symbol has none.
+fn symbol_has_no_lines(doc: &Document, name: &str, legacy: bool) -> bool {
+    doc.symbols.iter().find(|s| s.name == name).is_none_or(|s| has_no_lines(doc, &s.art, legacy))
+}
+
+/// Whether the art of `n`, that of the symbols it uses included, however it is placed, has no unfilled
+/// stroked path of only straight lines. Strokes in blends, envelopes and repeats, strokes of anything but
+/// single paths, effects, an instance's own changes to its symbol's art, and in a `legacy` `.ai` patterns
+/// may make such lines, so none of those pass.
+fn has_no_lines(doc: &Document, n: &Node, legacy: bool) -> bool {
+    // Each object with whether it is in a blend, envelope or repeat; each symbol is read once for each.
+    let mut stack = vec![(n, false)];
+    let mut seen = HashSet::new();
+    while let Some((n, mut live)) = stack.pop() {
+        if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|it| it.visible() && !it.effects().is_empty()) {
+            return false;
+        }
+        if legacy && has_pattern(n) {
+            return false;
+        }
+        let mut symbols: Vec<&str> = vec![];
+        match &n.kind {
+            NodeKind::Path { path, .. } if stroked(n) => {
+                let plain = filled_under_stroke(n) || plain_strokes(n) && all_curved(path);
+                if live || !plain {
+                    return false;
+                }
+            }
+            _ if stroked(n) => return false,
+            NodeKind::Text(t) => {
+                if framed(t) || t.runs.iter().any(|r| !r.style.stroke.is_none()) {
+                    return false;
+                }
+                symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()));
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if !n.extras().symbol_overrides.is_empty() {
+                    return false;
+                }
+                symbols.push(symbol);
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => live = true,
+            NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => {}
+            _ => return false,
+        }
+        for name in symbols {
+            if seen.insert((name, live)) {
+                stack.extend(doc.symbols.iter().find(|s| s.name == name).map(|s| (&*s.art, live)));
+            }
+        }
+        // The current form keeps a hidden object hidden, and the reader passes over it.
+        stack.extend(n.children().into_iter().flatten().filter(|c| legacy || c.visible).map(|c| (&**c, live)));
+    }
+    true
 }
 
 /// `n` with the outlines of the type in it that has a stroke, of the object or of characters, in place of
@@ -1663,7 +1806,7 @@ mod tests {
 
     /// The records of a graph of a document without graph designs.
     fn records(n: &Node, to_art: Affine) -> Option<Records> {
-        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), false)
+        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), None)
     }
 
     /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
@@ -1687,7 +1830,7 @@ mod tests {
             if let Some(g) = n.extras_mut().graph.as_deref_mut() {
                 g.series_paints = paint.cloned().into_iter().collect();
             }
-            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), false).unwrap_or_else(|| panic!("{case}: records"));
+            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
             assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
         }
     }

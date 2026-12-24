@@ -573,6 +573,12 @@ impl<'a> Writer<'a> {
         self.wrapped_typed && self.left_out > 0
     }
 
+    /// Was a graph's design defined, and art left out at the object limit ([`Self::take_objects`])?
+    /// Without the definitions there may be room for that art.
+    pub(super) fn designs_cut_art(&self) -> bool {
+        !self.design_definitions.is_empty() && self.left_out > 0
+    }
+
     /// Whether `count` more objects may be written: the objects written so far, counted as the
     /// reader counts them ([`object_count`]), stay within [`Self::max_objects`]. Past it the art is
     /// left out, with a warning.
@@ -1103,7 +1109,11 @@ impl<'a> Writer<'a> {
         if !placed || has_style(n, &self.styled) {
             return None;
         }
-        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, true)?;
+        let mut kept = HashSet::new();
+        if n.extras().graph.as_ref().is_some_and(|g| g.label_styles.axis_rows.is_some()) {
+            self.kept_instances(n, &mut kept);
+        }
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&kept))?;
         records.paint_axes(|p| {
             let body = std::mem::take(&mut self.body);
             self.color(p, true);
@@ -1114,6 +1124,27 @@ impl<'a> Writer<'a> {
             return None;
         };
         Some(LiveGraph { records, definitions, objects })
+    }
+
+    /// Add to `kept` the symbol instances in the groups of graph `n`, outside series' groups, that are
+    /// written as instances ([`Self::live_instance`]), whose symbols are defined for them here. One with
+    /// changes of its own to its symbol's art is left out.
+    fn kept_instances(&mut self, n: &Node, kept: &mut HashSet<NodeId>) {
+        let NodeKind::Group { children, clip } = &n.kind else { return };
+        // Members cut to a clipping object of another kind are written as their art ([`Self::clip_group`]).
+        if *clip && children.first().is_none_or(|c| clip_path(c).is_none()) {
+            return;
+        }
+        for c in children.iter().filter(|c| c.extras().series_index.is_none()) {
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, xf } if c.extras().symbol_overrides.is_empty() => {
+                    if self.live_instance(c, symbol, *xf) {
+                        kept.insert(c.id);
+                    }
+                }
+                _ => self.kept_instances(c, kept),
+            }
+        }
     }
 
     /// The definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none yet,

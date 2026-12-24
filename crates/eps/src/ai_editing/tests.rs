@@ -18828,6 +18828,102 @@ fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_read
     }
 }
 
+/// An inline graphic in a graph's type is written as its art, and one with a level line would read as an
+/// axis line in another stroke: a graph that keeps a stroke for its axis lines is then written as its
+/// art, as it is beside an instance of that symbol that is written as its art, and beside a path with a
+/// level line among its parts. The same type without the graphic keeps it live, and so do an instance that
+/// stays one and a symbol of filled art or a curve, which can't read as an axis line.
+#[test]
+fn a_graph_with_painted_axis_lines_is_written_as_its_art_beside_art_that_adds_a_line() {
+    use crate::ai_graph::sample;
+    let stroke = || Appearance::basic(Paint::None, solid(Color::BLACK), 1.0);
+    let bar = || shapes::line(craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(10.0, 0.0));
+    let square = || shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let ring = || shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let ring_and_bar = || {
+        let mut p = ring();
+        p.subpaths.extend(bar().subpaths);
+        p
+    };
+    for (what, path, ap, live) in [
+        ("type alone", bar(), stroke(), true),
+        ("an inline graphic of a line", bar(), stroke(), false),
+        ("an inline graphic of a ring and a line", ring_and_bar(), stroke(), false),
+        ("an inline graphic of a ring", ring(), stroke(), true),
+        ("an inline graphic of a filled square", square(), Appearance::basic(solid(LEAF), Paint::None, 0.0), true),
+        ("an inline graphic of a filled square with a stroke", square(), Appearance::basic(solid(LEAF), solid(Color::BLACK), 1.0), true),
+        ("a symbol instance of a line", bar(), stroke(), true),
+        ("a symbol instance with a knockout shape", bar(), stroke(), false),
+        ("a path of a ring and a line", ring_and_bar(), stroke(), false),
+        ("a path of a ring", ring(), stroke(), true),
+        ("a path of a square with a gradient", square(), Appearance::basic(gradient_paint(sunset(), None, None), solid(LEAF), 1.0), true),
+    ] {
+        let mut doc = sample_graph("painted axis lines");
+        let mut art = Node::path(doc.alloc_id(), path, ap);
+        doc.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(art.clone()) });
+        let mut n = label(&mut doc, 150.0, 200.0, "A");
+        if what.contains("inline graphic") {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("{what}: type") };
+            let style = t.runs[0].style.clone();
+            t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Line"), style));
+        } else if what.contains("symbol instance") {
+            n.kind = NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::translate((150.0, 200.0)) };
+            n.knockout_shape = what.contains("knockout");
+        } else if what.contains("a path") {
+            art.transform(Affine::translate((150.0, 200.0)), false);
+            art.id = n.id;
+            n = art;
+        }
+        let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+        doc.insert(Some(axes), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("%_Gs"), live, "{what}");
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), usize::from(live), "{what}");
+    }
+}
+
+/// Where the definitions of a graph's designs leave no room for the art after the graph, an opacity mask
+/// among it, the graph is written as its art and the art after it whole: art is left out only when the
+/// limit leaves art out of the same drawing without a graph.
+#[test]
+fn art_after_a_graph_is_not_left_out_for_the_definitions_of_its_designs() {
+    let mut doc = sample_graph("vertically scaled columns");
+    let layer = doc.layers[0].id;
+    let mask =
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(320.0, 10.0, 340.0, 60.0)), Appearance::basic(solid(Color::WHITE), Paint::None, 0.0));
+    let mask = OpacityMask::new(mask, true);
+    for i in 0..4 {
+        let x = 320.0 + 10.0 * f64::from(i);
+        let mut after = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(x, 10.0, x + 8.0, 60.0)),
+            Appearance::basic(solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        if i == 3 {
+            after.extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+        doc.insert(Some(layer), usize::MAX, after).unwrap();
+    }
+    let mut drawing = doc.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut drawing.layers[0]).children_mut().unwrap()[0]).extras_mut().graph = None;
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let (all, art) = (read(&doc), read(&drawing));
+    let cut = |doc: &Document, max: usize| {
+        let out = export_within(doc, &opts(), max).unwrap();
+        let warned = |w: &str| out.warnings.iter().any(|o| o == w);
+        (warned(writer::OBJECT_LIMIT), warned(writer::GRAPHS))
+    };
+    let mut whole_art = 0;
+    for max in art - 2..all {
+        let (out, graphs) = cut(&doc, max);
+        assert_eq!(out, cut(&drawing, max).0, "{max}: the art is {art}, with the definitions {all}");
+        whole_art += usize::from(!out && graphs);
+    }
+    assert!(whole_art > 0, "some limits have room for the art alone: {art} to {all}");
+    assert_eq!(cut(&doc, all + 8), (false, false), "room for both");
+}
+
 /// A graph with art left out for the object limit is written as the art there is room for, without
 /// records or tags, with the warning; with room for all of it, it is written with its records.
 #[test]

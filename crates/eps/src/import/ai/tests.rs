@@ -16318,6 +16318,29 @@ fn a_design_of_the_most_objects_opens_live_and_one_more_does_not() {
     }
 }
 
+/// A file that has room for its art but not for the design its graph uses beside it opens with all of its
+/// art, the graph plain: the design takes no room from the squares after the graph.
+#[test]
+fn a_graph_design_takes_no_room_from_the_art_after_the_graph() {
+    let after = format!("{}f\n", rect_path(10.0, 10.0, 20.0, 20.0)).repeat(3);
+    let graph = designed_columns("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n");
+    let data = pattern_stream7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &(graph + &after)));
+    let whole = objects_read(data.as_bytes()).unwrap();
+    // What opens when `room` objects may still be read: whether the graph is live, and the objects.
+    let open = |room: usize| {
+        let s = super::read::read_after(data.as_bytes(), MAX_EDITING_OBJECTS - room)?;
+        let live = live_graphs(&s.doc).0.len() == 1;
+        assert_eq!((s.warnings.iter().any(|w| w == GRAPH_PLAIN), s.doc.graph_designs.is_empty()), (!live, !live), "{room}: {:?}", s.warnings);
+        Ok::<_, String>((live, art(&s.doc).len()))
+    };
+    assert_eq!(open(whole), Ok((true, 4)));
+    let design = read(data.as_bytes()).unwrap().doc.graph_designs[0].art.count_with_masks();
+    for less in 1..=design {
+        assert_eq!(open(whole - less), Ok((false, 4)), "{less} objects less, of a design of {design}");
+    }
+    assert!(open(whole - design - 1).is_err(), "no room for the art");
+}
+
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.
 fn mask_stream7(body: &str) -> String {
     format!(

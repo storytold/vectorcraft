@@ -475,12 +475,17 @@ private editing data. VectorCraft:
   name longer than 31 bytes, leaves its graph written as art, and so does any design in the current format on a large
   canvas or beside a pattern of the same name. The reader reads 4,096 pattern definitions (VectorCraft's own limit), so
   a graph whose designs and the document's patterns, used or not, come to more is written as art too. (A legacy `.ai`
-  defines no patterns, so only the designs count there.) A design may have 2,000 objects and a file 4,000,000, with
+  doesn't define the document's own patterns, so only the designs count there.) A design may have 2,000 objects and a file 4,000,000, with
   the objects of the definitions among them (VectorCraft's own limits). In the current format a graph whose designs would take the file past
-  that is written as its art; in a legacy `.ai` every graph with a design is then. In the current format a graph that keeps
+  that is written as its art. When the definitions leave no room for art after a graph, and in a legacy `.ai` whenever they
+  take the file past the limit, every graph with a design is. A file that has room for its art but not for the designs beside
+  it opens with all of its art, and every graph with a design plain. In the current format a graph that keeps
   a stroke for axis lines drawn in a see-through group is written as its art too. So is, in either form, a graph that
   keeps such a stroke beside stroked type whose outlines are only level and upright lines, such as an E, in another
-  stroke: they would read as axis lines. A legend swatch the graph
+  stroke, since they would read as axis lines, or beside other art outside its series that could add such lines: a path with
+  several strokes or with a level or upright line among its parts, type whose frame or path has a stroke, in a legacy `.ai` a pattern, and an
+  inline graphic, a live object or a symbol instance written as its art with an unfilled path of only straight lines, a stroke in a blend,
+  envelope or repeat or on anything but a single path, an effect, or an instance's own changes to its symbol. A legend swatch the graph
   tools draw has the stroke of its series' marks, so a drawn stacked column, line, area, scatter or pie graph is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)
   open as pattern swatches, with a fill's offset, scale, rotation, reflection and shear applied before its

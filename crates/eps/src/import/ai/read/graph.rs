@@ -1141,6 +1141,7 @@ impl<'a> Reader<'a> {
     /// its opacity masks included ([`Self::design_from`]): made once, whether or not the graphs that name
     /// it stay live, since each making counts towards the file's objects. `None` when it makes none.
     fn built_design(&mut self, name: &str) -> Option<(Arc<Node>, usize)> {
+        (!self.designs_plain).then_some(())?;
         if let Some(built) = self.built_designs.get(name) {
             return built.clone();
         }
@@ -1177,12 +1178,14 @@ impl<'a> Reader<'a> {
         let design = whole(members.clone(), id);
         if framed_by(&design, tile) {
             self.nodes += whole_art;
+            self.design_objects += whole_art;
             return Some(design);
         }
         // The rectangle is one more, in a group with the art.
         let with_tile = objects.saturating_add(2);
         self.design_room(with_tile)?;
         self.nodes += with_tile;
+        self.design_objects += with_tile;
         members.insert(0, Arc::new(Node::path(self.doc.alloc_id(), craft_geom::shapes::rectangle(tile), Appearance::default())));
         Some(whole(members, id)).filter(|design| framed_by(design, tile))
     }
