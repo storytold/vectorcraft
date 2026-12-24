@@ -2849,8 +2849,9 @@ Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
 its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included.
-`artboard.fitToArt` measures only the objects whose bounds overlap the artboard, each of them whole: an object entirely
-beside the artboard makes the page of such an export larger, and not the fitted artboard. It measures their strokes and
+`artboard.fitToArt` measures only the objects whose bounds overlap the artboard, each of them whole and a group as one object: an
+object entirely beside the artboard, in no group that overlaps it, makes the page of such an export larger, and not the
+fitted artboard. It measures their strokes and
 effects as the export does, but not the fills, strokes and effects of a layer itself, unless the layer clips or has a
 Pathfinder effect. It measures brushed strokes as HP-GL, DXF and DWG do (below), and also leaves room for the brush art
 in a group that has a fill, a stroke or an effect of its own.
@@ -2867,7 +2868,7 @@ such objects are then left out of the placed art.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin.
 With `useArtboards: true` each drawing leaves out the objects whose bounds, with the type and brush art that paint past
-them, do not overlap its artboard; a single drawing keeps every object. All three measure the art or selection with its
+them, do not overlap its artboard; a single drawing leaves out no object for where it is. All three measure the art or selection with its
 strokes and effects, and a brushed stroke by the stroke's width. In a blend, envelope or repeat, and on the path of
 type, they also leave room for the brush art, so the page or crop can be larger than the strokes there.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
@@ -19521,9 +19522,9 @@ fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its str
 `text-shadow`) and blur (`filter`). Layers and plain groups stand for what they hold. Properties SVG export writes too
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
-written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. For rasterized art the rule's
-position and size are those of the picture, effects and brush art included; `left` and `top` start at the artboard that
-holds the center of the object's art, measured without brush art.
+written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule with such a picture is
+positioned (`position: true`) and sized (`dimensions`) by the picture, effects and brush art included; its `left` and
+`top` start at the artboard that holds the center of the object's art, effects included, measured without brush art.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). A left-out
