@@ -10988,8 +10988,8 @@ library. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 1 pt stroke) under one object
-effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
+an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
 `sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
@@ -12332,6 +12332,9 @@ Whenever the result includes `warning`, `warningDetails` lists the same warnings
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
+Expanding a geometry effect on or around a Distort Appearance envelope also checks the visible strokes the envelope
+outlines. A stroke that is too complex to outline stays a stroke when it, or the object it is on, is at 0% opacity, or
+when that object is hidden. Hidden fills and strokes of a visible path in the envelope are left out of the result.
 When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
 that the envelope draws. The check skips an envelope or a container holding one when its own opacity is 0%
 and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates
@@ -15231,7 +15234,10 @@ paints. Type, images, live objects and symbol instances are measured by their re
 also measured by its reshaped art when its symbol's art has geometry effects. A group or layer with geometry or
 Pathfinder effects, or with a fill or stroke of its own that has geometry effects or paints members with geometry
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
-measured by its evaluated art, with those objects measured after their effects. A 100 pt square without a stroke,
+measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
+the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
+in the contents of an envelope are not drawn or measured, except a blend's 3D effect when the envelope has Distort
+Appearance on. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their

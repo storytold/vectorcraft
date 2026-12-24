@@ -13,6 +13,7 @@ use vectorcraft_doc::live::{self, Hooks, Outliner};
 use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
+use crate::bake::bake_appearance_for_effects;
 use crate::{bake_appearance, bake_type_appearance, outline_text, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
@@ -103,6 +104,45 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         return f(hooks);
     }
     f(Hooks { outline_clip: Some(&crate::reshape::clipping_glyph_region), ..hooks.in_clipping_path(true) })
+}
+
+/// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
+/// that art: strokes, geometry effects and pattern tiles, as [`with_hooks`] gives them, except that
+/// a stroke with a gradient along or across it stays a stroke ([`bake_appearance_for_effects`]).
+/// What a clipping path paints is taken out of it first, so its region keeps its shape. `doc` gives
+/// the patterns and the swatches that live-effect plug-ins name (without one, pattern fills stay as
+/// they are).
+///
+/// Nothing is baked once `reserve` refuses, nor for art whose shapes something else takes
+/// ([`crate::reshape::PathShapes`]). When the caller requires complete outlines
+/// ([`crate::try_live_outlines`]), a stroke too complex to outline in art that does not draw stays a
+/// stroke and is not reported ([`crate::HiddenArt`]). While strokes are marked for the effects of a
+/// symbol instance's fill and stroke, pattern fills stay as they are, so that each takes those
+/// effects as one fill.
+pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn Fn(usize) -> bool>, f: impl FnOnce(Hooks) -> R) -> R {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
+    let open = || !crate::reshape::PathShapes::on() && reserve.is_none_or(|reserve| reserve(0));
+    let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
+    let appearance = |n: &Node| bake(&|| bake_appearance_for_effects(doc, n));
+    let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n));
+    let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
+    let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
+    let tiles = |name: &str, xf: Affine, region: Rect| {
+        if !open() {
+            return None;
+        }
+        doc?.pattern(name)?.instances_in_for_warp(xf, region)
+    };
+    f(Hooks {
+        appearance: Some(&appearance),
+        type_appearance: Some(&type_appearance),
+        clip_appearance: Some(&clip_appearance),
+        separate_clip_paint: Some(&separate_clip_paint),
+        pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
+        enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
+        ..Default::default()
+    })
 }
 
 fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {

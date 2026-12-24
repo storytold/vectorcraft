@@ -29,6 +29,15 @@ impl<'a> DepthOutliner<'a> {
 /// `region` (see [`crate::PatternDef::instances_in`]); `None` without such a swatch.
 pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 
+/// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
+pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
+
+/// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
+pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
+
+/// A value held while art that does not draw is evaluated (see [`Hooks::enter_hidden`]).
+pub type EnterHiddenHook<'a> = &'a dyn Fn() -> Box<dyn std::any::Any>;
+
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
@@ -91,6 +100,23 @@ pub struct Hooks<'a> {
     /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
     /// envelope clips adds nothing to the region, so it is given as elsewhere.
     pub frame_placed: bool,
+    /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
+    /// it draws with effects of its own (`None` when it has none). It is not asked for the object
+    /// that call is given, whose effects stay with the caller, nor in a clipping path, nor for the
+    /// live objects in the contents of an envelope, which the envelope evaluates as it bends them. It
+    /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
+    /// that hook).
+    pub live_member: Option<LiveMemberHook<'a>>,
+    /// Asked about each object that is or holds a live object inside the art that
+    /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
+    /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
+    /// are evaluated.
+    pub enter_member: Option<EnterMemberHook<'a>>,
+    /// Asked when evaluation reaches art that does not draw: an object that draws nothing
+    /// ([`Node::draws_nothing`]) outside a clipping path and a compound path, or an opacity mask
+    /// that is disabled or masks such an object. What it
+    /// returns is dropped once that art is evaluated.
+    pub enter_hidden: Option<EnterHiddenHook<'a>>,
 }
 
 impl Hooks<'_> {
@@ -136,6 +162,17 @@ impl Hooks<'_> {
     /// of a template layer in a clipping path does not draw, but it adds to the region.
     pub(super) fn skips(&self, n: &Node) -> bool {
         self.visible_appearance_only && (!n.visible || (n.is_template() && !self.clipping))
+    }
+
+    /// What [`Self::enter_hidden`] returns for `n` when it does not draw. A hidden clipping path
+    /// still shapes the art it clips.
+    fn enter_if_hidden(&self, n: &Node) -> Option<Box<dyn std::any::Any>> {
+        (!self.clipping && n.draws_nothing()).then_some(self.enter_hidden).flatten().map(|enter| enter())
+    }
+
+    /// The hooks for the members of `n`. A hidden contour of a compound path still shapes it.
+    fn members_of(self, n: &Node) -> Self {
+        if matches!(n.kind, NodeKind::Compound { .. }) { Self { enter_hidden: None, ..self } } else { self }
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
@@ -294,6 +331,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
+    let _hidden = w.hooks.enter_if_hidden(n);
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
     // The art in a hidden clipping path that cannot clip stays unevaluated, as in a visible one.
     let hidden;
@@ -427,6 +465,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
         // not show, without generating more of it.
         let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
+        let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
         let visible = m.art.visible;
         let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
         m.art = Arc::new(Node { visible, ..map_node(&art, &Warper { hidden, hooks, scope: w.scope.mask_art(), ..*w })? });
@@ -456,7 +495,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
                     w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let hooks = w.hooks.member(index == 0 && clips);
+                let hooks = w.hooks.members_of(n).member(index == 0 && clips);
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
         }
@@ -1082,7 +1121,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`expand_deep`] with [`Hooks`]. The objects live art makes here count against one
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
-/// expands to nothing.
+/// expands to nothing. The effects of the live objects are left out, except those inside `n` that
+/// [`Hooks::live_member`] gives as the art they draw with them.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -1096,6 +1136,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
+    let _hidden = hooks.enter_if_hidden(n);
     let _generating = Generating::enter();
     if keep_mounted
         && let NodeKind::PlacedDocument(p) = &n.kind
@@ -1129,8 +1170,13 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                let hooks = hooks.member(index == 0 && clips);
-                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
+                let hooks = hooks.members_of(n).member(index == 0 && clips);
+                let _hidden = hooks.enter_if_hidden(c);
+                let art = live_member_art(c, hooks).unwrap_or_else(|| {
+                    let _entered = hooks.enter_member.and_then(|enter| enter(c));
+                    expand_deep_drawing(c, hooks, keep_mounted)
+                });
+                *c = Arc::new(art);
             }
         }
     }
@@ -1159,6 +1205,23 @@ pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
         art.extras_mut().shape_mode = mode;
     }
     art
+}
+
+/// The art [`Hooks::live_member`] gives for `n`, a member of the art being evaluated. The objects
+/// that evaluating `n` inside the hook does not charge, such as the copies its effects make, count
+/// against [`MAX_GENERATED`] here. Past it, the art is empty.
+fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
+    if hooks.clipping || !n.visible || !is_live(n) {
+        return None;
+    }
+    let hook = hooks.live_member?;
+    let left = GENERATED_LEFT.get().unwrap_or(0);
+    let art = hook(n, hooks.outline_at_depth.map_or(0, |o| o.level))?;
+    let charged = left.saturating_sub(GENERATED_LEFT.get().unwrap_or(0));
+    if !Generating::charge(art.count().saturating_sub(charged)) {
+        return Some(Node::new(n.id, NodeKind::Group { children: vec![], clip: false }));
+    }
+    Some(art)
 }
 
 /// Hidden contours and clipping paths still supply geometry to their containers.
@@ -1581,6 +1644,113 @@ mod tests {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);
         let mesh = GradientMesh::from_grid(&[0.0, 0.5, 1.0], &[0.0, 1.0], &|u, v| Point::new(10.0 * u, 10.0 * v), &color);
         Node::new(NodeId(1), NodeKind::Mesh(mesh))
+    }
+
+    /// The live member hook gets the visible live objects below the evaluated object: not that
+    /// object, a hidden one or a clipping path. Each comes with its level below that object.
+    #[test]
+    fn the_live_member_hook_gets_the_visible_live_objects_below_the_root() {
+        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
+        let mut hidden = mesh_fixture();
+        (hidden.id, hidden.visible) = (NodeId(7), false);
+        let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![mesh(5), mesh(6)], clip: true });
+        let root = Node::group(NodeId(2), vec![mesh(3), Arc::new(clipped), Arc::new(hidden)]);
+        let asked = std::cell::RefCell::new(vec![]);
+        let own = |n: &Node, level: usize| {
+            asked.borrow_mut().push((n.id, level));
+            (n.id == NodeId(6)).then(|| Node::group(NodeId(60), vec![]))
+        };
+        let outline = |_: &Node, _: usize, _: bool| None;
+        let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&outline)), live_member: Some(&own), ..Default::default() };
+        let art = expand_deep_hooks(&root, hooks);
+        assert_eq!(asked.take(), [(NodeId(3), 1), (NodeId(6), 2)]);
+        let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
+        assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
+        assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
+        assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
+    }
+
+    /// What the hidden hook returns is held while Distort Appearance bakes a hidden object, the
+    /// visible ones in it, a disabled opacity mask and the mask of a clear clipping path, and not
+    /// while it bakes the rest.
+    #[test]
+    fn the_hidden_hook_holds_its_value_while_art_that_does_not_draw_is_baked() {
+        use std::{cell::Cell, rc::Rc};
+        struct Entered(Rc<Cell<bool>>, bool);
+        impl Drop for Entered {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let square =
+            |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let envelope = |id, content: Vec<Node>| {
+            Node::new(
+                NodeId(id),
+                NodeKind::Envelope {
+                    content: content.into_iter().map(Arc::new).collect(),
+                    kind: Box::new(crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                    fidelity: 0.0,
+                    editing: false,
+                },
+            )
+        };
+        let hide = |n: Node| Node { visible: false, ..n };
+        let mask = |id, disabled| Some(Box::new(crate::OpacityMask { disabled, ..crate::OpacityMask::new(square(id), true) }));
+        let (mut masked, mut clip) = (square(2), Node { opacity: 0.0, ..square(5) });
+        masked.extras_mut().mask = mask(13, true);
+        clip.extras_mut().mask = mask(6, false);
+        let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square(7))], clip: true });
+        let shown = envelope(1, vec![masked, hide(Node::group(NodeId(8), vec![Arc::new(square(3))])), clipped]);
+        let clear = Node { opacity: 0.0, ..square(14) };
+        // A hidden contour still shapes its compound path.
+        let compound = Node::new(NodeId(15), NodeKind::Compound { children: vec![Arc::new(hide(square(16)))], rule: craft_geom::FillRule::NonZero });
+        let shown_too = envelope(17, vec![clear, compound]);
+        let hidden_group = hide(Node::group(NodeId(9), vec![Arc::new(envelope(10, vec![square(11)]))]));
+        let root = Node::group(NodeId(12), vec![Arc::new(shown), Arc::new(shown_too), Arc::new(hidden_group)]);
+        let hidden = Rc::new(Cell::new(false));
+        let baked = std::cell::RefCell::new(vec![]);
+        let appearance = |n: &Node| {
+            baked.borrow_mut().push((n.id.0, hidden.get()));
+            None
+        };
+        let enter = || -> Box<dyn std::any::Any> { Box::new(Entered(Rc::clone(&hidden), hidden.replace(true))) };
+        expand_deep_hooks(&root, Hooks { appearance: Some(&appearance), enter_hidden: Some(&enter), ..Default::default() });
+        let first = [(2, false), (13, true), (8, true), (3, true), (4, false), (6, true), (7, false)];
+        let then = [(14, true), (15, false), (16, false), (11, true)];
+        assert_eq!(baked.take(), [&first[..], &then[..]].concat());
+        assert!(!hidden.get());
+    }
+
+    /// What the enter hook returns for an object is held while the live objects in it are asked
+    /// about, and dropped after them.
+    #[test]
+    fn the_enter_hook_holds_its_value_while_an_objects_members_are_evaluated() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Entered(Rc<RefCell<Vec<NodeId>>>);
+        impl Drop for Entered {
+            fn drop(&mut self) {
+                self.0.borrow_mut().pop();
+            }
+        }
+        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
+        let inner = Node::group(NodeId(4), vec![mesh(5)]);
+        let root = Node::group(NodeId(2), vec![Arc::new(Node::group(NodeId(3), vec![Arc::new(inner)])), mesh(6)]);
+        let around = Rc::new(RefCell::new(vec![]));
+        let asked = RefCell::new(vec![]);
+        let own = |n: &Node, _: usize| {
+            asked.borrow_mut().push((n.id, around.borrow().clone()));
+            None
+        };
+        let enter = |n: &Node| -> Option<Box<dyn std::any::Any>> {
+            around.borrow_mut().push(n.id);
+            Some(Box::new(Entered(Rc::clone(&around))))
+        };
+        expand_deep_hooks(&root, Hooks { live_member: Some(&own), enter_member: Some(&enter), ..Default::default() });
+        assert_eq!(asked.take(), [(NodeId(5), vec![NodeId(3), NodeId(4)]), (NodeId(6), vec![])]);
+        assert!(around.take().is_empty());
     }
 
     #[test]

@@ -1876,7 +1876,7 @@ pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect) -> Rect {
         effects::raster_effects_of(fx, n.id.0).iter().rev().fold(shown, |shown, fx| {
             shown.union(match fx {
                 effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
-                fx => shown.inflate(fx.outset(bounds), fx.outset(bounds)),
+                fx => shown.inflate(fx.carries(bounds), fx.carries(bounds)),
             })
         })
     };
