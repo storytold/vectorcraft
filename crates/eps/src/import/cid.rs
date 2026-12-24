@@ -425,14 +425,15 @@ impl Interp<'_> {
         let cmap = self.pop()?;
         let name = self.pop()?;
         let key = self.key_of(&name)?.ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        let names = fonts.items().ok_or(PsError::Ps("typecheck", "composefont".into()))?;
+        // Found first: an unknown CMap makes no font to count.
+        let cmap = self.find_cmap(&cmap)?;
         // The new font keeps it as its name.
         self.keep_key(&name, &key)?;
-        let names = fonts.items().ok_or(PsError::Ps("typecheck", "composefont".into()))?;
         // Each name makes or finds a font, which the new font keeps with a code for it.
         self.spend(names.len() as u64)?;
         self.alloc(names.len().saturating_mul(2 * std::mem::size_of::<Obj>()))?;
         let names = names.to_vec();
-        let cmap = self.find_cmap(&cmap)?;
         let mut deps = Vec::with_capacity(names.len());
         for n in &names {
             deps.push(Obj::Dict(self.find_cid_font(n)?));
@@ -482,8 +483,8 @@ impl Interp<'_> {
         if n > MAX_GLYPH_DATA {
             return Err(PsError::Limit("a font's data is too large"));
         }
+        // Reading the data counts its bytes as operations.
         self.alloc(n)?;
-        self.spend((n / 256) as u64)?;
         let hex = match &kind {
             Obj::Str(_) => kind.is("Hex"),
             _ => false,

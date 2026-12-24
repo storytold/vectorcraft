@@ -418,6 +418,24 @@ fn composite_fonts_count_their_dictionaries() {
     }
 }
 
+/// `composefont` over a CMap that doesn't exist makes no font, so it takes none of the memory budget.
+#[test]
+fn a_composite_font_that_is_not_made_counts_no_memory() {
+    let mut it = after(b"65536 string /Missing [/A /B]");
+    let left = memory_left(&mut it);
+    assert!(matches!(it.op(Op::ComposeFont), Err(PsError::Ps("undefinedresource", _))));
+    assert_eq!(left - memory_left(&mut it), 0);
+    it.release();
+}
+
+/// `StartData` counts the bytes of a font's data once, where they are read.
+#[test]
+fn a_fonts_binary_data_is_counted_once() {
+    let once = 65536 / 256;
+    let spent = cost(&format!("4 dict begin (Binary) 65536 quit {}", "a".repeat(65536)), Op::StartData);
+    assert!((once..once + once / 2).contains(&spent), "{spent} operations");
+}
+
 /// The charge is for long strings: comparing short ones, or using them as keys, costs what a
 /// number does.
 #[test]
@@ -463,6 +481,20 @@ fn a_glyph_name_too_long_for_a_name_is_notdef() {
                  /T3 findfont 50 scalefont setfont {show} got length {given} eq"
             ));
         }
+    }
+}
+
+/// `glyphshow` finds the code of a name among the strings of an `Encoding` too, also one with a byte
+/// that isn't UTF-8, which a name holds as U+FFFD.
+#[test]
+fn glyphshow_finds_a_string_in_the_encoding() {
+    for name in ["(A)", "(\\377)"] {
+        super::tests::check(&format!(
+            "8 dict begin /FontName /T3 def /FontType 3 def /FontMatrix [0.001 0 0 0.001 0 0] def /FontBBox [0 0 1000 1000] def\n\
+             /Encoding 256 array def 0 1 255 {{ Encoding exch /.notdef put }} for Encoding 1 {name} put\n\
+             /BuildChar {{ userdict /got 3 -1 roll put pop 600 0 setcharwidth }} def FontName currentdict end definefont pop\n\
+             /got -1 def /T3 findfont 50 scalefont setfont 0 0 moveto {name} cvn glyphshow got 1 eq"
+        ));
     }
 }
 
