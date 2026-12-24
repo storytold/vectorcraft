@@ -1,9 +1,13 @@
-use super::paint::{polygon, shading_extent};
+use super::paint::{Ends, Part, part_of, polygon, shading_extent};
 use super::state::{ccw_turn, turn};
 use super::{
-    Affine, Appearance, AppearanceItem, BezPath, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, MAX_GSAVE, MAX_NEST, MAX_PATH, Node, NodeId, Obj,
-    Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE, MAX_NEST,
+    MAX_PATH, Node, NodeId, Obj, Op, OpacityMask, Paint, PathData, PathEl, Point, PsError, Rect, Res, Shape, StrokeLayer, Vec2, deep_clips, ps_err,
 };
+
+/// Work a point of the area a shading paints costs against the operation budget, to find it or to
+/// keep a clip of it.
+const POINT_OPS: u64 = 16;
 
 impl Interp<'_> {
     /// User space → document space.
@@ -209,17 +213,59 @@ impl Interp<'_> {
         if self.g.paint.is_none() {
             return Ok(());
         }
+        let Some(clips) = self.painted_clips(bp.bounding_box())? else { return Ok(()) };
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
-        self.out.fill(bp, rule, paint, overprint, &self.g.clips);
+        self.out.fill(bp, rule, paint, overprint, &clips);
         Ok(())
+    }
+
+    /// The clips for art within `area` painted in the current color: those in force and, when that
+    /// is a gradient that stops at an end inside `area`, one more around what it paints. `None` when
+    /// it paints none of `area`. Art painted with it in a row shares the clip.
+    pub(in super::super) fn painted_clips(&mut self, area: Rect) -> Res<Option<Vec<Arc<Clip>>>> {
+        let mut clips = self.g.clips.clone();
+        let Some((sh, m)) = self.g.shading.clone() else { return Ok(Some(clips)) };
+        if !area.is_finite() {
+            return Ok(Some(clips));
+        }
+        let mut ends = match self.out.ends.take() {
+            Some(e) if e.sh.same(&sh) && e.m == m && e.within.contains_rect(area) => e,
+            _ => {
+                self.spend_shading(&sh)?;
+                // Past the page, for the stroke of a path filled with it to share the clip.
+                let page = self.out.frame;
+                let past = page.width().max(page.height()).max(2.0) / 2.0;
+                let within = area.union(page).inflate(past, past);
+                let paints = shading_extent(&sh, m, within);
+                // Each side of it was cut from all the sides before.
+                self.spend(paints.as_ref().map_or(0, |pts| POINT_OPS * pts.len() as u64))?;
+                Ends { sh, m, within, paints, clip: None }
+            }
+        };
+        let part = ends.paints.as_ref().map_or(Part::Whole, |pts| part_of(area, pts));
+        if let (Part::Some, Some(pts)) = (part, &ends.paints) {
+            // A clip made or a group begun since the shared clip was made goes around the art before it.
+            let around = [clips.last(), self.out.groups.last()].map(|c| c.map_or(0, |c| c.id));
+            if ends.clip.as_ref().is_none_or(|(_, made)| *made != around) {
+                self.spend(POINT_OPS * pts.len() as u64)?;
+                ends.clip = self.out.clip(polygon(pts), FillRule::NonZero).map(|c| (c, around));
+            }
+            if clips.len() >= MAX_NEST {
+                self.out.warn(&deep_clips());
+            } else if let Some((clip, _)) = &ends.clip {
+                clips.push(clip.clone());
+            }
+        }
+        self.out.ends = Some(ends);
+        Ok((part != Part::Nothing).then_some(clips))
     }
 
     /// Fill `area` with `paint`, a pattern paint (the mesh of a mesh pattern in its place), seen
     /// through `mask`: an image mask painted with a pattern.
     pub(in super::super) fn fill_area(&mut self, paint: Paint, area: BezPath, mask: Option<OpacityMask>) -> Res {
-        let clips = self.g.clips.clone();
         if let Some((sh, m)) = self.g.mesh.clone() {
             let Some(node) = self.mesh_art(&sh, m)? else { return Ok(()) };
+            let clips = self.g.clips.clone();
             // The opacity mask hides what lies past the image.
             if mask.is_none() {
                 self.clip_with(area, FillRule::NonZero);
@@ -228,17 +274,9 @@ impl Interp<'_> {
             self.out.push(node.with_mask(mask.map(Box::new)), &inside);
             return Ok(());
         }
-        // Not extended, a gradient paints only between its ends.
-        let extent = self.g.shading.as_ref().and_then(|(sh, m)| shading_extent(sh, *m, area.bounding_box()));
-        if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
-            return Ok(());
-        }
-        if let Some(pts) = extent {
-            self.clip_with(polygon(&pts), FillRule::NonZero);
-        }
+        let Some(inside) = self.painted_clips(area.bounding_box())? else { return Ok(()) };
         let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
         let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
-        let inside = std::mem::replace(&mut self.g.clips, clips);
         self.out.push(node.with_mask(mask.map(Box::new)), &inside);
         Ok(())
     }
@@ -248,7 +286,10 @@ impl Interp<'_> {
             return Ok(());
         }
         let st = self.stroke_layer()?;
-        self.out.stroke(bp, st, &self.g.clips);
+        // As far as a miter join or the corner of a square cap reaches.
+        let reach = st.width / 2.0 * if st.join == LineJoin::Miter { st.miter_limit.max(2.0) } else { 2.0 };
+        let Some(clips) = self.painted_clips(bp.bounding_box().inflate(reach, reach))? else { return Ok(()) };
+        self.out.stroke(bp, st, &clips);
         Ok(())
     }
 

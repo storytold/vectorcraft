@@ -8,6 +8,7 @@ use std::sync::Arc;
 use vectorcraft_color::Paint;
 
 use craft_geom::{Affine, Point, Vec2};
+use vectorcraft_doc::clipnest::Clip;
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
@@ -664,18 +665,23 @@ impl Interp<'_> {
     }
 
     /// The objects drawn since `start` (one show's glyphs) as one group named `text`, when they
-    /// are several under the same clips.
+    /// are several under the same clips. A clip at the ends of the gradient some of them are painted
+    /// with goes around the group.
     fn group_glyphs(&mut self, start: usize, text: &str) {
         let here = self.out.chain(&self.g.clips);
+        let ends = self.out.ends_clip();
         let Some(drawn) = self.out.drawn.get(start..) else { return };
-        let same = drawn.iter().all(|(c, _)| c.iter().map(|c| c.id).eq(here.iter().map(|c| c.id)));
-        if drawn.len() < 2 || !same {
+        let same = |chain: &[Arc<Clip>]| chain.iter().map(|c| c.id).eq(here.iter().map(|c| c.id));
+        let cut = |chain: &[Arc<Clip>]| chain.split_last().is_some_and(|(last, rest)| ends.as_ref().is_some_and(|c| c.id == last.id) && same(rest));
+        if drawn.len() < 2 || !drawn.iter().all(|(c, _)| same(c) || cut(c)) {
             return;
         }
+        let around = ends.clone().filter(|_| drawn.iter().any(|(c, _)| cut(c)));
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
         let mut group = Node::group(NodeId(0), children);
         group.name = Some(text.chars().take(64).collect());
-        let clips = self.g.clips.clone();
+        let mut clips = self.g.clips.clone();
+        clips.extend(around);
         self.out.push(group, &clips);
     }
 
@@ -1090,7 +1096,7 @@ impl Interp<'_> {
                         if kept {
                             super::file_fonts::mark(&mut t);
                         }
-                        self.push_type(t);
+                        self.push_type(t)?;
                     }
                 }
                 pen += *d;
@@ -1145,7 +1151,7 @@ impl Interp<'_> {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                if self.push_type(t)
+                if self.push_type(t)?
                     && let Some(after) = self.out.drawn.get_mut(start..)
                 {
                     after.rotate_right(1);
@@ -1158,15 +1164,23 @@ impl Interp<'_> {
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
     /// characters are placed in the type's own space. Whether it was added.
-    fn push_type(&mut self, mut t: TextObject) -> bool {
+    fn push_type(&mut self, mut t: TextObject) -> Res<bool> {
         let to_type = t.xf.inverse();
         if to_type.is_finite() {
             for run in &mut t.runs {
                 run.style.transform_placed_paints(to_type);
             }
         }
-        let clips = self.g.clips.clone();
-        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
+        // Its glyphs can reach past the bounds of its layout.
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        let reach = t.first_style().size * a.hypot(b).max(c.hypot(d));
+        let node = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+        let clips = match node.visual_bounds() {
+            Some(area) => self.painted_clips(area.inflate(reach, reach))?,
+            None => Some(self.g.clips.clone()),
+        };
+        let Some(clips) = clips else { return Ok(false) };
+        Ok(self.out.push(node, &clips).is_some())
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).
