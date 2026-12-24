@@ -16,6 +16,8 @@ const BENT: &str = "M20 20 L80 20 L80 70";
 const CURVED: &str = "M20 20 C40 5 60 5 80 20 L80 70";
 /// Inside the area a fill of [`BENT`] and [`CURVED`] paints, away from the path itself.
 const INSIDE: Point = Point::new(70.0, 35.0);
+/// Inside the box around [`BENT`] and [`CURVED`], away from the area their fill paints.
+const OUTSIDE: Point = Point::new(30.0, 60.0);
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -121,6 +123,17 @@ fn same_open_path(got: &PathData, want: &PathData, handles: bool) -> bool {
     let want = points(&mut w.anchors.iter().map(|a| [a.p, a.h_in, a.h_out]));
     let close = |got: &[Point]| got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| ((*g - got[0]) - (*w - want[0])).hypot() < 0.2);
     !g.closed && (close(&forward) || close(&backward))
+}
+
+/// Does a filled path of `found` cover the area that a fill of `want` ([`BENT`] or [`CURVED`])
+/// covers, somewhere on the page: a path of its size, over [`INSIDE`] and not over [`OUTSIDE`]?
+fn holds_the_fill_of(found: &[(PathData, bool, bool)], want: &PathData) -> bool {
+    let w = want.bounds().unwrap();
+    found.iter().filter(|(_, fill, _)| *fill).any(|(path, ..)| {
+        let Some(g) = path.bounds() else { return false };
+        let covers = |p: Point| craft_geom::hit::fill_contains(&path.to_bezpath(), Default::default(), p + (g.origin() - w.origin()));
+        (g.width() - w.width()).abs() < 1.0 && (g.height() - w.height()).abs() < 1.0 && covers(INSIDE) && !covers(OUTSIDE)
+    })
 }
 
 fn path_of(s: &Session, id: NodeId) -> PathData {
@@ -246,7 +259,8 @@ fn vector_files_hold_an_unpainted_open_path() {
         assert!(same_open_path(path, &path_of(&s, id), true), "{p}: {path:?}");
         // The fill is there with the setting off, so the path above lost it to the setting.
         set(&mut s, false);
-        assert!(paths(&drawn(&mut s, &p)).iter().any(|(_, fill, _)| *fill), "{p}: filled with the setting off");
+        let off = paths(&drawn(&mut s, &p));
+        assert!(holds_the_fill_of(&off, &path_of(&s, id)), "{p}: filled with the setting off: {off:?}");
     }
 }
 
@@ -293,12 +307,14 @@ fn metafiles_leave_an_unpainted_open_path_out_with_a_warning() {
         };
         let held = |s: &mut Session| paths(doc(&reopened(s, &json!({"format": format}))));
         assert!(!warned(&mut s), "{format}: filled");
-        assert!(held(&mut s).iter().any(|(_, fill, _)| *fill), "{format}: filled with the setting off");
+        let off = held(&mut s);
+        assert!(holds_the_fill_of(&off, &want), "{format}: filled with the setting off: {off:?}");
         set(&mut s, true);
         assert!(warned(&mut s), "{format}");
         let found = held(&mut s);
-        let left_out = |(path, fill, stroke): &(PathData, bool, bool)| !fill && !stroke && !same_open_path(path, &want, false);
-        assert!(found.iter().all(left_out), "{format}: {found:?}");
+        let shows_it = |(path, fill, stroke): &&(PathData, bool, bool)| *fill || *stroke || same_open_path(path, &want, false);
+        let left_in: Vec<_> = found.iter().filter(shows_it).collect();
+        assert!(left_in.is_empty(), "{format}: {left_in:?}");
     }
 }
 
