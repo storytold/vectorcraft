@@ -1023,6 +1023,17 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
+/// What is left of the budget around the caller, `None` outside one: for [`restore_generation`].
+pub fn generation_left() -> Option<usize> {
+    GENERATED_LEFT.get()
+}
+
+/// Set the budget around the caller back to `left`, its [`generation_left`] before art that is made
+/// again. Every use must be followed by at most one more evaluation of that art.
+pub fn restore_generation(left: Option<usize>) {
+    GENERATED_LEFT.set(left);
+}
+
 std::thread_local! {
     static PLACEMENT_BUDGET: std::cell::Cell<Option<PlacementWork>> = const { std::cell::Cell::new(None) };
 }
