@@ -594,7 +594,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 // and the mask drawn again in another color keeps that color. Painted with a
                 // gradient or a pattern, it is that paint seen through the mask
                 // ([`Builder::fill_stencil`]). Inside an alpha soft mask, where only what it covers
-                // counts, its pixels are white; a gradient's own area counts there too.
+                // counts, its pixels are white; the area of a gradient or pattern counts there too.
                 let mut decoded: Option<Decoded> = None;
                 let mut colorize = None;
                 s.with_stencil(
@@ -605,8 +605,7 @@ impl<'a> Device<'a> for Builder<'_> {
                                 colorize = Some(self.paint(paint, false, None).0);
                                 luma.data.iter().map(|a| u8::MAX - a).collect()
                             }
-                            // A swatch keeps its colors in an alpha soft mask, which would weigh them.
-                            craft::pdf::interpret::Paint::Pattern(p) if !white || matches!(p.as_ref(), Pattern::Shading(_)) => {
+                            craft::pdf::interpret::Paint::Pattern(_) => {
                                 let gray: Vec<u8> = luma.data.iter().map(|a| u8::MAX - a).collect();
                                 let xf = transform * Affine::scale_non_uniform(luma.scale_factors.0 as f64, luma.scale_factors.1 as f64);
                                 let area = xf * craft_geom::Rect::new(0.0, 0.0, luma.width as f64, luma.height as f64).to_path(0.1);

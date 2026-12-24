@@ -197,7 +197,7 @@ struct Probe {
     /// How many times each art was read for the setting that colours it.
     settings: HashMap<u128, u32>,
     nested: u32,
-    /// Inside an alpha soft mask, where an import reads stencils as white (but for a shading that paints one).
+    /// Inside an alpha soft mask, where an import reads stencils as white, and the area of a pattern that paints one.
     white_images: bool,
     found: bool,
 }
@@ -311,11 +311,10 @@ impl<'a> Device<'a> for Probe {
     }
     fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
         if let Image::Stencil(s) = image {
-            // Read as white, only a shading's own area is read with it.
-            let shading = |paint: &Paint<'_>| matches!(paint, Paint::Pattern(p) if matches!(p.as_ref(), Pattern::Shading(_)));
+            // Read as white, one painted in a colour takes nothing from it.
             s.with_stencil(
                 |_, paint| {
-                    if !self.white_images || shading(paint) {
+                    if !self.white_images || matches!(paint, Paint::Pattern(_)) {
                         self.paint(paint, false);
                     }
                 },

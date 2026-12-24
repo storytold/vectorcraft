@@ -503,6 +503,23 @@ fn a_transfer_function_reaches_the_gradients_and_images_of_a_soft_mask() {
     }
 }
 
+/// The gray that a transfer function gives outside the art of a mask reaches as far as what is masked
+/// shows: over the whole cell of a pattern.
+#[test]
+fn the_gray_outside_a_mask_from_its_transfer_function_covers_a_pattern_cell() {
+    let g = first_extra(1);
+    let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "1 g 40 40 20 20 re f");
+    let raised = "<< /FunctionType 2 /Domain [0 1] /C0 [0.3] /C1 [1] /N 1 >>";
+    let resources = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR {raised} /G {g} 0 R >> >> >>");
+    let cell = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 300 300] /XStep 300 /YStep 300";
+    let cell = stream(&format!("{cell} /Resources << {resources} >>"), "/GS0 gs 1 0 0 rg 0 0 300 300 re f");
+    let d = open(&one_page("/Pattern cs /P0 scn 0 0 100 100 re f", &format!("/Pattern << /P0 {} 0 R >>", g + 1), &[&group, &cell]));
+    let masked = d.patterns.iter().flat_map(|p| &p.art).find_map(|n| n.extras().mask.clone()).expect("a mask in the cell");
+    let (area, lum) = mask_fills(&masked.art)[0];
+    assert_eq!(area, Rect::new(0.0, 0.0, 300.0, 300.0));
+    assert!((lum - 0.3).abs() < 0.01, "{lum}");
+}
+
 /// Past the functions an import reads in full, one that is the same at both ends looks like one
 /// value for all: that is noted.
 #[test]
@@ -2319,6 +2336,26 @@ fn an_image_mask_in_an_alpha_soft_mask_counts_where_its_gradient_paints() {
     assert!(art.iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })), "cut at its ends");
     let inner = art.iter().find_map(|n| n.extras().mask.as_deref()).expect("the image mask");
     assert_eq!(shows_through(&d, &inner.art), LEFT_HALF);
+}
+
+/// The gaps of a pattern that paints an image mask in an alpha soft mask stay gaps, and its colors
+/// don't count.
+#[test]
+fn an_image_mask_in_an_alpha_soft_mask_counts_where_its_pattern_paints() {
+    for set in ["/Pattern cs /T scn", "/CU cs 1 0 0 /U scn"] {
+        let group = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+            &format!("{set} q 80 0 0 40 10 50 cm /I Do Q"),
+        );
+        let d = open(&stencil_page("/Soft gs 0 0 1 rg 0 0 100 100 re f", &[&group]));
+        let (_, m) = the_mask(&d);
+        let Some(Paint::Pattern { pattern, .. }) = m.art.appearance.fill().map(|f| f.paint.clone()) else { panic!("{set}: {:?}", m.art) };
+        let cell = d.patterns.iter().find(|p| p.name == pattern).expect("its swatch");
+        let [square] = cell.art.as_slice() else { panic!("{set}: {:?}", cell.art) };
+        assert_eq!(fill_color(square).map(|c| c.to_rgb()), Some([1.0; 3]), "{set}");
+        assert!(square.geometric_bounds().unwrap().area() < cell.tile.area() / 2.0, "{set}");
+        assert_eq!(shows_through(&d, &m.art.extras().mask.as_deref().expect("the image mask").art), LEFT_HALF, "{set}");
+    }
 }
 
 #[test]
