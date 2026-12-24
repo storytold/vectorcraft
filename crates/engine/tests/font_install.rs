@@ -64,8 +64,8 @@ fn life_of_a_font(dir: &Path) {
     let installed = s.execute(INSTALL, &json!({})).unwrap();
     assert_eq!((&installed["changed"], &installed["format"], &installed["glyphs"]), (&json!(true), &json!("ttf"), &json!(1)), "{installed}");
 
-    // Type is set in it at once.
-    let id = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "A", "font": "Drawn Proof"})).unwrap()["id"].as_u64().unwrap();
+    // Type is set in it at once. The type is outside the artboard of the A, whose artwork has to be paths.
+    let id = s.execute("text.create", &json!({"x": 400, "y": 40, "text": "A", "font": "Drawn Proof"})).unwrap()["id"].as_u64().unwrap();
     let (family, width) = laid_out(&s, id);
     assert_eq!(family, "Drawn Proof");
 
@@ -85,6 +85,17 @@ fn life_of_a_font(dir: &Path) {
     assert!(wider > width, "{wider} is wider than {width}");
     assert!(!s.doc().unwrap().is_dirty());
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // Another process puts the first build back, which no font scan has seen. An install of that build writes nothing and
+    // still takes it up.
+    for (path, _) in files(dir) {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in &before {
+        std::fs::write(path, bytes).unwrap();
+    }
+    assert_eq!(s.execute(INSTALL, &json!({})).unwrap()["changed"], false);
+    assert_eq!(laid_out(&s, id), ("Drawn Proof".to_owned(), width));
 
     // Another style of the family is kept by an update and by the removal of the first style.
     s.execute(INSTALL, &json!({"features": {"style": "bold"}})).unwrap();
@@ -138,6 +149,13 @@ fn refusals(dir: &Path) {
     assert!(changed.contains("another installed style"), "{changed}");
     // The style itself can be installed over its changed file.
     assert_eq!(s.execute(INSTALL, &json!({})).unwrap()["changed"], true);
+
+    // The earlier steps of a batch are in the font it installs.
+    s.execute("select.all", &json!({})).unwrap();
+    let steps = json!([{"command": "object.move", "params": {"dx": 0, "dy": 30}}, {"command": INSTALL, "params": {}}]);
+    let batch = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    assert_eq!(batch["results"][1]["changed"], true, "{batch}");
+    assert_eq!(s.execute(INSTALL, &json!({})).unwrap()["changed"], false, "the batch installed the drawing as it left it");
 
     s.own_fonts = None;
     let none = error(&mut s, INSTALL, &json!({}));

@@ -517,8 +517,10 @@ More about installed fonts:
   last change of the settings or the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
   Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
   that has not written the font yet. The setting belongs to one family name and style: after a change of either it is
-  off. An update replaces only the build that this drawing installed: when another drawing or app has replaced or
-  removed the font since, the setting turns off and the store stays as it is.
+  off. An update replaces only a build that Create Font installed for this drawing since the drawing was opened, or
+  that matched the drawing when the two were compared. When another drawing or app has replaced or removed the font
+  since, the setting turns off and the store stays as it is. For a font that differs from the drawing and that Create
+  Font has not installed for it, the status asks you to click **Update** first.
 - **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
   uses it. When type in open documents is set in it, a question names up to ten of those documents first.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
@@ -530,12 +532,14 @@ More about installed fonts:
   the family name or the style, **Install** adds another font, and the first one stays until you remove it.
 
 `document.installFont {family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?}` does the same for the
-active drawing and saves no settings. It returns `family`, `style`, `format`, `glyphs` and `changed`, which is false
-when the installed font already matches. `document.removeInstalledFont {family?, style?}` removes one style and
-returns `installed: false`. Both fail under automation roots, because the store is outside them, and neither runs in
-a script. A font that you made available to other programs can only be removed by your own click in Create Font, and
-an install by automation leaves those programs' copy as it was: the result then has a `warning`, and your own click
-on **Update** brings the copy up to date.
+active drawing and saves no settings. In a `command.batch` it installs the drawing as the earlier steps left it,
+and the font stays installed when a later step fails. It returns `family`, `style`, `format`, `glyphs` and `changed`,
+which is false when the installed font already matches, and `families` and `faces` when it scanned the fonts again.
+`document.removeInstalledFont {family?, style?}` removes one style and returns `installed: false`. Both fail under
+automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
+other programs can only be removed by your own click in Create Font, and an install by automation leaves those
+programs' copy as it was: the result then has a `warning`, and your own click on **Update** brings the copy up to
+date.
 Neither command needs a download setting: nothing is fetched or sent.
 
 ### Import font outlines

@@ -69,8 +69,8 @@ fn fingerprint(font: &[u8]) -> Option<String> {
 enum Over<'a> {
     /// Any build of the style, or none.
     Anything,
-    /// The installed build of the style, with this [`Build::fingerprint`] when there is one.
-    Installed(Option<&'a str>),
+    /// The installed build of the style with this [`Build::fingerprint`].
+    Installed(&'a str),
 }
 
 /// The format an installed font has.
@@ -204,8 +204,8 @@ impl OwnFonts {
     }
 
     /// [`Self::install`] for an update that nobody asked for: a font removed meanwhile, also by another app, stays
-    /// removed, and only the build with the [`Build::fingerprint`] `last` is replaced, or any build without one.
-    pub fn update(&self, caller: Caller, build: &Build, last: Option<&str>, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
+    /// removed, and only the build with the [`Build::fingerprint`] `last` is replaced.
+    pub fn update(&self, caller: Caller, build: &Build, last: &str, canceled: &dyn Fn() -> bool) -> Result<Installed, String> {
         self.put(caller, build, canceled, Over::Installed(last))
     }
 
@@ -249,7 +249,7 @@ impl OwnFonts {
                 }
             }
         }
-        if let Over::Installed(Some(last)) = over
+        if let Over::Installed(last) = over
             && installed.as_deref().and_then(fingerprint).as_deref() != Some(last)
         {
             return Ok(Installed::Gone);
@@ -353,6 +353,13 @@ fn name_is_taken(catalog: &Catalog, store: &FontStore, family: &str) -> bool {
     })
 }
 
+/// Whether the font lists may lack the installed `build`: another process can install it, or put it back, after the last
+/// font scan. Reads the metadata of the font files.
+pub fn lists_are_behind(build: &Build) -> bool {
+    let db = vectorcraft_text::FontDb::global();
+    !db.has_family(&build.family) || db.installed_fonts_changed()
+}
+
 fn install_error(error: OwnInstallError) -> String {
     match error {
         OwnInstallError::Refused(OwnFontError::NameInUse { family, .. }) => format!("{NAME_IN_USE}\n{family}"),
@@ -384,7 +391,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Install Font",
             [],
             None,
-            "{family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?} builds the font as document.exportFont does and installs it in the font store the Craft apps share, so it is in the font lists at once. Omitted settings use saved values. The family is required unless saved. The font is a TTF, or an OTF when trueTypeBearings is false in the features. Installing again replaces the installed font of the same family and style and keeps the family's other styles; another family name or style installs another font. A font that cannot be built changes nothing, and the font installed before stays. A family name that another installed font has is refused. Type set in the font is laid out again without an undo step. Refused under automation roots (the store is outside them) and in scripts. Needs no download setting → {family, style, format, glyphs, changed: bool (false: the installed font already matches), families?, faces? (as text.rescanFonts reports, when changed), warning? (the scan's, or that a font the person made available to other programs has an earlier copy there, which only the person's own Update replaces)}",
+            "{family?, sequence?, baseline?, pairs?, autoSpace?, margin?, features?} builds the font as document.exportFont does and installs it in the font store the Craft apps share, so it is in the font lists at once. Omitted settings use saved values. The family is required unless saved. The font is a TTF, or an OTF when trueTypeBearings is false in the features. Installing again replaces the installed font of the same family and style and keeps the family's other styles; another family name or style installs another font. A font that cannot be built changes nothing, and the font installed before stays. A family name that another installed font has is refused. Type set in the font is laid out again without an undo step. In a command.batch it installs the drawing as the earlier steps left it, and the font stays installed when a later step fails. Refused under automation roots (the store is outside them) and in scripts. Needs no download setting → {family, style, format, glyphs, changed: bool (false: the installed font already matches), families?, faces? (as text.rescanFonts reports, when the fonts were scanned again), warning? (the scan's, or that a font the person made available to other programs has an earlier copy there, which only the person's own Update replaces)}",
             has_doc,
             install_command
         ),
@@ -434,8 +441,10 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     check_option_names(p)?;
     not_confined(INSTALL)?;
     let fonts = own_fonts(session, INSTALL)?;
-    // Not what a dialog previews: the preview may still be canceled.
-    let doc = session.doc()?.history_document();
+    // Not what a dialog previews: the preview may still be canceled. A batch also holds an interaction open, and its
+    // earlier steps count.
+    let st = session.doc()?;
+    let doc = if session.batch_stash.is_some() && !session.previewing { &st.doc } else { st.history_document() };
     let FontOptions { family, sequence, pairs, baseline, auto_space, margin, features, .. } =
         parse_font_options(p, doc.unknown.get(KEY), INSTALL, false, false)?;
     let family = family.filter(|name| !name.trim().is_empty()).ok_or_else(|| bad(INSTALL, "Specify a font family."))?;
@@ -452,10 +461,8 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     let mut report = json!({
         "family": build.family, "style": style, "format": build.format, "glyphs": glyphs, "changed": installed == Ok(Installed::Changed),
     });
-    // A failed update can still have changed the store, for one when only the copies for other programs failed. The same
-    // build may have been installed by another process after the last scan.
-    let unlisted = installed.is_ok() && !vectorcraft_text::FontDb::global().has_family(&build.family);
-    if unlisted || fonts.generation() != before {
+    // A failed update can still have changed the store, for one when only the copies for other programs failed.
+    if fonts.generation() != before || (installed.is_ok() && lists_are_behind(&build)) {
         take_up_fonts(session, &mut report)?;
     }
     if fonts.copies_are_behind(&build.family) {

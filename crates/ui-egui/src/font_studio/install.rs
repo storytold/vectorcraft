@@ -4,6 +4,7 @@
 //! for waits until the edits settle, and a newer edit cancels it before it writes. Without such updates, the same wait
 //! ends in a comparison of the drawing with the installed font.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -17,9 +18,9 @@ use craft::ui::menu::MenuItem;
 use craft::ui::primitives::IconSpec;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::font_export::{Style, glyph_artboards};
-use vectorcraft_engine::font_install::{Build, Installed, OwnFonts, format_of};
+use vectorcraft_engine::font_install::{Build, Installed, OwnFonts, format_of, lists_are_behind};
 
-use super::Studio;
+use super::{Message, Studio};
 use crate::VectorcraftApp;
 use crate::font_downloads::Caller;
 use crate::i18n::{Lang, fmt, tr};
@@ -33,6 +34,9 @@ const SETTLE: f64 = 0.4;
 
 /// The most documents the question about a removal names.
 const MAX_NAMED: usize = 10;
+
+/// Said when the updates that follow the drawing would replace a build that this drawing is not known to have installed.
+const NOT_THIS_DRAWING: &str = tl_later!("Another drawing or app may have installed this font. To replace it with this drawing, click Update first.");
 
 /// What the user asked for in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +82,8 @@ enum State {
     Changed,
     /// Up to date in this app, while other programs still have an earlier copy.
     CopiesBehind,
+    /// The updates that follow the drawing leave the font of another drawing or app alone ([`NOT_THIS_DRAWING`]).
+    NotThisDrawing,
     /// The last thing that was asked for failed.
     Failed,
 }
@@ -103,6 +109,11 @@ pub(super) struct Failed {
 }
 
 impl Failed {
+    /// Nothing failed: the updates that follow the drawing stay off until a click on Update.
+    fn not_this_drawing() -> Self {
+        Failed { error: NOT_THIS_DRAWING.into(), again: Asked::Install, glyph: None }
+    }
+
     /// The cause as one line, which starts with the glyph that it is about.
     fn text(&self, lang: Lang) -> String {
         match (self.glyph, self.error.split_once('\n')) {
@@ -170,7 +181,7 @@ impl Shown {
             State::UpToDate => tr(lang, "Installed, up to date").to_owned(),
             State::Changed => tr(lang, "Changed since install").to_owned(),
             State::CopiesBehind => tr(lang, "Other programs have an earlier copy").to_owned(),
-            State::Failed => self.failed.as_ref().map(|failed| failed.text(lang)).unwrap_or_default(),
+            State::NotThisDrawing | State::Failed => self.failed.as_ref().map(|failed| failed.text(lang)).unwrap_or_default(),
         }
     }
 }
@@ -181,6 +192,8 @@ struct Known {
     family: String,
     style: Style,
     generation: u64,
+    /// The font scans before the read: another app's change of the store starts one.
+    scans: u64,
     installed: bool,
 }
 
@@ -213,9 +226,9 @@ pub(super) struct Install {
     /// `None` while the updates that follow the drawing are off.
     keep: Option<Keep>,
     known: Option<Known>,
-    /// The [`Build::fingerprint`] of what this drawing installed last: an update leaves any other build alone. `None`
-    /// takes the build that is installed.
-    last: Option<String>,
+    /// The [`Build::fingerprint`] of what this drawing installed last under each family name and style, or of the
+    /// installed font that matched it since: an update that nobody asked for leaves any other build alone.
+    last: HashMap<(String, Style), String>,
     running: Option<Running>,
     /// The color settings and the state of the color profiles at the last look: color layers are built in them.
     colors: Option<(vectorcraft_color::cms::ColorSettings, u64)>,
@@ -227,6 +240,8 @@ pub(super) struct Install {
     scanned: Option<u64>,
     /// Whether the installed font is the drawing as it is now.
     fresh: Fresh,
+    /// The fonts were scanned since: another app may have replaced the installed font, so a comparison follows.
+    rescanned: bool,
     /// Other programs still have an earlier copy of the installed font.
     behind: bool,
     /// The font was removed in this window, with no change since.
@@ -272,6 +287,18 @@ impl Install {
         }
     }
 
+    /// Stops the updates while the window is closed. The store is read again when the window opens.
+    pub(super) fn window_closed(&mut self) {
+        self.cancel_update();
+        self.known = None;
+        self.fresh = Fresh::Unknown;
+        self.removed = false;
+        self.said = None;
+        self.footer = [None; 2];
+        self.left = None;
+        self.removal = None;
+    }
+
     /// Who turned the updates of `style` of `family` on.
     fn kept(&self, family: &str, style: Style) -> Option<Caller> {
         self.keep.as_ref().filter(|keep| keep.family == family.trim() && keep.style == style).map(|keep| keep.caller)
@@ -284,20 +311,25 @@ impl Install {
 
     fn installed(&mut self, fonts: &OwnFonts, family: &str, style: Style) -> bool {
         let (family, generation) = (family.trim(), fonts.generation());
-        let current = |known: &&Known| known.family == family && known.style == style && known.generation == generation;
+        let scans = vectorcraft_text::FontDb::global().catalog().completed_scans();
+        let current = |known: &&Known| known.family == family && known.style == style && (known.generation, known.scans) == (generation, scans);
         if let Some(known) = self.known.as_ref().filter(current) {
             return known.installed;
         }
-        if self.known.is_some() {
-            // Another font, or a store that another drawing or a command changed.
-            self.fresh = Fresh::Unknown;
-            self.behind = false;
-            self.removed = false;
-            // A cause in the store may be gone. One in a glyph is in the drawing.
-            self.failed = self.failed.take().filter(|failed| failed.glyph.is_some());
-        }
         let installed = !family.is_empty() && fonts.installed(family, style);
-        self.known = Some(Known { family: family.to_owned(), style, generation, installed });
+        if let Some(known) = &self.known {
+            if known.family == family && known.style == style && (known.generation, known.installed) == (generation, installed) {
+                self.rescanned = true;
+            } else {
+                // Another font, or a store that another drawing, a command or another app changed.
+                self.fresh = Fresh::Unknown;
+                self.behind = false;
+                self.removed = false;
+                // A cause in the store may be gone. One in a glyph is in the drawing.
+                self.failed = self.failed.take().filter(|failed| failed.glyph.is_some());
+            }
+        }
+        self.known = Some(Known { family: family.to_owned(), style, generation, scans, installed });
         installed
     }
 
@@ -307,6 +339,7 @@ impl Install {
                 let canceling = running.canceled.load(Ordering::Acquire);
                 State::Working(if canceling { Work::Canceling } else { running.work })
             }
+            _ if self.failed.as_ref().is_some_and(|failed| failed.error == NOT_THIS_DRAWING) => State::NotThisDrawing,
             _ if self.failed.is_some() => State::Failed,
             _ if !installed => {
                 if self.removed {
@@ -363,7 +396,7 @@ impl Install {
         let (Some(shown), Some((before, _))) = (shown, before) else { return };
         let says = match shown.state {
             State::Working(_) | State::Installed => false,
-            State::Removed | State::CopiesBehind | State::Failed => true,
+            State::Removed | State::CopiesBehind | State::NotThisDrawing | State::Failed => true,
             State::Changed => matches!(before, State::Working(_)) || !shown.updates_itself(),
             State::Missing | State::UpToDate => matches!(before, State::Working(_)) || !shown.follows,
         };
@@ -377,17 +410,10 @@ fn own_fonts(app: &VectorcraftApp) -> Option<Arc<OwnFonts>> {
     app.session.own_fonts.clone().filter(|fonts| fonts.available())
 }
 
-/// Stops the updates while the window is closed. The store is read again when the window opens.
+/// [`Install::window_closed`] for the drawing of the closed window.
 pub(super) fn window_closed(app: &mut VectorcraftApp) {
     if let Some(studio) = app.ui.font_studio.as_mut() {
-        studio.install.cancel_update();
-        studio.install.known = None;
-        studio.install.fresh = Fresh::Unknown;
-        studio.install.removed = false;
-        studio.install.said = None;
-        studio.install.footer = [None; 2];
-        studio.install.left = None;
-        studio.install.removal = None;
+        studio.install.window_closed();
     }
 }
 
@@ -410,15 +436,15 @@ pub(super) fn shown(studio: &mut Studio, app: &VectorcraftApp) -> Option<Shown> 
     })
 }
 
-/// The status of the installed font: a mark and a line of text, which says all that the mark and its color do.
-pub(super) fn status(ui: &mut egui::Ui, shown: &Shown, lang: Lang) {
+/// The status of the installed font: a mark and a line of text, which says all that the mark and its color do. → its place.
+pub(super) fn status(ui: &mut egui::Ui, shown: &Shown, lang: Lang) -> egui::Rect {
     let (icon, tone) = match shown.state {
         State::Missing | State::Removed | State::Installed | State::Working(_) => (None, None),
         State::UpToDate => (Some("success"), Some(Tone::Good)),
-        State::Changed | State::CopiesBehind => (Some("refresh"), Some(Tone::Warn)),
+        State::Changed | State::CopiesBehind | State::NotThisDrawing => (Some("refresh"), Some(Tone::Warn)),
         State::Failed => (Some("error"), Some(Tone::Bad)),
     };
-    Row::new().fill_width().show(ui, |ui, _| {
+    let row = Row::new().fill_width().show(ui, |ui, _| {
         if shown.working() {
             Spinner::new().show(ui);
         }
@@ -434,6 +460,7 @@ pub(super) fn status(ui: &mut egui::Ui, shown: &Shown, lang: Lang) {
         }
         text.show(ui);
     });
+    row.output.rect
 }
 
 /// What a button of the footer did.
@@ -479,7 +506,7 @@ pub(super) fn button(ui: &mut egui::Ui, shown: &Shown, lang: Lang, settled: bool
         State::Installed | State::Changed | State::UpToDate if shown.offers_removal() => {
             show(ui, Button::new(tr("Remove")).tooltip(tr("Remove Installed Font")), Asked::Remove, true);
         }
-        State::Installed | State::Changed | State::UpToDate | State::CopiesBehind => {
+        State::Installed | State::Changed | State::UpToDate | State::CopiesBehind | State::NotThisDrawing => {
             show(ui, primary(tr("Update")).tooltip(tr("Replace the installed font with the drawing as it is now.")), Asked::Install, true);
         }
         State::Failed => {
@@ -541,6 +568,7 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
         if caller == Caller::Agent && app.automation_roots.is_some() && asked != Asked::Keep(false) {
             let error = tl_later!("The font store is outside the automation roots, so an agent can't change the fonts in it.");
             studio.install.failed = Some(Failed { error: error.into(), again: asked, glyph: None });
+            studio.show_message = Some(Message::Installed);
             return;
         }
         if studio.install.busy() && matches!(asked, Asked::Install | Asked::Remove) {
@@ -564,9 +592,16 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
                 return;
             }
             Asked::Keep(on) => {
-                let (family, style) = (studio.family.trim().to_owned(), studio.features.style);
+                let font = studio.font();
+                // An install that still runs settles whose font it is.
+                if on && !studio.install.busy() && !studio.install.last.contains_key(&font) {
+                    studio.install.keep = None;
+                    studio.install.failed = Some(Failed::not_this_drawing());
+                    studio.show_message = Some(Message::Installed);
+                    return;
+                }
+                let (family, style) = font;
                 studio.install.keep = on.then_some(Keep { caller, family, style });
-                studio.install.last = None;
                 studio.install.changed = true;
                 studio.install.due = None;
             }
@@ -591,7 +626,7 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
         return;
     }
     let kept = kept.filter(|_| studio.install.changed);
-    let unknown = studio.install.fresh == Fresh::Unknown;
+    let unknown = studio.install.fresh == Fresh::Unknown || studio.install.rescanned;
     // Without worker threads an update or a comparison would stop the window.
     if studio.install.running.is_some() || !(studio.install.changed || unknown) || app.jobs().runs_inline() {
         return;
@@ -669,12 +704,16 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     let (uid, doc) = (state.uid, state.history_document().clone());
     let updated = studio.install.installed(&fonts, &studio.family, studio.features.style);
     let (ticket, canceled) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
+    let font = studio.font();
+    let last = studio.install.last.get(&font).cloned();
     let report = Report {
         uid,
         ticket: Arc::downgrade(&ticket),
         stop: canceled.clone(),
         job,
         automatic,
+        font,
+        last: last.clone(),
         updated,
         generation: fonts.generation(),
         fonts: fonts.clone(),
@@ -684,17 +723,19 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
         Job::Install | Job::Compare if updated => Work::Updating,
         Job::Install | Job::Compare => Work::Installing,
     };
+    studio.install.rescanned = false;
     studio.install.due = None;
     studio.install.running = Some(Running { ticket, canceled, automatic, work });
     studio.install.changed = false;
     let colors = vectorcraft_color::cms::active();
     let mut settings = studio.font_settings();
-    let last = studio.install.last.clone();
     let lost = report.clone();
     let lost = Box::new(move |app: &mut VectorcraftApp| {
-        lost.finish(app, Err(Failure::other(tl_later!("The font could not be installed or removed.").into())));
+        lost.finish(app, Err(Failure::other(tl_later!("The font could not be installed or removed.").into())), None);
     });
     let work = move || -> crate::background::Lookup {
+        // The fingerprint of the build, once the store has it.
+        let mut stored = None;
         let result = if job == Job::Remove {
             match fonts.remove(caller, &settings.family, settings.features.style) {
                 // Another app removed it first.
@@ -708,18 +749,35 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
             built.and_then(|build| {
                 if job == Job::Compare {
                     let behind = fonts.copies_are_behind(&settings.family);
-                    return Ok(Done::Compared { same: fonts.holds(&build), behind });
+                    let same = fonts.holds(&build);
+                    if same {
+                        // Whoever installed it, it is this drawing's font.
+                        stored = build.fingerprint();
+                    }
+                    return Ok(Done::Compared { same, behind });
                 }
                 let canceled = || report.canceled();
-                let installed =
-                    if automatic { fonts.update(caller, &build, last.as_deref(), &canceled) } else { fonts.install(caller, &build, &canceled) };
+                let installed = match (automatic, &last) {
+                    (false, _) => fonts.install(caller, &build, &canceled),
+                    (true, Some(last)) => fonts.update(caller, &build, last, &canceled),
+                    (true, None) => Ok(Installed::Gone),
+                };
+                let in_store = match &installed {
+                    Ok(installed) => matches!(installed, Installed::Changed | Installed::Unchanged),
+                    // The copies for other programs can fail after the store has the font.
+                    Err(_) => fonts.holds(&build),
+                };
+                if in_store {
+                    stored = build.fingerprint();
+                }
                 let installed = installed.map_err(Failure::other)?;
                 let generation = fonts.generation();
+                let lists_behind = !automatic && installed == Installed::Unchanged && lists_are_behind(&build);
                 let copies_behind = caller == Caller::Agent && fonts.copies_are_behind(&settings.family);
-                Ok(Done::Installed { installed, fingerprint: build.fingerprint(), generation, copies_behind })
+                Ok(Done::Installed { installed, generation, lists_behind, copies_behind })
             })
         };
-        Box::new(move |app: &mut VectorcraftApp| report.finish(app, result))
+        Box::new(move |app: &mut VectorcraftApp| report.finish(app, result, stored))
     };
     if automatic {
         crate::background::look_up(app, "vectorcraft-font-install", lost, work);
@@ -732,10 +790,10 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
 enum Done {
     Installed {
         installed: Installed,
-        /// The build's [`Build::fingerprint`].
-        fingerprint: Option<String>,
         /// The store's generation after the install.
         generation: u64,
+        /// The font is in the store, and the font lists may lack it ([`lists_are_behind`]).
+        lists_behind: bool,
         /// Other programs still have an earlier copy, which only the person's own click updates.
         copies_behind: bool,
     },
@@ -773,6 +831,10 @@ struct Report {
     stop: Arc<AtomicBool>,
     job: Job,
     automatic: bool,
+    /// The family name and style of the job.
+    font: (String, Style),
+    /// The font's [`Install::last`] before the job.
+    last: Option<String>,
     /// The font was installed before the job.
     updated: bool,
     /// The store's generation before the job.
@@ -787,13 +849,13 @@ impl Report {
     }
 
     /// Takes up the changed fonts, and shows what the job did in its drawing's window, or in the status bar when the
-    /// window is closed or shows another drawing.
-    fn finish(self, app: &mut VectorcraftApp, result: Result<Done, Failure>) {
+    /// window is closed or shows another drawing. `stored` is the fingerprint of the build when the store has it.
+    fn finish(self, app: &mut VectorcraftApp, result: Result<Done, Failure>, stored: Option<String>) {
         let revision = |app: &VectorcraftApp| app.session.documents().iter().find(|doc| doc.uid == self.uid).map(|doc| doc.revision);
         let before = revision(app);
         // An error can still have changed the store, when only the copy for other programs failed.
-        let stored = self.fonts.generation() != self.generation;
-        if stored {
+        let wrote = self.fonts.generation() != self.generation;
+        if wrote || matches!(result, Ok(Done::Installed { lists_behind: true, .. })) {
             let journaled = app.session.journal.len();
             app.fonts_changed.store(true, Ordering::Release);
             app.follow_fonts();
@@ -803,12 +865,6 @@ impl Report {
         let after = revision(app);
         let canceled = self.canceled();
         let gone = matches!(result, Ok(Done::Installed { installed: Installed::Gone, .. }));
-        // The build the store has now, as far as this job knows.
-        let last = match &result {
-            Ok(Done::Installed { installed: Installed::Changed | Installed::Unchanged, fingerprint, .. }) => Some(fingerprint.clone()),
-            Err(_) if stored => Some(None),
-            _ => None,
-        };
         let message = match &result {
             Err(failure) => Some(failure.error.replace('\n', " ")),
             Ok(Done::Removed) => Some(tl_later!("The installed font was removed.").into()),
@@ -825,20 +881,43 @@ impl Report {
         }
         let studio = app.ui.font_studio.as_mut().filter(|studio| studio.uid == uid).or_else(|| app.ui.font_drafts.get_mut(&self.uid));
         let running = |running: &mut Running| Weak::ptr_eq(&Arc::downgrade(&running.ticket), &self.ticket);
-        let Some(studio) = studio.and_then(|studio| studio.install.running.take_if(running).is_some().then_some(studio)) else { return };
-        if let Some(last) = last {
-            studio.install.last = last;
+        let Some(studio) = studio else { return };
+        let current = studio.install.running.take_if(running).is_some();
+        // A click on Update can take over from an update that still writes. A build recorded since is newer.
+        if let Some(stored) = stored
+            && (current || studio.install.last.get(&self.font) == self.last.as_ref())
+        {
+            studio.install.last.insert(self.font.clone(), stored);
+        }
+        if !current {
+            return;
         }
         if before == Some(studio.revision) && after != before {
             studio.install.scanned = after;
         }
         // Another process may have changed the store as well.
         studio.install.known = None;
-        if gone {
+        // An install that failed leaves the font as another drawing's or app's, and its error says why.
+        let unknown = !self.automatic && !studio.install.last.contains_key(&self.font);
+        let kept = studio.install.kept(&self.font.0, self.font.1).is_some();
+        if kept && (gone || unknown) {
             studio.install.keep = None;
         }
-        if gone || self.automatic && canceled {
+        if gone {
+            studio.install.fresh = Fresh::Unknown;
+            // The font of another drawing or app is still there. A removed one needs no message: the button reads Install.
+            if kept && studio.install.installed(&self.fonts, &self.font.0, self.font.1) {
+                studio.install.failed = Some(Failed::not_this_drawing());
+                studio.show_message = Some(Message::Installed);
+            }
             return;
+        }
+        if self.automatic && canceled {
+            return;
+        }
+        // An update that nobody asked for leaves the view on the edit, unless it leaves something to do.
+        if !canceled && (!self.automatic || matches!(result, Ok(Done::Installed { copies_behind: true, .. }))) {
+            studio.show_message = Some(Message::Installed);
         }
         // An edit since the job started is not in the font.
         let edited = studio.install.changed;
@@ -855,10 +934,14 @@ impl Report {
                 studio.install.failed = None;
             }
             // Another job wrote the store meanwhile, so the font that was read may be gone.
-            Ok(Done::Compared { .. }) if stored => studio.install.fresh = Fresh::Unknown,
+            Ok(Done::Compared { .. }) if wrote => studio.install.fresh = Fresh::Unknown,
             Ok(Done::Compared { same, behind }) => {
                 studio.install.fresh = if same { Fresh::Same } else { Fresh::Different };
                 studio.install.behind = behind;
+                if same {
+                    // The font is this drawing's after all, so its updates can be turned on.
+                    studio.install.failed = studio.install.failed.take().filter(|failed| failed.error != NOT_THIS_DRAWING);
+                }
             }
             Ok(Done::Removed) => {
                 studio.install.fresh = Fresh::Unknown;
@@ -868,11 +951,11 @@ impl Report {
             // The drawing makes no font now, so the installed font is not the drawing's.
             Err(_) if self.job == Job::Compare => studio.install.fresh = Fresh::Different,
             // Stopped by the person before the cause mattered.
-            Err(_) if canceled && !stored => studio.install.fresh = Fresh::Unknown,
+            Err(_) if canceled && !wrote => studio.install.fresh = Fresh::Unknown,
             // An edit takes a failure away, also one that comes after it.
             Err(Failure { drawing: true, .. }) if edited => studio.install.fresh = Fresh::Unknown,
             Err(Failure { error, drawing }) => {
-                if stored {
+                if wrote {
                     studio.install.fresh = Fresh::Unknown;
                 }
                 // The artboards of the drawing as it is now: they can have moved since the job started.
@@ -886,6 +969,11 @@ impl Report {
 }
 
 impl Studio {
+    /// The family name and style of these settings.
+    fn font(&self) -> (String, Style) {
+        (self.family.trim().to_owned(), self.features.style)
+    }
+
     /// The font of these settings in `doc`, built and checked as an export is.
     fn build_font(&mut self, doc: &vectorcraft_doc::Document) -> Result<Build, String> {
         let bearings = self.features.true_type_bearings;
@@ -1450,6 +1538,8 @@ mod tests {
             stop: running.canceled.clone(),
             job,
             automatic: job != super::Job::Install,
+            font: studio.font(),
+            last: None,
             updated: false,
             generation: fonts.generation(),
             fonts: fonts.clone(),
@@ -1465,7 +1555,7 @@ mod tests {
         let mut report = report(&panel, &fonts, super::Job::Compare);
         // As when the store changed since the comparison started.
         report.generation = fonts.generation() + 1;
-        report.finish(&mut panel.app(), Ok(super::Done::Compared { same: true, behind: false }));
+        report.finish(&mut panel.app(), Ok(super::Done::Compared { same: true, behind: false }), None);
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().install.fresh, super::Fresh::Unknown);
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
@@ -1479,8 +1569,8 @@ mod tests {
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         let generation = fonts.generation() + 1;
-        let done = super::Done::Installed { installed: Installed::Changed, fingerprint: None, generation, copies_behind: false };
-        report.finish(&mut panel.app(), Ok(done));
+        let done = super::Done::Installed { installed: Installed::Changed, generation, lists_behind: false, copies_behind: false };
+        report.finish(&mut panel.app(), Ok(done), None);
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().install.fresh, super::Fresh::Unknown);
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
@@ -1494,7 +1584,7 @@ mod tests {
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         edit(&mut panel, |studio| studio.baseline = Some(700));
-        report.finish(&mut panel.app(), Err(super::Failure { error: "Close all paths on this artboard.\nA".into(), drawing: true }));
+        report.finish(&mut panel.app(), Err(super::Failure { error: "Close all paths on this artboard.\nA".into(), drawing: true }), None);
         assert!(failed(&panel).is_none());
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
@@ -1566,7 +1656,7 @@ mod tests {
             doc.artboards.insert(0, first);
         }
         let error = "Close all paths on this artboard.\nA".to_owned();
-        report.finish(&mut panel.app(), Err(super::Failure { error, drawing: true }));
+        report.finish(&mut panel.app(), Err(super::Failure { error, drawing: true }), None);
         assert_eq!(failed(&panel).unwrap().glyph, Some(('A', 1)));
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
@@ -1701,6 +1791,232 @@ mod tests {
         settle(&mut panel);
         assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Unchanged), "the other build is still installed");
         assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
+        assert!(panel.shows(super::NOT_THIS_DRAWING));
+
+        assert_eq!(offered(&panel), ["Update"]);
+
+        // The setting alone does not take the other font over, and Update does.
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Unchanged), "the other build is still installed");
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
+        click(&mut panel, "Update");
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        assert!(up_to_date(&panel, &fonts));
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_some());
+    }
+
+    /// The window has installed nothing yet, as after the drawing opens: the installed font can be another drawing's.
+    #[test]
+    fn the_updates_of_a_font_installed_elsewhere_start_after_update() {
+        let (mut panel, fonts, _dir) = window();
+        let other = build(&panel);
+        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        font_action(&mut panel, KEEP);
+        panel.frame();
+        assert!(panel.shows(super::NOT_THIS_DRAWING));
+        settle(&mut panel);
+        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Unchanged), "the other build is still installed");
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
+
+        assert_eq!(offered(&panel), ["Update"]);
+        click(&mut panel, "Update");
+        assert!(!panel.shows(super::NOT_THIS_DRAWING));
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        assert!(up_to_date(&panel, &fonts));
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_some());
+    }
+
+    /// The footer offers no Update for an installed font that matches the drawing, so its updates need none.
+    #[test]
+    fn the_updates_of_a_matching_font_need_no_click_on_update() {
+        let (mut panel, fonts, _dir) = window();
+        assert_eq!(fonts.install(Caller::User, &build(&panel), &|| false), Ok(Installed::Changed));
+        // The comparison waits for the last of these edits, which takes the first one back.
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        edit(&mut panel, |studio| studio.baseline = None);
+        font_action(&mut panel, KEEP);
+        panel.frame();
+        assert!(panel.shows(super::NOT_THIS_DRAWING), "the two are not compared yet");
+        settle(&mut panel);
+        assert!(panel.shows(UP_TO_DATE), "the font is this drawing's after all");
+        let installed = fonts.generation();
+        font_action(&mut panel, KEEP);
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        settle(&mut panel);
+        assert_eq!(fonts.generation(), installed + 1);
+        assert!(up_to_date(&panel, &fonts));
+    }
+
+    /// Another app replaces the font, and the fonts are scanned as the watch of the font folders asks.
+    #[test]
+    fn a_font_replaced_by_another_app_is_compared_again() {
+        let (mut panel, _fonts, dir) = window();
+        click(&mut panel, "Install");
+        assert!(panel.shows(UP_TO_DATE));
+        let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
+        other.baseline = Some(600);
+        let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
+        assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        panel.app().run("text.rescanFonts", serde_json::json!({})).unwrap();
+        settle(&mut panel);
+        assert!(panel.shows(CHANGED));
+    }
+
+    /// Another app removes the font, and the fonts are scanned as the watch of the font folders asks.
+    #[test]
+    fn a_font_removed_by_another_app_leaves_the_controls() {
+        let (mut panel, _fonts, dir) = window();
+        click(&mut panel, "Install");
+        assert_eq!(offered(&panel), ["Remove"]);
+        OwnFonts::in_dir(dir.to_path_buf()).remove(Caller::User, "Proof", Style::Regular).unwrap();
+        panel.app().run("text.rescanFonts", serde_json::json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows("Not installed"));
+        assert_eq!(offered(&panel), ["Install"]);
+    }
+
+    /// Another app installed the same build after the last font scan, so the install writes nothing.
+    #[test]
+    fn an_unchanged_font_that_the_lists_lack_is_scanned() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        let mut app = panel.app();
+        let uid = app.session.active().unwrap().uid;
+        let ticket = Arc::new(());
+        let scans = || vectorcraft_text::FontDb::global().catalog().completed_scans();
+        let report = super::Report {
+            uid,
+            ticket: Arc::downgrade(&ticket),
+            stop: Arc::default(),
+            job: super::Job::Install,
+            automatic: false,
+            font: ("Proof".into(), Style::Regular),
+            last: None,
+            updated: true,
+            generation: fonts.generation(),
+            fonts,
+        };
+        let before = scans();
+        let done = super::Done::Installed { installed: Installed::Unchanged, generation: 1, lists_behind: true, copies_behind: false };
+        report.finish(&mut app, Ok(done), None);
+        assert!(scans() > before);
+    }
+
+    /// Reports of jobs on the font Proof, with the drawing's settings in the state each comment names.
+    #[test]
+    fn a_report_settles_the_updates_of_its_own_font_only() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        let mut app = panel.app();
+        let uid = app.session.active().unwrap().uid;
+        let font = ("Proof".to_owned(), Style::Regular);
+        let old = app.ui.font_studio.as_ref().unwrap().install.last[&font].clone();
+        let (ticket, stop) = (Arc::new(()), Arc::new(super::AtomicBool::new(false)));
+        let report = |automatic, last: Option<&String>| super::Report {
+            uid,
+            ticket: Arc::downgrade(&ticket),
+            stop: stop.clone(),
+            job: super::Job::Install,
+            automatic,
+            font: font.clone(),
+            last: last.cloned(),
+            updated: true,
+            generation: fonts.generation(),
+            fonts: fonts.clone(),
+        };
+        let done = |installed| Ok(super::Done::Installed { installed, generation: 1, lists_behind: false, copies_behind: false });
+        let keep = |family: &str| Some(super::Keep { caller: Caller::User, family: family.into(), style: Style::Regular });
+        let running = |automatic| Some(super::Running { ticket: ticket.clone(), canceled: stop.clone(), automatic, work: super::Work::Updating });
+        let error = |install: &super::Install| install.failed.as_ref().map(|failed| failed.error.clone());
+
+        // A click on Update took over from an update that then wrote the font: its build is this drawing's.
+        report(true, Some(&old)).finish(&mut app, done(Installed::Changed), Some("written".into()));
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font], "written");
+        // A build recorded since stays.
+        report(true, Some(&old)).finish(&mut app, done(Installed::Changed), Some("older".into()));
+        assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font], "written");
+
+        // A canceled update that found another build turns the updates off and says so.
+        stop.store(true, super::Ordering::Release);
+        let install = &mut app.ui.font_studio.as_mut().unwrap().install;
+        (install.keep, install.running, install.failed) = (keep("Proof"), running(true), None);
+        report(true, Some(&old)).finish(&mut app, done(Installed::Gone), None);
+        let install = &mut app.ui.font_studio.as_mut().unwrap().install;
+        assert!(install.keep.is_none());
+        assert_eq!(error(install).as_deref(), Some(super::NOT_THIS_DRAWING));
+
+        // The updates of another family stay on.
+        (install.keep, install.running, install.failed) = (keep("Another"), running(true), None);
+        report(true, Some(&old)).finish(&mut app, done(Installed::Gone), None);
+        let install = &mut app.ui.font_studio.as_mut().unwrap().install;
+        assert!(install.keep.is_some() && install.failed.is_none());
+
+        // The updates were turned on while an Update ran that then failed: no update follows to replace the reason.
+        stop.store(false, super::Ordering::Release);
+        install.last.clear();
+        (install.keep, install.running) = (keep("Proof"), running(false));
+        report(false, None).finish(&mut app, Err(super::Failure::other("The store is busy.".into())), None);
+        let install = &app.ui.font_studio.as_ref().unwrap().install;
+        assert!(install.keep.is_none());
+        assert_eq!(error(install).as_deref(), Some("The store is busy."));
+    }
+
+    /// The frame that closes the window cancels an update that has not written yet.
+    #[test]
+    fn closing_the_window_cancels_an_update_at_once() {
+        let (mut panel, fonts, _dir) = window();
+        click(&mut panel, "Install");
+        font_action(&mut panel, KEEP);
+        settle(&mut panel);
+        let installed = fonts.generation();
+
+        let held = hold(&fonts, build(&panel));
+        edit(&mut panel, |studio| studio.baseline = Some(700));
+        wait_for_the_update(&mut panel);
+        assert!(updating(&panel));
+        let close = panel.rect("Close").center();
+        panel.hover("Close");
+        panel.click_at_next_frame(close);
+        let open = |panel: &Panel| panel.app().ui.font_studio.as_ref().unwrap().open;
+        for _ in 0..3 {
+            if open(&panel) {
+                panel.frame();
+            }
+        }
+        assert!(!open(&panel));
+        let canceled =
+            panel.app().ui.font_studio.as_ref().unwrap().install.running.as_ref().map(|running| running.canceled.load(super::Ordering::Acquire));
+        assert_eq!(canceled, Some(true), "no later frame is needed");
+        let_go(held);
+        crate::background::wait_lookups(&mut panel.app());
+        assert_eq!(fonts.generation(), installed);
+    }
+
+    /// Where all parts of the window scroll together, what an install did scrolls into view.
+    #[test]
+    fn the_result_of_an_install_scrolls_into_view_in_a_short_window() {
+        let (mut panel, _fonts, _dir) = window();
+        panel.exact_window(egui::vec2(800., 260.)).frame();
+        settle(&mut panel);
+        let in_sight =
+            |panel: &Panel, text: &str| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(rect.shrink(0.5)));
+        assert!(in_sight(&panel, "Sample"), "the window shows its start");
+        {
+            let ctx = panel.ctx().clone();
+            let mut app = panel.app();
+            let mut studio = app.ui.font_studio.take().unwrap();
+            super::update(&mut studio, &mut app, &ctx, Some((Asked::Install, Caller::User)));
+            app.ui.font_studio = Some(studio);
+            crate::background::wait_lookups(&mut app);
+        }
+        settle(&mut panel);
+        settle(&mut panel);
+        assert!(in_sight(&panel, UP_TO_DATE));
     }
 
     #[test]
