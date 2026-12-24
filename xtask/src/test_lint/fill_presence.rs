@@ -21,7 +21,7 @@
 
 use super::empty_maximum::{call_end, parts, plain};
 use super::flow::{Callable, Source, Span, arguments, binding, callables, locals, receiver, unborrowed};
-use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident, macro_calls, norm, skip_ws};
+use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident, macro_calls, norm, skip_ws, words};
 
 /// The names of a tuple's entry that says whether its path is filled.
 const FLAGS: &[&str] = &["fill", "filled", "is_filled", "has_fill"];
@@ -148,7 +148,7 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
             || used_again(file, all, t, value, &idle);
     }
     // `held(&mut s)` can give another list after each step of the test.
-    if text.contains("&mut") {
+    if words(m, b"mut", list.0, list.1).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b"&")) {
         return false;
     }
     // The masked source has no text in its strings.
@@ -261,6 +261,7 @@ mod tests {
             assert_eq!(in_test(&format!("let art = leaves(&n);\n{look}\n{asked}")), 0, "{look}");
         }
         assert_eq!(in_test("assert!(leaves(&n).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&leaves(&n)), square);"), 0);
+        assert_eq!(in_test("assert!(leaves(&muted).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&leaves(&muted)), square);"), 0);
         assert_eq!(in_test("let out = export(&n);\nassert!(out.paths.iter().any(|(_, fill, _)| *fill));\nassert_eq!(out.bounds(), square);"), 0);
         assert_eq!(in_test(&format!("for art in arts() {{\n{asked}\n}}")), 0, "a list that a loop gives");
         // The list has another name, or the expression of its `let` comes again.
