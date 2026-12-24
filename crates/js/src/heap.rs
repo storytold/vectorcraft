@@ -285,6 +285,8 @@ pub(crate) enum Class {
     Proxy(Box<ProxyData>),
     /// An `XMPMeta` object and its metadata ([`crate::xmp_classes`]).
     Xmp(Box<crate::xmp::Meta>),
+    /// An `XMPIterator` object and its walk ([`crate::xmp_classes`]).
+    XmpIterator(Box<crate::xmp::walk::Walk>),
     /// An object the `XMPFile` constructor made ([`crate::xmp_classes`]).
     XmpFile(Box<PropMap<Value>>),
     /// A module namespace object (ECMA-262 2015 section 9.4.6): its own properties are the
@@ -613,9 +615,13 @@ impl Class {
             Class::XmlList(_) => "XMLList",
             Class::Namespace(_) => "Namespace",
             Class::QName { .. } => "QName",
-            Class::ScriptUiPath(_) | Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) | Class::Activation(_) => {
-                "Object"
-            }
+            Class::ScriptUiPath(_)
+            | Class::XmlFilter(_)
+            | Class::Xmp(_)
+            | Class::XmpIterator(_)
+            | Class::XmpFile(_)
+            | Class::PromiseRecord(_)
+            | Class::Activation(_) => "Object",
             Class::Promise(_) => "Promise",
             Class::Math => "Math",
             Class::Json => "JSON",
@@ -1290,6 +1296,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             extra = VIEW_BYTES;
         }
         Class::Xmp(meta) => extra = meta.heap_bytes(),
+        Class::XmpIterator(walk) => extra = walk.heap_bytes(),
         Class::XmpFile(fields) => {
             for (name, value) in fields.iter() {
                 strings.add_key(name);
