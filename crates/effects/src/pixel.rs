@@ -22,7 +22,9 @@ mod distort;
 mod edges;
 mod loaded;
 mod paint;
+mod patches;
 mod pixelate;
+mod plaster;
 mod sharpen;
 mod sketch;
 mod sketch_ink;
@@ -116,36 +118,36 @@ pub enum PixelFx {
     /// Artistic › Cutout: flat pieces of colour in `levels` (2..8) steps per channel, their
     /// edges as simple as `simplicity` (0..10) and as faithful as `fidelity` (1..3) say.
     Cutout { levels: f64, simplicity: f64, fidelity: f64 },
-    /// Artistic › Dry Brush: short strokes along the form with darkened edges; `size` (1..10) is the
-    /// brush length, `detail` (0..10) how much detail is kept, `texture` (1..3) the edge and bristle
-    /// contrast.
+    /// Artistic › Dry Brush: small flat dabs with crisp borders; `size` (1..10) is the brush width,
+    /// `detail` (0..10) how much detail is kept, `texture` (1..3) how strong the dabs' colours are.
     DryBrush { size: f64, detail: f64, texture: f64 },
     /// Artistic › Film Grain: monochrome grain in shadows and midtones, a wider bright
     /// highlight area (0..20), and tonal intensity (0..10), preserving coverage.
     FilmGrain { grain: f64, highlight: f64, intensity: f64 },
-    /// Artistic › Fresco: coarse brush dabs on plaster; `brush_size` (1..10), `brush_detail`
-    /// (0..10) and `texture` (1..3).
+    /// Artistic › Fresco: coarse dabs on dark plaster, the tones spread to black and white; the dabs
+    /// widen with `brush_size` (1..10) and narrow with `brush_detail` (0..10), and `texture` (1..3)
+    /// darkens busy areas.
     Fresco { brush_size: f64, brush_detail: f64, texture: f64 },
     /// Artistic › Smudge Stick: the dark areas smudged along short diagonal strokes `stroke`
     /// (0..10) long, the light areas (widened by `highlight`, 0..20) smudged longer and lightened
     /// by up to `intensity` (0..10).
     SmudgeStick { stroke: f64, highlight: f64, intensity: f64 },
-    /// Artistic › Sponge: soft blobs of lighter and darker colour about `brush` (0..10) large,
-    /// contrasting as `definition` (0..25) says, their edges as soft as `smoothness` (1..15).
+    /// Artistic › Sponge: flat blobs of lighter and darker colour, contrasting as `definition`
+    /// (0..25) says, larger with `brush` (0..10) and simpler with `smoothness` (1..15).
     Sponge { brush: f64, definition: f64, smoothness: f64 },
-    /// Artistic › Watercolor: detail simplified by a brush of `detail` (1..14), edges saturated,
-    /// shadows deepened by `shadow` (0..10), `texture` (1..3) grains of paper showing.
+    /// Artistic › Watercolor: flat washes with dark borders, larger the smaller `detail` (1..14)
+    /// is, the shadows deepened by `shadow` (0..10), and tide lines as strong as `texture` (1..3).
     Watercolor { detail: f64, shadow: f64, texture: u32 },
     /// Artistic › Neon Glow: dimmed greys lit by `colour` (straight RGB, 0..1) glowing from the
     /// light areas (`size` above 0) or the dark ones (below 0), spread by |`size`| (-24..24), as
     /// strong as `brightness` (0..50).
     NeonGlow { size: f64, brightness: f64, colour: [f32; 3] },
-    /// Artistic › Paint Daubs: dabs `size` (1..50) points apart, as sharp as `sharpness` (0..40),
-    /// with brush `kind`.
+    /// Artistic › Paint Daubs: thick dabs `size` (1..50) points wide, sharpened by `sharpness`
+    /// (0..40), with brush `kind`.
     PaintDaubs { size: f64, sharpness: f64, kind: PaintDaubBrush },
-    /// Artistic › Palette Knife: knife strokes `stroke_size` (1..50) long smear the colours;
-    /// `stroke_detail` (1..3) keeps more original detail when higher; `softness` (0..10) softens
-    /// the strokes.
+    /// Artistic › Palette Knife: flat patches about `stroke_size` (1..50) points wide;
+    /// `stroke_detail` (1..3) keeps more of their outlines' detail when higher; `softness` (0..10)
+    /// blurs them.
     PaletteKnife { stroke_size: f64, stroke_detail: f64, softness: f64 },
     /// Artistic › Plastic Wrap: specular highlights as strong as `highlight` (0..20) on a relief
     /// wrinkled by `detail` (0..15) and softened by `smoothness` (1..15).
@@ -264,22 +266,22 @@ pub enum PixelFx {
     ColorHalftone { max_radius: f64, angles: [f64; 4] },
     /// Pixelate › Crystallize: polygons of solid colour around random points about `cell` apart.
     Crystallize { cell: f64 },
-    /// Pixelate › Mezzotint: every colour channel fully on or off against a random pattern.
+    /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern.
     Mezzotint { kind: Mezzotint },
-    /// Pixelate › Pointillize: random dots about `cell` across of the object's colours on a white
-    /// canvas.
+    /// Pixelate › Pointillize: closely packed random dots `cell` across of the object's colours,
+    /// each a little off, on a white canvas.
     Pointillize { cell: f64 },
-    /// Texture › Craquelure: cracked relief plaster, plates about `spacing` apart, cracks as deep
-    /// as `depth` (0..10), lit as brightly as `brightness` (0..10).
+    /// Texture › Craquelure: relief plaster lit from the top, cracks about `spacing` apart, as deep
+    /// as `depth` (0..10) and as light as `brightness` (0..10).
     Craquelure { spacing: f64, depth: f64, brightness: f64 },
     /// Texture › Grain: noise of `kind` as strong as `intensity` (0..100), the image's contrast
     /// set by `contrast` (0..100, 50 leaves it).
     Grain { intensity: f64, contrast: f64, kind: Grain },
-    /// Texture › Mosaic Tiles: irregular tiles about `tile` across with sunken grout `grout` / 2
-    /// wide (1..15), lightened by `lighten` (0..10).
+    /// Texture › Mosaic Tiles: rough square tiles `tile` across with sunken grout `grout` wide
+    /// (1..15), lightened by `lighten` (0..10), in relief lit from the top.
     MosaicTiles { tile: f64, grout: f64, lighten: f64 },
-    /// Texture › Patchwork: squares `square` across of the colour around their centres, raised by
-    /// up to `relief` (0..25).
+    /// Texture › Patchwork: squares `square` + 5 points across of the brightened colour around their
+    /// centres, lit from the top as strongly as `relief` (0..25).
     Patchwork { square: f64, relief: f64 },
     /// Texture › Stained Glass: panes about `cell` across leaded `border` / 2 wide (1..20) in
     /// black, lit at the centre by `light` (0..10).
@@ -358,7 +360,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.dryBrush" => PixelFx::DryBrush {
             size: num(p, "brushSize", 2.0).clamp(1.0, 10.0),
-            detail: num(p, "brushDetail", 10.0).clamp(0.0, 10.0),
+            detail: num(p, "brushDetail", 8.0).clamp(0.0, 10.0),
             texture: num(p, "texture", 1.0).round().clamp(1.0, 3.0),
         },
         "artistic.neonGlow" => PixelFx::NeonGlow {
@@ -367,9 +369,9 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             colour: crate::raster::color_param(p, vectorcraft_doc::color::Color::rgb(0.3, 0.65, 1.0)).to_rgb(),
         },
         "artistic.paletteKnife" => PixelFx::PaletteKnife {
-            stroke_size: num(p, "strokeSize", 10.0).clamp(1.0, 50.0),
-            stroke_detail: num(p, "strokeDetail", 2.0).clamp(1.0, 3.0),
-            softness: num(p, "softness", 3.0).clamp(0.0, 10.0),
+            stroke_size: num(p, "strokeSize", 25.0).clamp(1.0, 50.0),
+            stroke_detail: num(p, "strokeDetail", 3.0).clamp(1.0, 3.0),
+            softness: num(p, "softness", 0.0).clamp(0.0, 10.0),
         },
         "artistic.posterEdges" => PixelFx::PosterEdges {
             thickness: num(p, "edgeThickness", 2.0).clamp(0.0, 10.0),
@@ -401,7 +403,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "artistic.fresco" => PixelFx::Fresco {
             brush_size: num(p, "brushSize", 2.0).clamp(1.0, 10.0),
-            brush_detail: num(p, "brushDetail", 10.0).clamp(0.0, 10.0),
+            brush_detail: num(p, "brushDetail", 8.0).clamp(0.0, 10.0),
             texture: num(p, "texture", 1.0).round().clamp(1.0, 3.0),
         },
         "artistic.smudgeStick" => PixelFx::SmudgeStick {
@@ -420,8 +422,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             texture: num(p, "texture", 1.0).clamp(1.0, 3.0).round() as u32,
         },
         "artistic.paintDaubs" => PixelFx::PaintDaubs {
-            size: num(p, "brushSize", 10.0).clamp(1.0, 50.0),
-            sharpness: num(p, "sharpness", 25.0).clamp(0.0, 40.0),
+            size: num(p, "brushSize", 8.0).clamp(1.0, 50.0),
+            sharpness: num(p, "sharpness", 7.0).clamp(0.0, 40.0),
             kind: PaintDaubBrush::parse(text(p, "brushType", "simple")),
         },
         "artistic.plasticWrap" => PixelFx::PlasticWrap {
@@ -588,13 +590,12 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             contrast: num(p, "contrast", 50.0).clamp(0.0, 100.0),
             kind: Grain::parse(text(p, "grainType", "regular")),
         },
-        "texture.mosaicTiles" => PixelFx::MosaicTiles {
-            tile: num(p, "tileSize", 12.0).clamp(2.0, 100.0),
-            grout: num(p, "groutWidth", 3.0).clamp(1.0, 15.0),
-            lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0),
-        },
+        "texture.mosaicTiles" => {
+            PixelFx::MosaicTiles { tile: TILE_SIZE.drawn(p), grout: GROUT_WIDTH.drawn(p), lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0) }
+        }
         "texture.patchwork" => {
-            PixelFx::Patchwork { square: num(p, "squareSize", 4.0).clamp(0.0, 10.0), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
+            let sizes = plaster::PATCH_SIZES;
+            PixelFx::Patchwork { square: SQUARE_SIZE.drawn(p).clamp(*sizes.start(), *sizes.end()), relief: num(p, "relief", 8.0).clamp(0.0, 25.0) }
         }
         "texture.stainedGlass" => PixelFx::StainedGlass {
             cell: num(p, "cellSize", 10.0).clamp(2.0, 50.0),
@@ -638,7 +639,6 @@ impl PixelFx {
             PixelFx::SmartBlur { radius, .. } => radius,
             PixelFx::AccentedEdges { .. } => 0.0,
             // Strokes reach out of the object as far as they reach into it.
-            PixelFx::PaletteKnife { stroke_size, softness, .. } => artistic::palette_knife_reach(stroke_size, softness),
             PixelFx::AngledStrokes { length, .. }
             | PixelFx::GraphicPen { length, .. }
             | PixelFx::InkOutlines { length, .. }
@@ -665,9 +665,12 @@ impl PixelFx {
             PixelFx::BasRelief { .. } | PixelFx::Charcoal { .. } | PixelFx::Photocopy { .. } | PixelFx::Stamp { .. } => 0.0,
             PixelFx::WaterPaper { fiber_length, .. } => sketch::water_paper_shift(fiber_length),
             PixelFx::GlowingEdges { width, smoothness, .. } => width.max(smoothness * 3.0),
-            PixelFx::PaintDaubs { size, .. } => artistic::paint_daub_radius(size),
-            // These three keep the object's coverage.
-            PixelFx::SmudgeStick { .. } | PixelFx::Sponge { .. } | PixelFx::Watercolor { .. } => 0.0,
+            // These keep the object's coverage.
+            PixelFx::SmudgeStick { .. }
+            | PixelFx::Sponge { .. }
+            | PixelFx::Watercolor { .. }
+            | PixelFx::PaintDaubs { .. }
+            | PixelFx::PaletteKnife { .. } => 0.0,
             PixelFx::FilmGrain { .. }
             | PixelFx::ColoredPencil { .. }
             | PixelFx::Fresco { .. }
@@ -682,20 +685,21 @@ impl PixelFx {
             | PixelFx::Craquelure { .. }
             | PixelFx::Grain { .. }
             | PixelFx::MosaicTiles { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::Pointillize { .. }
             | PixelFx::Texturizer { .. }
             | PixelFx::DeInterlace { .. }
             | PixelFx::NtscColors => 0.0,
-            // A crystal's, dot's or pane's point inside the object reaches out by up to its cell.
-            PixelFx::Crystallize { cell } | PixelFx::Pointillize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
-            // A square whose centre is on the object is drawn whole.
-            PixelFx::Patchwork { square, .. } => square.max(1.0),
+            // A crystal's or pane's point inside the object reaches out by up to its cell.
+            PixelFx::Crystallize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
             PixelFx::Svg(ref f) => f.outset(bounds),
         }
     }
 
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur).
+    /// (Radial Blur). It holds for pixels up to a point in size: larger ones reach farther, as the
+    /// filters read whole pixels.
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
@@ -703,10 +707,11 @@ impl PixelFx {
             PixelFx::SmartBlur { radius, samples, .. } => Some(blur::edge_reach(radius, samples)),
             PixelFx::SmudgeStick { stroke, .. } => Some(paint::smudge_reach(stroke)),
             PixelFx::Sponge { brush, smoothness, .. } => Some(paint::sponge_reach(brush, smoothness)),
-            PixelFx::Watercolor { detail, .. } => Some(paint::watercolor_reach(detail)),
             PixelFx::AccentedEdges { width, smoothness, .. } => Some(brushstrokes::accent_reach(width, smoothness)),
+            PixelFx::PaletteKnife { stroke_size, stroke_detail, softness } => {
+                Some(artistic::palette_knife_reach(stroke_size, stroke_detail, softness))
+            }
             // The strokes, and the softened tones that choose them.
-            PixelFx::PaletteKnife { stroke_size, softness, .. } => Some(artistic::palette_knife_reach(stroke_size, softness)),
             PixelFx::AngledStrokes { length, .. } | PixelFx::GraphicPen { length, .. } => {
                 Some(brushstrokes::stroke_reach(length).max(brushstrokes::TONE_REACH))
             }
@@ -736,15 +741,17 @@ impl PixelFx {
             PixelFx::ChalkCharcoal { .. } => Some(sketch::CHALK_CHARCOAL_REACH),
             PixelFx::ConteCrayon { .. } => Some(sketch::CONTE_REACH),
             PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } | PixelFx::HalftonePattern { .. } | PixelFx::Reticulation { .. } => Some(0.0),
-            PixelFx::Fresco { brush_size, brush_detail, .. } => Some(artistic::fresco_reach(brush_size, brush_detail)),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
-            PixelFx::PaintDaubs { size, .. } => Some(artistic::paint_daub_radius(size) + size * 0.15),
+            PixelFx::PaintDaubs { size, kind, .. } => Some(artistic::paint_daub_reach(size, kind)),
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and the peak-normalized edges of Glowing Edges come from the whole
-            // object. The five filters of `sketch_relief` measure where the object ends.
+            // Cutout's palette, the tones Fresco and Watercolor spread, and the peak-normalized edges
+            // of Glowing Edges come from the whole object. The five filters of `sketch_relief` measure
+            // where the object ends.
             PixelFx::Cutout { .. }
+            | PixelFx::Fresco { .. }
+            | PixelFx::Watercolor { .. }
             | PixelFx::GlowingEdges { .. }
             | PixelFx::BasRelief { .. }
             | PixelFx::Chrome { .. }
@@ -758,12 +765,14 @@ impl PixelFx {
             PixelFx::PosterEdges { thickness, .. } => Some(3.0 * (0.3 + 0.25 * thickness) + 1.0),
             PixelFx::Underpainting { brush_size, .. } => Some(3.0 * (0.1 * brush_size.max(0.25)) + 1.0),
             // The dots' points, and the softened colour around them.
-            PixelFx::Pointillize { cell } => Some(2.5 * cell),
-            // The softened tones around the pixel.
-            PixelFx::Craquelure { spacing, .. } => Some(3.0 * texture::CONTOUR_SOFTNESS * spacing),
-            PixelFx::Grain { .. } | PixelFx::MosaicTiles { .. } | PixelFx::Texturizer { .. } => Some(0.0),
-            // The square's or pane's point, and the softened colour around it.
-            PixelFx::Patchwork { square, .. } => Some(2.0 * square.max(1.0)),
+            PixelFx::Pointillize { cell } => Some(pixelate::pointillize_reach(cell)),
+            // The softened tones around the pixel, and the slope of the surface there.
+            PixelFx::Craquelure { spacing, .. } => Some(plaster::craquelure_reach(spacing)),
+            PixelFx::MosaicTiles { .. } => Some(plaster::RELIEF_REACH),
+            PixelFx::Grain { .. } | PixelFx::Texturizer { .. } => Some(0.0),
+            // The centres of the squares above and below, and the softened colour around them.
+            PixelFx::Patchwork { square, .. } => Some(plaster::patchwork_reach(square)),
+            // The pane's point, and the softened colour around it.
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
             // The lines above and below.
             PixelFx::DeInterlace { .. } => Some(video::MAX_LINE),
@@ -853,10 +862,10 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
             PixelFx::Mezzotint { kind } => pixelate::mezzotint(px, w, h, space, kind),
             PixelFx::Pointillize { cell } => pixelate::pointillize(px, w, h, space, cell),
-            PixelFx::Craquelure { spacing, depth, brightness } => texture::craquelure(px, w, h, space, spacing, depth, brightness),
+            PixelFx::Craquelure { spacing, depth, brightness } => plaster::craquelure(px, w, h, space, spacing, depth, brightness),
             PixelFx::Grain { intensity, contrast, kind } => texture::grain(px, w, h, space, intensity, contrast, kind),
-            PixelFx::MosaicTiles { tile, grout, lighten } => texture::mosaic_tiles(px, w, h, space, tile, grout, lighten),
-            PixelFx::Patchwork { square, relief } => texture::patchwork(px, w, h, space, square, relief),
+            PixelFx::MosaicTiles { tile, grout, lighten } => plaster::mosaic_tiles(px, w, h, space, tile, grout, lighten),
+            PixelFx::Patchwork { square, relief } => plaster::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
@@ -884,6 +893,82 @@ const TIE: f64 = 1e-9;
 
 /// The intrinsic texture frame kept when geometry effects are expanded.
 const TEXTURE_BASIS: &str = "_textureBasis";
+
+/// The sizes that scaling an object with its effects took past their ranges, by parameter: it tells
+/// them from sizes out of range that someone typed ([`ScaledSize::drawn`]).
+const SCALED: &str = "_scaled";
+
+/// A size that scaling an object with its effects can take past the range the effect documents.
+struct ScaledSize {
+    key: &'static str,
+    default: f64,
+    range: (f64, f64),
+    /// How much longer than the size what it draws is. The whole of it scales.
+    extra: f64,
+}
+
+const TILE_SIZE: ScaledSize = ScaledSize { key: "tileSize", default: 12.0, range: (2.0, 100.0), extra: 0.0 };
+const GROUT_WIDTH: ScaledSize = ScaledSize { key: "groutWidth", default: 3.0, range: (1.0, 15.0), extra: 0.0 };
+const SQUARE_SIZE: ScaledSize = ScaledSize { key: "squareSize", default: 4.0, range: (0.0, 10.0), extra: plaster::PATCH_EXTRA };
+
+fn scaled_sizes(id: &str) -> &'static [ScaledSize] {
+    match id {
+        "texture.mosaicTiles" => &[TILE_SIZE, GROUT_WIDTH],
+        "texture.patchwork" => &[SQUARE_SIZE],
+        _ => &[],
+    }
+}
+
+impl ScaledSize {
+    fn scale(&self, v: f64, s: f64) -> f64 {
+        (v + self.extra) * s - self.extra
+    }
+
+    /// The size that parameters `p` draw: the one they give, held to the range, or to the size that
+    /// scaling reached where that lies further out (at most a thousand times either way).
+    fn drawn(&self, p: &Value) -> f64 {
+        let (lo, hi) = self.range;
+        let reached = p.get(SCALED).and_then(|m| m.get(self.key)).and_then(Value::as_f64);
+        let (from, to) = reached.map_or((lo, hi), |v| {
+            let v = v.clamp(self.scale(lo, 1e-3), self.scale(hi, 1e3));
+            (lo.min(v), hi.max(v))
+        });
+        num(p, self.key, self.default).clamp(from, to)
+    }
+}
+
+/// Distance `v` of parameter `key` of effect `id`, scaled by `s`.
+pub(crate) fn scale_length(id: &str, key: &str, v: f64, s: f64) -> f64 {
+    scaled_sizes(id).iter().find(|size| size.key == key).map_or(v * s, |size| size.scale(v, s))
+}
+
+/// Keep in `p`, the parameters of effect `id` scaled by `s`, how far past their ranges this took
+/// the sizes that the parameters `before` drew.
+pub(crate) fn keep_scaled(id: &str, before: &Value, p: &mut Value, s: f64) {
+    let sizes = scaled_sizes(id);
+    let Some(p) = p.as_object_mut().filter(|_| !sizes.is_empty()) else { return };
+    let mut past = serde_json::Map::new();
+    for size in sizes {
+        let (v, (lo, hi)) = (size.scale(size.drawn(before), s), size.range);
+        // Scaled back to an end of the range but for rounding, a size is in range.
+        if v.is_finite() && !(lo - 1e-9..=hi + 1e-9).contains(&v) {
+            past.insert(size.key.into(), serde_json::json!(v));
+        }
+    }
+    if past.is_empty() {
+        p.remove(SCALED);
+    } else {
+        p.insert(SCALED.into(), Value::Object(past));
+    }
+}
+
+/// Can `v` be the `_scaled` of effect `id`: an object of numbers for the sizes that the effect
+/// draws past their ranges once they are scaled? `None` for an effect without such sizes.
+pub fn valid_scaled(id: &str, v: &Value) -> Option<bool> {
+    let sizes = scaled_sizes(id);
+    let valid = |m: &serde_json::Map<String, Value>| m.iter().all(|(k, v)| v.is_number() && sizes.iter().any(|size| size.key == k));
+    (!sizes.is_empty()).then(|| v.as_object().is_some_and(valid))
+}
 
 /// Read a stored texture frame: four finite linear coefficients with a finite inverse.
 /// Rendering and command validation use the same rule for saved effect parameters.
@@ -1349,6 +1434,10 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_paint;
+#[cfg(test)]
+mod tests_patches;
+#[cfg(test)]
+mod tests_plaster;
 #[cfg(test)]
 mod tests_relief;
 #[cfg(test)]

@@ -402,7 +402,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                     return std::sync::Arc::new(art);
                 }
                 let (ig, mut it) = crate::bake::apply_item(item, carried, &g, &ctx);
-                crate::bake::clear_item_effects(&mut it);
+                crate::bake::clear_item_effects(&mut it, ctx.seed);
                 let mut piece = Node::path(n.id, ig, Appearance { items: vec![it], ..Default::default() });
                 if let NodeKind::Path { rule: r, .. } = &mut piece.kind {
                     *r = rule;

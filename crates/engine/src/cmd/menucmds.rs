@@ -16,9 +16,10 @@ use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use super::edit::{duplicate_in, selected_roots, selected_roots_to_transform};
+use super::newdoc::{side_error, side_in_range};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, fileio, find_command, has_doc,
-    has_selected_member, has_selection, switch_or,
+    has_selected_member, has_selection, number_or, switch_or,
 };
 
 /// Session-level (not saved) state owned by the menu commands.
@@ -180,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to Artboards",
             ["Object", "Artboards"],
             None,
-            "{} turn each selected object's bounds into a new artboard (the objects are removed) → {artboards}",
+            "{offset?: pt (default: prefs convertToArtboardsOffset, 0; grows each artboard by that much on every side, a negative one shrinks it)} turn each selected object's bounds into a new artboard (the objects are removed; one with no area, or that a negative offset leaves no width or height, makes no artboard and stays) → {artboards: how many were made, warning? (objects too small for the negative offset were kept, and stay selected)}",
             has_selection,
             convert_to_artboards
         ),
@@ -1991,19 +1992,51 @@ fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
 
 // ---------- Artboards ----------
 
-fn convert_to_artboards(s: &mut Session, _: &Value) -> Result<Value> {
+/// Turns each selected object that has an area into an artboard of its bounds, each side moved out by
+/// `offset` points (in when it is negative; default: prefs convertToArtboardsOffset). An object that a
+/// negative offset leaves no width or height stays in the document, selected, and the reply's `warning` counts them.
+fn convert_to_artboards(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "artboard.convertToArtboards";
+    // Steps saved before the offset existed name none: they play back at the objects' bounds.
+    let default = if s.replaying() { 0.0 } else { s.prefs.convert_to_artboards_offset };
+    let offset = number_or(p, "offset", default, CMD)?;
     let roots = selected_roots(s)?;
-    let n = s.edit("Convert to Artboards", |d, sel| {
+    s.note_journal("offset", json!(offset));
+    let (n, kept) = s.edit("Convert to Artboards", |d, sel| {
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
+        let has_area = |r: &Rect| r.width() > 0.0 && r.height() > 0.0;
         let symbols = d.symbol_boxes();
-        let boxes: Vec<(NodeId, Rect)> = roots.iter().filter_map(|id| Some((*id, d.node(*id)?.geometric_bounds_with(&symbols)?))).collect();
+        let mut boxes: Vec<(NodeId, Rect)> =
+            roots.iter().filter_map(|id| Some((*id, d.node(*id)?.geometric_bounds_with(&symbols)?))).filter(|(_, b)| has_area(b)).collect();
+        if boxes.is_empty() {
+            return Err(EngineError::Other("Convert to Artboards: selection has no area".into()));
+        }
+        let mut kept = vec![];
+        if offset != 0.0 {
+            for (_, b) in &mut boxes {
+                *b = b.inflate(offset, offset);
+            }
+            if offset < 0.0 {
+                // A side the offset takes up whole can come out a rounding error wide.
+                boxes.retain(|(id, b)| {
+                    let left = b.width() > 1e-6 && b.height() > 1e-6;
+                    if !left {
+                        kept.push(*id);
+                    }
+                    left
+                });
+            }
+            if boxes.is_empty() {
+                return Err(EngineError::Other("Convert to Artboards: the negative offset is too large for the selected objects".into()));
+            }
+            if offset > 0.0 && boxes.iter().any(|(_, b)| !side_in_range(b.width()) || !side_in_range(b.height())) {
+                return Err(side_error(CMD, d.units));
+            }
+        }
         let mut converted = vec![];
         // The highest artboard id the document has, kept up to date as artboards are added.
         let mut top = d.artboards.iter().map(|a| a.id).max();
         for (id, b) in boxes {
-            if b.width() <= 0.0 || b.height() <= 0.0 {
-                continue;
-            }
             // Named one past the highest artboard id the document has, whatever id it is given.
             let number = top.map_or(1, |m| m.saturating_add(1));
             let aid = d.next_artboard_id_above(top);
@@ -2022,14 +2055,15 @@ fn convert_to_artboards(s: &mut Session, _: &Value) -> Result<Value> {
             });
             converted.push(id);
         }
-        if converted.is_empty() {
-            return Err(EngineError::Other("Convert to Artboards: selection has no area".into()));
-        }
         d.remove_many(&converted)?;
-        sel.clear();
-        Ok(converted.len())
+        sel.set(kept.iter().copied());
+        Ok((converted.len(), kept.len()))
     })?;
-    Ok(json!({ "artboards": n }))
+    let mut reply = json!({ "artboards": n });
+    if kept > 0 {
+        reply["warning"] = json!(format!("Convert to Artboards: {kept} selected object(s) too small for the negative offset were kept"));
+    }
+    Ok(reply)
 }
 
 fn rearrange_artboards(s: &mut Session, p: &Value) -> Result<Value> {
