@@ -979,8 +979,8 @@ fn rearrange_refuses_bad_indices_and_at() {
         (json!({"indices": [0, 1], "at": [1]}), "invalid parameters for `artboard.rearrange`: `at` must be [x, y]"),
         (json!({"indices": [0, 1], "at": "0,0"}), "invalid parameters for `artboard.rearrange`: `at` must be [x, y]"),
         (json!({"at": [0, "1"]}), "invalid parameters for `artboard.rearrange`: `at` must be [x, y]"),
-        (json!({"indices": [0], "at": [1e20, 0]}), "result would exceed the canvas (coordinates out of range)"),
-        (json!({"at": [0, -4.000001e6]}), "result would exceed the canvas (coordinates out of range)"),
+        (json!({"indices": [0], "at": [1e20, 0]}), crate::ARTBOARD_OFF_DRAWING_AREA_ERR),
+        (json!({"at": [0, -4.000001e6]}), crate::ARTBOARD_OFF_DRAWING_AREA_ERR),
     ] {
         let err = s.execute("artboard.rearrange", &p).unwrap_err().to_string();
         assert_eq!(err, msg, "{p}");

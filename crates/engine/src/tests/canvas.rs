@@ -264,7 +264,7 @@ fn an_infinite_canvas_moves_art_past_the_standard_limit() {
     let mut standard = new_doc("standard");
     rect(&mut standard);
     let e = standard.execute("object.move", &json!({"dx": far, "dy": 0})).unwrap_err().to_string();
-    assert!(e.contains("out of range"), "{e}");
+    assert!(e.contains(crate::OFF_DRAWING_AREA_ERR), "{e}");
     let mut infinite = new_doc("infinite");
     rect(&mut infinite);
     infinite.execute("object.move", &json!({"dx": far, "dy": 0})).unwrap();
@@ -295,7 +295,7 @@ fn transform_each_moves_art_across_an_infinite_canvas() {
     rect(&mut standard);
     let before = bounds(&standard);
     let e = standard.execute("object.transformEach", &move_each).unwrap_err().to_string();
-    assert!(e.contains("out of range"), "{e}");
+    assert!(e.contains(crate::OFF_DRAWING_AREA_ERR), "{e}");
     assert_eq!(bounds(&standard), before);
 }
 

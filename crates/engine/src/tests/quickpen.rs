@@ -2278,6 +2278,7 @@ fn path_quick_pen_draws_on_a_turned_key_where_the_canvas_shows_it() {
 #[test]
 fn drawn_pieces_join_the_points_of_a_turned_key_far_from_the_origin() {
     let mut s = session();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
     let (line, blend) = quarter_turned_line(&mut s, false);
     bend(&mut s, blend, 80.0, 90.0);
     let (mut short, mut added) = (0, 0);
