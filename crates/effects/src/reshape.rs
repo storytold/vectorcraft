@@ -1934,7 +1934,7 @@ fn unmark_instances(n: &mut Node) {
         n.extras_mut().instance_art = false;
     }
     for c in n.children_mut().into_iter().flatten() {
-        if c.children().is_some() {
+        if c.extras().instance_art || c.children().is_some() {
             unmark_instances(Arc::make_mut(c));
         }
     }
