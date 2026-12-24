@@ -1875,7 +1875,8 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     r
 }
 
-fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
+/// Adds what [`super::colormgmt::paste_profiles`] reported to a paste's `reply`.
+pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
     if report.iter().any(|line| line["blackPointCompensationSkipped"] == true) {
         reply["warning"] = json!(super::colormgmt::CMYK_BPC_WARNING);
     }

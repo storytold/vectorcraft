@@ -40,13 +40,18 @@ fn doc_with(text: &str) -> (Session, NodeId) {
 /// Two threaded area frames, the first one line high, with the text of each. The one paragraph of
 /// their story starts in the first and goes on in the second.
 fn threaded() -> (Session, (NodeId, String), (NodeId, String)) {
+    threaded_with("alpha beta gamma delta epsilon zeta eta theta")
+}
+
+/// [`threaded`] with the story `story`.
+fn threaded_with(story: &str) -> (Session, (NodeId, String), (NodeId, String)) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let mut area = |x: f64, width: f64, height: f64, text: &str| {
         let params = json!({"x": x, "y": 10, "text": text, "size": 12, "area": {"width": width, "height": height}});
         NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap())
     };
-    let a = area(10.0, 90.0, 18.0, "alpha beta gamma delta epsilon zeta eta theta");
+    let a = area(10.0, 90.0, 18.0, story);
     let b = area(150.0, 200.0, 200.0, "");
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     s.execute("text.thread.create", &json!({})).unwrap();
@@ -713,6 +718,36 @@ fn type_copied_as_objects_and_plain_pastes_take_the_attributes_of_the_text_aroun
     s.execute("clipboard.importText", &json!({"text": "x\u{b}y"})).unwrap();
     let out = log(&mut s, &format!("{FRAME} t.words[1].select(); app.paste(); vc.log(t.contents);"));
     assert_eq!(out, [json!("Big xy")]);
+}
+
+/// Text from another document pasted at the end of a full frame flows into the next one, and the
+/// script's ranges after it move with the text.
+#[test]
+fn text_of_another_document_that_flows_into_the_next_frame_moves_the_ranges_after_it() {
+    // Only one of these words fits in the first frame, whichever follows it.
+    let (mut s, (_, first), (_, second)) = threaded_with("understanding understanding understanding");
+    assert_eq!(first.trim_end(), "understanding");
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let from = s.execute("text.create", &json!({"x": 20, "y": 100, "text": first, "size": 12})).unwrap()["id"].clone();
+    s.execute("charStyle.new", &json!({"name": "Accent", "attrs": {"size": 12}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Accent", "id": from})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    log(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.copy();");
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    let n = first.chars().count();
+    // The first paste puts the same words over the first frame's own, and the second one leaves
+    // that frame as it is.
+    let out = log(
+        &mut s,
+        &format!(
+            "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], c = st.characters[{n}], was = c.contents;\
+             a.textRange.select(); app.paste(); var kept = a.contents; app.paste();\
+             vc.log([st.textRange.contents, a.contents == kept, c.start, c.contents == was]);"
+        ),
+    );
+    let twice = first.clone() + &first + &second;
+    assert_eq!(out, [json!([twice, true, 2 * n, true])]);
+    assert!(s.doc().unwrap().doc.char_styles.iter().any(|x| x.name == "Accent"));
 }
 
 #[test]

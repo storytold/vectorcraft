@@ -1,0 +1,377 @@
+//! Characters copied from type and pasted into type of another document bring the resources they
+//! use: `text.paste`, and `app.paste()` while a script has text selected.
+
+use serde_json::{Value, json};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{CharStyle, CompositeFont, Document, NodeKind, TextObject};
+
+use crate::cmd::clipboard::Clipboard;
+use crate::*;
+
+/// A document with nothing in it, which becomes the active one.
+fn new_doc(s: &mut Session) {
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+}
+
+fn doc(s: &Session) -> &Document {
+    &s.doc().unwrap().doc
+}
+
+fn text(s: &mut Session, text: &str) -> NodeId {
+    NodeId(s.execute("text.create", &json!({"x": 20, "y": 100, "text": text})).unwrap()["id"].as_u64().unwrap())
+}
+
+fn text_of(s: &Session, id: NodeId) -> TextObject {
+    let NodeKind::Text(t) = &doc(s).node(id).unwrap().kind else { panic!("not type") };
+    (**t).clone()
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.active().unwrap().history.undo.len()
+}
+
+/// Copies the whole text of `id`, as Copy in the Type tool does.
+fn copy_type(s: &mut Session, id: NodeId) {
+    s.clipboard = Clipboard::of_type(s.doc().unwrap(), id, Some(0..usize::MAX)).unwrap();
+}
+
+/// `text.paste` over the whole text of `id`.
+fn paste_over(s: &mut Session, id: NodeId) -> Value {
+    let end = text_of(s, id).plain_text().len();
+    s.execute("text.paste", &json!({"id": id.0, "start": 0, "end": end})).unwrap()
+}
+
+fn script(s: &mut Session, source: &str) -> Value {
+    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap_or_else(|e| panic!("{source}: {e}"))
+}
+
+/// A square of `size` pt filled with `color`.
+fn square(s: &mut Session, size: f64, color: &str) -> u64 {
+    let id = s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": size, "height": size})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": color})).unwrap();
+    id
+}
+
+/// A pattern "Dots" made from a square.
+fn dots(s: &mut Session, size: f64, color: &str) {
+    let id = square(s, size, color);
+    s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [id]})).unwrap();
+}
+
+/// A symbol "Mark" of a square, filled with the pattern "Dots" when `patterned`.
+fn mark(s: &mut Session, patterned: bool) {
+    let id = square(s, 10.0, "#00aa00");
+    if patterned {
+        s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Dots"})).unwrap();
+    }
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [id]})).unwrap();
+}
+
+/// The type "Hi" set in a new character style "Accent" with `kerning`.
+fn accented(s: &mut Session, kerning: u32) -> NodeId {
+    let t = text(s, "Hi");
+    s.execute("charStyle.new", &json!({"name": "Accent", "attrs": {"kerning": kerning}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Accent", "id": t.0})).unwrap();
+    t
+}
+
+fn pattern_of(p: &Paint) -> Option<&str> {
+    if let Paint::Pattern { pattern, .. } = p { Some(pattern) } else { None }
+}
+
+fn first(t: &TextObject) -> &CharStyle {
+    &t.runs[0].style
+}
+
+/// A resource that type uses.
+struct Case {
+    kind: &'static str,
+    /// Type "Hi" that uses the resource, in a document that gets it.
+    source: fn(&mut Session) -> NodeId,
+    /// Does the document have the resource?
+    held: fn(&Document) -> bool,
+    /// Is the type linked to it?
+    used: fn(&TextObject) -> bool,
+}
+
+const CASES: [Case; 6] = [
+    Case {
+        kind: "symbol",
+        source: |s| {
+            mark(s, false);
+            let t = text(s, "Hi");
+            s.execute("text.insertInline", &json!({"id": t.0, "at": 1, "symbol": "Mark"})).unwrap();
+            t
+        },
+        held: |d| d.symbols.iter().any(|x| x.name == "Mark"),
+        used: |t| t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|a| a.symbol == "Mark" && a.bounds.is_some()),
+    },
+    Case {
+        kind: "pattern",
+        source: |s| {
+            dots(s, 10.0, "#ff0000");
+            let t = text(s, "Hi");
+            s.execute("paint.setFill", &json!({"ids": [t.0], "swatch": "Dots"})).unwrap();
+            t
+        },
+        held: |d| d.pattern("Dots").is_some(),
+        used: |t| pattern_of(&first(t).fill) == Some("Dots"),
+    },
+    Case {
+        kind: "global swatch",
+        source: |s| {
+            s.execute("swatch.new", &json!({"name": "Brand", "color": "#3080ff", "global": true})).unwrap();
+            let t = text(s, "Hi");
+            s.execute("paint.setFill", &json!({"ids": [t.0], "swatch": "Brand"})).unwrap();
+            t
+        },
+        held: |d| d.swatch("Brand").is_some(),
+        used: |t| matches!(&first(t).fill, Paint::Solid { swatch: Some(name), .. } if name == "Brand"),
+    },
+    Case {
+        kind: "character style",
+        source: |s| accented(s, 40),
+        held: |d| d.char_styles.iter().any(|x| x.name == "Accent"),
+        used: |t| first(t).style_name.as_deref() == Some("Accent"),
+    },
+    Case {
+        kind: "paragraph style",
+        source: |s| {
+            let t = text(s, "Hi");
+            s.execute("paraStyle.new", &json!({"name": "Head", "attrs": {"space_after": 8.0}})).unwrap();
+            s.execute("paraStyle.apply", &json!({"name": "Head", "id": t.0, "start": 0, "end": 2})).unwrap();
+            t
+        },
+        held: |d| d.para_styles.iter().any(|x| x.name == "Head"),
+        used: |t| t.para_at(0).style_name.as_deref() == Some("Head"),
+    },
+    Case {
+        kind: "composite font",
+        source: |s| {
+            let parts = json!({"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": 150}});
+            s.execute("type.compositeFonts.set", &json!({"fonts": [{"name": "CF Type Paste", "parts": parts}]})).unwrap();
+            let t = text(s, "Hi");
+            s.execute("text.setStyle", &json!({"ids": [t.0], "font": "CF Type Paste"})).unwrap();
+            t
+        },
+        held: |d| CompositeFont::named(&d.composite_fonts, "CF Type Paste").is_some(),
+        used: |t| first(t).font_family == "CF Type Paste",
+    },
+];
+
+/// Each kind of resource comes in with the characters that use it, also when the document they were
+/// copied from is closed before the paste. Undo takes the text and the resource back in one step,
+/// and Redo brings both back.
+#[test]
+fn characters_from_another_document_bring_each_kind_of_resource() {
+    for Case { kind, source, held, used } in CASES {
+        for scripted in [false, true] {
+            let at = format!("{kind}, from a script: {scripted}");
+            let mut s = Session::new();
+            new_doc(&mut s);
+            let from = source(&mut s);
+            assert!(held(doc(&s)) && used(&text_of(&s, from)), "{at}: the source uses it");
+            let copied = text_of(&s, from).plain_text();
+            if scripted {
+                s.execute("select.none", &json!({})).unwrap();
+                script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.copy();");
+            } else {
+                copy_type(&mut s, from);
+            }
+            new_doc(&mut s);
+            let into = text(&mut s, "ab");
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("file.close", &json!({"index": 0})).unwrap();
+            assert_eq!(s.documents().len(), 1, "{at}");
+            assert!(!held(doc(&s)), "{at}: the document starts without it");
+            let steps = undo_steps(&s);
+            if scripted {
+                script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.paste();");
+            } else {
+                let v = paste_over(&mut s, into);
+                assert_eq!((&v["added"], &v["renamed"], &v["caret"]), (&json!(1), &json!([]), &json!(copied.len())), "{at}: {v}");
+            }
+            let pasted = text_of(&s, into);
+            assert_eq!(pasted.plain_text(), copied, "{at}");
+            assert!(held(doc(&s)), "{at}: the document gets it");
+            assert!(used(&pasted), "{at}: the text is linked to it");
+            assert_eq!(undo_steps(&s), steps + 1, "{at}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(text_of(&s, into).plain_text(), "ab", "{at}");
+            assert!(!held(doc(&s)), "{at}: Undo takes it back");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(text_of(&s, into), pasted, "{at}");
+            assert!(held(doc(&s)), "{at}: Redo brings it back");
+        }
+    }
+}
+
+/// A character style of the same name that differs comes in renamed, the document's own stays as it
+/// is, and a second paste uses the copy the first one added.
+#[test]
+fn a_style_whose_name_is_taken_comes_in_renamed_once() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = accented(&mut s, 40);
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    let own = accented(&mut s, 10);
+    let styles = doc(&s).char_styles.clone();
+    let into = text(&mut s, "ab");
+    let v = paste_over(&mut s, into);
+    assert_eq!(v["renamed"], json!([{"kind": "charStyle", "from": "Accent", "to": "Accent 2"}]), "{v}");
+    assert_eq!(first(&text_of(&s, into)).style_name.as_deref(), Some("Accent 2"));
+    assert_eq!(first(&text_of(&s, own)).style_name.as_deref(), Some("Accent"));
+    assert_eq!(doc(&s).char_styles.len(), styles.len() + 1);
+    assert_eq!(doc(&s).char_styles[..styles.len()], styles[..]);
+    let again = text(&mut s, "cd");
+    let v = paste_over(&mut s, again);
+    assert_eq!(v["added"], json!(0), "{v}");
+    assert_eq!(first(&text_of(&s, again)).style_name.as_deref(), Some("Accent 2"));
+    assert_eq!(doc(&s).char_styles.len(), styles.len() + 1);
+}
+
+/// A global color whose name the document gives another color takes the document's, unless
+/// `swatchConflict` adds it under a new name.
+#[test]
+fn a_global_color_whose_name_is_taken_takes_the_documents_unless_it_is_added() {
+    let brand = |s: &mut Session, color: &str| {
+        s.execute("swatch.new", &json!({"name": "Brand", "color": color, "global": true})).unwrap();
+    };
+    let mut s = Session::new();
+    new_doc(&mut s);
+    brand(&mut s, "#3080ff");
+    let from = text(&mut s, "Hi");
+    s.execute("paint.setFill", &json!({"ids": [from.0], "swatch": "Brand"})).unwrap();
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    brand(&mut s, "#ff0000");
+    let own = doc(&s).swatch("Brand").unwrap().paint.clone();
+    let named = |s: &Session, id| match &first(&text_of(s, id)).fill {
+        Paint::Solid { swatch, .. } => swatch.clone(),
+        p => panic!("{p:?}"),
+    };
+    let merged = text(&mut s, "ab");
+    paste_over(&mut s, merged);
+    assert_eq!(named(&s, merged).as_deref(), Some("Brand"));
+    assert!(doc(&s).swatch("Brand 2").is_none());
+    let added = text(&mut s, "cd");
+    s.execute("text.paste", &json!({"id": added.0, "start": 0, "end": 2, "swatchConflict": "add"})).unwrap();
+    assert_eq!(named(&s, added).as_deref(), Some("Brand 2"));
+    assert!(doc(&s).swatch("Brand 2").is_some());
+    assert_eq!(doc(&s).swatch("Brand").unwrap().paint, own);
+    let e = s.execute("text.paste", &json!({"id": added.0, "start": 0, "end": 2, "swatchConflict": "ask"})).unwrap_err().to_string();
+    assert!(e.contains("swatchConflict must be"), "{e}");
+}
+
+/// A symbol brings the pattern its art uses, and shows it when the pattern comes in renamed.
+#[test]
+fn a_pasted_symbol_brings_the_pattern_it_uses() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    dots(&mut s, 10.0, "#ff0000");
+    mark(&mut s, true);
+    let from = text(&mut s, "Hi");
+    s.execute("text.insertInline", &json!({"id": from.0, "at": 1, "symbol": "Mark"})).unwrap();
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    dots(&mut s, 30.0, "#0000ff");
+    let into = text(&mut s, "ab");
+    let v = paste_over(&mut s, into);
+    assert_eq!(v["renamed"], json!([{"kind": "pattern", "from": "Dots", "to": "Dots 2"}]), "{v}");
+    let d = doc(&s);
+    let art = &d.symbols.iter().find(|x| x.name == "Mark").unwrap().art;
+    let mut patterns = vec![];
+    art.walk(&mut |n| patterns.extend(pattern_of(&n.appearance.fill_paint()).map(str::to_string)));
+    patterns.dedup();
+    assert_eq!(patterns, ["Dots 2"]);
+    assert!(d.pattern("Dots").is_some() && d.pattern("Dots 2").is_some());
+}
+
+/// In the document the characters were copied from, a paste adds nothing, and pasting them over
+/// themselves makes no undo step. A style deleted since the copy comes back with them.
+#[test]
+fn the_document_the_characters_come_from_gets_only_what_it_lost() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = accented(&mut s, 40);
+    copy_type(&mut s, from);
+    assert!(!s.clipboard.type_brings_resources(s.doc().unwrap()));
+    let steps = undo_steps(&s);
+    let styles = doc(&s).char_styles.clone();
+    let v = paste_over(&mut s, from);
+    assert_eq!((&v["added"], &v["caret"]), (&json!(0), &json!(2)), "{v}");
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(doc(&s).char_styles, styles);
+    s.execute("charStyle.delete", &json!({"name": "Accent"})).unwrap();
+    assert!(s.clipboard.type_brings_resources(s.doc().unwrap()));
+    let into = text(&mut s, "ab");
+    paste_over(&mut s, into);
+    assert!(doc(&s).char_styles.iter().any(|x| x.name == "Accent"));
+    assert_eq!(first(&text_of(&s, into)).style_name.as_deref(), Some("Accent"));
+}
+
+/// A paragraph that joins text of the paragraph it is pasted into takes that paragraph's
+/// attributes, so its own paragraph style is not added.
+#[test]
+fn the_style_of_a_paragraph_that_joins_another_is_not_added() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = text(&mut s, "one\ntwo");
+    for (name, start) in [("Head", 0), ("Body", 4)] {
+        s.execute("paraStyle.new", &json!({"name": name, "attrs": {"space_after": 8.0 + f64::from(start)}})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": name, "id": from.0, "start": start, "end": start + 3})).unwrap();
+    }
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    let into = text(&mut s, "ab");
+    s.execute("text.paste", &json!({"id": into.0, "start": 2, "end": 2})).unwrap();
+    let t = text_of(&s, into);
+    assert_eq!(t.plain_text(), "abone\ntwo");
+    let styles: Vec<Option<String>> = (0..2).map(|i| t.para_at(i).style_name.clone()).collect();
+    assert_eq!(styles[1].as_deref(), Some("Body"));
+    assert_ne!(styles[0].as_deref(), Some("Head"));
+    let names: Vec<&str> = doc(&s).para_styles.iter().map(|x| x.name.as_str()).collect();
+    assert!(names.contains(&"Body") && !names.contains(&"Head"), "{names:?}");
+}
+
+/// With the `pasteTextFormatting` preference `plain`, a script's paste brings no resource.
+#[test]
+fn a_plain_paste_brings_nothing() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    accented(&mut s, 40);
+    s.execute("select.none", &json!({})).unwrap();
+    script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.copy();");
+    s.execute("prefs.set", &json!({"key": "pasteTextFormatting", "value": "plain"})).unwrap();
+    new_doc(&mut s);
+    let into = text(&mut s, "ab");
+    s.execute("select.none", &json!({})).unwrap();
+    script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.paste();");
+    assert_eq!(text_of(&s, into).plain_text(), "Hi");
+    assert_eq!(first(&text_of(&s, into)).style_name.as_deref(), None);
+    assert!(!doc(&s).char_styles.iter().any(|x| x.name == "Accent"));
+}
+
+/// `clear` takes the text out of other type in the same undo step, and a clipboard without
+/// characters copied from type is refused with nothing changed.
+#[test]
+fn text_paste_clears_other_type_and_refuses_other_clipboards() {
+    let mut s = Session::new();
+    new_doc(&mut s);
+    let from = accented(&mut s, 40);
+    copy_type(&mut s, from);
+    new_doc(&mut s);
+    let (into, other) = (text(&mut s, "ab"), text(&mut s, "cd"));
+    let steps = undo_steps(&s);
+    s.execute("text.paste", &json!({"id": into.0, "start": 1, "end": 2, "clear": [other.0]})).unwrap();
+    assert_eq!((text_of(&s, into).plain_text(), text_of(&s, other).plain_text()), ("aHi".to_string(), String::new()));
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("select.set", &json!({"ids": [into.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let before = text_of(&s, into);
+    let e = s.execute("text.paste", &json!({"id": into.0, "start": 0, "end": 0})).unwrap_err().to_string();
+    assert!(e.contains("no characters copied from type"), "{e}");
+    assert_eq!(text_of(&s, into), before);
+    assert_eq!(undo_steps(&s), steps + 1);
+}

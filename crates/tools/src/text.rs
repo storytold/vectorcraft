@@ -296,6 +296,11 @@ pub struct TypeTool {
     /// The copied type that a paste of its plain text brings with its formatting (the `copy`
     /// option).
     clipboard: TypeFragment,
+    /// The copied type is the clipboard's and uses resources the document may lack (`clipboard` in
+    /// the `copy` option): `text.paste` pastes it, which adds them.
+    from_clipboard: bool,
+    /// The `text.paste` the tool asked for, until it has run ([`Tool::notify`]).
+    pasting: Option<Pasting>,
     /// The list typed characters last started (`text.startList`), so that after Undo puts them back
     /// the caret goes on after them, and after Redo it goes back.
     listed: Option<TypedList>,
@@ -315,6 +320,21 @@ pub struct TypeTool {
     /// The other frames' layouts the last overlays drew ([`FrameLayouts`]): each overlays call
     /// keeps only the frames it draws.
     frames: Mutex<FrameLayouts>,
+}
+
+/// The command that pastes the clipboard's characters with their resources, and what the tool is
+/// told once it has run.
+const PASTE: &str = "text.paste";
+
+/// Copied type on its way into the edited object through `text.paste`.
+struct Pasting {
+    id: NodeId,
+    /// The object's plain text before the paste.
+    text: String,
+    /// Where the replaced text ends.
+    end: usize,
+    /// Where the pasted text ends.
+    caret: usize,
 }
 
 struct BeforePress {
@@ -627,6 +647,38 @@ impl TypeTool {
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out
+    }
+
+    /// Replace the selection with the clipboard's characters and add the resources they use to the
+    /// document (`text.paste`), as an undo step of its own. The caret and the selection stay where
+    /// they are until the command has run ([`Self::pasted`]), so a paste that fails keeps them.
+    fn paste_with_resources(&mut self, cx: &ToolContext) -> Vec<Action> {
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return self.replace(cx, "", None) };
+        let text = t.plain_text();
+        let (start, end) = self.sel();
+        let (start, end) = (edit::floor_char(&text, start), edit::floor_char(&text, end));
+        let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
+        let mut out = self.commit();
+        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, end });
+        out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
+        out.push(Action::Notify(PASTE.into()));
+        out
+    }
+
+    /// `text.paste` put copied type into the edited object: the caret goes after it.
+    fn pasted(&mut self, cx: &ToolContext) {
+        let Some(paste) = self.pasting.take().filter(|p| self.editing == Some(p.id)) else { return };
+        let id = paste.id;
+        let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
+        self.caret = edit::floor_char(&text, paste.caret);
+        self.anchor = self.caret;
+        self.story.clear();
+        self.goal_x = None;
+        if text == paste.text {
+            self.known = Some((id, text));
+        } else {
+            self.note_edit(true, id, (&paste.text, paste.end), (&text, self.caret));
+        }
     }
 
     /// The copied type as the edited object stores it: at the object's scale, linked only to

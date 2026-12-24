@@ -29,6 +29,15 @@ pub fn specs() -> Vec<CommandSpec> {
             edit_range
         ),
         cmd!(
+            "text.paste",
+            "Paste Text",
+            [],
+            None,
+            "{id, start: byte, end: byte, clear?: [id…] (as text.editRange), swatchConflict?, profileMismatch? (as edit.paste)} put the characters the Type tool or a script copied last in place of bytes start..end of the plain text with their character and paragraph attributes and ruby, as one undo step, what the Type tool runs for characters copied from another document (or whose resources were taken out of this one since). A pasted paragraph that joins text of the paragraph it is pasted into takes that paragraph's attributes. The symbols of their inline graphics, patterns, swatches, character and paragraph styles, composite fonts and Kinsoku sets they use come in as edit.paste brings those of objects: one of the same name that differs comes in renamed, and by default a global or spot color whose name the document gives another color takes the document's. An error when the clipboard holds no characters copied from type → {id, caret, added, merged, renamed, warnings, profileMismatch? (as edit.paste)}",
+            has_doc,
+            paste_type
+        ),
+        cmd!(
             "text.startList",
             "Bullets and Numbering",
             [],
@@ -319,14 +328,7 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let caret = s.edit("Typing", |d, _| {
-        for other in &clear {
-            let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
-            let len = edit::runs_len(&t.runs);
-            t.splice_paras(0, len, "");
-            edit::replace_range(&mut t.runs, 0, len, "");
-            t.ruby_after_replace(0, len, 0);
-            refresh_bounds(t);
-        }
+        clear_text(d, &clear)?;
         let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
         // Paragraph styles follow the edit: a split paragraph's new one continues its style, a
         // merge keeps the first paragraph's. Ruby over the edited text moves with it (its ranges
@@ -349,6 +351,83 @@ pub(crate) fn edit_range(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(caret)
     })?;
     Ok(json!({"id": id.0, "caret": caret}))
+}
+
+/// Remove the whole text of each type object of `clear`.
+fn clear_text(d: &mut vectorcraft_doc::Document, clear: &[NodeId]) -> Result<()> {
+    for other in clear {
+        let t = text_mut(d, *other).ok_or(EngineError::NoNode(*other))?;
+        let len = edit::runs_len(&t.runs);
+        t.splice_paras(0, len, "");
+        edit::replace_range(&mut t.runs, 0, len, "");
+        t.ruby_after_replace(0, len, 0);
+        refresh_bounds(t);
+    }
+    Ok(())
+}
+
+/// `text.paste`: the characters the clipboard holds, in place of a range of a type object's text,
+/// with the resources they use. A paste that leaves the document as it is makes no undo step.
+fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.paste";
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+    let t = text_ref(s, id)?;
+    let (a, b) = range_of(p, edit::runs_len(&t.runs), C)?;
+    let plain = t.plain_text();
+    let (a, b) = (edit::floor_char(&plain, a), edit::floor_char(&plain, b));
+    let clear = clear_param(s, p, id, C)?;
+    let choices = super::clipboard::resources::SwatchChoices::parse(C, p)?;
+    let profile = super::colormgmt::PasteProfile::param(p, C)?;
+    let copied = s.clipboard.type_range.clone().ok_or_else(|| bad(C, "the clipboard holds no characters copied from type"))?;
+    let st = s.doc()?;
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
+    // The last paragraph goes on in the next frame of the story, unless that frame's text is taken
+    // out.
+    let next = if clear.is_empty() { st.doc.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
+    let continues = next.and_then(|f| st.doc.node(f)).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if t.first_para_continues));
+    let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
+    let clip = s.clipboard.for_type(&copied, &joined);
+    // Colors from another document take its profiles and color mode, as `edit.paste`'s do.
+    let (converted, report) = super::colormgmt::paste_profiles(&clip, &st.doc, profile, true, same_doc);
+    let clip = converted.unwrap_or(clip);
+    let changed = std::cell::Cell::new(true);
+    let (caret, imported) = s.edit_validated(
+        "Paste",
+        |d, _| {
+            let (mut f, imported) = clip.type_into(d, &choices, same_doc)?;
+            // Without one entry for each paragraph, the text takes the attributes where it goes.
+            if copied.paras.len() != joined.len() {
+                f.paras.clear();
+            }
+            // The type is measured in the document's composite fonts, those that came with it
+            // included, which are registered once the paste is done.
+            let _fonts = (!d.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
+            clear_text(d, &clear)?;
+            let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
+            let before = t.clone();
+            let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
+            let caret = edit::paste_range(t, a, b, &f, continues);
+            changed.set(imported.added > 0 || !clear.is_empty() || *t != before);
+            refresh_bounds(t);
+            Ok((caret, imported))
+        },
+        |stage| {
+            if let crate::session::EditValidation::BeforeCommit { commit, .. } = stage {
+                *commit = changed.get();
+            }
+            Ok(())
+        },
+    )?;
+    let mut reply = json!({
+        "id": id.0,
+        "caret": caret,
+        "added": imported.added,
+        "merged": imported.merged,
+        "renamed": imported.renamed,
+        "warnings": imported.warnings,
+    });
+    super::edit::report_paste_profiles(&mut reply, report);
+    Ok(reply)
 }
 
 /// The `clear` param of `text.editRange`: other type objects whose text the edit removes, each

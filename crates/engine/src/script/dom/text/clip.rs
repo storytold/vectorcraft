@@ -12,8 +12,10 @@
 //!   attributes, unless the `pasteTextFormatting` preference is `plain`. With `plain`, and for the
 //!   text of type that was copied as objects, the pasted text takes the attributes of the text it
 //!   is put into and has no inline graphics, and nothing is pasted when no text is left.
-//! - An inline graphic shows the symbol of its name in the document it is pasted into, as in the
-//!   Type tool, and is an empty slot when that document has no such symbol.
+//! - Text copied from another document that keeps its attributes brings the symbols of its inline
+//!   graphics, patterns, swatches, character and paragraph styles, composite fonts and Kinsoku sets
+//!   it uses, by the rules of `edit.paste`, as in the Type tool (`text.paste`). Text pasted into the
+//!   document it was copied from does too when the document has lost one of them since.
 //! - A text range that starts or ends at the insertion point does not take the pasted text in.
 //! - The clipboard holds one copy, the last one. Art other than type, artboards and ruler guides
 //!   are pasted as `edit.paste` does, which ends the text selection.
@@ -45,6 +47,8 @@ enum With {
     Plain(String),
     /// Text with its own attributes, at the size it has in the document.
     Styled(TypeFragment),
+    /// The clipboard's characters, which are this text, with the resources they use (`text.paste`).
+    Clipboard(String),
 }
 
 /// The selected text of the active document.
@@ -91,9 +95,9 @@ fn caret(h: &Host, w: &Whole, at: usize, edited: Item) -> Done<()> {
     }
 }
 
-/// Puts `with` in place of the selected characters with one `text.editRange`, and leaves an
-/// insertion point after it. Text with its own attributes that is in the place already is not
-/// edited.
+/// Puts `with` in place of the selected characters with one `text.editRange` or `text.paste`, and
+/// leaves an insertion point after it. Text with its own attributes that is in the place already is
+/// not edited.
 fn replace(h: &Host, q: &Picked, with: With) -> Done<()> {
     let w = &q.place.whole;
     let doc = w.item.doc;
@@ -109,28 +113,36 @@ fn replace(h: &Host, q: &Picked, with: With) -> Done<()> {
         refuse_protected(h, Item { doc, id }, "TextFrame")?;
     }
     let inserted = match &with {
-        With::Plain(text) => text.clone(),
+        With::Plain(text) | With::Clipboard(text) => text.clone(),
         With::Styled(f) => f.text(),
     };
+    let command = if matches!(with, With::Clipboard(_)) { "text.paste" } else { "text.editRange" };
     // The whole story, put back over itself.
     let same = !others.is_empty() && matches!(&with, With::Styled(f) if *f == copied(h, &q.place));
+    let clear: Vec<u64> = others.iter().map(|f| f.0).collect();
     let step = with_doc(h, doc, |_, st| match with {
         With::Styled(f) => pasted(st, &w.frames, frame, (a, b), f, &others),
         With::Plain(text) => {
             let t = text_of(st, frame)?;
             let mut after = t.clone();
             edit::replace_text(&mut after, a, b, &text, None);
-            let clear: Vec<u64> = others.iter().map(|f| f.0).collect();
             Some((json!({"id": frame.0, "start": a, "end": b, "insert": text, "clear": clear}), !others.is_empty() || after != *t))
         }
+        With::Clipboard(_) => Some((json!({"id": frame.0, "start": a, "end": b, "clear": clear}), true)),
     });
     let (params, changed) = step.ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
     let edited = Item { doc, id: frame };
     if changed && !same {
-        edit_item(h, edited, "text.editRange", &params)?;
-        // A range that starts or ends at an insertion point does not take the pasted text in.
-        let how = if q.place.start == q.place.end { How::Placed } else { How::Replaced };
-        note(h, w, q.place.start, q.place.end - q.place.start, &inserted, how)?;
+        // Pasted text can flow into the later frames of a story.
+        let type_now = || with_doc(h, doc, |_, st| w.frames.iter().map(|f| text_of(st, *f).cloned()).collect::<Option<Vec<_>>>());
+        // `text.paste` alone knows whether the type changes.
+        let was = (command == "text.paste" && others.is_empty()).then(type_now).flatten();
+        edit_item(h, edited, command, &params)?;
+        if was.is_none() || was != type_now() {
+            // A range that starts or ends at an insertion point does not take the pasted text in.
+            let how = if q.place.start == q.place.end { How::Placed } else { How::Replaced };
+            note(h, w, q.place.start, q.place.end - q.place.start, &inserted, how)?;
+        }
     }
     caret(h, w, q.place.start + inserted.len(), edited)
 }
@@ -182,6 +194,7 @@ pub(in crate::script::dom) fn paste(h: &Host) -> Done<bool> {
             }
             With::Plain(text)
         }
+        Some(f) if with_doc(h, q.place.whole.item.doc, |s, st| s.clipboard.type_brings_resources(st)) => With::Clipboard(f.text()),
         Some(f) => with_doc(h, q.place.whole.item.doc, |_, st| {
             let mut f = TypeFragment::clone(&f);
             st.doc.resolve_runs_inline(&mut f.runs);
