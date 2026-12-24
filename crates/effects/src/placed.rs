@@ -353,10 +353,13 @@ fn members_as_art(
             (art, made)
         });
         let Some(mut art) = art.filter(|art| art.children().is_none_or(|c| !c.is_empty())) else { return };
+        // The raster effects in the art still go through the effects it keeps.
+        let later = crate::reshape::later_effects_of(&art);
         if !members_as_drawn(doc, &mut art, nodes, knockout) {
             return;
         }
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
+        drop(later);
         *n = art;
     } else if let Some(children) = n.children_mut() {
         for (i, c) in children.iter_mut().enumerate().filter(|(_, c)| c.visible) {

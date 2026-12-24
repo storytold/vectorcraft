@@ -253,6 +253,8 @@ struct NoRoom;
 fn draw_members(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
     let faces = faces || crate::rendered::reshapes_paths_only(&n.appearance.effects);
     let first = first_member(n);
+    // The members' raster effects then follow the Transform effects of `n` as well.
+    let _later = crate::raster::LaterGroups::enter(n);
     for c in n.children_mut().into_iter().flatten().skip(first).filter(|c| holds_three_d(c)) {
         draw(doc, Arc::make_mut(c), faces)?;
     }
