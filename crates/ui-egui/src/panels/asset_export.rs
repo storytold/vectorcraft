@@ -296,7 +296,8 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     let format = |id: &u64| st.doc.asset(*id).and_then(|a| a.format_3d.clone());
     let (three_d, ids): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|id| format(id).is_some());
     // An OBJ is at least two files, and a USDA with gradients, patterns, graphics or material maps
-    // writes pictures beside it. Only the web, which zips several files, needs to know.
+    // writes pictures beside it. Only the web, which zips several files, needs to know. At the texture
+    // size used here an export's first picture always fits its limits, so a USDA alone keeps one.
     let mesh_files: usize = three_d
         .iter()
         .map(|id| {
@@ -391,8 +392,14 @@ fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<
                 if let Some(pictures) = pictures {
                     // The report of the pictures replaces the one of the meshes, whose warnings it keeps.
                     let notes = app.ui.status_notes.take().filter(|(status, _)| *status == app.ui.status).map(|(_, notes)| notes);
-                    let reply = write_pictures(app, pictures, &allowed)?;
-                    io::export::report_after_meshes(app, reply, notes.unwrap_or_default());
+                    let notes = notes.unwrap_or_default();
+                    match write_pictures(app, pictures, &allowed) {
+                        Ok(reply) => io::export::report_after_meshes(app, reply, notes),
+                        Err(e) => {
+                            io::export::stop_after_meshes(app, e.clone(), notes);
+                            return Err(e);
+                        }
+                    }
                 }
                 Ok(Value::Null)
             })),
