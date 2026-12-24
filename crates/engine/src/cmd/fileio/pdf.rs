@@ -842,7 +842,7 @@ fn encode_carrying_at(
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
-        super::export::uncut_strokes_warning_over(&art, &regions, hidden == super::export::HiddenArtwork::PdfLayers, uncut_before)
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));

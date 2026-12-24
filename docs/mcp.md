@@ -12215,7 +12215,8 @@ of the raster limit.
 The result is `{ids}`; when an image in the art can't be decoded, the images made from
 raster effects do not show it, and the result also carries the `warning` that Flatten Transparency gives.
 Expand Appearance and exports also warn when white strokes stay in the Vector Halftone dots because they could not be cut apart
-from the objects over them.
+from the objects over them. An SVG or version 7 `.ai` file gives this warning only for the art it holds, so not for a halftone in
+a hidden object it leaves out or in a symbol that is not placed.
 Whenever the result includes `warning`, `warningDetails` lists the same warnings as separate strings.
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,

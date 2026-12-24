@@ -99,7 +99,7 @@ pub use encode::{
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over, uncut_strokes_warning_over};
+pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;

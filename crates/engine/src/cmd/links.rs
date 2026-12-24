@@ -2704,11 +2704,92 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
     super::clipboard::Clipboard::gather(&src, out.nodes)
 }
 
+/// [`svg_written_art`] of an SVG Tiny 1.2 file, before its raster effects become images and its
+/// halftones dots. The file has no masks, but such an image, or such dots, are made from the masked
+/// art inside their object: the opacity masks there stay, also those in the symbols, patterns and
+/// graph designs that the object uses. The others go.
+pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboard::Clipboard {
+    use super::clipboard::Clipboard;
+
+    fn restore<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
+        // A name means the first definition that has it, so that one goes into the map last.
+        let mut drawn: BTreeMap<String, T> = drawn.into_iter().rev().map(|t| (name(&t).to_owned(), t)).collect();
+        for t in all {
+            if let Some(whole) = drawn.remove(name(t)) {
+                *t = whole;
+            }
+        }
+    }
+
+    let masked = svg_written_art(d, hidden, false);
+    let mut whole = d.clone();
+    whole.symbols = masked.symbols;
+    whole.patterns = masked.patterns;
+    whole.graph_designs = masked.graph_designs;
+    let mut bare = whole.clone();
+    let resources = |d: &mut Document, images: &mut Vec<Node>| {
+        let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+        let designs = d.graph_designs.iter_mut().map(|g| &mut g.art);
+        for n in symbols.chain(designs).chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+            drop_masks_outside_images(&whole, Arc::make_mut(n), images);
+        }
+    };
+    resources(&mut bare, &mut vec![]);
+    let (mut nodes, mut images) = (masked.nodes, vec![]);
+    for n in &mut nodes {
+        drop_masks_outside_images(&whole, n, &mut images);
+    }
+    // Only the images in the resources that the remaining art uses are written.
+    let used = Clipboard::gather(&bare, nodes);
+    let mut reached = whole.clone();
+    reached.symbols = used.symbols;
+    reached.patterns = used.patterns;
+    reached.graph_designs = used.graph_designs;
+    resources(&mut reached, &mut images);
+    let drawn = Clipboard::gather(&whole, images);
+    restore(&mut bare.symbols, drawn.symbols, |s| &s.name);
+    restore(&mut bare.patterns, drawn.patterns, |p| &p.name);
+    restore(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
+    Clipboard::gather(&bare, used.nodes)
+}
+
+/// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
+/// object that SVG Tiny 1.2 preparation draws into an image or a halftone. Those objects are added
+/// to `images`.
+fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>) {
+    use vectorcraft_render::effects::addons::halftone::has_halftone;
+
+    fn drop_in(d: &Document, n: &mut Node, shown: bool, baked: bool, images: &mut Vec<Node>) {
+        use super::rasterfx::{bakes_whole, tiny_svg_image, tiny_svg_paint_image};
+
+        if n.extras().mask.is_some() {
+            n.extras_mut().mask = None;
+        }
+        // Hidden objects become no images. Their halftones are made.
+        let shown = shown && n.visible;
+        let baked = baked || bakes_whole(n);
+        if has_halftone(n) || shown && tiny_svg_image(d, n, baked) {
+            images.push(n.clone());
+            return;
+        }
+        if shown {
+            images.extend(tiny_svg_paint_image(d, n));
+        }
+        // Preparation looks for images only in the members of layers and groups.
+        let shown = shown && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        for c in n.children_mut().into_iter().flatten() {
+            drop_in(d, Arc::make_mut(c), shown, baked, images);
+        }
+    }
+    drop_in(d, n, true, false, images);
+}
+
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
 /// hidden layer or object is left out unless `hidden`, a template layer's art always, a disabled
 /// opacity mask's art, and with SVG Tiny 1.2 (`tiny`) every opacity mask's art. A placed document
 /// is the art the writer draws for it. Only layers and groups lose members; other objects keep
-/// theirs as they are.
+/// theirs as they are. A hidden clipping path that is left out still clips, so it stays without what
+/// it paints ([`super::fileio::keep_clip_outline`]).
 fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node> {
     if !(n.visible || hidden) {
         return None;
@@ -2724,10 +2805,19 @@ fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node>
     if n.extras().mask.is_some() {
         n.extras_mut().mask = mask;
     }
+    let clips = n.clips();
     match &mut n.kind {
         NodeKind::Layer { template: true, children, .. } => children.clear(),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            *children = children.iter().filter_map(|c| svg_written(d, c, hidden, tiny)).map(std::sync::Arc::new).collect();
+            let member = |(i, c): (usize, &std::sync::Arc<Node>)| {
+                if clips && i == 0 && !c.visible && !hidden {
+                    let mut outline = Node::clone(c);
+                    super::fileio::keep_clip_outline(&mut outline);
+                    return Some(outline);
+                }
+                svg_written(d, c, hidden, tiny)
+            };
+            *children = children.iter().enumerate().filter_map(member).map(std::sync::Arc::new).collect();
         }
         _ => {}
     }
