@@ -1622,14 +1622,21 @@ fn has_undrawn_mask(n: &Node) -> bool {
 }
 
 /// Replace the art of the linked opacity mask of `n` by the art it draws, type and live objects
-/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]).
+/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]). An
+/// enabled mask draws a hidden root too ([`vectorcraft_doc::OpacityMask::drawn_art`]), which stays
+/// hidden with its effects applied.
 fn draw_mask(doc: Option<&Document>, n: &mut Node) {
     let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) else { return };
-    let art = crate::reshape::outlined_mask_art(doc, &mask.art, None);
+    let source = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
+    let art = crate::reshape::outlined_mask_art(doc, &source, None);
     let mut holder = Node::group(art.id, vec![Arc::new(art)]);
     members_as_drawn(doc, &mut holder);
     if let Some([drawn]) = holder.children().map(Vec::as_slice) {
-        mask.art = drawn.clone();
+        let mut drawn = drawn.clone();
+        if !mask.art.visible {
+            Arc::make_mut(&mut drawn).visible = false;
+        }
+        mask.art = drawn;
     }
 }
 

@@ -236,12 +236,18 @@ fn within<T>(nodes: &SymbolNodes, make: impl FnOnce() -> (T, usize)) -> Option<T
 fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout: Option<bool>) -> bool {
     let mut undrawn = vec![];
     undrawn_members(n, knockout, &mut vec![], &mut undrawn);
-    // Effects are not applied to hidden members, and the groups around these keep their members.
+    // Effects are not applied to hidden members, and the groups around these keep their members. The
+    // live objects in mask art are evaluated whatever its visibility, so an empty group stands for it.
     let mut aside = vec![];
     for path in undrawn {
         if let Some(c) = member_at(n, &path) {
-            aside.push((path, c.clone()));
-            Arc::make_mut(c).visible = false;
+            let was = c.clone();
+            if path.last() == Some(&MASK_STEP) {
+                *c = Arc::new(Node::group(was.id, vec![]));
+            } else {
+                Arc::make_mut(c).visible = false;
+            }
+            aside.push((path, was));
         }
     }
     // The art of instances with effects of their own is checked against the room before it is made.
@@ -273,8 +279,9 @@ const MASK_STEP: usize = usize::MAX;
 
 /// Adds to `out` the indices, from `n` down, of the visible objects in it that [`draws`] leaves out
 /// with `knockout`, that of `n`. The linked opacity masks of the other members, whose art takes its
-/// effects with them, are searched too ([`MASK_STEP`]); a disabled mask draws nothing. `path` leads
-/// to `n`.
+/// effects with them, are searched too ([`MASK_STEP`]), with a hidden root as an enabled mask draws it
+/// ([`vectorcraft_doc::OpacityMask::drawn_art`]). The art of a disabled mask draws nothing, and nor
+/// does that of a mask that does not show ([`shows_through_mask`]). `path` leads to `n`.
 fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     let inside = member_knockout(n, knockout);
     for (i, c) in n.children().into_iter().flatten().enumerate().filter(|(_, c)| c.visible) {
@@ -283,9 +290,9 @@ fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out:
         path.push(i);
         if draws(c, Some(k)) {
             undrawn_members(c, Some(k), path, out);
-            if let Some(mask) = c.extras().mask.as_deref().filter(|m| m.linked && m.art.visible) {
+            if let Some(mask) = c.extras().mask.as_deref().filter(|m| m.linked) {
                 path.push(MASK_STEP);
-                if !mask.disabled && draws(&mask.art, IN_MASK) {
+                if !mask.disabled && shows_through_mask(c, Some(k)) && draws(&mask.drawn_art(), IN_MASK) {
                     undrawn_members(&mask.art, IN_MASK, path, out);
                 } else {
                     out.push(path.clone());

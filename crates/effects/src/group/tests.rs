@@ -1257,6 +1257,25 @@ fn the_objects_in_a_masked_members_mask_take_their_own_effects_first() {
     }
 }
 
+/// An enabled linked mask draws its root also when that is hidden, so the root's own effect runs before
+/// the group's as that of a visible root does. In a disabled mask a hidden root keeps its effect.
+#[test]
+fn the_hidden_root_of_a_masked_members_mask_takes_its_own_effect_first() {
+    let mask_of = |visible: bool, disabled: bool| {
+        let root = Node { visible, ..with_effect(white_square(4), offset_10()) };
+        let mut member = masked_by(square_at_100(), root, true);
+        member.extras_mut().mask.as_mut().unwrap().disabled = disabled;
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), scaled(200.0));
+        let art = evaluate_container(None, &g).unwrap();
+        (*art.children().unwrap()[0].extras().mask.as_deref().unwrap().art).clone()
+    };
+    let (shown, hidden) = (mask_of(true, false), mask_of(false, false));
+    assert!(crate::reshape::geometry_effects(&shown).is_empty());
+    assert!(shown.visible && !hidden.visible, "the root stays hidden");
+    assert_eq!(Node { visible: true, ..hidden }, shown);
+    assert_eq!(crate::reshape::geometry_effects(&mask_of(false, true)).len(), 1, "a disabled mask");
+}
+
 /// Every image under `n` in document order: its placement, and the box of the path that clips it.
 fn clipped_images(n: &Node) -> Vec<(craft_geom::Affine, Option<Rect>)> {
     fn walk(n: &Node, clip: Option<Rect>, out: &mut Vec<(craft_geom::Affine, Option<Rect>)>) {
@@ -2250,7 +2269,8 @@ fn a_symbol_in_itself_through_another_symbol_takes_part_once() {
 }
 
 /// The same goes for the area of a compound shape in "b": the 100 pt square with "x", whose square is
-/// inside it, takes the 10 pt offset of the outer instance and nothing of "b" in "x".
+/// inside it, takes the 10 pt offset of the outer instance and nothing of "b" in "x". The unpainted
+/// area that takes part beside the fill of the shape is left out here.
 #[test]
 fn a_symbol_in_itself_through_a_compound_shape_takes_part_once() {
     let plain = with_effect(instance_of(7, "x"), offset_10());
@@ -2266,7 +2286,10 @@ fn a_symbol_in_itself_through_a_compound_shape_takes_part_once() {
             ("outer", Node::group(NodeId(22), vec![Arc::new(instance_of(8, "b"))])),
         ]);
         let outer = with_effect(instance_of(6, "outer"), offset_10());
-        let widths: Vec<f64> = leaf_boxes(&doc, &outer).iter().map(|b| b.width().round()).collect();
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        let leaves = member_leaves(Some(&doc), &outer, Some(&hook));
+        let painted = leaves.iter().filter(|l| l.appearance.items.iter().any(paints));
+        let widths: Vec<f64> = painted.filter_map(Node::geometric_bounds).map(|b| b.width().round()).collect();
         assert_eq!(widths, [120.0], "{what}");
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
+use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Knockout, Node, NodeId, NodeKind, OpacityMask, Symbol};
 
 use super::fx;
 use crate::draw_mask_art;
@@ -269,8 +269,9 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
     }
 }
 
-/// The same goes for the art of a mask on an object in the mask: an object at 0% opacity there, and
-/// all the art of a disabled mask, take nothing from the budget.
+/// The same goes for the art of a mask on an object in the mask: an object at 0% opacity there, all
+/// the art of a disabled mask, and all the art of the mask of an object at 0% opacity in a knockout
+/// group, take nothing from the budget.
 #[test]
 fn art_that_draws_nothing_in_the_mask_of_an_object_in_a_mask_takes_nothing() {
     let d = Document::new(100.0, 100.0);
@@ -279,14 +280,33 @@ fn art_that_draws_nothing_in_the_mask_of_an_object_in_a_mask_takes_nothing() {
     let clear = Node { opacity: 0.0, ..shown.clone() };
     let mut disabled = masked(5, shown.clone());
     disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
+    let clear_object = Node { opacity: 0.0, ..masked(5, shown.clone()) };
+    // The effects apply and count in art whose root is hidden, which an enabled mask draws.
+    let hidden = masked(5, Node { visible: false, ..shown.clone() });
+    // A blend of 1000 steps makes its objects without an effect.
+    let key = |id: u64, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 5.0, 5.0)), look))
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+    let blend = Node::new(NodeId(7), NodeKind::Blend { children: vec![key(8, 0.0), key(9, 60.0)], spec });
+    let clear_live = Node { opacity: 0.0, ..masked(5, blend.clone()) };
+    let mut disabled_live = masked(5, blend.clone());
+    disabled_live.extras_mut().mask.as_mut().unwrap().disabled = true;
     let cases = [
-        ("clear art", masked(5, clear.clone()), true),
-        ("a clear member of the art", masked(5, Node::group(NodeId(6), vec![Arc::new(clear)])), true),
-        ("a disabled mask", disabled, true),
-        ("art that draws", masked(5, shown), false),
+        ("a blend in a disabled mask", disabled_live, Knockout::Neutral, true),
+        ("a blend in the mask of a clear object in a knockout group", clear_live, Knockout::On, true),
+        ("a blend that draws", masked(5, blend), Knockout::Neutral, false),
+        ("art with a hidden root", hidden, Knockout::Neutral, false),
+        ("clear art", masked(5, clear.clone()), Knockout::Neutral, true),
+        ("a clear member of the art", masked(5, Node::group(NodeId(6), vec![Arc::new(clear)])), Knockout::Neutral, true),
+        ("a disabled mask", disabled, Knockout::Neutral, true),
+        ("a clear object in a knockout group", clear_object, Knockout::On, true),
+        ("art that draws", masked(5, shown.clone()), Knockout::Neutral, false),
+        ("art that draws in a knockout group", masked(5, shown), Knockout::On, false),
     ];
-    for (name, member, fits) in cases {
-        let source = masked(1, Node::group(NodeId(4), vec![Arc::new(copied(2)), Arc::new(member.clone())]));
+    for (name, member, knockout, fits) in cases {
+        let source = masked(1, Node { knockout, ..Node::group(NodeId(4), vec![Arc::new(copied(2)), Arc::new(member.clone())]) });
         let mut n = source.clone();
         let mut left = 50;
         assert_eq!(draw_masks(&d, &mut n, &mut left), fits, "{name}");
