@@ -12,8 +12,10 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod v14;
+
 fn opts() -> AiEditingOptions {
-    AiEditingOptions { title: "Sample".into(), created: Some(0) }
+    AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() }
 }
 
 /// The program written from `doc`, as text with its CR LF line ends read as LF.

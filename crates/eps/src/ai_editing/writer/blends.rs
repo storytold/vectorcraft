@@ -1,7 +1,7 @@
 //! Blends: a live blend as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader, `blend.rs`
 //! and `read/containers.rs`' `end_blend`).
 //!
-//! The blend's own art on `%_` lines: `0 Ae`, a group of its key objects, each with an
+//! The blend's own art on `%_` lines: `0 Ae` (not in version 14 data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
 //! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
 //! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,
@@ -298,7 +298,7 @@ impl Writer<'_> {
         let (outlined, texts) = (self.outlined, self.texts.written());
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
-        self.line("0 Ae");
+        self.blend_state();
         let opened = self.open_group("u");
         if opened {
             let level = self.blend_level.replace((self.hidden, self.nest));
@@ -353,7 +353,7 @@ impl Writer<'_> {
         b.keys.iter().for_each(|k| texts_in(k, &mut typed));
         self.typed_blends.0 += usize::from(!typed.is_empty());
         self.typed_blends.1 += typed.len();
-        self.line("0 Ae");
+        self.blend_state();
         let hex: String = b.record.iter().map(|x| format!("{x:02X}")).collect();
         let _ = writeln!(self.body, "({BLEND_PLUGIN}) 1 0 {} XP", b.record.len());
         for chunk in hex.as_bytes().chunks(HEX_LINE) {
