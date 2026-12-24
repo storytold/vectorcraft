@@ -62,7 +62,8 @@
 //!   `context-stroke`, and the long dashes copied with them;
 //! * the long values of what `<use>`s copy outside every resource, and of paths that text follows;
 //! * the long dashes and fonts each shape and text takes from itself, the elements around it or a
-//!   style sheet, once more for each piece of a text that has a place of its own;
+//!   style sheet, once more for each piece of a text ([`pieces`]);
+//! * the pieces of a text, where it has more than one, and its paints for each;
 //! * looking for each resource among those listed before it, and for resources that name one
 //!   another, drawn or not, and the `filter` of what each `feImage` shows (`searches`).
 
@@ -389,6 +390,8 @@ struct Stops {
     all: u64,
     /// Those usvg takes out, because the stops on both sides of them have the same offset.
     repeated: u64,
+    /// Those and the ones it may take out, as the three offsets are close together.
+    close: u64,
     /// The other elements in the gradient.
     others: u64,
 }
@@ -396,7 +399,7 @@ struct Stops {
 impl Stops {
     fn of(gradient: XNode) -> Stops {
         // usvg takes numbers as the same that differ by less.
-        let same = |a: f32, b: f32| (a - b).abs() <= 4.0 * f32::EPSILON;
+        let near = |a: f32, b: f32| (a - b).abs() <= 4.0 * f32::EPSILON;
         let (mut stops, mut offset, mut before) = (Stops::default(), 0.0, [f32::NAN; 2]);
         for n in gradient.children().filter(is_part) {
             if svg_name(n) != Some("stop") {
@@ -411,7 +414,8 @@ impl Stops {
                 _ => offset,
             };
             let at = (offset as f32).clamp(0.0, 1.0);
-            stops.repeated += u64::from(same(before[0], before[1]) && same(before[1], at));
+            stops.repeated += u64::from(before == [at; 2]);
+            stops.close += u64::from(near(before[0], before[1]) && near(before[1], at));
             before = [before[1], at];
         }
         stops
@@ -478,6 +482,14 @@ struct Reader<'a, 'i, 'm> {
     longest: Longest,
     /// The longest values each element gives or may take from those around it, when they are long.
     longest_at: HashMap<roxmltree::NodeId, Longest>,
+    /// How many pieces usvg makes of each text and span looked at.
+    pieces: HashMap<roxmltree::NodeId, u64>,
+    /// The first element of each id, in an SVG with a `<tref>`: it shows the text of one.
+    texts: HashMap<&'a str, XNode<'a, 'i>>,
+    /// The characters in each of those looked at.
+    characters: HashMap<roxmltree::NodeId, u64>,
+    /// Whether the sizes of all view boxes are ones usvg can square ([`has_even_boxes`]).
+    even_boxes: bool,
     /// Whether each part read is never empty where usvg converts it ([`Reader::is_filled`]).
     filled: Vec<bool>,
     /// The same of the content of each resource looked at for it.
@@ -511,13 +523,14 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let elements = elements(xml.root_element());
     let measure = Measure::new(xml);
     // Without a resource, usvg makes each element once, but may copy its long values, make many
-    // curves of it, or make a clip path or filter for it.
+    // curves or pieces of it, or make a clip path or filter for it.
     let has_filter = |n: XNode| attribute(n, "filter").is_some() || attribute(n, "style").is_some_and(|style| style.contains("filter"));
     // Dashes or fonts that count for more than one element, in what gives them to those inside too.
     let has_long = |n: XNode| n.attributes().any(|a| (a.name() == "style" || copied_kind(a.name()).is_some()) && is_long(a.value().len() as u64));
     let counts = |n: &XNode| match svg_name(*n) {
         Some("pattern" | "mask" | "clipPath" | "filter" | "marker" | "linearGradient" | "radialGradient") => true,
-        Some("use" | "svg" | "textPath") => true,
+        Some("use" | "svg" | "textPath" | "tref") => true,
+        Some(name) if is_text(name) && pieces(*n, None) > 1 => true,
         Some(name) => {
             // With any relative radius as large as it can be.
             has_filter(*n) || (name == "image" && is_cut_off(*n)) || (is_shape(name) && Curves::of(*n, curves::Base::MOST) != Curves::default())
@@ -538,6 +551,14 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
             && ids.insert(id, *n).is_some()
         {
             repeated.insert(id);
+        }
+    }
+    let mut texts = HashMap::new();
+    if elements.iter().any(|n| svg_name(*n) == Some("tref")) {
+        for n in xml.descendants() {
+            if let Some(id) = n.attribute("id") {
+                texts.entry(id).or_insert(n);
+            }
         }
     }
     let gives = |rule: &&simplecss::Rule| rule.declarations.iter().any(|d| d.name == "marker" || PROPS.contains(&d.name));
@@ -572,6 +593,10 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
         images: vec![],
         longest,
         longest_at,
+        pieces: HashMap::new(),
+        texts,
+        characters: HashMap::new(),
+        even_boxes: has_even_boxes(&elements),
         filled: vec![],
         plain_in: HashMap::new(),
         simple: vec![],
@@ -707,14 +732,40 @@ fn elements_of(bytes: u64) -> u64 {
     bytes.saturating_mul(VALUE_BYTES).div_ceil(ELEMENT_BYTES).max(1)
 }
 
-/// At most how many pieces usvg makes of the text directly in `n`, a text or a span: each character
-/// that an `x` or `y` around it gives a place starts one.
-fn pieces(n: XNode) -> u64 {
-    let chars: usize = n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).map(|text| text.chars().count()).sum();
+/// At most how many pieces usvg makes of the text directly in `n`, a text or a span: one of each run of
+/// it, as a comment ends one, and one of each character that an `x` or `y` around it gives a place.
+/// `linked`: the characters of what `n`, a `<tref>`, shows.
+fn pieces(n: XNode, linked: Option<u64>) -> u64 {
+    let runs = || n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).filter(|text| !text.is_empty());
+    let (count, chars) = linked.map_or_else(|| (runs().count(), runs().map(|text| text.chars().count() as u64).sum()), |chars| (1, chars));
     // The shortest numbers take two bytes each, with what is between them.
     let places = |n: XNode| ["x", "y"].into_iter().filter_map(|name| attribute(n, name)).map(|v| v.len().div_ceil(2)).max().unwrap_or(0);
     let around: usize = n.ancestors().take_while(|n| svg_name(*n).is_some_and(is_text)).map(places).sum();
-    chars.min(around).max(1) as u64
+    chars.min(around as u64).max(1) + count.saturating_sub(1) as u64
+}
+
+/// The characters of all the text inside `n`.
+fn characters(n: XNode) -> u64 {
+    n.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|text| text.chars().count() as u64).sum()
+}
+
+/// Is every size `elements` give a view box one whose square usvg's numbers can hold? It takes the
+/// lengths of a gradient given in percent from the view box around the shape.
+fn has_even_boxes(elements: &[XNode]) -> bool {
+    use svgtypes::LengthUnit::{Em, Ex, Percent};
+    const SIDES: std::ops::RangeInclusive<f64> = 1e-6..=1e9;
+    let side = |v: &str| match v.parse::<svgtypes::Length>() {
+        Ok(v) if v.unit == Percent => v.number == 100.0,
+        Ok(v) => !matches!(v.unit, Em | Ex) && SIDES.contains(&v.number),
+        Err(_) => false,
+    };
+    let view_box = |v: &str| v.parse::<svgtypes::ViewBox>().is_ok_and(|v| SIDES.contains(&v.w) && SIDES.contains(&v.h));
+    let gives = |n: &&XNode| matches!(svg_name(**n), Some("svg" | "symbol" | "use"));
+    let even = |n: &XNode| {
+        let sides = ["width", "height"].into_iter().filter_map(|name| attribute(*n, name)).all(side);
+        sides && attribute(*n, "viewBox").is_none_or(view_box)
+    };
+    elements.iter().filter(gives).all(even)
 }
 
 /// Is an element named `name` a text, or a span in one?
@@ -1034,6 +1085,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             if e.children().any(|c| if is_gradient(e) { svg_name(c) == Some("stop") } else { is_part(&c) }) {
                 return Some(e);
             }
+            // What an empty gradient holds is gone past too.
+            self.looked.set(self.looked.get().saturating_add(e.children().filter(is_part).count() as u64));
             next = self.shown_by(e);
         }
         None
@@ -1109,6 +1162,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                     taking.lent = shows || marked;
                     if prop == MARKER_MID {
                         taking.used = times.saturating_mul(self.drawn_mid(step.node));
+                    }
+                    if prop < PAINTS && svg_name(step.node).is_some_and(is_text) {
+                        // usvg looks for the paint for each piece.
+                        taking = taking.by(self.pieces(step.node));
                     }
                     if prop >= PAINTS && self.may_mark(at, prop, giver) {
                         // usvg copies the dashes of the shape for each marker it draws, and makes a
@@ -1202,12 +1259,15 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// its units aren't `userSpaceOnUse`. When a gradient comes to a plain color, usvg doesn't keep it,
     /// and reads its stops again for each shape.
     fn read_gradient(&mut self, node: XNode<'a, 'i>) {
+        let before = self.looked.get();
         let holder = self.holder(node).unwrap_or(node);
         let stops = *self.stops.entry(holder.id()).or_insert_with(|| Stops::of(holder));
         let is_color = stops.all < 2 || self.is_flat(node);
-        let read = if is_color { (stops.all + stops.others.div_ceil(searches::LOOKS)).saturating_mul(SHARES) } else { 0 };
+        // It goes along the `href`s again too.
+        let along = self.looked.get().saturating_sub(before).saturating_add(stops.others);
+        let read = if is_color { (stops.all + along / searches::LOOKS).saturating_mul(SHARES) } else { 0 };
         // Each stop taken out moves those after it.
-        let moved = stops.repeated.saturating_mul(stops.all).saturating_mul(STOP.read);
+        let moved = stops.close.saturating_mul(stops.all).saturating_mul(STOP.read);
         let copied = if is_color { 0 } else { stops.all - stops.repeated };
         self.heights.push(0);
         self.sizes.push(Size { made: 0, read: 1 });
@@ -1220,12 +1280,17 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// May gradient `node` be a radial one whose radius isn't more than 0 as usvg reads it? usvg paints
     /// with the color of the last stop then. A radius of a font size may come to 0 with it.
     fn is_flat(&self, node: XNode<'a, 'i>) -> bool {
-        use svgtypes::LengthUnit::{Em, Ex};
+        use svgtypes::LengthUnit::{Em, Ex, Percent};
         // Radii of any of these sizes stay above 0 in usvg's numbers.
-        const SIZES: std::ops::RangeInclusive<f64> = 1e-30..=1e30;
-        // One usvg can't read is as large as when none is given.
-        let radius = || self.linked_attribute(node, "r").and_then(|r| r.parse::<svgtypes::Length>().ok());
-        svg_name(node) == Some("radialGradient") && radius().is_some_and(|r| matches!(r.unit, Em | Ex) || !SIZES.contains(&r.number))
+        const SIZES: std::ops::RangeInclusive<f64> = 1e-20..=1e20;
+        if svg_name(node) != Some("radialGradient") {
+            return false;
+        }
+        // One usvg can't read is as large as when none is given: half of the view box, or of the shape.
+        let radius = self.linked_attribute(node, "r").and_then(|r| r.parse::<svgtypes::Length>().ok());
+        let of_box = radius.is_none_or(|r| r.unit == Percent);
+        radius.is_some_and(|r| matches!(r.unit, Em | Ex) || !SIZES.contains(&r.number))
+            || (of_box && !self.even_boxes && self.linked_attribute(node, "gradientUnits") == Some("userSpaceOnUse"))
     }
 
     /// Adds to `more` what usvg does with element `n`, shown `times` times, besides making it.
@@ -1276,16 +1341,34 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// The bytes of the long dashes and fonts usvg copies into `n`, `shown` as in
-    /// [`Reader::longest_of`]: the dashes into a shape, and both into each piece of a text.
-    fn shared(&self, n: XNode, shown: bool) -> u64 {
+    /// [`Reader::longest_of`]: the dashes into a shape, and both into each piece of a text. Short ones
+    /// are part of the text, but where it has more pieces than one, each counts as an element.
+    fn shared(&mut self, n: XNode<'a, 'i>, shown: bool) -> u64 {
         let Some(name) = svg_name(n) else { return 0 };
         let [dashes, fonts] = self.longest_of(n, shown);
-        match dashes.saturating_add(fonts) {
-            _ if is_shape(name) => dashes,
-            0 => 0,
-            both if is_text(name) => both.saturating_mul(pieces(n)),
-            _ => 0,
+        if is_shape(name) {
+            return dashes;
         }
+        if !is_text(name) {
+            return 0;
+        }
+        match self.pieces(n) {
+            1 => dashes.saturating_add(fonts),
+            pieces => dashes.saturating_add(fonts).max(ELEMENT_BYTES / VALUE_BYTES).saturating_mul(pieces),
+        }
+    }
+
+    /// [`pieces`] of `n`, a text or a span, found once.
+    fn pieces(&mut self, n: XNode<'a, 'i>) -> u64 {
+        if let Some(found) = self.pieces.get(&n.id()) {
+            return *found;
+        }
+        let link = || n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href")).and_then(|link| svgtypes::IRI::from_str(link).ok());
+        let shown = (svg_name(n) == Some("tref")).then(link).flatten().and_then(|link| self.texts.get(link.0).copied());
+        let linked = shown.map(|shown| *self.characters.entry(shown.id()).or_insert_with(|| characters(shown)));
+        let found = pieces(n, linked);
+        self.pieces.insert(n.id(), found);
+        found
     }
 
     /// [`vertices`] of shape `n`, found once; 0 in an SVG without markers.
@@ -2704,6 +2787,11 @@ mod tests {
         assert_eq!(texts("<text x='1 2 3 4'>abcd</text>"), (3 * 4 * 2, 0), "places");
         assert_eq!(texts("<text y='1 2 3 4'><tspan>abcd</tspan></text>"), (3 * (4 + 1) * 2, 0), "places around a span");
         assert_eq!(texts("<text x='1 2 3 4'>ab</text>"), (3 * 2 * 2, 0), "more places than characters");
+        // A comment ends a run of text.
+        assert_eq!(texts("<text>a<!---->b<!---->c</text>"), (3 * 3 * 2, 0), "runs");
+        // A `<tref>` shows the text of another element.
+        let title = "<title id='t'>a<a>bcd</a></title>";
+        assert_eq!(counted(&format!("{title}<g font-family='{fonts}'><text x='1 2 3 4'><tref href='#t'/></text></g>")), ((1 + 4) * 2, 0), "a tref");
 
         // usvg makes the stroke of a `<use>` that shows nothing with it.
         let shown = format!("<defs><g id='e'/></defs>{}", format!("<use href='#e' stroke-dasharray='{dashes}'/>").repeat(5));
@@ -2711,6 +2799,20 @@ mod tests {
         // Text along a path copies the path, and not its dashes.
         let along = format!("<defs><path id='p' d='M0 0h1' stroke-dasharray='{dashes}'/></defs><text><textPath href='#p'>a</textPath></text>");
         assert_eq!(counted(&along), (0, 0), "text along a path");
+    }
+
+    /// The first assertion fails when the pieces of a text with short values don't count, the last two
+    /// when its paints count once for all of them.
+    #[test]
+    fn the_pieces_of_a_text_and_their_paints_count() {
+        assert_eq!(counted("<text x='1 2 3 4'>abcd</text>"), (4, 0));
+        assert_eq!(counted("<text>a<!---->b</text>"), (2, 0));
+        assert_eq!(counted("<text x='1'>abcd</text><rect width='2' height='2'/>"), (0, 0));
+        // A gradient without stops is read for each piece, and one of a plain color with its stops.
+        assert_eq!(counted("<radialGradient id='g'/><text fill='url(#g)' x='1 2 3 4'>abcd</text>"), (4, 4));
+        let stops: String = (0..10).map(|i| format!("<stop offset='0.{i}'/>")).collect();
+        let flat = format!("<radialGradient id='g' r='0'>{stops}</radialGradient>");
+        assert_eq!(counted(&format!("{flat}<text fill='url(#g)'>a<!---->b<!---->c</text>")), (3, 3 * (1 + 10)));
     }
 
     /// Files as they are saved: many shapes that take one short dash list, font list and gradient.
@@ -2723,7 +2825,8 @@ mod tests {
             let body = format!("<{name} id='g'>{stops}</{name}><g stroke='red' {given}>{shapes}</g>");
             let cost = measured(&body).unwrap().cost(0, Usage::ONCE);
             // The 20,000 copies of the gradient, of 20 stops each.
-            assert_eq!((cost.converted, cost.walked), (20_000 * 20 / 512, 20_000 + 20_000 * 20 / 64), "{name}");
+            // The three characters of each text have a place each.
+            assert_eq!((cost.converted, cost.walked), (10_000 * 3 + 20_000 * 20 / 512, 20_000 + 20_000 * 20 / 64), "{name}");
             assert!(cost.conversions_within(None).is_ok(), "{name}");
         }
     }
@@ -2878,6 +2981,9 @@ mod tests {
         // Two of one offset, as at a sharp edge, stay.
         let edges: String = (0..320).map(|i| format!("<stop offset='{0}'/><stop offset='{0}'/>", f64::from(i) / 320.0)).collect();
         assert_eq!(gradient(&edges), (5 * 640 / 512, 5 + 5 * 640 / 64));
+        // Those that are only close together may stay, and count as copied and as moved.
+        let close: String = (0..640).map(|i| format!("<stop offset='{i}e-12'/>")).collect();
+        assert_eq!(gradient(&close), (5 * 640 / 512, 5 + (638 * 640 + 5 * 640) / 64));
     }
 
     /// usvg makes a plain color of a radial gradient without a radius, or of one stop, and doesn't keep
@@ -2897,6 +3003,17 @@ mod tests {
         // The radius may be that of a gradient it links to.
         let linked = format!("<radialGradient id='g' href='#h'/><radialGradient id='h' r='0'>{stops}</radialGradient>{filled}");
         assert_eq!(counted(&linked), (0, 5 + 5 * 640));
+        // One of half the view box, which is too large to square in the first SVG.
+        for (side, cost) in [("2e19", (0, 5 + 5 * 640)), ("20", (640 / 512, 5 + 5 * 640 / 64))] {
+            let gradient = format!("<radialGradient id='g' gradientUnits='userSpaceOnUse'>{stops}</radialGradient>");
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {side} {side}'>{gradient}{filled}</svg>");
+            let reuse = measure(&roxmltree::Document::parse(&svg).unwrap()).unwrap();
+            assert_eq!((reuse.converted, reuse.walked), cost, "{side}");
+        }
+        // The way along the `href`s to one without stops is gone again for each: 160 elements here.
+        let into = |i: usize| format!("<linearGradient id='g{i}' href='#g{}'/>", i + 1);
+        let long = format!("{}<linearGradient id='g160'/>", (1..160).map(into).collect::<String>());
+        assert_eq!(counted(&format!("{long}{}", filled.replace("#g", "#g1"))), (0, 5 + 5 * 10));
         // Beside one stop, what else the gradient holds is gone past.
         let one = format!("<linearGradient id='g'><stop/>{}</linearGradient>{filled}", "<rect/>".repeat(160));
         assert_eq!(counted(&one), (0, 5 + 5 * (1 + 10)));
