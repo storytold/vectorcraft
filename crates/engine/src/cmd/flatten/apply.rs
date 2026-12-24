@@ -1694,9 +1694,7 @@ struct BitmapReach {
     symbols: HashSet<String>,
     brushes: HashSet<(Option<Arc<str>>, String)>,
     placements: HashSet<String>,
-    /// The art being walked is drawn by a brush.
-    in_brush: bool,
-    /// A brush draws art with transparency.
+    /// One of the brushes can paint see-through art ([`can_paint_see_through`]).
     see_through_brush: bool,
 }
 
@@ -1756,7 +1754,6 @@ fn walk_bitmap_nodes<'a>(
         if draws_bitmap_itself(n) {
             return true;
         }
-        seen.see_through_brush |= seen.in_brush && n.shows_own_transparency();
         if !seen.all_resources && can_paint_new_resources(n) {
             seen.all_resources = true;
             for p in &doc.patterns {
@@ -1849,9 +1846,8 @@ fn reaches_transparent_bitmap<'a>(
         return true;
     }
     // Keep each brush alive while its art is on the node worklist.
-    seen.in_brush = true;
     while let Some(brush) = brushes.pop() {
-        seen.see_through_brush |= matches!(brush.kind, vectorcraft_brush::BrushKind::Bristle(_));
+        seen.see_through_brush = seen.see_through_brush || can_paint_see_through(doc, &FlattenOptions::default(), &brush);
         if walk_bitmap_nodes(doc, namespace, brush.art().into_iter(), seen, lookup, &mut brushes, &mut placements) {
             return true;
         }
@@ -2602,8 +2598,8 @@ fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
 }
 
 /// Whether `brush` of `doc` can paint art with transparency that `o` flattens. Symbols, patterns and
-/// brushes that its art names count without a look at what they draw. The paint of the stroke is
-/// not considered.
+/// brushes that its art names, and documents placed in its art, count without a look at what they
+/// draw. The paint of the stroke is not considered.
 fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> bool {
     match &brush.kind {
         BrushKind::Calligraphic(_) => false,
@@ -2612,12 +2608,14 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
         BrushKind::Scatter(_) | BrushKind::Art(_) | BrushKind::Pattern(_) => brush.art().into_iter().any(|art| {
             let mut named = false;
             art.walk(&mut |n| {
-                named |= matches!(n.kind, NodeKind::SymbolInstance { .. })
+                named |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
                     || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
                     || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
                     || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
             });
-            named || o.shows_transparency(doc, art) || o.draws_see_through_image(art)
+            // The canvas draws the art of a brush even when its root is hidden.
+            let shown = Node { visible: true, ..art.clone() };
+            named || o.shows_transparency(doc, &shown) || o.draws_see_through_image(&shown)
         }),
     }
 }
@@ -2851,6 +2849,13 @@ impl<'a> SymbolScan<'a> {
         self.draws_transparent_symbol_at(n, false)
     }
 
+    /// [`Self::draws_transparent_symbol`] for what clipping path `clip` paints ([`Node::clip_paint`]).
+    /// A clip group, a symbol instance or a live object paints nothing as a clipping path.
+    fn clip_draws_transparent_symbol(&mut self, clip: &Node) -> bool {
+        let paint = clip.clip_paint();
+        [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| self.draws_transparent_symbol_at(part, true))
+    }
+
     fn draws_transparent_symbol_at(&mut self, n: &Node, painted_clip: bool) -> bool {
         if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
             return false;
@@ -2889,7 +2894,10 @@ impl<'a> SymbolScan<'a> {
             return r.repeated().iter().any(|c| self.draws_transparent_symbol(c));
         }
         let NodeKind::SymbolInstance { symbol: name, xf } = &n.kind else {
-            return n.children().into_iter().flatten().enumerate().any(|(i, c)| self.draws_transparent_symbol_at(c, i == 0 && n.clips()));
+            // The pieces of a clipping path are painted like the path.
+            return n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+                if i == 0 && n.clips() { self.clip_draws_transparent_symbol(c) } else { self.draws_transparent_symbol_at(c, painted_clip) }
+            });
         };
         let Some(s) = self.symbols.symbol(name) else { return false };
         self.mark_prepared_pattern();
@@ -2985,6 +2993,8 @@ fn flatten_expanded_with(
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
 ) -> Result<Option<Document>> {
+    // Template layers are not written, but regions made from one and the objects around it would be.
+    let doc = &*doc.without_template_layers();
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
@@ -3031,13 +3041,11 @@ fn flatten_expanded_with(
 
 /// Move layer clipping paint or container transparency that needs flattening into groups.
 fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
-    if o.no_transparency.is_none() && d.patterns.is_empty() {
-        return false;
-    }
+    let brushes = BrushLookup::default();
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
-        changed |= normalize_node_transparency(d, Arc::make_mut(l), o);
+        changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes);
     }
     d.layers = layers;
     changed
@@ -3053,7 +3061,26 @@ fn clear_transparency(n: &mut Node) {
     n.appearance = Appearance::default().into();
 }
 
-fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions) -> bool {
+/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern, or a stroke with a
+/// brush that can paint see-through art ([`can_paint_see_through`]).
+fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
+    let may = |item: &AppearanceItem| {
+        item.visible()
+            && match item {
+                AppearanceItem::Stroke(s) if s.width <= 0.0 || s.paint.is_none() => false,
+                AppearanceItem::Stroke(s) if brushes.stroke(d, s).is_some_and(|b| can_paint_see_through(d, o, &b)) => true,
+                _ => matches!(item.paint(), Paint::Pattern { .. }),
+            }
+    };
+    let paint = clip.clip_paint();
+    let mut found = false;
+    for part in [paint.background, paint.fill, paint.stroke].iter().flatten() {
+        part.walk(&mut |n| found = found || (n.visible && n.appearance.items.iter().any(may)));
+    }
+    found
+}
+
+fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
     let clips = n.clips();
@@ -3061,25 +3088,20 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     if let Some(children) = n.children_mut() {
         for c in children.iter_mut() {
             if c.is_layer() {
-                changed |= normalize_node_transparency(d, Arc::make_mut(c), o);
+                changed |= normalize_node_transparency(d, Arc::make_mut(c), o, brushes);
             }
         }
     }
 
-    let clips_with_pattern = clips
+    // The clipping path of a layer is not among the objects flattened, so paint of it that can need
+    // flattening, a pattern or a see-through brush, moves into a group with the art it clips.
+    let clips_with_paint = clips
         && n.visible
         && !n.is_template()
-        && n.children().and_then(|children| children.first()).is_some_and(|clip| {
-            clip.visible
-                && clip.appearance.items.iter().any(|item| {
-                    item.visible()
-                        && !matches!(item, AppearanceItem::Stroke(stroke) if stroke.width <= 0.0)
-                        && matches!(item.paint(), Paint::Pattern { .. })
-                })
-        });
+        && n.children().and_then(|children| children.first()).is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
     let has_transparency = o.no_transparency.is_some() && (!n.has_default_transparency() || n.shows_own_transparency());
 
-    if is_layer && (has_transparency || clips_with_pattern) {
+    if is_layer && (has_transparency || clips_with_paint) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
         let (guides, art): (Vec<_>, Vec<_>) = children.iter().cloned().partition(|c| c.is_ruler_guide());
 
@@ -4445,6 +4467,93 @@ mod tests {
             assert_eq!(png.get_pixel(14, 4).0[3], 0, "{ppi} ppi: the Bitmap in the brush tip clears its mark");
             brush.art_mut()[0].appearance.effects.clear();
         }
+    }
+
+    /// Check that a stroke with a scatter brush covers as much when `tip`, given the opacity of its
+    /// art, makes art at 40% as when it makes opaque art, in an image without alpha. The document can
+    /// hold more art, which is drawn with the stroke.
+    fn assert_brush_art_covers_fully(case: &str, tip: &dyn Fn(f32) -> (Document, Node, Vec<Node>)) {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let cover = |opacity| {
+            let (mut doc, art, mut drawn) = tip(opacity);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Tip".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Tip".into());
+            drawn.push(Node::path(doc.alloc_id(), shapes::line((50.0, 50.0).into(), (150.0, 50.0).into()), look));
+            let doc = crate::cmd::links::with_brush_art(&doc).with_placed_art().into_owned();
+            flatten_coverage_png(&doc, &drawn, Rect::new(0.0, 0.0, 200.0, 100.0))
+        };
+        let (pale, opaque) = (cover(0.4), cover(1.0));
+        // More than the 1 pt line that the stroke draws without its brush.
+        let covered = opaque.pixels().filter(|p| p.0[3] == 255).count();
+        assert!(covered > 1000, "{case}: the brush paints its art, {covered} pixels covered");
+        let differs = pale.enumerate_pixels().find(|(x, y, p)| p.0[3].abs_diff(opaque.get_pixel(*x, *y).0[3]) > 2);
+        assert_eq!(differs, None, "{case}: the see-through brush art covers its area fully");
+    }
+
+    /// The opacity of a symbol in brush art leaves the coverage when a hidden object or an opacity
+    /// mask, which draw apart from the brush, use the same symbol.
+    #[test]
+    fn flatten_coverage_normalizes_brush_symbols_that_hidden_or_mask_art_shares() {
+        for masked in [false, true] {
+            assert_brush_art_covers_fully(if masked { "opacity mask" } else { "hidden object" }, &|opacity| {
+                let mut doc = Document::new(200.0, 100.0);
+                let square = |doc: &mut Document, x| {
+                    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look)
+                };
+                let mut art = square(&mut doc, 0.0);
+                art.opacity = opacity;
+                doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(art), dynamic: false });
+                let mut instance = || Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Default::default() });
+                let (tip, mut other) = (instance(), instance());
+                if masked {
+                    // Outside the image.
+                    other = square(&mut doc, 300.0).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(other, false))));
+                } else {
+                    other.visible = false;
+                }
+                (doc, tip, vec![other])
+            });
+        }
+    }
+
+    /// The opacity of brush art leaves the coverage when the root of that art is hidden: the canvas
+    /// draws it all the same.
+    #[test]
+    fn flatten_coverage_normalizes_brush_art_with_a_hidden_root() {
+        assert_brush_art_covers_fully("hidden root", &|opacity| {
+            let mut doc = Document::new(200.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+            art.opacity = opacity;
+            let mut tip = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            tip.visible = false;
+            (doc, tip, vec![])
+        });
+    }
+
+    /// The opacity of the art in a document placed in brush art leaves the coverage.
+    #[test]
+    fn flatten_coverage_normalizes_documents_placed_in_brush_art() {
+        use crate::tests_links::{Folder, place, session, write};
+
+        let dir = Folder::new("flatten-coverage-brush-placed");
+        assert_brush_art_covers_fully("placed document", &|opacity| {
+            let path = dir.file(&format!("tip-{opacity}.vectorcraft"));
+            let mut file = Document::new(40.0, 40.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut art = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+            art.opacity = opacity;
+            file.insert(Some(file.layers[0].id), 0, art).unwrap();
+            write(&path, &vectorcraft_format::save_file(&file));
+            let mut s = session();
+            let id = place(&mut s, &path);
+            let doc = s.doc().unwrap().doc.as_ref().clone();
+            let tip = doc.node(id).unwrap().clone();
+            (doc, tip, vec![])
+        });
     }
 
     /// A plug-in can paint with a translucent pattern beside a Bitmap that clears its own input.

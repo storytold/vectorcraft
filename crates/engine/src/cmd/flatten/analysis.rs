@@ -4,7 +4,7 @@ use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
     Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
-    isolated_doc, try_outline_strokes_with_retry,
+    isolated_doc, stroke_brush, try_outline_strokes_with_retry,
 };
 
 /// Page checks for failed outlines. The prepared art has its own ancestors inside each root.
@@ -307,7 +307,9 @@ impl Scratch {
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency. Decorated placements stay whole during planning.
     /// A path or compound clipping path stays intact: outlining its
-    /// strokes would change the clip region and lose which paint belongs inside or outside it.
+    /// strokes would change the clip region and lose which paint belongs inside or outside it. One with
+    /// a brush stroke becomes its region, with what it paints as art beside it
+    /// ([`Self::separate_brushed_clip`]).
     /// A path whose strokes cannot be outlined keeps them. If the outline is required, record the error in `outline_error`.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         self.plain_in(n, None)
@@ -355,6 +357,20 @@ impl Scratch {
             self.symbols.remove(symbol);
         }
         plain
+    }
+
+    /// Clip group or clipping layer `n` with its clipping path separated from what that path paints
+    /// ([`effects::expand_clipping`]) when one of the strokes it paints has a brush: brush art can
+    /// reach past the path's own bounds and have transparency of its own. `None` for any other.
+    fn separate_brushed_clip(&self, n: &Node) -> Option<Node> {
+        let clip = n.children().filter(|_| n.clips())?.first().filter(|c| c.visible)?;
+        let mut brushed = false;
+        clip.walk(&mut |c| {
+            brushed |= c.appearance.items.iter().any(|i| {
+                matches!(i, super::AppearanceItem::Stroke(s) if crate::cmd::pathops::outlinable(s) && stroke_brush(&self.doc, &self.brushes, s).is_some())
+            });
+        });
+        if brushed && clip.clip_paint().stroke.is_some() { effects::expand_clipping(n) } else { None }
     }
 
     /// Live object `placed` evaluated into a group as the canvas draws it: an envelope bends the art of
@@ -581,6 +597,12 @@ impl Scratch {
         // group in a clipping path gives only its region.
         if !self.clipping
             && let Some(group) = effects::separate_type_clip(n)
+        {
+            return self.plain_in(&group, output);
+        }
+        if !self.clipping
+            && !self.preserve_strokes
+            && let Some(group) = self.separate_brushed_clip(n)
         {
             return self.plain_in(&group, output);
         }

@@ -3074,7 +3074,8 @@ shadings where the flattener keeps them as gradients. Colors are checked at samp
 are added until the sampled colors are within 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
 in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
 two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
-blends beneath them from rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+blends beneath them from rasterization. Painted clipping groups and layers also stay in the image, unless the clipping
+path is type or paints a brush stroke. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
@@ -11308,7 +11309,9 @@ along each span, and stops are added until the sampled colors are within 1/255 o
 Gradient regions stay in the image when visible art in the region contributes in a blend mode other than Normal,
 Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
 diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp blends beneath them from
-rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+rasterization. Painted clipping groups and layers also stay in the image, unless the clipping path is type or paints a
+brush stroke: what such a path paints is flattened as art of the group. When a target is a clipping layer, its own
+clipping path and what that path paints stay as they are; exports without transparency flatten that paint too. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
@@ -11323,13 +11326,12 @@ output limits over the larger area, or when the group is so complex that the wor
 A placed document without a visible fill or stroke of its own flattens as the art it shows. Placements with their own
 visible fill or stroke stay single objects for flattening and are rasterized when affected. Subject to the raster/vector
 balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
-stroked path is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
+stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
 and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
 transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. In a pattern tile
 of any document, see-through brush art on a stroke inside an envelope, blend or repeat counts too. Such art does
 not count on the boundary of a Repeater, in its stroke or its pattern fill, because the Repeater does not paint its
-boundary. When a clipping path is not type, see-through brush art on its stroke can be missed, in placed art or not,
-so such art alone might not cause flattening. Default flattening
+boundary. Default flattening
 and preview do not count image pixel alpha alone, so a placed
 page containing only a semi-transparent image stays linked and has no affected art in preview. PDF/X-1a and PDF/X-3
 output also count image pixel alpha. Spot and global swatches that its regions link to
@@ -18520,7 +18522,8 @@ Level 2. Colors are checked at sample points along each span, and stops are adde
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
 in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
 two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
-blends beneath them from rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+blends beneath them from rasterization. Painted clipping groups and layers also stay in the image, unless the clipping
+path is type or paints a brush stroke. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
