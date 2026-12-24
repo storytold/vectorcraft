@@ -23580,7 +23580,8 @@ There is one exception, in clipping paths and in other art: the envelopes inside
 has geometry or raster effects on its fill or stroke. The canvas and the exports draw the paths there bent, but with
 straight pattern tiles, and with strokes and geometry effects that are not bent. A composite print that flattens
 transparency with `advanced.overprints` set to `simulate` bends all of them when the instance shows type with
-overprinting characters. An envelope around the instance bends its tiles on the canvas and in print.
+overprinting characters. An envelope around the instance bends its tiles on the canvas and in print. A pattern fill
+whose tiles would take more than 250,000 positions keeps straight tiles.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
