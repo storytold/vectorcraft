@@ -158,7 +158,7 @@ fn a_cmyk_image_with_alpha_is_written_with_it() {
     assert!(d.images["pic"].is_cmyk());
     let (images, _) = written(&d, &ExportOptions::default());
     let (got, want) = (areas(&images[0].rgba().unwrap().2), canvas(&d));
-    assert!(got.iter().all(|p| p[3] == 128), "{got:?}");
+    assert_eq!(got.map(|p| p[3]), [128; 4]);
     assert!(near(got, want, 2), "{got:?}, the canvas shows {want:?}");
 }
 
