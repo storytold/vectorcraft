@@ -453,6 +453,80 @@ fn backdrop_recolors_symbol_copies_when_the_boundarys_pattern_changes() {
     assert!(pixel[0] > 220 && pixel[2] < 50 && pixel[3] > 235, "undo restores the old definition and color: {pixel:?}");
 }
 
+/// A boundary filled with a pattern of a filled layer is sampled without the shapes of the layer's
+/// template sublayer.
+#[test]
+fn backdrop_leaves_template_sublayers_out_of_a_filled_layer_in_pattern_art() {
+    use vectorcraft_doc::{Appearance, LayerColor, Node};
+
+    let sample = |template: bool, empty: bool| {
+        let mut s = session();
+        let (boundary, square) = shapes(&mut s);
+        let tile = rect(&mut s, 120.0, 0.0, 20.0, 20.0);
+        s.execute("object.pattern.make", &json!({"ids": [tile.0], "name": "Backdrop", "edit": false})).unwrap();
+        s.edit("Layered pattern", |d, _| {
+            let outline = craft_geom::shapes::rectangle(craft_geom::Rect::new(120.0, 0.0, 140.0, 20.0));
+            let noted = Node::path(d.alloc_id(), outline, Appearance::basic(Paint::None, Paint::None, 0.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+                *is_template = template;
+                if !empty {
+                    children.push(Arc::new(noted));
+                }
+            }
+            let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+            art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            art.children_mut().unwrap().push(Arc::new(notes));
+            d.patterns.iter_mut().find(|p| p.name == "Backdrop").unwrap().art = vec![Arc::new(art)];
+            Ok(())
+        })
+        .unwrap();
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "swatch": "Backdrop"})).unwrap();
+        select(&mut s, &[boundary, square]);
+        let r = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+        backdrop_sample(&s, r)
+    };
+    let empty = sample(true, true);
+    assert_eq!(sample(true, false), empty, "a template sublayer is left out");
+    assert_ne!(sample(false, false), empty, "an ordinary sublayer's shape is filled");
+}
+
+/// The opacity mask of a boundary shows the boundary where a filled layer in the mask is painted,
+/// without the shapes of the layer's template sublayer.
+#[test]
+fn backdrop_leaves_template_sublayers_out_of_the_boundarys_opacity_mask() {
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
+
+    let sample = |template: bool, empty: bool| {
+        let mut s = session();
+        let (boundary, square) = shapes(&mut s);
+        s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ff0000"})).unwrap();
+        s.edit("Mask", |d, _| {
+            let outline = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+            let noted = Node::path(d.alloc_id(), outline, Appearance::basic(Paint::None, Paint::None, 0.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+                *is_template = template;
+                if !empty {
+                    children.push(Arc::new(noted));
+                }
+            }
+            let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+            art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 1.0, 1.0)));
+            art.children_mut().unwrap().push(Arc::new(notes));
+            d.node_mut(boundary).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[boundary, square]);
+        let r = id_of(&s.execute("object.repeater.make", &json!({"colorizer": "backdropContent"})).unwrap());
+        backdrop_sample(&s, r)
+    };
+    let empty = sample(true, true);
+    assert_eq!(sample(true, false), empty, "a template sublayer in the mask is left out");
+    assert_ne!(sample(false, false), empty, "an ordinary sublayer's shape shows the boundary");
+}
+
 #[test]
 fn backdrop_refreshes_when_only_the_boundarys_brush_definition_changes() {
     let mut s = session();

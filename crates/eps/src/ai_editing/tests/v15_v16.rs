@@ -46,6 +46,8 @@ fn type_and_symbols_stay_live() {
         program
     };
     assert!(live(typed(), &|n| matches!(n.kind, NodeKind::Text(_))).contains("/TextAntialiasing"));
+    // Type with an art style is written by a path of its own.
+    assert!(live(type_with_appearances(), &|n| matches!(n.kind, NodeKind::Text(_))).contains("/TextAntialiasing"));
     live(symbols_document(), &|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
 }
 
