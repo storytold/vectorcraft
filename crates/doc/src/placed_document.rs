@@ -407,8 +407,10 @@ impl Document {
     /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. One in
     /// a clipping path, which clips by its frame, is replaced by that frame
     /// ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
-    /// the steps between two frames are not the frames of the steps. Only the subtrees holding one are
-    /// copied.
+    /// the steps between two frames are not the frames of the steps. Once the steps of such blends in
+    /// the document pass [`crate::live::MAX_GENERATED`] objects together, a blend is stored between the
+    /// frames of its keys, and turned keys then clip to another region in those apps. Only the subtrees
+    /// holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
@@ -810,6 +812,24 @@ impl Document {
     /// sublayers they hold: editable copies are made from them ([`Self::with_editable_placed_art`]).
     pub fn keep_editable_read(&mut self, doc: Document, art: Arc<Node>) {
         self.editable_read = Some((Arc::new(doc), art));
+    }
+
+    /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
+    /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
+    /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
+    pub fn read_with_open_fills_hidden(self, art: Node) -> (Document, Node) {
+        let shown = match self.with_open_fills_hidden() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(drawn) => {
+                let shown = drawn.with_open_fills_hidden_in(&art).into_owned();
+                Some((drawn, shown))
+            }
+        };
+        let Some((mut drawn, shown)) = shown else { return (self, art) };
+        if drawn.editable_read.is_none() {
+            drawn.keep_editable_read(self, Arc::new(art));
+        }
+        (drawn, shown)
     }
 
     /// Make this output document's verified reads available while measuring and drawing it.
@@ -2679,6 +2699,45 @@ mod tests {
         let framed = crate::live::with_placement_work(&mut left, || (blend.with_placed_frames(None), 0));
         let (framed, _) = framed.expect("one charge for each object");
         assert_eq!(region_box(&framed.unwrap()), region_box(&blend));
+    }
+
+    /// A hidden member of a group and the source art of a Shaper group add nothing to the region, so
+    /// their live art does not use up the objects that the shown members need, also in the art of
+    /// another live object. With room for them they become their frames too. The first child of a
+    /// clip group clips when it is hidden.
+    #[test]
+    fn placed_documents_outside_the_clipping_region_become_frames_last() {
+        let blend = |id: u64, right: f64| {
+            let key = |id: u64, right: f64| Arc::new(small_art("clip-frame-hidden", id, right));
+            let children = vec![key(id + 1, right), key(id + 2, right + 100.0)];
+            Node::new(NodeId(id), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let count = |n: &Node| crate::live::expanded_group(n, None).count();
+        let shown = Arc::new(blend(20, 50.0));
+        let mut hidden = blend(10, 0.0);
+        hidden.visible = false;
+        let square = Node::path(NodeId(6), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        let tile = Node::group(NodeId(7), vec![Arc::new(hidden.clone()), Arc::new(square)]);
+        let repeat = Node::new(NodeId(8), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(tile)], 0.0, 0.0)));
+        let in_repeat = count(&repeat);
+        let mut shaper = Node::group(NodeId(5), vec![Arc::new(blend(10, 0.0)), shown.clone()]);
+        shaper.extras_mut().shaper = Some(Box::default());
+        for (what, group, room) in [
+            ("a hidden member", Node::group(NodeId(4), vec![Arc::new(hidden), shown.clone()]), 0),
+            ("Shaper source art", shaper, 0),
+            ("a hidden member in a repeat", Node::group(NodeId(4), vec![Arc::new(repeat), shown.clone()]), in_repeat),
+        ] {
+            let want = region_box(&group).unwrap();
+            let framed = crate::live::with_generation_budget(room + count(&shown), || group.with_placed_frames(None)).unwrap();
+            assert_near(region_box(&framed), want, what);
+            let framed = group.with_placed_frames(None).unwrap();
+            framed.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::PlacedDocument(_)), "{what}: frames"));
+        }
+
+        let mut first = small_art("clip-frame-hidden", 2, 0.0);
+        first.visible = false;
+        let framed = clipped_by(first).with_placed_frames(None).unwrap();
+        assert!(matches!(framed.children().unwrap()[0].kind, NodeKind::Path { .. }), "a hidden clipping path becomes its frame");
     }
 
     #[test]

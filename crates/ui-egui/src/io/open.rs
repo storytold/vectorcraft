@@ -1019,7 +1019,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
     // A file that waits for its profile question, asked or queued, is being read too.
     if app.opening.pending.iter().any(|p| same(&p.path))
-        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
+        || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
         || dialogs::profile_mismatch::waits_for(app, same)
     {
         return Ok(Value::Null);

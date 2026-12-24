@@ -1198,14 +1198,14 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 
 /// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
 /// mode in a compound shape, and the placed documents among its art as their frames
-/// ([`Node::with_placed_frames`]). Live art without placed documents stays live. Past the limits of
-/// [`expanded_clip_group`] it is empty.
-pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
+/// ([`Node::with_placed_frames`]), with `region_only` those that add to the region alone. Live art
+/// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
+pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
     let _generating = Generating::enter();
     let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
         return Node::group(n.id, vec![]);
     };
-    if let Some(framed) = art.with_placed_frames(text) {
+    if let Some(framed) = art.placed_frames_pass(text, region_only) {
         art = framed;
     }
     // The effects of a distorted Repeater's boundary run before its own. A Pathfinder effect acts on
@@ -1346,6 +1346,21 @@ impl Drop for PlacementBudget {
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
     !PlacementBudget::active() || (!PlacementBudget::refused() && PlacementBudget::reserve(count()))
+}
+
+/// Run `f`, which evaluates again art that this placement and the live evaluation around it were
+/// already charged for, without charging them a second time. `refusals`: [`generation_refusals`]
+/// before the first evaluation. When a budget refused some of the art, that evaluation does not
+/// bound this one, and `f` runs on what the budgets have left.
+pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
+    if PlacementBudget::refused() || generation_refusals() != refusals {
+        return f();
+    }
+    let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
+    let generated_left = GENERATED_LEFT.replace(None);
+    let out = f();
+    GENERATED_LEFT.set(generated_left);
+    out
 }
 
 /// Does the placement limit running here, one of [`with_inner_placement_work`], take all the objects
@@ -1513,6 +1528,40 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    /// Art evaluated a second time leaves both budgets as the first evaluation left them.
+    #[test]
+    fn a_second_evaluation_is_not_charged() {
+        let mut left = 8;
+        let made = with_placement_work(&mut left, || {
+            let made = with_generation_budget(6, || {
+                let refusals = generation_refusals();
+                assert!(charge_generated(5));
+                assert!(without_second_charge(refusals, || charge_generated(5) && reserve_placement_work(|| 5)), "neither budget is charged");
+                assert!(charge_generated(1), "what the first evaluation left");
+                !charge_generated(1)
+            });
+            (made, 0)
+        });
+        assert_eq!(made, None, "the last object is past the generation budget");
+        assert_eq!(left, 1, "7 objects were charged");
+    }
+
+    /// Art that a budget refused is not made on the second evaluation either.
+    #[test]
+    fn a_second_evaluation_keeps_to_a_budget_that_refused_the_first() {
+        with_generation_budget(6, || {
+            let refusals = generation_refusals();
+            assert!(!charge_generated(7));
+            assert!(!without_second_charge(refusals, || charge_generated(1)), "the generation budget is spent");
+        });
+        with_placement_work(&mut 1, || {
+            let refusals = generation_refusals();
+            assert!(!reserve_placement_work(|| 2));
+            assert!(!without_second_charge(refusals, || reserve_placement_work(|| 1)), "the placement was refused");
+            ((), 0)
+        });
+    }
 
     fn image_envelope() -> Node {
         let image = Node::new(

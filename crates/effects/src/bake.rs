@@ -30,10 +30,10 @@ use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
 
 use crate::distort::{transform_move, transform_offsets};
-use crate::group::{has_own_paint, paints};
+use crate::group::{has_own_paint, makes_piece, paints};
 use crate::reshape::{
     as_art, clip_region_path, clipping_text_outline, dressed, geometry_effects, glyph_outlines, keep_stroke_link, knockout_inside,
-    outline_nested_text, paint_type_clip, reshape_leaves,
+    outline_nested_text, paint_type_clip, reshape_leaves_carrying,
 };
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
@@ -1384,7 +1384,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
     drop(later);
-    reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
+    reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     m.appearance.items.clear();
@@ -1433,7 +1433,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
-    Some((g, rule, ctx, m))
+    Some((g, rule, ctx.after(&carry), m))
 }
 
 fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
@@ -1493,7 +1493,7 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
     // A Pathfinder effect does nothing on a path, but would combine the pieces in their group.
     m.appearance.effects.retain(|e| e.visible && !is_pathfinder(&e.id));
     let mut pieces = vec![];
-    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
+    for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| makes_piece(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it, ctx.seed);
         it.effects_mut().retain(|e| e.visible);
@@ -1672,7 +1672,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     if !geometric && !n.appearance.items.iter().any(outlined) {
         return Ok(None);
     }
-    let kept = |i: &AppearanceItem| paints(i) || (weightless && crate::draws_effects(n, i) && !item_effects(i).is_empty());
+    let kept = |i: &AppearanceItem| makes_piece(i) || (weightless && crate::draws_effects(n, i) && !item_effects(i).is_empty());
     if !reserve_placement_work(|| n.appearance.items.iter().filter(|item| kept(item)).count().saturating_add(1)) {
         return Ok(None);
     }

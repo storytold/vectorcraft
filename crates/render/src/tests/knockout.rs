@@ -82,6 +82,7 @@ fn opacity_defines_the_knockout_shape() {
         let want = if shape { HALF_KNOCKED } else { BLUE_OVER_WHITE };
         // A mid-grey mask is ~50% (luminance 0.5, not gamma-corrected): allow a little more slack.
         let px = r.pixel(50, 50);
+        // test-lint: allow all-unguarded a pixel is always four channels
         assert!(px.iter().zip(want).all(|(a, b)| (*a as i32 - b as i32).abs() <= 6), "shape {shape}: {px:?}");
     }
 }
