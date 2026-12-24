@@ -21,7 +21,7 @@
 
 use super::empty_maximum::{call_end, parts, plain};
 use super::flow::{Callable, Source, Span, arguments, binding, callables, locals, receiver, unborrowed};
-use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident, macro_calls, norm};
+use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident, macro_calls, norm, skip_ws};
 
 /// The names of a tuple's entry that says whether its path is filled.
 const FLAGS: &[&str] = &["fill", "filled", "is_filled", "has_fill"];
@@ -59,7 +59,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             idle.extend(a.args.iter().skip(operands));
         }
         for (at, condition, asked) in &found {
-            if used_again(m, &all, t, asked.list, &idle) {
+            if used_again(file, &all, t, asked.list, &idle) {
                 continue;
             }
             let mut hit = file.hit(*at, Rule::FillPresence, &t.name, "a filled path of any shape passes this check".to_owned());
@@ -77,11 +77,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 /// The `.any(…)` that is the whole expression, when it asks only whether an entry is filled.
 fn asked(m: &[u8], part: Span) -> Option<Asked> {
     let whole = unborrowed(m, part);
-    let last = |span: Span, names: &[&str]| {
-        let is_last = |(at, name, method): &(usize, String, bool)| *method && names.contains(&name.as_str()) && call_end(m, *at) == Some(span.1);
-        calls_at(m, span.0, span.1).into_iter().find(is_last).map(|(at, ..)| at).filter(|&at| receiver(m, at).0 == span.0)
-    };
-    let any = last(whole, &["any"])?;
+    let any = last_call(m, whole, &["any"])?;
     let [(pipe, close)] = arguments(m, any)[..] else { return None };
     if m.get(pipe) != Some(&b'|') {
         return None;
@@ -90,7 +86,7 @@ fn asked(m: &[u8], part: Span) -> Option<Asked> {
     if !reads_only_the_fill(&norm(&m[pipe + 1..params]), &norm(&m[params + 1..close])) {
         return None;
     }
-    let each = last(receiver(m, any), &["iter", "into_iter"])?;
+    let each = last_call(m, receiver(m, any), &["iter", "into_iter"])?;
     Some(Asked { list: receiver(m, each), whole })
 }
 
@@ -119,38 +115,78 @@ fn is_no_paint(text: &str, layer: &str) -> bool {
     text.strip_prefix(layer) == Some(".paint.is_none())")
 }
 
+/// Where the name of the method is, when `span` as a whole is a call of one of `names`.
+fn last_call(m: &[u8], span: Span, names: &[&str]) -> Option<usize> {
+    let is_last = |(at, name, method): &(usize, String, bool)| *method && names.contains(&name.as_str()) && call_end(m, *at) == Some(span.1);
+    calls_at(m, span.0, span.1).into_iter().find(is_last).map(|(at, ..)| at).filter(|&at| receiver(m, at).0 == span.0)
+}
+
 /// Whether the test can check the filled path elsewhere: it uses `list` outside the `idle` code for more
-/// than its length. Also when the rule cannot tell what the list holds.
-fn used_again(m: &[u8], all: &[Callable], t: &TestFn, list: Span, idle: &[Span]) -> bool {
+/// than its length, or a `filter` narrows it. Also when the rule cannot tell what the list holds.
+fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Span]) -> bool {
+    let m = &file.m;
+    let mut list = unborrowed(m, list);
+    while let Some(copy) = last_call(m, list, &["clone", "to_vec", "to_owned"]) {
+        list = unborrowed(m, receiver(m, copy));
+    }
     let text = norm(&m[list.0..list.1]);
     if text.contains(".filter(") || text.contains(".filter_map(") {
         return true;
     }
     let outside = |at: usize| !idle.iter().any(|&(from, to)| from <= at && at < to);
+    let measured = |at: usize| repeats(m, at, &text).is_some_and(|end| only_length(m, end));
     // A local, or a field of one.
     let root = list.0 + m[list.0..list.1].iter().take_while(|&&c| is_ident(c)).count();
     let field = m[list.0..list.1].iter().all(|&c| is_ident(c) || c == b'.' || c.is_ascii_whitespace());
     if let Some(name) = plain(m, (list.0, root)).filter(|_| field) {
-        let Some((_, Some(Source::Let(value)))) = binding(m, all, name, list.0) else { return true };
-        let value_text = norm(&m[value.0..value.1]);
-        return value_text.contains(".filter(")
-            || value_text.contains(".filter_map(")
-            || locals(m, (value.1, t.close)).into_iter().any(|(at, own)| own == name && outside(at) && !measured(m, at + name.len()));
+        let Some((from, Some(Source::Let(value)))) = binding(m, all, name, list.0) else { return true };
+        // Another `let` of the name can follow.
+        let same = |at: usize| binding(m, all, name, at).is_none_or(|(other, _)| other == from) && !binds(m, at);
+        // The list can also have the name that the `let` reads.
+        let idle = [idle, &[value]].concat();
+        return locals(m, (value.1, t.close)).into_iter().any(|(at, own)| own == name && outside(at) && same(at) && !measured(at))
+            || used_again(file, all, t, value, &idle);
     }
     // `held(&mut s)` can give another list after each step of the test.
-    !text.contains("&mut") && {
-        let mut body = m[t.open..t.close].to_vec();
-        for &(from, to) in idle {
-            body[from - t.open..to - t.open].fill(b' ');
-        }
-        norm(&body).contains(&text)
+    if text.contains("&mut") {
+        return false;
     }
+    // The masked source has no text in its strings.
+    let source = |(from, to): Span| norm(&file.src[from..to]);
+    (t.open..t.close).any(|at| {
+        let starts = !is_ident(m[at]) || !is_ident(m[at - 1]) && !m[..at].trim_ascii_end().ends_with(b".");
+        let end = if starts && outside(at) { repeats(m, at, &text) } else { None };
+        end.is_some_and(|end| source((at, end)) == source(list) && !only_length(m, end))
+    })
+}
+
+/// Whether the name at `at` is the one that a `let` binds.
+fn binds(m: &[u8], at: usize) -> bool {
+    let word = |text: &[u8]| text.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let head = m[..at].trim_ascii_end();
+    let head = head.strip_suffix(b"mut").filter(|_| word(head) == "mut".len()).map_or(head, <[u8]>::trim_ascii_end);
+    head.ends_with(b"let") && word(head) == "let".len()
+}
+
+/// The end of the code at `at` when it is `text`, which has no whitespace.
+fn repeats(m: &[u8], at: usize, text: &str) -> Option<usize> {
+    let mut end = at;
+    for &c in text.as_bytes() {
+        if end > at {
+            end = skip_ws(m, end);
+        }
+        if m.get(end) != Some(&c) {
+            return None;
+        }
+        end += 1;
+    }
+    let cut = is_ident(m[end - 1]) && m.get(end).is_some_and(|&c| is_ident(c));
+    (!cut).then_some(end)
 }
 
 /// Whether only the length of what ends at `at` is read there.
-fn measured(m: &[u8], at: usize) -> bool {
-    let rest = norm(&m[at..m.len().min(at + 80)]);
-    rest.starts_with(".len()") || rest.starts_with(".is_empty()")
+fn only_length(m: &[u8], at: usize) -> bool {
+    [".len()", ".is_empty()"].iter().any(|read| repeats(m, skip_ws(m, at), read).is_some())
 }
 
 #[cfg(test)]
@@ -227,6 +263,32 @@ mod tests {
         assert_eq!(in_test("assert!(leaves(&n).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&leaves(&n)), square);"), 0);
         assert_eq!(in_test("let out = export(&n);\nassert!(out.paths.iter().any(|(_, fill, _)| *fill));\nassert_eq!(out.bounds(), square);"), 0);
         assert_eq!(in_test(&format!("for art in arts() {{\n{asked}\n}}")), 0, "a list that a loop gives");
+        // The list has another name, or the expression of its `let` comes again.
+        for list in ["&art", "art.clone()", "&art.clone()"] {
+            let body = format!("let art = leaves(&n);\nlet list = {list};\nassert!(list.iter().any(|(_, fill, _)| *fill));");
+            assert_eq!(in_test(&body), 1, "{list}");
+            assert_eq!(in_test(&format!("{body}\nassert_eq!(art[0].0.bounds(), Some(square));")), 0, "{list}");
+        }
+        assert_eq!(in_test(&format!("let art = leaves(&n);\n{asked}\nassert_eq!(bounds(&leaves(&n)), square);")), 0);
+    }
+
+    #[test]
+    fn a_look_at_another_list_or_at_the_length_does_not_count() {
+        let asked = "assert!(art.iter().any(|(_, fill, _)| *fill));";
+        for (body, count) in [
+            (format!("let art = leaves(&a);\n{asked}\nlet art = leaves(&b);\nassert_eq!(art[0].0.bounds(), Some(square));"), 1),
+            (format!("{{\nlet art = leaves(&a);\n{asked}\n}}\n{{\nlet mut art = leaves(&b);\n{asked}\n}}"), 2),
+            // The second list comes from the first.
+            (format!("let art = leaves(&a);\n{asked}\nlet art = outer(art);\nassert_eq!(art[0].0.bounds(), Some(square));"), 0),
+            ("let out = export(&n);\nassert_eq!(out.paths.len(), 3);\nassert!(out.paths.iter().any(|(_, fill, _)| *fill));".to_owned(), 1),
+            ("assert_eq!(leaves(&n).len(), 3);\nassert!(leaves(&n).iter().any(|(_, fill, _)| *fill));".to_owned(), 1),
+            ("assert!(leaves(&n).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&stroke_leaves(&n)), square);".to_owned(), 1),
+            ("assert!(paths(&open(\"a\")).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&paths(&open(\"b\"))), square);".to_owned(), 1),
+            ("assert!(paths(&open(\"a\")).iter().any(|(_, fill, _)| *fill));\nassert_eq!(bounds(&paths(&open(\"a\"))), square);".to_owned(), 0),
+            ("assert!(leaves(&n).iter().any(|(_, fill, _)| *fill));\nfor (path, ..) in leaves( &n ) {\nassert!(inside(path));\n}".to_owned(), 0),
+        ] {
+            assert_eq!(in_test(&body), count, "{body}");
+        }
     }
 
     #[test]
