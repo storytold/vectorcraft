@@ -86,6 +86,9 @@ pub(crate) struct GState {
     /// The colour is a shading pattern whose shading is a mesh: a fill paints it (the shading
     /// and pattern space → the document).
     pub mesh: Option<(DictRef, Affine)>,
+    /// The colour is a shading pattern whose shading is a gradient (`paint`): the shading, and
+    /// pattern space → the document.
+    pub shading: Option<(DictRef, Affine)>,
 }
 
 impl Default for GState {
@@ -111,6 +114,7 @@ impl Default for GState {
             font: None,
             null: false,
             mesh: None,
+            shading: None,
         }
     }
 }

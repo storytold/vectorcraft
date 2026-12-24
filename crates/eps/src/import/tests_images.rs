@@ -846,8 +846,7 @@ fn an_image_mask_comes_in_colorized_by_the_color_that_paints_it() {
 }
 
 /// An image mask paints its 1 bits when its Decode array is [1 0] or its operand is `true`, and
-/// its 0 bits when the array is [0 1] or the operand is `false`; one painted with a pattern, which
-/// isn't a color, still comes in with its pixels black where it paints and clear elsewhere.
+/// its 0 bits when the array is [0 1] or the operand is `false`.
 #[test]
 fn an_image_mask_paints_the_bits_its_decode_array_says() {
     let ones = [0, 0, 0, 0, 255, 255, 255, 255];
@@ -864,13 +863,85 @@ fn an_image_mask_paints_the_bits_its_decode_array_says() {
         assert!(image.extras().colorize.is_some(), "{program}");
         assert_eq!(gray_samples(&r, &image), painted, "{program}");
     }
-    let r = read(
-        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /PaintProc { pop 1 0 0 setrgbcolor 0 0 2 2 rectfill } >> \
-         matrix makepattern setpattern 8 1 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask",
-    );
-    let image = first_image(&r);
-    assert_eq!(image.extras().colorize, None);
-    assert_eq!(pixels(&r, 8, 1).iter().map(|p| p[3]).collect::<Vec<_>>(), [255, 255, 255, 255, 0, 0, 0, 0]);
+}
+
+/// The opacity mask of `n`: the gray samples of the image it is, which is shown in white.
+fn mask_samples(r: &crate::Imported, n: &Node) -> Vec<u8> {
+    let m = n.extras().mask.as_deref().expect("an opacity mask");
+    assert!(m.clip && !m.invert);
+    let white = m.art.extras().colorize.as_deref().and_then(vectorcraft_color::Paint::color);
+    assert_eq!(white.map(|c| c.to_rgb()), Some([1.0; 3]));
+    gray_samples(r, &m.art)
+}
+
+/// `setcolor` of a shading pattern from red at x `x0` to blue at `x1`, extended or not.
+fn axial(x0: u32, x1: u32, extend: bool) -> String {
+    format!(
+        "/Pattern setcolorspace << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{x0} 0 {x1} 0] /Extend [{extend} {extend}] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> matrix makepattern setcolor"
+    )
+}
+
+/// An image mask painted with a gradient or a pattern is the paint a fill gets, seen through the
+/// mask. It came in black.
+#[test]
+fn an_image_mask_shows_the_gradient_or_pattern_that_paints_it() {
+    let tile = |kind: u32, color: &str| {
+        format!(
+            "<< /PatternType 1 /PaintType {kind} /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /PaintProc {{ pop {color} 0 0 2 2 rectfill }} >> \
+             matrix makepattern setpattern"
+        )
+    };
+    let uncolored = format!("[/Pattern /DeviceRGB] setcolorspace 1 0 0 {}", tile(2, ""));
+    for paint in [axial(0, 100, true), tile(1, "1 0 0 setrgbcolor"), uncolored] {
+        let r = read(&format!(
+            "{paint} 0 0 9 9 rectfill gsave 10 10 translate 80 20 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask grestore \
+             gsave 50 50 translate 45 rotate 20 10 scale 8 1 false [8 0 0 1 0 0] <0f> imagemask grestore"
+        ));
+        let objs = all(&r.document);
+        let [rect, mask, turned] = objs.as_slice() else { panic!("{paint}: three objects: {objs:#?}") };
+        for n in [mask, turned] {
+            assert_eq!(super::tests::fill(n), super::tests::fill(rect), "{paint}");
+            assert_eq!(mask_samples(&r, n), [0, 0, 0, 0, 255, 255, 255, 255], "{paint}");
+        }
+        assert_eq!(r.document.images.len(), 1, "they share the image");
+    }
+}
+
+/// The gradient's own area counts: one that isn't extended stops at its ends, a mesh at its
+/// edges. A mask that paints all of its pixels (1 × 1, as files draw rectangles) is the area
+/// itself, and one that paints none, or paints with an empty pattern, is nothing.
+#[test]
+fn an_image_mask_shows_only_what_its_paint_covers() {
+    let draw = |w: u32, bits: &str| format!("gsave 10 10 translate 80 20 scale {w} 1 true [{w} 0 0 1 0 0] <{bits}> imagemask grestore");
+    let r = read(&format!("{} {}", axial(30, 70, false), draw(8, "f0")));
+    let objs = all(&r.document);
+    let band = objs.iter().find(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })).expect("the gradient's own area");
+    let b = band.geometric_bounds().unwrap();
+    assert!((b.x0 - 30.0).abs() < 0.1 && (b.x1 - 70.0).abs() < 0.1, "{b:?}");
+    let filled = objs.iter().find(|n| super::tests::fill(n).is_some()).unwrap();
+    assert_eq!(mask_samples(&r, filled), [0, 0, 0, 0, 255, 255, 255, 255]);
+
+    let mesh = "/Pattern setcolorspace << /PatternType 2 /Shading << /ShadingType 4 /ColorSpace /DeviceRGB \
+                /DataSource [0 0 0 1 0 0 0 100 0 0 1 0 0 0 100 0 0 1] >> >> matrix makepattern setcolor";
+    let r = read(&format!("{mesh} {}", draw(8, "f0")));
+    let objs = all(&r.document);
+    let [n] = objs.as_slice() else { panic!("one object: {objs:#?}") };
+    assert!(matches!(n.kind, NodeKind::Mesh(_)), "{n:?}");
+    assert_eq!(mask_samples(&r, n), [0, 0, 0, 0, 255, 255, 255, 255]);
+    // Without an opacity mask the image's area cuts the mesh.
+    let r = read(&format!("{mesh} {}", draw(1, "80")));
+    assert!(all(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })));
+
+    let r = read(&format!("{} {}", axial(0, 100, true), draw(1, "80")));
+    let objs = all(&r.document);
+    let [n] = objs.as_slice() else { panic!("one object: {objs:#?}") };
+    assert!(matches!(super::tests::fill(n), Some(vectorcraft_color::Paint::Gradient(_))) && n.extras().mask.is_none());
+    assert!(r.document.images.is_empty());
+
+    let empty = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /PaintProc { pop } >> matrix makepattern setpattern";
+    let r = read(&format!("{} {} {empty} {}", axial(0, 100, true), draw(8, "00"), draw(8, "f0")));
+    assert!(all(&r.document).is_empty() && r.document.images.is_empty(), "{:#?}", all(&r.document));
 }
 
 /// Image masks don't count toward the color mode the document opens in, as the PDF reader's
