@@ -1190,6 +1190,21 @@ fn double_clicking_a_pattern_edits_it_without_painting_its_tile() {
     }
 }
 
+/// While a pattern is edited, a click on its own swatch leaves the selected tile art as it is and
+/// says why in the status bar.
+#[test]
+fn clicking_the_edited_patterns_swatch_does_not_paint_its_tile() {
+    let mut app = app();
+    let tile = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20})).unwrap();
+    let before = doc(&app);
+    clicked(&mut app, "Dots", none());
+    assert!(app.ui.status.contains("a pattern can't paint its own tile"), "{}", app.ui.status);
+    assert_eq!(doc(&app), before, "the tile keeps its paint");
+    app.run("object.pattern.done", json!({})).unwrap();
+    assert!(doc(&app).pattern_edit.is_none());
+}
+
 #[test]
 fn reordering_moves_into_groups_as_one_undo_step_each() {
     let mut app = app();
