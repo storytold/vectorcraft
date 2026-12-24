@@ -10,9 +10,11 @@ use craft_geom::{Affine, FillRule, PathData, Rect, SubPath};
 use craft_pathops as po;
 use craft_pathops::{BoolOp, PathfinderOp};
 use serde_json::{Value, json};
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
-use vectorcraft_doc::{AnchorRef, Appearance, Document, Effect, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
+use vectorcraft_doc::{
+    AnchorRef, Appearance, Document, Effect, Knockout, LockedArtboards, Node, NodeId, NodeKind, OpacityMask, SegmentRef, TextObject,
+};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
@@ -147,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Offset Path…",
             ["Object", "Path"],
             None,
-            "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals)",
+            "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals: a path for a path, and for a group a group of its paths' offsets, without its clipping paths and hidden and locked members, and without what an inset leaves nothing of; in a selected group that clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects, or that holds such a group, each offset goes inside the group, above its original; live or generated art, such as a compound shape or a graph, and a group that is a clipping path or, unless it is a clip group, has a Pathfinder effect get a group of offsets above them with their opacity, blending, knockout and opacity mask, locked members included)",
             can_offset_path,
             offset_path
         ),
@@ -184,7 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Into Grid…",
             ["Object", "Path"],
             None,
-            "{rows?: 2, columns?: 2, gutter?: pt (12; rowGutter?, columnGutter?: one of the two), totalHeight?, totalWidth?: pt (the grid's size; the selected paths' when left out), height?, width?: pt (each row's and column's size, which then sets the total), addGuides?: false (ruler guides along the row and column edges)} one grid of rectangles over the selected paths replaces them, painted as the topmost one → {ids, guides: count}",
+            "{rows?: 2, columns?: 2, gutter?: pt (12), rowGutter?, columnGutter?: pt (one of the two; `gutter` when left out), totalHeight?, totalWidth?: pt (the grid's size; the selected paths' when left out), height?, width?: pt (each row's and column's size, which then sets the total), addGuides?: false (ruler guides along the row and column edges)} one grid of rectangles over the selected paths replaces them, painted as the topmost one → {ids, guides: count}",
             has_selected_path,
             split_into_grid
         ),
@@ -1913,15 +1915,318 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Offset Path ----------
 
+/// Whether `n` is a path or compound path that Offset Path works on, and no guide or clipping path.
 fn offset_leaf(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
 }
 
 fn can_offset_path(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     let roots = selected_roots(s).map_err(|err| err.to_string())?;
     let doc = &s.doc().map_err(|err| err.to_string())?.doc;
-    if roots.into_iter().filter_map(|id| doc.node(id)).any(|n| any_leaf(n, &mut offset_leaf)) { Ok(()) } else { Err("select paths".into()) }
+    if roots.into_iter().filter_map(|id| doc.node(id)).any(|n| has_path_to_offset(n, makes_art_with_others(doc, n))) {
+        Ok(())
+    } else {
+        Err("select paths".into())
+    }
+}
+
+/// The objects under the selected ones that Offset Path puts new paths directly above.
+#[derive(Default)]
+struct OffsetTargets<'a> {
+    /// In paint order, and none inside another: a path, or a group whose paths' offsets go together
+    /// in one new group above it. Each comes with whether it [`makes_art_with_others`].
+    targets: Vec<(&'a Node, bool)>,
+    /// The groups that new objects go inside, at any depth, and that name separated clipping paint
+    /// ([`Node::clip_paint_bounds`]).
+    clip_paint_holders: BTreeSet<NodeId>,
+}
+
+impl<'a> OffsetTargets<'a> {
+    /// Adds `n`, or its members when it is a group that changes how they are drawn
+    /// ([`changes_members_look`]) or holds such a group, so that the offsets go inside it. Returns
+    /// whether `n` is or holds such a group.
+    fn add(&mut self, n: &'a Node) -> bool {
+        let NodeKind::Group { children, .. } = &n.kind else {
+            self.targets.push((n, false));
+            return false;
+        };
+        let mut inside = changes_members_look(n);
+        if offsets_stay_outside(n) {
+            self.targets.push((n, false));
+            return inside;
+        }
+        let start = self.targets.len();
+        for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c, false)) {
+            inside |= self.add(c);
+        }
+        if !inside {
+            self.targets.truncate(start);
+            self.targets.push((n, false));
+        } else if n.clip_paint_bounds().is_some() {
+            self.clip_paint_holders.insert(n.id);
+        }
+        inside
+    }
+}
+
+/// Whether Offset Path works on member `c`, at index `i`, of group `n`: not on a hidden one, nor on a
+/// clipping path or the source shapes of a Shaper Group, which are not drawn. It works on a locked one
+/// only when `whole`: `n` is, or is in, a group whose members make the art together
+/// ([`offsets_stay_outside`]), and a locked member shapes that art too.
+fn takes_offsets(n: &Node, i: usize, c: &Node, whole: bool) -> bool {
+    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
+}
+
+/// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]). `whole`
+/// is whether it is in a group whose members make the art together.
+fn has_path_to_offset(n: &Node, whole: bool) -> bool {
+    let NodeKind::Group { children, .. } = &n.kind else { return offset_leaf(n) };
+    let whole = whole || offsets_stay_outside(n);
+    children.iter().enumerate().any(|(i, c)| takes_offsets(n, i, c, whole) && has_path_to_offset(c, whole))
+}
+
+/// Does group `n` draw its members otherwise than they would be drawn beside it: through a clipping
+/// path or an opacity mask, with opacity, blending or knockout, or with fills, strokes or effects of
+/// its own?
+fn changes_members_look(n: &Node) -> bool {
+    n.clips()
+        || n.opacity < 1.0
+        || n.blend != BlendMode::Normal
+        || n.isolate
+        || n.knockout == Knockout::On
+        || n.extras().mask.is_some()
+        || !n.appearance.items.is_empty()
+        || !n.appearance.effects.is_empty()
+}
+
+/// Would a path added to group `n` be lost at its next redraw, or change the shape it draws or clips
+/// to: live or generated art, a group that is a clipping path, and one with a Pathfinder effect?
+fn offsets_stay_outside(n: &Node) -> bool {
+    n.is_clipping_path() || holds_live_art(n) || n.extras().generated.is_some() || vectorcraft_render::effects::has_pathfinder(n)
+}
+
+/// Is `n` in a group whose members make the art together ([`offsets_stay_outside`]), or is it, or is
+/// it in, the clipping path of a clip group? That is its first member, which an imported file can
+/// leave without the mark of [`Node::is_clipping_path`].
+fn makes_art_with_others(d: &Document, n: &Node) -> bool {
+    let up = d.ancestry(n.id).unwrap_or_default();
+    up.windows(2).any(|pair| {
+        let first = |g: &Node| g.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1]);
+        d.node(pair[0]).is_some_and(|g| offsets_stay_outside(g) || (g.clips() && first(g)))
+    })
+}
+
+/// Does a Pathfinder operation make what group `n` draws from the paths in it, without the looks of
+/// the groups in it: is it a compound shape, or has it a Pathfinder effect other than Trap?
+fn cuts_members(n: &Node) -> bool {
+    let cuts = |e: &Effect| e.visible && vectorcraft_render::effects::takes_pathfinder_options(&e.id);
+    n.is_compound_shape() || (vectorcraft_render::effects::has_pathfinder(n) && n.appearance.effects.iter().any(cuts))
+}
+
+/// A path to offset: its outline and fill rule, and whether it is a compound path.
+type OffsetSource = (PathData, FillRule, bool);
+
+/// The offset of an [`OffsetSource`]: `None` for one that is not finite.
+type OffsetResult = std::result::Result<Option<PathData>, po::PathOpsError>;
+
+/// The new object to make for one of the [`OffsetTargets`].
+enum OffsetPlan {
+    /// The offset of the next of the [`OffsetSource`]s, in this style and with this transparency.
+    Path(Style, OffsetTransparency),
+    Group(OffsetGroup, Vec<OffsetPlan>),
+}
+
+/// The transparency settings beside opacity and blend mode that a new object takes from the one it
+/// stands for.
+#[derive(Default)]
+struct OffsetTransparency {
+    isolate: bool,
+    knockout: Knockout,
+    knockout_shape: bool,
+    mask: Option<Box<OpacityMask>>,
+}
+
+impl OffsetTransparency {
+    fn of(n: &Node) -> Self {
+        OffsetTransparency { isolate: n.isolate, knockout: n.knockout, knockout_shape: n.knockout_shape, mask: n.extras().mask.clone() }
+    }
+
+    /// Gives `n` these settings, with a copy of the opacity mask's art that has ids of its own.
+    fn apply(self, d: &mut Document, n: &mut Node) {
+        (n.isolate, n.knockout, n.knockout_shape) = (self.isolate, self.knockout, self.knockout_shape);
+        if let Some(mut mask) = self.mask {
+            mask.art = Arc::new(d.reid_with_connectors(&mask.art));
+            n.extras_mut().mask = Some(mask);
+        }
+    }
+}
+
+/// What a new group of offsets takes from the group it stands for.
+struct OffsetGroup {
+    opacity: f32,
+    blend: BlendMode,
+    transparency: OffsetTransparency,
+    /// The clipping path, for a clip group.
+    clip: Option<Arc<Node>>,
+    /// Whether the group it stands for is a compound shape.
+    compound_shape: bool,
+}
+
+impl OffsetPlan {
+    /// The plan for `n`, whose paths go to `sources`; `None` when it has none to offset. The
+    /// members of a group in it that draws them as they are ([`changes_members_look`]) go with
+    /// those of the group around it. `whole` is as in [`has_path_to_offset`].
+    fn of(n: &Node, whole: bool, sources: &mut Vec<OffsetSource>) -> Option<Self> {
+        let NodeKind::Group { children, .. } = &n.kind else {
+            let (path, rule) = node_path(n).filter(|_| offset_leaf(n))?;
+            sources.push((path, rule, matches!(n.kind, NodeKind::Compound { .. })));
+            return Some(OffsetPlan::Path(Style::of(n), OffsetTransparency::of(n)));
+        };
+        let whole = whole || offsets_stay_outside(n);
+        let mut members = vec![];
+        for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c, whole)) {
+            match OffsetPlan::of(c, whole, sources) {
+                // Knockout off matters inside a knockout group, which can be further out.
+                Some(OffsetPlan::Group(_, inner)) if !changes_members_look(c) && c.knockout == Knockout::Neutral => members.extend(inner),
+                Some(plan) => members.push(plan),
+                None => {}
+            }
+        }
+        let group = OffsetGroup {
+            opacity: n.opacity,
+            blend: n.blend,
+            transparency: OffsetTransparency::of(n),
+            clip: children.first().filter(|_| n.clips()).cloned(),
+            compound_shape: n.is_compound_shape(),
+        };
+        if cuts_members(n) {
+            members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
+            members.iter_mut().for_each(OffsetPlan::clear_transparency);
+        }
+        if n.is_compound_shape() {
+            members.iter_mut().for_each(OffsetPlan::make_opaque);
+        }
+        (!members.is_empty()).then_some(OffsetPlan::Group(group, members))
+    }
+
+    /// The paths and compound shapes in the plan, in order, out of their groups.
+    fn into_shapes(self) -> Vec<Self> {
+        match self {
+            OffsetPlan::Group(group, members) if !group.compound_shape => members.into_iter().flat_map(OffsetPlan::into_shapes).collect(),
+            shape => vec![shape],
+        }
+    }
+
+    /// The plan for an object that a Pathfinder operation around it takes the paths of
+    /// ([`cuts_members`]): a group has no copy of a clipping path, which would be one of those paths.
+    fn without_clips(self) -> Self {
+        match self {
+            OffsetPlan::Group(group, members) if !group.compound_shape => {
+                let members = members.into_iter().flat_map(OffsetPlan::into_shapes).collect();
+                OffsetPlan::Group(OffsetGroup { clip: None, ..group }, members)
+            }
+            shape => shape,
+        }
+    }
+
+    /// Takes away the opacity mask, isolated blending and knockout of the object: a Pathfinder
+    /// operation around it ([`cuts_members`]) draws its result with the opacity and blend mode of the
+    /// paths it takes, and without these.
+    fn clear_transparency(&mut self) {
+        let (OffsetPlan::Path(_, transparency) | OffsetPlan::Group(OffsetGroup { transparency, .. }, _)) = self;
+        *transparency = OffsetTransparency::default();
+    }
+
+    /// Takes away the opacity and blending of the object and of those in it: a compound shape is
+    /// drawn with its own and not with its members'.
+    fn make_opaque(&mut self) {
+        match self {
+            OffsetPlan::Path(style, _) => (style.opacity, style.blend) = (1.0, BlendMode::Normal),
+            OffsetPlan::Group(group, members) => {
+                (group.opacity, group.blend) = (1.0, BlendMode::Normal);
+                members.iter_mut().for_each(OffsetPlan::make_opaque);
+            }
+        }
+    }
+
+    /// Makes the object from `offsets`, the results for its paths in order; `None` when the offset
+    /// leaves nothing of them.
+    fn make(self, d: &mut Document, offsets: &mut impl Iterator<Item = Option<OffsetResult>>) -> Result<Option<Node>> {
+        let (group, members) = match self {
+            OffsetPlan::Path(style, transparency) => {
+                return match offsets.next().flatten() {
+                    Some(Ok(Some(off))) if !off.is_empty() => {
+                        let mut new = shape_node_styled(d, off, &style);
+                        transparency.apply(d, &mut new);
+                        Ok(Some(new))
+                    }
+                    Some(Err(po::PathOpsError::TooComplex)) => Err(EngineError::Other("Offset Path: the path is too complex to offset".into())),
+                    Some(Err(e)) => Err(EngineError::Other(format!("Offset Path: {e}"))),
+                    _ => Ok(None),
+                };
+            }
+            OffsetPlan::Group(group, members) => (group, members),
+        };
+        let mut made = vec![];
+        for plan in members {
+            made.extend(plan.make(d, offsets)?.map(Arc::new));
+        }
+        if made.is_empty() {
+            return Ok(None);
+        }
+        let mut g = Node::group(d.alloc_id(), made);
+        (g.opacity, g.blend) = (group.opacity, group.blend);
+        group.transparency.apply(d, &mut g);
+        if let Some(clip) = group.clip
+            && let NodeKind::Group { children, clip: clips } = &mut g.kind
+        {
+            // The original clipping path keeps drawing its paint; the copy only clips, to the region
+            // that the effects of the original and of its fills and strokes give.
+            let clip = vectorcraft_render::effects::expanded_clip(&clip).map_or(clip, Arc::new);
+            let mut copy = d.reid_with_connectors(&clip);
+            clear_paint(&mut copy);
+            children.insert(0, Arc::new(copy));
+            *clips = true;
+        }
+        Ok(Some(g))
+    }
+}
+
+/// Take away the fills and strokes of clipping path `n` and of its members, the colors of its
+/// characters and the paint of its type's frame.
+fn clear_paint(n: &mut Node) {
+    n.appearance.items.clear();
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        clear_paint(Arc::make_mut(c));
+    }
+}
+
+/// Adds the new object above each separated clipping paint of `holder`, at any depth, to that paint,
+/// so that it does not enlarge the bounds the holder's effects measure. `above` gives the new object
+/// by the object it is above.
+fn add_clip_paint(d: &mut Document, holder: NodeId, above: &HashMap<NodeId, NodeId>) {
+    let Some(n) = d.node(holder) else { return };
+    let Some(bounds) = n.clip_paint_bounds() else { return };
+    let mut paint = vec![];
+    n.walk(&mut |c| {
+        if let Some(new) = above.get(&c.id)
+            && bounds.excludes_node(c)
+        {
+            paint.push(*new);
+        }
+    });
+    if !paint.is_empty()
+        && let Some(bounds) = d.node_mut(holder).and_then(Node::extras_if_any).and_then(|e| e.clip_paint_bounds.as_mut())
+    {
+        bounds.paint.extend(paint);
+    }
 }
 
 fn join_param(p: &Value, key: &str, cmd: &str) -> Result<po::Join> {
@@ -1943,24 +2248,31 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
     let miter = number_given(p, "miterLimit", C)?.unwrap_or(4.0).clamp(1.0, 500.0);
     let roots = selected_roots(s)?;
     let ids = s.edit("Offset Path", |d, sel| {
-        // Each selected root, whether it is a group, and the style of each of its leaf paths; the
-        // paths themselves go to `sources` in the same order.
-        let (mut roots_found, mut sources) = (vec![], vec![]);
-        for id in &roots {
-            let Some(n) = d.node(*id) else { continue };
-            let mut styles = vec![];
-            each_leaf(n, &mut |l| {
-                if offset_leaf(l)
-                    && let Some((path, rule)) = node_path(l)
-                {
-                    styles.push(Style::of(l));
-                    sources.push((path, rule, matches!(l.kind, NodeKind::Compound { .. })));
-                }
-            });
-            roots_found.push((*id, matches!(n.kind, NodeKind::Group { .. }), styles));
+        let mut found = OffsetTargets::default();
+        for n in roots.iter().filter_map(|id| d.node(*id)) {
+            if makes_art_with_others(d, n) {
+                found.targets.push((n, true));
+            } else {
+                found.add(n);
+            }
+            // The new object goes beside a selected one, inside the groups around it.
+            let around = d.ancestry(n.id).unwrap_or_default();
+            let holds_paint = |id: &NodeId| *id != n.id && d.node(*id).is_some_and(|g| g.clip_paint_bounds().is_some());
+            found.clip_paint_holders.extend(around.into_iter().filter(holds_paint));
         }
+        let OffsetTargets { targets, clip_paint_holders } = found;
+        let mut sources = vec![];
+        let in_cut = |n: &Node| {
+            let up = d.ancestry(n.id).unwrap_or_default();
+            up.iter().any(|id| *id != n.id && d.node(*id).is_some_and(cuts_members))
+        };
+        let plan_for = |(n, whole): (&Node, bool)| {
+            let plan = OffsetPlan::of(n, whole, &mut sources)?;
+            Some((n.id, if whole && in_cut(n) { plan.without_clips() } else { plan }))
+        };
+        let plans: Vec<_> = targets.into_iter().filter_map(plan_for).collect();
         let paths = !sources.is_empty();
-        let offset = |(path, rule, compound): &(PathData, FillRule, bool)| {
+        let offset = |(path, rule, compound): &OffsetSource| {
             let normalized;
             let base = if *compound && path.is_closed() {
                 normalized = po::normalize(path, *rule);
@@ -1979,32 +2291,10 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         let (offsets, _) = ordered_map(&sources, offset_threads(), offset, std::result::Result::is_err);
         let mut offsets = offsets.into_iter();
         let (mut out, mut above) = (vec![], vec![]);
-        for (id, group, styles) in roots_found {
-            let mut made = vec![];
-            for style in &styles {
-                match offsets.next().flatten() {
-                    Some(Ok(Some(off))) if !off.is_empty() => made.push(shape_node_styled(d, off, style)),
-                    Some(Err(po::PathOpsError::TooComplex)) => {
-                        return Err(EngineError::Other("Offset Path: the path is too complex to offset".into()));
-                    }
-                    Some(Err(e)) => return Err(EngineError::Other(format!("Offset Path: {e}"))),
-                    _ => {}
-                }
-            }
-            if made.is_empty() {
-                continue;
-            }
-            let new = if made.len() == 1
-                && !group
-                && let Some(one) = made.pop()
-            {
-                one
-            } else {
-                let gid = d.alloc_id();
-                Node::group(gid, made.into_iter().map(Arc::new).collect())
-            };
+        for (target, plan) in plans {
+            let Some(new) = plan.make(d, &mut offsets)? else { continue };
             out.push(new.id);
-            above.push((id, vec![new]));
+            above.push((target, vec![new]));
         }
         if out.is_empty() && paths {
             return Err(EngineError::Other("Offset Path: the offset leaves nothing of the selected paths (an inset larger than the shapes)".into()));
@@ -2012,7 +2302,12 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         if out.is_empty() {
             return Err(EngineError::Other("Offset Path: select paths".into()));
         }
+        let new_above: HashMap<NodeId, NodeId> =
+            if clip_paint_holders.is_empty() { HashMap::new() } else { above.iter().filter_map(|(id, new)| Some((*id, new.first()?.id))).collect() };
         d.insert_beside(above, false)?;
+        for holder in clip_paint_holders {
+            add_clip_paint(d, holder, &new_above);
+        }
         sel.set(out.iter().copied());
         Ok(out)
     })?;
@@ -2215,6 +2510,22 @@ pub(super) fn without_transparent_strokes(n: &Node) -> std::borrow::Cow<'_, Node
     std::borrow::Cow::Owned(filtered)
 }
 
+/// The brush of stroke `st` of art in `d`: the brush of that name in `brushes`, or in the library of
+/// the placed file whose art holds the stroke ([`StrokeLayer::brush_placement`]). `None` when the
+/// stroke has no brush or its library has none of that name.
+pub(super) fn stroke_brush<'a>(
+    d: &Document,
+    brushes: &'a [vectorcraft_brush::Brush],
+    st: &StrokeLayer,
+) -> Option<std::borrow::Cow<'a, vectorcraft_brush::Brush>> {
+    use std::borrow::Cow;
+    let name = st.brush.as_deref()?;
+    match &st.brush_placement {
+        Some(key) => vectorcraft_brush::mounted_brush(d, key, name).map(Cow::Owned),
+        None => brushes.iter().find(|b| b.name == name).map(Cow::Borrowed),
+    }
+}
+
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
 /// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
@@ -2226,8 +2537,8 @@ pub(crate) fn outlined_stroke(
     rule: FillRule,
     st: &StrokeLayer,
 ) -> Result<Option<Node>> {
-    if let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) {
-        let mut pieces = vectorcraft_brush::stroke_pieces(d, b, &path.to_bezpath(), st);
+    if let Some(b) = stroke_brush(d, brushes, st) {
+        let mut pieces = vectorcraft_brush::stroke_pieces(d, &b, &path.to_bezpath(), st);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
@@ -2235,12 +2546,11 @@ pub(crate) fn outlined_stroke(
         };
         let art = d.reid(&art);
         let mut art = with_transparency(d, art, st.opacity, st.blend);
-        let raster = vectorcraft_render::effects::without_geometry(&st.effects);
-        if !raster.is_empty() {
+        if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
                 art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
             }
-            art.appearance.effects = raster;
+            art.appearance.effects = st.effects.clone();
         }
         return Ok(Some(art));
     }
@@ -2335,7 +2645,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
                     parts.push(styled_copy(d, l, std::mem::take(&mut fills)));
                 }
                 let mut plain = moved;
-                *plain.effects_mut() = without_geometry(plain.effects());
+                *plain.effects_mut() = without_geometry(plain.effects(), l.id.0);
                 parts.push(styled_copy(d, &shape, vec![plain]));
             }
             AppearanceItem::Stroke(st) if outlinable(st) => {
@@ -2353,7 +2663,7 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
                     }
                     _ => path.clone(),
                 };
-                plain.effects = without_geometry(&plain.effects);
+                plain.effects = without_geometry(&plain.effects, l.id.0);
                 parts.extend(outlined_stroke(d, brushes, &stroked, rule, &plain)?);
             }
             _ => {}
@@ -2880,9 +3190,13 @@ fn draws_beyond_its_fill(a: &Appearance) -> bool {
 /// path paints and the like), as Artwork Cleanup's checks find most of them: Hairline Slivers
 /// leaves its members alone.
 fn holds_generated_art(n: &Node) -> bool {
+    n.extras().type_outlines || holds_live_art(n)
+}
+
+/// [`holds_generated_art`] without type's glyph outlines, which nothing makes again.
+fn holds_live_art(n: &Node) -> bool {
     let e = n.extras();
     vectorcraft_tools::builder::is_live_paint(n)
-        || e.type_outlines
         || e.clip_pieces
         || e.graph.is_some()
         || e.shaper.is_some()

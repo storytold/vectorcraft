@@ -85,6 +85,11 @@ pub(crate) enum Op {
         path: BezPath,
         pen: Pen,
     },
+    /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
+    /// the formats that hold an unpainted path.
+    Unpainted {
+        path: BezPath,
+    },
     /// An image: its pixel space (0..w, 0..h) maps into the document by `xf`; its alpha times
     /// `opacity`.
     Image {
@@ -516,6 +521,9 @@ impl<'a> Scene<'a> {
         if bp.elements().is_empty() {
             return;
         }
+        if !off && n.appearance.keeps_outline() {
+            self.ops.push(Op::Unpainted { path: bp.clone() });
+        }
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
             let painted = self.painted;
@@ -786,7 +794,7 @@ impl<'a> Scene<'a> {
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
-            .and_then(|b| craft_image_codecs::decode(&b.bytes).ok())
+            .and_then(|b| vectorcraft_doc::decode::decode_stored(&b.bytes, &Default::default()).ok())
             .and_then(|i| image::RgbaImage::from_raw(i.width(), i.height(), i.to_rgba8()))
             .map(crate::dib::fitted)
             .filter(|i| i.width > 0 && i.height > 0)

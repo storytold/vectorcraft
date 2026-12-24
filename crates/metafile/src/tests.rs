@@ -723,6 +723,25 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
     }
 }
 
+/// An open path that Document Setup leaves unfilled is listed as an unpainted path when nothing else
+/// paints it. Left of the region it is left out, even where the brush of a stroke at 0% opacity has
+/// room to reach the region.
+#[test]
+fn an_unpainted_open_path_whose_clear_brush_could_reach_the_region_is_left_out() {
+    let open = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M-27 40 L-7 40 L-7 60").unwrap());
+    let mut n = path(open, blue(), red(), 1.0);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("3 pt. Round".into()), 0.0);
+    let mut d = Document::new(200.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    add(&mut d, n);
+    for (region, listed) in [(Rect::new(-50.0, 0.0, 200.0, 100.0), 1), (d.artboards[0].rect, 0)] {
+        let art = painted_layers(&d, region).unwrap();
+        let unpainted = art.layers.iter().flat_map(|(_, painted)| painted).filter(|p| matches!(p, Painted::Nothing { .. })).count();
+        assert_eq!(unpainted, listed, "{region:?}: {:?}", art.layers);
+    }
+}
+
 /// Type in a clip group whose clipping path is off the region shows nothing on it, so a format
 /// without clipping leaves it out too, even when a miter spike would reach the region without the clip.
 #[test]
