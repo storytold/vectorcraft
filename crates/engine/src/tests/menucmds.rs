@@ -2218,6 +2218,90 @@ fn convert_to_artboards_gives_each_object_the_next_id_and_name() {
     assert_eq!(got, named(&[(u32::MAX, "Artboard 1"), (1, &top), (2, &top), (3, &top)]));
 }
 
+/// The rectangles of the artboards after the first.
+fn added_boards(s: &Session) -> Vec<Rect> {
+    s.doc().unwrap().doc.artboards.iter().skip(1).map(|a| a.rect).collect()
+}
+
+/// Convert to Artboards moves every edge of each artboard out by the Convert to Artboards Offset, in when it is
+/// negative, for several objects in one undo step; `offset` wins over the preference.
+#[test]
+fn convert_to_artboards_grows_or_shrinks_by_the_offset() {
+    for (pref, params, by) in
+        [(0.0, json!({}), 0.0), (9.0, json!({}), 9.0), (-9.0, json!({}), -9.0), (9.0, json!({"offset": 4.5}), 4.5), (9.0, json!({"offset": 0}), 0.0)]
+    {
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "convertToArtboardsOffset", "value": pref})).unwrap();
+        let ids = [rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 50.0, 40.0, 60.0)];
+        sel(&mut s, &ids);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        assert_eq!(s.execute("artboard.convertToArtboards", &params).unwrap()["artboards"], 2);
+        let want = [Rect::new(900.0, 0.0, 1100.0, 100.0), Rect::new(1200.0, 50.0, 1240.0, 110.0)].map(|r| r.inflate(by, by));
+        assert_eq!(added_boards(&s), want, "preference {pref}, {params}");
+        assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()), "the objects are removed");
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.doc().unwrap().doc, *before, "one undo step");
+    }
+}
+
+/// An object that a negative offset leaves no width or height stays and makes no artboard. When that is every object, the
+/// command fails and changes nothing, with another message than for objects that have no area.
+#[test]
+fn convert_to_artboards_keeps_the_objects_a_negative_offset_would_empty() {
+    let mut s = session();
+    let (large, small) = (rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 0.0, 200.0, 20.0));
+    sel(&mut s, &[large, small]);
+    // Exactly half the small object's height leaves it no height.
+    let reply = s.execute("artboard.convertToArtboards", &json!({"offset": -10})).unwrap();
+    assert_eq!(reply["artboards"], 1);
+    assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("1 selected object(s)")), "{reply}");
+    assert_eq!(selected(&s), [small], "the object kept stays selected");
+    assert_eq!(added_boards(&s), [Rect::new(910.0, 10.0, 1090.0, 90.0)]);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(large).is_none() && d.node(small).is_some());
+
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 0})).unwrap());
+    // 30 mm high and 15 mm down: an offset of -15 mm leaves a height of 1.4e-14 pt.
+    let mm = 72.0 / 25.4;
+    let metric = rect(&mut s, 1500.0, 15.0 * mm, 200.0, 30.0 * mm);
+    for (id, params, reason) in [
+        (metric, json!({"offset": -15.0 * mm}), "offset is too large"),
+        (small, json!({"offset": -10}), "offset is too large"),
+        (small, json!({"offset": -1000}), "offset is too large"),
+        (line, json!({"offset": -10}), "selection has no area"),
+        (line, json!({"offset": 10}), "selection has no area"),
+    ] {
+        sel(&mut s, &[id]);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let error = s.execute("artboard.convertToArtboards", &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert_eq!(*s.doc().unwrap().doc, *before, "{params}");
+        assert_eq!((undo_len(&s), selected(&s)), (undo, vec![id]), "{params}");
+    }
+}
+
+/// An `offset` that is not a number, and one that makes an artboard larger than `artboard.new` takes, are refused and
+/// change nothing.
+#[test]
+fn convert_to_artboards_refuses_a_bad_offset() {
+    let mut s = session();
+    let ids = [rect(&mut s, 900.0, 0.0, 200.0, 100.0), rect(&mut s, 1200.0, 0.0, 200.0, 100.0)];
+    sel(&mut s, &ids);
+    let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    for (offset, reason) in [
+        (json!("9"), "`offset` must be a number"),
+        (json!(null), "`offset` must be a number"),
+        (json!(true), "`offset` must be a number"),
+        (json!(1e300), "width and height must be more than 0 and at most"),
+    ] {
+        let error = s.execute("artboard.convertToArtboards", &json!({"offset": offset})).unwrap_err().to_string();
+        assert!(error.contains(reason), "{offset}: {error}");
+        assert_eq!(*s.doc().unwrap().doc, *before, "{offset}");
+        assert_eq!(undo_len(&s), undo, "{offset}");
+    }
+}
+
 /// Rearrange All Artboards refuses `columns` that are not a whole number (a fraction, a negative number or a string),
 /// and the artboards stay where they were; 1.0, as the Rearrange All Artboards dialog sends a count, is one column.
 #[test]
@@ -4449,6 +4533,41 @@ fn convert_point_area_roundtrip() {
     let NodeKind::Text(tt) = &node(&s, t).kind else { panic!() };
     assert!(matches!(tt.kind, TextKind::Point));
     assert_eq!(tt.plain_text(), "Some words");
+}
+
+/// Convert To Point Type keeps each line of area type where it was when the frame had room for
+/// only some of the spaces typed at its end: point type counts them all, so the type moves by what
+/// the frame left out, or, when its lines differ, each paragraph's right indent takes it. A line
+/// with no typed spaces stays where it was too.
+#[test]
+fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_place() {
+    // Where each line's first glyph is, by line.
+    let starts = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.lines.iter().map(|l| (t.xf * lay.glyphs[l.glyph_start].origin).x).collect::<Vec<_>>()
+    };
+    let spaced = format!("Zorbin{}", " ".repeat(20));
+    for words in [spaced.clone(), format!("{spaced}\nNext"), format!("Next\n{spaced}"), format!("Next\u{2028}Wave\n{spaced}")] {
+        for justify in ["center", "right"] {
+            let case = format!("{words:?} {justify}");
+            let mut s = session();
+            let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 80}})).unwrap());
+            s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+            let before = starts(&s, t);
+            let cut = words.split(['\n', '\u{2028}']).position(|p| p.ends_with(' ')).unwrap();
+            assert!(before[cut].abs() < 0.05, "{case}: the spaces take their line to the frame's left edge, at {}", before[cut]);
+            sel(&mut s, &[t]);
+            s.execute("type.convertToPointType", &json!({})).unwrap();
+            let NodeKind::Text(tt) = &node(&s, t).kind else { panic!("type") };
+            assert!(matches!(tt.kind, TextKind::Point), "{case}");
+            let after = starts(&s, t);
+            assert_eq!(after.len(), before.len(), "{case}");
+            for (k, (a, b)) in after.iter().zip(&before).enumerate() {
+                assert!((a - b).abs() < 1e-3, "{case}: line {k} moved from {b} to {a}");
+            }
+        }
+    }
 }
 
 #[test]

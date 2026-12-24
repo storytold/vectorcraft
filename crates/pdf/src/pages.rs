@@ -257,6 +257,14 @@ pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError
 }
 
 impl Opened {
+    /// Tag `doc` with the CMYK profile the file's `ICCBased` CMYK spaces hold, when its pages paint
+    /// in them and they all hold the same one, as an import of its pages does ([`crate::import_profile`]); for a document read
+    /// another way (an editor's own copy of the art) that has no CMYK profile of its own.
+    pub fn adopt_cmyk_profile(&self, doc: &mut vectorcraft_doc::Document, warnings: &mut Vec<String>) {
+        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf));
+        crate::import_profile::adopt_cmyk(&self.pdf, painted, doc, warnings);
+    }
+
     /// The pages and their boxes, as [`info`] lists them.
     pub fn info(&self) -> PdfInfo {
         info_in(&self.pdf)
@@ -290,6 +298,21 @@ impl Opened {
     /// also when a stream turns out not to be readable after `read` has started.
     pub fn read_illustrator_data<T>(&self, read: impl FnOnce(&mut dyn std::io::Read) -> T) -> Option<T> {
         streamed_private_data(&self.pdf, read).ok().flatten()
+    }
+
+    /// Can the editing-data reader count bytes it consumes as bytes stored in the PDF?
+    /// Filters can expand a short input, and several keys can replay the same stored stream.
+    pub fn illustrator_data_has_distinct_raw_streams(&self) -> bool {
+        let Some((private, key)) = private_streams(&self.pdf) else { return false };
+        let mut seen = HashSet::new();
+        for n in 1..=MAX_PRIVATE_STREAMS {
+            let Some(stream) = private.get::<Stream<'_>>(format!("{key}{n}").as_bytes()) else { return n > 1 };
+            let id = stream.obj_id();
+            if id.obj_number == 0 || !seen.insert(id) || !matches!(stream_form(&stream), Ok(false)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Does the first page carry an editor's copy of the art, as [`has_illustrator_data`] says?
@@ -544,6 +567,12 @@ pub(crate) fn frame(page: &Page<'_>, which: CropTo) -> (Affine, Rect) {
     let b = init.transform_rect_bbox(page_box(page, which));
     let (w, h) = page.render_dimensions();
     (init, if b.is_finite() && b.area() > 0.0 { b } else { Rect::new(0.0, 0.0, w as f64, h as f64) })
+}
+
+/// The boxes of `page` that say how large it is, in the space `xf` maps PDF user space to. Its art
+/// box isn't one: that is the extent of its art (ISO 32000-1 §14.11.2), which can be a clip's.
+pub(crate) fn boxes(page: &Page<'_>, xf: Affine) -> [Rect; 4] {
+    [CropTo::Media, CropTo::Crop, CropTo::Bleed, CropTo::Trim].map(|which| xf.transform_rect_bbox(page_box(page, which)))
 }
 
 /// How far `page`'s bleed box reaches past its trim box as the page shows (rotated): the bleed

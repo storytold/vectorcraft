@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise; the bounding box turns with them only at the negative of prefs constrainAngle), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -150,7 +150,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Flare",
             [],
             None,
-            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
+            "{ids?|id?: flares (default: the selected flares), cx?, cy? (the center, where it is drawn now), x2?, y2? (the rings' end point, where it is drawn now; else pathLength at direction from the center, both where it is drawn now, when either is given; else where it was), diameter?, opacity?, brightness?, growth?, fuzziness?, rays?, longest?, rayFuzziness?, rotation? (deg, turns the rays clockwise; the bounding box keeps its angle), pathLength?, rings?, largest?, direction? (as shape.flare: what is left out stays as it was)} draws each flare again in its place, moved, scaled, rotated, reflected or sheared as it has been since it was drawn, as one undo step (none when nothing changes); a flare whose parts were edited, or that is locked or hidden, is not one → {ids}",
             has_doc,
             super::flare::edit_flare
         ),
@@ -249,7 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style], the defaults unless the document redefined it), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -285,7 +285,7 @@ fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Val
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
 /// of an object made with the clockwise `rotation` param: 0 exactly for none, a whole turn or a
 /// non-finite angle, so such objects are as they were.
-fn bbox_turn(rotation: f64) -> f64 {
+pub(super) fn bbox_turn(rotation: f64) -> f64 {
     if !rotation.is_finite() {
         return 0.0;
     }
@@ -293,10 +293,10 @@ fn bbox_turn(rotation: f64) -> f64 {
     if a == 0.0 { 0.0 } else { a }
 }
 
-/// A polygon's or star's `rotation` when it is the base orientation turned by General › Constrain
-/// Angle (a Shift-drawn or click-made one), so its bounding box turns with it; else 0: a polygon
-/// turned by the drag's direction keeps its box on the page's axes, as before.
-fn constrained_turn(s: &Session, rotation: f64) -> f64 {
+/// A polygon's, star's, spiral's or flare's `rotation` when it is the base orientation turned by
+/// General › Constrain Angle (a Shift-drawn or click-made one), so its bounding box turns with it;
+/// else 0: a polygon turned by the drag's direction keeps its box on the page's axes.
+pub(super) fn constrained_turn(s: &Session, rotation: f64) -> f64 {
     match craft_geom::constrain_rotation(s.prefs.constrain_angle) {
         Some(r) if rotation.is_finite() && craft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
         _ => 0.0,
@@ -377,8 +377,10 @@ pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeI
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
     let gid = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-    d.move_node(target, Some(gid), 0)?;
+    d.keep_template_sources(&[target], |d| {
+        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+        d.move_node(target, Some(gid), 0)
+    })?;
     // A compound path or type is the clipping path by being the group's first child; a path is
     // marked as well, as Make Clipping Mask marks it.
     if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
@@ -1285,13 +1287,12 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);
     let mut made = super::typecmd::with_overflow(s, id.as_slice(), made);
-    // A face from a redefined [Normal Character Style] is checked too, as one given here is.
-    let normal_face = s
-        .doc()
-        .ok()
-        .and_then(|d| super::textstyles::style_attrs(&d.doc, false, super::textstyles::NORMAL_CHAR))
-        .is_some_and(|m| m.contains_key("font_family") || m.contains_key("font_style"));
-    if p.get("font").is_some() || p.get("style").is_some() || normal_face {
+    // A face from `attrs` or a redefined [Normal Character Style] is checked too, as one given here is.
+    let sets_face = |m: &serde_json::Map<String, Value>| m.contains_key("font_family") || m.contains_key("font_style");
+    let normal_face =
+        s.doc().ok().and_then(|d| super::textstyles::style_attrs(&d.doc, false, super::textstyles::NORMAL_CHAR)).is_some_and(|m| sets_face(&m));
+    let attrs_face = new_type_attrs(p, "text.create")?.is_some_and(sets_face);
+    if p.get("font").is_some() || p.get("style").is_some() || normal_face || attrs_face {
         let runs = match id.and_then(|i| s.doc().ok()?.doc.node(i)).map(|n| &n.kind) {
             Some(NodeKind::Text(t)) => t.runs.iter().flat_map(super::fonts::run_fonts).collect(),
             _ => Default::default(),
@@ -1319,12 +1320,12 @@ pub(crate) fn new_type_para() -> vectorcraft_doc::ParaStyle {
 
 /// The paragraph alignment, leading model and character alignment new type starts with (`t`'s
 /// paragraph and runs): `justify` from `p` (else as [`new_type_para`] left it), `leadingModel`
-/// and `charAlign` from `p` (`charAlign` else from a redefined `[Normal Character Style]` that
-/// sets it), else em box top to top and em box centre while the interface is in Japanese (#432),
-/// else the Roman baseline for both. Noted in the journal, so a
+/// and `charAlign` from `p` (`charAlign` else from its `attrs` or a redefined
+/// `[Normal Character Style]` that sets it), else em box top to top and em box centre while the
+/// interface is in Japanese (#432), else the Roman baseline for both. Noted in the journal, so a
 /// replay sets the same whatever the interface.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
-    use vectorcraft_doc::{CharAlign, LeadingModel};
+    use vectorcraft_doc::LeadingModel;
     if let Some(j) = str_param(p, "justify") {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
@@ -1341,17 +1342,14 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
             l
         }
     };
-    // A redefined [Normal Character Style] that sets Character Alignment gives it to new type.
-    let normal_align = s
-        .doc()
-        .ok()
-        .and_then(|d| super::textstyles::style_attrs(&d.doc, false, super::textstyles::NORMAL_CHAR))
-        .filter(|m| m.contains_key("charAlign"))
-        .and(t.runs.first().map(|r| r.style.char_align));
-    let align = match super::textedit::char_align_param(p, cmd)?.or(normal_align) {
+    // `attrs`, or a redefined [Normal Character Style], that sets Character Alignment gives it to
+    // new type.
+    let set = new_type_attrs(p, cmd)?.is_some_and(|a| a.contains_key("charAlign")) || normal_sets_char_align(s);
+    let style_align = t.runs.first().map(|r| r.style.char_align).filter(|_| set);
+    let align = match super::textedit::char_align_param(p, cmd)?.or(style_align) {
         Some(a) => a,
         None => {
-            let a = if japanese { CharAlign::EmBoxCenter } else { CharAlign::RomanBaseline };
+            let a = default_char_align(s);
             s.note_journal("charAlign", json!(a));
             a
         }
@@ -1361,6 +1359,20 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
         r.style.char_align = align;
     }
     Ok(())
+}
+
+/// Whether a redefined `[Normal Character Style]` sets Character Alignment.
+pub(super) fn normal_sets_char_align(s: &Session) -> bool {
+    s.doc()
+        .ok()
+        .and_then(|d| super::textstyles::style_attrs(&d.doc, false, super::textstyles::NORMAL_CHAR))
+        .is_some_and(|m| m.contains_key("charAlign"))
+}
+
+/// The Character Alignment new type gets when nothing sets one: em box centre while the interface
+/// is in Japanese (#432), else the Roman baseline.
+pub(super) fn default_char_align(s: &Session) -> vectorcraft_doc::CharAlign {
+    if s.japanese_interface() { vectorcraft_doc::CharAlign::EmBoxCenter } else { vectorcraft_doc::CharAlign::RomanBaseline }
 }
 
 /// The fit new area type `t` gets: `fit`/`fitMinPercent` from `p` (as `text.areaOptions` takes
@@ -1375,26 +1387,45 @@ pub(crate) fn new_area_fit(s: &Session, p: &Value, c: &str, t: &mut TextObject) 
     Ok(())
 }
 
+/// The character style attributes `attrs` of `p`, which the Type tools fill with the settings chosen
+/// with no type selected ([`crate::DocState::new_type_attrs`]).
+fn new_type_attrs<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a serde_json::Map<String, Value>>> {
+    match crate::cmd::given(p, "attrs") {
+        None => Ok(None),
+        Some(Value::Object(m)) => Ok(Some(m)),
+        Some(_) => Err(bad(cmd, "attrs must be an object")),
+    }
+}
+
 /// The character style new type gets: `size`, `font`, `style` and `color` from `p` (an RGB
-/// `color` in a CMYK document as [`super::paint::new_color`] stores it), else
-/// `[Normal Character Style]`'s (the default font, size and black fill unless redefined;
-/// never the current fill, #7975), in the style's language, else the document's. A `size` outside
-/// [`super::typecmd::TYPE_SIZES`] is an error.
+/// `color` in a CMYK document as [`super::paint::new_color`] stores it), else the character style
+/// attributes `attrs` of `p`, else `[Normal Character Style]`'s (the default font, size and black
+/// fill unless redefined; never the current fill, #7975), in the language `attrs` gives, else the
+/// style's, else the document's. A `size` outside [`super::typecmd::TYPE_SIZES`] is an error.
 pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharStyle> {
     let mut style = s.doc().map_or_else(|_| CharStyle::default(), |d| super::textstyles::normal_char_style(&d.doc));
+    let attrs = new_type_attrs(p, cmd)?;
+    if let Some(attrs) = attrs {
+        let st = s.doc()?;
+        // The settings chosen for new type passed the checks as they were chosen, and can hold an
+        // OpenType feature tag that a file gave [Normal Character Style].
+        let mut kept = super::textstyles::char_attrs(&style);
+        kept.extend(st.new_type_attrs.iter().map(|(k, v)| (k.clone(), v.clone())));
+        style = super::textstyles::with_checked_char_attrs(&st.doc, &style, attrs, &kept, cmd)?;
+    }
     if let Some(sz) = p.get("size").and_then(Value::as_f64) {
         style.size = super::typecmd::given_type_size(sz, cmd)?;
     }
     if str_param(p, "font").is_some() || str_param(p, "style").is_some() {
         // A face given to the command takes its own version and axis settings, as a font change
-        // does, not those [Normal Character Style] gave another face.
+        // does, not those `attrs` or [Normal Character Style] gave another face.
         style.font_version = None;
         style.font_postscript = None;
         style.font_axes.clear();
     }
     if let Some(f) = str_param(p, "font") {
         style.font_family = f.to_string();
-        // A family alone starts in Regular, whatever style [Normal Character Style] has.
+        // A family alone starts in Regular, whatever style `attrs` or [Normal Character Style] has.
         style.font_style = CharStyle::default().font_style;
     }
     if let Some(f) = str_param(p, "style") {
@@ -1409,8 +1440,8 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     };
     // In the language a redefined [Normal Character Style] gives, else the one Document Setup chose,
     // else Preferences › Hyphenation › Default Language; none for the default. Type already in a
-    // document keeps its own.
-    if style.language.is_none() {
+    // document keeps its own. A null `language` in `attrs` chooses the default itself.
+    if style.language.is_none() && !attrs.is_some_and(|a| a.contains_key("language")) {
         let chosen = |name: &str| vectorcraft_doc::setup::char_language(name).ok().flatten();
         let document = s.doc().ok().and_then(|d| chosen(&d.doc.setup.language));
         style.language = document.or_else(|| chosen(&s.prefs.hyphenation_language)).map(str::to_string);

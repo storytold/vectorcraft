@@ -6,13 +6,14 @@
 //! fonts of a file in place of those in the dialog and Save… writes the one picked to a file. Custom
 //! shows the custom character sets of the font picked: the Character Set row's New adds a set based
 //! on the one picked, Delete takes it out, and Add puts the characters typed (Direct Entry) or the
-//! character of a Unicode code into it; Delete takes the character picked out. Show Sample draws a
+//! character of a Unicode code into it; Delete takes the character picked out. In the open list of
+//! either row, the menu of a font or set renames or deletes it. Show Sample draws a
 //! sample of the font picked with lines that mark its metrics ([`sample`]). Nothing changes in the
 //! document until OK, which runs `type.compositeFonts.set` with every font as one undo step; Cancel
 //! leaves them as they were.
 //!
 //! Fields: `fonts` (the composite fonts as `type.compositeFonts.set` takes them), `selected` (the
-//! index of the one picked) and `name` (its name as typed); `custom` (whether the custom character
+//! index of the one picked), `name` (its name as typed) and `units` (`percent` or `q`, the display mode); `custom` (whether the custom character
 //! sets show), `set` (the index of the set picked), `setName` (its name as typed), `entryMode`
 //! (`direct` or `unicode`), `entry` (the characters or code typed) and `char` (the index of the
 //! character picked in the set); `sample` (whether the sample shows), `zoom` (its magnification in
@@ -25,6 +26,7 @@
 //! <https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=348>.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,18 +38,19 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnSpec, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
+    Bind, CollectionEvent, ColumnSpec, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::list::{ListRow, ThumbSize};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::presets::{
-    NameCheck, NamedPresetEvent, NamedPresetRow, PickerField, PresetError, PresetExport, PresetFileEvent, PresetFileFailure, PresetFileRequest,
-    PresetFiles, PresetPicker, PresetRow, PresetSource, PresetState, PresetWords,
+    NameCheck, NamedPresetEvent, NamedPresetRow, PickerField, PresetError, PresetEvent, PresetExport, PresetFileEvent, PresetFileFailure,
+    PresetFileRequest, PresetFiles, PresetPicker, PresetRow, PresetSource, PresetState, PresetWords,
 };
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
@@ -58,12 +61,14 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::text::{COMPOSITE_BASELINE, COMPOSITE_SCALE, COMPOSITE_SIZE, CUSTOM_CHARS_MAX, CUSTOM_SETS_MAX};
 use vectorcraft_doc::{CharClass, CompositeFont, CompositePart, CustomCharSet};
-use vectorcraft_engine::cmd::compositefonts::{EXTS, MAX_FILE_BYTES, file_bytes};
+use vectorcraft_engine::EngineError;
+use vectorcraft_engine::cmd::compositefonts::{EXTS, MAX_FILE_BYTES, check_not_installed, file_bytes};
 use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask_while, open_params, save};
 use crate::font_menu::{PickerHold, family_picker_with_store, family_sets};
+use crate::preset_keys::PresetKeys;
 
 mod sample;
 
@@ -110,12 +115,56 @@ impl EntryMode {
     }
 }
 
+/// The dialog's display unit; the composite part stores percentages in either mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum CompositeUnits {
+    #[default]
+    Percent,
+    Q,
+}
+
+impl CompositeUnits {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Q => "q",
+        }
+    }
+
+    fn kind(self) -> UnitKind {
+        match self {
+            Self::Percent => UnitKind::Percent,
+            Self::Q => UnitKind::Q,
+        }
+    }
+
+    fn decimals(self) -> usize {
+        match self {
+            Self::Percent => 2,
+            Self::Q => 3,
+        }
+    }
+
+    /// The Q display uses a fixed reference of 13 Q per 100 percent for all four attributes.
+    fn display(self, percent: f64) -> f64 {
+        match self {
+            Self::Percent => percent,
+            Self::Q => percent / 100.0 * 13.0,
+        }
+    }
+
+    fn percent(self, value: f64) -> f64 {
+        match self {
+            Self::Percent => value,
+            Self::Q => value / 13.0 * 100.0,
+        }
+    }
+}
+
 /// What a button of the custom character sets asks for.
 enum SetAction {
     /// A new set named so, based on the set picked.
     New(String),
-    /// Take the set picked out.
-    Delete,
     /// Add the characters typed, or the character of the code typed, to the set picked.
     AddChars,
     /// Take the character picked out of the set picked.
@@ -242,9 +291,13 @@ impl FontPickerStore for PickerStore {
 pub struct CompositeFontsDialog {
     /// The document whose fonts the draft edits.
     document: (u64, u64),
+    /// The document's composite fonts when the dialog opened: their names stay allowed when an installed font has them.
+    defined: Vec<CompositeFont>,
     fonts: Vec<CompositeFont>,
     /// The index of the font picked.
     selected: usize,
+    /// Display units for the numeric part attributes in this dialog.
+    units: CompositeUnits,
     /// The index of the custom set picked, in the font picked.
     set: usize,
     /// Whether the custom character sets show.
@@ -257,7 +310,11 @@ pub struct CompositeFontsDialog {
     /// percentage on cancellation; a later automation edit takes precedence over that older gesture.
     sample: Map<String, Value>,
     /// The view settings of the Composite Font row's picker and of the Character Set row's.
-    pickers: (PresetState<String>, PresetState<String>),
+    pickers: (PresetState<u64>, PresetState<u64>),
+    /// The keys of the fonts the Composite Font row lists.
+    font_keys: PresetKeys,
+    /// The keys of the sets the Character Set row lists for each font, by the font's key.
+    set_keys: BTreeMap<u64, PresetKeys>,
     /// What the family pickers of the Font column read.
     hold: PickerStore,
     /// OK, from the click to the app's held-dialog verdict.
@@ -268,6 +325,8 @@ pub struct CompositeFontsDialog {
     file_owner: Arc<()>,
     /// Why the last action on the fonts or sets was refused.
     refusal: Option<String>,
+    /// Why the Composite Font row's prompt refuses its name, when an installed font has it: set each pass.
+    installed: Option<String>,
     /// The words of the file status line, kept from the last pass for [`pump`].
     words: Option<Arc<PresetWords>>,
 }
@@ -340,13 +399,34 @@ fn new_set_name(sets: &[CustomCharSet]) -> String {
     (1..).map(|n| format!("Character Set {n}")).find(|n| !sets.iter().any(|s| CompositeFont::same_name(&s.name, n))).unwrap_or_default()
 }
 
-/// Why `name` can't name a font or character set beside `names`: it is empty, or one of them has it in
-/// any case.
+/// Why `name` can't name a font or character set beside `names`: the document's naming rule refuses it, or
+/// one of them has it in any case.
 fn name_error<'a>(mut names: impl Iterator<Item = &'a str>, name: &str) -> Option<PresetError> {
-    if name.trim().is_empty() {
+    if CompositeFont::clean_name(name).is_none() {
         return Some(PresetError::InvalidName);
     }
     names.any(|taken| CompositeFont::same_name(taken, name)).then_some(PresetError::NameTaken)
+}
+
+/// Why a name was refused, in the words a preset row's name prompt uses.
+pub(super) fn name_refusal(error: &PresetError, words: &PresetWords) -> String {
+    match error {
+        PresetError::NameTaken => words.name_taken.as_str().to_owned(),
+        _ => words.name_invalid.as_str().to_owned(),
+    }
+}
+
+/// Why a composite font can't be named `name` when an installed font has the name and none of `defined`, the
+/// document's composite fonts, does: the reason OK's command gives.
+fn installed_refusal(name: &str, defined: &[CompositeFont]) -> Option<String> {
+    if CompositeFont::named(defined, name.trim()).is_some() {
+        return None;
+    }
+    let reason = match check_not_installed(name, COMMAND).err()? {
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    Some(crate::i18n::msg(&reason))
 }
 
 /// The suggested file name of a font's export: its name without the characters a path may not hold.
@@ -356,10 +436,10 @@ fn export_name(name: &str) -> String {
 }
 
 /// The file entries of the Composite Font row over `fonts`: Load…, Replace… and Save…, which writes the
-/// font the row names.
-fn files(fonts: &[CompositeFont]) -> PresetFiles<'_, String> {
-    PresetFiles::new(PURPOSE, tl!("Composite fonts"), EXTS).replace(true).export(move |key: Option<&String>| {
-        let font = fonts.iter().find(|f| Some(&f.name) == key)?;
+/// font the row names by its key in `keys`.
+fn files<'a>(fonts: &'a [CompositeFont], keys: &'a PresetKeys) -> PresetFiles<'a, u64> {
+    PresetFiles::new(PURPOSE, tl!("Composite fonts"), EXTS).replace(true).export(move |key: Option<&u64>| {
+        let font = fonts.get(keys.position(*key?)?)?;
         let bytes = file_bytes(std::slice::from_ref(font)).ok()?;
         Some(PresetExport::new(export_name(&font.name), bytes))
     })
@@ -380,8 +460,10 @@ impl CompositeFontsDialog {
         sample::defaults(&mut sample);
         CompositeFontsDialog {
             document,
+            defined: fonts.clone(),
             fonts,
             selected: 0,
+            units: CompositeUnits::default(),
             set: 0,
             custom: false,
             entry: String::new(),
@@ -389,11 +471,14 @@ impl CompositeFontsDialog {
             picked_char: None,
             sample,
             pickers: (PresetState::new(), PresetState::new()),
+            font_keys: PresetKeys::default(),
+            set_keys: BTreeMap::new(),
             hold: PickerStore::new(hold),
             held: HeldAnswer::new(),
             file: None,
             file_owner: Arc::new(()),
             refusal: None,
+            installed: None,
             words: None,
         }
     }
@@ -433,16 +518,81 @@ impl CompositeFontsDialog {
 
     /// Delete: take the font picked out and pick the one that takes its place.
     fn delete_font(&mut self) {
-        if self.selected < self.fonts.len() {
-            self.fonts.remove(self.selected);
-        }
+        self.remove_font(self.selected);
         self.select(self.selected);
     }
 
-    /// Rename the font named `key` to `text`.
-    fn rename_font(&mut self, key: &str, text: String) {
-        if let Some(f) = self.fonts.iter_mut().find(|f| f.name == key) {
-            f.name = text;
+    /// Take font `i` out with its key; another font of its name keeps its own.
+    fn remove_font(&mut self, i: usize) {
+        if i < self.fonts.len() {
+            self.list_fonts();
+            self.font_keys.removed_at(i);
+            self.fonts.remove(i);
+        }
+    }
+
+    /// Delete: take the custom set picked out and pick the one that takes its place.
+    fn delete_set(&mut self) {
+        self.remove_set(self.set_index());
+        self.select_set(self.set_index());
+    }
+
+    /// Take custom set `i` of the font picked out with its key; another set of its name keeps its own.
+    fn remove_set(&mut self, i: usize) {
+        if let Some(keys) = self.list_sets() {
+            keys.removed_at(i);
+        }
+        if let Some(f) = self.fonts.get_mut(self.selected).filter(|f| i < f.custom.len()) {
+            f.custom.remove(i);
+        }
+    }
+
+    /// The index of the font `key` of the Composite Font row; `None` once the font is gone.
+    fn font_at(&mut self, key: u64) -> Option<usize> {
+        self.list_fonts();
+        self.font_keys.position(key)
+    }
+
+    /// The index of the custom set `key` of the Character Set row, in the font picked; `None` once the set is gone or
+    /// when it is another font's.
+    fn set_at(&mut self, key: u64) -> Option<usize> {
+        self.list_sets()?.position(key)
+    }
+
+    /// Bring the keys of the fonts in line with the fonts.
+    fn list_fonts(&mut self) {
+        self.font_keys.list(self.fonts.iter().map(|f| f.name.as_str()));
+    }
+
+    /// The keys of the custom sets of the font picked, in line with its sets.
+    fn list_sets(&mut self) -> Option<&mut PresetKeys> {
+        self.list_fonts();
+        let font = self.fonts.get(self.selected)?;
+        let keys = self.set_keys.entry(self.font_keys.keys().nth(self.selected)?).or_default();
+        keys.list(font.custom.iter().map(|s| s.name.as_str()));
+        Some(keys)
+    }
+
+    /// Name font `i` `name`; its key stays.
+    fn name_font(&mut self, i: usize, name: String) -> Option<()> {
+        self.list_fonts();
+        self.font_keys.renamed_at(i, &name);
+        self.fonts.get_mut(i)?.name = name;
+        Some(())
+    }
+
+    /// Name custom set `i` of the font picked `name`; its key stays.
+    fn name_set(&mut self, i: usize, name: String) -> Option<()> {
+        self.list_sets()?.renamed_at(i, &name);
+        self.fonts.get_mut(self.selected)?.custom.get_mut(i)?.name = name;
+        Some(())
+    }
+
+    /// Rename the font `key` to `text`. The name prompt can still name a font that the open list has deleted, and then
+    /// the rename is refused.
+    fn rename_font(&mut self, key: u64, text: String) {
+        if self.font_at(key).and_then(|i| self.name_font(i, text)).is_none() {
+            self.refusal = Some("no such composite font".into());
         }
     }
 
@@ -474,53 +624,92 @@ impl CompositeFontsDialog {
     }
 
     /// Apply what the Composite Font row reported.
-    fn font_event(&mut self, event: NamedPresetEvent<String>) {
-        let at = |dialog: &Self, key: &str| dialog.fonts.iter().position(|f| f.name == key);
+    fn font_event(&mut self, event: NamedPresetEvent<u64>) {
+        self.refusal = None;
         match event {
             NamedPresetEvent::Apply(key) => {
-                if let Some(i) = at(self, &key) {
+                if let Some(i) = self.font_at(key) {
                     self.select(i);
                 }
             }
             NamedPresetEvent::Create { name, .. } => self.new_font(name),
-            NamedPresetEvent::Rename { key, text, .. } => self.rename_font(&key, text),
-            NamedPresetEvent::Delete(key) => {
-                if let Some(i) = at(self, &key) {
-                    self.selected = i;
-                    self.delete_font();
+            NamedPresetEvent::Rename { key, text, .. } => self.rename_font(key, text),
+            NamedPresetEvent::Delete(key) => match self.font_at(key) {
+                Some(i) if i == self.selected => self.delete_font(),
+                // Another font of the open list: the one picked stays picked.
+                Some(i) => {
+                    self.remove_font(i);
+                    self.selected -= usize::from(i < self.selected);
                 }
-            }
+                None => {}
+            },
             NamedPresetEvent::File(request) => self.file = Some(request),
             _ => {}
         }
     }
 
+    /// Apply what the open list of the Composite Font row reported: Rename and Delete on one of its rows.
+    fn font_list_event(&mut self, event: PresetEvent<u64>, words: &PresetWords) {
+        match event {
+            PresetEvent::Rename { key, text, .. } => {
+                let own = self.font_at(key);
+                let others = self.fonts.iter().enumerate().filter(|(i, _)| Some(*i) != own).map(|(_, f)| f.name.as_str());
+                self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words)).or_else(|| installed_refusal(&text, &self.defined));
+                if self.refusal.is_none() {
+                    self.rename_font(key, text);
+                }
+            }
+            PresetEvent::Delete(key) => self.font_event(NamedPresetEvent::Delete(key)),
+            _ => {}
+        }
+    }
+
+    /// Rename the custom set `key` of the font picked to `text`. The name prompt can still name a set that the open
+    /// list has deleted, or a set of the font picked before, and then the rename is refused.
+    fn rename_set(&mut self, key: u64, text: String) -> Result<(), String> {
+        self.set_at(key).and_then(|i| self.name_set(i, text)).ok_or_else(|| "no such character set".into())
+    }
+
+    /// Apply what the open list of the Character Set row reported: Rename and Delete on one of its rows.
+    fn set_list_event(&mut self, event: PresetEvent<u64>, words: &PresetWords) {
+        match event {
+            PresetEvent::Rename { key, text, .. } => {
+                let own = self.set_at(key);
+                let sets = self.font().into_iter().flat_map(|f| &f.custom).enumerate();
+                let others = sets.filter(|(i, _)| Some(*i) != own).map(|(_, s)| s.name.as_str());
+                self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words));
+                if self.refusal.is_none() {
+                    self.refusal = self.rename_set(key, text).err();
+                }
+            }
+            PresetEvent::Delete(key) => self.set_event(NamedPresetEvent::Delete(key)),
+            _ => {}
+        }
+    }
+
     /// Apply what the Character Set row reported.
-    fn set_event(&mut self, event: NamedPresetEvent<String>) {
-        let at = |dialog: &Self, key: &str| dialog.font().and_then(|f| f.custom.iter().position(|s| s.name == key));
+    fn set_event(&mut self, event: NamedPresetEvent<u64>) {
         let done = match event {
             NamedPresetEvent::Apply(key) => {
-                if let Some(i) = at(self, &key) {
+                if let Some(i) = self.set_at(key) {
                     self.select_set(i);
                 }
                 Ok(())
             }
             NamedPresetEvent::Create { name, .. } => self.edit_sets(SetAction::New(name)),
-            NamedPresetEvent::Rename { key, text, .. } => {
-                if let (Some(i), Some(f)) = (at(self, &key), self.fonts.get_mut(self.selected))
-                    && let Some(s) = f.custom.get_mut(i)
-                {
-                    s.name = text;
+            NamedPresetEvent::Rename { key, text, .. } => self.rename_set(key, text),
+            NamedPresetEvent::Delete(key) => {
+                let picked = self.set_index();
+                match self.set_at(key) {
+                    Some(i) if i == picked => self.delete_set(),
+                    // Another set of the open list: the one picked stays picked.
+                    Some(i) => {
+                        self.remove_set(i);
+                        self.set = picked - usize::from(i < picked);
+                    }
+                    None => {}
                 }
                 Ok(())
-            }
-            NamedPresetEvent::Delete(key) => {
-                if let Some(i) = at(self, &key) {
-                    self.set = i;
-                    self.edit_sets(SetAction::Delete)
-                } else {
-                    Ok(())
-                }
             }
             _ => Ok(()),
         };
@@ -543,12 +732,6 @@ impl CompositeFontsDialog {
                 s.name = name;
                 f.custom.push(s);
                 Some(f.custom.len() - 1)
-            }
-            SetAction::Delete => {
-                if k < f.custom.len() {
-                    f.custom.remove(k);
-                }
-                Some(k.min(f.custom.len().saturating_sub(1)))
             }
             SetAction::AddChars => {
                 let set = f.custom.get_mut(k).ok_or("no character set")?;
@@ -620,6 +803,8 @@ impl CompositeFontsDialog {
     /// Files OK's answer for the shared held-dialog path, unless one waits.
     fn file_ok(&mut self) {
         if !self.held.is_waiting() {
+            // The notice shows why OK was refused, not an earlier action.
+            self.refusal = None;
             self.held.file(self.fonts.clone());
         }
     }
@@ -629,8 +814,13 @@ impl CompositeFontsDialog {
     fn body(&mut self, ui: &mut Ui) {
         self.font_row(ui);
         if self.font().is_none() {
+            self.notices(ui);
             return;
         }
+        let units = [Entry::new(CompositeUnits::Percent, "%"), Entry::new(CompositeUnits::Q, "Q")];
+        Field::new(tl!("Units")).show(ui, |ui, _| {
+            Select::new(tl!("Units"), Bind::bound(&mut self.units), &units).show(ui);
+        });
         self.parts_table(ui);
         let shown = sample::shown(&self.sample);
         Row::new().show(ui, |ui, _| {
@@ -647,21 +837,37 @@ impl CompositeFontsDialog {
         if self.custom {
             self.custom_sets(ui);
         }
-        let reason = self.refusal.clone().map(Label::from).or_else(|| self.held.refusal().map(|(reason, _)| reason.clone()));
-        if let Some(reason) = reason {
-            Notice::new(Tone::Bad, reason).layout(NoticeLayout::Inline).show(ui);
+        self.notices(ui);
+    }
+
+    /// Why the name in the Composite Font row's prompt is refused, then why the last action or OK was.
+    fn notices(&self, ui: &mut Ui) {
+        let action = self.refusal.clone().map(Label::from).or_else(|| self.held.refusal().map(|(reason, _)| reason.clone()));
+        for (part, reason) in [("prompt", self.installed.clone().map(Label::from)), ("action", action)] {
+            if let Some(reason) = reason {
+                Notice::new(Tone::Bad, reason).id_salt(part).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            }
         }
     }
 
     /// The Composite Font row: the fonts to pick, New, Rename, Delete and the file entries.
     fn font_row(&mut self, ui: &mut Ui) {
-        let events = {
+        let installed = RefCell::new(None);
+        self.list_fonts();
+        let row = {
             let fonts = &self.fonts;
-            let rows: Vec<PresetRow<String>> = fonts.iter().map(|f| PresetRow::item(f.name.clone(), f.name.clone(), 0)).collect();
-            let current = self.fonts.get(self.selected).map(|f| f.name.clone());
-            let entries = files(fonts);
+            let rows: Vec<PresetRow<u64>> = self.font_keys.keys().zip(fonts).map(|(key, f)| PresetRow::item(key, f.name.clone(), 0)).collect();
+            let current = self.font_keys.keys().nth(self.selected);
+            let entries = files(fonts, &self.font_keys);
             let source = PresetSource::listed(&rows);
-            let refuses = |typed: &str| name_error(fonts.iter().map(|f| f.name.as_str()), typed);
+            // The prompt has no words for an installed font's name, so the dialog's notice names the font.
+            let refuses = |typed: &str| {
+                let error = name_error(fonts.iter().map(|f| f.name.as_str()), typed);
+                let clash = if error.is_none() { installed_refusal(typed, &self.defined) } else { None };
+                let error = error.or(clash.is_some().then_some(PresetError::InvalidName));
+                installed.replace(clash);
+                error
+            };
             let picker =
                 PresetPicker::new(tl!("Composite Font"), Bind::given(current), &source, Bind::bound(&mut self.pickers.0)).field(PickerField::Name);
             NamedPresetRow::new(tl!("Composite Font"), picker)
@@ -669,10 +875,14 @@ impl CompositeFontsDialog {
                 .check_name(NameCheck::of_host(&refuses))
                 .files(&entries)
                 .show(ui)
-                .events
         };
-        for event in events {
+        self.installed = installed.into_inner();
+        for event in row.events {
             self.font_event(event);
+        }
+        let words = Env::of(ui).words::<PresetWords>();
+        for event in row.picker {
+            self.font_list_event(event, &words);
         }
     }
 
@@ -710,6 +920,7 @@ impl CompositeFontsDialog {
         let baseline = Percent { column: BASELINE, label: tl!("Baseline"), range: &COMPOSITE_BASELINE, edit: PartEdit::Baseline };
         let h_scale = Percent { column: H_SCALE, label: tl!("Horizontal Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::HScale };
         let v_scale = Percent { column: V_SCALE, label: tl!("Vertical Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::VScale };
+        let units = self.units;
         {
             let sets = family_sets(document.as_deref(), &recently_added);
             let edits = &edits;
@@ -736,11 +947,11 @@ impl CompositeFontsDialog {
                                 edits.borrow_mut().push((at, PartEdit::Style(style)));
                             }
                         });
-                    list = percent(list, &size, p.size, at, edits);
-                    list = percent(list, &baseline, p.baseline, at, edits);
+                    list = part_value(list, &size, p.size, units, at, edits);
+                    list = part_value(list, &baseline, p.baseline, units, at, edits);
                     if row.scales {
-                        list = percent(list, &h_scale, p.h_scale, at, edits);
-                        list = percent(list, &v_scale, p.v_scale, at, edits);
+                        list = part_value(list, &h_scale, p.h_scale, units, at, edits);
+                        list = part_value(list, &v_scale, p.v_scale, units, at, edits);
                     }
                     if row.center {
                         let center = Checkbox::new(Bind::given(p.scale_at_center)).label(tl!("Scale at Center"));
@@ -761,22 +972,24 @@ impl CompositeFontsDialog {
     /// The custom character sets of the font picked: the Character Set row, the Character row that adds
     /// characters, and the set's characters with Delete.
     fn custom_sets(&mut self, ui: &mut Ui) {
-        let events = {
+        let picked = self.set_index();
+        let keys: Vec<u64> = self.list_sets().map(|keys| keys.keys().collect()).unwrap_or_default();
+        let row = {
             let sets = self.fonts.get(self.selected).map(|f| f.custom.as_slice()).unwrap_or_default();
-            let rows: Vec<PresetRow<String>> = sets.iter().map(|s| PresetRow::item(s.name.clone(), s.name.clone(), 0)).collect();
-            let current = sets.get(self.set_index()).map(|s| s.name.clone());
+            let rows: Vec<PresetRow<u64>> = keys.iter().zip(sets).map(|(key, s)| PresetRow::item(*key, s.name.clone(), 0)).collect();
+            let current = keys.get(picked).copied();
             let source = PresetSource::listed(&rows);
             let refuses = |typed: &str| name_error(sets.iter().map(|s| s.name.as_str()), typed);
             let picker =
                 PresetPicker::new(tl!("Character Set"), Bind::given(current), &source, Bind::bound(&mut self.pickers.1)).field(PickerField::Name);
-            NamedPresetRow::new(tl!("Character Set"), picker)
-                .suggest_name(new_set_name(sets))
-                .check_name(NameCheck::of_host(&refuses))
-                .show(ui)
-                .events
+            NamedPresetRow::new(tl!("Character Set"), picker).suggest_name(new_set_name(sets)).check_name(NameCheck::of_host(&refuses)).show(ui)
         };
-        for event in events {
+        for event in row.events {
             self.set_event(event);
+        }
+        let words = Env::of(ui).words::<PresetWords>();
+        for event in row.picker {
+            self.set_list_event(event, &words);
         }
         let Some(set) = self.font().and_then(|f| f.custom.get(self.set_index())) else { return };
         let chars: Vec<char> = set.characters.chars().collect();
@@ -843,12 +1056,27 @@ struct Percent {
 }
 
 /// `list` with a field of the column `spec` names showing `value`, the value of row `at`, which reports what is typed into `edits`.
-fn percent<'r>(list: ListRow<'r>, spec: &Percent, value: f64, at: usize, edits: &'r RefCell<Vec<(usize, PartEdit)>>) -> ListRow<'r> {
+fn part_value<'r>(
+    list: ListRow<'r>,
+    spec: &Percent,
+    value: f64,
+    units: CompositeUnits,
+    at: usize,
+    edits: &'r RefCell<Vec<(usize, PartEdit)>>,
+) -> ListRow<'r> {
     let Percent { column, label, range, edit } = spec;
-    let (edit, field) = (*edit, NumberField::new(*label, Bind::given(Some(value))).range((*range).clone()).unit("%"));
+    let (edit, low, high) = (*edit, *range.start(), *range.end());
+    let shown = units.display(value);
+    let field = NumberField::new(*label, Bind::given(Some(shown)))
+        .range(units.display(low)..=units.display(high))
+        .unit_kind(units.kind())
+        .display_max_decimals(units.decimals())
+        .edit_target(units);
     list.cell_field(column.clone(), field, move |out| {
         if let Some(Some(v)) = out.edit.events.landed().copied() {
-            edits.borrow_mut().push((at, edit(v)));
+            // Keep the stored value exactly when the displayed value has not changed.
+            let percent = if v == shown { value } else { units.percent(v).clamp(low, high) };
+            edits.borrow_mut().push((at, edit(percent)));
         }
     })
 }
@@ -928,6 +1156,7 @@ impl StackDialog for CompositeFontsDialog {
         fields.insert("fonts".into(), json!(self.fonts));
         fields.insert("selected".into(), json!(self.selected));
         fields.insert("name".into(), json!(self.font().map(|f| f.name.as_str()).unwrap_or_default()));
+        fields.insert("units".into(), json!(self.units.key()));
         fields.insert("custom".into(), json!(self.custom));
         fields.insert("entryMode".into(), json!(self.entry_mode.name()));
         fields.insert("entry".into(), json!(self.entry));
@@ -960,7 +1189,14 @@ impl StackDialog for CompositeFontsDialog {
             }
             "name" => {
                 let name = text(&value)?;
-                self.fonts.get_mut(self.selected).ok_or_else(|| FieldRefusal::Inactive.message(field))?.name = name;
+                self.name_font(self.selected, name).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
+            }
+            "units" => {
+                self.units = match value.as_str() {
+                    Some("percent") => CompositeUnits::Percent,
+                    Some("q") => CompositeUnits::Q,
+                    _ => return Err(rejected(&value)),
+                };
             }
             "custom" => self.custom = value.as_bool().ok_or_else(|| rejected(&value))?,
             "entryMode" => {
@@ -980,9 +1216,7 @@ impl StackDialog for CompositeFontsDialog {
             }
             "setName" => {
                 let name = text(&value)?;
-                let k = self.set_index();
-                let set = self.fonts.get_mut(self.selected).and_then(|f| f.custom.get_mut(k));
-                set.ok_or_else(|| FieldRefusal::Inactive.message(field))?.name = name;
+                self.name_set(self.set_index(), name).ok_or_else(|| FieldRefusal::Inactive.message(field))?;
             }
             "char" => self.picked_char = Some(index(&value)?),
             field if sample::is_field(field) => {

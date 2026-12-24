@@ -2,15 +2,20 @@ use std::collections::HashMap;
 
 use super::super::brush;
 use super::art::{four, sane, two};
-use super::containers::drop_commented_copies;
-use super::ops::Dictionaries;
+use super::containers::{depth, drop_commented_copies};
+use super::ops::{Dictionaries, show_members};
 use super::raster::{end_hex, push_hex};
 use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
-use super::{Arc, BrushArtColors, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
+use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
+use vectorcraft_effects::preview::{Measure, bounds_in_with};
+
+/// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
+/// of the tile's shorter side.
+const TILE_TOLERANCE: f64 = 1e-3;
 
 impl<'a> Reader<'a> {
     pub(super) fn push(&mut self, v: V) -> Result<(), String> {
@@ -82,7 +87,8 @@ impl<'a> Reader<'a> {
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
-                self.symbols_own_size = creator == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                self.symbols_own_size = crate::ai_editing::own_creator(creator);
+                self.crops_are_artboards = super::document::crops_are_artboards(creator);
                 // `Adobe Illustrator(R) 24.0` and the like.
                 const ILLUSTRATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: the creator line the files have
                 self.illustrator_creator = creator.strip_prefix(ILLUSTRATOR).is_some_and(|rest| matches!(rest, [] | [b' ' | b'(', ..]));
@@ -90,6 +96,10 @@ impl<'a> Reader<'a> {
             }
             if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
                 self.pattern_raster_canvas = true;
+                return Ok(());
+            }
+            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
+                self.template_layers_flagged = true;
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -199,11 +209,13 @@ impl<'a> Reader<'a> {
             self.image_link = None;
             let raster = self.raster.take();
             self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, space, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
-                // The image's ink (`XC`) stays for `image_from` to read.
-                self.raster = Some(Raster { ink, ..Raster::default() });
+                // The image's color space (`XN`) and ink (`XC`) stay for `image_from` to read.
+                self.raster = Some(Raster { space, ink, ..Raster::default() });
+                self.image_hidden = hidden;
                 let read = self.image_from(vals, &samples, true);
+                self.image_hidden = false;
                 self.raster = None;
                 return read;
             }
@@ -578,8 +590,10 @@ impl<'a> Reader<'a> {
         }
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
+        let tile = FLIP.transform_rect_bbox(tile);
+        let art = self.cut_to_tile(art, tile);
         let mut def = PatternDef::new(&self.global_names.define(Global::Pattern, &head.name), art);
-        def.tile = FLIP.transform_rect_bbox(tile);
+        def.tile = tile;
         if self.pattern_tiles.insert(head.name.clone(), def.tile).is_some() {
             self.doc.patterns.retain(|p| p.name != def.name);
         }
@@ -597,9 +611,53 @@ impl<'a> Reader<'a> {
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
+        self.mixed_inks |= sub.mixed_inks;
         for w in &sub.warnings {
             self.warn(w);
         }
+    }
+
+    /// The art `art` of a pattern's definition as its tile `tile` (in the same space) shows it: a
+    /// definition's box masks its art, where the tiles of a [`PatternDef`] draw what reaches past
+    /// them over their neighbors. Art whose paint, strokes and effects included, stays within the
+    /// tile is left as it is; other art goes in one group clipped to the tile. When that group
+    /// would exceed the depth or object limit, the art stays intact without the tile clip, with a
+    /// warning. Hidden art counts as if shown, and guides are left out of the measurement. The
+    /// document has no brushes yet, so a brushed stroke counts as reaching as far as brush art can.
+    fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
+        let measure = Measure { preview: true, glyphs: false };
+        let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
+        let room = tile.inflate(tolerance, tolerance);
+        let fits = {
+            let symbols = self.doc.symbol_boxes().with_brush_art();
+            art.iter()
+                .filter(|n| !n.is_guide())
+                .filter_map(|n| {
+                    let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
+                    shown.visible = true;
+                    show_members(&mut shown);
+                    Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&shown)))
+                })
+                .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
+        };
+        if fits {
+            return art;
+        }
+        let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
+        if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
+            self.warn("a pattern's tile could not clip its art without nesting objects too deeply");
+            return art;
+        }
+        if self.nodes > MAX_NODES - 2 {
+            self.warn("a pattern's tile could not clip its art within the object limit");
+            return art;
+        }
+        let path = craft_geom::shapes::rectangle(tile);
+        let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+        let clip = Arc::new(Node::new(self.doc.alloc_id(), clip));
+        let children = std::iter::once(clip).chain(art).collect();
+        self.nodes += 2;
+        vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true }))]
     }
 
     /// A symbol's definition (`section`: what follows `%AI14_BeginSymbol`), read by a reader of its
@@ -716,6 +774,7 @@ impl<'a> Reader<'a> {
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
+        self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
         for w in &sub.warnings {
             self.warn(w);
@@ -864,6 +923,7 @@ impl<'a> Reader<'a> {
         sub.names = obj::Names::new(self.names.encoding);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
+        sub.in_brush_art = true;
         sub.subreader_depth = self.subreader_depth + 1;
         // The gradients, art styles and patterns defined so far, and which patterns are in the
         // version 7 form, lent.
@@ -914,7 +974,8 @@ impl<'a> Reader<'a> {
         .map(brush::without_frame);
         let Some(node) = node else { return };
         self.brush_art.insert(name.clone(), node);
-        let mut colors = BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors };
+        let mut colors =
+            BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
     }

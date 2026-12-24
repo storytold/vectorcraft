@@ -351,21 +351,15 @@ fn a_filter_that_reports_progress_shows_a_bar_and_sees_cancel() {
     let doc = app.session.doc().unwrap().doc.clone();
     app.run("plugin.dialog", json!({"id": id})).unwrap();
     // Waits for the run's thread to report the share (a handshake: the thread never stops before
-    // it is cancelled, and a run that ended leaves the loop).
-    loop {
+    // it is cancelled, and a run that ended ends the wait).
+    vectorcraft_testkit::wait_until("the run's second report", || {
         plugin_runs::poll(&mut app);
-        match app.plugin_runs.running.first() {
-            Some(r) if r.progress.counts() != (250, 1000) => std::thread::yield_now(),
-            _ => break,
-        }
-    }
+        app.plugin_runs.running.first().is_none_or(|r| r.progress.counts() == (250, 1000))
+    });
     assert_eq!(app.plugin_runs.running.first().map(|r| r.progress.counts()), Some((250, 1000)), "the second report, after the first was clamped");
     assert_eq!(plugin_runs::shown(&app).and_then(|s| s.fraction), Some(0.25));
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
-    while !app.plugin_runs.running.is_empty() {
-        plugin_runs::poll(&mut app);
-        std::thread::yield_now();
-    }
+    finish_runs(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc);
     assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Cancelled.to_string());
 }
@@ -388,10 +382,10 @@ fn install_light(app: &mut VectorcraftApp, id: &str, progress: bool, params: &st
 /// Applies the runs' results as the frames would, until none is left (each run ends: it returns,
 /// or its budget stops it).
 fn finish_runs(app: &mut VectorcraftApp) {
-    while !app.plugin_runs.running.is_empty() {
+    vectorcraft_testkit::wait_until("the runs to end", || {
         plugin_runs::poll(app);
-        std::thread::yield_now();
-    }
+        app.plugin_runs.running.is_empty()
+    });
 }
 
 /// Runs the jobs [`held_window`] held, then applies the runs' results as the frames would.
@@ -583,6 +577,30 @@ fn hold(app: &mut VectorcraftApp) {
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
     app.run("plugin.dialog", json!({"id": id})).unwrap();
     assert!(plugin_runs::holds_documents(app), "the run holds the documents");
+}
+
+#[test]
+fn artboard_properties_show_refusals_while_a_run_holds_the_documents() {
+    use super::panel_harness::Panel;
+
+    let app = held_by_a_run(|app| {
+        app.select_tool("artboard");
+        crate::panels::artboards::select(app, 0);
+    });
+    let mut panel = Panel::new(app, crate::panels::properties::show);
+    panel.room(egui::vec2(800.0, 900.0));
+    let values = |panel: &Panel| {
+        let app = panel.app();
+        (app.session.active().unwrap().doc.artboards[0].show_center_mark, app.session.prefs.fade_region_outside_artboard)
+    };
+    let before = values(&panel);
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    for name in ["Show Center Mark", "Fade Region Outside Artboard"] {
+        panel.app().ui.status.clear();
+        panel.click(name);
+        assert_eq!(values(&panel), before, "{name}");
+        assert_eq!(panel.app().ui.status, busy, "{name}");
+    }
 }
 
 /// A refusal the status line shows while a run holds the documents, as a paint control's, is cleared once the run

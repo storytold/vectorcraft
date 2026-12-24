@@ -101,19 +101,23 @@ pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
     MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
     MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright,
-    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member,
-    turn_brush_art_over, warp_number,
+    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style,
+    read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
-pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
+pub(crate) use ate::{
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
+    record_version, spacing_share, turn_under,
+};
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
-    layered_ai, layered_ai_from,
+    layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
-pub(crate) use text::{document_font, document_font_kept, postscript_face};
+pub(crate) use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
+pub(crate) use text::{document_font, document_font_kept, postscript_face, postscript_form, postscript_word};
 pub use text::{family_style, page_widths_note};
 
 /// The page of a PostScript file without a bounding box (US Letter).
@@ -148,6 +152,8 @@ struct Dsc {
     /// Its prolog is the one VectorCraft's legacy `.ai` writer includes
     /// ([`crate::legacy_ai::PROCSET`] in `%%DocumentSuppliedResources`).
     own_legacy: bool,
+    /// The page header identifies our EPS writer. The editing program has its own creator.
+    own_eps: bool,
 }
 
 /// The four numbers of a bounding box comment's value, when it has them and they make a box
@@ -166,7 +172,7 @@ impl Dsc {
     fn read(ps: &[u8]) -> Self {
         let shared = craft_eps::Comments::read_with_header_limit(ps, craft_eps::MAX_EXTENDED_HEADER);
         let head = &ps[..ps.len().min(craft_eps::MAX_EXTENDED_HEADER)];
-        let (mut bbox, mut hires, mut atend, mut own_legacy) = (None, None, false, false);
+        let (mut bbox, mut hires, mut atend, mut own_legacy, mut own_eps) = (None, None, false, false, false);
         for raw in head.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(raw);
             let line = line.trim_end();
@@ -177,6 +183,7 @@ impl Dsc {
             if value("%%DocumentSuppliedResources:").is_some_and(|v| v.strip_prefix("procset ") == Some(crate::legacy_ai::PROCSET)) {
                 own_legacy = true;
             }
+            own_eps |= value("%%Creator:").is_some_and(|creator| creator.starts_with("VectorCraft "));
             if let Some(v) = value("%%HiResBoundingBox:") {
                 if v.starts_with("(atend)") {
                     atend = true;
@@ -206,7 +213,7 @@ impl Dsc {
                 }
             }
         }
-        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy }
+        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy, own_eps }
     }
 }
 
@@ -307,7 +314,7 @@ pub fn import_trusting(bytes: &[u8], editing_data: bool, trust: bool) -> Result<
 /// and data sets) read in `names`. The type of the document it gives that is set in families that
 /// aren't available shows in the fallback font, and a warning names them.
 pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
-    read_checked(bytes, editing_data, trust, names, false)
+    read_checked(bytes, editing_data, trust, names, false).map(|read| *read)
 }
 
 /// [`import_names`] for a `.ai` (or `.ait`) in PostScript form: a program in the legacy format
@@ -315,11 +322,14 @@ pub fn import_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEn
 /// where an EPS comes in on its page, its art's box. A `.ai` of versions 3 and 4, which doesn't
 /// give its artboard's size, has a US Letter artboard around its template box's center.
 pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding) -> Result<Imported, String> {
-    read_checked(bytes, editing_data, trust, names, true)
+    read_checked(bytes, editing_data, trust, names, true).map(|read| *read)
 }
 
-/// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]).
-fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
+/// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]). An EPS file can include others,
+/// each read while the read of the one around it waits: what is read is kept on the heap, and the
+/// steps that don't read an included file are functions of their own, so that a level takes little
+/// stack.
+fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
     let read = read_names(bytes, editing_data, trust, names, ai_file);
     // The PostScript reader can fall back to the page or preview when the editing data fails.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
@@ -333,7 +343,7 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
 }
 
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).
-fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
+fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Box<Imported>, String> {
     let ps = program(bytes)?;
     let dsc = Dsc::read(ps);
     // A legacy `.ai` VectorCraft wrote: its prolog prints the art plainly (gradients flat, no
@@ -341,16 +351,54 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     // printed).
     if editing_data
         && dsc.own_legacy
-        && let Some(Ok((document, warnings))) = native::program_alone(ps, dsc.illustrator, ai_file, names)
+        && let Some(Ok(read)) = native::program_alone(ps, dsc.illustrator, ai_file, names)
     {
-        return Ok(Imported { document, warnings, preview: false });
+        return Ok(read);
     }
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
+    let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
+    let ran = run_program(ps, &dsc, page, frame);
+    let drew = !ran.out.drawn.is_empty();
+    let why = match (&ran.result, drew) {
+        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
+        (Ok(()), true) => return Ok(ran.finish()),
+        (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
+        (Err(e), _) => reason(e, ran.fault.as_ref()),
+    };
+    // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
+    // prolog defining its operators without including it): its layers, which the program has, or
+    // its art on one layer when it has none (Illustrator 3).
+    let why = match editing_data.then(|| native::program_alone(ps, dsc.illustrator, ai_file, names)).flatten() {
+        Some(Ok(read)) => return Ok(read),
+        Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
+        None => why,
+    };
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    preview_or_drawn(bytes, ps, frame, ran, &why)
+}
+
+/// A PostScript program run to its end, or to the error that stopped it ([`run_program`]).
+struct Ran {
+    result: Result<(), PsError>,
+    fault: Option<Fault>,
+    out: Out,
+}
+
+impl Ran {
+    /// The document of what the program drew ([`finish`]).
+    #[inline(never)]
+    fn finish(self: Box<Self>) -> Box<Imported> {
+        Box::new(finish(self.out))
+    }
+}
+
+/// Run the program `ps`, whose header is `dsc`, drawing on `frame` by `page`.
+#[inline(never)]
+fn run_program(ps: &[u8], dsc: &Dsc, page: Affine, frame: Rect) -> Box<Ran> {
     let mut doc = Document::new(frame.width(), frame.height());
     doc.layers.clear();
-    let page = Affine::new([1.0, 0.0, 0.0, -1.0, -llx, ury]);
     let mut it = Interp::new(ps, GState::default(), Out::new(doc, page, frame));
     it.illustrator = dsc.illustrator;
     let result = it.run();
@@ -360,34 +408,25 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     if let Some(n) = dsc.pages.filter(|n| *n > 1) {
         out.warn(&format!("only the first of the file's {n} pages was read"));
     }
-    let drew = !out.drawn.is_empty();
-    let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names),
-        (Ok(()), true) => return Ok(finish(out)),
-        (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
-        (Err(e), _) => reason(e, fault.as_ref()),
-    };
-    // A file in the legacy Illustrator format whose program can't be run (a `.ai` that names the
-    // prolog defining its operators without including it): its layers, which the program has, or
-    // its art on one layer when it has none (Illustrator 3).
-    let why = match editing_data.then(|| native::program_alone(ps, dsc.illustrator, ai_file, names)).flatten() {
-        Some(Ok((document, warnings))) => return Ok(Imported { document, warnings, preview: false }),
-        Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
-        None => why,
-    };
-    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    Box::new(Ran { result, fault, out })
+}
+
+/// The file `bytes` whose program `ps` can't be shown whole, `why` saying what stopped it: its
+/// preview, else what the program drew (`ran`).
+#[inline(never)]
+fn preview_or_drawn(bytes: &[u8], ps: &[u8], frame: Rect, mut ran: Box<Ran>, why: &str) -> Result<Box<Imported>, String> {
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
-        return Ok(Imported { document: p.document, warnings, preview: true });
+        return Ok(Box::new(Imported { document: p.document, warnings, preview: true }));
     }
-    if drew {
-        out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
-        return Ok(finish(out));
+    if !ran.out.drawn.is_empty() {
+        ran.out.warnings.insert(0, format!("the file was read up to an error ({why}): what follows it was left out"));
+        return Ok(ran.finish());
     }
-    match result {
+    match ran.result {
         Ok(()) => {
-            out.warn("the file draws nothing");
-            Ok(finish(out))
+            ran.out.warn("the file draws nothing");
+            Ok(ran.finish())
         }
         Err(_) => Err(format!("this PostScript file can't be read ({why}): save it as PDF or SVG in the app that made it")),
     }

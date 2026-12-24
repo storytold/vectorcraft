@@ -30,7 +30,7 @@ use vectorcraft_doc::{Document, Unit};
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::fileio::{SaveMode, pdf};
 use vectorcraft_engine::file_access::ScopeHandle;
-use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, default_preset_name};
+use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_preset_name};
 
 use super::host::{HeldOptions, open_held_with};
 use crate::{VectorcraftApp, file_asks, io};
@@ -53,8 +53,13 @@ pub(crate) struct SavePdfJob {
     pub(crate) suggested_from: Option<String>,
     /// The Custom… flattener options over the settings' flattener preset.
     pub(crate) flattener: Option<FlattenOptions>,
+    /// Write a tagged PDF (`tagged`, which the dialog has no control for). The Summary's check and OK refuse settings
+    /// that can't have tags.
+    pub(crate) tagged: bool,
     /// Opened from Export Selection: the page is the selection's crop.
     pub(crate) selection: bool,
+    /// The Export As run that opened it.
+    pub(crate) export_as_scope: Option<super::export_as::Scope>,
     // PLAN: the passwords live in the dialog's settings (a preset change clears them there), so the job holds no copy.
 }
 
@@ -115,8 +120,17 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
         }
         Some(v) => return Err(format!("flattener must be an object of flattener options, not {v}")),
     };
+    // Nor do they keep `tagged`, which the job carries to the export.
+    let tagged = match params.get("tagged") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(format!("tagged must be true or false, not {v}")),
+    };
     let s = |k: &str| params.get(k).and_then(Value::as_str);
     let mut settings = pdf::resolve("ui.savePdfDialog", params, &app.session.prefs.pdf_presets).map_err(|e| e.to_string())?;
+    if tagged {
+        check_tagged(&settings).map_err(|e| e.to_string())?;
+    }
     // The flattener preset shows as the list names it: the export finds a name in any case.
     if !settings.flattener_preset.trim().is_empty() {
         let name = flattener_name(&settings.flattener_preset);
@@ -131,7 +145,16 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
     };
     let preset = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
     let dialog = base_dialog(app, settings).preset(preset).artboards(artboards);
-    let job = SavePdfJob { document, path: s("path").map(str::to_string), save_mode: None, suggested_from: None, flattener, selection };
+    let job = SavePdfJob {
+        document,
+        path: s("path").map(str::to_string),
+        save_mode: None,
+        suggested_from: None,
+        flattener,
+        tagged,
+        selection,
+        export_as_scope: app.export_as_scope,
+    };
     open_dialog(app, dialog, Some(job), String::new())
 }
 
@@ -737,10 +760,14 @@ fn with_pages(mut settings: Value, fields: &Value) -> Value {
     settings
 }
 
-/// The dialog's `settings` with the job's Custom… flattener options, as the export gets them.
+/// The dialog's `settings` with the job's Custom… flattener options and `tagged`, as the export gets them.
 fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
-    if let Some(options) = open.job.as_ref().and_then(|job| job.flattener.as_ref()).and_then(|f| serde_json::to_value(f).ok()) {
+    let Some(job) = &open.job else { return settings };
+    if let Some(options) = job.flattener.as_ref().and_then(|f| serde_json::to_value(f).ok()) {
         settings["flattener"] = options;
+    }
+    if job.tagged {
+        settings["tagged"] = json!(true);
     }
     settings
 }
@@ -795,13 +822,17 @@ fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -
     if let Some(flattener) = &job.flattener {
         p.insert("flattener".into(), serde_json::to_value(flattener).map_err(|e| e.to_string())?);
     }
+    if job.tagged {
+        p.insert("tagged".into(), json!(true));
+    }
     let art_bounds = answer.result.artboards == PdfArtboards::ArtBounds;
     let p = Value::Object(p);
-    match job.save_mode.as_deref().and_then(SaveMode::of) {
+    let scope = job.export_as_scope.map(|_| super::export_as::Scope::new(app, !art_bounds));
+    super::export_as::scoped(app, scope, |app| match job.save_mode.as_deref().and_then(SaveMode::of) {
         Some(mode) => io::save_pdf_with(app, mode, p, job.suggested_from.as_deref()),
         None if art_bounds => export_art(app, p, job.selection),
         None => io::export_pdf(app, p),
-    }
+    })
 }
 
 /// A page of the art's bounds (Export As with Use Artboards off), or of the selection's crop

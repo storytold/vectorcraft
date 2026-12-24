@@ -38,34 +38,27 @@ use vectorcraft_doc::{
 
 mod names;
 
-/// The unique names of paragraph sheets. Names have a per-sheet byte bound; `MAX_SHEETS` also
-/// bounds the total retained name bytes. The first sheet is always the stable built-in Normal.
-fn paragraph_style_names(sheets: &[Val]) -> Vec<Option<String>> {
+/// Unique sheet names. The first sheet is the built-in Normal.
+fn style_names(sheets: &[Val], normal: &str) -> Vec<Option<String>> {
     let names: Vec<Option<String>> = sheets
         .iter()
         .enumerate()
         .map(|(index, sheet)| {
             if index == 0 {
-                Some(NORMAL_PARA_STYLE.to_string())
+                Some(normal.to_string())
             } else {
-                sheet.get("0").and_then(Val::str).filter(|name| !name.is_empty() && name.len() <= MAX_PARA_STYLE_NAME_BYTES).map(str::to_string)
+                sheet.get("0").and_then(Val::str).filter(|name| !name.is_empty() && name.len() <= MAX_STYLE_NAME_BYTES).map(str::to_string)
             }
         })
         .collect();
     let mut counts = HashMap::<String, usize>::new();
-    for name in names.iter().skip(1).flatten().filter(|name| name.as_str() != NORMAL_PARA_STYLE) {
+    for name in names.iter().skip(1).flatten().filter(|name| name.as_str() != normal) {
         *counts.entry(name.clone()).or_default() += 1;
     }
     names
         .into_iter()
         .enumerate()
-        .map(|(index, name)| {
-            if index == 0 {
-                Some(NORMAL_PARA_STYLE.to_string())
-            } else {
-                name.filter(|name| name != NORMAL_PARA_STYLE && counts.get(name) == Some(&1))
-            }
-        })
+        .map(|(index, name)| if index == 0 { Some(normal.to_string()) } else { name.filter(|name| name != normal && counts.get(name) == Some(&1)) })
         .collect()
 }
 
@@ -108,6 +101,8 @@ impl Val {
     }
 
     fn num(&self) -> Option<f64> {
+        #[cfg(test)]
+        NUMBERS_READ.set(NUMBERS_READ.get() + 1);
         match self {
             Val::Num(n) if n.is_finite() => Some(*n),
             _ => None,
@@ -138,6 +133,24 @@ impl Val {
 
     fn nums(&self) -> Option<Vec<f64>> {
         self.list().iter().map(Val::num).collect()
+    }
+
+    /// Read the items of [`Val::list`], which is empty for a non-list value. Check for exactly `N`
+    /// items before reading any, and require each item read to be a finite number.
+    fn nums_exact<const N: usize>(&self) -> Option<[f64; N]> {
+        (self.list().len() == N).then(|| self.nums()).flatten()?.try_into().ok()
+    }
+
+    /// Read up to the first `max` items of [`Val::list`], which is empty for a non-list value.
+    /// Each item read must be a finite number. Later items are ignored.
+    fn first_nums(&self, max: usize) -> Option<Vec<f64>> {
+        self.list().iter().take(max).map(Val::num).collect()
+    }
+
+    /// The first `N` items of [`Val::list`], each a finite number: `None` when it has fewer. Later
+    /// items are ignored.
+    fn leading_nums<const N: usize>(&self) -> Option<[f64; N]> {
+        self.first_nums(N)?.try_into().ok()
     }
 
     /// The `name` entry of a dictionary that is a typed node (`/99 /name`).
@@ -297,12 +310,13 @@ fn read(bytes: &[u8]) -> Option<Val> {
 /// through to the ones they are based on.
 const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
-const MAX_PARA_STYLE_NAME_BYTES: usize = 256;
+const MAX_STYLE_NAME_BYTES: usize = 256;
 /// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
 const MAX_PARA_STYLE_TABS: usize = 1 << 16;
+const NORMAL_CHAR_STYLE: &str = "[Normal Character Style]";
 const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
-/// Most runs of manual kerning read of one story; the characters past them keep the automatic
+/// Most runs of manual kerning read of one story; the characters past them keep their style's
 /// kerning.
 const MAX_KERN_RUNS: usize = 1 << 16;
 
@@ -346,16 +360,16 @@ fn on_canvas(m: &[f64; 6], s: &[f64; 8]) -> [f64; 8] {
     out
 }
 
-/// The scale of the frame matrix `m` and its turn (the matrix without its scale or its move), or
-/// `None` for a matrix that mirrors, has no size, isn't finite or can't be turned back.
+/// The scale of the frame matrix `m` and its turn (the matrix without its scale or its move, with
+/// the mirror of one that mirrors), or `None` for a matrix that has no size, isn't finite or can't be
+/// turned back.
 fn turn_of(m: &[f64; 6]) -> Option<(f64, Affine)> {
     let [a, b, c, d, ..] = *m;
-    let det = a * d - b * c;
-    let scale = det.abs().sqrt();
+    let scale = (a * d - b * c).abs().sqrt();
     let turn = Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0]);
     // The norm says how far the type reaches off its path ([`Story::region`]).
     let usable = turn.spectral_norm().is_finite() && turn.inverse().is_finite();
-    (scale.is_finite() && scale > 1e-6 && det > 0.0 && usable).then_some((scale, turn))
+    (scale.is_finite() && scale > 1e-6 && usable).then_some((scale, turn))
 }
 
 /// How far from a turn and one scale the matrix of a path frame may be, as a share of that scale,
@@ -366,16 +380,19 @@ const EVEN_PATH_TYPE: f64 = 1e-3;
 /// The scale of the frame `kind` and the transform its text object takes round it
 /// ([`Story::node`]; `threaded`: a frame past the first of threaded type), or `None` when no text
 /// object is made from it: a point frame of threaded type, or a frame matrix [`turn_of`] refuses.
-/// The glyphs on a path follow its tangent and grow by one scale, so type on a path takes no
+/// Rainbow type's glyphs on a path follow its tangent and grow by one scale, so it takes no
 /// transform from a matrix that only turns and scales it (within [`EVEN_PATH_TYPE`]). A matrix that
-/// also stretches or slants the type is its transform, with the path in the type's own space.
+/// also stretches, slants or mirrors the type, or turns type of another effect, is its transform,
+/// with the path in the type's own space.
 fn frame_turn(kind: &FrameKind, threaded: bool) -> Option<(f64, Affine)> {
     match kind {
         FrameKind::Point(m) => turn_of(m).filter(|_| !threaded),
         FrameKind::Area(_, _, m) => turn_of(m),
-        FrameKind::OnPath { matrix, .. } => turn_of(matrix).map(|(scale, turn)| {
+        FrameKind::OnPath { matrix, options, .. } => turn_of(matrix).map(|(scale, turn)| {
             let [a, b, c, d, ..] = turn.as_coeffs();
-            let even = (a - d).abs() < EVEN_PATH_TYPE && (b + c).abs() < EVEN_PATH_TYPE;
+            // Only Rainbow lays its glyphs out the same however the path is turned: the other
+            // effects keep an axis of the type's own space, and Gravity its path's box.
+            let even = options.effect == PathEffect::Rainbow && (a - d).abs() < EVEN_PATH_TYPE && (b + c).abs() < EVEN_PATH_TYPE;
             (scale, if even { Affine::IDENTITY } else { turn })
         }),
     }
@@ -394,12 +411,28 @@ struct PathFrame {
     /// from the start of its range.
     flip: bool,
     /// Key 4, or key 18 where key 4 is left out (files that keep both keep the same number there),
-    /// in the text document's units, held to ±1000; 0 where the frame leaves both out. It is what the file spaces type on a path round curves by (see
-    /// [`Story::space_on_path`]). In the files read so far it is a whole number that is mostly the
-    /// line's ascent at baseline alignment (its layout's key 14, rounded), though not always (a line
-    /// set larger since keeps its number): whether it is Type on a Path Options › Spacing isn't
-    /// known.
+    /// in the text document's units, held to ±[`MAX_SPACING_NUMBER`]; 0 where the frame leaves both out.
+    /// It is the height over the path, towards the glyphs' tops, that the file spaces type on a path
+    /// round curves by ([`spacing_share`]). In the files read so far it is a whole number that is
+    /// mostly the far edge of the line: its ascent at baseline alignment (its layout's key 14,
+    /// rounded), and below 0 its descent at ascender alignment, though not always (a line set larger
+    /// since keeps its number). Whether it is Type on a Path Options › Spacing isn't known.
     spacing: f64,
+}
+
+/// The largest spacing number a frame's options keep ([`PathFrame::spacing`]), either side of 0.
+pub(crate) const MAX_SPACING_NUMBER: f64 = 1000.0;
+
+/// The share of a frame's spacing number ([`PathFrame::spacing`]) that spaces its type
+/// (`TextObject::path_spacing`): a fifth where it closes the glyphs up, and half where it opens them
+/// up. It `closes` them where the number and the path's turn have the same sign: a height over the
+/// path where the path turns away from the glyphs' tops, or one below it where the path turns towards
+/// them. Measured from where files put the glyphs of Rainbow type, either way the path turns: with a
+/// number above 0 aligned by the baseline, and below 0 aligned by the ascender (one file so far where
+/// such a number opens them up). On a path that bends both ways, each stretch takes its own share.
+/// That a number below 0 does the same at the baseline is inferred.
+pub(crate) fn spacing_share(closes: bool) -> f64 {
+    if closes { 0.2 } else { 0.5 }
 }
 
 impl PathFrame {
@@ -423,8 +456,8 @@ impl PathFrame {
             Some(2.0) => PathAlign::Center,
             _ => PathAlign::Baseline,
         };
-        // Held to ±1000, as a spacing fitted from the layout is (`path_spacing`).
-        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-1000.0, 1000.0));
+        // Held as a spacing fitted from the layout is (`path_spacing`).
+        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-MAX_SPACING_NUMBER, MAX_SPACING_NUMBER));
         PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))), spacing }
     }
 }
@@ -525,6 +558,10 @@ struct Para {
     /// After First, Before Last, Hyphen Limit, Hyphenation Zone (pt) and Hyphenate Capitalized
     /// Words. A value that can't be read, or is out of its range, keeps the default.
     hyphenation: HyphenationOptions,
+    /// Keys 17, 18 and 19, in the order of Paragraph panel menu › Justification…: Word Spacing,
+    /// Letter Spacing and Glyph Scaling, each `[min, desired, max]` as a share (1.0 is 100%).
+    /// `None` where the paragraph leaves the key out or keeps a value that can't be read.
+    spacing: [Option<[f64; 3]>; 3],
     /// Key 30, its list (key 0): the tab stops, each its position from the frame's left edge (key
     /// 0) and alignment (key 1: 0 left, the default, 1 center, 2 right, 3 decimal, in the order of
     /// the Tabs panel's buttons), sorted. A stop that can't be read is left out, and so are those
@@ -620,8 +657,8 @@ pub(super) struct Story {
     /// `(characters, style)` in order.
     runs: Vec<(usize, Style)>,
     /// `(characters, manual kerning)` in order: thousandths of an em after each of those characters
-    /// (key 8 of the story's text, a run's value its key 0), `None` where the automatic kerning
-    /// applies. Empty when the story has none.
+    /// (key 8 of the story's text, a run's value its key 0), `None` where the style's own kerning
+    /// ([`Style::auto_kerning`]) applies. Empty when the story has none.
     kerns: Vec<(usize, Option<f64>)>,
     /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]); `None` where
     /// the layout keeps no glyph positions to measure it from ([`Story::space_on_path`] gives it
@@ -648,6 +685,7 @@ fn spend_tabs(tabs: &mut Vec<TabStop>, budget: &mut usize) -> bool {
 
 #[derive(Clone, Debug)]
 struct Style {
+    style_name: Option<String>,
     /// The font its record names, as the fonts the app has set it ([`DocFont::font`]).
     font: Option<Font>,
     size: f64,
@@ -655,6 +693,10 @@ struct Style {
     leading: Option<f64>,
     tracking: f64,
     baseline_shift: f64,
+    /// Key 10, Character Rotation in degrees, counter-clockwise as [`CharStyle::rotation`].
+    rotation: f64,
+    /// Key 11, the automatic kerning of characters without a manual value.
+    auto_kerning: AutoKerning,
     h_scale: f64,
     v_scale: f64,
     fill: Option<Color>,
@@ -744,6 +786,31 @@ fn dictionary_language(code: f64) -> Option<&'static str> {
     })
 }
 
+/// The automatic kerning of a character style (its key 11).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum AutoKerning {
+    /// 0: none. The characters are spaced by their widths, as with a Kerning of 0.
+    Off,
+    /// 1, no key or any other value: the font's own pairs.
+    #[default]
+    Metrics,
+    /// 2: from the shapes of the characters ([`CharStyle::optical_kerning`]).
+    Optical,
+}
+
+/// The automatic kerning key 11 of a character style (`v`) gives. The scripting reference numbers
+/// the methods 0 none, 1 automatic, 2 optical and 3 metrics for Roman type only
+/// (<https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf>,
+/// page 255). VectorCraft has no Roman-only method, so 3 is read as the font's own kerning. A key
+/// the run itself carries wins over its styles' even when it is not one of these.
+fn auto_kerning(v: Option<&Val>) -> AutoKerning {
+    match v.and_then(Val::num) {
+        Some(0.0) => AutoKerning::Off,
+        Some(2.0) => AutoKerning::Optical,
+        _ => AutoKerning::Metrics,
+    }
+}
+
 /// Insert Aki Left or Right as key `v` of a character style gives it, in 1/1000 em (the unit the
 /// scripting reference gives `aki left` and `aki right`), 0 to [`MAX_AKI`]. A negative value, one
 /// that is not a finite number, or no key is 0: no space added. A key the run itself carries wins
@@ -797,6 +864,8 @@ thread_local! {
     pub(super) static TEXTS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many stories [`Texts::story`] was asked for on this thread.
     pub(super) static STORIES_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many values [`Val::num`] was asked to read as a number on this thread.
+    static NUMBERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The text document of an editing copy.
@@ -809,6 +878,7 @@ pub(super) struct Texts {
     /// The document's character styles (`[Normal Character Style]` first), each a name, the
     /// character style it is based on (key 5, an index into these) and its attributes (key 6).
     char_sheets: Vec<Val>,
+    char_style_names: Vec<Option<String>>,
     /// The document's paragraph styles (`[Normal Paragraph Style]` first), each a name, its
     /// attributes (key 5) and the paragraph style it is based on (key 6, an index into these).
     para_sheets: Vec<Val>,
@@ -908,6 +978,51 @@ impl Texts {
         self
     }
 
+    /// The named character sheets with core formatting and inherited values.
+    /// Other attributes remain on the effective runs.
+    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+        self.char_sheets
+            .iter()
+            .zip(&self.char_style_names)
+            .filter_map(|(sheet, name)| {
+                let name = name.as_ref()?;
+                let c = char_style(
+                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
+                    scale * own_scales.get(name).copied().unwrap_or(1.0),
+                    Affine::IDENTITY,
+                );
+                let values = serde_json::to_value(&c).ok()?;
+                let mut attrs = serde_json::Map::new();
+                let mut at = Some(sheet);
+                for _ in 0..MAX_SHEETS_BASED_ON {
+                    let Some(entry) = at else { break };
+                    if let Some(features) = entry.get("6") {
+                        for (keys, fields) in CHAR_STYLE_ATTRS {
+                            if keys.iter().any(|key| features.get(key).is_some()) {
+                                for field in *fields {
+                                    // A run places the source pattern in its own text frame.
+                                    // A reusable style has no source frame of its own.
+                                    if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
+                                        || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
+                                    {
+                                        continue;
+                                    }
+                                    let value = values
+                                        .get(field)
+                                        .cloned()
+                                        .unwrap_or_else(|| if *field == "fontAxes" { serde_json::json!({}) } else { serde_json::Value::Null });
+                                    attrs.insert((*field).into(), value);
+                                }
+                            }
+                        }
+                    }
+                    at = sheet_index(entry.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
+                }
+                (!attrs.is_empty() || name != NORMAL_CHAR_STYLE).then(|| TextStyleDef { name: name.clone(), attrs })
+            })
+            .collect()
+    }
+
     /// The unique named paragraph styles, with inherited attributes flattened at the same scale
     /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
     /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
@@ -990,8 +1105,9 @@ impl Texts {
             list.iter().take(MAX_SHEETS).map(|s| s.get("0").cloned().unwrap_or(Val::Dict(BTreeMap::new()))).collect()
         };
         let char_sheets = sheets("5");
+        let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
         let para_sheets = sheets("6");
-        let para_style_names = paragraph_style_names(&para_sheets);
+        let para_style_names = style_names(&para_sheets, NORMAL_PARA_STYLE);
         let kinsoku_sets = kinsoku_sets(&doc);
         let mojikumi_sets = mojikumi_sets(&doc);
         // Every path is there (looked up above), so the stories, defaults and frames move out of the
@@ -1005,6 +1121,7 @@ impl Texts {
             defaults: main.take("2")?,
             para_defaults: main.take("3").unwrap_or(Val::Dict(BTreeMap::new())),
             char_sheets,
+            char_style_names,
             para_sheets,
             para_style_names,
             frames: doc.take("0")?.take("8")?.take("0")?.into_list(),
@@ -1026,18 +1143,22 @@ impl Texts {
         // and layout are already where they go on the canvas.
         let matrix: [f64; 6] = match carries.get("2") {
             None => NO_MATRIX,
-            Some(m) => m.nums()?.try_into().ok()?,
+            Some(m) => m.nums_exact()?,
         };
         let segments = || -> Option<Vec<[f64; 8]>> {
-            let n = f.get("1")?.get("0")?.nums()?;
-            let (chunks, rest) = n.as_chunks::<8>();
-            (rest.is_empty() && !chunks.is_empty() && chunks.len() <= MAX_SEGMENTS).then(|| chunks.iter().map(|s| on_canvas(&matrix, s)).collect())
+            let n = f.get("1")?.get("0")?;
+            // Whole segments, no more than the most read: checked before any of their numbers is.
+            let len = n.list().len();
+            if len == 0 || !len.is_multiple_of(8) || len / 8 > MAX_SEGMENTS {
+                return None;
+            }
+            Some(n.nums()?.as_chunks::<8>().0.iter().map(|s| on_canvas(&matrix, s)).collect())
         };
         match frame_kind(carries) {
             POINT_FRAME => Some(FrameKind::Point(matrix)),
             1 => Some(FrameKind::Area(segments()?, AreaFrame::read(carries), matrix)),
             2 => {
-                let range = carries.get("6").and_then(Val::nums).unwrap_or_default();
+                let range = carries.get("6").and_then(|r| r.first_nums(2)).unwrap_or_default();
                 let segments = segments()?;
                 let n = segments.len() as f64;
                 let finite = |v: Option<&f64>| v.copied().filter(|v| v.is_finite());
@@ -1102,10 +1223,11 @@ impl Texts {
         }
         // The first frame's layout, when the file keeps one: where its lines start. Without one, the
         // anchor of point type is its frame's point (key 0, where the layout's anchor is too).
-        let point = indices.first().and_then(|n| self.frames.get(*n)).and_then(|f| f.get("0")).and_then(|f| f.get("0")).and_then(Val::nums);
+        let point =
+            indices.first().and_then(|n| self.frames.get(*n)).and_then(|f| f.get("0")).and_then(|f| f.get("0")).and_then(Val::nums_exact::<2>);
         let (mut anchor, mut lines, mut path_spacing) = (
-            match point.as_deref() {
-                Some([x, y]) if matches!(frames.first(), Some(FrameKind::Point(_))) => (*x, *y),
+            match point {
+                Some([x, y]) if matches!(frames.first(), Some(FrameKind::Point(_))) => (x, y),
                 _ => (0.0, 0.0),
             },
             vec![],
@@ -1119,20 +1241,20 @@ impl Texts {
             {
                 path_spacing = has_glyph_positions(f, options.effect).then(|| self::path_spacing(f, options.effect));
             }
-            if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(Val::nums)
-                && let [x, y, ..] = a.as_slice()
+            if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(|a| a.first_nums(2))
+                && let [x, y] = a.as_slice()
             {
                 anchor = (*x, *y);
             }
             let mut found = vec![];
             find_nodes(f, "L", &mut found);
             for l in found {
-                let off = l.get("0").and_then(|o| o.get("0")).and_then(Val::nums).unwrap_or_else(|| vec![0.0, 0.0]);
+                // [`Story::line_starts`] pairs these with the text's lines by index, so a line with a
+                // segment still counts when an offset of either can't be read: that offset is zero.
+                let [ox, oy] = l.get("0").and_then(|o| o.get("0")).and_then(Val::leading_nums::<2>).unwrap_or_default();
                 let Some(seg) = l.get("6").map(Val::list).and_then(|c| c.iter().find(|c| c.is_node("S"))) else { continue };
-                let so = seg.get("0").and_then(|o| o.get("0")).and_then(Val::nums).unwrap_or_else(|| vec![0.0, 0.0]);
-                if let (Some(ox), Some(oy), Some(sx)) = (off.first(), off.get(1), so.first()) {
-                    lines.push((ox + sx, *oy));
-                }
+                let [sx] = seg.get("0").and_then(|o| o.get("0")).and_then(Val::leading_nums::<1>).unwrap_or_default();
+                lines.push((ox + sx, oy));
             }
         }
         let mut paras = vec![];
@@ -1231,6 +1353,12 @@ impl Texts {
             space_after: num("5"),
             hyphenate: !matches!(pick("9"), Some(Val::Bool(false))),
             auto_leading: pick("7").and_then(Val::num).filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0),
+            // The length first: a run that leaves the key out inherits its style's list, so a long
+            // one isn't walked again for every run.
+            spacing: ["17", "18", "19"].map(|k| match pick(k).map(Val::list) {
+                Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
+                _ => None,
+            }),
             hyphenation: {
                 let d = HyphenationOptions::default();
                 let count = |k: &str, lo: f64, hi: f64, or: u32| {
@@ -1277,13 +1405,17 @@ impl Texts {
     /// on, key 5): its own keys, else those of its character style and the ones that is based on,
     /// else those of `[Normal Character Style]`, else the document's.
     fn style(&self, run: Option<&Val>) -> Style {
-        // The run's attributes, then its character style's, then the styles each is based on.
+        self.character_style(run, MAX_SHEETS_BASED_ON + 1)
+    }
+
+    fn character_style(&self, entry: Option<&Val>, max_entries: usize) -> Style {
+        // The entry's attributes, then the sheets it is based on.
         let mut chain = vec![];
-        let mut at = run;
-        for _ in 0..=MAX_SHEETS_BASED_ON {
+        let mut at = entry;
+        for _ in 0..max_entries {
             let Some(style) = at else { break };
             chain.extend(style.get("6"));
-            at = style.get("5").and_then(Val::num).filter(|i| i.is_finite() && *i >= 0.0).and_then(|i| self.char_sheets.get(i as usize));
+            at = sheet_index(style.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
         }
         chain.extend(self.char_sheets.first().and_then(|s| s.get("6")));
         let pick = |k: &str| chain.iter().find_map(|s| s.get(k)).or_else(|| self.defaults.get(k));
@@ -1295,12 +1427,22 @@ impl Texts {
             chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
+        let style_name = entry
+            .and_then(|r| sheet_index(r.get("5"), &self.char_sheets))
+            .and_then(|i| self.char_style_names.get(i))
+            .and_then(Option::as_ref)
+            .filter(|name| name.as_str() != NORMAL_CHAR_STYLE)
+            .cloned();
         Style {
+            style_name,
             font: font.map(|f| f.font().clone()),
             size,
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
             tracking: num("8").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
             baseline_shift: num("9").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
+            // A turn of a whole number of revolutions more is the same turn.
+            rotation: num("10").filter(|v| v.is_finite()).map_or(0.0, |v| v % 360.0),
+            auto_kerning: auto_kerning(pick("11")),
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
@@ -1341,15 +1483,27 @@ impl Texts {
 }
 
 /// The colour of a paint of the text document: kind 0 grey (`[alpha, level]`, 1 is white), 1 RGB
-/// (`[alpha, r, g, b]`), 2 CMYK (`[alpha, c, m, y, k]`).
+/// (`[alpha, r, g, b]`), 2 CMYK (`[alpha, c, m, y, k]`). Values past those aren't read.
 fn paint(p: &Val) -> Option<Color> {
     let p = p.get("0")?;
-    let v = p.get("1")?.nums()?;
-    let unit = |i: usize| v.get(i).map(|c| c.clamp(0.0, 1.0) as f32);
-    match p.get("0")?.num()? as i64 {
-        0 => Some(Color::gray(1.0 - unit(1)?)),
-        1 => Some(Color::rgb(unit(1)?, unit(2)?, unit(3)?)),
-        2 => Some(Color::cmyk(unit(1)?, unit(2)?, unit(3)?, unit(4)?)),
+    let kind = p.get("0")?.num()? as i64;
+    // Runs that take the same paint from their style each call this, so a long list would
+    // otherwise be read again for each run.
+    let values = |count| p.get("1")?.first_nums(count);
+    let unit = |c: f64| c.clamp(0.0, 1.0) as f32;
+    match kind {
+        0 => {
+            let [_, level]: [f64; 2] = values(2)?.try_into().ok()?;
+            Some(Color::gray(1.0 - unit(level)))
+        }
+        1 => {
+            let [_, r, g, b]: [f64; 4] = values(4)?.try_into().ok()?;
+            Some(Color::rgb(unit(r), unit(g), unit(b)))
+        }
+        2 => {
+            let [_, c, m, y, k]: [f64; 5] = values(5)?.try_into().ok()?;
+            Some(Color::cmyk(unit(c), unit(m), unit(y), unit(k)))
+        }
         _ => None,
     }
 }
@@ -1466,7 +1620,7 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
         // Ribbon's feet are square to the path; Skew's are upright, so its alignment moves every
         // baseline the same way and leaves the distances between them.
         let offset = if matches!(effect, PathEffect::Rainbow | PathEffect::Ribbon3d) {
-            g.get("0").and_then(|o| o.get("0")).and_then(Val::nums).and_then(|o| o.get(1).copied()).filter(|o| o.is_finite()).unwrap_or(0.0)
+            g.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(2)).and_then(|o| o.get(1).copied()).filter(|o| o.is_finite()).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -1474,13 +1628,14 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
         // ends along the line; the lists end with where the line ends.
         let Some(at) = g.get("21") else { continue };
         let list = |k: &str| at.get(k).and_then(Val::nums).unwrap_or_default();
-        let (xs, ys, matrices, ends) = (list("1"), list("2"), list("3"), list("4"));
+        let (xs, ys, ends) = (list("1"), list("2"), list("4"));
         if effect == PathEffect::StairStep {
             let (s, t) = stair_step_fit(&xs, &ys, &ends);
             sum += s;
             turns += t;
             continue;
         }
+        let matrices = list("3");
         let glyphs: Vec<(Point, f64, kurbo::Vec2, kurbo::Vec2)> = xs
             .iter()
             .zip(&ys)
@@ -1837,12 +1992,16 @@ fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed:
     out
 }
 
+/// The most a stretch of path turns ([`turn_under`]) and is still straight, where spacing changes
+/// nothing: less than a tenth of a degree.
+pub(crate) const STRAIGHT_TURN: f64 = 1e-3;
+
 /// How far `path` turns between `from` and `to` (fractions of its length, `to` up to 2 round a
 /// closed path, as [`TextKind::path_span`] gives them), in radians: positive where it turns from x
 /// towards y, as the text engine measures a turn away from the glyphs' tops. The complete path
 /// has the same distance order as `ArcPath`, and successive real segments supply the directions
 /// across a compound path's seam.
-fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
+pub(crate) fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
     let outline = turn_outline(path, [from, to]);
     let Outline { directions, along, breaks, closed, .. } = &outline;
     let closed = *closed;
@@ -2050,10 +2209,32 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
+    /// A story of `text` with no frame or style, for tests that only look at its characters.
+    #[cfg(test)]
+    pub(super) fn of_characters(text: &str) -> Self {
+        Story {
+            text: text.to_string(),
+            anchor: (0.0, 0.0),
+            lines: vec![],
+            frames: vec![],
+            paras: vec![],
+            runs: vec![],
+            kerns: vec![],
+            path_spacing: None,
+            vertical: false,
+            tabs_left_out: false.into(),
+        }
+    }
+
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {
         frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.is_blank()
+    }
+
+    /// The story's characters, in all its frames, with `\r` ending paragraphs and `\x03` ending lines.
+    pub(super) fn characters(&self) -> &str {
+        &self.text
     }
 
     /// The first frame's matrix, which carries its layout onto the canvas, else the identity.
@@ -2132,8 +2313,8 @@ impl Story {
     }
 
     /// The story as the text object of its frame `frame` (`to_doc` takes the art's units onto the
-    /// document), or `None` for type that is mirrored, has no size, or a frame past the first of
-    /// threaded type (the first frame holds the whole story).
+    /// document), or `None` for a story of only spaces and line ends, or a frame [`frame_turn`]
+    /// refuses. The first frame of threaded type holds the whole story, and the others no text.
     pub(super) fn node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
         self.made_node(id, frame, template, to_doc, false)
     }
@@ -2174,7 +2355,7 @@ impl Story {
             FrameKind::Area(s, _, _) => (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) }),
             FrameKind::OnPath { segments, start, end, options, .. } => {
                 let n = segments.len() as f64;
-                // Stretched type keeps its path in the type's own space, where the brackets are
+                // Stretched or mirrored type keeps its path in the type's own space, where the brackets are
                 // measured and the glyphs are laid out.
                 let to_own = turn.inverse() * to_doc;
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
@@ -2215,7 +2396,7 @@ impl Story {
         // sizes and spacings onto the page (a Large Canvas copy is written at 1:10; #2031).
         let scale = scale * art_scale(to_doc);
         // Patterns stay where the document has them, wherever the type's text space is (`xf`'s
-        // determinant is 1, so it can be inverted; a pattern that still doesn't map to finite
+        // determinant is 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
         // numbers keeps its colour, see `char_style`).
         let to_text = xf.inverse();
         let chars: Vec<char> = text.chars().collect();
@@ -2272,12 +2453,10 @@ impl Story {
 
     /// Spaces type on a path (`node`, made from frame `frame` and placed on the path it ends up with,
     /// flipped or not) whose first frame's layout keeps no glyph positions, by the number its frame's
-    /// options keep at key 4 ([`PathFrame::spacing`]). Files that keep the positions show how that
-    /// number spaces the glyphs: their fitted spacing is a fifth of it where the path turns away from
-    /// the glyphs' tops (type round the outside of a curve), and half of it where the path turns
-    /// towards them (type hanging under an arc or round the inside of a circle), for Rainbow type
-    /// aligned by its baseline. The side is how the path turns under the stretch between its
-    /// brackets. Other effects and alignments, vertical type, a frame without the number, a path that
+    /// options keep at key 4 ([`PathFrame::spacing`]), at its share of it ([`spacing_share`]), for
+    /// Rainbow type aligned by its baseline, or by its ascender with a number below 0. The side is how
+    /// the path turns under the stretch between its brackets. Other effects and alignments, a number
+    /// above 0 aligned by the ascender (no file read so far has one), vertical type, a frame without the number, a path that
     /// doesn't turn there, and a layout with positions (its fit is already the spacing) are left as
     /// they are.
     pub(super) fn space_on_path(&self, node: &mut Node, frame: usize, to_doc: Affine) {
@@ -2285,20 +2464,17 @@ impl Story {
         if frame > 0 || self.path_spacing.is_some() || self.vertical {
             return;
         }
-        if options.effect != PathEffect::Rainbow || options.align != PathAlign::Baseline || options.spacing == 0.0 {
+        let aligned = options.align == PathAlign::Baseline || (options.align == PathAlign::Ascender && options.spacing < 0.0);
+        if options.effect != PathEffect::Rainbow || !aligned || options.spacing == 0.0 {
             return;
         }
         let NodeKind::Text(t) = &mut node.kind else { return };
         let (TextKind::OnPath { path, .. }, Some((from, to))) = (&t.kind, t.kind.path_span()) else { return };
         let turn = turn_under(&path.to_bezpath(), from, to);
-        // Less than a tenth of a degree is a straight stretch, where spacing changes nothing.
-        let share = if turn > 1e-3 {
-            0.2
-        } else if turn < -1e-3 {
-            0.5
-        } else {
+        if turn.abs() <= STRAIGHT_TURN {
             return;
-        };
+        }
+        let share = spacing_share(turn * options.spacing > 0.0);
         // The number is in the frame's own space, as its layout is (it is mostly the layout's
         // ascent, key 14): the frame's matrix and the art scale it as they scale the type and a
         // fitted spacing (`Self::made_node`).
@@ -2413,9 +2589,9 @@ impl Story {
 }
 
 /// The manual kerning of a story (`list`: key 8 of its text): each run's characters and value
-/// (thousandths of an em), `None` for a run without one (the automatic kerning) or with a value
+/// (thousandths of an em), `None` for a run without one (its style's kerning) or with a value
 /// that can't be read. Neighbouring runs of one value are one run. Empty without the key, and past
-/// [`MAX_KERN_RUNS`] runs the characters keep the automatic kerning.
+/// [`MAX_KERN_RUNS`] runs the characters keep their style's kerning.
 fn manual_kerning(list: Option<&Val>) -> Vec<(usize, Option<f64>)> {
     let mut kerns: Vec<(usize, Option<f64>)> = vec![];
     for run in list.and_then(|k| k.get("0")).map(Val::list).unwrap_or_default().iter().take(MAX_KERN_RUNS) {
@@ -2447,7 +2623,8 @@ impl<'a> Kerns<'a> {
     }
 
     /// Push the characters `from..to` of `chars` (`from` no earlier than any before) onto `out`,
-    /// in style `style`, as a text run for each manual kerning they have.
+    /// in style `style`, as a text run for each manual kerning they have. Characters without one
+    /// keep the style's own kerning.
     fn split(&mut self, chars: &[char], from: usize, to: usize, style: &CharStyle, out: &mut Vec<TextRun>) {
         let mut at = from;
         while at < to {
@@ -2463,7 +2640,7 @@ impl<'a> Kerns<'a> {
             };
             let piece: String = chars.get(at..end).unwrap_or_default().iter().collect();
             if !piece.is_empty() {
-                out.push(TextRun::new(piece, CharStyle { kerning, ..style.clone() }));
+                out.push(TextRun::new(piece, CharStyle { kerning: kerning.or(style.kerning), ..style.clone() }));
             }
             at = end;
         }
@@ -2497,10 +2674,21 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         // (" 120.5 mm " reads "mm 120.5"); without the key, from its first strong letter.
         direction: p.rtl.then_some(ParaDirection::RightToLeft),
         style_name: p.style_name.clone(),
-        justification: JustificationOptions {
+        justification: {
+            let d = JustificationOptions::default();
             // Rounded, so the file's 1.2 is the default 120% exactly.
-            auto_leading: p.auto_leading.map_or(JustificationOptions::default().auto_leading, |a| (a * 1e6).round() / 1e4),
-            ..JustificationOptions::default()
+            let pct = |share: f64| (share * 1e6).round() / 1e4;
+            let [word, letter, glyph] = p.spacing;
+            let mut j = JustificationOptions {
+                word_spacing: word.map_or(d.word_spacing, |v| v.map(pct)),
+                letter_spacing: letter.map_or(d.letter_spacing, |v| v.map(pct)),
+                glyph_scaling: glyph.map_or(d.glyph_scaling, |v| v.map(pct)),
+                auto_leading: p.auto_leading.map_or(d.auto_leading, pct),
+                ..d
+            };
+            // Out of range or out of order, as `text.setFormat` would refuse them.
+            j.keep_in_range();
+            j
         },
         kinsoku: p.kinsoku.unwrap_or_default(),
         kinsoku_type: p.kinsoku_type.unwrap_or_default(),
@@ -2532,6 +2720,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     let (stroke_cap, stroke_join, stroke_miter_limit) =
         if s.stroke.is_some() { (s.stroke_cap, s.stroke_join, s.stroke_miter_limit) } else { (LineCap::Butt, LineJoin::Miter, 10.0) };
     CharStyle {
+        style_name: s.style_name.clone(),
         font_family: family,
         font_style: style,
         font_version: version,
@@ -2542,7 +2731,11 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         // determines the leading for that line": https://helpx.adobe.com/illustrator/using/line-character-spacing.html).
         leading: s.leading.map(|l| l * scale),
         tracking: s.tracking,
+        // The story's manual kerning, when it has any here, takes this one's place ([`Kerns::split`]).
+        kerning: (s.auto_kerning == AutoKerning::Off).then_some(0.0),
+        optical_kerning: s.auto_kerning == AutoKerning::Optical,
         baseline_shift: s.baseline_shift * scale,
+        rotation: s.rotation,
         h_scale: s.h_scale * 100.0,
         v_scale: s.v_scale * 100.0,
         fill: paint(s.fill, &s.fill_paint),
@@ -2572,17 +2765,38 @@ pub(super) fn art_scale(to_doc: Affine) -> f64 {
     (a * a + b * b).sqrt().max(1e-9)
 }
 
-/// The own scale ([`Story::own_scale`]) each named paragraph style is flattened at, for the text
-/// objects the document keeps, each given with the own scale it was made at. A text object's
-/// paragraphs take its own scale, so a style whose linked type all shares one scale is defined at
-/// that scale, and its paragraphs match it. Where the linked type has several scales, the one the
+/// Character keys already interpreted by `Texts::style`, and their reusable style attributes.
+const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
+    (&["0"], &["font_family", "font_style", "font_version", "font_postscript", "fontAxes"]),
+    (&["1"], &["size"]),
+    (&["6"], &["h_scale"]),
+    (&["7"], &["v_scale"]),
+    (&["8"], &["tracking"]),
+    (&["9"], &["baseline_shift"]),
+    (&["53", "56"], &["fill"]),
+    (&["54", "57"], &["stroke", "stroke_width"]),
+    (&["63"], &["stroke_width"]),
+];
+
+fn sheet_index(value: Option<&Val>, sheets: &[Val]) -> Option<usize> {
+    let n = value?.num()?;
+    (n >= 0.0 && n < sheets.len() as f64 && n.fract() == 0.0).then_some(n as usize)
+}
+
+/// The own scale ([`Story::own_scale`]) each named text style is flattened at, for the text
+/// objects the document keeps, each given with the own scale it was made at. A style whose linked
+/// type shares one scale is defined at that scale so its text matches it. Where the linked type has several scales, the one the
 /// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
 /// left out (it is defined at scale 1).
-pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>) -> HashMap<String, f64> {
+pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>, character: bool) -> HashMap<String, f64> {
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
     let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
     for (scale, t) in objects {
-        let mut names: Vec<&'a str> = t.para_styles().filter_map(|p| p.style_name.as_deref()).collect();
+        let mut names: Vec<&'a str> = if character {
+            t.runs.iter().map(|r| r.style.style_name.as_deref().unwrap_or(NORMAL_CHAR_STYLE)).collect()
+        } else {
+            t.para_styles().filter_map(|p| p.style_name.as_deref()).collect()
+        };
         names.sort_unstable();
         names.dedup();
         for name in names {
@@ -2605,6 +2819,12 @@ pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {
+        let text = TextObject::point(Point::ZERO, "Body", CharStyle { size: 20.0, ..CharStyle::default() });
+        assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
+    }
 
     /// The records of a text document's font list that name one font share the widths the file's
     /// page gives it and the face they resolve to, however many there are: 20,000 records of a font
@@ -2648,6 +2868,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/33 1").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2676,6 +2897,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/7 1.2").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2703,6 +2925,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/10 6 /11 2 /12 2 /13 0 /14 36.0 /15 true").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2725,6 +2948,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2795,6 +3019,7 @@ mod tests {
             // The document's default is the second set, as a user's file has it.
             para_defaults: read(b"/28 1").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             // The second paragraph style has YakumonoZenkaku.
             para_sheets: vec![read(b"/5 << >>").unwrap(), read(b"/5 << /28 2 >>").unwrap()],
             para_style_names: vec![],
@@ -2854,6 +3079,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/27 0 /25 2 /24 0 /23 false").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             // [Normal Paragraph Style] has the Soft set; the second style has Force burasagari.
             para_sheets: vec![read(b"/5 << /27 1 >>").unwrap(), read(b"/5 << /24 2 /23 true >>").unwrap()],
             para_style_names: vec![],
@@ -2917,6 +3143,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -2971,8 +3198,9 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: para_sheets.clone(),
-            para_style_names: paragraph_style_names(&para_sheets),
+            para_style_names: style_names(&para_sheets, NORMAL_PARA_STYLE),
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -3010,9 +3238,9 @@ mod tests {
             read(b"/0 (Shared) /5 << /2 4 >>").unwrap(),
             read(b"/0 (Shared) /5 << /2 9 >>").unwrap(),
             read(b"/0 ([Normal Paragraph Style])").unwrap(),
-            read(format!("/0 ({})", "x".repeat(MAX_PARA_STYLE_NAME_BYTES + 1)).as_bytes()).unwrap(),
+            read(format!("/0 ({})", "x".repeat(MAX_STYLE_NAME_BYTES + 1)).as_bytes()).unwrap(),
         ];
-        let names = paragraph_style_names(&sheets);
+        let names = style_names(&sheets, NORMAL_PARA_STYLE);
         assert_eq!(names[0].as_deref(), Some(NORMAL_PARA_STYLE));
         assert!(names[1..].iter().all(Option::is_none));
     }
@@ -3048,6 +3276,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3124,6 +3353,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: cases.iter().map(|c| frame(c)).collect(),
@@ -3146,6 +3376,7 @@ mod tests {
             defaults: read(b"/35 1").unwrap(),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Block) /6 << /35 3 >>").unwrap()],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3174,6 +3405,7 @@ mod tests {
             defaults: read(defaults).unwrap(),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Rotated) /6 << /35 2 >>").unwrap()],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3237,6 +3469,7 @@ mod tests {
                 read(b"/0 (Base) /6 << /49 125.0 >>").unwrap(),
                 read(b"/0 (Spaced) /5 1 /6 << /50 500.0 >>").unwrap(),
             ],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3278,6 +3511,7 @@ mod tests {
             defaults: read(b"/57 true /54 << /0 << /0 0 /1 [ 1.0 1.0 ] >> >> /64 4.0").unwrap(),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Rounded) /6 << /61 1 /62 1 >>").unwrap()],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3309,6 +3543,40 @@ mod tests {
         assert_eq!(stroke(b"/5 1 /6 << /57 false >>"), (LineCap::Butt, LineJoin::Miter, 10.0), "no stroke");
     }
 
+    /// What `f` gives, and how many times it calls [`Val::num`] ([`NUMBERS_READ`]).
+    fn numbers_read<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = NUMBERS_READ.get();
+        let out = f();
+        (out, NUMBERS_READ.get() - before)
+    }
+
+    /// A paint's color comes from the first values of its list, as many as its kind has. A list that
+    /// goes on past them costs no more numbers read than one of the right length, and what follows
+    /// needn't be numbers.
+    #[test]
+    fn a_paints_values_past_its_color_are_not_read() {
+        let color = |kind: &str, values: &str| numbers_read(|| paint(&read(format!("/0 << /0 {kind} /1 [ {values} ] >>").as_bytes()).unwrap()));
+        assert_eq!(color("0", "1 0.25").0, Some(Color::gray(0.75)));
+        assert_eq!(color("1", "1 0.2 0.4 0.6").0, Some(Color::rgb(0.2, 0.4, 0.6)));
+        for (kind, values) in [("0", "1"), ("1", "1 0.2 0.4"), ("2", "1 0 0.5 0.5")] {
+            assert_eq!(color(kind, values).0, None, "a value short: kind {kind}");
+        }
+        assert_eq!(color("1", "1 0.2 /nil 0.6").0, None, "a value that isn't a number");
+        let (other, read_none) = color("3", "");
+        assert_eq!(other, None);
+        assert_eq!(color("3", "1 0.2 0.4 0.6"), (None, read_none), "another kind's values aren't read");
+        let (nil, read_none) = color("/nil", "");
+        assert_eq!(nil, None);
+        assert_eq!(color("/nil", "1 0.2 0.4 0.6"), (None, read_none), "a nil kind's values aren't read");
+        assert_eq!(color("0", "1 0.25 /nil").0, Some(Color::gray(0.75)), "past a gray's values");
+        assert_eq!(color("1", "1 0.2 0.4 0.6 /nil").0, Some(Color::rgb(0.2, 0.4, 0.6)), "past an RGB color's values");
+        let (cmyk, read_right) = color("2", "1 0 0.5 0.5 0");
+        assert_eq!(cmyk, Some(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
+        let (long, read_long) = color("2", &format!("1 0 0.5 0.5 0 {}", vec!["0.7"; 100_000].join(" ")));
+        assert_eq!(long, cmyk);
+        assert!(read_long <= read_right, "{read_long} numbers read of the long list, {read_right} of the right one");
+    }
+
     /// The pattern "Dots", its tile's corner at `at`.
     fn dots_at(at: (f64, f64)) -> Paint {
         Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate(at) }
@@ -3324,6 +3592,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3430,6 +3699,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
@@ -3476,7 +3746,113 @@ mod tests {
         assert!((zero - with - 0.14 * 20.0 * 0.5).abs() < 1e-6, "{with} {zero}");
     }
 
-    /// Past [`MAX_KERN_RUNS`] runs of manual kerning the characters keep the automatic kerning, so a
+    /// Key 11 of a character style is its automatic kerning: 0 none, 1 the font's own, 2 optical,
+    /// from the run, its character style and the styles that is based on, `[Normal Character
+    /// Style]`, then the document's defaults. Any other value, or no key, is the font's own.
+    #[test]
+    fn a_run_keeps_its_automatic_kerning() {
+        let texts = |defaults: &[u8], normal: &[u8]| Texts {
+            stories: vec![],
+            fonts: vec![],
+            defaults: read(defaults).unwrap(),
+            para_defaults: Val::Dict(BTreeMap::new()),
+            char_sheets: vec![
+                read(&[&b"/0 ([Normal Character Style]) /6 << "[..], normal, b" >>"].concat()).unwrap(),
+                read(b"/0 (Base) /6 << /11 0 >>").unwrap(),
+                read(b"/0 (Based) /5 1 /6 << >>").unwrap(),
+            ],
+            char_style_names: vec![],
+            para_sheets: vec![],
+            para_style_names: vec![],
+            frames: vec![],
+            paints: HashMap::new(),
+            kinsoku_sets: vec![],
+            mojikumi_sets: vec![],
+            scripts: Scripts::default(),
+        };
+        // The kerning value and Optical of the style's characters.
+        let kerning = |defaults: &[u8], normal: &[u8], run: &[u8]| {
+            let s = char_style(&texts(defaults, normal).style(Some(&read(run).unwrap())), 1.0, Affine::IDENTITY);
+            (s.kerning, s.optical_kerning)
+        };
+        let (off, metrics, optical) = ((Some(0.0), false), (None, false), (None, true));
+        assert_eq!(kerning(b"/0 0", b"", b"/6 << /11 0 >>"), off, "the run's own");
+        assert_eq!(kerning(b"/0 0", b"", b"/6 << /11 2 >>"), optical, "optical");
+        assert_eq!(kerning(b"/0 0", b"", b"/5 2 /6 << >>"), off, "the style its style is based on");
+        assert_eq!(kerning(b"/11 0", b"", b"/5 2 /6 << /11 1 >>"), metrics, "the run's own 1 wins");
+        assert_eq!(kerning(b"/11 0", b"/11 1", b"/6 << >>"), metrics, "Normal before the document's");
+        assert_eq!(kerning(b"/11 0", b"", b"/6 << >>"), off, "the document's");
+        assert_eq!(kerning(b"/0 0", b"", b"/6 << >>"), metrics, "no key");
+        for bad in [&b"3"[..], b"-1", b"0.5", b"(0)", b"false", b"[ 0 ]", b"NaN"] {
+            let run = [&b"/5 2 /6 << /11 "[..], bad, b" >>"].concat();
+            assert_eq!(kerning(b"/0 0", b"", &run), metrics, "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// Type whose style turns the automatic kerning off is spaced by the characters' own widths, and
+    /// a manual value on some of its characters is theirs alone.
+    #[test]
+    fn a_story_with_the_automatic_kerning_off_is_spaced_by_its_widths() {
+        // GUARDS: key 11 wasn't read, so the font's kerning drew such type tighter than its page.
+        let text = |style: &str, kerns: &str| -> TextObject {
+            let story = format!(
+                "/0 << /0 (AVAV\r) /6 << /0 [ << /0 << /0 << /6 << /1 60.0 {style} >> >> >> /1 5 >> ] >> {kerns} >> /1 << /0 [ << /0 0 >> ] >>"
+            );
+            let texts = Texts {
+                stories: vec![read(story.as_bytes()).unwrap()],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_sheets: vec![],
+                char_style_names: vec![],
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            let node = texts.story(0).unwrap().node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("type") };
+            *t
+        };
+        let db = vectorcraft_text::FontDb::global();
+        // The spaces from each letter's start to the next one's.
+        let gaps =
+            |t: &TextObject| -> Vec<f64> { vectorcraft_text::layout(db, t).glyphs.windows(2).map(|g| g[1].origin.x - g[0].origin.x).collect() };
+        let width = |c: &str| {
+            let style = CharStyle { size: 60.0, ..CharStyle::default() };
+            vectorcraft_text::layout(db, &TextObject::point(Point::ZERO, c, style)).glyphs[0].advance
+        };
+        let (a, v) = (width("A"), width("V"));
+        let near = |got: &[f64], want: [f64; 3]| got.len() == 3 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+        let off = gaps(&text("/11 0", ""));
+        assert!(near(&off, [a, v, a]), "{off:?} for widths {a} {v}");
+        // With the font's kerning the pairs are tighter.
+        let on = gaps(&text("/11 1", ""));
+        assert!(on.len() == 3 && on.iter().zip(&off).all(|(on, off)| on < off), "{on:?} {off:?}");
+        // "A" kerned by 100, the rest without a value: only the first space changes.
+        let one = text("/11 0", "/8 << /0 [ << /0 << /0 100 >> /1 1 >> << /0 << >> /1 4 >> ] >>");
+        let runs: Vec<_> = one.runs.iter().map(|r| (r.text.as_str(), r.style.kerning)).collect();
+        assert_eq!(runs, [("A", Some(100.0)), ("VAV", Some(0.0))]);
+        let one = gaps(&one);
+        assert!(near(&one, [a + 6.0, v, a]), "{one:?} for widths {a} {v}");
+        // A manual value takes the place of the optical kerning too.
+        let optical = text("/11 2", "/8 << /0 [ << /0 << /0 100 >> /1 1 >> ] >>");
+        let runs: Vec<_> = optical.runs.iter().map(|r| (r.text.as_str(), r.style.kerning, r.style.optical_kerning)).collect();
+        assert_eq!(runs, [("A", Some(100.0), true), ("VAV", None, true)]);
+        let first = gaps(&optical).first().copied();
+        assert!(first.is_some_and(|gap| (gap - a - 6.0).abs() < 1e-6), "{first:?} for a width of {a}");
+        // A manual value that can't be read keeps the style's kerning.
+        for bad in ["(x)", "1e9", "NaN"] {
+            let kept = text("/11 0", &format!("/8 << /0 [ << /0 << /0 {bad} >> /1 1 >> << /0 << /0 100 >> /1 1 >> ] >>"));
+            let runs: Vec<_> = kept.runs.iter().map(|r| (r.text.as_str(), r.style.kerning)).collect();
+            assert_eq!(runs, [("A", Some(0.0)), ("V", Some(100.0)), ("AV", Some(0.0))], "{bad}");
+        }
+    }
+
+    /// Past [`MAX_KERN_RUNS`] runs of manual kerning the characters keep their style's kerning, so a
     /// story makes no more text runs of its kerning than that.
     #[test]
     fn manual_kerning_reads_at_most_its_limit_of_runs() {
@@ -3501,6 +3877,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: read(b"/33 1").unwrap(),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![],
@@ -3559,6 +3936,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
@@ -4189,6 +4567,76 @@ mod tests {
         assert!((span - 0.75).abs() < 1e-3, "{span}");
     }
 
+    /// A frame's matrix and its segments are each checked for their length before any of their numbers
+    /// is read: a matrix of more than 6 numbers, and segments that aren't whole or are more than
+    /// [`MAX_SEGMENTS`], leave the frame out and cost no more numbers read than an empty list. Of a
+    /// range only the start and end are read.
+    #[test]
+    fn a_frames_long_lists_are_not_read_through() {
+        let frame = |doc: String| {
+            let texts = Texts {
+                stories: vec![],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_sheets: vec![],
+                char_style_names: vec![],
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![read(doc.as_bytes()).unwrap()],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            numbers_read(|| texts.frame(0))
+        };
+        let nums = |v: &[f64]| v.iter().map(|n| format!("{n}")).collect::<Vec<_>>().join(" ");
+        let long = |n: usize| vec!["0.5"; n].join(" ");
+        let area = |segments: &str, options: &str| frame(format!("/0 << /1 << /0 [ {segments} ] >> /2 << /0 1 {options} >> >>"));
+        let rectangle = nums(&area_segments().concat());
+        // The matrix.
+        let (scaled, _) = area(&rectangle, "/2 [ 2 0 0 2 0 0 ]");
+        let Some(FrameKind::Area(_, _, matrix)) = scaled else { panic!("area type: {scaled:?}") };
+        assert_eq!(matrix, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        let (empty, read_empty) = area(&rectangle, "/2 [ ]");
+        assert_eq!(empty, None);
+        let (short, read_short) = area(&rectangle, "/2 [ 2 0 0 2 0 ]");
+        assert_eq!(short, None);
+        assert_eq!(read_short, read_empty, "numbers read of a short matrix");
+        let (refused, read_long) = area(&rectangle, &format!("/2 [ {} ]", long(100_000)));
+        assert_eq!(refused, None);
+        assert_eq!(read_long, read_empty, "numbers read of a long matrix");
+        // The segments.
+        assert!(area(&rectangle, "").0.is_some());
+        let (none, read_none) = area("", "");
+        assert_eq!(none, None);
+        let (part, read_part) = area("10 20 10 20 210 20 210", "");
+        assert_eq!(part, None);
+        assert_eq!(read_part, read_none, "numbers read of part of a segment");
+        let (at_limit, _) = area(&long(8 * MAX_SEGMENTS), "");
+        let Some(FrameKind::Area(segments, _, _)) = at_limit else { panic!("area type: {at_limit:?}") };
+        assert_eq!(segments.len(), MAX_SEGMENTS);
+        let (refused, read_long) = area(&long(8 * (MAX_SEGMENTS + 1)), "");
+        assert_eq!(refused, None);
+        assert_eq!(read_long, read_none, "numbers read of too many segments");
+        // The range.
+        let open: Vec<[f64; 8]> = circle().into_iter().take(2).collect();
+        let on_path = |range: &str| frame(format!("/0 << /1 << /0 [ {} ] >> /2 << /0 2 /6 [ {range} ] >> >>", nums(&open.concat())));
+        let (ranged, read_two) = on_path("0.5 1.5");
+        let Some(FrameKind::OnPath { start, end, .. }) = ranged else { panic!("on a path: {ranged:?}") };
+        assert_eq!((start, end), (0.5, 1.5));
+        let (ranged, read_long) = on_path(&format!("0.5 1.5 {}", long(100_000)));
+        let Some(FrameKind::OnPath { start, end, .. }) = ranged else { panic!("on a path: {ranged:?}") };
+        assert_eq!((start, end), (0.5, 1.5));
+        assert!(read_long <= read_two, "{read_long} numbers read, {read_two} with a start and an end");
+        // What follows the end needn't be a number; a start that isn't one leaves the range out.
+        for (range, want) in [("0.5 1.5 /nil", (0.5, 1.5)), ("/nil 1.5", (0.0, 2.0))] {
+            let Some(FrameKind::OnPath { start, end, .. }) = on_path(range).0 else { panic!("on a path: {range}") };
+            assert_eq!((start, end), want, "{range}");
+        }
+    }
+
     /// A point-type story of `text` whose lines start at the heights `ys` (the layout's own: where
     /// the paragraph spacing has put them), every paragraph styled `para`.
     fn story(text: &str, ys: &[f64], para: &Para) -> Story {
@@ -4203,11 +4651,14 @@ mod tests {
             runs: vec![(
                 text.chars().count(),
                 Style {
+                    style_name: None,
                     font: None,
                     size,
                     leading: None,
                     tracking: 0.0,
                     baseline_shift: 0.0,
+                    rotation: 0.0,
+                    auto_kerning: AutoKerning::Metrics,
                     h_scale: 1.0,
                     v_scale: 1.0,
                     fill: Some(Color::BLACK),
@@ -4324,6 +4775,104 @@ mod tests {
         let level = round_layout_with(&advances, 80.0, true, 80.0 / 110.0, "/0 << /0 [ 0 20 ] >>", true);
         let spacing = path_spacing(&level, PathEffect::Ribbon3d);
         assert!((spacing - 10.0).abs() < 1e-6, "{spacing}");
+    }
+
+    /// The points a story's layout keeps (its frame's point, the layout's anchor, a line's offset and
+    /// its segment's, and a glyph run's distance from its path) cost no more numbers read when their
+    /// lists go on past the point. The frame's point is left out then. For each of the others, at
+    /// most the first two items are read.
+    #[test]
+    fn layout_points_are_not_read_past_the_point() {
+        let long = |point: &str| format!("{point} {}", vec!["0.5"; 100_000].join(" "));
+        let story = |point: &str, anchor: &str, line: &str, segment: &str| {
+            let layout = format!(
+                "<< /99 /F /0 << /0 [ {anchor} ] >> /6 [ << /99 /L /0 << /0 [ {line} ] >> /6 [ << /99 /S /0 << /0 [ {segment} ] >> >> ] >> ] >>"
+            );
+            let texts = Texts {
+                stories: vec![read(format!("/0 << /0 (type\r) >> /1 << /0 [ << /0 0 >> ] /2 {layout} >>").as_bytes()).unwrap()],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_sheets: vec![],
+                char_style_names: vec![],
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![read(format!("/0 << /0 [ {point} ] /2 << /0 0 >> >>").as_bytes()).unwrap()],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            let (s, count) = numbers_read(|| texts.story(0).unwrap());
+            ((s.anchor, s.lines), count)
+        };
+        // Without a layout anchor, point type's anchor is its frame's point.
+        assert_eq!(story("10 20", "", "5 6", "7 8").0.0, (10.0, 20.0));
+        let (without, read_none) = story("", "", "5 6", "7 8");
+        assert_eq!(without.0, (0.0, 0.0));
+        assert_eq!(story(&long("10 20"), "", "5 6", "7 8"), (without, read_none), "the frame's point");
+        let (plain, read_right) = story("10 20", "30 40", "5 6", "7 8");
+        assert_eq!(plain, ((30.0, 40.0), vec![(12.0, 6.0)]));
+        assert_eq!(story("10 20", "30 40", "5 6", "7").0, plain, "its segment's offset needs one number");
+        for ((got, read_long), what) in [
+            (story("10 20", &long("30 40"), "5 6", "7 8"), "the layout's anchor"),
+            (story("10 20", "30 40", &long("5 6"), "7 8"), "a line's offset"),
+            (story("10 20", "30 40", "5 6", &long("7 8")), "its segment's offset"),
+        ] {
+            assert_eq!(got, plain, "{what}");
+            assert!(read_long <= read_right, "{what}: {read_long} numbers read, {read_right} with points");
+        }
+        for (got, what) in [
+            (story("10 20", "30 40 /nil", "5 6", "7 8").0, "the layout's anchor"),
+            (story("10 20", "30 40", "5 6 /nil", "7 8").0, "a line's offset"),
+            (story("10 20", "30 40", "5 6", "7 /nil").0, "its segment's offset"),
+        ] {
+            assert_eq!(got, plain, "{what}");
+        }
+        // A glyph run's distance from the path, on a circle of radius 100.
+        let advances = [20.0, 30.0, 10.0, 25.0, 20.0];
+        let spacing = |extra: &str| {
+            let layout = round_layout_with(&advances, 100.0, true, 100.0 / 110.0, extra, false);
+            numbers_read(|| path_spacing(&layout, PathEffect::Rainbow))
+        };
+        let (aligned, read_right) = spacing("/0 << /0 [ 3 20 ] >>");
+        assert!((aligned - spacing("").0).abs() > 1e-3, "the distance counts: {aligned}");
+        let (from_long, read_long) = spacing(&format!("/0 << /0 [ {} ] >>", long("3 20")));
+        assert_eq!(from_long, aligned);
+        assert!(read_long <= read_right, "a glyph run's distance: {read_long} numbers read, {read_right} with a point");
+        assert_eq!(spacing("/0 << /0 [ 3 20 /nil ] >>").0, aligned);
+    }
+
+    /// A line with a segment whose offset, or whose segment's offset, can't be read still takes its
+    /// place among the lines, so the next line's characters stay where the file has them.
+    #[test]
+    fn a_line_without_a_readable_offset_keeps_its_place() {
+        // Three lines, the middle one with the offsets `line` and `segment`: each line's text and
+        // where it starts in the layout.
+        let starts = |line: &str, segment: &str| {
+            let node = |line: &str, segment: &str| format!("<< /99 /L /0 << /0 {line} >> /6 [ << /99 /S /0 << /0 {segment} >> >> ] >>");
+            let layout = format!(
+                "<< /99 /F /0 << /0 [ 0 0 ] >> /6 [ {} {} {} ] >>",
+                node("[ 1 10 ]", "[ 0 ]"),
+                node(line, segment),
+                node("[ 3 30 ]", "[ 0 ]")
+            );
+            let texts = Texts {
+                stories: vec![read(format!("/0 << /0 (a\rb\rc\r) >> /1 << /0 [ << /0 0 >> ] /2 {layout} >>").as_bytes()).unwrap()],
+                frames: vec![read(b"/0 << /2 << /0 0 >> >>").unwrap()],
+                ..patterned_texts()
+            };
+            let lines = texts.story(0).unwrap().line_starts((CANVAS_CENTRE, -CANVAS_CENTRE));
+            lines.into_iter().map(|(text, (x, y))| (text, x, -y)).collect::<Vec<_>>()
+        };
+        let expected = |x: f64, y: f64| vec![("a".to_string(), 1.0, 10.0), ("b".to_string(), x, y), ("c".to_string(), 3.0, 30.0)];
+        assert_eq!(starts("[ 2 20 ]", "[ 5 ]"), expected(7.0, 20.0));
+        for unread in ["[ ]", "[ 2 ]", "[ 2 /nil ]", "[ /nil 20 ]", "2"] {
+            assert_eq!(starts(unread, "[ 5 ]"), expected(5.0, 0.0), "the line's offset is {unread}");
+        }
+        for unread in ["[ ]", "[ /nil ]", "5"] {
+            assert_eq!(starts("[ 2 20 ]", unread), expected(2.0, 20.0), "its segment's offset is {unread}");
+        }
     }
 
     /// Skew's feet stay upright, so on a straight path at 30 degrees they are not square to it. The
@@ -4445,6 +4994,18 @@ mod tests {
         // Two glyphs say nothing of how the path turns.
         let two = line_layout(&advances[..2], &[(Point::new(0.0, 0.0), [1.0, 0.0, 0.0, 1.0]), (Point::new(30.0, 5.0), [1.0, 0.0, 0.0, 1.0])], "");
         assert_eq!(path_spacing(&two, PathEffect::StairStep), 0.0);
+    }
+
+    /// Stair Step's spacing comes from the glyphs' origins and ends: their matrices aren't read.
+    #[test]
+    fn stair_step_spacing_skips_glyph_matrices() {
+        let spacing = |matrix: &str| {
+            let layout = format!("/0 << /99 /G /21 << /1 [ 0 10 20 ] /2 [ 0 1 4 ] /4 [ 0 12 24 36 ] {matrix} >> >>");
+            let layout = read(layout.as_bytes()).unwrap();
+            numbers_read(|| path_spacing(&layout, PathEffect::StairStep))
+        };
+        let matrix = format!("/3 [ {} ]", "1 0 0 1 0 0 ".repeat(10_000));
+        assert_eq!(spacing(&matrix), spacing(""));
     }
 
     /// With Ascender (baselines 20 towards the feet), glyphs facing left lie outside the path and
@@ -4693,6 +5254,7 @@ mod tests {
             defaults: Val::Dict(BTreeMap::new()),
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
+            char_style_names: vec![],
             para_sheets: vec![],
             para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
@@ -4754,16 +5316,75 @@ mod tests {
     }
 
     #[test]
-    fn a_scaled_area_frame_scales_its_type_and_a_mirrored_one_isnt_made() {
+    fn a_scaled_area_frame_scales_its_type() {
         // GUARDS: area type's frame matrix was left out: a frame scaled up came in at its unscaled
-        // size, and a mirrored one unmirrored.
+        // size.
         let plain = area_type("").unwrap();
         let double = area_type("/2 [ 2 0 0 2 0 0 ]").unwrap();
         assert_eq!(double.runs[0].style.size, plain.runs[0].style.size * 2.0);
         let ((w, h), (dw, dh)) = (own_frame_size(&plain), own_frame_size(&double));
         assert!((dw - 2.0 * w).abs() < 1e-6 && (dh - 2.0 * h).abs() < 1e-6, "{dw} by {dh}");
-        // Mirrored type isn't made from the text document, as point type isn't.
-        assert!(area_type("/2 [ -1 0 0 1 0 0 ]").is_none());
+    }
+
+    /// Every point of the outlines of the glyphs of `t`, as `carry` takes them from its layout's
+    /// space.
+    fn drawn_points(t: &TextObject, carry: Affine) -> Vec<Point> {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let ends = |e: &PathEl| match *e {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => vec![p],
+            PathEl::QuadTo(a, p) => vec![a, p],
+            PathEl::CurveTo(a, b, p) => vec![a, b, p],
+            PathEl::ClosePath => vec![],
+        };
+        laid.glyphs.iter().flat_map(|g| (carry * g.outline.clone()).elements().iter().flat_map(ends).collect::<Vec<_>>()).collect()
+    }
+
+    /// How far apart, at most, the glyphs' points of `got` are from those of `want` carried by
+    /// `carry` (both made from the same story).
+    fn carried_off(want: &TextObject, got: &TextObject, carry: Affine) -> f64 {
+        let (want, got) = (drawn_points(want, carry * want.xf), drawn_points(got, got.xf));
+        assert!(!want.is_empty() && got.len() == want.len(), "{} points, not {}", got.len(), want.len());
+        let apart: Vec<f64> = got.iter().zip(&want).map(|(g, w)| g.distance(*w)).collect();
+        assert!(apart.iter().all(|d| d.is_finite()), "{apart:?}");
+        apart.into_iter().fold(0.0, f64::max)
+    }
+
+    /// The text object point type "type" with the frame matrix `m` comes in as, or `None`.
+    fn point_type(m: [f64; 6]) -> Option<TextObject> {
+        let mut s = story("type", &[0.0], &Para::default());
+        s.frames = vec![FrameKind::Point(m)];
+        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        match s.node(NodeId(1), 0, (CANVAS_CENTRE, -CANVAS_CENTRE), to_doc)?.kind {
+            NodeKind::Text(t) => Some(*t),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn mirrored_type_draws_as_its_frames_matrix_carries_it() {
+        // GUARDS: a frame matrix that mirrors made no type, which lost point type, area type and type
+        // on a path where the file has no page to draw it.
+        let matrix = |m: [f64; 4]| format!("/2 [ {} {} {} {} 0 0 ]", m[0], m[1], m[2], m[3]);
+        // Mirrored across, down and about a slanted line, and mirrored with a stretch.
+        for m in [[-1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, -1.0], [0.6, 0.8, 0.8, -0.6], [-2.0, 0.0, 0.0, 1.0]] {
+            let [a, b, c, d] = m;
+            let carry = Affine::new([a, b, c, d, 0.0, 0.0]);
+            let on_path = |options: &str| (arched_type(options), arched_type(&format!("{} {options}", matrix(m))));
+            let kinds = [
+                ("point type", (point_type(NO_MATRIX), point_type([a, b, c, d, 0.0, 0.0]))),
+                ("area type", (area_type(""), area_type(&matrix(m)))),
+                // Spaced round its curve, flipped, and upright on its path's steps.
+                ("on a path", on_path("/11 << /0 false /4 30 >>")),
+                ("flipped on a path", on_path("/11 << /0 true /4 30 >>")),
+                ("stair step", on_path("/11 << /1 3 >>")),
+            ];
+            for (kind, (plain, mirrored)) in kinds {
+                let (plain, mirrored) = (plain.unwrap(), mirrored.unwrap_or_else(|| panic!("{kind} {m:?}: no type")));
+                assert!(mirrored.xf.determinant() < 0.0, "{kind} {m:?}: {:?}", mirrored.xf);
+                let off = carried_off(&plain, &mirrored, carry);
+                assert!(off < 0.05, "{kind} {m:?}: {off} points off");
+            }
+        }
     }
 
     #[test]
@@ -4828,16 +5449,41 @@ mod tests {
     }
 
     #[test]
+    fn turned_type_on_a_path_lays_out_against_its_turned_frame() {
+        // GUARDS: type on a path turned evenly took no transform whatever its effect, so Skew, 3D
+        // Ribbon, Stair Step and Gravity kept the page's upright (or the box of the turned path)
+        // where the file keeps the turned frame's.
+        let turns = [[0.0, 2.0, -2.0, 0.0], [1.2, 1.6, -1.6, 1.2]];
+        let effects = [
+            ("skew", "/11 << /1 1 >>", PathEffect::Skew),
+            ("3D ribbon", "/11 << /1 2 >>", PathEffect::Ribbon3d),
+            ("stair step", "/11 << /1 3 >>", PathEffect::StairStep),
+            ("gravity", "/11 << /1 4 >>", PathEffect::Gravity),
+        ];
+        for (effect, options, kept) in effects {
+            let plain = arched_type(options).unwrap();
+            for [a, b, c, d] in turns {
+                let turned = arched_type(&format!("/2 [ {a} {b} {c} {d} 0 0 ] {options}")).unwrap();
+                assert_eq!(turned.path_effect, kept, "{effect}");
+                let off = carried_off(&plain, &turned, Affine::new([a, b, c, d, 0.0, 0.0]));
+                assert!(off < 0.05, "{effect} {:?}: {off} points off", [a, b, c, d]);
+            }
+        }
+    }
+
+    #[test]
     fn nearly_even_type_on_a_path_takes_no_transform() {
         // GUARDS: a horizontal scale of 0.99999 made no type on a path.
         for even in ["/2 [ 0.99999 0 0 1 0 0 ]", "/2 [ 2 0 0 2 0 0 ]", "/2 [ 0 2 -2 0 0 0 ]"] {
             assert_eq!(arched_type(even).unwrap().xf, Affine::IDENTITY, "{even}");
         }
         assert_ne!(arched_type("/2 [ 1.01 0 0 1 0 0 ]").unwrap().xf, Affine::IDENTITY, "a stretch that shows is kept");
-        // Mirrored type makes none, nor does a matrix that flattens it, one whose stretch is past
-        // what a number holds, or one too close to flat to be turned back.
+        // Mirrored, it takes the mirror.
+        assert_eq!(arched_type("/2 [ 0 1 1 0 0 0 ]").unwrap().xf, Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]));
+        // A matrix that flattens the type makes none, nor does one whose stretch is past what a
+        // number holds, or one too close to flat to be turned back.
         let close_to_flat = "/2 [ 97.6 27.4 458.71999999999997 128.78 0 0 ]";
-        for none in ["/2 [ -1 0 0 1 0 0 ]", "/2 [ 1 2 1 2 0 0 ]", "/2 [ 1e160 0 0 1e-160 0 0 ]", close_to_flat] {
+        for none in ["/2 [ 1 2 1 2 0 0 ]", "/2 [ 1e160 0 0 1e-160 0 0 ]", close_to_flat] {
             assert!(arched_type(none).is_none(), "{none}");
         }
     }

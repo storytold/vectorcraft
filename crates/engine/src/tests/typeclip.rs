@@ -389,6 +389,53 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[test]
+fn outlining_clipping_type_keeps_the_look_of_seeded_opacity_masks() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, OpacityMask};
+
+    let _fonts = adding_fonts();
+    for perspective in [false, true] {
+        let (mut s, clip) = type_clip(painted, true, None, perspective);
+        let label = if perspective { "projected mask" } else { "flat mask" };
+        let text = the_type(&s.doc().unwrap().doc);
+        s.edit("Seeded opacity mask", |d, _| {
+            let effect = || Effect { id: "distort.transform".into(), params: json!({"moveH": 95.0, "random": true}), visible: true };
+            let mut mask = |r: Rect| {
+                let path = craft_geom::shapes::rectangle(r);
+                let appearance = Appearance::basic(Paint::solid(Color::from_hex("#ffffff").unwrap()), Paint::None, 0.0);
+                let mut shape = Node::path(d.alloc_id(), path, appearance);
+                shape.appearance.effects.push(effect());
+                OpacityMask::new(shape, true)
+            };
+            let mut main = mask(Rect::new(395.0, 230.0, 515.0, 520.0));
+            // The available Transform still bakes when another row cannot paint.
+            let mut hidden = FillLayer::new(Paint::solid(Color::BLACK));
+            hidden.visible = false;
+            hidden.effects.push(Effect { id: "plugin.test.engine.expandabsent".into(), params: json!({}), visible: true });
+            Arc::make_mut(&mut main.art).appearance.items.push(AppearanceItem::Fill(hidden));
+            let mut disabled = mask(Rect::new(400.0, 230.0, 720.0, 520.0));
+            disabled.disabled = true;
+            Arc::make_mut(&mut main.art).extras_mut().mask = Some(Box::new(disabled));
+            d.node_mut(text).unwrap().extras_mut().mask = Some(Box::new(main));
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s.doc().unwrap().doc);
+        create_outlines(&mut s, clip, label);
+        let doc = &s.doc().unwrap().doc;
+        same_look(label, &before, &picture(doc)).unwrap();
+        let mut kept = false;
+        vectorcraft_doc::swatches::walk_with_masks(doc.node(clip).unwrap(), &mut |node| {
+            if let Some(mask) = &node.extras().mask
+                && mask.disabled
+            {
+                kept |= mask.art.appearance.effects.iter().any(|effect| effect.id == "distort.transform");
+            }
+        });
+        assert!(kept, "{label}: the disabled nested mask stays editable");
+    }
+}
+
 /// Painted clipping type on a plane with a random Transform and a missing effect is refused, and
 /// the document, selection and history stay as they were.
 #[test]
@@ -571,6 +618,122 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
     }
 }
 
+/// Grouping the separated paint must keep it outside the clipping holder's geometry-effect bounds.
+#[test]
+fn grouping_separated_clipping_paint_keeps_the_reference_bounds() {
+    let _fonts = adding_fonts();
+    for layer in [false, true] {
+        let (mut s, mask) = type_clip(painted, false, None, false);
+        let holder = if layer {
+            s.edit("Clipping layer", |d, _| {
+                as_clipping_layer(d, mask);
+                Ok(d.layers[0].id)
+            })
+            .unwrap()
+        } else {
+            mask
+        };
+        let text = the_type(&s.doc().unwrap().doc);
+        s.execute(
+            "effect.apply",
+            &json!({"ids": [holder.0], "effect": "distort.transform", "params": {"moveV": 15.0, "scaleV": 120.0}, "item": null}),
+        )
+        .unwrap();
+        create_outlines(&mut s, text, "outlined clipping paint");
+        let doc = &s.doc().unwrap().doc;
+        let bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        let clip = bounds.clip;
+        let paint = bounds.paint.clone();
+        assert!(!paint.is_empty());
+        // Group one paint object in place, avoiding any change in paint order.
+        let original = paint[0];
+        let before = picture(doc);
+        s.execute("select.set", &json!({"ids": [original.0]})).unwrap();
+        let result = s.execute("object.group", &json!({})).unwrap();
+        let grouped = NodeId(result["id"].as_u64().unwrap());
+        let doc = &s.doc().unwrap().doc;
+        let new_bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        assert_eq!(new_bounds.clip, clip);
+        assert!(new_bounds.excludes_node(doc.node(grouped).unwrap()));
+        assert!(new_bounds.excludes(original));
+        same_look("grouped separated clipping paint", &before, &picture(doc)).unwrap();
+        let holder_node = doc.node(holder).unwrap();
+        let group_index = holder_node.children().unwrap().iter().position(|child| child.id == grouped).unwrap();
+        let copy = Document::clone(doc).reid(holder_node);
+        let copy_group = &copy.children().unwrap()[group_index];
+        let copied_paint = copy_group.children().unwrap()[0].id;
+        let copied_bounds = copy.clip_paint_bounds().unwrap();
+        assert_ne!(copied_paint, original);
+        assert!(copied_bounds.excludes(copied_paint));
+        assert!(copied_bounds.excludes_node(copy_group));
+        assert!(!copied_bounds.excludes(original));
+        // Ungrouping before any ordinary artwork enters the group preserves its look as well.
+        s.execute("object.ungroup", &json!({})).unwrap();
+        same_look("ungrouped paint-only group", &before, &picture(&s.doc().unwrap().doc)).unwrap();
+        s.execute("select.set", &json!({"ids": [original.0]})).unwrap();
+        let grouped = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let ordinary = NodeId(s.execute("shape.rectangle", &json!({"x": 580, "y": 480, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Add ordinary art to the group", |d, _| {
+            let ordinary = d.remove(ordinary)?;
+            d.insert(Some(grouped), usize::MAX, (*ordinary).clone())?;
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let new_bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        assert!(!new_bounds.excludes_node(doc.node(grouped).unwrap()), "ordinary art must count");
+        s.execute("select.set", &json!({"ids": [grouped.0]})).unwrap();
+        s.execute("object.ungroup", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let restored = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        assert!(restored.excludes(original));
+        assert!(!restored.excludes(grouped));
+        assert!(!restored.excludes(ordinary), "ungrouped ordinary art must count");
+    }
+}
+
+/// Offset Path of a clip group whose clipping type paints: the offsets of the separated paint stay
+/// outside the bounds the group's effect measures, as that paint does, also when the paint is in a
+/// see-through group, which takes the offsets inside it, and when only the paint is selected.
+#[test]
+fn offsets_of_separated_clipping_paint_keep_the_reference_bounds() {
+    let _fonts = adding_fonts();
+    for (grouped, direct) in [(false, false), (false, true), (true, false), (true, true)] {
+        let name = format!("grouped {grouped}, selected directly {direct}");
+        let (mut s, holder) = type_clip(painted, false, None, false);
+        let text = the_type(&s.doc().unwrap().doc);
+        let params = json!({"moveV": 15.0, "scaleV": 120.0});
+        s.execute("effect.apply", &json!({"ids": [holder.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+        create_outlines(&mut s, text, "outlined clipping paint");
+        let mut paint = s.doc().unwrap().doc.node(holder).unwrap().clip_paint_bounds().unwrap().paint[0];
+        if grouped {
+            s.execute("select.set", &json!({"ids": [paint.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.edit("See-through paint", |d, _| {
+                d.node_mut(group).unwrap().opacity = 0.5;
+                Ok(())
+            })
+            .unwrap();
+            paint = group;
+        }
+        let selected = if direct { paint } else { holder };
+        s.execute("select.set", &json!({"ids": [selected.0]})).unwrap();
+        s.execute("object.path.offsetPath", &json!({"offset": 2})).unwrap();
+        let st = s.doc().unwrap();
+        let node = st.doc.node(holder).unwrap();
+        let bounds = node.clip_paint_bounds().unwrap();
+        // Everything beside the clip group is separated paint or an offset of it.
+        let beside: Vec<_> = node.children().unwrap().iter().filter(|c| c.id != bounds.clip).collect();
+        let mut new = 0;
+        for c in &beside {
+            c.walk(&mut |n| new += usize::from(st.selection.objects.contains(&n.id)));
+        }
+        assert!(new > 0, "{name}: the separated paint has offsets");
+        let measured: Vec<_> = beside.iter().filter(|c| !bounds.excludes_node(c)).map(|c| c.id).collect();
+        assert_eq!(measured, [], "{name}");
+    }
+}
+
 /// Roughen on a union mask keeps using the contour order of each text run after outlining.
 #[test]
 fn creating_outlines_of_type_in_a_roughened_union_mask_keeps_its_region() {
@@ -710,7 +873,10 @@ fn creating_outlines_of_type_in_a_repeat_that_clips_selects_its_region() {
     let st = s.doc().unwrap();
     let region = st.doc.node(mask).unwrap().children().unwrap()[0].id;
     assert_eq!(r["ids"], json!([region.0]));
-    assert_eq!(st.selection.objects.iter().copied().collect::<std::collections::HashSet<_>>(), [region, art].into());
+    let (mut selected, mut want) = (st.selection.objects.clone(), [region, art]);
+    selected.sort();
+    want.sort();
+    assert_eq!(selected, want);
 }
 
 /// Painted frame of a thread that clips: its outlines leave the thread, and the other frame keeps
@@ -780,7 +946,10 @@ fn creating_outlines_of_clipping_type_keeps_a_path_per_letter_and_selects_the_pi
     let before = Document::clone(&s.doc().unwrap().doc);
     let ids = create_outlines(&mut s, the_type(&before), "painted");
     let st = s.doc().unwrap();
-    assert_eq!(st.selection.objects.iter().copied().collect::<std::collections::HashSet<_>>(), ids.iter().copied().collect());
+    let (mut selected, mut want) = (st.selection.objects.clone(), ids.clone());
+    selected.sort();
+    want.sort();
+    assert_eq!(selected, want);
     let clips: Vec<_> = ids.iter().filter_map(|id| st.doc.node(*id)).filter(|n| n.is_clipping_path()).collect();
     let [clip] = clips.as_slice() else { panic!("one clipping path: {clips:?}") };
     let letters = clip.children().expect("a group of letters");

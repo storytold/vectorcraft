@@ -7,8 +7,11 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, IconId, Selection};
 use craft::color_ui::palette::{SwatchColor, SwatchEntry, SwatchGroup, SwatchKind, SwatchPaint};
@@ -32,10 +35,13 @@ use egui::{Color32, Painter, Rect, Response, Shape, Stroke, StrokeKind, Ui, pos2
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, GradientKind, Paint, Swatch};
-use vectorcraft_doc::{ColorMode, Document};
+use vectorcraft_doc::pattern::PatternDef;
+use vectorcraft_doc::{ColorMode, Document, Node, inks};
+use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 
 use super::color::printable_paint;
 use super::library_panel::{self, LibraryKind};
+use super::memo::Memo;
 use super::{active_paint, apply_click, color_json, proxy_cmd};
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
@@ -400,10 +406,16 @@ fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<St
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
 /// `index` holds the names of `d`.
 pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+    let (paint, global, spot) = shown_paint(d, index, s);
+    (paint.into_owned(), global, spot)
+}
+
+/// Borrow the stored paint unless the displayed spot color needs conversion.
+fn shown_paint<'a>(d: &Document, index: &SwatchIndex, s: &'a Swatch) -> (Cow<'a, Paint>, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
-        Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
-        _ => s.paint.clone(),
+        Paint::Solid { color, swatch: None, .. } if spot => Cow::Owned(Paint::solid(d.linked_color(color, true))),
+        _ => Cow::Borrowed(&s.paint),
     };
     (paint, global, spot)
 }
@@ -418,8 +430,8 @@ fn swatch_color(c: &Color) -> SwatchColor {
 }
 
 fn entry(d: &Document, index: &SwatchIndex, s: &Swatch) -> SwatchEntry {
-    let (paint, global, spot) = shown(d, index, s);
-    let held = match &paint {
+    let (paint, global, spot) = shown_paint(d, index, s);
+    let held = match paint.as_ref() {
         Paint::Solid { color, .. } => match s.tint_of() {
             Some((base, tint)) => SwatchPaint::Tint { base: base.to_string(), tint, color: swatch_color(color) },
             None => SwatchPaint::Color(swatch_color(color)),
@@ -452,19 +464,21 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     let q = query.trim().to_lowercase();
-    let found = |n: &str| q.is_empty() || n.to_lowercase().contains(&q);
+    let localized = crate::i18n::current() != crate::i18n::Lang::EN;
+    let found =
+        |n: &str, group: bool| q.is_empty() || n.to_lowercase().contains(&q) || (localized && localized_name(n, group).to_lowercase().contains(&q));
     let mut top = vec![];
     let (specials, rest): (Vec<_>, Vec<_>) = d.swatches.iter().partition(|s| s.paint.is_none());
-    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
-    if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION) {
+    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name, false)).map(|s| entry(d, index, s)));
+    if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION, false) {
         top.push(registration_entry());
     }
-    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
+    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name, false)).map(|s| entry(d, index, s)));
     // PLAN: assumed the panel shows the first group, named "", without a folder header (the ungrouped swatches).
     let mut out = vec![SwatchGroup { name: String::new(), entries: top }];
     for g in &d.swatch_groups {
-        let all = found(&g.name);
-        let items: Vec<_> = g.swatches.iter().filter(|s| kind.accepts(&s.paint, true) && (all || found(&s.name))).collect();
+        let all = found(&g.name, true);
+        let items: Vec<_> = g.swatches.iter().filter(|s| kind.accepts(&s.paint, true) && (all || found(&s.name, false))).collect();
         // Empty groups show only among all swatches or groups, and when the find field names them.
         if items.is_empty() && !(all && matches!(kind, Kind::Groups | Kind::All)) {
             continue;
@@ -472,6 +486,36 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
         out.push(SwatchGroup { name: g.name.clone(), entries: items.into_iter().map(|s| entry(d, index, s)).collect() });
     }
     out
+}
+
+/// Translate a name from the shipped default palette's catalog, as the Swatches panel did before the shared browser.
+/// Groups and swatches store names without a separate built-in identity, so names of the same kind that match the
+/// shipped names receive the same label. The two built-in group names are only translated for groups.
+fn localized_name(name: &str, group: bool) -> &str {
+    if group == matches!(name, "Grays" | "Brights") { crate::i18n::t_name("swatch", name) } else { name }
+}
+
+/// The translated presentation names of the built-in swatches and groups. All stored keys remain the document's names.
+fn localized_labels(groups: &[SwatchGroup]) -> BTreeMap<SwatchKey, String> {
+    if crate::i18n::current() == crate::i18n::Lang::EN {
+        return BTreeMap::new();
+    }
+    let translated = |name: &str, group| {
+        let label = localized_name(name, group);
+        (label != name).then(|| label.to_owned())
+    };
+    let mut labels = BTreeMap::new();
+    for group in groups {
+        if let Some(label) = translated(&group.name, true) {
+            labels.insert(SwatchKey::Group(group.name.clone()), label);
+        }
+        for entry in &group.entries {
+            if let Some(label) = translated(&entry.name, false) {
+                labels.insert(SwatchKey::Swatch(entry.name.clone()), label);
+            }
+        }
+    }
+    labels
 }
 
 /// The swatch the active paint comes from ([`swatch_of`]); nothing for selected images.
@@ -582,9 +626,11 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     }
     let active = active_swatch(app);
     let active = model.kept(app, active);
-    let focus = model.focus(app, active.as_deref());
+    // A measuring run scrolls nothing and leaves the change to the run that shows the swatches.
+    let focus = if super::measuring(ui) { None } else { model.focus(app, active.as_deref()) };
     let query = if model.show_find { model.state.browser.filter.clone() } else { String::new() };
     let data = groups(app, &index, model.kind, &query);
+    let labels = localized_labels(&data);
     // Without a selection the swatch of the active paint is highlighted.
     let picked = model.names();
     let base = if picked.is_empty() { active.into_iter().collect() } else { picked };
@@ -624,6 +670,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
             let start = start.clone();
             let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
             let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
+                .labels(&labels)
                 .thumb_range(View::thumb_range())
                 .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&start, &drag.grabbed, dragged_rows(drag))))
                 .thumb(thumbs, thumb)
@@ -637,6 +684,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                 .host_version(host)
                 .select(SelectMode::Multi)
                 .select_groups(true)
+                .report_invalid_renames(true)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .columns(columns)
@@ -659,7 +707,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                                 if folder.take_focus {
                                     took_focus = focus::request(ui.ctx(), FocusTarget::Id(button.response.id));
                                 }
-                                Text::new(folder.name.clone()).show(ui);
+                                Text::new(localized_name(&folder.name, true).to_owned()).show(ui);
                             });
                         }
                         if show_recent {
@@ -713,6 +761,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         {
             apply(app, &entry.name, alt);
         }
+        rename_edits(app, &out.edits);
         for event in out.events {
             match event {
                 PresetEvent::Select { key: SwatchKey::Group(name), .. } | PresetEvent::Activate { key: SwatchKey::Group(name), .. } if folders => {
@@ -791,6 +840,37 @@ fn deleted_rows(edits: &[SwatchEdit]) -> Vec<String> {
         .collect()
 }
 
+/// Commit accepted inline renames through the engine. The panel has already selected the proposed name.
+fn rename_edits(app: &mut VectorcraftApp, edits: &[SwatchEdit]) {
+    for edit in edits {
+        match edit {
+            SwatchEdit::Rename { swatch, name, .. } => rename_swatch_in_place(app, swatch, name, name),
+            SwatchEdit::RenameGroup { group, name, .. } => {
+                app.run("swatch.renameGroup", json!({"group": group, "name": name})).ok();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep the selection on the swatch under the name the engine actually gave it.
+fn rename_swatch_in_place(app: &mut VectorcraftApp, swatch: &str, proposed: &str, selected: &str) {
+    let proposed = proposed.trim();
+    if proposed.is_empty() || proposed == swatch {
+        return;
+    }
+    let reply = app.run("swatch.edit", json!({"name": swatch, "newName": proposed}));
+    let kept = reply.as_ref().ok().and_then(|r| r["name"].as_str()).unwrap_or(swatch);
+    let selection = &mut app.ui.swatches_panel.state.selection;
+    for key in selection.items.iter_mut().chain(selection.lead.iter_mut()).chain(selection.anchor.iter_mut()) {
+        if let SwatchKey::Swatch(name) = key
+            && name == selected
+        {
+            *name = kept.to_string();
+        }
+    }
+}
+
 /// The rows `drag` moves: the dragged rows of the grabbed row's kind (colour groups or swatches), in panel order.
 fn dragged_rows(drag: &ListDrag<SwatchKey>) -> Vec<String> {
     let groups = matches!(drag.grabbed, SwatchKey::Group(_));
@@ -815,6 +895,13 @@ fn shown_keys<'a>(groups: impl IntoIterator<Item = &'a SwatchGroup>) -> Vec<Swat
 fn on_event(app: &mut VectorcraftApp, shown: &[SwatchKey], event: PresetEvent<SwatchKey>) {
     match event {
         PresetEvent::Activate { key, .. } => activate(app, &key),
+        // The browser keeps the original selection for duplicate names. The engine may give a swatch a unique name.
+        PresetEvent::Rename { key: SwatchKey::Swatch(swatch), text, .. } => {
+            rename_swatch_in_place(app, &swatch, &text, &swatch);
+        }
+        PresetEvent::Rename { key: SwatchKey::Group(group), text, .. } => {
+            app.run("swatch.renameGroup", json!({"group": group, "name": text})).ok();
+        }
         PresetEvent::Menu { target, command, .. } => menu_command(app, &target, &command),
         PresetEvent::Dropped { at, payload, mods, .. } => {
             if let Some(drag) = payload.get::<PanelDrag>() {
@@ -919,9 +1006,9 @@ fn thumb(t: &Thumbs, cx: &ContentPainterCx<'_>, rect: Rect, info: ThumbInfo<'_, 
     paint_swatch(cx, rect, &paint, cmyk, selected, (global, spot), Some(&t.doc));
 }
 
-/// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient,
-/// a pattern (its rendered tile from `pattern`'s document), None's slash or Registration's mark inside, and the corner
-/// of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
+/// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient
+/// (two spot inks of `doc` side by side printed over each other), a pattern (its rendered tile from `doc`), None's
+/// slash or Registration's mark inside, and the corner of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
 /// mode: the tile then shows out-of-gamut colors, those of Lab spot inks too, as [`printable_paint`] gives them, since
 /// the canvas draws the art painted with them in CMYK.
 /// `kind` is (global, spot).
@@ -932,9 +1019,10 @@ pub(super) fn paint_swatch(
     cmyk: bool,
     selected: bool,
     kind: (bool, bool),
-    pattern: Option<&Document>,
+    doc: Option<&Arc<Document>>,
 ) {
-    let printable = printable_paint(cmyk, paint);
+    let shown = doc.map_or(Cow::Borrowed(paint), |doc| inks::shown_paint(doc, paint));
+    let printable = printable_paint(cmyk, &shown);
     let face = printable.color().filter(|_| !paint.is_registration()).map_or(Srgba::rgb(1.0, 1.0, 1.0), |c| super::srgba(&c));
     SwatchFace::new(face).selected(selected).paint(cx, rect);
     let inner = rect.shrink(cx.stroke_width(StrokeWidth::Medium));
@@ -942,7 +1030,7 @@ pub(super) fn paint_swatch(
         _ if paint.is_registration() => registration_mark(cx, inner),
         Paint::Solid { .. } => {}
         Paint::None => none_slash(cx, inner),
-        Paint::Pattern { .. } if pattern.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
+        Paint::Pattern { .. } if doc.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
         _ => crate::paint_preview::paint_rect(cx, inner, &printable),
     }
     if kind.0 || kind.1 {
@@ -952,17 +1040,17 @@ pub(super) fn paint_swatch(
 
 /// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`]); `false` when the pattern
 /// renders nothing.
-fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
-    use std::collections::HashMap;
+fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
+    type Images = HashMap<PatternKey, (Option<egui::TextureHandle>, Rc<PatternUses>)>;
     thread_local! {
-        static CACHE: crate::graphics::TexCache<HashMap<PatternKey, Option<egui::TextureHandle>>> = crate::graphics::TexCache::default();
+        static CACHE: crate::graphics::TexCache<Images> = crate::graphics::TexCache::default();
     }
     let Paint::Pattern { pattern, .. } = paint else { return false };
     let ctx = cx.painter.ctx();
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
     let cms = vectorcraft_color::cms::active();
-    let Some(key) = pattern_key(doc, &cms, pattern, px) else { return false };
-    let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
+    let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
+    let tex = CACHE.with(|c| c.borrow().get(&key).map(|(tex, _)| tex.clone())).unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
         let tex = pattern_image(doc, pattern, px)
@@ -972,7 +1060,7 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
             if c.len() > 256 {
                 c.clear();
             }
-            c.insert(key, tex.clone());
+            c.insert(key, (tex.clone(), uses));
         });
         tex
     });
@@ -988,17 +1076,46 @@ thread_local! {
     static PATTERN_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What a pattern swatch's cached image depends on: the pattern's name, art, tiling, the document's color mode, the
-/// active color settings, profile generation and the size in pixels.
-type PatternKey = (String, Vec<usize>, String, bool, u64, u64, u32);
+/// What a pattern swatch's cached image depends on: the pattern's name, art, the resources the art uses, tiling, the
+/// document's color mode, the active color settings, profile generation and the size in pixels.
+type PatternKey = (String, Vec<usize>, u64, String, bool, u64, u64, u32);
 
-/// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`; `None`
-/// when `doc` has no such pattern.
-fn pattern_key(doc: &Document, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<PatternKey> {
+/// The resources a pattern's art uses. It keeps the addresses a [`PatternKey`] counts from being reused: those of the art
+/// and of what the art uses.
+struct PatternUses {
+    _art: Vec<Weak<Node>>,
+    deps: ArtResources,
+}
+
+/// The resources the art of pattern `def` of `doc` uses, worked out once while that version of the document is shown.
+fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
+    type ByName = RefCell<HashMap<String, Rc<PatternUses>>>;
+    thread_local! {
+        static MEMO: RefCell<Memo<Document, ByName>> = RefCell::new(Memo::default());
+    }
+    // The memo's weak reference moves an edited document to another address, so the address alone names the version.
+    let by_name = MEMO.with(|m| m.borrow_mut().get(doc, 0, ByName::default));
+    let mut by_name = by_name.borrow_mut();
+    if let Some(uses) = by_name.get(&def.name) {
+        return Rc::clone(uses);
+    }
+    let deps = art_resources(doc, def.art.iter().map(|a| &**a));
+    let uses = Rc::new(PatternUses { _art: def.art.iter().map(Arc::downgrade).collect(), deps });
+    by_name.insert(def.name.clone(), Rc::clone(&uses));
+    uses
+}
+
+/// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`, and what
+/// keeps the key's addresses; `None` when `doc` has no such pattern.
+fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<(PatternKey, Rc<PatternUses>)> {
     let def = doc.pattern(name)?;
-    Some((
+    let uses = pattern_uses(doc, def);
+    let key = (
         name.to_owned(),
         def.art.iter().map(|a| Arc::as_ptr(a) as usize).collect(),
+        // The swatches the art links to (a gradient between two spot inks shows them printed over each other), and the
+        // patterns, symbols, brushes and images it shows, can change while the art stays as it is.
+        uses.deps.key,
         format!("{:?}{:?}{:?}", def.tile, def.tile_type, def.overlap),
         // A CMYK document draws its swatches through ink planes, and a Gray color keeps its value when the mode
         // changes, so the same art draws a different swatch in each mode.
@@ -1008,7 +1125,8 @@ fn pattern_key(doc: &Document, cms: &vectorcraft_color::cms::Cms, name: &str, px
         // Stroke trimming changes how the tile's strokes draw.
         vectorcraft_render::effects::stroke::trim_generation(),
         px,
-    ))
+    );
+    Some((key, uses))
 }
 
 /// The swatch image of pattern `name` in `doc`, `px` pixels square; `None` when `doc` has no such pattern.

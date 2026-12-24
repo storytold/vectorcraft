@@ -47,6 +47,7 @@ mod doc;
 pub(crate) mod document;
 pub(crate) mod docx;
 mod rtf;
+mod symbols;
 pub(super) mod text;
 
 #[cfg(test)]
@@ -302,7 +303,7 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
     let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
     let frame = text_frame(d.artboards.first().map(|a| a.rect));
     let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
-    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let node = placed(node, Affine::translate(frame.origin().to_vec2()));
     let layer = d.layers.first().map(|l| l.id);
     d.insert(layer, usize::MAX, node)?;
     d.title = fileio::file_name(name);
@@ -336,7 +337,7 @@ fn load_into(
         if comp_given {
             return Err(bad(cmd, LAYER_COMP_ONLY));
         }
-        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+        return plugin_art(name, &src, &plugin, p, cmd);
     }
     if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
@@ -348,7 +349,7 @@ fn load_into(
     if !fileio::importer::built_in(format, &src.bytes)
         && let Some(plugin) = fileio::importer::for_place(src.name)
     {
-        return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
+        return plugin_art(name, &src, &plugin, p, cmd);
     }
     let Some(format) = format else {
         return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
@@ -531,7 +532,8 @@ fn load_into(
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
-    let symbols = doc.symbol_boxes();
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
     let (nodes, clip) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") || fileio::reads_as_dwg(format.id) {
         // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
         // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
@@ -549,7 +551,7 @@ fn load_into(
     let natural = clip.or_else(|| {
         if matches!(format.id, "svg" | "svgz") {
             return nodes.iter().fold(None, |bounds, node| {
-                let measured = svg_measurement_art(node, false).and_then(|art| vectorcraft_render::encode::drawn_bounds(&symbols, &art));
+                let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(&symbols, Arc::new(art.into_owned())));
                 craft_geom::union_opt(bounds, measured)
             });
         }
@@ -604,13 +606,18 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 
 /// The file `src` (named `name`) holding `bytes`, read by importer plug-in `plugin` with `p`'s
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
-/// box is the bounds of what they draw. It is embedded: an importer reads the file once, so there is
-/// nothing to link to.
-fn plugin_art(name: String, src: &str, bytes: &[u8], plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
-    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, bytes, plugin, p, cmd)?;
+/// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
+fn plugin_art(
+    name: String,
+    src: &fileio::importer::PlaceSource<'_, '_>,
+    plugin: &vectorcraft_plugins::Plugin,
+    p: &Value,
+    cmd: &str,
+) -> Result<Loaded> {
+    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes = art_of(layer_art(&layers));
-    let natural = shown_bounds(&doc.symbol_boxes(), &nodes)
+    let natural = shown_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip: None }, natural, warnings, link: None, board: None })
@@ -742,7 +749,8 @@ pub(crate) fn pdf_art(
         doc = filled;
     }
     let layers = std::mem::take(&mut doc.layers);
-    let symbols = doc.symbol_boxes();
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
@@ -776,22 +784,35 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     doc.artboards = vec![board];
     let layer = doc.add_layer(None);
     doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
-    Some(doc)
+    // The frame is measured without these sublayers.
+    Some(match doc.without_template_sublayers() {
+        Cow::Owned(drawn) => drawn,
+        Cow::Borrowed(_) => doc,
+    })
 }
 
 /// The bounds of what `nodes` draw, as an export measures art
 /// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
-/// left out, symbol instances measured by their art in `symbols`.
+/// left out, symbol instances measured by their art in `symbols`, the boxes of a document without
+/// template sublayers ([`Document::without_template_sublayers`]).
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, exported_bounds(symbols, Arc::new(n.clone()))))
+}
+
+/// The drawn bounds of `n` without the template sublayers that an appearance in it would read.
+fn exported_bounds(symbols: &SymbolBoxes, n: Arc<Node>) -> Option<Rect> {
+    let mut drawn = [n];
+    Document::empty_template_sublayers(&mut drawn);
+    let [n] = drawn;
+    vectorcraft_render::encode::drawn_bounds(symbols, &n)
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds
-/// ([`vectorcraft_render::encode::drawn_bounds`]) lie on it, or, for an object that draws nothing,
-/// each object whose visual bounds lie on it.
+/// ([`exported_bounds`]) lie on it, or, for an object that draws nothing, each object whose visual
+/// bounds lie on it.
 fn on_artboard(symbols: &SymbolBoxes, layers: &[Arc<Node>], board: Rect) -> Vec<Node> {
     let on_board = |c: &&Arc<Node>| {
-        let b = vectorcraft_render::encode::drawn_bounds(symbols, c).or_else(|| c.visual_bounds_with(symbols));
+        let b = exported_bounds(symbols, Arc::clone(c)).or_else(|| c.visual_bounds_with(symbols));
         b.is_some_and(|b| b.intersect(board).area() > 0.0 || board.contains(b.origin()))
     };
     art_of(layer_art(layers).filter(on_board))
@@ -885,10 +906,16 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     Ok(node)
 }
 
-/// `node` moved and scaled by `m` as a whole: strokes, effects and pattern tiles go along.
-pub(crate) fn transformed(mut node: Node, m: Affine) -> Node {
-    node.transform(m, Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), ..Default::default() });
-    adopt::each_mut(&mut node, &mut |n| vectorcraft_doc::pattern::transform_pattern_paints(n, m));
+/// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
+/// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
+/// tiles the instances put on that art. The rest of the symbols' art is placed by [`symbols::fit`].
+pub(crate) fn placed(mut node: Node, m: Affine) -> Node {
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
+    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
+    adopt::each_mut(&mut node, &mut |n| {
+        vectorcraft_doc::pattern::transform_pattern_paints(n, m);
+        symbols::place_override_tiles(n, m);
+    });
     node
 }
 
@@ -1368,8 +1395,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         n => warnings.push(format!("{n} slices would lie outside the canvas and were left out")),
     }
     let measure_svg_art = matches!(format, "svg" | "svgz") && matches!(&loaded.art, Art::Vector { clip: None, .. });
+    if let Art::Vector { src, nodes, .. } = &mut loaded.art {
+        symbols::fit(src, nodes, m, PLACE)?;
+    }
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
-        let mut node = transformed(build(d, loaded, link)?, m);
+        let mut node = placed(build(d, loaded, link)?, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }

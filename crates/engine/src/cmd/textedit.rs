@@ -3,9 +3,10 @@
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use unicode_normalization::char::is_combining_mark;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
-use vectorcraft_text::edit;
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_text::{FontDb, FontFace, edit};
 
 use super::fonts::font_unavailable;
 use super::menucmds::whole_or;
@@ -77,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Get Text Range",
             [],
             None,
-            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style}], length}; effective uses document-point size/leading/baseline shift and transformed horizontal scale; default returns stored local styles for rich-text copying",
+            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style, inline?}], length}; effective takes the type's scale into the runs: size, leading, baseline shift, stroke weight, dashes, contour gradient distance and the raise of an inline graphic are in document points, pattern tiles and placed gradients have the size they are drawn at, and the horizontal scale is the transformed one (under an uneven scale strokes, dashes and contour distances take the square root of the transform's absolute determinant, the geometric mean of the two scales when the type is not sheared; text.setRangeStyle takes stroke weights and dashes at the same scale), and characters with a collapsed transform, or with a length too large for a number at that size, are an error; default returns stored local styles for rich-text copying",
             has_doc,
             get_range
         ),
@@ -86,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
+            "{path: id, mode: \"area\"|\"onPath\", text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits)}",
             has_doc,
             create_in_path
         ),
@@ -413,12 +414,49 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = range_of(p, len, "text.getRange")?;
     let mut runs = edit::slice_runs(&t.runs, a, b);
     if switch_or(p, "effective", false, "text.getRange")? {
-        for run in &mut runs {
-            run.style = t.effective_char_style(&run.style).ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
-        }
+        runs = effective_runs(&t, runs)?;
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     Ok(json!({"text": text, "runs": runs, "length": len}))
+}
+
+/// `runs` of `t` as `text.getRange {effective: true}` reports them: sizes, strokes, paint placement
+/// and the raise of inline graphics at the size `t`'s transform draws them.
+fn effective_runs(t: &TextObject, runs: Vec<TextRun>) -> Result<Vec<TextRun>> {
+    let sizes: Option<Vec<CharStyle>> = runs.iter().map(|r| t.effective_char_style(&r.style)).collect();
+    let sizes = sizes.ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
+    let mut shown = t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs;
+    // The fragment rounds the sizes. `text.setRangeStyle` divides a size by the scale, which gives the
+    // stored one back more often from the product as it is.
+    for (run, exact) in shown.iter_mut().zip(sizes) {
+        let st = &mut run.style;
+        (st.size, st.leading, st.h_scale) = (exact.size, exact.leading, exact.h_scale);
+        (st.baseline_shift, st.warichu_gap) = (exact.baseline_shift, exact.warichu_gap);
+        (st.tcy_up_down, st.tcy_left_right) = (exact.tcy_up_down, exact.tcy_left_right);
+    }
+    if !shown.iter().all(lengths_finite) {
+        return Err(bad("text.getRange", "a stroke, dash, gradient or pattern length is too large at the size it is drawn at"));
+    }
+    Ok(shown)
+}
+
+/// Whether the lengths and placements of `run`'s strokes, paints and inline graphic are finite:
+/// JSON has no other numbers.
+fn lengths_finite(run: &TextRun) -> bool {
+    let paint_finite = |paint: &Paint| match paint {
+        Paint::Pattern { xf, .. } => xf.is_finite(),
+        Paint::Gradient(g) => {
+            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+                && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite()))
+                && g.contour().is_none_or(|c| c.distance.is_finite())
+        }
+        Paint::None | Paint::Solid { .. } => true,
+    };
+    let st = &run.style;
+    st.stroke_width.is_finite()
+        && st.stroke_dash.as_ref().is_none_or(|d| d.offset.is_finite() && d.pattern.iter().all(|v| v.is_finite()))
+        && [&st.fill, &st.stroke].into_iter().all(paint_finite)
+        && run.inline.as_ref().is_none_or(|i| i.baseline_shift.is_finite())
 }
 
 /// `text.getRange {id, story: true}`: the whole text of the story `id` is a frame of, its thread's
@@ -434,12 +472,8 @@ fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     let mut runs = vec![];
     for f in frames {
         let t = text_ref(s, f)?;
-        for mut run in edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs)) {
-            if effective {
-                run.style = t.effective_char_style(&run.style).ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?;
-            }
-            runs.push(run);
-        }
+        let frame_runs = edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs));
+        runs.extend(if effective { effective_runs(&t, frame_runs)? } else { frame_runs });
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     let len = text.len();
@@ -953,6 +987,11 @@ impl CharChange {
         }
     }
 
+    /// Whether the change sets a font family or style.
+    pub(super) fn sets_font(&self) -> bool {
+        self.font.is_some() || self.style.is_some()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.font.is_none()
             && self.style.is_none()
@@ -1014,7 +1053,7 @@ impl CharChange {
         self.tcy_left_right = self.tcy_left_right.map(|v| local_type_value(t, v, (-1296.0, 1296.0), false, cmd)).transpose()?;
         self.warichu_gap = self.warichu_gap.map(|v| local_type_value(t, v, (0.0, vectorcraft_doc::text::MAX_WARICHU_GAP), false, cmd)).transpose()?;
         self.h_scale = self.h_scale.map(|v| local_type_value(t, v, (1.0, 10000.0), true, cmd)).transpose()?;
-        self.stroke_scale = Some(vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0));
+        self.stroke_scale = Some(self.stroke_opts.char_scale(t, cmd)?);
         Ok(())
     }
 
@@ -1193,80 +1232,119 @@ impl CharChange {
     }
 }
 
-/// Type › Enable Missing Glyph Protection: after a font change, the characters of `runs` their new
-/// font has no glyph for, but their font `before` the change had, keep that font: its family,
-/// style, version and Variable Font settings. A letter and its marks, which layout draws in one
-/// font, keep it together. Returns the byte ranges that kept their font, in order.
-pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>) -> Vec<(usize, usize)> {
-    fn chars(runs: &[TextRun]) -> impl Iterator<Item = (usize, char, &CharStyle)> {
+/// Restores the old font where it covers glyphs the new font lacks, including carried faces.
+/// Keeps letters and their marks together where possible and returns the protected byte ranges.
+pub(crate) fn protect_missing_glyphs(before: &TextObject, after: &mut TextObject) -> Vec<(usize, usize)> {
+    type RunFont<'a> = (&'a CharStyle, Option<&'a FontFace>);
+    fn chars<'a>(runs: &'a [TextRun], file: &'a [Option<std::sync::Arc<FontFace>>]) -> impl Iterator<Item = (usize, char, RunFont<'a>)> {
         runs.iter()
-            .scan(0, |at, r| {
+            .enumerate()
+            .scan(0, move |at, (i, r)| {
                 let start = *at;
                 *at += r.text.len();
-                Some(r.text.char_indices().map(move |(i, c)| (start + i, c, &r.style)))
+                let font = (&r.style, file.get(i).and_then(Option::as_deref));
+                Some(r.text.char_indices().map(move |(i, c)| (start + i, c, font)))
             })
             .flatten()
     }
-    let db = vectorcraft_text::FontDb::global();
+    let db = FontDb::global();
+    let old_file = db.file_faces(before);
+    let new_file = db.file_faces(after);
     let mut faces = std::collections::HashMap::new();
-    let mut covers = |st: &CharStyle, drawn: &[char]| {
-        let face = faces
-            .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone()))
-            .or_insert_with(|| db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()));
+    let mut covers = |(st, carried): RunFont<'_>, first: char, drawn: &[char]| {
+        if let Some(face) = carried {
+            return Some(drawn.iter().all(|c| face.covers(*c)));
+        }
+        let part = st.file_font_id.is_none().then(|| db.composite_resolve(&st.font_family, first)).flatten();
+        if let Some((face, _)) = part {
+            return Some(drawn.iter().all(|c| face.covers(*c)));
+        }
+        // Use one lookup per run style while the source and edited runs are borrowed.
+        let face = faces.entry(std::ptr::from_ref(st)).or_insert_with(|| db.style_face(st));
         face.as_ref().map(|f| drawn.iter().all(|c| f.covers(*c)))
     };
-    let text: Vec<_> = chars(before).zip(chars(runs)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
+    let runs = &mut after.runs;
+    let text: Vec<_> = chars(&before.runs, &old_file).zip(chars(runs, &new_file)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
     let mut rest = text.as_slice();
-    // Byte ranges that keep a font (family, style, version, kept PostScript name and Variable Font
-    // settings).
-    let font =
-        |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_postscript.clone(), st.font_axes.clone());
-    let mut keep: Vec<(usize, usize, &CharStyle)> = vec![];
+    fn key((st, carried): RunFont<'_>) -> (&str, &str, Option<u32>) {
+        (&st.font_family, &st.font_style, carried.map(FontFace::id).or(st.file_font_id))
+    }
+    let same_face = |a: RunFont<'_>, b: RunFont<'_>| key(a) == key(b) && a.0.font_version == b.0.font_version;
+    let same_font = |a: RunFont<'_>, b: RunFont<'_>| {
+        same_face(a, b) && a.0.file_font_id == b.0.file_font_id && a.0.font_postscript == b.0.font_postscript && a.0.font_axes == b.0.font_axes
+    };
+    let is_composite = |(st, carried): RunFont<'_>| carried.is_none() && st.file_font_id.is_none() && db.composite_font(&st.font_family).is_some();
+    let mut keep: Vec<(usize, usize, RunFont<'_>)> = vec![];
     for (len, capitals) in vectorcraft_text::drawn_clusters(runs) {
+        let earlier = text.get(..text.len() - rest.len()).unwrap_or_default();
         let (cluster, after) = rest.split_at(len.min(rest.len()));
         rest = after;
-        if cluster
-            .iter()
-            .all(|(_, c, old, new)| c.is_whitespace() || c.is_control() || (&old.font_family, &old.font_style) == (&new.font_family, &new.font_style))
-        {
+        let Some(&(cluster_at, first, first_old, first_new)) = cluster.first() else { continue };
+        if cluster.iter().all(|(_, c, old, new)| c.is_whitespace() || c.is_control() || same_face(*old, *new)) {
             continue;
         }
+        // A mark changed on its own joins its letter again when its old font makes their styles
+        // equal, and the letter then chooses the part of a composite font.
+        let letter = (is_combining_mark(first) && is_composite(first_old)).then(|| {
+            let mut restored = first_new.0.clone();
+            restore_font(&mut restored, first_old.0);
+            let mut joined = earlier.iter().rev().take_while(|(.., old, new)| std::ptr::eq(old.0, first_old.0) && *new.0 == restored);
+            joined.find(|(_, c, ..)| !is_combining_mark(*c)).map(|(_, c, ..)| *c)
+        });
+        let old_first = letter.flatten().unwrap_or(first);
         // Both fonts are checked for the characters drawn after the change: the digit of the
         // numeral system, and the capitals in All Caps and Small Caps.
-        let drawn = |piece: &[(usize, char, &CharStyle, &CharStyle)]| -> Vec<char> {
+        let drawn = |piece: &[(usize, char, RunFont<'_>, RunFont<'_>)]| -> Vec<char> {
             let typed: String = piece.iter().map(|(_, c, ..)| *c).collect();
-            let digits = piece.first().map(|(.., new)| new.digits).unwrap_or_default();
+            let digits = piece.first().map(|(.., new)| new.0.digits).unwrap_or_default();
             let drawn = vectorcraft_text::drawn_chars(&typed, digits);
             if capitals { drawn.flat_map(char::to_uppercase).collect() } else { drawn.collect() }
         };
-        // A cluster keeps its font as a whole when one font had all of it, else character by character.
-        let had_one_font = cluster.windows(2).all(|w| matches!(w, [a, b] if font(a.2) == font(b.2)))
-            && cluster.first().is_some_and(|(_, _, old, _)| covers(old, &drawn(cluster)) == Some(true));
-        for piece in cluster.chunks(if had_one_font { len.max(1) } else { 1 }) {
-            let ([(at, _, old, new), ..], [.., (last_at, last, ..)]) = (piece, piece) else { continue };
+        // A composite font can select a different part at the start of each run.
+        let can_join = |first: RunFont<'_>, font: RunFont<'_>| std::ptr::eq(first.0, font.0) || (same_font(first, font) && !is_composite(font));
+        let keep_together = cluster.iter().all(|(_, _, old, new)| can_join(first_old, *old) && can_join(first_new, *new))
+            && covers(first_old, old_first, &drawn(cluster)) == Some(true);
+        // Composite layout splits each run into graphemes independently.
+        let (mut old_start, mut new_start) = ((first_old.0, old_first, cluster_at), (first_new.0, first));
+        for piece in cluster.chunks(if keep_together { len.max(1) } else { 1 }) {
+            let ([(at, c, old, new), ..], [.., (last_at, last, ..)]) = (piece, piece) else { continue };
+            if !std::ptr::eq(old_start.0, old.0) {
+                old_start = (old.0, *c, *at);
+            }
+            if !std::ptr::eq(new_start.0, new.0) {
+                new_start = (new.0, *c);
+            }
             let blank = piece.iter().all(|(_, c, ..)| c.is_whitespace() || c.is_control());
             let drawn = drawn(piece);
-            if blank || covers(new, &drawn) != Some(false) || covers(old, &drawn) != Some(true) {
+            if blank || covers(*new, new_start.1, &drawn) != Some(false) || covers(*old, old_start.1, &drawn) != Some(true) {
+                continue;
+            }
+            // A mark restored on its own to the old composite font can select a different part.
+            if *at != old_start.2 && is_composite(*old) {
                 continue;
             }
             let (at, end) = (*at, last_at + last.len_utf8());
             match keep.last_mut() {
-                Some((_, e, st)) if *e == at && font(st) == font(old) => *e = end,
-                _ => keep.push((at, end, old)),
+                Some((_, e, st)) if *e == at && same_font(*st, *old) => *e = end,
+                _ => keep.push((at, end, *old)),
             }
         }
     }
     let kept = keep.iter().map(|(a, b, _)| (*a, *b)).collect();
-    for (a, b, old) in keep {
-        edit::style_range(runs, a, b, |st| {
-            st.font_family.clone_from(&old.font_family);
-            st.font_style.clone_from(&old.font_style);
-            st.font_version.clone_from(&old.font_version);
-            st.font_postscript.clone_from(&old.font_postscript);
-            st.font_axes.clone_from(&old.font_axes);
-        });
+    for (a, b, (old, _)) in keep {
+        edit::style_range(runs, a, b, |st| restore_font(st, old));
     }
     kept
+}
+
+/// Gives `st` the font of `old`, and keeps the rest of its style.
+fn restore_font(st: &mut CharStyle, old: &CharStyle) {
+    st.font_family.clone_from(&old.font_family);
+    st.font_style.clone_from(&old.font_style);
+    st.file_font_id = old.file_font_id;
+    st.font_version.clone_from(&old.font_version);
+    st.font_postscript.clone_from(&old.font_postscript);
+    st.font_axes.clone_from(&old.font_axes);
 }
 
 /// The runs of `runs` from byte `a` to `b`, leaving out the ranges `kept` (in order) that Missing
@@ -1341,9 +1419,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 n = if *f == id { t.runs.len() } else { n };
                 continue;
             }
-            let before = protect.then(|| t.runs.clone());
+            let before = protect.then(|| t.clone());
             edit::restyle_range(&mut t.runs, a, b, |st| change.apply(st));
-            let kept = before.map(|before| protect_missing_glyphs(&before, &mut t.runs)).unwrap_or_default();
+            let kept = before.map(|before| protect_missing_glyphs(&before, t)).unwrap_or_default();
             if sets_font {
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
@@ -1370,7 +1448,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The em a laid-out glyph's kerning and tracking are measured in, in text space: the size it
 /// was shaped at (superscript, small caps and Shrink Text to Fit included), in horizontal type
-/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]).
+/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]), and standing upright in
+/// vertical type as its Vertical Scale does ([`vectorcraft_text::upright_spacing_scale`]).
 fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text::PositionedGlyph) -> Option<f64> {
     let face = db.face_by_id(g.font_id)?;
     let runs = edit::slice_runs(&t.runs, g.byte, g.byte + g.len);
@@ -1378,7 +1457,8 @@ fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text:
     // The glyph's own scale takes in the Horizontal Scale.
     let h_scale = style.h_scale / 100.0;
     let [a, b, ..] = g.xf.as_coeffs();
-    Some(a.hypot(b) * face.units_per_em() / h_scale * vectorcraft_text::spacing_scale(style, t.vertical)).filter(|em| em.is_finite() && *em > 0.0)
+    let spacing = if g.upright { vectorcraft_text::upright_spacing_scale(style) } else { vectorcraft_text::spacing_scale(style, t.vertical) };
+    Some(a.hypot(b) * face.units_per_em() / h_scale * spacing).filter(|em| em.is_finite() && *em > 0.0)
 }
 
 /// The current pair correction in thousandths of an em, including an automatic correction.
@@ -1676,7 +1756,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let points = t.style_scale().ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?.points;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let holds = |g: &&vectorcraft_text::PositionedGlyph| g.byte <= start && start < g.byte + g.len;
-    lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
+    let first = lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
     // A character before an open path's start is not drawn; one whose glyphs straddle the start
     // is changed by its first drawn glyph.
     let g = lay
@@ -1701,7 +1781,8 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let prev = lay.glyphs.iter().find(|h| h.line == g.line && h.len > 0 && h.byte + h.len == a && h.rtl == g.rtl);
     let pr = prev.map(|h| (h.byte, h.byte + h.len));
     let db = vectorcraft_text::FontDb::global();
-    let em = glyph_em(db, &t, g).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
+    // A combining mark has no cell of its own in vertical type: the letter it is set on has the em.
+    let em = glyph_em(db, &t, first).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
     let em_prev = match prev {
         Some(h) => Some(glyph_em(db, &t, h).ok_or_else(|| bad(C, "the character's size can't be measured"))?),
         None if dx != 0.0 => return Err(bad(C, "the first character of a line has no character before it to kern: it moves only up and down (dy)")),

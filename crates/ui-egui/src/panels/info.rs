@@ -18,6 +18,7 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Document, NodeId, NodeKind, Unit};
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::Readout;
@@ -225,17 +226,20 @@ fn shared_type(app: &VectorcraftApp) -> Option<SharedType> {
 /// object's first style, as the Character panel shows its size. None when an object is not type or
 /// two of them differ.
 fn read_shared_type(st: &DocState) -> Option<SharedType> {
-    let mut shared = None;
+    let mut shared: Option<SharedType> = None;
     for id in &st.selection.objects {
         let NodeKind::Text(tx) = &st.doc.node(*id)?.kind else { return None };
         let raw = tx.first_style();
         // The size in document points, as the Character panel shows it (#1034); a collapsed
         // transform has none, so the stored size stands.
         let cs = tx.effective_char_style(&raw).unwrap_or(raw);
-        let this = (format!("{} {}", cs.font_family, cs.font_style), cs.size, cs.tracking);
         match &shared {
-            None => shared = Some(this),
-            Some(first) if *first == this => {}
+            None => shared = Some((format!("{} {}", cs.font_family, cs.font_style), cs.size, cs.tracking)),
+            // Compare the same display label without formatting it anew for every selected object.
+            Some((font, size, tracking))
+                if font.strip_prefix(cs.font_family.as_str()).and_then(|suffix| suffix.strip_prefix(' ')) == Some(cs.font_style.as_str())
+                    && *size == cs.size
+                    && *tracking == cs.tracking => {}
             Some(_) => return None,
         }
     }
@@ -271,13 +275,15 @@ pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines 
         );
         (font, line)
     });
+    // The tiles show a gradient between two spot inks as the document does.
+    let shown = |paint: &Paint| app.session.active().map_or_else(|| paint.clone(), |st| shown_paint(&st.doc, paint).into_owned());
     InfoLines {
         left: rows.left,
         right: rows.right,
         zoom,
         brush,
-        fill: PaintLines::of(f, fill_mixed, options),
-        stroke: PaintLines::of(s, stroke_mixed, options),
+        fill: PaintLines::of(shown(&f), fill_mixed, options),
+        stroke: PaintLines::of(shown(&s), stroke_mixed, options),
         type_block,
     }
 }

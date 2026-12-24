@@ -10,10 +10,12 @@ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
+use super::centerline_preview::CenterlinePreview;
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
+use crate::i18n::Lang;
 
 /// A document's place in its history: its uid, its revert count and its undo step (`History::step`).
 pub(crate) type UndoStep = (u64, u64, (u64, u64));
@@ -39,6 +41,11 @@ pub(crate) struct CommandDialog {
 }
 
 impl CommandDialog {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let open = self.open.as_ref()?;
+        open.doc.map(|(uid, _)| (open.id, uid))
+    }
+
     /// The open dialog's heading, in English, as the menu item gave it.
     #[cfg(test)]
     pub(crate) fn label(&self) -> Option<&str> {
@@ -60,6 +67,8 @@ struct Open {
     linked: Option<f64>,
     previews: bool,
     preview: LivePreview,
+    /// Centerline: the trace its preview waits for.
+    centerline: CenterlinePreview,
     /// Set Role Swatch: the role the Swatch row was last filled for.
     filled_for: Option<String>,
     /// The uid of the document whose objects the dialog edits and its revert count when the dialog opened.
@@ -67,8 +76,10 @@ struct Open {
     /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
     /// document for a dialog that previews.
     reverts_of: Option<(u64, u64)>,
-    /// The history restore count when Repeat Options opened.
+    /// The document's history restore count when Repeat Options or a Repeater geometry save dialog opened.
     history_restores: Option<u64>,
+    /// The document's rollback count when a Repeater geometry save dialog opened.
+    rollbacks: Option<u64>,
     /// The selected repeats and their kinds when Repeat Options opened.
     repeat_targets: Option<RepeatTargets>,
     /// The edit Cancel also undoes ([`cancel_undoes`]) and its journal information.
@@ -114,8 +125,10 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
-/// whose objects the dialog edits). Repeat Options defaults to the active document, always edits the selected
-/// repeats (it refuses `__params`), and records its history restore count, targets and repeat kinds for Preview and OK.
+/// whose objects the dialog edits). Repeat Options and Repeater geometry save dialogs record the document's history
+/// restore count and default to the active document. Repeater geometry save dialogs also record the document's
+/// rollback count. Repeat Options always edits the selected repeats (it refuses `__params`) and also records its
+/// targets and repeat kinds for Preview and OK.
 pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
@@ -144,14 +157,16 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     // Keep the current dialog in place until the new request passes validation.
     cancel_open_preview(app);
     app.command_dialog.open = None;
-    let guard_history = repeat_targets.is_some();
+    let guard_rollbacks = command == "object.repeater.geometry.save";
+    let guard_history = repeat_targets.is_some() || guard_rollbacks;
     let doc = doc.or_else(|| app.session.active().filter(|_| guard_history).map(|st| st.uid));
     let doc = doc.map(|uid| {
         let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
         (uid, reverts)
     });
-    let history_restores =
-        doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid)).map(|st| st.history_restores);
+    let guarded_doc = doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid));
+    let history_restores = guarded_doc.map(|st| st.history_restores);
+    let rollbacks = guarded_doc.filter(|_| guard_rollbacks).map(|st| st.rollbacks);
     params.retain(|k, _| !k.starts_with("__"));
     let radial_mirror = app.session.prefs.repeat_preview_radial_mirror;
     let previews = if repeat_targets.is_some() { first_selected_previews(app, radial_mirror) } else { previews(command) };
@@ -183,10 +198,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         linked,
         previews,
         preview: LivePreview::default(),
+        centerline: CenterlinePreview::default(),
         filled_for: None,
         doc,
         reverts_of,
         history_restores,
+        rollbacks,
         repeat_targets,
         undoes: None,
         token,
@@ -198,6 +215,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
 /// calls it first: an edit made on that preview would go away with it when the new dialog opens.
 pub(crate) fn cancel_open_preview(app: &mut VectorcraftApp) {
     let Some(mut open) = app.command_dialog.open.take() else { return };
+    open.centerline.stop(app);
     if on_document(app, &open) && !reverted(app, &open) {
         std::mem::take(&mut open.preview).cancel(app);
     }
@@ -251,12 +269,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 fn step(app: &mut VectorcraftApp, open: &mut Open) {
     if !on_document(app, open) {
+        open.centerline.stop(app);
         return;
     }
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
     let Some((fields, previewing)) = seen else {
+        open.centerline.stop(app);
         return;
     };
     let params = command_params(&open.command, &open.opening, Setting::of(app));
@@ -297,12 +317,37 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             return;
         }
         let value = call(&open.command, &open.fixed, open.linked, json);
+        // Centerline runs only once its values are traced, off the UI thread.
+        if open.command == crate::addons::pathtools::CENTERLINE {
+            // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
+            // art to trace.
+            if !open.preview.due(app, previewing, &open.command, &value) {
+                if open.preview.refused(app, &open.command, &value) {
+                    open.centerline.stop_on_refusal(app);
+                } else {
+                    open.centerline.stop(app);
+                }
+                return;
+            }
+            if app.session.tool_editing() {
+                open.centerline.stop(app);
+                return;
+            }
+            if !open.centerline.ready(app, &value) {
+                return;
+            }
+        }
         // The preview reports a refusal in the status bar itself.
-        let _ = open.preview.run(app, previewing, &open.label, &open.command, &value);
+        let answer = open.centerline.with_found(app, |app| open.preview.run(app, previewing, &open.label, &open.command, &value));
+        if let Some(answer) = answer {
+            open.centerline.previewed(app, answer.is_err());
+        }
         if open.history_restores.is_some() {
             // Repeat Options keeps edits made outside the dialog.
             open.preview.keep_outside_edits(app);
         }
+    } else {
+        open.centerline.stop(app);
     }
 }
 
@@ -310,9 +355,11 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
 /// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
 /// closes without applying its values once another document is the active one. That dialog, and a dialog that
 /// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
-/// Repeat Options refuses to run after a history restore or a change to the selected repeats or their kinds.
+/// Repeat Options and Repeater geometry save dialogs refuse to run after a history restore. Repeater geometry save
+/// dialogs also refuse to run after a rollback. Repeat Options also refuses to run after a change to the selected
+/// repeats or their kinds.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
-    let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
+    let mut open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
         app.command_dialog.open = Some(open);
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
@@ -331,7 +378,11 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
     let result = if open.previews {
-        open.preview.clone().commit(app, &open.command, value)
+        // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
+        if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
+            open.centerline.finish(app, &value);
+        }
+        open.centerline.with_found(app, |app| open.preview.clone().commit(app, &open.command, value))
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
         let at = |x: &str, y: &str| Some(craft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
@@ -352,7 +403,8 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 /// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
 /// needs no free recording step.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
-    let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
+    let Some(mut open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
+    open.centerline.stop(app);
     if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
     }
@@ -435,10 +487,13 @@ fn reverted(app: &VectorcraftApp, open: &Open) -> bool {
     open.reverts_of.is_some_and(|(uid, reverts)| app.session.active().is_some_and(|st| st.uid == uid && st.reverts != reverts))
 }
 
-/// Has an Undo, Redo or canceled edit restored history since Repeat Options opened? The same IDs may
-/// name different objects after a restore.
+/// Has an Undo, Redo or canceled edit restored history since Repeat Options or a Repeater geometry save dialog
+/// opened, or has a rollback (a canceled interaction or a failed batch, for example) put back an older document since
+/// a geometry save dialog opened? The same IDs may name different objects after either change.
 fn history_restored(app: &VectorcraftApp, open: &Open) -> bool {
-    open.history_restores.is_some_and(|count| app.session.active().is_some_and(|st| st.history_restores != count))
+    app.session.active().is_some_and(|st| {
+        open.history_restores.is_some_and(|count| st.history_restores != count) || open.rollbacks.is_some_and(|count| st.rollbacks != count)
+    })
 }
 
 fn repeat_targets_refusal() -> &'static str {
@@ -478,14 +533,26 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
     keys.into_iter().filter_map(|key| row(command, key, opening.get(key)?, setting)).collect()
 }
 
+/// The names of the rows of `command`'s dialog opened on `opening` (a menu item's own values), in their order, for a
+/// search: each as [`row_name`] gives it.
+pub(crate) fn row_names(app: &VectorcraftApp, lang: Lang, command: &str, opening: &Map<String, Value>) -> Vec<(String, String)> {
+    command_params(command, opening, Setting::of(app)).iter().map(|row| row_name(lang, command, &row.key)).collect()
+}
+
+/// The label of the row of parameter `key` in English and in `lang`.
+pub(crate) fn row_name(lang: Lang, command: &str, key: &str) -> (String, String) {
+    let english = if command == "text.areaOptions" && key == "flow" {
+        tl_later!("Text Flow").to_string()
+    } else {
+        form::humanize(key).trim_end_matches(':').to_string()
+    };
+    let shown = crate::i18n::tr(lang, &english).to_string();
+    (english, shown)
+}
+
 /// The row of parameter `key` that opens with `value`; none for a value no row edits.
 fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Param> {
-    let label = if command == "text.areaOptions" && key == "flow" {
-        tl!("Text Flow").to_string()
-    } else {
-        let humanized = form::humanize(key);
-        tl!(humanized.trim_end_matches(':')).to_string()
-    };
+    let (_, label) = row_name(crate::i18n::current(), command, key);
     if let Some(options) = rasterize_color_models(command, key, setting.cmyk).or_else(|| choices(command, key)) {
         let options = options.iter().map(|(l, v)| ((*v).to_string(), Label::from(form::choice_label(l)))).collect();
         return Some(Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string))));
@@ -545,7 +612,7 @@ fn heading_label(label: &str) -> String {
 /// `label` as a heading in `lang`. A menu item opens the dialog with its label less the "…", so
 /// the menu item's row (the label with "…") is looked up first, without its "…", and then the
 /// plain row, as the effect dialog's heading is (`effect.rs`, `heading_label`).
-fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
+pub(crate) fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     use crate::i18n::{has, tr};
     let dotted = format!("{label}…");
     if has(lang, &dotted) {
@@ -615,7 +682,7 @@ fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut para
 }
 
 /// Does `command` take parameter `key` (its params description names it)?
-fn takes(command: &str, key: &str) -> bool {
+pub(crate) fn takes(command: &str, key: &str) -> bool {
     // An app command (Rotate View) is checked against its own params doc.
     let params = vectorcraft_engine::find_command(command)
         .map(|c| c.params)
@@ -2521,6 +2588,370 @@ mod tests {
         opened.unwrap();
         assert!(after, "the plug-in installed before the dialog opened");
         assert!(shown, "the plug-in's dialog opens");
+    }
+
+    /// An app whose previews trace off the UI thread, with the Centerline dialog open on a selected bar `width` by
+    /// `height` points.
+    fn centerline(width: f64, height: f64) -> VectorcraftApp {
+        let mut app = windowed();
+        app.trace_runs.off_the_ui_thread = true;
+        app.run("file.new", json!({"width": 1200, "height": 1200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": width, "height": height})).unwrap();
+        let params = json!({"tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        app
+    }
+
+    fn tracing(app: &mut VectorcraftApp) -> &mut CenterlinePreview {
+        &mut app.command_dialog.open.as_mut().expect("a command dialog is open").centerline
+    }
+
+    fn art(app: &VectorcraftApp) -> Arc<vectorcraft_doc::Document> {
+        app.session.active().unwrap().doc.clone()
+    }
+
+    /// The tolerance on show, and `None` while no preview shows.
+    fn shown_tolerance(app: &VectorcraftApp) -> Option<f64> {
+        app.session.active().unwrap().interaction.as_ref()?.preview.as_ref()?.1["tolerance"].as_f64()
+    }
+
+    /// The window goes on while a preview is traced, a new value cancels the trace of the old one, and only the last
+    /// value's result shows. OK keeps it as one step.
+    #[test]
+    fn centerline_preview_traces_off_the_ui_thread_and_drops_stale_values() {
+        let mut app = centerline(100.0, 16.0);
+        let (before, undo) = (art(&app), app.session.active().unwrap().history.undo.len());
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let first = tracing(&mut app).token().expect("a trace is in progress");
+        assert_eq!(art(&app), before);
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        pump(&mut app);
+        assert!(!first.is_cancelled(), "the same values go on");
+
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(first.is_cancelled(), "the trace of the old value stops");
+        set(&mut app, "tolerance", json!(2.0));
+        assert_eq!(tracing(&mut app).started, 1, "the canceled trace ends before another starts");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(1.0));
+
+        drop(held);
+        tracing(&mut app).wait();
+        let held = gate.lock().unwrap();
+        pump(&mut app);
+        let second = tracing(&mut app).token().expect("the last value is traced");
+        assert!(!second.is_cancelled());
+        assert_eq!(tracing(&mut app).started, 2);
+        assert_eq!(shown_tolerance(&app), None);
+
+        drop(held);
+        tracing(&mut app).wait();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(1.0));
+        assert_ne!(art(&app), before);
+        assert_eq!(app.ui.status, "");
+
+        // Another row that does not change the trace shows its result again.
+        let source = before.layers[0].children().unwrap()[0].id;
+        assert!(art(&app).node(source).is_none());
+        set(&mut app, "keepOriginal", json!(true));
+        assert!(art(&app).node(source).is_some());
+        assert_eq!(tracing(&mut app).started, 2);
+
+        let shown = art(&app);
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        let state = app.session.active().unwrap();
+        assert_eq!((state.doc.layers.clone(), state.history.undo.len()), (shown.layers.clone(), undo + 1));
+        assert!(state.interaction.is_none());
+    }
+
+    /// Preview off, an edit of the document and Cancel each stop the trace in progress.
+    #[test]
+    fn centerline_preview_stops_with_the_dialog_and_restarts_on_an_edit() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "preview", json!(false));
+        assert!(token.is_cancelled() && tracing(&mut app).token().is_none());
+        assert_eq!(app.ui.status, "");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        app.run("shape.rectangle", json!({"x": 40, "y": 200, "width": 100, "height": 16})).unwrap();
+        pump(&mut app);
+        assert!(token.is_cancelled(), "the traced art is out of date");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        pump(&mut app);
+        let token = tracing(&mut app).token().expect("the new art is traced");
+        assert!(!token.is_cancelled());
+
+        let before = art(&app);
+        answer_cancel(&mut app);
+        assert!(token.is_cancelled());
+        assert_eq!((art(&app), app.ui.status.as_str()), (before, ""));
+        assert!(!app.session.in_interaction());
+    }
+
+    /// A refusal of the traced shape shows in the status bar and is not traced again until a value changes.
+    #[test]
+    fn centerline_preview_reports_a_refusal_from_its_thread_once() {
+        let mut app = centerline(1000.0, 1000.0);
+        let before = art(&app);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert!(app.ui.status.contains("sampling budget"), "{}", app.ui.status);
+        assert_eq!(art(&app), before);
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("sampling budget")
+        ));
+        assert_eq!(tracing(&mut app).started, 1);
+        assert_eq!(art(&app), before);
+    }
+
+    /// Back on refused values while another value is traced, the status bar gives the reason again, and a message shown
+    /// in the meantime stays.
+    #[test]
+    fn centerline_preview_gives_a_refusal_again_when_its_values_return() {
+        let mut app = centerline(1000.0, 1000.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        let refusal = app.ui.status.clone();
+        assert!(refusal.contains("sampling budget"), "{refusal}");
+
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        let token = tracing(&mut app).token().expect("the new value is traced");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(0.5));
+        assert!(token.is_cancelled());
+        assert_eq!(app.ui.status, refusal);
+        assert_eq!(tracing(&mut app).started, 2, "the refused values are not traced again");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        assert!(tracing(&mut app).token().is_some());
+        app.status("another message");
+        set(&mut app, "tolerance", json!(0.5));
+        assert_eq!(app.ui.status, "another message");
+    }
+
+    /// Values with a key the command does not take are refused without a trace.
+    #[test]
+    fn centerline_preview_traces_nothing_for_a_key_the_command_does_not_take() {
+        let mut app = centerline(100.0, 16.0);
+        let params = json!({"tolerance": 0.5, "__params": {"tolerence": 1}});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+        assert!(app.ui.status.contains("tolerence"), "{}", app.ui.status);
+        assert_eq!(shown_tolerance(&app), None);
+    }
+
+    /// OK before the trace is done waits for it and keeps its result as one step.
+    #[test]
+    fn centerline_ok_waits_for_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let (before, undo) = (art(&app), app.session.active().unwrap().history.undo.len());
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert!(tracing(&mut app).token().is_some());
+        assert_eq!(art(&app), before);
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_ne!(art(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        assert_eq!(app.ui.status, "");
+    }
+
+    /// The preview waits for an edit a tool computes on another thread, and traces the art that edit leaves.
+    #[test]
+    fn centerline_preview_traces_after_a_merge_on_another_thread() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut app = centerline(20.0, 20.0);
+        for k in 0..40 {
+            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let view = app.view_info();
+        app.session.select_tool("shapeBuilder", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), view).unwrap();
+        app.session.tool_poll(view, true).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), view).unwrap();
+        }
+        assert!(app.session.tool_editing());
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+
+        app.session.finish_tool_edit().unwrap();
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        assert!(tracing(&mut app).token().is_some());
+    }
+
+    /// OK on other values than the ones being traced lets the canceled trace end and keeps the final values.
+    #[test]
+    fn centerline_ok_on_new_values_ends_the_canceled_trace_first() {
+        let mut app = centerline(100.0, 16.0);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = std::thread::spawn({
+            let freed = freed.clone();
+            move || {
+                let _held = gate.lock().unwrap();
+                locked.send(()).unwrap();
+                released.recv().unwrap();
+                freed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(token.is_cancelled());
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        assert!(freed.load(std::sync::atomic::Ordering::SeqCst), "OK waited for the canceled trace");
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    }
+
+    /// OK during a gesture that suspended the preview is refused at once and leaves the trace in progress.
+    #[test]
+    fn centerline_ok_during_a_gesture_waits_for_no_trace() {
+        let mut app = centerline(100.0, 16.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        let trace = tracing(&mut app).token().unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().over_dialog_preview = true;
+        let (id, token) = (id_of(&app), app.command_dialog.open.as_ref().unwrap().token.clone());
+        let fields = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).unwrap().fields().clone());
+        assert!(confirm(&mut app, &token, &fields).is_err());
+        assert!(!trace.is_cancelled());
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+    }
+
+    /// OK takes the result of the trace in progress: here that trace was canceled, which tracing again would not give.
+    #[test]
+    fn centerline_ok_takes_the_result_of_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        tracing(&mut app).token().unwrap().cancel();
+        drop(held);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 1));
+    }
+
+    /// A thread that ends without a result leaves the trace to the command.
+    #[test]
+    fn centerline_preview_traces_at_once_after_a_lost_result() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(shown_tolerance(&app), None);
+        tracing(&mut app).lose_result();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        assert_eq!((tracing(&mut app).started, app.ui.status.as_str()), (1, ""));
+    }
+
+    /// Another document in front and a dialog that takes this one's place each cancel the trace.
+    #[test]
+    fn centerline_trace_stops_with_its_document_and_its_dialog() {
+        for replaced in [false, true] {
+            let mut app = centerline(100.0, 16.0);
+            let gate = tracing(&mut app).gate.clone();
+            let _held = gate.lock().unwrap();
+            set(&mut app, "preview", json!(true));
+            let token = tracing(&mut app).token().unwrap();
+            if replaced {
+                open(&mut app, "object.path.cleanUp", "Clean Up", Map::new()).unwrap();
+                assert_eq!(app.ui.status, "");
+            } else {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                pump(&mut app);
+                assert!(tracing(&mut app).token().is_none(), "nothing is selected in the new document");
+            }
+            assert!(token.is_cancelled(), "replaced: {replaced}");
+        }
+    }
+
+    /// The preview and OK apply the result the thread handed back, and trace nothing on the UI thread: here that
+    /// result is a cancellation, which tracing again would not give.
+    #[test]
+    fn centerline_preview_and_ok_take_the_threads_result() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let canceled = vectorcraft_doc::cancel::CancelToken::new();
+        canceled.cancel();
+        let run = vectorcraft_engine::cmd::CenterlineRun::prepare(&app.session, &json!({})).unwrap();
+        tracing(&mut app).set_found(run.run(&canceled));
+        set(&mut app, "preview", json!(true));
+        assert!(app.ui.status.contains("cancelled"), "{}", app.ui.status);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 0));
     }
 
     /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.

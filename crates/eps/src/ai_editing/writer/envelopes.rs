@@ -373,9 +373,19 @@ impl Writer<'_> {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
+        // These definitions outlive a failed envelope write. Write them before taking the marks
+        // for the envelope's temporary art so each rollback can restore its own text and warnings.
+        for child in content {
+            vectorcraft_doc::swatches::walk_with_masks(child, &mut |node| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
+                    self.define_symbol(symbol);
+                }
+            });
+        }
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
+        let defined = self.defined_symbols.len();
         self.nest += 1;
         self.hidden += 1;
         // The group before the dictionary: the grid, or the contents while they are edited.
@@ -428,8 +438,10 @@ impl Writer<'_> {
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
-            // The stories of the type in the lines taken out go with them.
-            self.texts.take_back(texts);
+            // A committed definition may still refer to stories written after the mark.
+            if self.defined_symbols.len() == defined {
+                self.texts.take_back(texts);
+            }
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
                 self.warnings.truncate(warnings);
@@ -456,10 +468,10 @@ impl Writer<'_> {
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its
     /// size (`[cols rows] /Size`), then each patch's place (`[col row] /P`), its four corners
-    /// (`/N`: gray, opacity, the point, the handle towards the next corner and a weight, the handle
-    /// towards the previous one and a weight, in art space; in a symbol's art, in the space a
-    /// gradient mesh's corners are written in there), from its top left one down, across and up,
-    /// and `/E`. One object.
+    /// (`/N`: gray, opacity except in version 14 data, the point, the handle towards the next corner
+    /// and a weight, the handle towards the previous one and a weight, in art space; in a symbol's
+    /// art, in the space a gradient mesh's corners are written in there), from its top left one
+    /// down, across and up, and `/E`. One object.
     fn grid(&mut self, grid: Option<&(usize, usize, Vec<GridPoint>)>) {
         let Some((rows, cols, pts)) = grid else { return };
         if !self.take_objects(1) {
@@ -468,8 +480,10 @@ impl Writer<'_> {
         let (rows, cols, width) = (*rows, *cols, cols + 1);
         // In a symbol's art, corners are written in the space a gradient mesh's are written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
+        // Version 1, which version 14 data has, holds no opacity.
+        let (version, look) = if self.v14 { (1, "[0") } else { (2, "[0 1") };
         let s = &mut self.body;
-        let _ = writeln!(s, "/Mesh X!\n2 /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
+        let _ = writeln!(s, "/Mesh X!\n{version} /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
         let num = |s: &mut String, v: f64| {
             s.push(' ');
             ps::push_num(s, v);
@@ -482,7 +496,7 @@ impl Writer<'_> {
                 for ((pr, pc), next, prev) in corners {
                     let (p, h) = pts.get(pr * width + pc).copied().unwrap_or((Point::ZERO, [Vec2::ZERO; 4]));
                     let at = |v: Vec2| to_art * (p + v);
-                    s.push_str("[0 1");
+                    s.push_str(look);
                     for q in [at(Vec2::ZERO), at(h[next])] {
                         num(s, q.x);
                         num(s, q.y);

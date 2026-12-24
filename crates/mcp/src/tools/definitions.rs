@@ -137,7 +137,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "render_preview",
             "Render a preview",
-            "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096. Linked images and placed documents are drawn from their files. The text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview.",
+            "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096. Linked images and placed documents are drawn from their files, the artboard's background color behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview.",
             obj(
                 json!({"max_side":{"type":"integer","minimum":1,"maximum":4096},"artboard":{"type":"integer","minimum":0,"description":"0-based artboard (default 0)"},"traceViews":{"type":"boolean","description":TRACE_VIEWS}}),
                 &[],
@@ -353,7 +353,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`), with linked images and placed documents drawn from their files; the text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview. With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
+            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`), with linked images and placed documents drawn from their files, the artboard's background color behind its art, and the temporary layer of symbol or opacity mask editing left out; the text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview. With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
             obj(
                 json!({
                     "path": string("Also write the PNG here"),
@@ -480,7 +480,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "transform",
             "Transform",
-            "Move, rotate, scale, reflect or shear the selection (or `ids`); several may be combined and run in that order. Angles in degrees (counter-clockwise), scale in %. Scale and reflect act along the selection's bounding box, turned with rotated objects until Reset Bounding Box. `origin` [x,y] defaults to the selection center; `copy` transforms a copy. A scale, reflect or shear its command refuses, or an argument of the wrong type, returns that error before any step runs, and nothing changes.",
+            "Move, rotate, scale, reflect or shear the selection (or `ids`); several may be combined and run in that order. Angles in degrees (counter-clockwise), scale in %. Scale and reflect act along the selection's bounding box, turned with rotated objects until Reset Bounding Box. `origin` [x,y] defaults to the selection center. Returns `applied`, the steps run in order. With `copy: true`, duplicates the selection once and also returns `ids` for the copied objects (not ruler guide IDs; selected ruler guides may be copied too when `ids` is omitted). With `copy: true` and no transform steps, copies in place and returns an empty `applied` list. A scale, reflect or shear its command refuses, or an argument of the wrong type, returns that error before any step runs, and nothing changes.",
             obj(
                 json!({
                     "ids": {"type": "array", "items": {"type": "integer"}},

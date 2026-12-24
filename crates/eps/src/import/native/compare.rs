@@ -8,24 +8,77 @@ use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
 use super::slots::{MAX_PAIRS, OUTLINE_REACH, drawn_box};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, Rect};
 
-/// `doc` with its layers that don't print hidden, when it has any.
-fn as_printed(doc: &Document) -> Option<Document> {
-    fn hide(nodes: &mut [Arc<Node>]) -> bool {
-        let mut any = false;
-        for n in nodes {
-            if matches!(n.kind, NodeKind::Layer { printable: false, .. }) && n.visible {
-                Arc::make_mut(n).visible = false;
-                any = true;
-            } else if matches!(n.kind, NodeKind::Layer { .. })
-                && let Some(c) = Arc::make_mut(n).children_mut()
+/// `doc` with its layers that don't print hidden, when it has any ([`without_undrawn`]).
+fn as_printed(doc: &Document) -> Option<Box<Document>> {
+    without_undrawn(doc, false)
+}
+
+/// Does the page draw `n` as far as its layer settings go? It draws no template layer, and the other
+/// layers that don't print only where `non_printing` ([`Frame::non_printing`]), or in a group or a
+/// symbol's art ([`non_printing_in`]).
+pub(super) fn on_page(n: &Node, non_printing: bool) -> bool {
+    match n.kind {
+        NodeKind::Layer { template, printable, .. } => !template && (printable || non_printing),
+        _ => true,
+    }
+}
+
+/// `non_printing` as [`on_page`] takes it for the children of `n`: the page can hold a layer in a
+/// group that only has its Print option off.
+pub(super) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
+    non_printing || !n.is_layer()
+}
+
+/// `doc` with the layers its page doesn't draw ([`on_page`]) hidden, when it has any: the template
+/// layers everywhere and, unless `non_printing`, the layers and sublayers that don't print. Only the
+/// branches that hold a hidden one are copied. On the heap: drawing the layers can read the files
+/// placed in them, which are drawn and compared in turn.
+#[inline(never)]
+fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
+    fn hidden(n: &Arc<Node>, non_printing: bool) -> Option<Arc<Node>> {
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
+        if !on_page(n, non_printing) {
+            return n.visible.then(|| Arc::new(Node { visible: false, ..Node::clone(n) }));
+        }
+        let non_printing = non_printing_in(n, non_printing);
+        let mut changed: Option<Vec<Arc<Node>>> = None;
+        for (i, c) in children.iter().enumerate() {
+            if let Some(new) = hidden(c, non_printing)
+                && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
             {
-                any |= hide(c);
+                *slot = new;
             }
         }
-        any
+        let changed = changed?;
+        let mut new = Node::clone(n);
+        if let Some(held) = new.children_mut() {
+            *held = changed;
+        }
+        Some(Arc::new(new))
     }
-    let mut d = doc.clone();
-    hide(&mut d.layers).then_some(d)
+    let layers: Vec<Option<Arc<Node>>> = doc.layers.iter().map(|l| hidden(l, non_printing)).collect();
+    // A symbol's art is drawn even when its root is hidden, so such a root is emptied.
+    let emptied = |n: &Node| {
+        let mut new = n.clone();
+        if let Some(held) = new.children_mut() {
+            held.clear();
+        }
+        Arc::new(new)
+    };
+    let symbols: Vec<Option<Arc<Node>>> =
+        doc.symbols.iter().map(|s| if on_page(&s.art, true) { hidden(&s.art, true) } else { Some(emptied(&s.art)) }).collect();
+    if layers.iter().chain(&symbols).all(Option::is_none) {
+        return None;
+    }
+    let mut d = Box::new(doc.clone());
+    let Document { layers: roots, symbols: held, .. } = &mut *d;
+    let roots = roots.iter_mut().chain(held.iter_mut().map(|s| &mut s.art));
+    for (root, new) in roots.zip(layers.into_iter().chain(symbols)) {
+        if let Some(new) = new {
+            *root = new;
+        }
+    }
+    Some(d)
 }
 
 /// A premultiplied pixel seen on white.
@@ -472,6 +525,8 @@ pub(super) struct PageView {
     samples: u32,
     layers: vectorcraft_render::Renderer,
     flowed_paths: FlowedPaths,
+    /// As the frame's.
+    non_printing: bool,
     /// The drawings of the last [`KEPT_DOCUMENTS`] documents weighed, the last one weighed last (the
     /// import weighs two readings of a file back and forth).
     drawn: Vec<Drawn>,
@@ -525,6 +580,7 @@ impl PageView {
             samples,
             layers: vectorcraft_render::Renderer::new(),
             flowed_paths: FlowedPaths::default(),
+            non_printing: frame.non_printing,
             drawn: vec![],
             without: vec![],
             draws: 0,
@@ -534,6 +590,11 @@ impl PageView {
     pub(super) fn with_flowed_paths(mut self, paths: FlowedPaths) -> Self {
         self.flowed_paths = paths;
         self
+    }
+
+    /// `doc` with only the layers the page was written with showing, when others show.
+    fn page_layers(&self, doc: &Document) -> Option<Box<Document>> {
+        without_undrawn(doc, self.non_printing)
     }
 
     /// The areas in the layers' document that the pages are compared on: `rb` for the first page,
@@ -612,9 +673,9 @@ impl PageView {
         if missing.is_empty() {
             return;
         }
-        // The page doesn't print what isn't printed.
-        let printed = as_printed(b);
-        for (i, pixels) in self.draw(printed.as_ref().unwrap_or(b), &missing) {
+        // Use the layers the page was written with.
+        let printed = self.page_layers(b);
+        for (i, pixels) in self.draw(printed.as_deref().unwrap_or(b), &missing) {
             if let Some(slot) = self.drawn.last_mut().and_then(|d| d.pages.get_mut(i)) {
                 *slot = Some(Layered { pixels, laid: None, reflowed: None, colour: None });
             }
@@ -626,8 +687,8 @@ impl PageView {
     pub(super) fn differences(&mut self, b: &Document, rb: Rect, reflow: bool) -> Vec<Difference> {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
-        let printed = as_printed(b);
-        let printed = printed.as_ref().unwrap_or(b);
+        let printed = self.page_layers(b);
+        let printed = printed.as_deref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(printed, reflow);
         let mut out = vec![];
         for i in all {
@@ -682,8 +743,8 @@ impl PageView {
     pub(super) fn solid_regions_on_every_page(&mut self, b: &Document, reflow: bool) -> Option<(Difference, Vec<Rect>)> {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
-        let printed = as_printed(b);
-        let b = printed.as_ref().unwrap_or(b);
+        let printed = self.page_layers(b);
+        let b = printed.as_deref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(b, reflow);
         let (mut diff, mut regions) = (Difference { any: 0.0, art: 0.0, solid: 0.0, typed: 0.0 }, vec![]);
         for (page, layered) in self.pages.iter().zip(&self.drawn.last()?.pages) {
@@ -708,8 +769,8 @@ impl PageView {
     /// for [`Self::adopt`].
     pub(super) fn weigh_without(&mut self, doc: &Document, without: &Document, on: &[usize]) -> Vec<(usize, f64, f64)> {
         self.layered(doc, on);
-        let printed = as_printed(without);
-        let drawn = self.draw(printed.as_ref().unwrap_or(without), on);
+        let printed = self.page_layers(without);
+        let drawn = self.draw(printed.as_deref().unwrap_or(without), on);
         let mut shares = vec![];
         self.without.clear();
         for (i, pixels) in drawn {
@@ -754,8 +815,8 @@ impl PageView {
     /// page's size.
     pub(super) fn differing_in(&mut self, b: &Document, i: usize, marks: &[bool], reflow: bool) -> Option<(usize, usize)> {
         self.layered(b, &[i]);
-        let printed = as_printed(b);
-        let b = printed.as_ref().unwrap_or(b);
+        let printed = self.page_layers(b);
+        let b = printed.as_deref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(b, reflow);
         let page = self.pages.get(i)?;
         let layered = self.drawn.last()?.pages.get(i)?.as_ref()?;
@@ -855,9 +916,8 @@ fn colour_share(x: &vectorcraft_render::Rendered, y: &vectorcraft_render::Render
 
 /// How `a` on `ra` and `b` on `rb` (rectangles of the same size) draw differently ([`compared`]),
 /// for a region other than the page's ([`PageView`] draws that one once).
-pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
-    let printed = as_printed(b);
-    let b = printed.as_ref().unwrap_or(b);
+#[inline(never)]
+fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
     let scale = compare_scale(ra);
     // A renderer each: the two documents' images can share their keys and not their pixels.
     let samples = comparison_samples(a);
@@ -880,7 +940,7 @@ pub(super) struct PageComparison<'a> {
 
 impl<'a> PageComparison<'a> {
     pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
-        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), Cow::Owned);
+        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), |printed| Cow::Owned(*printed));
         let scale = compare_scale(page);
         let samples = comparison_samples(visible);
         #[cfg(test)]
@@ -1021,7 +1081,8 @@ impl<'a> TypeAreas<'a> {
     fn collect(&mut self, nodes: &[Arc<Node>], xf: Affine, nesting: usize) {
         let (region, scale) = (self.region, self.scale);
         for n in nodes {
-            if self.visible_only && !n.visible {
+            // What is at 0% opacity draws nothing.
+            if self.visible_only && !(n.visible && n.opacity > 0.0) {
                 continue;
             }
             if nesting > 0 {
@@ -1201,14 +1262,16 @@ pub(super) const PAST_THE_PAGE: f64 = 1.0;
 /// type does, and the type's share is a note of its own.
 pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document, type_reflow: bool) -> Result<Vec<String>, String> {
     let mut diff = view.difference_on_every_page(layered, frame.rect, type_reflow);
+    let page_layers = frame.whole.then(|| view.page_layers(layered)).flatten();
+    let page_layers = page_layers.as_deref().unwrap_or(layered);
     if frame.whole
-        && let Some(art) = vectorcraft_render::encode::art_bounds(as_printed(layered).as_ref().unwrap_or(layered))
-            .filter(|a| !frame.rect.inflate(PAST_THE_PAGE, PAST_THE_PAGE).contains_rect(*a))
+        && let Some(art) =
+            vectorcraft_render::encode::art_bounds(page_layers).filter(|a| !frame.rect.inflate(PAST_THE_PAGE, PAST_THE_PAGE).contains_rect(*a))
     {
         // The page and the art the layers print beyond it, each in its own document's place.
         let all = frame.rect.union(art);
         let (dx, dy) = (frame.page_rect.x0 - frame.rect.x0, frame.page_rect.y0 - frame.rect.y0);
-        diff = diff.max(difference(frame.page, Rect::new(all.x0 + dx, all.y0 + dy, all.x1 + dx, all.y1 + dy), layered, all));
+        diff = diff.max(difference(frame.page, Rect::new(all.x0 + dx, all.y0 + dy, all.x1 + dx, all.y1 + dy), page_layers, all));
     }
     if diff.weighed(type_reflow) > MAX_DIFFERENCE || diff.solid > MAX_SOLID_DIFFERENCE {
         return Err(format!("the art on them differs from the page's in {:.1}% of it", diff.weighed(type_reflow) * 100.0));
@@ -1235,6 +1298,69 @@ pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Template layers are hidden on the layers, in groups and in the symbols' art, and the art around
+    /// them stays shared. Other layers that don't print, dimmed ones included, are hidden on the
+    /// layers only.
+    #[test]
+    fn template_layers_are_hidden_in_groups_and_symbols() {
+        #[derive(PartialEq)]
+        enum Is {
+            Printed,
+            Template,
+            /// An ordinary layer, dimmed and with its Print option off.
+            Unprinted,
+        }
+        let layer = |doc: &mut Document, name: &str, is: Is, children: Vec<Arc<Node>>| {
+            let mut n = Node::layer(doc.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+            if let NodeKind::Layer { template, printable, dim_images, children: held, .. } = &mut n.kind {
+                (*template, *printable, *held) = (is == Is::Template, is == Is::Printed, children);
+                *dim_images = (is != Is::Printed).then_some(50);
+            }
+            Arc::new(n)
+        };
+        let (mut doc, _, ids) = squares(1, 0.0, None);
+        let art = Arc::new(doc.node(ids[0]).unwrap().clone());
+        assert!(as_printed(&doc).is_none(), "every layer prints");
+        let dressed = |doc: &mut Document| {
+            let notes = layer(doc, "Notes", Is::Template, vec![art.clone()]);
+            Arc::new(Node::group(doc.alloc_id(), vec![art.clone(), notes]))
+        };
+        let group = dressed(&mut doc);
+        let holder = layer(&mut doc, "Holder", Is::Printed, vec![group]);
+        doc.layers.push(holder);
+        let in_group = dressed(&mut doc);
+        let root = layer(&mut doc, "Root", Is::Template, vec![art.clone()]);
+        for (name, art) in [("Group", in_group), ("Root", root), ("Printed", art.clone())] {
+            doc.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+        }
+
+        let printed = as_printed(&doc).unwrap();
+        let hides_notes = |group: &Node| {
+            let [shown, notes] = group.children().unwrap().as_slice() else { panic!("the square and the layer") };
+            Arc::ptr_eq(shown, &art) && !notes.visible
+        };
+        assert!(Arc::ptr_eq(&printed.layers[0], &doc.layers[0]));
+        assert!(hides_notes(&printed.layers[1].children().unwrap()[0]), "in a group");
+        assert!(hides_notes(&printed.symbols[0].art), "in a symbol's art");
+        assert!(printed.symbols[1].art.children().unwrap().is_empty(), "a symbol's art that is such a layer draws nothing");
+        assert!(Arc::ptr_eq(&printed.symbols[2].art, &doc.symbols[2].art));
+        let exported = without_undrawn(&doc, true).unwrap();
+        assert!(hides_notes(&exported.layers[1].children().unwrap()[0]), "in a group, on a page with the layers that don't print");
+        assert!(hides_notes(&exported.symbols[0].art), "in a symbol's art, on a page with the layers that don't print");
+        let mut hidden = printed.clone();
+        hidden.symbols.clear();
+        assert!(as_printed(&hidden).is_none(), "hidden already");
+
+        let plain = layer(&mut doc, "No print", Is::Unprinted, vec![art.clone()]);
+        let group = Arc::new(Node::group(doc.alloc_id(), vec![plain.clone()]));
+        doc.symbols = vec![Symbol { name: "Plain".into(), art: plain.clone(), dynamic: false }];
+        doc.layers = vec![layer(&mut doc, "Holder", Is::Printed, vec![group])];
+        assert!(as_printed(&doc).is_none(), "in a group and as a symbol's art");
+        doc.layers = vec![layer(&mut doc, "Holder", Is::Printed, vec![plain])];
+        assert!(!as_printed(&doc).unwrap().layers[0].children().unwrap()[0].visible, "a sublayer");
+        assert!(without_undrawn(&doc, true).is_none(), "a sublayer, on a page with the layers that don't print");
+    }
 
     #[test]
     fn candidate_artboards_share_one_layer_renderer() {
@@ -1273,7 +1399,8 @@ mod tests {
         let (layers, boards, _) = squares(3, 20.3, Some(1));
         let mut comparison = PageComparison::new(&visible, page[0], &layers);
         for board in [boards[0], boards[1], boards[2], boards[0]] {
-            let fresh = difference(&visible, page[0], &layers, board).any;
+            let printed = as_printed(&layers);
+            let fresh = difference(&visible, page[0], printed.as_deref().unwrap_or(&layers), board).any;
             let reused = comparison.difference(board);
             assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
         }
@@ -1414,7 +1541,41 @@ mod tests {
     /// A frame of `page`'s `areas`, each its own artboard.
     fn frame_of<'a>(page: &'a Document, areas: &[Rect]) -> Frame<'a> {
         let first = areas[0];
-        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more: areas[1..].iter().map(|r| (*r, *r)).collect() }
+        let more = areas[1..].iter().map(|r| (*r, *r)).collect();
+        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more, non_printing: false }
+    }
+
+    /// Type on a template layer, or at 0% opacity by the layer around it, isn't on the page: a
+    /// difference in its box is one of the art's.
+    #[test]
+    fn type_the_page_never_draws_hides_no_difference() {
+        let page = Document::new(100.0, 100.0);
+        let mut layers = Document::new(100.0, 100.0);
+        let first = layers.layers[0].id;
+        let square = Rect::new(30.0, 35.0, 40.0, 45.0);
+        filled(&mut layers, first, square, 0.5);
+        let typed = Node::layer(layers.alloc_id(), "Typed", vectorcraft_doc::LayerColor::Preset(0));
+        let typed = layers.insert(None, usize::MAX, typed).unwrap();
+        let style = vectorcraft_doc::CharStyle { size: 60.0, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 60.0), "MM", style);
+        let text = Node::new(layers.alloc_id(), NodeKind::Text(Box::new(text)));
+        let text = layers.insert(Some(typed), 0, text).unwrap();
+        assert!(layers.node(text).unwrap().visual_bounds().unwrap().contains_rect(square), "the type's box holds the square");
+        let mut as_template = layers.clone();
+        let NodeKind::Layer { template, .. } = &mut as_template.node_mut(typed).unwrap().kind else { panic!("the fixture must be a layer") };
+        *template = true;
+        let mut clear = layers;
+        clear.node_mut(typed).unwrap().opacity = 0.0;
+
+        let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (layers, what) in [(&as_template, "template"), (&clear, "clear")] {
+            for non_printing in [false, true] {
+                let frame = Frame { non_printing, ..frame_of(&page, &[area]) };
+                let mut view = PageView::new(&frame);
+                let diff = view.difference_on_every_page(layers, area, false);
+                assert!(diff.solid > MAX_SOLID_DIFFERENCE, "{what} layer: the square isn't on the page: {}", diff.solid);
+            }
+        }
     }
 
     /// The layers are drawn once for all the pages of a sheet, a fraction of a pixel apart as they

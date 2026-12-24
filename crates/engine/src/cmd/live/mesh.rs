@@ -953,7 +953,7 @@ fn image_mesh_samples(
     if let Some(grid) = ink_grid {
         let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
             let cms = doc_cms(d);
-            let same = cms.cmyk_icc_bytes().is_ok_and(|document| document.as_ref() == profile.as_slice());
+            let same = cms.cmyk_icc_bytes().is_ok_and(|document| vectorcraft_color::cms::same_cmyk_profile(&profile, &document));
             (!same && cms.with_cmyk_icc(&profile).is_ok())
                 .then_some("The mesh uses the document's CMYK profile. Keeping the image's inks may change how its colors look.")
         });
@@ -2063,6 +2063,9 @@ mod tests {
     fn image_mesh_preserves_display_rgb_in_working_space() {
         use vectorcraft_color::cms;
 
+        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         let png = vectorcraft_trace::Raster::from_fn(4, 4, |_, _| [200, 60, 40, 128]).encode_png();
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
@@ -2154,6 +2157,9 @@ mod tests {
         use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
         use vectorcraft_color::cms;
 
+        if !crate::tests::in_own_process("cmd::live::mesh::tests::image_mesh_preserves_tagged_working_rgb") {
+            return;
+        }
         let [r, g, b] = TAGGED_INK;
         let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
         let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };

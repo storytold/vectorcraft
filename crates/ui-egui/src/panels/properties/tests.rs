@@ -886,6 +886,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
 }
 
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
+}
+
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100, "artboards": count})).unwrap();
@@ -1425,6 +1442,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1656,8 +1686,8 @@ fn quick_actions_follow_the_selection() {
 }
 
 /// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
-/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
-/// plug-ins' revision and the fonts' generation, which are the whole process's.
+/// of its own ([`crate::testing::in_own_process`]): its frames also show the menus and the other panels, which follow
+/// the installed plug-ins' revision and the fonts' generation, and those are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
     if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
@@ -3590,6 +3620,26 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
 }
 
 #[test]
+fn select_by_path_properties_edits_the_saved_dialog_option() {
+    use vectorcraft_tools::select_by_path::{ID, IGNORE_FILL_AREAS};
+
+    let mut app = new_app();
+    app.select_tool(ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ignore Fill Areas") && panel.shows("Tool Options…"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(false));
+    panel.click("Ignore Fill Areas");
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows("Ignore Fill Areas"));
+    panel.app().select_tool(ID);
+    panel.frame();
+    assert!(panel.shows("Ignore Fill Areas"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+}
+
+#[test]
 fn scallop_tool_options_show_in_properties_with_nothing_selected() {
     let mut app = new_app();
     app.select_tool("scallop");
@@ -4184,6 +4234,35 @@ fn liquify_intensity_set_by_a_screen_reader_is_a_whole_percentage() {
 }
 
 #[test]
+fn eyedropper_tool_options_expose_the_sample_size_and_independent_attribute_trees() {
+    let mut app = new_app();
+    app.select_tool("eyedropper");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Raster Sample Size") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    panel.click("Raster Sample Size");
+    panel.click("3 x 3 Average");
+    assert_eq!(panel.app().session.prefs.eyedropper.sample_size, 3);
+    let before = panel.app().session.prefs.eyedropper;
+    panel.click("Appearance Options, Eyedropper Picks Up");
+    panel.frame();
+    assert!(panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Applies"));
+    assert_eq!(panel.app().session.prefs.eyedropper, before);
+    panel.click("Color, Focal Fill, Eyedropper Picks Up");
+    let current = panel.app().session.prefs.eyedropper;
+    assert_ne!(current.pick_up.appearance.fill.color, before.pick_up.appearance.fill.color);
+    assert_eq!(current.apply, before.apply);
+
+    panel.app().run("eyedropper.setOptions", json!({"sampleSize": 5})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value("Raster Sample Size").as_deref(), Some("5 x 5 Average"));
+    panel.app().select_tool("pen");
+    panel.frame();
+    assert!(!panel.shows("Raster Sample Size") && !panel.shows("Tool Options…"));
+}
+
+#[test]
 fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
     let mut app = new_app();
     app.select_tool("twirl");
@@ -4191,6 +4270,62 @@ fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
     assert!(panel.shows("Twirl Rate") && !panel.shows("Complexity"));
     panel.type_into("Twirl Rate", "-90");
     assert_eq!(panel.app().session.tool_options_of("twirl")["rate"].as_f64(), Some(-90.0));
+}
+
+#[test]
+fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
+    let mut app = new_app();
+    app.select_tool("symbolSprayer");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Diameter") && panel.shows("Symbol Set Density") && panel.shows("Symbol Sprayer Options"));
+    assert!(!panel.enabled("Intensity"));
+    assert!(panel.shows("Tool Options…") && !panel.shows("Symbol Sizer Options"));
+    panel.type_into("Diameter", "120");
+    assert_eq!(panel.app().session.tool_options_of("symbolSprayer")["diameter"].as_f64(), Some(120.0));
+
+    panel.app().select_tool("symbolSizer");
+    panel.frame();
+    assert!(panel.shows("Symbol Sizer Options") && !panel.shows("Symbol Sprayer Options"));
+    assert!(panel.enabled("Intensity"));
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["diameter"].as_f64(), Some(120.0));
+    let proportional = panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool().unwrap();
+    panel.click("Proportional Resizing");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool(), Some(!proportional));
+
+    let before = panel.app().session.tool_options_of("symbolSizer")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
+}
+
+#[test]
+fn circle_and_trim_tool_options_show_and_edit_existing_settings() {
+    let mut app = new_app();
+    app.select_tool(vectorcraft_tools::circle::ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("From Center") && panel.shows("Round Sizes") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Size:"));
+    panel.click("From Center");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options()["fromCenter"], json!(true));
+    assert!(panel.shows("Size:"));
+    panel.click("Size:");
+    panel.frame();
+    panel.click("Diameter");
+    assert_eq!(panel.app().session.tool_options()["centerSize"], json!("diameter"));
+    panel.click("Round Sizes");
+    assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+
+    panel.app().select_tool(vectorcraft_tools::addons::trim::ID);
+    panel.frame();
+    assert!(panel.shows("Join") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("From Center") && !panel.shows("Round Sizes"));
+    let join = panel.app().session.tool_options()["join"].as_bool().unwrap();
+    panel.click("Join");
+    assert_eq!(panel.app().session.tool_options()["join"], json!(!join));
 }
 
 #[test]

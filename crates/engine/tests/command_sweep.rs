@@ -379,6 +379,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("errorLogPath", Location::File),
     ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
@@ -997,6 +998,10 @@ fn structured_junk() {
         ("addon.pathtools.shape.set", json!({"id": 2, "center": [1, 2, 3], "radius": "big"})),
         ("addon.pathtools.shape.convert", json!({"ids": [0, 1, 2, 3, u64::MAX]})),
         ("addon.pathtools.shape.convert", json!({"ids": "all"})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": {"a": 1}})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": null})),
         // Path Precision Tools: the Corner Tool and Slide Anchor Along Path.
         ("addon.pathtools.cornerSet", json!({"ids": [2], "radius": 1e6, "kind": "chamfer"})),
         ("addon.pathtools.cornerSet", json!({"ids": [2, 3], "anchors": [0, 1, u64::MAX], "radius": 5})),

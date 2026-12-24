@@ -32,6 +32,8 @@ use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
+pub(crate) use vectorcraft_render::effects::is_id_seeded as seeded;
+
 const C: &str = "object.expand";
 /// Expand Gradient To → Specify … Objects: the default and the most.
 pub const DEFAULT_STEPS: u32 = 255;
@@ -51,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand…",
             ["Object"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document. With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry), object?: true (symbol instances without effects (their fills' and strokes' included) and not in perspective → their art, as Break Link to Symbol places it (the instances that art holds stay instances), type → outlines (its own fills and strokes on paths of its whole outline, which Fill and Stroke expand; Expand fails and changes nothing if a perspective type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or if the art of an inline graphic they reshape can't be made in full), live shapes → paths, effects baked, blends → groups of their steps, including blends inside generated steps (too many generated objects fail the entire Expand), repeats → groups of their instances, Intertwine groups → groups of their objects and of the parts drawn over the others (clip groups), gradient meshes → groups of flat-colored pieces in their place (as object.mesh.expand), envelopes → their distorted content, placed documents → editable copies of their art, as placing the file without link gives, its symbols, patterns, swatches and images joining the document. With Object on and Stroke off, Expand fails if a stroke too complex to outline or a geometry effect that can't be applied in full stops Expand Appearance and no other step changes the art. Expand fails and changes nothing if an envelope's content has a geometry effect that can't be applied in full), fill?: true (gradient fills → `gradient` art, pattern fills → their tiles in a clip group shaped like the object. A pattern fill stays a pattern fill when placing its tiles needs the outline of a stroke that is too complex to outline. A path whose geometry effects can't be applied in full keeps its gradient and pattern fills, with a warning, or an error when nothing else changes), stroke?: true (strokes → filled outlines, the stroked paths that baking effects leaves included; with Stroke on, Expand fails and changes nothing if a path's stroke is too complex to outline or a geometry effect on a path with strokes can't be applied in full), gradient?: \"objects\" (default: `steps` solid strips, concentric ellipses for radial gradients, wedges around the center for conic ones, nested squares for diamond ones) | \"mesh\" (a gradient mesh); both in a clip group shaped like the object (freeform gradients always become a mesh shaped like it), steps?: 1..1000 (255; a gradient that repeats or reflects gets the same whole number of them in each run, at least one, so a run starts on an object's edge; one that needs more than 256 runs across the box stays a gradient)} one undo step; a dimension whose art an option changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked → {ids, linkedSampledSymbols?, warning? (a stroke outline was too complex to trim, from Expand Appearance, fills left because a geometry effect could not be applied in full, or sampled symbol copies stayed linked)}",
             has_selection,
             expand
         ),
@@ -1057,7 +1059,7 @@ pub(crate) fn expand_transparent_image_patterns_within(
             if !d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).all(drawn) {
                 return Ok(None);
             }
-            let which = |d: &Document, i: &AppearanceItem| transparent_pattern_fill(d, l, i, see_through, colorize, levels);
+            let which = |d: &Document, i: &AppearanceItem| transparent_pattern_paint(d, l, i, see_through, colorize, levels, false);
             let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
             // The copies of the shape's other items count too.
             let count = art.count_with_masks();
@@ -1082,19 +1084,21 @@ const PATTERN_LEVELS: u32 = 3;
 /// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
 /// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
 pub(crate) fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
-    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize))
+    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize, false))
 }
 
 /// Whether `n`, art of `d`, is or holds a shown path or compound path (in groups, blends,
 /// envelopes, repeats and Intertwine groups) with a pattern fill that
-/// [`transparent_pattern_fill`] counts. Guides, clipping paths and template layers don't count.
+/// [`transparent_pattern_paint`] counts. With `painted_clips`, include patterns painted by clipping
+/// paths when checking entire groups for flattening. Guides and template layers do not count.
 pub(crate) fn holds_transparent_image_patterns(
     d: &Document,
     n: &Node,
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
+    painted_clips: bool,
 ) -> bool {
-    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS)
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS, painted_clips, false)
 }
 
 /// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
@@ -1104,16 +1108,24 @@ fn holds_transparent_image_patterns_within(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     levels: u32,
+    painted_clips: bool,
+    clip_child: bool,
 ) -> bool {
     if !drawn(n) {
         return false;
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { guide: true, .. } => false,
+        NodeKind::Path { clipping: true, .. } if !painted_clips => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.iter().any(|i| transparent_pattern_fill(d, n, i, see_through, colorize, levels))
+            let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
+            n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
         }
-        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns_within(d, c, see_through, colorize, levels))),
+        _ => n.children().is_some_and(|children| {
+            children.iter().enumerate().any(|(index, child)| {
+                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, index == 0 && n.clips())
+            })
+        }),
     }
 }
 
@@ -1161,7 +1173,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels) {
+                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels, false, false) {
                     out.push(n.id);
                 }
             }
@@ -1198,36 +1210,37 @@ fn expand_live_with_transparent_image_patterns(
     Ok(count)
 }
 
-/// Whether `i`, an item of leaf `l`, is a pattern fill whose tile art holds transparency
-/// ([`transparent_image`], through pattern fills in that art down to `levels` patterns),
-/// counting the fill's and the shape's opacity and blending mode.
-fn transparent_pattern_fill(
+/// Whether a pattern painted by `i` holds transparency, including the paint and shape opacity
+/// and blending mode. With `include_stroke`, also check a clipping path's painted stroke.
+fn transparent_pattern_paint(
     d: &Document,
     l: &Node,
     i: &AppearanceItem,
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     levels: u32,
+    include_stroke: bool,
 ) -> bool {
     let shape = d.ancestry(l.id).unwrap_or_default().iter().filter_map(|a| d.node(*a)).any(blended);
-    pattern_fill_holds_transparent_image(d, i, see_through, colorize, shape, levels)
+    pattern_paint_holds_transparent_image(d, i, see_through, colorize, shape, levels, include_stroke)
 }
 
-/// Whether `i` is a pattern fill whose tile art holds transparency ([`transparent_image`]),
-/// down to `levels` patterns, counting the fill's opacity and blending mode, or anything when `on`.
-fn pattern_fill_holds_transparent_image(
+/// Whether `i` paints pattern tiles with transparency down to `levels` patterns.
+fn pattern_paint_holds_transparent_image(
     d: &Document,
     i: &AppearanceItem,
     keys: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
     on: bool,
     levels: u32,
+    include_stroke: bool,
 ) -> bool {
-    if levels == 0 {
+    if levels == 0 || !i.visible() || matches!(i, AppearanceItem::Stroke(stroke) if !include_stroke || stroke.width <= 0.0) {
         return false;
     }
-    let Some((f, def, _)) = pattern_fill(d, i) else { return false };
-    let on = on || f.opacity < 1.0 || f.blend != BlendMode::Normal;
+    let Paint::Pattern { pattern, .. } = i.paint() else { return false };
+    let Some(def) = d.pattern(pattern) else { return false };
+    let on = on || i.opacity() < 1.0 || i.blend() != BlendMode::Normal;
     def.art.iter().any(|a| transparent_image(d, a, keys, colorize, on, levels - 1))
 }
 
@@ -1250,7 +1263,7 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
-                || n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
+                || n.appearance.items.iter().any(|i| pattern_paint_holds_transparent_image(d, i, keys, colorize, on, levels, false))
         }
         NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
         _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
@@ -1509,11 +1522,6 @@ fn moves_only(a: Affine) -> bool {
     (m0 - 1.0).abs() <= eps && m1.abs() <= eps && m2.abs() <= eps && (m3 - 1.0).abs() <= eps
 }
 
-/// Is `e` a visible Transform effect with Random on (which takes its seed from the object's id)?
-pub(crate) fn seeded(e: &vectorcraft_doc::Effect) -> bool {
-    e.visible && e.id == "distort.transform" && vectorcraft_render::effects::flag(&e.params, "random", false)
-}
-
 /// Does `n` have a visible Transform effect with Random on, its own or a fill's or stroke's?
 fn seeded_here(n: &Node) -> bool {
     n.appearance.effects.iter().any(seeded) || n.appearance.items.iter().any(|i| i.effects().iter().any(seeded))
@@ -1530,7 +1538,7 @@ pub(crate) fn has_seeded(n: &Node) -> bool {
 /// `n` with the paths in it that have a random Transform effect baked ([`seeds_baked`]). `None`
 /// when something else has one or a stroke cannot be outlined. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `d`.
-fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
+pub(super) fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
     if !has_seeded(n) {
         return Some(n.clone());
     }
@@ -1758,9 +1766,14 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
     let mut v = vec![at(t0)];
     // A Perceptual gradient, or one mixed around the hue wheel, curves between its stops: the mesh
     // takes a column at each of the stops its expansion adds, so the linear mix between columns
-    // follows that curve.
-    if !g.method.is_classic() {
-        v.extend(g.expanded().map(|(o, ..)| f64::from(o)).filter(|o| *o > t0 && *o < t1).map(at));
+    // follows that curve. The gradient's own stops are added below, and its midpoints are among
+    // the curve's stops.
+    let classic = g.method.is_classic();
+    if !classic {
+        let mut own: Vec<f32> = g.stops.iter().map(|s| s.offset).collect();
+        own.sort_by(f32::total_cmp);
+        let between = |o: &f32| own.binary_search_by(|s| s.total_cmp(o)).is_err();
+        v.extend(g.expanded().map(|(o, ..)| o).filter(between).map(f64::from).filter(|o| *o > t0 && *o < t1).map(at));
     }
     for (i, s) in g.stops.iter().enumerate() {
         let o = s.offset as f64;
@@ -1768,9 +1781,10 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
             v.push((o, (s.color, s.opacity)));
         }
         if let Some(n) = g.stops.get(i + 1)
+            && classic
             && (s.midpoint - 0.5).abs() > 1e-3
         {
-            let m = (s.offset + (n.offset - s.offset) * s.midpoint) as f64;
+            let m = f64::from(s.half_mix_offset(n));
             if m > t0 && m < t1 {
                 v.push(at(m));
             }

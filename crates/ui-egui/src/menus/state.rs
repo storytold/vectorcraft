@@ -74,6 +74,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
+        super::snapping_presets::COMMAND => p.get("preset").and_then(Value::as_str) == Some(super::snapping_presets::current(v)),
         // A View › Rotate View item is checked when the active view is turned to its angle; without
         // a document no item is checked.
         "view.rotate" => app.view().zip(p.get("angle").and_then(Value::as_f64)).is_some_and(|(view, a)| (view.rotation - a).abs() < 1e-9),
@@ -213,6 +214,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
             || p.get("nest").and_then(Value::as_bool) != Some(true)
@@ -490,14 +492,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
-        "type.bold"
-        | "type.italic"
-        | "type.underline"
-        | "type.superscript"
-        | "type.subscript"
-        | "type.lineComposer"
-        | "type.hyphenate"
-        | "type.highlightFontSize" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        // Also with no type selected, for new type.
+        "type.bold" | "type.italic" | "type.underline" | "type.highlightFontSize" => {
+            document_shown() && crate::panels::character::char_style(app).is_some()
+        }
+        // Superscript's default shortcut is Zoom In's with no type selected: the Character panel sets the position of
+        // new type.
+        "type.superscript" | "type.subscript" | "type.lineComposer" | "type.hyphenate" => {
+            document_shown() && crate::panels::character::text_style(app).is_some()
+        }
         id if crate::panels::paragraph::ALIGN_COMMANDS.iter().any(|c| c.0 == id) => {
             document_shown() && crate::panels::character::text_style(app).is_some()
         }
@@ -533,6 +536,9 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         | "ui.bulletsAndNumbering" => document_shown() || app.session.active().is_none(),
         "view.rotateToSelection" | crate::addons::arrange::ZOOM => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
+        }
+        crate::dialogs::compare_fonts::CMD => {
+            document_shown() && !app.ui.presenting() && vectorcraft_engine::cmd::comparefonts::selected_text(&app.session).is_some()
         }
         id if id.starts_with("file.openRecent") => recent_slot(app, id).is_some(),
         "file.clearRecent" => !app.ui.recent_files.is_empty(),
@@ -578,9 +584,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.newBrush" => document_shown(),
         "ui.brushOptions" => document_shown() && crate::dialogs::brush_options::available(app),
         "ui.brushObjectOptions" => document_shown() && crate::dialogs::brush_options::object_available(app),
-        "ui.hyphenation" | "ui.justification" | "ui.tateChuYokoSettings" | "ui.warichuSettings" => {
-            document_shown() && crate::panels::character::text_style(app).is_some()
-        }
+        "ui.hyphenation" | "ui.justification" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        "ui.tateChuYokoSettings" | "ui.warichuSettings" => document_shown() && crate::panels::character::char_style(app).is_some(),
         "ui.colorBalanceDialog" | "ui.saturateDialog" | "ui.indexedColorDialog" => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty())
         }
@@ -603,7 +608,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.dxfOptionsDialog" => app.session.active().is_some(),
         "links.editOriginal" => document_shown() && crate::place::selection_can_edit_original(app),
         "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
-        "ui.placementOptionsDialog" => document_shown() && (selected_image(app, |_| true) || selected_placed(app)),
+        "ui.placementOptionsDialog" => document_shown() && !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "ui.relinkDialog" => document_shown() && crate::dialogs::relink::can_ask(app) && (selected_image(app, |_| true) || selected_placed(app)),
         "ui.findLinksInFolder" => document_shown(),
