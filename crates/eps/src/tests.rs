@@ -3247,6 +3247,31 @@ fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
     }
 }
 
+/// The clip outside a shape drawn over itself in one contour leaves out what is covered twice: the
+/// middle of a five-pointed star, and of an outline that goes around twice.
+#[test]
+fn the_clip_outside_a_contour_that_crosses_itself_leaves_out_its_middle() {
+    use crate::scene::{crosses_itself, outside_clip};
+    use kurbo::Shape;
+    let closed = |points: Vec<Point>| craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).to_bezpath();
+    let around = |radius: f64, turns: f64| Point::new(50.0, 50.0) + radius * kurbo::Vec2::from_angle(turns * std::f64::consts::TAU);
+    let star = closed((0..5).map(|i| around(40.0, f64::from(i) * 0.4)).collect());
+    // The second time around is nearer the middle.
+    let twice = closed((0..12).map(|i| around(if i < 6 { 40.0 } else { 30.0 }, f64::from(i) / 6.0)).collect());
+    for (name, shape) in [("star", &star), ("twice around", &twice)] {
+        let (clip, exact) = outside_clip(shape, craft_geom::FillRule::NonZero, Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert!(exact, "{name}: united");
+        assert_eq!(clip.winding(Point::new(50.0, 50.0)) % 2, 0, "{name}: its middle is covered");
+        assert_ne!(clip.winding(Point::new(5.0, 5.0)) % 2, 0, "{name}: beside it");
+    }
+    // Shapes that don't cross themselves are written as they are.
+    let bent = closed([(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (10.0, 10.0), (10.0, 40.0), (0.0, 40.0)].map(Point::from).to_vec());
+    for shape in [kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), bent] {
+        assert!(!crosses_itself(&shape, usize::MAX));
+    }
+    assert!(crosses_itself(&kurbo::Circle::new((50.0, 50.0), 40.0).to_path(1e-3), 0), "more pairs than allowed");
+}
+
 /// Only contours that run in the same direction and cover the same place overlap, and a shape with
 /// more pairs to compare than allowed is taken to overlap.
 #[test]
