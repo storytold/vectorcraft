@@ -421,6 +421,22 @@ fn type_round_trips_through_craft_objects() {
     assert_eq!(o.plain_text(), "Along");
 }
 
+/// Independent character fill and stroke opacities survive a shared clipboard round trip.
+#[test]
+fn character_paint_opacity_round_trips_through_craft_objects() {
+    let fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let style =
+        CharStyle { fill: fill.clone(), fill_opacity: 0.3, stroke: stroke.clone(), stroke_width: 2.0, stroke_opacity: 0.6, ..Default::default() };
+    let point = TextObject::point(Point::new(200.0, 100.0), "Label", style);
+    let clip = Clipboard { nodes: vec![text_node(1, point)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
+    let (back, report) = round_trip(&clip);
+    assert!(!report.dropped().contains(&Feature::Opacity), "{:?}", report.dropped());
+    let st = &text_of(&back.nodes[0]).runs[0].style;
+    assert_eq!((&st.fill, &st.stroke, st.stroke_width), (&fill, &stroke, 2.0));
+    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.6));
+}
+
 /// Area frames keep their shared story and its order through the clipboard, even when their
 /// paint order differs from their thread order.
 #[test]

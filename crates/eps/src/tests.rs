@@ -834,6 +834,31 @@ fn art_at_opacity_0_is_not_painted() {
     assert!(!page.contains("0 1 0 rg"), "nothing at opacity 0 is painted: {page}");
 }
 
+/// Zero-opacity character paints are omitted independently, but a partial paint still has the opaque EPS fallback.
+#[test]
+fn invisible_character_paints_do_not_draw_in_eps() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    for (fill_opacity, stroke_opacity) in [(0.0, 0.4), (0.4, 0.0)] {
+        let d = doc_with(|d| {
+            let style = CharStyle {
+                size: 30.0,
+                fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+                fill_opacity,
+                stroke: Paint::solid(Color::rgb(0.0, 1.0, 0.0)),
+                stroke_opacity,
+                stroke_width: 2.0,
+                ..CharStyle::default()
+            };
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 100.0), "AB", style))))]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let page = checked_page(&text(&out));
+        assert_eq!(page.contains("1 0 0 rg"), fill_opacity > 0.0, "{page}");
+        assert_eq!(page.contains("0 1 0 rg"), stroke_opacity > 0.0, "{page}");
+        assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
+    }
+}
+
 #[test]
 fn spot_colours_are_separations_and_overprints_are_kept_or_dropped() {
     let mut d = doc_with(|_| vec![]);

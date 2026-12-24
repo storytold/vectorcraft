@@ -443,7 +443,21 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
                     bp.extend(g.outline.iter());
                 }
                 let path = PathData::from_bezpath(&bp).transformed(t.xf);
-                Arc::new(Node::path(vectorcraft_doc::NodeId(0), path, Appearance::basic(run.style.fill.clone(), Paint::None, 0.0)))
+                // The legacy program leaves zero-opacity paints out and prints other paints
+                // opaque (with a warning for partial opacity). Character strokes also print.
+                let mut items = Vec::new();
+                if !run.style.fill.is_none() && run.style.fill_opacity > 0.0 {
+                    let mut fill = run.style.fill_layer();
+                    fill.opacity = 1.0;
+                    items.push(AppearanceItem::Fill(fill));
+                }
+                if run.style.has_stroke() && run.style.stroke_opacity > 0.0 {
+                    let mut stroke = run.style.stroke_layer();
+                    stroke.opacity = 1.0;
+                    stroke.width *= t.xf.determinant().abs().sqrt();
+                    items.push(AppearanceItem::Stroke(stroke));
+                }
+                Arc::new(Node::path(vectorcraft_doc::NodeId(0), path, Appearance { items, ..Appearance::default() }))
             })
             .collect();
         for g in &layout.glyphs {
@@ -2964,6 +2978,49 @@ fn type_8_bit_text_cant_hold_and_type_asked_for_as_outlines_are_outlines() {
     let text = String::from_utf8(out.bytes).unwrap();
     assert!(!text.contains(" To\n") && !text.contains("%%DocumentFonts"), "{text}");
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+}
+
+#[test]
+fn character_opacity_warns_for_live_and_outlined_legacy_type() {
+    for stroke in [false, true] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("text") };
+        let style = &mut t.runs[0].style;
+        if stroke {
+            style.stroke = red();
+            style.stroke_width = 2.0;
+            style.stroke_opacity = 0.5;
+        } else {
+            style.fill_opacity = 0.5;
+        }
+        let live = write(&doc);
+        assert!(live.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", live.warnings);
+        let outline = write_with(&doc, LegacyAiOptions { outline_text: true, ..Default::default() });
+        assert!(outline.warnings.iter().any(|w| w == TRANSPARENCY), "{:?}", outline.warnings);
+    }
+}
+
+/// A zero-opacity character fill or stroke must not be painted by the legacy text object's
+/// rendering mode, even when it has a color. The outline fallback obeys the same visibility.
+#[test]
+fn zero_opacity_characters_are_not_painted_by_legacy_type() {
+    for (fill_opacity, stroke_opacity, mode) in [(0.0, 1.0, 1), (1.0, 0.0, 0), (0.0, 0.0, 3)] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("text") };
+        let st = &mut t.runs[0].style;
+        st.fill_opacity = fill_opacity;
+        st.stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        st.stroke_width = 2.0;
+        st.stroke_opacity = stroke_opacity;
+        let live = write(&doc);
+        let text = String::from_utf8_lossy(&live.bytes);
+        let run = text.split_once("0 To\n").unwrap().1;
+        let first_mode = run.lines().find(|line| line.ends_with(" Tr"));
+        assert_eq!(first_mode, Some(format!("{mode} Tr").as_str()));
+        write_with(&doc, LegacyAiOptions { outline_text: true, ..Default::default() });
+    }
 }
 
 /// A document with point type `t` in font family `family`.

@@ -161,6 +161,8 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
     let run_lost = |s: &CharStyle| {
         s.underline
             || s.strikethrough
+            || (!s.fill.is_none() && s.fill_opacity < 1.0)
+            || (s.has_stroke() && s.stroke_opacity < 1.0)
             || s.optical_kerning
             || s.small_caps.is_some()
             || s.position != CharPosition::Normal

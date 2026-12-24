@@ -353,6 +353,11 @@ impl Renderer {
             if path.elements().is_empty() {
                 continue;
             }
+            let fill_opacity = if f.opts.coverage_opacity {
+                vectorcraft_doc::coverage::composite(run.style.fill_opacity, vectorcraft_color::BlendMode::Normal).0
+            } else {
+                run.style.fill_opacity
+            };
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
             let normalized = f.opts.coverage_opacity.then(|| {
@@ -361,15 +366,23 @@ impl Renderer {
                 fill
             });
             let fill = normalized.as_ref().unwrap_or(&run.style.fill);
+            let blend = darken(overprint_fill);
+            let probed = f.probes_paint(fill, blend);
+            // For translucent overprinting type, darken the backdrop at the layer boundary,
+            // not just the transparent pixels inside the layer. A probe owns its own layer.
+            let layered = fill_opacity < 1.0 && !fill.is_none() && !probed;
+            if layered {
+                overprint(ctx, false);
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(blend_mode(blend)), Some(fill_opacity), None, None);
+                ctx.set_transform(xf);
+            }
+            overprint(ctx, overprint_fill && !probed && !layered);
             if let vectorcraft_color::Paint::Gradient(gradient) = fill
                 && gradient.contour().is_some()
             {
-                overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
             } else {
-                let blend = darken(overprint_fill);
-                let probed = f.probes_paint(fill, blend);
-                overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
                     ctx.set_fill_rule(peniko::Fill::NonZero);
@@ -379,16 +392,18 @@ impl Renderer {
                     }
                 };
                 if probed {
-                    self.paint_probe(ctx, f, (1.0, blend), t.xf.transform_rect_bbox(path.bounding_box()), &mut draw);
+                    self.paint_probe(ctx, f, (fill_opacity, blend), t.xf.transform_rect_bbox(path.bounding_box()), &mut draw);
                 } else {
                     draw(self, ctx, &f.paint_frame(fill, blend));
                 }
+            }
+            if layered {
+                ctx.pop_layer();
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 let blend = darken(overprint_stroke);
                 let probed = f.probes_paint(&run.style.stroke, blend);
-                overprint(ctx, overprint_stroke && !probed);
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 let mut layer = run.style.stroke_layer();
@@ -396,13 +411,20 @@ impl Renderer {
                     (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
                     vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
                 }
+                let opacity = layer.opacity;
+                if probed {
+                    layer.opacity = 1.0;
+                } else if opacity < 1.0 {
+                    layer.blend = blend;
+                }
+                overprint(ctx, overprint_stroke && !probed && opacity >= 1.0);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     r.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
                 };
                 if probed {
                     let reach = super::paint::stroke_probe_reach(&layer, f.px, t.xf);
                     let area = t.xf.transform_rect_bbox(stroke.bounding_box().inflate(reach, reach));
-                    self.paint_probe(ctx, f, (1.0, blend), area, &mut draw);
+                    self.paint_probe(ctx, f, (opacity, blend), area, &mut draw);
                 } else {
                     draw(self, ctx, &f.paint_frame(&run.style.stroke, blend));
                 }
@@ -640,6 +662,8 @@ impl Renderer {
             for r in &mut ink.runs {
                 black(&mut r.style.fill);
                 black(&mut r.style.stroke);
+                r.style.fill_opacity = 1.0;
+                r.style.stroke_opacity = 1.0;
             }
             for item in &mut inked.appearance.items {
                 black(item.paint_mut());
@@ -895,10 +919,10 @@ fn type_paints(n: &Node, t: &TextObject, g: &TextGeom, opaque: bool) -> Option<V
         if g.run(i).elements().is_empty() {
             continue;
         }
-        let fill = (!run.style.fill.is_none()).then_some((TypePaint::Fill(i), &run.style.fill));
-        let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke));
-        for (p, paint) in [fill, stroke].into_iter().flatten() {
-            let solid = opaque && matches!(paint, vectorcraft_color::Paint::Solid { .. });
+        let fill = (!run.style.fill.is_none()).then_some((TypePaint::Fill(i), &run.style.fill, run.style.fill_opacity));
+        let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke, run.style.stroke_opacity));
+        for (p, paint, opacity) in [fill, stroke].into_iter().flatten() {
+            let solid = opaque && opacity >= 1.0 && matches!(paint, vectorcraft_color::Paint::Solid { .. });
             // A run's fill and stroke overlap along every outline, so they never share a group. The
             // fill, when there is one, was added just before the stroke.
             let own_fill = matches!(p, TypePaint::Stroke(_)) && groups.last().is_some_and(|last| last.last() == Some(&TypePaint::Fill(i)));

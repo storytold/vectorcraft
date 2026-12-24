@@ -341,7 +341,12 @@ fn within_reader(t: &TextObject, scale: f64) -> bool {
 /// nothing?
 fn runs_held(t: &TextObject) -> bool {
     t.runs.iter().all(|r| {
-        r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && held_color(&r.style.fill).is_some() && held_color(&r.style.stroke).is_some()
+        r.inline.is_none()
+            && !r.text.contains(['\r', '\u{3}'])
+            && held_color(&r.style.fill).is_some()
+            && held_color(&r.style.stroke).is_some()
+            && (r.style.fill.is_none() || r.style.fill_opacity >= 1.0)
+            && (!r.style.has_stroke() || r.style.stroke_opacity >= 1.0)
     })
 }
 

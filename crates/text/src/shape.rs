@@ -1303,7 +1303,9 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         v_scale,
         rotation,
         fill,
+        fill_opacity,
         stroke,
+        stroke_opacity,
         stroke_width,
         underline,
         strikethrough,
@@ -1370,7 +1372,9 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && v_scale == &b.v_scale
         && rotation == &b.rotation
         && fill == &b.fill
+        && fill_opacity == &b.fill_opacity
         && stroke == &b.stroke
+        && stroke_opacity == &b.stroke_opacity
         && stroke_width == &b.stroke_width
         && underline == &b.underline
         && strikethrough == &b.strikethrough
@@ -1452,7 +1456,9 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         v_scale,
         rotation: _,
         fill: _,
+        fill_opacity: _,
         stroke: _,
+        stroke_opacity: _,
         stroke_width: _,
         underline: _,
         strikethrough: _,

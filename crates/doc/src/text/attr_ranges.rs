@@ -74,7 +74,7 @@ impl CharStyle {
 
     /// Checks each numeric attribute `check` names, by its JSON key, against the range the
     /// character style commands keep it to: size, leading, scales, tracking, kerning, baseline
-    /// shift, rotation, the character stroke's weight, miter limit and dashes, Small Caps, Insert
+    /// shift, rotation, paint opacity, the character stroke's weight, miter limit and dashes, Small Caps, Insert
     /// Aki, Tsume, diacritic positions, the Tate-chu-yoko offsets, the Warichu settings and the
     /// variable font axes. The first attribute out of its range is the error.
     pub fn check_ranges(&self, check: impl Fn(&str) -> bool) -> Result<(), AttrRangeError> {
@@ -134,6 +134,11 @@ impl CharStyle {
         {
             if check(key) {
                 within(key, value, lo, hi)?;
+            }
+        }
+        for (key, opacity) in [("fill_opacity", self.fill_opacity), ("stroke_opacity", self.stroke_opacity)] {
+            if check(key) {
+                within(key, f64::from(opacity), 0.0, 1.0)?;
             }
         }
         if check("stroke_width") {

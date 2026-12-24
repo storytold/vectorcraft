@@ -2469,13 +2469,15 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let kept_para = picked.text.as_ref().filter(|_| attrs.paragraph).map(|(_, para)| para);
-    // Only a pick that applies character attributes or the paints, overprint and stroke options characters take changes
+    // Only a pick that applies character attributes or the paints, transparency, overprint and stroke options changes
     // what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
         || f.color
+        || f.transparency
         || f.overprint
         || k.color
+        || k.transparency
         || k.overprint
         || k.weight
         || k.cap
@@ -2851,7 +2853,13 @@ impl Picked {
         if let Some(cs) = character {
             *st = CharStyle {
                 fill: std::mem::take(&mut st.fill),
+                fill_opacity: st.fill_opacity,
+                fill_plate_source: st.fill_plate_source.clone(),
+                stroke_plate_source: st.stroke_plate_source.clone(),
+                fill_source_inks: st.fill_source_inks.clone(),
+                stroke_source_inks: st.stroke_source_inks.clone(),
                 stroke: std::mem::take(&mut st.stroke),
+                stroke_opacity: st.stroke_opacity,
                 stroke_width: st.stroke_width,
                 stroke_cap: st.stroke_cap,
                 stroke_join: st.stroke_join,
@@ -3049,7 +3057,8 @@ fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a, Focal::default());
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
-    (st.fill, st.overprint_fill) = (f.paint.clone(), f.overprint);
+    (st.fill, st.fill_opacity, st.overprint_fill) = (f.paint.clone(), f.opacity, f.overprint);
+    st.fill_source_inks = f.source_inks.clone();
     if a.stroke != StrokeAttrs::NONE {
         st.overprint_stroke = k.overprint;
         let width = if a.stroke.color { ap.stroke_width() } else { k.width };

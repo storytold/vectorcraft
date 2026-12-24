@@ -5510,6 +5510,8 @@ fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
             s.size = 0.0;
             s.fill = Paint::None;
             s.stroke = Paint::None;
+            s.fill_opacity = 1.0;
+            s.stroke_opacity = 1.0;
             s.fill_plate_source = None;
             s.stroke_plate_source = None;
             s.fill_source_inks = Default::default();
@@ -5630,6 +5632,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             Some(side) => {
                 let from = if side == Side::A { sx } else { sy };
                 r.style.fill = from.fill.clone();
+                r.style.fill_opacity = from.fill_opacity;
                 move_paint(&mut r.style.fill, boxes.as_ref(), side);
                 r.style.fill_plate_source = from.fill_plate_source.clone();
                 if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
@@ -5640,6 +5643,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             }
             None => {
                 r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
+                r.style.fill_opacity = lerp_f32(sx.fill_opacity, sy.fill_opacity, tf);
                 if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
                     move_paint(source, boxes.as_ref(), near);
                 }
@@ -5652,6 +5656,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         ) {
             Some(Side::B) => {
                 r.style.stroke = sy.stroke.clone();
+                r.style.stroke_opacity = sy.stroke_opacity;
                 r.style.stroke_plate_source = sy.stroke_plate_source.clone();
                 r.style.stroke_width = sy.stroke_width * t;
                 let boxes = boxes.map(|boxes| boxes.strokes(sy.stroke_width, sy.stroke_width, r.style.stroke_width));
@@ -5668,6 +5673,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             }
             Some(Side::A) => {
                 r.style.stroke = Paint::None;
+                r.style.stroke_opacity = 1.0;
                 r.style.stroke_plate_source = None;
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 r.style.stroke_source_inks = Default::default();
@@ -5676,6 +5682,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
                 r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
+                r.style.stroke_opacity = lerp_f32(sx.stroke_opacity, sy.stroke_opacity, tf);
                 if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
                     move_paint(source, boxes.as_ref(), near);
                 }
@@ -9427,7 +9434,7 @@ mod tests {
         let text = |x: f64, style: crate::CharStyle| {
             Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 50.0), "Hi", style))))
         };
-        let a = text(0.0, crate::CharStyle { fill: red.clone(), stroke: Paint::None, stroke_width: 1.0, ..Default::default() });
+        let a = text(0.0, crate::CharStyle { fill: red.clone(), stroke: Paint::None, stroke_width: 1.0, fill_opacity: 0.25, ..Default::default() });
         let dash = Some(Dash { pattern: vec![4.0, 2.0], ..Default::default() });
         let b = text(
             100.0,
@@ -9435,6 +9442,7 @@ mod tests {
                 fill: Paint::None,
                 stroke: blue.clone(),
                 stroke_width: 2.0,
+                stroke_opacity: 0.75,
                 stroke_dash: dash.clone(),
                 stroke_align: crate::StrokeAlign::Outside,
                 ..Default::default()
@@ -9443,11 +9451,42 @@ mod tests {
         let style = |n: &Node| if let NodeKind::Text(t) = &n.kind { t.runs[0].style.clone() } else { panic!("a text step") };
         let early = style(&Lerp::new(&a, &b, (None, None)).at(0.25));
         assert_eq!((&early.fill, &early.stroke, early.stroke_width), (&red, &blue, 0.5));
+        assert_eq!((early.fill_opacity, early.stroke_opacity), (0.25, 0.75));
         assert_eq!((&early.stroke_dash, early.stroke_align), (&dash, crate::StrokeAlign::Outside), "the front run's stroke style");
         let late = style(&Lerp::new(&a, &b, (None, None)).at(0.75));
         assert_eq!((&late.fill, &late.stroke, late.stroke_width), (&red, &blue, 1.5));
+        assert_eq!((late.fill_opacity, late.stroke_opacity), (0.25, 0.75));
         let swapped = style(&Lerp::new(&b, &a, (None, None)).at(0.25));
         assert_eq!((&swapped.fill, &swapped.stroke), (&red, &Paint::None));
+    }
+
+    #[test]
+    fn text_steps_interpolate_opacities_without_changing_point_type_compatibility() {
+        let text = |fill_opacity, stroke_opacity| {
+            crate::TextObject::point(
+                Point::new(10.0, 50.0),
+                "Hi",
+                crate::CharStyle {
+                    fill: Paint::solid(Color::BLACK),
+                    stroke: Paint::solid(Color::BLACK),
+                    stroke_width: 2.0,
+                    fill_opacity,
+                    stroke_opacity,
+                    ..Default::default()
+                },
+            )
+        };
+        let a = text(0.25, 1.0);
+        let b = text(0.75, 0.5);
+        assert!(same_point_type(&a, &b));
+        let node = |t| Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        let (a, b) = (node(a), node(b));
+        for (t, expected) in [(0.25, (0.375, 0.875)), (0.75, (0.625, 0.625))] {
+            let step = Lerp::new(&a, &b, (None, None)).at(t);
+            let NodeKind::Text(text) = &step.kind else { panic!("a text step") };
+            let style = &text.runs[0].style;
+            assert_eq!((style.fill_opacity, style.stroke_opacity), expected);
+        }
     }
 
     /// On a separation plate that clears overprinting runs, a step takes the plate source of each

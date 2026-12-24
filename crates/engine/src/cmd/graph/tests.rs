@@ -9795,6 +9795,28 @@ fn the_eyedropper_keeps_only_what_it_applied_for_a_labels_kind() {
     assert!(looks.iter().any(|(t, size, fill)| t == "0" && *size == 14.0 && fill == "#000000"), "{looks:?}");
 }
 
+/// A pick of fill opacity alone is retained after a graph label is regenerated.
+#[test]
+fn a_character_fill_opacity_pick_is_kept_for_a_labels_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let src = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.setItem", &json!({"ids": [src.0], "index": top_row(&s, src, true), "opacity": 30})).unwrap();
+    let v = text_id(&s, id, "Axes", "4");
+    let opacity_only = json!({
+        "character": false, "paragraph": false,
+        "appearance": {"transparency": false, "fill": {"color": false, "transparency": true, "overprint": false}, "stroke": false}
+    });
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [v.0], "apply": opacity_only})).unwrap();
+    let NodeKind::Text(t) = &label_node(&s, id, "Axes", "4").kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.fill_opacity, 0.3);
+    label_looks(&mut s, id);
+    let NodeKind::Text(t) = &label_node(&s, id, "Axes", "0").kind else { panic!("not type") };
+    assert_eq!(t.runs[0].style.fill_opacity, 0.3);
+    assert_eq!(t.runs[0].style.fill.color().map(|c| c.to_hex()).as_deref(), Some("#000000"));
+}
+
 /// Paint given to all of a label's text highlighted with the Type tool is kept for its kind, as for the whole label.
 #[test]
 fn paint_on_a_labels_highlighted_text_is_kept_for_its_kind() {
@@ -10085,6 +10107,43 @@ fn swap_and_default_fill_and_stroke_on_a_label_are_kept_for_its_kind() {
     label_looks(&mut s, id);
     let st = label_run_style(&s, id, "Axes", "0");
     assert_eq!((st.fill.color().map(|c| c.to_hex()).as_deref(), st.stroke.is_none()), (Some("#000000"), true));
+}
+
+/// Default Fill and Stroke clears character opacity on the label and in its kept style; Undo restores both.
+#[test]
+fn default_paint_resets_character_opacity_and_undo_restores_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let v = text_id(&s, id, "Axes", "4");
+    let mut translucent = label_run_style(&s, id, "Axes", "4");
+    translucent.fill = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    translucent.fill_opacity = 0.3;
+    translucent.stroke = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    translucent.stroke_width = 2.0;
+    translucent.stroke_opacity = 0.4;
+    s.edit("translucent character paints", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(v).unwrap().kind else { panic!("not type") };
+        t.runs[0].style = translucent.clone();
+        d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(translucent.clone());
+        Ok(())
+    })
+    .unwrap();
+    let opacity = |st: &CharStyle| (st.fill_opacity, st.stroke_opacity);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("paint.default", &json!({"ids": [v.0]})).unwrap();
+    let st = label_run_style(&s, id, "Axes", "4");
+    assert_eq!(opacity(&st), (1.0, 1.0));
+    assert_eq!(st.fill.color().map(|c| c.to_hex()).as_deref(), Some("#000000"));
+    assert!(st.stroke.is_none());
+    assert_eq!(opacity(&spec(&s, id).label_styles.values.unwrap()), (1.0, 1.0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "4"), translucent);
+    assert_eq!(spec(&s, id).label_styles.values, Some(translucent));
+    s.execute("edit.redo", &json!({})).unwrap();
+    label_looks(&mut s, id);
+    assert_eq!(opacity(&label_run_style(&s, id, "Axes", "0")), (1.0, 1.0));
 }
 
 /// On a pie with Legends in Wedges, a recolor of the whole graph leaves the legend labels to the graph's black or white.

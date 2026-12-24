@@ -273,9 +273,9 @@ fn char_attrs(w: &mut Writer<'_>, s: &CharStyle, bounds: Option<Rect>, vertical:
     a.baseline_shift = s.baseline_shift;
     a.horizontal_scale = s.h_scale / 100.0;
     a.vertical_scale = s.v_scale / 100.0;
-    a.fill = w.paint(&s.fill, 1.0, bounds, own);
+    a.fill = w.paint(&s.fill, s.fill_opacity, bounds, own);
     if s.has_stroke() {
-        a.stroke = w.paint(&s.stroke, 1.0, bounds, own);
+        a.stroke = w.paint(&s.stroke, s.stroke_opacity, bounds, own);
         a.stroke_width = s.stroke_width;
     }
     a.underline = s.underline;
@@ -768,10 +768,8 @@ fn char_style(r: &mut Reader, a: &co::CharAttrs) -> CharStyle {
     let (mut fill_opacity, mut stroke_opacity) = (1.0, 1.0);
     s.fill = r.paint(&a.fill, &mut fill_opacity, true);
     s.stroke = r.paint(&a.stroke, &mut stroke_opacity, true);
-    if fill_opacity < 1.0 || (stroke_opacity < 1.0 && !s.stroke.is_none()) {
-        // Characters' paints have no opacity of their own.
-        r.report.drop_feature(Feature::Opacity);
-    }
+    s.fill_opacity = fill_opacity;
+    s.stroke_opacity = stroke_opacity;
     s.stroke_width = a.stroke_width;
     s.underline = a.underline;
     s.strikethrough = a.strikethrough;

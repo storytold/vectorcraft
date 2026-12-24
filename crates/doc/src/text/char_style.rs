@@ -78,6 +78,9 @@ pub struct CharStyle {
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
+    /// Character fill opacity, independent of the text object's opacity.
+    #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
+    pub fill_opacity: f32,
     /// The original character fill paint for a blend key on a separation plate.
     #[serde(skip)]
     pub fill_plate_source: Option<Box<Paint>>,
@@ -92,6 +95,9 @@ pub struct CharStyle {
     pub stroke_source_inks: crate::PaintSources,
     #[serde(default)]
     pub stroke: Paint,
+    /// Character stroke opacity, independent of the text object's opacity.
+    #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
+    pub stroke_opacity: f32,
     #[serde(default)]
     pub stroke_width: f64,
     #[serde(default)]
@@ -705,6 +711,10 @@ pub(super) fn yes() -> bool {
     true
 }
 
+fn opaque() -> f32 {
+    1.0
+}
+
 impl Default for CharStyle {
     fn default() -> Self {
         Self {
@@ -732,7 +742,9 @@ impl Default for CharStyle {
             v_scale: 100.0,
             rotation: 0.0,
             fill: Paint::solid(Color::BLACK),
+            fill_opacity: 1.0,
             stroke: Paint::None,
+            stroke_opacity: 1.0,
             stroke_width: 0.0,
             underline: false,
             strikethrough: false,
@@ -865,6 +877,7 @@ impl CharStyle {
     /// and export.
     pub fn stroke_layer(&self) -> StrokeLayer {
         StrokeLayer {
+            opacity: self.stroke_opacity,
             source_inks: self.stroke_source_inks.clone(),
             overprint: self.overprint_stroke,
             cap: self.stroke_cap,
@@ -880,6 +893,7 @@ impl CharStyle {
     /// profiles, are dropped).
     pub fn set_stroke_layer(&mut self, st: &StrokeLayer) {
         self.stroke = st.paint.clone();
+        self.stroke_opacity = st.opacity;
         self.stroke_source_inks = st.source_inks.clone();
         self.stroke_width = st.width;
         self.stroke_cap = st.cap;
@@ -904,8 +918,13 @@ impl CharStyle {
         }
     }
     /// The character fill as a fill layer, overprinting as the characters do.
-    fn fill_layer(&self) -> FillLayer {
-        FillLayer { source_inks: self.fill_source_inks.clone(), overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
+    pub fn fill_layer(&self) -> FillLayer {
+        FillLayer {
+            opacity: self.fill_opacity,
+            source_inks: self.fill_source_inks.clone(),
+            overprint: self.overprint_fill,
+            ..FillLayer::new(self.fill.clone())
+        }
     }
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.

@@ -106,7 +106,7 @@ impl Exporter<'_> {
             bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
-                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), true, None);
+                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, fl.opacity, Some((st, width)), true, None);
                 s.pop();
                 fill_stroke_rest.extend(left.iter());
                 continue;
@@ -120,21 +120,22 @@ impl Exporter<'_> {
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
                     Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, true, Some(false));
+                        let (mut left, unwritten) =
+                            ex.glyph_text(s, &layout, &glyphs, i, text, fill, run.style.fill_opacity, None, true, Some(false));
                         images = Some(unwritten);
                         left.extend(run_bars.iter());
                         Cow::Owned(left)
                     }
                     None => Cow::Borrowed(&bp),
                 };
-                let style = (1.0, BlendMode::Normal, overprint);
+                let style = (run.style.fill_opacity, BlendMode::Normal, overprint);
                 let rule = krilla::paint::FillRule::NonZero;
                 let page = text_page.unwrap_or(page);
                 if let Some(path) = to_path(s, &outlines)
                     && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
                     && let Some(paint) = ex.paint(s, fill, layout.bounds)
                 {
-                    ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
+                    ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: norm(run.style.fill_opacity), rule }, opaque_paint(fill), page);
                 }
                 s.pop();
             });
@@ -165,7 +166,7 @@ impl Exporter<'_> {
                     s.push_transform(&text_space);
                     // The paint only lets the writer write the text; the glyphs it can't write
                     // as text draw nothing, and colour bitmap glyphs are drawn already.
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, None);
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), 1.0, None, false, None);
                     s.pop();
                 });
             } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| g.bend.is_some())) {
@@ -175,7 +176,7 @@ impl Exporter<'_> {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
-                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, Some(true));
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), 1.0, None, false, Some(true));
                     s.pop();
                 });
             }
@@ -385,6 +386,7 @@ impl Exporter<'_> {
         run: usize,
         text: &str,
         fill: &Paint,
+        opacity: f32,
         stroke: Option<(&StrokeLayer, f64)>,
         images: bool,
         bent: Option<bool>,
@@ -500,7 +502,7 @@ impl Exporter<'_> {
                 None => {
                     if let Some(l) = line.take() {
                         let text = text_of(&l);
-                        let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
+                        let drawn = self.draw_glyph_line(s, l, text, (fill, opacity), stroke, layout.bounds);
                         left_out(self, &mut rest, drawn, &mut in_line);
                     }
                     line = Some(GlyphLine { face: g.font_id, font, size, frame, layout_line: g.line, glyphs: vec![], marker: marker_at });
@@ -517,13 +519,13 @@ impl Exporter<'_> {
             if hyphen.is_some()
                 && let Some(l) = line.take()
             {
-                let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
+                let drawn = self.draw_glyph_line(s, l, text, (fill, opacity), stroke, layout.bounds);
                 left_out(self, &mut rest, drawn, &mut in_line);
             }
         }
         if let Some(l) = line {
             let text = text_of(&l);
-            let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
+            let drawn = self.draw_glyph_line(s, l, text, (fill, opacity), stroke, layout.bounds);
             left_out(self, &mut rest, drawn, &mut in_line);
         }
         (rest, unwritten)
@@ -559,7 +561,7 @@ impl Exporter<'_> {
         s: &mut Surface,
         line: GlyphLine,
         text: &str,
-        fill: &Paint,
+        (fill, opacity): (&Paint, f32),
         stroke: Option<(&StrokeLayer, f64)>,
         bounds: Rect,
     ) -> (bool, bool) {
@@ -609,7 +611,7 @@ impl Exporter<'_> {
                 })
             });
             s.set_stroke(stroke);
-            s.set_fill(Some(Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+            s.set_fill(Some(Fill { paint, opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
             s.draw_glyphs(krilla::geom::Point::from_xy(0.0, 0.0), &glyphs, line.font, text, size as f32, false);
             s.set_stroke(None);
         }

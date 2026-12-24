@@ -1203,6 +1203,51 @@ fn overprint_of_the_same_colour_shows_no_darker_band() {
     }
 }
 
+/// Translucent overprinting white text must darken the actual backdrop, whether its ink is
+/// in the characters' fill or stroke. The same paint without overprint lightens the backdrop.
+#[test]
+fn translucent_character_paints_overprint_the_backdrop() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    for stroke in [false, true] {
+        let mut d = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+        d.setup.discard_white_overprint = false;
+        let black = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 80.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        add(&mut d, black);
+        let opts = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+        let render = |doc: &Document| Renderer::new().render(doc, 100, 80, Affine::IDENTITY, &opts);
+        let before = render(&d);
+        let white = Paint::solid(Color::WHITE);
+        let style = if stroke {
+            CharStyle {
+                size: 50.0,
+                fill: Paint::None,
+                stroke: white,
+                stroke_width: 4.0,
+                stroke_opacity: 0.5,
+                overprint_stroke: true,
+                ..Default::default()
+            }
+        } else {
+            CharStyle { size: 50.0, fill: white, fill_opacity: 0.5, overprint_fill: true, ..Default::default() }
+        };
+        let text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "H", style);
+        let id = d.alloc_id();
+        add(&mut d, Node::new(id, NodeKind::Text(Box::new(text))));
+        let printed = render(&d);
+        let lightened = |image: &crate::Rendered| {
+            (10..70)
+                .flat_map(|y| (10..90).map(move |x| (x, y)))
+                .filter(|&(x, y)| image.pixel(x, y)[0] > before.pixel(x, y)[0].saturating_add(10))
+                .count()
+        };
+        assert_eq!(lightened(&printed), 0, "overprinting white must not lighten black");
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+        t.runs[0].style.overprint_fill = false;
+        t.runs[0].style.overprint_stroke = false;
+        assert!(lightened(&render(&d)) > 20, "knockout text must lighten black");
+    }
+}
+
 /// Every pass must expand the same symbols, including the last instance that fits and the
 /// first that does not. Start near the production limit without allocating millions of nodes.
 #[test]

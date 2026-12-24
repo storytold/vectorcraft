@@ -1527,7 +1527,8 @@ impl Node {
                             || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
                 })
             // Characters' own fills and strokes, which draw with the object.
-            || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
+            || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| (!r.style.fill.is_none() && (r.style.fill_opacity < 1.0 || see_through(&r.style.fill)))
+                || (r.style.has_stroke() && (r.style.stroke_opacity < 1.0 || see_through(&r.style.stroke)))))
     }
 }
 

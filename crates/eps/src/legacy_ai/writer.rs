@@ -1187,8 +1187,8 @@ impl<'a> Writer<'a> {
     /// where Standard Vertical Roman Alignment or Tate-chu-yoko changes. `japanese`: the font
     /// `font` ([`font_of`]) is set in its Japanese form.
     fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool) {
-        let fill = !st.fill.is_none();
-        let stroke = st.has_stroke();
+        let fill = !st.fill.is_none() && st.fill_opacity > 0.0;
+        let stroke = st.has_stroke() && st.stroke_opacity > 0.0;
         let render = match (fill, stroke) {
             (true, false) => 0,
             (false, true) => 1,
@@ -1246,8 +1246,7 @@ impl<'a> Writer<'a> {
             }
             bp.apply_affine(t.xf);
             let path = PathData::from_bezpath(&bp);
-            let fill =
-                (!run.style.fill.is_none()).then(|| FillLayer { overprint: run.style.overprint_fill, ..FillLayer::new(run.style.fill.clone()) });
+            let fill = (!run.style.fill.is_none()).then(|| run.style.fill_layer());
             let stroke = run.style.has_stroke().then(|| {
                 let mut s = run.style.stroke_layer();
                 s.width *= scale;

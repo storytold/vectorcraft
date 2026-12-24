@@ -625,6 +625,21 @@ fn default_transparency() {
 }
 
 #[test]
+fn character_paint_transparency_counts_only_active_paints() {
+    use crate::{CharStyle, TextObject};
+    use vectorcraft_color::{Color, Paint};
+    let text = |style| Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 20.0), "Label", style))));
+    assert!(!text(CharStyle::default()).shows_transparency());
+    assert!(text(CharStyle { fill_opacity: 0.3, ..Default::default() }).shows_transparency());
+    assert!(!text(CharStyle { fill: Paint::None, fill_opacity: 0.3, ..Default::default() }).shows_transparency());
+    assert!(!text(CharStyle { stroke_opacity: 0.4, stroke_width: 2.0, ..Default::default() }).shows_transparency());
+    assert!(!text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), ..Default::default() }).shows_transparency());
+    assert!(
+        text(CharStyle { stroke_opacity: 0.4, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() }).shows_transparency()
+    );
+}
+
+#[test]
 fn transform_group_recurses() {
     let p = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
     let mut g = Node::group(NodeId(1), vec![Arc::new(p)]);
