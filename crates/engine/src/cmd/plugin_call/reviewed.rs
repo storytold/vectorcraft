@@ -188,7 +188,6 @@ pub(super) const ALLOWED: &[&str] = &[
     "dimension.applyToAll",
     "dimension.create",
     "dimension.update",
-    "document.deleteUnused",
     "edit.clear",
     "edit.colors.adjustBalance",
     "edit.colors.blendFrontToBack",
