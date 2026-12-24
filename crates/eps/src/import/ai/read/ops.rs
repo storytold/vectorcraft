@@ -610,13 +610,13 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `w` (`p` or `P`) names a pattern that isn't read: until another paint is set, what is filled
+    /// or stroked has that pattern, not the paint before it, on layers that don't show too.
     fn unread_pattern(&mut self, w: &str) {
-        if self.shown() {
-            if w == "p" {
-                self.pending_unread_fill = true;
-            } else {
-                self.pending_unread_stroke = true;
-            }
+        if w == "p" {
+            self.pending_unread_fill = true;
+        } else {
+            self.pending_unread_stroke = true;
         }
         // In a pattern's definition, only art painted with it makes the tile unreadable (see `paint`).
         if self.pattern.is_none() && (!self.shown() || self.gs.hidden) {

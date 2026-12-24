@@ -6459,6 +6459,133 @@ fn legacy_type_path_keeps_a_readable_bb_stroke_after_an_unread_fill() {
     }
 }
 
+/// The warning for characters painted with a pattern that isn't read.
+const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
+/// A pattern the file doesn't have, as the operands of `p` and `P`.
+const ABSENT: &str = "(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]";
+
+/// Characters filled or stroked with a pattern that isn't read are black, with a warning, and don't
+/// take the color set before the pattern. The characters before it and after the next color keep
+/// theirs, and a pattern still in force paints the next text object.
+#[test]
+fn legacy_type_with_an_unread_pattern_is_black_with_a_warning() {
+    let frame = rect_path(10.0, 10.0, 110.0, 90.0);
+    // Gray black is black ink alone in CMYK.
+    let (red, blue, black) = (Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0)), Some(Color::gray(1.0)));
+    for (operator, color, render) in [("p", "Xa", 0), ("P", "XA", 1)] {
+        for kind in [0, 1, 2] {
+            let case = format!("{operator}, type {kind}");
+            let path = if kind == 0 { String::new() } else { format!("{frame}n\n") };
+            let begin = format!("{kind} To\n1 0 0 1 10 90 0 Tp\n{path}TP\n{render} Tr\n/_Helvetica 12 Tf\n");
+            let r = read(
+                type_stream7(&format!(
+                    "{begin}1 0 0 {color}\n(One ) Tx\n{ABSENT} {operator}\n(Two ) Tx\n0 0 1 {color}\n(Three) Tx\n{ABSENT} {operator}\nTO\n{begin}(Four) Tx\nTO\n"
+                ))
+                .as_bytes(),
+            )
+            .unwrap();
+            let texts = art_texts(&r.doc);
+            assert_eq!(texts.len(), 2, "{case}: the type is kept");
+            let painted: Vec<_> = texts
+                .iter()
+                .flat_map(|t| &t.runs)
+                .map(|run| {
+                    let (own, other) = if operator == "p" { (&run.style.fill, &run.style.stroke) } else { (&run.style.stroke, &run.style.fill) };
+                    assert!(other.is_none(), "{case}: `{render} Tr` paints one of the two: {other:?}");
+                    (run.text.as_str(), own.color())
+                })
+                .collect();
+            assert_eq!(painted, [("One ", red), ("Two ", black), ("Three", blue), ("Four", black)], "{case}");
+            assert_eq!(r.warnings.iter().filter(|w| *w == TYPE_PATTERN_BLACK).count(), 1, "{case}: {:?}", r.warnings);
+            assert!(r.unread.is_empty() && r.hidden_unread.is_empty(), "{case}: page art doesn't replace the type");
+        }
+    }
+}
+
+/// A pattern that isn't read changes no type and gives no warning when nothing that shows is
+/// painted with it: the rendering mode leaves that fill or stroke out, a color replaces it first,
+/// or only white space has it.
+#[test]
+fn legacy_type_not_painted_with_an_unread_pattern_has_no_warning() {
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    let set = "1 0 0 Xa\n1 0 0 XA\n";
+    for (what, body) in [
+        ("a stroke pattern on filled type", format!("0 Tr\n{set}{ABSENT} P\n(Type) Tx\n")),
+        ("a fill pattern on stroked type", format!("1 Tr\n{set}{ABSENT} p\n(Type) Tx\n")),
+        ("a color after the pattern", format!("2 Tr\n{ABSENT} p\n{ABSENT} P\n{set}(Type) Tx\n")),
+        ("white space", format!("2 Tr\n{set}(Type) Tx\n{ABSENT} p\n{ABSENT} P\n( ) Tx\n")),
+    ] {
+        let r = read(type_stream7(&format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n/_Helvetica 12 Tf\n{body}TO\n")).as_bytes()).unwrap();
+        let texts = art_texts(&r.doc);
+        let style = &texts[0].runs[0].style;
+        for paint in [&style.fill, &style.stroke].into_iter().filter(|p| !p.is_none()) {
+            assert_eq!(paint.color(), red, "{what}");
+        }
+        assert!(!r.warnings.iter().any(|w| w == TYPE_PATTERN_BLACK), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// On a layer that doesn't show, type and the frame of type painted with a pattern that isn't read
+/// don't take the color before it either: the characters are black, the frame's fill is left out,
+/// and both are among what hidden layers have that isn't read.
+#[test]
+fn legacy_type_with_an_unread_pattern_on_a_hidden_layer() {
+    let frame = rect_path(10.0, 10.0, 110.0, 90.0);
+    let text = format!("1 To\n1 0 0 1 10 90 0 Tp\n{RED}{ABSENT} p\n{frame}f\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+    let shown = "1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb";
+    let file = type_stream7(&text);
+    assert!(file.contains(shown));
+    let r = read(file.replace(shown, "0 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb").as_bytes()).unwrap();
+    assert!(!r.doc.layers[0].visible);
+    let texts = art_texts(&r.doc);
+    assert_eq!(texts[0].runs[0].style.fill.color(), Some(Color::gray(1.0)));
+    assert!(texts[0].type_path_appearance().is_none_or(|a| a.items.is_empty()), "{:?}", texts[0].type_path_appearance());
+    assert!(r.hidden_unread.contains("pattern fills"), "{:?}", r.hidden_unread);
+    assert!(r.unread.is_empty() && !r.warnings.iter().any(|w| w == TYPE_PATTERN_BLACK), "{:?}", r.warnings);
+}
+
+/// Type painted with a pattern that isn't read makes the opacity mask or the symbol it is in
+/// incomplete, so the page's art stands in for the whole object; with a color it is read.
+#[test]
+fn legacy_type_with_an_unread_pattern_in_a_mask_or_a_symbol() {
+    let typed = |paint: &str| format!("0 To\n1 0 0 1 0 0 0 Tp\nTP\n0 Tr\n{paint}\n/_Helvetica 12 Tf\n(A) Tx\nTO\n");
+    let (unread, read_paint) = (typed(&format!("{ABSENT} p")), typed("0 0 0 1 k"));
+    let owner = |art: &str| {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Linked) ,\n; (AI9_Mask) ,\n;\n");
+        format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 10.0, 10.0), on_hidden_lines(&mask))
+    };
+    let masked = |art: &str| read_ok(&layer(&format!("u\n{}U\n", owner(art))));
+    assert_unread(&masked(&unread), "pattern fills");
+    // With no group round the masked object, the layers aren't read, as for a path in the mask.
+    let e = read(stream(&layer(&owner(&unread))).as_bytes()).unwrap_err();
+    assert!(e.contains("pattern fills"), "{e}");
+    assert!(masked(&read_paint).unread.is_empty());
+    // An `Xw` inside the text object hides or shows the art after it, not the type, whether its
+    // characters or its frame have the pattern.
+    let framed =
+        format!("1 To\n1 0 0 1 0 10 0 Tp\n{ABSENT} p\n{}f\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(A) Tx\nTO\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    for (what, text) in [("characters", &unread), ("frame", &framed)] {
+        let ends = |xw: &str| text.replace("TO\n", &format!("{xw} Xw\nTO\n"));
+        let shown = masked(&format!("{}{}0 Xw\n", dot(), ends("1")));
+        assert_eq!(shown.unread.len(), 1, "{what}: type that shows makes the mask incomplete");
+        assert_unread(&shown, "pattern fills");
+        let hidden = masked(&format!("{}1 Xw\n{}", dot(), ends("0")));
+        assert!(hidden.unread.is_empty(), "{what}: hidden type doesn't make the mask incomplete: {:?}", hidden.unread);
+        assert!(hidden.hidden_unread.contains("pattern fills"), "{what}: {:?}", hidden.hidden_unread);
+    }
+    let instanced = |art: &str| {
+        let defs = symbols(&symbol("Typed", &(dot() + art), 5));
+        let body = layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+        read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}{body}"))
+    };
+    let r = instanced(&unread);
+    assert!(r.doc.symbols.is_empty());
+    assert_unread(&r, "symbols");
+    let r = instanced(&read_paint);
+    assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+    assert!(r.unread.is_empty());
+}
+
 /// An area frame keeps its gradient fill and the stroke requested by `1 BB` or `2 BB`.
 /// After uppercase `F`, only `2 BB` closes the frame before stroking it.
 /// Neither paint changes the next path's solid fill or adds a stroke to it.

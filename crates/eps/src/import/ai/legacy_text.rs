@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
 };
@@ -52,6 +52,8 @@ const MAX_STORY_TABS: usize = 1 << 20;
 const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 /// A pattern on the frame or path of type that isn't read: that fill or stroke is left out.
 const TYPE_PATH_PATTERN_LEFT_OUT: &str = "pattern fills on the frame or path of type were left out";
+/// Characters are filled or stroked with a pattern that isn't read: that fill or stroke is black.
+const TYPE_PATTERN_BLACK: &str = "type painted with a pattern that couldn't be read opens in black";
 /// Most values read before one operator in a re-encoding section.
 const MAX_ENCODING_VALUES: usize = 1024;
 /// Most text paths read in one text object (its linked areas); the frames of others are left out,
@@ -131,6 +133,8 @@ pub(super) struct LegacyText {
     past_limit: bool,
     /// The story: the characters after every text path, in file order.
     runs: Vec<TextRun>,
+    /// Characters of the story other than white space were painted with a pattern that isn't read.
+    unread_paint: bool,
     /// The paragraphs' attributes, as they were at the first character of each, by runs of
     /// paragraphs with the same attributes.
     paras: Vec<ParaRun>,
@@ -976,8 +980,18 @@ impl Reader<'_> {
             2 | 6 => (true, true),
             _ => (false, false),
         };
-        style.fill = if fill { gs.fill.clone() } else { Paint::None };
-        style.stroke = if stroke { gs.stroke.clone() } else { Paint::None };
+        // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
+        // set before it. A gray black (`0 g`) is black ink alone in a CMYK file; which model the
+        // file has isn't settled until its end.
+        let (unread_fill, unread_stroke) = (fill && self.pending_unread_fill, stroke && self.pending_unread_stroke);
+        t.unread_paint |= (unread_fill || unread_stroke) && decoded.chars().any(|c| !c.is_whitespace());
+        let paint = |painted: bool, unread: bool, set: &Paint| match (painted, unread) {
+            (false, _) => Paint::None,
+            (true, true) => Paint::solid(Color::gray(1.0)),
+            (true, false) => set.clone(),
+        };
+        style.fill = paint(fill, unread_fill, &gs.fill);
+        style.stroke = paint(stroke, unread_stroke, &gs.stroke);
         style.stroke_width = if stroke { gs.line_width() } else { 0.0 };
         (style.stroke_cap, style.stroke_join, style.stroke_miter_limit, style.stroke_dash) = (gs.cap, gs.join, gs.miter, gs.dash.clone());
         (style.overprint_fill, style.overprint_stroke) = (gs.overprint_fill, gs.overprint_stroke);
@@ -1019,13 +1033,31 @@ impl Reader<'_> {
         push_run(&mut t.runs, text, style);
     }
 
+    /// A text object just added has a fill or stroke whose pattern isn't read, on its frame or path
+    /// or on its characters: `warning` says how it opens where it shows. The type is kept rather than
+    /// replaced by page art, which would match only its frame or path and drop the characters.
+    /// `on_hidden_line`: it is on `%_` lines; `hidden_object`: its own state hides it, whatever an
+    /// `Xw` inside the text object set for the art after it.
+    fn unread_type_paint(&mut self, on_hidden_line: bool, hidden_object: bool, warning: &str) {
+        // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
+        if self.pattern.is_some() {
+            self.unsupported.insert("pattern fills".into());
+        } else if (on_hidden_line && !self.in_mask()) || hidden_object || !self.shown() {
+            self.hidden_unread.insert("pattern fills".into());
+        } else if !self.defer_to_mask("pattern fills") {
+            // A symbol's art without a pattern it has in the file is not a complete definition.
+            self.left_out_of_symbol();
+            self.warn(warning);
+        }
+    }
+
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
     /// area, threaded in file order: the first frame holds the story, and the flow from area to
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
     /// object's dictionary that follows names the first one ([`Reader::each_linked_frame`]).
     /// Point type is read at its first text path; area type and type on a path at the first one
-    /// that has a frame or path (else at the first one, as point type). Unresolved frame paint
-    /// follows ordinary paths' handling for patterns, hidden art, masks, and unread objects.
+    /// that has a frame or path (else at the first one, as point type). Patterns that aren't read,
+    /// on a frame or path or on characters, are reported by [`Self::unread_type_paint`].
     pub(super) fn end_text(&mut self, hidden: bool) -> Result<(), String> {
         let Some(mut t) = self.text.take() else { return Ok(()) };
         if t.runs.is_empty() {
@@ -1125,21 +1157,12 @@ impl Reader<'_> {
                 f.clips.push(f.children.len());
             }
             self.add(node, t.hidden || hidden)?;
-            // A type path fill or stroke whose pattern isn't read is left out with a warning; the
-            // type is kept rather than replaced by page art, which would match only its frame or
-            // path and drop the characters.
-            // In a pattern tile or an opacity mask, the art is incomplete as it is for a path.
-            if unread && self.pattern.is_some() {
-                self.unsupported.insert("pattern fills".into());
-            } else if unread && (((t.hidden || hidden) && !self.in_mask()) || t.gs.hidden || !self.shown()) {
-                self.hidden_unread.insert("pattern fills".into());
-            } else if unread && self.in_mask() {
-                self.unreadable("pattern fills", false);
-            } else if unread {
-                // A symbol's art missing a fill or stroke is not a complete definition.
-                self.left_out_of_symbol();
-                self.warn(TYPE_PATH_PATTERN_LEFT_OUT);
+            if unread {
+                self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATH_PATTERN_LEFT_OUT);
             }
+        }
+        if t.unread_paint {
+            self.unread_type_paint(t.hidden || hidden, t.gs.hidden, TYPE_PATTERN_BLACK);
         }
         if frames.len() > 1 {
             self.doc.text_threads.push(frames);

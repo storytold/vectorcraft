@@ -1034,7 +1034,7 @@ impl<'a> Reader<'a> {
     /// Keep what an opacity mask's art doesn't read with the mask, until its dictionary says
     /// whether the mask is enabled. Whether art of a mask is being read. Operators it doesn't know
     /// are kept up to 16, as [`Reader::note_unknown`] keeps them.
-    fn defer_to_mask(&mut self, what: &str) -> bool {
+    pub(super) fn defer_to_mask(&mut self, what: &str) -> bool {
         let Some(f) = self.frames.iter_mut().rev().find(|f| matches!(f.kind, Kind::Mask)) else { return false };
         let full = what.starts_with('`') && f.unread.iter().filter(|w| w.starts_with('`')).count() >= 16;
         if !full && !f.unread.iter().any(|w| w == what) {
