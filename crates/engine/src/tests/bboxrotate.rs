@@ -323,10 +323,13 @@ fn vertical_shear_of_graph_keeps_graph_angle_on_data_edit() {
 #[test]
 fn vertical_shear_of_guide_path_keeps_box_angle() {
     let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 50.0);
     s.execute("guide.add", &json!({"vertical": false, "pos": 100})).unwrap();
-    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
     let r = s.execute("object.shear", &json!({"axis": "vertical", "angle": 20, "guideLines": false})).unwrap();
-    let path = NodeId(r["ids"][0].as_u64().unwrap());
+    let ids: Vec<NodeId> = r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
+    let path = ids.into_iter().find(|&id| id != a).expect("guide path created alongside the art");
     assert_eq!(angle(&s, path), 0.0, "guide path created by a shear keeps an upright box");
 }
 
@@ -365,6 +368,7 @@ fn break_link_of_rotated_stretched_reset_symbol_keeps_reset_box_angle() {
     assert_eq!(angle(&s, inst), 0.0);
     expand_instance(&mut s, "symbol.breakLink", inst);
     let angles = art_angles(&s);
+    assert!(angles.len() > 1, "the group and its art have angles: {angles:?}");
     assert!(angles.iter().all(|a| near(*a, 0.0)), "every nested box keeps the reset 0° angle after breakLink: {angles:?}");
 }
 
