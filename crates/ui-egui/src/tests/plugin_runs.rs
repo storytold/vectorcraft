@@ -1055,6 +1055,13 @@ fn on_the_web_a_filter_that_calls_commands_holds_the_documents_until_it_ends() {
     assert!(export_progress::now(&app) - shown.started >= export_progress::DELAY, "shown before the delay");
     assert_eq!((shown.cancel, shown.hide), ("plugin.cancelRuns", None), "with Cancel only");
     assert_eq!(app.run("plugin.hideRuns", json!({})).unwrap_err(), e, "only Cancel goes through");
+    // The interaction it holds does not keep its own window away.
+    assert!(app.session.in_interaction());
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut draw = || crate::tests_labels::shapes_text(&crate::testing::part_frame(&mut app, &ctx, Default::default(), export_progress::show));
+    draw(); // a new window measures itself unseen first
+    let texts = draw();
+    assert!(texts.contains("The plug-in is computing…") && texts.contains("Cancel"), "{texts}");
     fake.ready(1);
     plugin_runs::poll(&mut app);
     fake.serve(1);
