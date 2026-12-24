@@ -3,7 +3,7 @@ use super::kind::NodeKind;
 use super::live_shape::LiveShape;
 use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
-use craft_geom::{Affine, Point};
+use craft_geom::{Affine, Point, Rect};
 
 /// The clipping child and separated paint excluded from its parent's geometry effects.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -252,6 +252,16 @@ pub struct NodeExtras {
     /// The clip group holds the tiles of a pattern fill that an envelope bent. Only art expanded
     /// with [`crate::live::Hooks::mark_pattern_tiles`] has the mark; documents do not save it.
     pub pattern_tiles: bool,
+    /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
+    /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
+    /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
+    /// Documents do not save it.
+    pub slicing_box: Option<Rect>,
+    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
+    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
+    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
+    /// with those squares here. Documents do not save it.
+    pub layout_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -320,6 +330,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clipping: false,
     repeater_copies: false,
     pattern_tiles: false,
+    slicing_box: None,
+    layout_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
