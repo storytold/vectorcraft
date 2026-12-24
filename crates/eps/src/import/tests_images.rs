@@ -743,6 +743,24 @@ fn the_data_of_an_image_too_large_to_hold_is_skipped() {
     }
 }
 
+/// Once an image is left out because the program's memory is used up, the memory budget refuses
+/// every byte asked for: the operators and names read after it ask for none, so the art they draw
+/// still opens. The strings leave less of the 1 GiB than the rows of the image need.
+#[test]
+fn art_after_an_image_left_out_for_memory_still_opens() {
+    let packed = crate::ps::ascii85(&crate::ps::deflate(&[0u8; 64]));
+    let r = read(&format!(
+        "250 {{ 4194304 string pop }} repeat\n\
+         10000 10000 8 [1 0 0 1 0 0] currentfile /ASCII85Decode filter /FlateDecode filter image\n{packed}\n\
+         0 0 1 setrgbcolor /X 10 def X X 80 80 rectfill"
+    ));
+    assert!(r.warnings.iter().any(|w| w.contains("too large to read")), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);
+    let o = super::tests::objects(&r.document);
+    assert_eq!(o.len(), 1, "{:?}", r.warnings);
+    assert_eq!(super::tests::fill(&o[0]), Some(&vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))));
+}
+
 /// Measuring the data of an image too large to hold decompresses it, and that is charged to the
 /// operation budget: a program kept in a reusable stream, whose image over compressed zeros is
 /// left out and measured again each time a loop runs the stream from its start, runs out of the

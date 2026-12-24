@@ -779,13 +779,13 @@ impl<'a> Interp<'a> {
         if immediate { self.resolve(o, 0) } else { Ok(o) }
     }
 
-    /// Count the storage of the string, name or procedure the scanner just made against
-    /// [`MAX_MEMORY`], and the time to build it.
+    /// Count the storage of the string or procedure the scanner just made against [`MAX_MEMORY`],
+    /// and the time to build it. Names count by [`Self::count_name`].
     fn charge_scanned(&mut self, o: &Obj, depth: usize) -> Res {
         match o {
-            Obj::Str(_) | Obj::Name(_) | Obj::Exec(_) => {
-                self.alloc(o.text_len())?;
-                self.spend_bytes(o.text_len())
+            Obj::Str(s) => {
+                self.alloc(s.len())?;
+                self.spend_bytes(s.len())
             }
             Obj::Array { items, .. } if depth < MAX_DEPTH as usize => {
                 self.alloc(items.len().saturating_mul(std::mem::size_of::<Obj>()))?;
