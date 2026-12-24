@@ -330,7 +330,7 @@ fn follow_carried(copy: &mut Node, original: &Node, id: NodeId, a: Affine) {
 
 /// Is `e` a visible live-effect plug-in whose manifest declares `paintOutput`: its id's plug-in id,
 /// else `None`.
-fn painted_plugin(e: &Effect) -> Option<&str> {
+pub(crate) fn painted_plugin(e: &Effect) -> Option<&str> {
     let id = vectorcraft_plugins::effect::plugin_id(&e.id).filter(|_| e.visible)?;
     vectorcraft_plugins::effect::paints_output(id).then_some(id)
 }

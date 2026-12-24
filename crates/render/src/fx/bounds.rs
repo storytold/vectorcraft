@@ -1232,7 +1232,9 @@ fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
                 };
                 let region = effects::clip_outline(c).map(|(bp, _)| bp.bounding_box().inflate(s, s));
                 let painted = if has_fx(c) { visual_bounds(symbols, c) } else { None };
-                craft_geom::union_opt(craft_geom::union_opt(Some(b), region), painted).unwrap_or(b)
+                // A stroke that a Transform effect scales is drawn at its scaled weight.
+                let scaled = c.clip_paint().stroke.filter(effects::has_transform_options).and_then(|s| cull_bounds(symbols, &s));
+                [region, painted, scaled].into_iter().fold(Some(b), craft_geom::union_opt).unwrap_or(b)
             } else {
                 b
             }
