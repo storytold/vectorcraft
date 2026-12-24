@@ -293,10 +293,11 @@ mod tests {
         let first_copy = first._lease.0.try_clone().unwrap();
         first.complete().unwrap();
         let second = Session::begin(Some(&fixture.0), "second", None).unwrap();
-        assert!(second.is_some(), "a completed session frees the lease");
+        assert!(second.as_ref().is_some_and(|session| !session.previous_unclean()), "a completed session frees the lease and its record");
         let second_copy = second.as_ref().map(|session| session._lease.0.try_clone().unwrap());
         drop(second);
-        assert!(Session::begin(Some(&fixture.0), "third", None).unwrap().is_some(), "a dropped session frees the lease");
+        let third = Session::begin(Some(&fixture.0), "third", None).unwrap();
+        assert!(third.is_some_and(|session| session.previous_unclean()), "a dropped session frees the lease and leaves its record");
         drop((first_copy, second_copy));
     }
 

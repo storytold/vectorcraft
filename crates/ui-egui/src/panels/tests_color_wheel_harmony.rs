@@ -166,7 +166,8 @@ fn ui_color_wheel_harmony_errors_are_translated() {
 #[test]
 fn the_wheel_offers_fifteen_rules_without_monochromatic() {
     let rules: Vec<Harmony> = harmony_rules().collect();
-    assert!(!rules.is_empty());
+    assert_eq!(rules.len(), 15);
+    // test-lint: allow all-unguarded Harmony::ALL is a constant list of the 21 rules
     assert!(Harmony::ALL.into_iter().all(|h| rules.contains(&h) == h.hues_differ()));
 }
 
