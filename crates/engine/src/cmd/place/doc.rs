@@ -74,6 +74,7 @@ use craft_cfb::CompoundFile;
 use vectorcraft_doc::text::Kashida;
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+use super::stories::{NOTE_NAMES, story_end};
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 
@@ -1546,32 +1547,16 @@ impl<'a> Reader<'a> {
         let from = std::mem::take(&mut self.story);
         let cell = self.cell_end.take();
         let last = self.pending.take().or(cell).unwrap_or_else(|| (self.para, self.spans.last().map_or(Chars::default(), |s| s.1)));
-        // The first of the breaks after the story's last text: its run, its place there, its
-        // formatting, and the number of breaks from it on.
-        let mut cut: Option<(usize, usize, Chars, usize)> = None;
-        let mut breaks = 0;
-        let mut blank = true;
-        'story: for i in (from.spans.saturating_sub(1)..self.spans.len()).rev() {
-            let Some((s, chars)) = self.spans.get(i) else { continue };
-            let own = if i + 1 == from.spans { from.last } else { 0 };
-            for (at, c) in s.get(own..).unwrap_or_default().char_indices().rev() {
-                if c == '\n' {
-                    breaks += 1;
-                    cut = Some((i, own + at, *chars, breaks));
-                } else if !c.is_whitespace() {
-                    blank = false;
-                    break 'story;
-                }
-            }
-        }
+        let (blank, cut) = story_end(&self.spans, from.spans, from.last);
         if blank {
             // Nothing of the story is kept.
             self.keep(from.spans, from.last, from.paras);
             self.pending = from.pending;
-        } else if let Some((i, at, mark, breaks)) = cut {
-            let paras = self.paras.len().saturating_sub(breaks);
+        } else if let Some(cut) = cut {
+            let paras = self.paras.len().saturating_sub(cut.breaks);
+            let mark = self.spans.get(cut.span).map_or(Chars::default(), |s| s.1);
             self.pending = self.paras.get(paras).map(|para| (*para, mark));
-            self.keep(i + 1, at, paras);
+            self.keep(cut.span + 1, cut.at, paras);
         } else {
             self.pending = Some(last);
         }
@@ -1817,12 +1802,12 @@ impl<'a> Reader<'a> {
         if self.seen.unread_anchors {
             out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
         }
-        for ((name, notes), _) in notes::NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
+        for ((name, notes), _) in NOTE_NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
             // The document may number them in another way.
             let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
             out.push(format!("the Word document's {name} were placed after its text{numbered}"));
         }
-        for (name, _) in notes::NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
+        for (name, _) in NOTE_NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
             out.push(format!("the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out"));
         }
         let names = ["footnotes", "headers and footers", "comments", "endnotes", "text boxes"];

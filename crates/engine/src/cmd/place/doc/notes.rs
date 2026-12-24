@@ -16,17 +16,12 @@
 //!   the ones that are placed. Starting numbers, restarts at pages or sections and other number
 //!   formats (section properties) are not read. This numbering is VectorCraft's own.
 
-use vectorcraft_doc::text::NumberStyle;
-
+use super::super::stories::note_number;
 use super::boxes::{clipped, entries};
 use super::{Char, Fib, Piece, Result, main_text, text, too_long, u16_at, u32_at};
 
-/// The names of the kinds of notes in warnings, in the order of [`append`]'s lists.
-pub(super) const NAMES: [&str; 2] = ["footnotes", "endnotes"];
 /// The FibRgFcLcb97 pairs of the footnotes' and the endnotes' references and text.
 const PLCS: [(usize, usize); 2] = [(2, 3), (46, 47)];
-/// The kinds' automatic numbers.
-const NUMBERS: [NumberStyle; 2] = [NumberStyle::Arabic, NumberStyle::LowerRoman];
 /// The sizes of a CP and of an aFtnIdx or aEndIdx.
 const CP: usize = 4;
 const INDEX: usize = 2;
@@ -80,7 +75,7 @@ impl Notes {
 /// about in their order.
 pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
     let mut mark = None;
-    for (kind, style) in notes.iter_mut().zip(NUMBERS) {
+    for (index, kind) in notes.iter_mut().enumerate() {
         while kind.list.get(kind.next).is_some_and(|n| n.reference < at) {
             kind.next += 1;
         }
@@ -88,7 +83,7 @@ pub(super) fn refer(notes: &mut [Notes; 2], at: usize) -> Option<String> {
         note.shown = true;
         if note.automatic {
             kind.count += 1;
-            note.number = Some(style.format(kind.count));
+            note.number = Some(note_number(index, kind.count));
             mark = mark.or_else(|| note.number.clone());
         }
     }

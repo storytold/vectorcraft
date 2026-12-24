@@ -1,6 +1,6 @@
 //! Placing an RTF file: its text set as area type with the character and paragraph formatting
 //! VectorCraft has, read as the Rich Text Format (RTF) Specification 1.9.1 describes the format
-//! (<https://www.microsoft.com/en-us/download/details.aspx?id=10725>).
+//! (<https://officeprotocoldoc.z19.web.core.windows.net/files/Archive_References/%5BMSFT-RTF%5D.pdf>).
 //!
 //! - Text: `\par`, `\line` and `\sect` start a new paragraph, and so does `\row` (the end of a
 //!   table row, whose cells, ended by `\cell` or `\nestcell`, are separated by tabs). `\tab` is a
@@ -16,20 +16,32 @@
 //!   right and first-line indents, space before and after, and direction (`\rtlpar`, `\ltrpar`).
 //!   `\ql` and `\qr` are the left and right edges in either direction, and a justified (`\qj`)
 //!   paragraph marked right to left (`\rtlpar`) ends its last line on the right.
+//! - Notes: a `\footnote` group (`\*\footnote` too) holds a footnote, or an endnote with
+//!   `\ftnalt`, and starts in the default formatting. The footnotes and then the endnotes are
+//!   placed after the document's text, each from a new paragraph, in their order in the file and
+//!   without the blank paragraphs at their ends. An automatic number (`\chftn`) is placed as text
+//!   before the note's group, where the last one of that paragraph is, and in the note: 1, 2, 3 for
+//!   footnotes and i, ii, iii for endnotes, counted through the document. A note without one keeps
+//!   the mark its text has and is not counted. A note in hidden text, in another note, or in a
+//!   group nested deeper than [`MAX_GROUPS`] is left out with a warning. The order and the numbers
+//!   are VectorCraft's own; a file that gives its notes a starting number, restarts or another
+//!   number format gets a warning that its own numbering is left out.
 //!
 //! Other control words are skipped, and so are hidden text (`\v`) and the groups of destinations
-//! that are not the document's text: every `\*` destination, the style sheet, document
-//! information, pictures, objects, shapes, headers, footers, notes, note separators, the text for
+//! that are not the document's text: every other `\*` destination, the style sheet, document
+//! information, pictures, objects, shapes, headers, footers, note separators, the text for
 //! readers without nested tables (`\nonesttables`) and field instructions (a field's result is
-//! read).
+//! read), with the notes in them.
 //! Groups nested deeper than [`MAX_GROUPS`] share the formatting of the deepest one read, and a
-//! file with more than [`MAX_PARAGRAPHS`] paragraphs or [`MAX_RUNS`] runs of one formatting is
+//! file whose text and notes together have more than [`MAX_PARAGRAPHS`] paragraphs, more than
+//! [`MAX_RUNS`] runs of one formatting or more than [`text::MAX_TEXT`] bytes of note numbers is
 //! refused.
 
 use std::collections::HashMap;
 
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+use super::stories::{NOTE_NAMES, note_number, story_end};
 use super::text::{self, Story};
 use super::{Paint, Result, bad, fileio};
 
@@ -97,8 +109,9 @@ pub(super) fn is_complete(bytes: &[u8]) -> bool {
     false
 }
 
-/// The text of an RTF file's `bytes` with its character and paragraph formatting.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
+/// The text of an RTF file's `bytes`, then its footnotes and endnotes, with their character and
+/// paragraph formatting, and a warning for each thing about the notes that is left out.
+pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if bytes.len() > text::MAX_TEXT {
         return Err(bad(cmd, format!("the RTF file is too large to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
     }
@@ -199,6 +212,23 @@ fn control_word(bytes: &[u8], at: usize) -> (&str, Option<i32>, usize) {
     (word, n, end)
 }
 
+/// The kind of notes (of [`NOTE_NAMES`]) that the document or section control word `w` with
+/// parameter `v` numbers in another way than [`note_number`]: from another number, again on each
+/// page or in each section, or in another format.
+fn numbered_kind(w: &str, v: i32) -> Option<usize> {
+    let w = w.strip_prefix('s').unwrap_or(w);
+    let (kind, w, format) = match w.strip_prefix("aftn") {
+        Some(w) => (1, w, "nrlc"),
+        None => (0, w.strip_prefix("ftn")?, "nar"),
+    };
+    let other = match w {
+        "start" => v != 1,
+        "restart" | "rstpg" => true,
+        _ => w.starts_with('n') && w != format,
+    };
+    other.then_some(kind)
+}
+
 /// What the characters of the current group are part of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Dest {
@@ -291,6 +321,60 @@ impl Default for Group {
     }
 }
 
+/// The document's text or a note as it is read, or the notes of one kind.
+#[derive(Default)]
+struct Flow {
+    /// The text, in runs of one character formatting; paragraphs end with `\n`.
+    spans: Vec<(String, Chars)>,
+    /// The formatting of each paragraph that has ended.
+    paras: Vec<Para>,
+    /// The formatting of the paragraph being read, as at its last character or paragraph
+    /// formatting word.
+    last: Para,
+    /// A cell just ended: a tab goes before the next character of its row.
+    cell_tab: bool,
+}
+
+impl Flow {
+    /// Ends the last paragraph and drops the blank ones at the end; whether the text is blank.
+    fn end(&mut self) -> bool {
+        self.paras.push(self.last);
+        let (blank, cut) = story_end(&self.spans, 0, 0);
+        if let Some(cut) = cut {
+            self.spans.truncate(cut.span + 1);
+            if let Some((s, _)) = self.spans.last_mut() {
+                s.truncate(cut.at);
+            }
+            self.paras.truncate(self.paras.len().saturating_sub(cut.breaks));
+        }
+        blank
+    }
+
+    /// Adds `next` from a new paragraph; both have ended.
+    fn append(&mut self, next: Flow) {
+        if let Some((s, _)) = self.spans.last_mut() {
+            s.push('\n');
+        }
+        self.spans.extend(next.spans);
+        self.paras.extend(next.paras);
+    }
+}
+
+/// The note being read.
+struct Note {
+    /// How many groups are open around its text.
+    depth: usize,
+    /// A footnote (0) or an endnote (1).
+    kind: usize,
+    /// The place of its automatic number in the document's text, a run and a byte in it, until the
+    /// number is written there.
+    reference: Option<(usize, usize)>,
+    /// Its automatic number, once it is counted.
+    number: Option<String>,
+    /// The document's text before it.
+    main: Flow,
+}
+
 #[derive(Default)]
 struct Reader {
     group: Group,
@@ -310,16 +394,22 @@ struct Reader {
     skip: usize,
     /// The high surrogate of a character written as two `\uN`.
     high: Option<u16>,
-    /// A cell just ended: a tab goes before the next character of its row.
-    cell_tab: bool,
-    /// The text, in runs of one character formatting; paragraphs end with `\n`.
-    spans: Vec<(String, Chars)>,
-    /// The formatting of each paragraph that has ended.
-    paras: Vec<Para>,
-    /// The formatting of the paragraph being read, as at its last character or paragraph
-    /// formatting word.
-    last: Para,
-    /// Past [`MAX_PARAGRAPHS`] or [`MAX_RUNS`].
+    /// The text being read: the document's, or that of `note`.
+    flow: Flow,
+    note: Option<Note>,
+    /// The last `\chftn` of the document's paragraph: a run of its text and a byte in it.
+    reference: Option<(usize, usize)>,
+    /// The footnotes and the endnotes read, and how many of each are numbered.
+    notes: [Flow; 2],
+    counts: [u32; 2],
+    /// The bytes of note numbers in the text and the notes.
+    numbers: usize,
+    /// The document numbers its footnotes and its endnotes in another way than [`note_number`].
+    own_numbering: [bool; 2],
+    /// Notes in hidden text were left out, and ones in other notes or nested too deep.
+    hidden_notes: bool,
+    nested_notes: bool,
+    /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or the most `numbers`.
     full: bool,
 }
 
@@ -345,6 +435,9 @@ impl Reader {
         }
         if self.group.dest == Dest::Fonts {
             self.commit_font();
+        }
+        if self.note.as_ref().is_some_and(|n| n.depth == self.stack.len()) {
+            self.end_note();
         }
         match self.stack.pop() {
             Some(g) => {
@@ -389,10 +482,10 @@ impl Reader {
     fn text(&mut self, c: char) {
         match self.group.dest {
             Dest::Body if self.group.chars.hidden => {}
+            // A line feed written as an escape: each `\n` of the text ends a paragraph.
+            Dest::Body if c == '\n' => self.end_paragraph(),
             Dest::Body => {
-                if std::mem::take(&mut self.cell_tab) {
-                    self.push('\t');
-                }
+                self.cell_tab();
                 self.push(c);
             }
             Dest::Fonts if c == ';' => self.commit_font(),
@@ -402,19 +495,39 @@ impl Reader {
         }
     }
 
-    /// Adds `c` to the document's text in the current character formatting.
-    fn push(&mut self, c: char) {
-        let chars = self.group.chars;
-        let runs = self.spans.len();
-        match self.spans.last_mut() {
-            Some((s, f)) if *f == chars => s.push(c),
-            _ if runs >= MAX_RUNS => {
-                self.full = true;
-                return;
-            }
-            _ => self.spans.push((c.to_string(), chars)),
+    /// Writes the tab after a cell that has just ended.
+    fn cell_tab(&mut self) {
+        if std::mem::take(&mut self.flow.cell_tab) {
+            self.push('\t');
         }
-        self.last = self.group.para;
+    }
+
+    /// Adds `c` to the text being read in the current character formatting.
+    fn push(&mut self, c: char) {
+        if let Some(s) = self.span() {
+            s.push(c);
+        }
+    }
+
+    /// The last run of the text being read, a new one when the formatting has changed. None past
+    /// [`MAX_RUNS`].
+    fn span(&mut self) -> Option<&mut String> {
+        let chars = self.group.chars;
+        if self.flow.spans.last().is_none_or(|(_, f)| *f != chars) {
+            if self.total(|f| f.spans.len()) >= MAX_RUNS {
+                self.full = true;
+                return None;
+            }
+            self.flow.spans.push((String::new(), chars));
+        }
+        self.flow.last = self.group.para;
+        self.flow.spans.last_mut().map(|(s, _)| s)
+    }
+
+    /// The sum of `count` over the document's text and the notes read so far.
+    fn total(&self, count: fn(&Flow) -> usize) -> usize {
+        let main = self.note.as_ref().map(|n| &n.main);
+        self.notes.iter().chain(main).chain([&self.flow]).map(count).sum()
     }
 
     /// Ends the paragraph being read (unless its mark is hidden text).
@@ -422,13 +535,95 @@ impl Reader {
         if self.group.dest != Dest::Body || self.group.chars.hidden {
             return;
         }
-        self.cell_tab = false;
-        if self.paras.len() >= MAX_PARAGRAPHS {
+        self.flow.cell_tab = false;
+        self.reference = None;
+        if self.total(|f| f.paras.len()) >= MAX_PARAGRAPHS {
             self.full = true;
             return;
         }
-        self.paras.push(self.group.para);
+        self.flow.paras.push(self.group.para);
         self.push('\n');
+    }
+
+    /// `\footnote`: the rest of the group is a note, in the default formatting.
+    fn open_note(&mut self) {
+        let hidden = self.group.chars.hidden;
+        let nested = self.note.is_some() || self.overflow > 0;
+        self.hidden_notes |= hidden;
+        self.nested_notes |= nested && !hidden;
+        // A number before a note that is left out is not that of the next one.
+        let reference = self.reference.take();
+        if hidden || nested {
+            self.group.dest = Dest::Skip;
+            return;
+        }
+        self.group.chars = Chars::default();
+        self.group.para = Para::default();
+        self.note = Some(Note { depth: self.stack.len(), kind: 0, reference, number: None, main: std::mem::take(&mut self.flow) });
+    }
+
+    /// `\chftn`: the place of a note's automatic number, in the note or in the document's text
+    /// before it.
+    fn note_mark(&mut self) {
+        if self.group.dest != Dest::Body || self.group.chars.hidden {
+            return;
+        }
+        if self.note.is_some() {
+            let number = self.number();
+            self.count_bytes(&number);
+            number.chars().for_each(|c| self.text(c));
+            return;
+        }
+        self.cell_tab();
+        let at = self.span().map(|s| s.len());
+        self.reference = self.flow.spans.len().checked_sub(1).zip(at);
+    }
+
+    /// The automatic number of the note being read, which is counted and written at its reference
+    /// the first time.
+    fn number(&mut self) -> String {
+        let Some(note) = &mut self.note else { return String::new() };
+        if let Some(number) = &note.number {
+            return number.clone();
+        }
+        let Some(count) = self.counts.get_mut(note.kind) else { return String::new() };
+        *count += 1;
+        let number = note_number(note.kind, *count);
+        note.number = Some(number.clone());
+        if let Some((span, at)) = note.reference.take()
+            && let Some((s, _)) = note.main.spans.get_mut(span)
+        {
+            s.insert_str(at, &number);
+            self.count_bytes(&number);
+        }
+        number
+    }
+
+    /// Counts the bytes of `number`, written once, toward the most.
+    fn count_bytes(&mut self, number: &str) {
+        self.numbers += number.len();
+        self.full |= self.numbers > text::MAX_TEXT;
+    }
+
+    /// Ends the note being read, if any, and goes on with the document's text. A blank note places
+    /// nothing but its number.
+    fn end_note(&mut self) {
+        if self.note.as_ref().is_some_and(|n| n.reference.is_some()) {
+            self.number();
+        }
+        let Some(note) = self.note.take() else { return };
+        let mut text = std::mem::replace(&mut self.flow, note.main);
+        if text.end() {
+            return;
+        }
+        if let Some(notes) = self.notes.get_mut(note.kind) {
+            if notes.spans.is_empty() {
+                *notes = text;
+            } else {
+                notes.append(text);
+            }
+        }
+        self.full |= self.total(|f| f.paras.len()) > MAX_PARAGRAPHS;
     }
 
     /// Unicode character (or UTF-16 code unit) `n`, a negative `n` standing for `n + 65536`.
@@ -468,12 +663,18 @@ impl Reader {
             self.group.dest = parent.dest;
             return;
         }
-        // An ignorable destination (`\*`): VectorCraft reads none of them.
-        if starred {
+        // An ignorable destination (`\*`): VectorCraft reads none of them but notes, which some
+        // writers mark so.
+        if starred && w != "footnote" {
             self.group.dest = Dest::Skip;
             return;
         }
         if self.group.dest == Dest::Skip {
+            // A number before a note that is left out is not that of the next one, but a note in the
+            // ANSI group of a `\upr` group is read from the Unicode one.
+            if w == "footnote" && !self.stack.iter().any(|g| g.upr) {
+                self.reference = None;
+            }
             return;
         }
         // `\b`, `\b1`: on; `\b0`: off.
@@ -486,6 +687,14 @@ impl Reader {
             "fonttbl" => self.group.dest = Dest::Fonts,
             "colortbl" => self.group.dest = Dest::Colors,
             "upr" => self.group.upr = true,
+            "footnote" if self.group.dest == Dest::Body => self.open_note(),
+            // An endnote, unless the note has its number already.
+            "ftnalt" => {
+                if let Some(note) = self.note.as_mut().filter(|n| n.number.is_none()) {
+                    note.kind = 1;
+                }
+            }
+            "chftn" => self.note_mark(),
             "stylesheet" | "info" | "pict" | "object" | "shp" | "nonshppict" | "header" | "headerl" | "headerr" | "headerf" | "footer"
             | "footerl" | "footerr" | "footerf" | "footnote" | "annotation" | "fldinst" | "pn" | "listtable" | "listoverridetable" | "revtbl"
             | "rsidtbl" | "filetbl" | "bkmkstart" | "bkmkend" | "xe" | "tc" | "txe" | "template" | "ftnsep" | "ftnsepc" | "ftncn" | "aftnsep"
@@ -513,14 +722,12 @@ impl Reader {
             "u" => self.unicode(v),
             "par" | "line" | "sect" => self.end_paragraph(),
             "row" | "nestrow" => {
-                self.cell_tab = false;
+                self.flow.cell_tab = false;
                 self.end_paragraph();
             }
             "cell" | "nestcell" if self.group.dest == Dest::Body && !c.hidden => {
-                if self.cell_tab {
-                    self.push('\t');
-                }
-                self.cell_tab = true;
+                self.cell_tab();
+                self.flow.cell_tab = true;
             }
             "tab" => self.text('\t'),
             "emdash" => self.text('\u{2014}'),
@@ -567,11 +774,15 @@ impl Reader {
             "sa" => p.after = v,
             "rtlpar" => p.rtl = Some(true),
             "ltrpar" => p.rtl = Some(false),
-            _ => {}
+            _ => {
+                if let Some(own) = numbered_kind(w, n.unwrap_or(1)).and_then(|kind| self.own_numbering.get_mut(kind)) {
+                    *own = true;
+                }
+            }
         }
         // Paragraph formatting after a paragraph's last character still applies to it.
         if self.group.para != para && self.group.dest == Dest::Body {
-            self.last = self.group.para;
+            self.flow.last = self.group.para;
         }
     }
 
@@ -606,8 +817,9 @@ impl Reader {
         s
     }
 
-    /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
-    fn finish(mut self, cmd: &str) -> Result<Story> {
+    /// The document's text and then its footnotes and endnotes, without blank paragraphs at the end
+    /// of each, with each paragraph's attributes and the warnings [`import`] gives.
+    fn finish(mut self, cmd: &str) -> Result<(Story, Vec<String>)> {
         let too_many = || {
             bad(
                 cmd,
@@ -616,37 +828,37 @@ impl Reader {
                 ),
             )
         };
+        // A file cut short can end inside a note.
+        self.end_note();
+        if self.numbers > text::MAX_TEXT {
+            return Err(bad(cmd, format!("the RTF file has too many note numbers to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
+        }
         if self.full {
             return Err(too_many());
         }
-        self.paras.push(self.last);
-        let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
-        while self.paras.len() > 1
-            && let Some(at) = all.rfind('\n')
-            && all.get(at + 1..).is_some_and(|tail| tail.trim().is_empty())
-        {
-            all.truncate(at);
-            self.paras.pop();
+        let mut story = std::mem::take(&mut self.flow);
+        let mut blank = story.end();
+        for notes in std::mem::take(&mut self.notes).into_iter().filter(|n| !n.spans.is_empty()) {
+            // Notes take the place of text that is blank.
+            if std::mem::take(&mut blank) {
+                story = notes;
+            } else {
+                story.append(notes);
+            }
         }
-        if self.paras.len() > MAX_PARAGRAPHS {
+        if story.paras.len() > MAX_PARAGRAPHS {
             return Err(too_many());
         }
-        let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
-        for (s, chars) in &self.spans {
-            let piece = s.get(..keep.min(s.len())).unwrap_or_default();
-            keep -= piece.len();
-            if piece.is_empty() {
-                continue;
-            }
+        for (s, chars) in story.spans.iter().filter(|(s, _)| !s.is_empty()) {
             let style = self.style(chars);
             match runs.last_mut() {
-                Some(r) if r.style == style => r.text.push_str(piece),
-                _ => runs.push(TextRun::new(piece, style)),
+                Some(r) if r.style == style => r.text.push_str(s),
+                _ => runs.push(TextRun::new(s.as_str(), style)),
             }
         }
         let twips = |v: i32| (f64::from(v) / 20.0).clamp(-1296.0, 1296.0);
-        let paras = self
+        let paras = story
             .paras
             .iter()
             .map(|p| ParaStyle {
@@ -664,7 +876,19 @@ impl Reader {
                 ..ParaStyle::default()
             })
             .collect();
-        Ok(Story { runs, paras })
+        let mut warnings = vec![];
+        for (kind, name) in NOTE_NAMES.iter().enumerate() {
+            if self.own_numbering.get(kind) == Some(&true) && self.counts.get(kind).is_some_and(|n| *n > 0) {
+                warnings.push(format!("the RTF file's own numbering of its {name} was left out: they are numbered from {}", note_number(kind, 1)));
+            }
+        }
+        if self.hidden_notes {
+            warnings.push("the RTF file's notes in hidden text were left out".to_string());
+        }
+        if self.nested_notes {
+            warnings.push(format!("the RTF file's notes in other notes or in groups nested more than {MAX_GROUPS} deep were left out"));
+        }
+        Ok((Story { runs, paras }, warnings))
     }
 }
 
@@ -673,7 +897,14 @@ mod tests {
     use super::*;
 
     fn read(rtf: &str) -> Story {
-        import(rtf.as_bytes(), "file.place").unwrap()
+        import(rtf.as_bytes(), "file.place").unwrap().0
+    }
+
+    /// The text of an RTF document holding `body`, and the warnings.
+    fn placed(body: &str) -> (String, Vec<String>) {
+        let (story, warnings) = import(format!("{{\\rtf1\\ansi {body}}}").as_bytes(), "file.place").unwrap();
+        assert_eq!(story.paras.len(), text_of(&story).split('\n').count(), "a paragraph's attributes for each paragraph: {body}");
+        (text_of(&story), warnings)
     }
 
     fn text_of(s: &Story) -> String {
@@ -772,5 +1003,173 @@ mod tests {
         assert!(import(marks.as_bytes(), "file.place").is_err());
         let runs = format!("{{\\rtf1 {}}}", "{\\b a}b".repeat(MAX_RUNS / 2 + 1));
         assert!(import(runs.as_bytes(), "file.place").is_err());
+    }
+
+    #[test]
+    fn notes_place_after_the_text_with_their_numbers_at_their_references() {
+        let (s, warnings) = import(
+            concat!(
+                r"{\rtf1\ansi Mead{\super\chftn}{\footnote\pard\plain {\up6\chftn } See Sahlins.\par}, and Bateson{\super\chftn}",
+                r"{\footnote\ftnalt\pard\plain\qc {\b\chftn} Geertz.}{\super\chftn}{\*\footnote\pard\plain{\chftn} Boas.}.\par\par}"
+            )
+            .as_bytes(),
+            "file.place",
+        )
+        .unwrap();
+        let raised = |r: &TextRun| matches!(r.style.position, CharPosition::Superscript(_));
+        let runs: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), raised(r), r.style.baseline_shift, r.style.font_style.as_str())).collect();
+        assert_eq!(
+            runs,
+            [
+                ("Mead", false, 0.0, "Regular"),
+                ("1", true, 0.0, "Regular"),
+                (", and Bateson", false, 0.0, "Regular"),
+                ("i2", true, 0.0, "Regular"),
+                (".\n", false, 0.0, "Regular"),
+                ("1", false, 3.0, "Regular"),
+                (" See Sahlins.\n2 Boas.\n", false, 0.0, "Regular"),
+                ("i", false, 0.0, "Bold"),
+                (" Geertz.", false, 0.0, "Regular"),
+            ]
+        );
+        let justify: Vec<Justify> = s.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justify, [Justify::Left, Justify::Left, Justify::Left, Justify::Center]);
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_note_starts_in_the_default_formatting_and_the_text_goes_on_in_its_own() {
+        let s = read(r"{\rtf1{\b\qr bold{\footnote plain\i\qc} more}}");
+        let runs: Vec<_> = s.runs.iter().map(|r| (r.text.as_str(), r.style.font_style.as_str())).collect();
+        assert_eq!(runs, [("bold more\n", "Bold"), ("plain", "Regular")]);
+        let justify: Vec<Justify> = s.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justify, [Justify::Right, Justify::Center]);
+    }
+
+    #[test]
+    fn escaped_line_feeds_end_paragraphs_in_the_text_and_in_notes() {
+        let s = read(concat!(r"{\rtf1\qc Title\'0a{\footnote\qr x\'0a\ql y\'0a\u", "10", r"?}{\footnote\qc z}}"));
+        assert_eq!(text_of(&s), "Title\nx\ny\nz");
+        let justify: Vec<Justify> = s.paras.iter().map(|p| p.justify).collect();
+        assert_eq!(justify, [Justify::Center, Justify::Right, Justify::Left, Justify::Center]);
+    }
+
+    #[test]
+    fn notes_keep_their_own_marks_and_count_the_automatic_ones() {
+        for (body, text) in [
+            (r"a{\super *}{\footnote{\super *} star}b{\chftn}{\footnote{\chftn} one}", "a*b1\n* star\n1 one"),
+            // The number is only before the note, or only in it.
+            (r"a\chftn{\footnote x}b", "a1b\nx"),
+            (r"a{\footnote\chftn  x}b", "ab\n1 x"),
+            // Text between the number and the note, and a number without a note.
+            (r"a\chftn  {\footnote\chftn  x}b", "a1 b\n1 x"),
+            (r"a\chftn b\par c{\footnote x}", "ab\nc\nx"),
+            (r"a\chftn b\chftn{\footnote x}", "ab1\nx"),
+            // A note stays a footnote once it has its number.
+            (r"a\chftn{\footnote\chftn\ftnalt  x}", "a1\n1 x"),
+            // A blank note places its number alone, and counts.
+            (r"a\chftn{\footnote\pard\par  }b\chftn{\footnote x}", "a1b2\nx"),
+            // Text that is blank gives way to the notes.
+            (r"\pard {\footnote x}\par", "x"),
+        ] {
+            assert_eq!(placed(body), (text.to_string(), vec![]), "{body}");
+        }
+    }
+
+    #[test]
+    fn notes_in_tables_and_tables_in_notes_keep_their_cells() {
+        for (body, text) in [
+            (r"\trowd a\cell b\chftn{\footnote\trowd n\cell m\cell\row}\cell\row c", "a\tb1\nc\nn\tm"),
+            (r"\trowd a\cell\chftn{\footnote x}\cell\row b", "a\t1\nb\nx"),
+            (r"\trowd a\cell{\footnote x}b\cell\row c", "a\tb\nc\nx"),
+            (r"a{\footnote\trowd n\cell}b", "ab\nn"),
+        ] {
+            assert_eq!(placed(body), (text.to_string(), vec![]), "{body}");
+        }
+    }
+
+    #[test]
+    fn notes_left_out_are_not_counted_and_only_ones_of_the_text_are_warned_about() {
+        // Note separators, and notes in destinations that are not the text.
+        let skipped = concat!(
+            r"{\*\ftnsep\chftnsep sep}{\*\ftnsepc\chftnsepc sep}{\ftncn c}{\*\aftnsep\chftnsep sep}{\aftnsepc sep}{\aftncn c}",
+            r"{\header h{\footnote\chftn}}{\field{\*\fldinst X{\footnote\chftn}}{\fldrslt r\chftn{\footnote\chftn  kept}}}",
+            r"{\nonesttables q\chftn{\footnote\chftn}}"
+        );
+        assert_eq!(placed(skipped), ("r1\n1 kept".to_string(), vec![]));
+        let hidden = r"a{\v h\chftn{\footnote\chftn  x}}b\chftn{\footnote\chftn  y}";
+        assert_eq!(placed(hidden), ("ab1\n1 y".to_string(), vec!["the RTF file's notes in hidden text were left out".to_string()]));
+        // The number before a note that is left out is not that of the next one.
+        assert_eq!(placed(r"a\chftn{\*\zz{\footnote x}}b*{\footnote * y}"), ("ab*\n* y".to_string(), vec![]));
+        let hidden = r"a\chftn{\v{\footnote x}}b*{\footnote * star}c\chftn{\footnote y}";
+        assert_eq!(placed(hidden), ("ab*c1\n* star\ny".to_string(), vec!["the RTF file's notes in hidden text were left out".to_string()]));
+        let nested = "the RTF file's notes in other notes or in groups nested more than 512 deep were left out";
+        assert_eq!(placed(r"a{\footnote x{\footnote\chftn y}z}"), ("a\nxz".to_string(), vec![nested.to_string()]));
+        let deep = format!("{}a{{\\footnote x}}{}b", "{".repeat(600), "}".repeat(600));
+        assert_eq!(placed(&deep), ("ab".to_string(), vec![nested.to_string()]));
+    }
+
+    #[test]
+    fn a_files_own_numbering_of_its_notes_is_warned_about() {
+        let footnotes = "the RTF file's own numbering of its footnotes was left out: they are numbered from 1";
+        let endnotes = "the RTF file's own numbering of its endnotes was left out: they are numbered from i";
+        for (words, warnings) in [
+            // The numbering VectorCraft gives, and words about notes that are not about numbers.
+            (r"\ftnstart1\ftnrstcont\ftnnar\aftnstart1\aftnrstcont\aftnnrlc\sftnnar\saftnnrlc\ftnbj\sftntj", vec![]),
+            (r"\ftnstart5", vec![footnotes]),
+            (r"\ftnrestart", vec![footnotes]),
+            (r"\sftnrstpg", vec![footnotes]),
+            (r"\sftnnalc", vec![footnotes]),
+            (r"\aftnstart2", vec![endnotes]),
+            (r"\saftnrestart", vec![endnotes]),
+            (r"\ftnnrlc\aftnnar", vec![footnotes, endnotes]),
+        ] {
+            let body = format!("{words} a\\chftn{{\\footnote x}}\\chftn{{\\footnote\\ftnalt y}}");
+            assert_eq!(placed(&body), ("a1i\nx\ny".to_string(), warnings.iter().map(ToString::to_string).collect()), "{words}");
+        }
+        assert_eq!(placed(r"\ftnnalc\aftnnar a*{\footnote * x}"), ("a*\n* x".to_string(), vec![]), "no automatic numbers");
+    }
+
+    #[test]
+    fn a_note_cut_short_places_and_nested_groups_do_not_end_one() {
+        assert_eq!(text_of(&read(r"{\rtf1 a\chftn{\footnote{\chftn} cut")), "a1\n1 cut");
+        assert_eq!(text_of(&read(r"{\rtf1 a{\footnote x{\b y")), "a\nxy");
+        let deep = format!("a{{\\footnote {}x{}y}}b", "{".repeat(5000), "}".repeat(5000));
+        assert_eq!(placed(&deep), ("ab\nxy".to_string(), vec![]));
+    }
+
+    #[test]
+    fn notes_read_unicode_and_code_page_text() {
+        // `\u` then 26085: the first character of "日本".
+        let body = concat!(r"\uc2 a{\footnote\u", "26085", r"??\uc1\u-10179?\u-8704? caf\'e9 }b\u233??c");
+        assert_eq!(placed(body), ("abéc\n日😀 café ".to_string(), vec![]));
+        assert_eq!(text_of(&read(r"{\rtf1\mac a{\footnote\'8e}}")), "a\né", "Mac Roman");
+        let upr = r"a\chftn{\upr{\footnote\chftn  caf?}{\*\ud{\footnote\chftn  caf\u233?}}}b";
+        assert_eq!(placed(upr), ("a1b\n1 café".to_string(), vec![]), "the Unicode one of a `\\upr` group's notes");
+    }
+
+    #[test]
+    fn notes_count_toward_the_limits_of_the_text() {
+        let import =
+            |body: String| import(format!("{{\\rtf1 {body}}}").as_bytes(), "file.place").map(|(s, _)| s.paras.len()).map_err(|e| e.to_string());
+        let refused = |body: String| import(body).unwrap_err();
+        // The paragraphs of the text and one in a note.
+        let paragraphs = |n: usize| format!("{}a{{\\footnote x}}", "a\\par ".repeat(n));
+        assert_eq!(import(paragraphs(MAX_PARAGRAPHS - 2)), Ok(MAX_PARAGRAPHS));
+        assert!(refused(paragraphs(MAX_PARAGRAPHS - 1)).contains("at most 100000 paragraphs"));
+        // Paragraphs in a note.
+        let long = |n: usize| format!("a{{\\footnote {}x}}", "x\\par ".repeat(n));
+        assert_eq!(import(long(MAX_PARAGRAPHS - 2)), Ok(MAX_PARAGRAPHS));
+        assert!(refused(long(MAX_PARAGRAPHS - 1)).contains("at most 100000 paragraphs"));
+        // Notes, each of them a paragraph and a run.
+        let notes = |n: usize| format!("a{}", "{\\footnote x}".repeat(n));
+        assert_eq!(import(notes(MAX_RUNS - 1)), Ok(MAX_RUNS));
+        assert!(refused(notes(MAX_RUNS)).contains("100000 runs"));
+        // Runs in a note.
+        assert!(refused(format!("a{{\\footnote {}}}", "{\\b a}b".repeat(MAX_RUNS / 2))).contains("100000 runs"));
+        // Endnote 3888 is numbered with 15 letters, however often it writes its number.
+        let numbers = |n: usize| format!("a{}{{\\footnote\\ftnalt {}}}", "{\\footnote\\ftnalt\\chftn}".repeat(3887), "\\chftn".repeat(n));
+        assert_eq!(import(numbers(1)), Ok(3889));
+        assert!(refused(numbers(text::MAX_TEXT / 15)).contains("too many note numbers"));
     }
 }
