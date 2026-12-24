@@ -13009,6 +13009,43 @@ fn a_styled_blend_of_type_leaves_only_its_look() {
     assert_eq!((only.visible, only.children().map(Vec::len)), (true, Some(1)), "{only:#?}");
 }
 
+/// A blend of type in the look of a styled object, or in a styled group, no longer waits for its type
+/// once the style's marker takes the look or the group out, or the look's copies on `%_` lines: it
+/// leaves its place among the blends that wait to the next one. In a look that stays, its drawn steps
+/// stay.
+#[test]
+fn blends_of_type_in_styled_objects_and_their_looks_stop_waiting() {
+    let body = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
+        .replacen(&square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &commented(&slot_object(0)), 1)
+        .replacen(&square(100.0, 40.0, 20.0, [0.0, 0.0, 1.0], true), &commented(&slot_object(1)), 1);
+    assert_eq!(body.matches("/StoryIndex").count(), 2, "{body}");
+    let hidden: String = body.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let red = |hidden: bool| square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], hidden);
+    let in_look = format!("0 Ae\nu\n{}{body}U\n9 () XW\n{}", red(false), red(true));
+    let in_group = format!("0 Ae\nu\n{}U\n9 () XW\n%_u\n{hidden}%_U\n", red(false));
+    // `Blue` is read on the square, whose look goes; a style that isn't there leaves the look.
+    // The drawn steps themselves can come right before a styled object, as its look.
+    let as_look = format!("{body}{}", red(true));
+    for (what, art_, style, drawn, noted) in [
+        ("in a look that stays", &in_look, "Gone style", Some(true), true),
+        ("in a look that goes", &in_look, "Blue", None, false),
+        ("in a group that goes", &in_group, "Gone style", Some(false), false),
+        ("as a look that stays", &as_look, "Gone style", Some(false), true),
+        ("as a look that goes", &as_look, "Blue", None, false),
+    ] {
+        let read = |marker: &str| read_ok(&format!("{ART_STYLES}{}", layer(&format!("{art_}{marker}"))));
+        assert_eq!(read("").typed_blends.slots().len(), 2, "{what}, without the marker");
+        let styled = read(&format!("1 ({style}) XW\n"));
+        assert!(styled.typed_blends.is_empty(), "{what}");
+        let objects = art(&styled.doc);
+        let [only] = objects.as_slice() else { panic!("{what}: one object: {objects:#?}") };
+        // The look holds the square and, where the blend was in it, the group of the drawn steps.
+        let held = only.children().map(|c| c.iter().filter(|n| n.children().is_some_and(|s| s.len() == 5)).count() == 1);
+        assert_eq!(held, drawn, "{what}: {only:#?}");
+        assert_eq!(styled.warnings.iter().any(|w| w == super::blend::DRAWN), noted, "{what}: {:?}", styled.warnings);
+    }
+}
+
 /// Whether a blend of type or an envelope holds an object the reader couldn't read takes a look at its
 /// own art, not at every such object of the file: here each one's drawn group is marked, the first
 /// object looked up. A blend whose record doesn't read isn't gone through at all.
