@@ -3475,7 +3475,7 @@ fn named_note(link: &LinkInfo, note: &str) -> String {
     format!("{name}: {note}")
 }
 
-/// The note of a placed document read without a saved preview, for want of memory
+/// The note of a placed document read without making a preview of it, for want of memory
 /// ([`super::place::document::NO_PREVIEW_INKS`]).
 fn no_preview_note(read: &Read) -> Option<String> {
     let Read::Document(link, src) = read else { return None };
@@ -3484,8 +3484,8 @@ fn no_preview_note(read: &Read) -> Option<String> {
 }
 
 /// The notes of the images in `reads` that leave part of their file out ([`RasterImage::note`], a
-/// `.pcraft` document read as its reduced preview) and of the placed documents without a saved
-/// preview ([`no_preview_note`]), each after its file's name, once per file.
+/// `.pcraft` document read as its reduced preview) and of the placed documents no preview was
+/// made of ([`no_preview_note`]), each after its file's name, once per file.
 fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {

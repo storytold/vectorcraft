@@ -1244,6 +1244,30 @@ fn a_placed_file_has_no_preview_without_the_memory_for_an_images_inks() {
     assert_eq!(placed_now(), (true, false), "(a preview, the warning)");
 }
 
+/// A read without the memory for a CMYK image's inks leaves the preview the document already holds,
+/// so its warning says that none was made, not that the file has none.
+#[test]
+fn a_read_without_the_memory_for_an_images_inks_keeps_the_preview_there_is() {
+    use crate::cmd::place::document::{NO_PREVIEW_INKS, source, store};
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [183, 0, 96, 31].repeat(16)).unwrap()).unwrap());
+    let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+    let im = vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let bytes = vectorcraft_format::save_file(&d);
+    let read = || source("card.vectorcraft", &bytes, None, 1, false, Default::default(), "file.place").unwrap();
+    let lacking = with_image_room(1, read);
+    assert!(lacking.blob.proxy.is_none() && lacking.warnings.iter().any(|w| w == NO_PREVIEW_INKS), "{:?}", lacking.warnings);
+    assert!(NO_PREVIEW_INKS.starts_with("no preview of the placed file was made"), "true whether or not the document holds one");
+    let whole = read();
+    let preview = whole.blob.proxy.clone().expect("a preview, with the memory");
+    let mut host = Document::new(100.0, 100.0);
+    store(&mut host, &whole);
+    store(&mut host, &lacking);
+    assert_eq!(host.images[&whole.key].proxy, Some(preview), "the preview stays");
+}
+
 /// Update Links says that a changed file has no preview, when there isn't the memory for the inks of
 /// a CMYK image in it, and opening the document with links updated says it too.
 #[test]

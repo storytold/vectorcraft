@@ -417,23 +417,30 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
                 let paper = if doc.color_mode == ColorMode::Cmyk { Color::cmyk(0.0, 0.0, 0.0, 0.0) } else { Color::WHITE };
                 (mix_sample(doc_inks(doc).as_deref(), (paper, 1.0), (c, s.alpha)).0, id)
             });
-            let left = s.no_memory.unwrap_or(s.work);
+            let (left, exhausted) = (s.no_memory.unwrap_or(s.work), s.exhausted);
             let result = match c.filter(|_| !s.exhausted) {
                 _ if s.no_memory.is_some() => PointSample::NoMemory,
                 Some((c, id)) => PointSample::Color(c, id),
                 None if !s.exhausted && !s.coverage_unknown => PointSample::Empty,
                 None => PointSample::Unavailable,
             };
-            (result, unread.into_inner(), left)
+            (result, unread.into_inner(), left, exhausted)
         };
         vectorcraft_doc::depth::with_deep_stack(|| with_trim_inner_lobes(trim, run))
     };
     let mut reads = HashMap::new();
     let mut initial_hit = true;
+    // Whether the pass before found a CMYK image there isn't enough memory for.
+    let mut refused = false;
     loop {
-        let (color, unread, left) = sample(&reads, work, initial_hit);
+        let (mut color, unread, left, exhausted) = sample(&reads, work, initial_hit);
         initial_hit = false;
         work = left;
+        // A replay that runs out of work doesn't tell whether a file read since covers that image.
+        if refused && exhausted {
+            color = PointSample::NoMemory;
+        }
+        refused = matches!(color, PointSample::NoMemory);
         if unread.is_empty() {
             return color;
         }
@@ -446,7 +453,7 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
         let mut loaded = HashSet::new();
         for (key, (pd, blob, root)) in pending {
             let Some(remaining) = work.checked_sub(1) else {
-                return if matches!(color, PointSample::NoMemory) { color } else { PointSample::Unavailable };
+                return if refused { color } else { PointSample::Unavailable };
             };
             work = remaining;
             let read = blob.and_then(|blob| {
@@ -3315,10 +3322,11 @@ mod tests {
     fn a_cmyk_image_without_the_memory_for_its_inks_samples_nothing() {
         use vectorcraft_doc::ImageObject;
         use vectorcraft_doc::cmyk::{Inks, with_image_room};
-        let (mut d, _) = doc_with_rect();
+        let (mut d, rect) = doc_with_rect();
         let l = d.layers[0].id;
-        // The image lies over the rectangle.
+        // The image lies over the rectangle, but not over the outer half of its stroke.
         let below = Point::new(150.0, 150.0);
+        let beside = Point::new(99.75, 150.0);
         let inks = Inks::new(2, 1, vec![26, 51, 77, 102, 0, 0, 0, 255]).unwrap();
         d.images.insert("ink".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
         let im = ImageObject {
@@ -3335,6 +3343,9 @@ mod tests {
         let (s, p) = (Selection::default(), paint());
         let cx = cx(&d, &s, &p);
         assert_eq!(sample_source(&cx, below).map(|(id, _)| id), Some(id));
+        assert_eq!(sample_source(&cx, beside).map(|(id, _)| id), Some(id), "within reach of the image");
+        let sampled = with_image_room(7, || sample_under(&cx, beside, true, MAX_WORK));
+        assert!(matches!(sampled, PointSample::Color(_, source) if source == rect), "the image isn't at the point: {sampled:?}");
         let click = PointerEvent::new(PointerKind::Down, below.x, below.y);
         let refused = vec![Action::Status(NO_MEMORY.into())];
         let color = color_json(&Color::cmyk(26.0 / 255.0, 51.0 / 255.0, 77.0 / 255.0, 102.0 / 255.0));
@@ -3389,6 +3400,15 @@ mod tests {
             let (s, p) = (Selection::default(), paint());
             let sampled = with_image_room(7, || sample_under(&cx(&d, &s, &p), Point::new(150.0, 150.0), false, MAX_WORK));
             assert_eq!(sampled, art.map_or(PointSample::NoMemory, |color| PointSample::Color(color, id)), "{key}");
+            if art.is_none() {
+                // Once there is work enough to reach the image, too little to sample again after
+                // the file is read doesn't hide the reason.
+                let short = |work| with_image_room(7, || sample_under(&cx(&d, &s, &p), Point::new(150.0, 150.0), false, work));
+                let first = (0..100).find(|work| short(*work) == PointSample::NoMemory).expect("the image is reached");
+                for work in first..first + 100 {
+                    assert_eq!(short(work), PointSample::NoMemory, "work {work}, first {first}");
+                }
+            }
         }
     }
 

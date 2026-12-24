@@ -491,8 +491,9 @@ fn read_source(
     Ok(s)
 }
 
-/// The warning for a placed file kept without a preview ([`read_source`]).
-pub(crate) const NO_PREVIEW_INKS: &str = "the placed file has no saved preview: there isn't enough memory for the inks of a CMYK image in it";
+/// The warning for a placed file read without making a preview of it ([`read_source`]). The document
+/// may hold one from an earlier read, which it keeps ([`store`]).
+pub(crate) const NO_PREVIEW_INKS: &str = "no preview of the placed file was made: there isn't enough memory for the inks of a CMYK image in it";
 
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;

@@ -1783,6 +1783,48 @@ fn asset_thumbnail_cache_follows_color_settings() {
     assert_eq!(draw(&asset, 3), 0, "missing art uploads no stale image");
 }
 
+/// A thumbnail made again, because it lacks a CMYK image for want of memory for its inks, takes the
+/// place of the one before: the textures kept don't grow in number.
+#[test]
+fn an_asset_thumbnail_made_again_replaces_the_one_before() {
+    use crate::canvas::INKS_RETRY_SECS;
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::{Document, ExportAsset, ImageBlob, ImageObject, Node, NodeKind};
+    let mut doc = Document::new(20.0, 20.0);
+    doc.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 203, 31, 77].repeat(16)).unwrap()).unwrap());
+    let xf = craft_geom::Affine::scale(5.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let asset = ExportAsset { id: 99, name: "Photo".into(), nodes: vec![id], format_3d: None };
+    let ctx = crate::testing::ui_context();
+    let draw = |time: f64| {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)));
+        let raw = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+            super::asset_export::paint_thumb(&painter, (809, 1), &doc, &asset, rect);
+        });
+        let uploads = out.textures_delta.set.len();
+        out.textures_delta.clear();
+        uploads
+    };
+    let kept = || ctx.tex_manager().read().num_allocated();
+    let again = |n: u32| 1.0 + f64::from(n) * (INKS_RETRY_SECS + 0.1);
+    with_image_room(1, || {
+        assert!(draw(again(0)) > 0, "the thumbnail is made");
+        let first = kept();
+        assert_eq!(draw(again(0)), 0, "and kept");
+        for n in 1..4 {
+            assert!(draw(again(n)) > 0, "made again without the image, time {n}");
+            assert_eq!(kept(), first, "in place of the one before, time {n}");
+        }
+    });
+    assert!(draw(again(4)) > 0, "made with the image");
+    assert_eq!(draw(again(5)), 0, "which stays");
+}
+
 /// Reloaded profile contents invalidate images even when the active settings stay equal.
 #[test]
 fn asset_thumbnail_cache_follows_profile_generation() {

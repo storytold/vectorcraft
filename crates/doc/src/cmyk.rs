@@ -1374,7 +1374,8 @@ impl ImageBlob {
         thread_local! {
             static LAST: std::cell::RefCell<InkSampleCache> = const { std::cell::RefCell::new(InkSampleCache([None, None])) };
         }
-        if !x.is_finite() || !y.is_finite() || !self.is_cmyk() {
+        // Outside the object there is nothing to read, so the memory for the inks doesn't matter.
+        if !crate::pixels::within_object(x, y, object) || !self.is_cmyk() {
             return Ok(None);
         }
         let Some(inks) = LAST.with_borrow_mut(|cache| cache.get(self, straight))? else { return Ok(None) };
@@ -3183,6 +3184,10 @@ mod tests {
             let straight = || blob.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1);
             assert_eq!(with_image_room(3, stored), Err(TooLarge), "{what}");
             assert_eq!(with_image_room(3, straight), Err(TooLarge), "{what}, straight");
+            for (x, y) in [(-0.5, 0.0), (0.0, -0.5), (1.0, 0.0), (0.0, 1.0)] {
+                assert_eq!(with_image_room(3, || blob.try_sample_cmyk_object(x, y, (1, 1), 1)), Ok(None), "{what}, outside at {x}, {y}");
+                assert_eq!(with_image_room(3, || blob.sample_straight_cmyk_object(x, y, (1, 1), 1)), Ok(None), "{what}, straight, at {x}, {y}");
+            }
             assert_eq!(with_image_room(3, || blob.grid_cmyk_samples(1, 1)), Err(TooLarge::MESSAGE), "{what}, a mesh");
             assert_eq!(stored(), Ok(Some([255, 0, 0, 0])), "{what}");
             assert_eq!(straight(), Ok(Some([255, 0, 0, 0])), "{what}, straight");

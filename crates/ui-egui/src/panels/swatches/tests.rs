@@ -3023,6 +3023,48 @@ fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
 }
 
+/// A pattern swatch's image made again, because it lacks a CMYK image for want of memory for its inks, takes the place
+/// of the one before: the textures kept don't grow in number.
+#[test]
+fn a_pattern_swatch_made_again_replaces_the_image_before() {
+    use crate::canvas::INKS_RETRY_SECS;
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, NodeId, NodeKind};
+    let mut app = app();
+    let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    d.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 207, 37, 79].repeat(16)).unwrap()).unwrap());
+    let xf = craft_geom::Affine::scale(5.0);
+    let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    // The square beside the photo draws without the image.
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 0.0, 40.0, 20.0));
+    let square = Node::path(NodeId(901), square, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+    let photo = Node::new(NodeId(900), NodeKind::Image(Box::new(im)));
+    d.patterns.push(PatternDef::new("Photo", vec![Arc::new(photo), Arc::new(square)]));
+    // Few enough swatches that the pattern's tile is in view.
+    d.swatches.retain(|w| w.paint.is_none());
+    d.swatches.push(Swatch { name: "Photo".into(), paint: pattern_paint("Photo"), global: false, spot: false });
+
+    let renders = || PATTERN_RENDERS.with(std::cell::Cell::get);
+    let start = renders();
+    with_image_room(1, || {
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        let mut made = renders();
+        assert!(made > start, "the panel renders the pattern swatch");
+        let kept = |panel: &Panel| panel.ctx().tex_manager().read().num_allocated();
+        let first = kept(&panel);
+        for n in 1..4 {
+            panel.advance(INKS_RETRY_SECS + 0.1);
+            panel.frame();
+            panel.frame();
+            assert!(renders() > made, "rendered again without the image, time {n}");
+            made = renders();
+            assert_eq!(kept(&panel), first, "in place of the image before, time {n}");
+        }
+    });
+}
+
 /// The Swatches panel renders a pattern swatch again when a swatch its gradient links to stops being a spot ink, which
 /// leaves the pattern's art as it was, and keeps the image when another swatch is added.
 #[test]
