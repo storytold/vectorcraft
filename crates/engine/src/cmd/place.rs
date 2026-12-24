@@ -1039,7 +1039,7 @@ fn with_corners(mut node: Node, q: [Point; 4]) -> Option<Node> {
 
 /// `rect` fitted with `natural`'s aspect, centred.
 fn fit(natural: Rect, r: Rect) -> Affine {
-    let ratio = |a: f64, b: f64| (b > 1e-9).then(|| a / b);
+    let ratio = |a: f64, b: f64| (b > 1e-9).then_some(a / b);
     let k = [ratio(r.width(), natural.width()), ratio(r.height(), natural.height())].into_iter().flatten().reduce(f64::min).unwrap_or(1.0);
     Affine::translate(r.center().to_vec2()) * Affine::scale(k) * Affine::translate(-natural.center().to_vec2())
 }
