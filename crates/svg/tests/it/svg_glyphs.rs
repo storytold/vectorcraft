@@ -106,6 +106,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// A font's glyph documents are untrusted: whatever they hold, reading one doesn't panic.
+    // test-lint: allow no-assertion a fuzz test: any document may hold a glyph or not; it only must not panic
     #[test]
     fn any_document_reads_without_panicking(body in "[<>/=\"a-z0-9 #:.()-]{0,200}", bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
         let doc = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><g id=\"glyph1\">{body}</g></svg>");
