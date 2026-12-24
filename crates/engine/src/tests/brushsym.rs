@@ -94,6 +94,89 @@ fn apply_and_remove_brush_with_undo() {
     assert!(s.execute("brush.apply", &json!({"name": "Nope"})).is_err());
 }
 
+/// #8552: removing the current brush from a stroke stops it being current, so the Paintbrush draws
+/// plain strokes again; removing another brush leaves the current one, and Undo restores it.
+#[test]
+fn removing_the_current_brush_stops_it_being_current() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 10.0, 50.0, 50.0);
+    s.execute("brush.apply", &json!({"name": "6 pt. Flat", "ids": [b.0]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    s.execute("brush.remove", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(current(&mut s), "Charcoal", "removing another brush keeps the current one");
+    s.execute("brush.remove", &json!({"ids": [a.0]})).unwrap();
+    assert!(current(&mut s).is_null());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(current(&mut s).is_null(), "Redo clears it again");
+}
+
+/// The Paintbrush draws with the brush applied last until Remove Brush Stroke takes that brush off,
+/// and then draws plain strokes.
+#[test]
+fn paintbrush_draws_plain_strokes_after_its_brush_is_removed() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let paint = |s: &mut Session, y: f64| {
+        s.select_tool("paintbrush", v).unwrap();
+        for (k, x) in [(PointerKind::Down, 10.0), (PointerKind::Drag, 50.0), (PointerKind::Drag, 90.0), (PointerKind::Up, 130.0)] {
+            s.pointer(&PointerEvent::new(k, x, y), v).unwrap();
+        }
+        s.doc().unwrap().selection.objects[0]
+    };
+    let a = paint(&mut s, 10.0);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    let b = paint(&mut s, 110.0);
+    assert_eq!(brush_of(&s, b).as_deref(), Some("Charcoal"));
+    select(&mut s, &[a, b]);
+    s.execute("brush.remove", &json!({})).unwrap();
+    let c = paint(&mut s, 210.0);
+    assert!(c != a && c != b, "a new path is drawn");
+    assert_eq!(brush_of(&s, c), None);
+}
+
+/// The current brush also stops being current when only a lower stroke row of the object had it.
+#[test]
+fn removing_the_current_brush_from_a_lower_stroke_stops_it_being_current() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    assert_eq!(brush_of(&s, a).as_deref(), Some("Arrow"), "the top stroke has another brush");
+    s.execute("brush.remove", &json!({})).unwrap();
+    assert!(s.execute("brush.list", &json!({})).unwrap()["current"].is_null());
+}
+
+/// `brush.remove` on strokes without a brush changes neither the document, its revision nor its
+/// current brush, and records no undo step.
+#[test]
+fn brush_remove_that_changes_nothing_records_no_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let b = rect(&mut s, 80.0, 10.0, 50.0, 50.0);
+    s.execute("stroke.set", &json!({"ids": [b.0], "profile": "lens"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert!(node(&s, b).appearance.stroke().unwrap().brush_uses_width_profile, "a plain stroke with a width profile");
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    let r = s.execute("brush.remove", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(r["ids"], json!([b.0]));
+    assert_eq!(state(&s), before, "the stroke has no brush to remove");
+    s.execute("brush.remove", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(brush_of(&s, a), None);
+    assert_eq!(undo_steps(&s), before.2 + 1, "one stroke with a brush is one undo step");
+}
+
 /// The own brush settings of the first stroke of `id`.
 fn own_options(s: &Session, id: NodeId) -> Value {
     Value::Object(node(s, id).appearance.stroke().map(|st| st.brush_options.clone()).unwrap_or_default())
@@ -3322,6 +3405,87 @@ fn symbol_options_that_change_nothing_record_no_undo_step() {
     assert_eq!(state(&s), before, "setting the options again changes nothing");
     s.execute("symbol.options", &json!({"name": "Box", "newName": "Logo"})).unwrap();
     assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// The names of the symbols that the objects of `n`, opacity masks included, show: as an instance, as
+/// an inline graphic of type, or as a graphic of a type path's or their own 3D effect.
+fn shown_symbols(n: &Node) -> Vec<String> {
+    use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols};
+    let mut out = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                out.extend(t.type_path_paint.as_deref().into_iter().flat_map(appearance_graphic_symbols));
+            }
+            _ => {}
+        }
+        out.extend(graphic_symbols(m));
+    });
+    out
+}
+
+/// Renaming a symbol renames it in instances, inline graphics, and the graphics of 3D objects and
+/// type paths, wherever the document keeps art, as one undo step.
+#[test]
+fn a_rename_reaches_everything_that_shows_the_symbol() {
+    let mut s = session();
+    let (instance, _, _) = make_symbol(&mut s);
+    let area = json!({"x": 20, "y": 120, "area": {"width": 160, "height": 120}, "text": "Ink"});
+    let text = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Box"})).unwrap();
+    let solid = rect(&mut s, 200.0, 50.0, 60.0, 60.0);
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("threeD.mapGraphic", &json!({"symbol": "Box"})).unwrap();
+    let extruded = (*node(&s, solid).appearance).clone();
+    // The same three objects in a symbol, a pattern tile, a graph design, a brush and an opacity mask.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(extruded));
+    let objects = [instance, text, solid].map(|id| std::sync::Arc::new(d.node(id).unwrap().clone()));
+    let group = Node::group(d.alloc_id(), Vec::from(objects));
+    let [symbol, tile, design, mut scatter, mask] = std::array::from_fn(|_| d.reid(&group));
+    scatter.extras_mut().auto_layer_name = Some(1);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: std::sync::Arc::new(symbol), dynamic: false });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![std::sync::Arc::new(tile)]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Bars".into(), art: std::sync::Arc::new(design) });
+    let mut lib = vectorcraft_brush::library(d);
+    *lib.iter_mut().find(|b| b.has_art()).unwrap().art_mut()[0] = scatter;
+    vectorcraft_brush::store(d, &lib);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    // The brush's art has its automatic layer name under the key that older files use.
+    let art = stored.iter_mut().flat_map(|b| b.as_object_mut().unwrap().values_mut()).find(|v| v["auto_layer_name"] == json!(1));
+    let art = art.unwrap().as_object_mut().unwrap();
+    let number = art.remove("auto_layer_name").unwrap();
+    art.insert("eps_page_layer".into(), number);
+    // An entry that no brush can be read from stays in the stored library.
+    let unread = json!({"name": "Later", "type": "later"});
+    stored.push(unread.clone());
+    d.node_mut(solid).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+
+    let check = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let holder = d.symbols.iter().find(|x| x.name == "Holder").unwrap();
+        let library = vectorcraft_brush::library(d);
+        let brush = library.iter().find(|b| b.has_art()).unwrap().art()[0];
+        let tile = &d.patterns.iter().find(|p| p.name == "Tile").unwrap().art[0];
+        let design = &d.graph_designs.iter().find(|g| g.name == "Bars").unwrap().art;
+        // An instance, an inline graphic, a graphic on a type path and one on a 3D object.
+        assert_eq!(shown_symbols(&holder.art), [name; 4], "the art of a symbol");
+        assert_eq!(shown_symbols(tile), [name; 4], "a pattern tile");
+        assert_eq!(shown_symbols(design), [name; 4], "a graph design");
+        assert_eq!(shown_symbols(brush), [name; 4], "the art of a brush");
+        assert_eq!(d.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().last(), Some(&unread));
+        assert_eq!(shown_symbols(&d.layers[0]), [name; 8], "the layer and the opacity mask");
+    };
+    check(&s, "Box");
+    let undo = undo_steps(&s);
+    s.execute("symbol.options", &json!({"name": "Box", "newName": "Label"})).unwrap();
+    check(&s, "Label");
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    check(&s, "Box");
 }
 
 /// `symbol.replace` with the symbol the instances already show changes neither the document nor

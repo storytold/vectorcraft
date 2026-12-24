@@ -32,6 +32,15 @@
 //!   corner of the image outside the canvas, or one a nearly singular image cannot reach exactly
 //!   is refused.
 //!   `boundingBox` is the pixel rectangle at one point a pixel, in the run's coordinate system.
+//! - `colorize(color)` runs `paint.setFill` on a grayscale or 1-bit image, which is then drawn in
+//!   the color; any other image throws [`NOT_GRAY`], and any color but an `RGBColor` or a
+//!   `CMYKColor` a `TypeError`. The color the image has already changes nothing.
+//! - `overprint` is whether the color of a colorized image overprints, and every fill added to the
+//!   image with it. Assigning it runs `object.setOverprint`, which changes them all. It is false
+//!   for any other image, where assigning true throws [`NOT_COLORIZED`].
+//! - `colorants` names inks: the plates of a separated image in their order, the four process inks
+//!   of any other CMYK image, or the spot swatch a colorized image's color is linked to. It is
+//!   empty for any other image.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,12 +48,14 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
 use serde_json::json;
+use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, file_ref, file_ref_path, host_ref, host_ref_parts};
 
 use super::{
-    Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, class, command, command_value,
-    doc_of, doc_ref, edit_item, editable, find_doc, float, frame, get, item_of, item_ref, later, method, named, num, on_doc, page_items, property,
-    returns, text, typed, typename_of, variables, whole, with_doc,
+    Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, boolean, class, colors, command,
+    command_value, doc_of, doc_ref, edit_item, editable, find_doc, float, frame, get, item_of, item_ref, method, named, num, on_doc, page_items,
+    property, returns, text, typed, typename_of, variables, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -56,6 +67,10 @@ pub const FILE_READ_ONLY: &str = "PlacedItem.file is read-only: use relink";
 pub const MISSING_LINK: &str = "Linked image is missing";
 /// The error of placing or relinking a file that is not an image.
 pub const NOT_AN_IMAGE: &str = "The file is not an image";
+/// The error of `colorize` on an image that is not grayscale or 1-bit.
+pub const NOT_GRAY: &str = "only a grayscale or 1-bit image can be colorized";
+/// The error of assigning true to the `overprint` of an image that is not colorized.
+pub const NOT_COLORIZED: &str = "only a colorized grayscale image can overprint";
 /// The largest file a script places or relinks, in bytes.
 pub const MAX_PLACED_BYTES: u64 = 256 << 20;
 /// The most `PlacedItems.add()` results one run keeps.
@@ -300,11 +315,11 @@ fn may_read(h: &Host, path: &str) -> bool {
     crate::file_access::with_script_gate(gate, || crate::file_access::check_read(path)).is_ok()
 }
 
-/// The real path of the `File` `d` gives as an image to place or relink: one the script may read
+/// The real path of the `File` `d` gives as an image or art to place, or to relink: one the script may read
 /// ([`super::super::files::Disk::open_target`], as `app.open` reads its file), a regular file of
 /// at most [`MAX_PLACED_BYTES`]. Its size is read before any of it is, and no error names the path.
 /// What the file holds is checked by the command that places or relinks it, which reads it once.
-fn image_path(h: &Host, d: &Data, what: &str) -> Result<String, HostError> {
+pub(super) fn image_path(h: &Host, d: &Data, what: &str) -> Result<String, HostError> {
     let path = file_ref_path(d).ok_or_else(|| HostError::Type(format!("{what} must be a File")))?;
     if path.len() > super::super::files::MAX_PATH_CHARS {
         return Err(HostError::Range(super::super::files::PATH_TOO_LONG.into()));
@@ -614,13 +629,15 @@ fn raster_box(h: &Host, a: &[Data]) -> Answer {
 
 /// The header of the raster item's encoded pixels.
 fn header(h: &Host, a: &[Data], f: impl FnOnce(&craft_image_codecs::RasterInspection) -> Data) -> Answer {
-    read_image(h, a, "RasterItem", |st, _, im| {
-        let blob = st.doc.images.get(&im.key).ok_or_else(|| HostError::Error("the image's pixels are not in the document".into()))?;
-        match craft_image_codecs::inspect_raster(&blob.bytes) {
-            Ok(Some(i)) => Ok(f(&i)),
-            _ => Err(HostError::Error("the image's header does not describe its pixels".into())),
-        }
+    read_image(h, a, "RasterItem", |st, _, im| match craft_image_codecs::inspect_raster(&blob_of(st, im)?.bytes) {
+        Ok(Some(i)) => Ok(f(&i)),
+        _ => Err(HostError::Error("the image's header does not describe its pixels".into())),
     })
+}
+
+/// The encoded pixels of `im`.
+fn blob_of<'a>(st: &'a DocState, im: &crate::doc::ImageObject) -> Result<&'a crate::doc::ImageBlob, HostError> {
+    st.doc.images.get(&im.key).ok_or_else(|| HostError::Error("the image's pixels are not in the document".into()))
 }
 
 fn raster_bits(h: &Host, a: &[Data]) -> Answer {
@@ -654,10 +671,111 @@ fn raster_color_space(h: &Host, a: &[Data]) -> Answer {
     }
 }
 
+/// The color image `im` of node `n` is drawn in, when it is a colorized grayscale or 1-bit image.
+fn colorize_paint<'a>(st: &DocState, n: &'a crate::doc::Node, im: &crate::doc::ImageObject) -> Option<&'a Paint> {
+    let paint = n.extras().colorize.as_deref()?;
+    st.doc.images.get(&im.key).is_some_and(|b| b.gray_source().is_some()).then_some(paint)
+}
+
 fn raster_colorized(h: &Host, a: &[Data]) -> Answer {
+    read_image(h, a, "RasterItem", |st, n, im| Ok(Data::Bool(colorize_paint(st, n, im).is_some())))
+}
+
+/// Runs the paint command `id` with `params` on the raster item, which must be shown, unlocked and
+/// off a locked artboard. The paint for new art stays as it was. `count` names the number of
+/// changed objects in the command's result; a result of 0 is an error.
+fn edit_color(h: &Host, item: Item, id: &str, mut params: serde_json::Value, count: &str) -> Result<(), HostError> {
+    let refuse = |why: &str| Err(HostError::Error(format!("Cannot edit RasterItem {}: {why}", item.id.0)));
+    let (shown, on_locked) = with_doc(h, item.doc, |_, st| (editable(&st.doc, item.id), super::on_locked_artboard(h, st, item.id)));
+    if !shown {
+        return refuse("it, or a layer or group it is in, is hidden or locked");
+    }
+    if on_locked {
+        return refuse("it is on a locked artboard");
+    }
+    params["ids"] = json!([item.id.0]);
+    let result = super::paths::keeping_paint(h, || edit_item(h, item, id, &params))?;
+    if matches!(field(&result, count), Some(Data::Number(n)) if *n == 0.0) {
+        return refuse(&format!("{id} did not change the image"));
+    }
+    Ok(())
+}
+
+/// `colorize(color)`: `paint.setFill` of the image with an `RGBColor` or a `CMYKColor`.
+fn raster_colorize(h: &Host, a: &[Data]) -> Answer {
+    let item = this_of(h, a, "RasterItem")?;
+    let color = match colors::assigned(arg(a, 1), "colorize's color") {
+        Ok(Some(c @ (Color::Rgb { .. } | Color::Cmyk { .. }))) => c,
+        // Another color class, or one `assigned` refuses with a plain error.
+        Ok(_) | Err(HostError::Error(_)) => return Err(HostError::Type("colorize's color must be an RGBColor or a CMYKColor".into())),
+        Err(e) => return Err(e),
+    };
+    let same = read_image(h, a, "RasterItem", |st, n, im| {
+        let store = |c| crate::cmd::newart::stored_color_in(&st.doc, c);
+        Ok(Data::Bool(colorize_paint(st, n, im).is_some_and(|now| colors::unchanged(arg(a, 1), Some(color), now, store))))
+    })?;
+    if same == Data::Bool(true) {
+        return Ok(Data::Undefined);
+    }
+    with_doc(h, item.doc, |_, st| {
+        let paint = Paint::solid(crate::cmd::newart::stored_color_in(&st.doc, color));
+        match crate::cmd::colorized_images(&st.doc, &[item.id], &paint) {
+            Ok(ids) if ids.is_empty() => Err(HostError::Error(NOT_GRAY.into())),
+            Ok(_) => Ok(()),
+            Err(e) => Err(HostError::Error(e)),
+        }
+    })?;
+    edit_color(h, item, "paint.setFill", json!({"color": colors::param(&color), "objectOnly": true}), "objects")?;
+    Ok(Data::Undefined)
+}
+
+/// Whether the color of node `n`, a colorized image, and every fill in its appearance have the
+/// overprint `on`.
+fn overprint_is(n: &crate::doc::Node, on: bool) -> bool {
+    n.colorize_overprints() == on && n.appearance.items.iter().all(|i| !i.is_fill() || i.overprint() == on)
+}
+
+/// `overprint`: whether the color of a colorized image and the image's fills overprint.
+fn raster_overprint(h: &Host, a: &[Data]) -> Answer {
+    read_image(h, a, "RasterItem", |st, n, im| Ok(Data::Bool(colorize_paint(st, n, im).is_some() && overprint_is(n, true))))
+}
+
+/// `overprint = boolean`: `object.setOverprint` of a colorized image's fill.
+fn raster_set_overprint(h: &Host, a: &[Data]) -> Answer {
+    let item = this_of(h, a, "RasterItem")?;
+    let on = boolean(arg(a, 1), "overprint")?;
+    let unchanged = read_image(h, a, "RasterItem", |st, n, im| match colorize_paint(st, n, im) {
+        Some(_) => Ok(Data::Bool(overprint_is(n, on))),
+        None if on => Err(HostError::Error(NOT_COLORIZED.into())),
+        None => Ok(Data::Bool(true)),
+    })?;
+    if unchanged == Data::Bool(true) {
+        return Ok(Data::Undefined);
+    }
+    edit_color(h, item, "object.setOverprint", json!({"fill": on}), "changed")?;
+    Ok(Data::Undefined)
+}
+
+/// `colorants`: the names of the image's inks, from its color, its plates or its CMYK pixels.
+fn raster_colorants(h: &Host, a: &[Data]) -> Answer {
+    use craft_image_codecs::RasterColorType as T;
     read_image(h, a, "RasterItem", |st, n, im| {
-        let gray = st.doc.images.get(&im.key).is_some_and(|b| b.gray_source().is_some());
-        Ok(Data::Bool(gray && n.extras().colorize.is_some()))
+        let list = |names: Vec<String>| Ok(Data::Array(names.into_iter().map(text).collect()));
+        if let Some(paint) = colorize_paint(st, n, im) {
+            let linked = match paint {
+                Paint::Solid { swatch: Some(name), .. } => st.doc.swatch(name).filter(|w| w.spot),
+                _ => None,
+            };
+            return list(linked.map(|w| w.name.clone()).into_iter().collect());
+        }
+        let blob = blob_of(st, im)?;
+        let plates = blob.ink_plates();
+        if !plates.is_empty() {
+            return list(plates.into_iter().map(|(name, _)| name).collect());
+        }
+        // A format whose header is not read, such as WebP, has no CMYK pixels.
+        let cmyk = matches!(craft_image_codecs::inspect_raster(&blob.bytes), Ok(Some(i)) if matches!(i.color_type, T::Cmyk | T::CmykAlpha));
+        list(if cmyk { PROCESS_PLATES.iter().map(|p| p.to_string()).collect() } else { vec![] })
     })
 }
 
@@ -724,17 +842,19 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let mut raster = named(vec![
         ("bitsPerChannel", get(l, raster_bits), typed("number")),
         ("channels", get(l, raster_channels), typed("number")),
+        ("colorants", get(l, raster_colorants), typed("Array")),
+        ("colorize", method(l, raster_colorize), returns("undefined", &[("rasterizeColor", "Color")])),
         ("colorizedGrayscale", get(l, raster_colorized), typed("boolean")),
         ("embedded", property(l, raster_embedded, raster_set_embedded), typed("boolean")),
         ("file", get(l, raster_file), typed("File")),
         ("imageColorSpace", get(l, raster_color_space), typed("ImageColorSpace")),
         ("matrix", property(l, raster_matrix, raster_set_matrix), typed("Matrix")),
+        ("overprint", property(l, raster_overprint, raster_set_overprint), typed("boolean")),
         ("status", get(l, raster_status), typed("RasterLinkState")),
         ("transparent", get(l, raster_transparent), typed("boolean")),
         ("boundingBox", get(l, raster_box), typed("Array")),
     ]);
     raster.extend(variables::item_members(l, "RasterItem"));
-    raster.extend(["colorants", "colorize", "overprint"].into_iter().map(|m| later(l, "RasterItem", m)));
     vec![
         class("PlacedItems", None, placed_list, Some(super::function(l, placed_at))),
         class("RasterItems", None, raster_list, Some(super::function(l, raster_at))),

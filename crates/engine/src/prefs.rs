@@ -156,6 +156,9 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
+    /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
+    /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
+    pub convert_to_artboards_offset: f64,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -391,6 +394,8 @@ pub struct Prefs {
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
     pub snap_moved_nearest: bool,
+    /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
+    pub snap_moved_tangent: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -418,6 +423,10 @@ pub struct Prefs {
     /// keeps it with the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fonts_folder_confined: Option<ConfinedFolder>,
+    /// Type › Fonts › Load fonts from the document's Fonts folder: a document that opens without
+    /// some of its fonts uses the exact matches in the Fonts folder next to it while it is open
+    /// ([`crate::cmd::documentfonts`]). Off by default.
+    pub load_document_fonts: bool,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
     /// `fonts_folder_confined` for `plugins_folder`.
@@ -887,6 +896,9 @@ pub const KEY_HOLD_DELAY: f64 = 0.35;
 /// The range of the Hold Shortcut Delay, in seconds.
 pub const KEY_HOLD_DELAY_RANGE: (f64, f64) = (0.2, 1.0);
 
+/// The range of the Convert to Artboards Offset, in points (VectorCraft's own values).
+pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
+
 /// The version of the tool settings these preferences write ([`Prefs::tool_settings_version`]).
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
@@ -951,6 +963,12 @@ impl Prefs {
             }
             out["svgSizing"] = serde_json::json!("standard");
         }
+        if self.load_document_fonts && out.get("loadDocumentFonts").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["loadDocumentFonts"] = serde_json::json!(true);
+        }
         out
     }
 
@@ -1001,6 +1019,7 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
+            convert_to_artboards_offset: 0.0,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1111,6 +1130,7 @@ impl Default for Prefs {
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
+            snap_moved_tangent: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,
@@ -1128,6 +1148,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             fonts_folder_confined: None,
+            load_document_fonts: false,
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,

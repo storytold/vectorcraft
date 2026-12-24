@@ -21,8 +21,8 @@
 //! - State: hidden `Xw`, locked `A`, transparency `mode opacity isolate knockout shape Xy`.
 //! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id.
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
-//!   options, else `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default,
-//!   US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
+//!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
+//!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
 //!   `%%TemplateBox` in older files), which the version 7 specification (§2.2) puts at the
 //!   artboard's center, else (a file in the legacy format another app wrote) the bounding box.
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
@@ -250,7 +250,8 @@ pub struct Structure {
     /// The live envelopes read from the editing data, by id, with the drawn art each took the place
     /// of: the importer puts that art back when the layers with the envelopes don't draw as the page.
     pub envelopes_drawn: Vec<(NodeId, Node)>,
-    /// The warped text objects, checked against their drawn looks once their type is laid out.
+    /// The warped text objects and those with dashes aligned to corners, checked against their drawn
+    /// looks once their type is laid out.
     pub warped_type: super::envelope::WarpedType,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
@@ -384,13 +385,16 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
-/// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
-/// aren't UTF-8.
+/// doesn't, and the version that decides whether crop areas are artboards when the editing data has
+/// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
+/// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
     let mut r = Reader::boxed(data, names);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
+    // A creator line of the editing data's own replaces this as it is read.
+    r.crops_are_artboards = header.crops_are_artboards;
     // The program's custom colors have swatches of their names, which no gradient or pattern takes.
     for n in &header.custom_colors {
         r.global_names.reserve(&n.name);
@@ -707,6 +711,9 @@ struct Reader<'a> {
     defs_only: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
+    /// The text objects whose style has dashes aligned to corners, no more than there were checks
+    /// left for ([`super::envelope::WarpedType::settle_dashed`]).
+    dashed_type: Vec<super::envelope::DashedLook>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -851,6 +858,8 @@ struct Reader<'a> {
     symbols_own_size: bool,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
+    /// The header's `%%Creator` names a version whose crop areas are its artboards.
+    crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
     /// [`Structure::template_layers_flagged`].
@@ -1047,6 +1056,7 @@ impl<'a> Reader<'a> {
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
             warped_type: Vec::new(),
+            dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
@@ -1107,6 +1117,7 @@ impl<'a> Reader<'a> {
             canvas_scale: 1.0,
             symbols_own_size: false,
             illustrator_creator: false,
+            crops_are_artboards: false,
             pattern_raster_canvas: false,
             template_layers_flagged: false,
             tile_images_about_canvas: false,
