@@ -637,8 +637,7 @@ fn raster_effects_after_the_transform_split_the_list() {
 
 /// The placed images that the image of a later Rasterize effect holds are drawn in each of its
 /// places: they are nested in it, up to 4004 draws and eight levels in all. Past either limit the
-/// later image is made of the art that the earlier Transform effects copy, with no images placed
-/// in it.
+/// first Transform effects copy the art instead, and as many of the later images as fit are nested.
 #[test]
 fn placed_images_nest_within_the_limits_on_their_draws_and_depth() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
@@ -667,18 +666,21 @@ fn placed_images_nest_within_the_limits_on_their_draws_and_depth() {
         (vec![rasterize(), copies(44), rasterize(), copies(43)], 2),
         (vec![rasterize(), copies(44), rasterize(), copies(44)], 1),
         (vec![rasterize(), copies(1000), rasterize(), copies(1000)], 1),
-        (vec![rasterize(), copies(10), rasterize(), copies(10), rasterize(), copies(10)], 1),
+        // 11 × 2 × 11 × 2 × 11 = 5324 draws, and 242 without the first copies.
+        (vec![rasterize(), copies(10), rasterize(), copies(10), rasterize(), copies(10)], 2),
+        (vec![rasterize(), copies(1000), rasterize(), copies(1000), rasterize(), scale()], 2),
         // 1001 × 2 places drawn twice, and three times.
         (vec![rasterize(), copies(1000), rasterize(), scale(), shadow()], 2),
         (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow()], 1),
         // An image does not follow art moved at random.
         (vec![rasterize(), copies(1), random(), rasterize(), scale()], 1),
-        // Eight placed images inside the last one, and nine.
+        // Eight placed images inside the last one at most.
+        (pairs(8).collect(), 8),
         (pairs(9).collect(), 9),
-        (pairs(10).collect(), 1),
+        (pairs(10).collect(), 9),
         (pairs(9).chain([shadow()]).collect(), 9),
-        (pairs(10).chain([shadow()]).collect(), 1),
-        (pairs(39).chain([shadow()]).collect(), 1),
+        (pairs(10).chain([shadow()]).collect(), 9),
+        (pairs(39).chain([shadow()]).collect(), 9),
     ];
     for (effects, want) in cases {
         let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();

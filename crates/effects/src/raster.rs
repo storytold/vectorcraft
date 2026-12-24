@@ -733,7 +733,7 @@ const MAX_IMAGE_PLACES: usize = 1001;
 /// ([`placed_image_end`]). A later run draws all of that again in each of its own places, also when
 /// it moves the image a later Rasterize effect makes of it: what that image holds is measured and
 /// outlined in each place. So no placed image is in more places than this, counted through the
-/// placed images around it: past it, the later image is made of the copied art
+/// placed images around it: past it, a later image is made of the copied art
 /// ([`within_image_limits`]).
 pub const MAX_IMAGE_DRAWS: usize = 4 * MAX_IMAGE_PLACES;
 
@@ -768,7 +768,7 @@ struct ImageRun {
     /// The visible effects after it.
     tail: Vec<ImageStep>,
     /// The indices of earlier Transform effects whose images would pass the limits inside the image
-    /// of this one: they move the art that image is made of ([`within_image_limits`]).
+    /// of this one: they move the art that a later image is made of ([`within_image_limits`]).
     art: Vec<usize>,
 }
 
@@ -909,11 +909,19 @@ fn last_image_run(effects: &[Effect]) -> Option<ImageRun> {
     let start = steps[..end].iter().rposition(|(_, s)| !is_run(s)).map_or(0, |before| before + 1);
     let mut art = vec![];
     if !ImageDraws::of(&steps, end).fit() {
-        // The image that the last Rasterize effect before the run makes, without images placed in it.
-        let image = steps[..start].iter().rposition(|(_, s)| matches!(s, ImageStep::Image))?;
-        if !ImageDraws::of(&steps[image..], end - image).fit() {
-            return None;
+        // The images that hold what earlier runs place, the last one first: each is made by the first
+        // Rasterize effect after a run. The earliest one within the limits with the images after it
+        // is made without images placed in it.
+        let mut placed = false;
+        let mut images = vec![];
+        for (i, (_, s)) in steps[..start].iter().enumerate() {
+            placed |= is_run(s);
+            if matches!(s, ImageStep::Image) && std::mem::take(&mut placed) {
+                images.push(i);
+            }
         }
+        let fits = |image: &usize| ImageDraws::of(&steps[*image..], end - image).fit();
+        let image = images.into_iter().rev().take(MAX_IMAGE_DEPTH + 1).take_while(fits).last()?;
         art = steps[..image].iter().filter(|(_, s)| matches!(s, ImageStep::Move(_))).map(|(i, _)| *i).collect();
     }
     let tail = steps.split_off(end).into_iter().map(|(_, s)| s).collect();
@@ -923,8 +931,8 @@ fn last_image_run(effects: &[Effect]) -> Option<ImageRun> {
 }
 
 /// `effects` for the image that their last run of Transform effects moves ([`last_image_run`]): past
-/// the limits on the images placed in it, the earlier Transform effects move the art the image is
-/// made of ([`MOVES_ART`]).
+/// the limits on the images placed in it, the first Transform effects move the art that the first
+/// image within the limits is made of ([`MOVES_ART`]).
 pub(crate) fn within_image_limits(effects: &[Effect]) -> Vec<Effect> {
     let mut out = effects.to_vec();
     for i in last_image_run(effects).map(|run| run.art).unwrap_or_default() {

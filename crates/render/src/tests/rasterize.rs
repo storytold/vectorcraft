@@ -828,6 +828,17 @@ fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
     let images = drawn() - before;
     assert!((1..=4).contains(&images), "{images}");
     assert_eq!((pixel(&r, 85, 85)[3], pixel(&r, 95, 95)[3]), (255, 0));
+    // One more pair, which moves the image, copies the art in the first pair only: every copy that
+    // the second one makes is there.
+    let raster = ("rasterize", hard(json!({"background": "white"})));
+    let copies = |key: &str| ("distort.transform", json!({key: 0.05, "copies": 1000}));
+    let last = ("distort.transform", json!({"moveH": 5}));
+    let before = drawn();
+    let r = draw(&doc(triangle(), &[raster.clone(), copies("moveH"), raster.clone(), copies("moveV"), raster, last], 72.0), 1.0, 100);
+    let images = drawn() - before;
+    assert!((2..=6).contains(&images), "{images}");
+    // The 20 pt triangle over 10..80 pt, moved 5 pt to the right.
+    assert_eq!((pixel(&r, 80, 75)[3], pixel(&r, 80, 90)[3], pixel(&r, 5, 40)[3]), (255, 0, 0));
 }
 
 /// The copies that a Transform effect makes of a placed image and the shadow around it share one
@@ -941,8 +952,8 @@ fn effects_around_a_placed_image_take_in_brush_art_wider_than_the_stroke() {
 }
 
 /// The canvas draws a list of nine Rasterize effects, each followed by a Transform effect, which
-/// nests eight placed images in the last one, and a longer list, where the last Transform effect puts
-/// the path. Use Preview Bounds measures it there.
+/// nests eight placed images in the last one, and a longer list, whose first Transform effects move
+/// the art, where the last Transform effect puts it. Use Preview Bounds measures it there.
 #[test]
 fn a_long_list_of_placed_images_is_drawn_and_measured() {
     let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
