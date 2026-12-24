@@ -444,7 +444,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let mut proceed = Vec::new();
     let mut open = Vec::new();
     let previous = std::mem::take(&mut app.file_asks.replacing);
-    let files = dialogs.with(|host| {
+    let (files, shows_modal) = dialogs.with(|host| {
         for r in previous {
             match host.take_by_id::<StandardPrompt>(r.dialog) {
                 Some(DialogResult::Ok(answer)) if answer.choice == PromptChoice::Proceed => proceed.push(r),
@@ -454,8 +454,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 None => {}
             }
         }
-        host.take::<ReplaceFilesPrompt>()
+        (host.take::<ReplaceFilesPrompt>(), host.shows_modal())
     });
+    let unanswered = &mut app.saves.replace_unanswered;
+    // The frame has opened a question that waited, unless a modal dialog is open: with none, a question left without
+    // an answer went with a window's replaced graphics context.
+    if files.is_some() {
+        *unanswered = unanswered.saturating_sub(1);
+    } else if !shows_modal {
+        *unanswered = 0;
+    }
     app.file_asks.replacing.extend(open);
     for Replacing { scope, automated, then, .. } in proceed {
         let result = scope.run(|| as_automated(app, automated, then));
