@@ -37,6 +37,30 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
+/// The painting plug-in of a compound shape in a group with an effect gives a Pathfinder operation the
+/// pieces it returns, as that of a path does, without the shape's own fill or its area beside them.
+#[test]
+fn a_compound_shapes_painted_effect_gives_its_pieces_under_the_effect_of_a_group() {
+    let id = "test.effects.compoundshape";
+    let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let piece = |x: f64, color: Color| json!({"path": square(x), "fills": [serde_json::to_value(Paint::solid(color)).unwrap()]});
+    install_painting(id, &json!({"objects": [piece(0.0, Color::BLACK), piece(30.0, red)]}));
+    let mut path = Node::path(NodeId(2), square(0.0), Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0));
+    let mut shape = Node::group(NodeId(2), vec![std::sync::Arc::new(Node::path(NodeId(1), square(0.0), Appearance::default()))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = path.appearance.clone();
+    for (what, n) in [("path", &mut path), ("compound shape", &mut shape)] {
+        n.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+        let mut group = Node::group(NodeId(3), vec![std::sync::Arc::new(n.clone())]);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        let leaves = crate::member_leaves(None, &group, None);
+        let colors: Vec<_> = leaves.iter().map(|l| l.appearance.fill_paint().color()).collect();
+        assert_eq!(colors, [Some(Color::BLACK), Some(red)], "{what}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// A group's painting plug-in leaves an image with an effect of its own, the frame it is drawn in and
 /// the shape its fill paints as they are, and paints the paths beside it.
 #[test]

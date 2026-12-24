@@ -236,6 +236,7 @@ fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &Sym
     if nodes.spent() || shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
         return None;
     }
+    let _operand = OperandArt::enter();
     let art = hook(n).filter(|art| nodes.charge_with_masks(art))?;
     shown.push(symbol.clone());
     let masked = RefCell::new(HashMap::new());
@@ -419,6 +420,7 @@ fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
 
 /// [`shape_art_in`] before the groups inside the art pass on their transparency.
 fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+    let _operand = OperandArt::enter();
     let fx = crate::reshape::geometry_effects(n);
     let outline = hook.unwrap_or(&crate::outline_text);
     match &n.kind {
@@ -614,6 +616,66 @@ fn compound_shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineH
     let mut art = Node::path(n.id, area, Appearance { items: n.appearance.items.clone(), ..Default::default() });
     (art.opacity, art.blend) = (n.opacity, n.blend);
     Some(art)
+}
+
+thread_local! {
+    /// Is the art being made what an object takes part in a Pathfinder operation or a compound shape
+    /// as ([`OperandArt`])?
+    static OPERAND_ART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, [`members_as_drawn`] gives a compound shape as the one path it takes part in
+/// an operation as ([`compound_shape_operand`]), not as the art it draws.
+struct OperandArt(bool);
+
+impl OperandArt {
+    fn enter() -> Self {
+        Self(OPERAND_ART.replace(true))
+    }
+}
+
+impl Drop for OperandArt {
+    fn drop(&mut self) {
+        OPERAND_ART.set(self.0);
+    }
+}
+
+/// While the art of an operand is made ([`OperandArt`]): compound shape `n` as one path of its area,
+/// reshaped by its own geometry effects, with its fills and strokes, its opacity mask and its other
+/// attributes, for the effects around it to reshape. [`evaluate_container`] gives the area without
+/// paint and a path for each fill and stroke instead, and each of them would be a shape of its own in
+/// the operation. A live-effect plug-in of its own that paints its pieces gives a group of them
+/// ([`crate::reshape::own_effects_art`]). An empty area gives a group without objects, which the
+/// effects around it leave empty. Past the budget ([`compound_shape_area`]), its members take part as
+/// those of a group do. `None` for a compound shape with a visible Pathfinder effect of its own other
+/// than Trap, which can make several shapes of the area.
+fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let operates = n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some());
+    if !OPERAND_ART.get() || !n.is_compound_shape() || operates {
+        return None;
+    }
+    let hook = |c: &Node| crate::outline_object(doc, c);
+    let area = compound_shape_area(doc, n, Some(&hook));
+    let mut m = n.clone();
+    m.extras_mut().compound_shape = false;
+    m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
+    let Some(path) = area else {
+        crate::note_incomplete_effect();
+        return Some(evaluate_container(doc, &m).unwrap_or(m));
+    };
+    if path.is_empty() {
+        return Some(Node::group(n.id, vec![]));
+    }
+    m.kind = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false };
+    // A path has no contents between its fills and strokes.
+    m.appearance.contents_index = None;
+    if crate::reshape::geometry_effects(&m).is_empty() {
+        return Some(m);
+    }
+    if crate::reshape::has_painted_effects(&m) {
+        return crate::reshape::own_effects_art(doc, &m);
+    }
+    Some(reshaped(&m, &m, doc))
 }
 
 /// A result path styled like `src` (its appearance, opacity and blend mode).
@@ -1588,7 +1650,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             if !is_container(c) {
                 crate::reshape::own_effects_art(doc, c)
             } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-                evaluate_container(doc, c)
+                compound_shape_operand(doc, c).or_else(|| evaluate_container(doc, c))
             } else {
                 None
             }
