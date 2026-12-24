@@ -70,6 +70,7 @@ proptest! {
         numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
         footnotes in arb_docx_notes("footnote"),
         endnotes in arb_docx_notes("endnote"),
+        (settings, sections) in (arb_docx_note_numbers(), prop::collection::vec((arb_docx_note_mark(), arb_docx_note_numbers()), 0..4)),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -78,7 +79,12 @@ proptest! {
     ) {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
-        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}</w:body></w:document>", body.concat());
+        let sections: String = sections
+            .iter()
+            .map(|(mark, numbers)| format!("<w:p><w:pPr><w:sectPr>{numbers}</w:sectPr></w:pPr><w:r>{mark}</w:r></w:p>"))
+            .collect();
+        let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{sections}{}</w:body></w:document>", body.concat());
+        let settings = format!("<w:settings {w}>{settings}</w:settings>");
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
         let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
         let footnotes = format!("<w:footnotes {w} {DOCX_PICTURE_NS}>{footnotes}</w:footnotes>");
@@ -97,6 +103,7 @@ proptest! {
             ("word/footnotes.xml", footnotes.as_bytes()),
             ("word/_rels/footnotes.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
             ("word/endnotes.xml", endnotes.as_bytes()),
+            ("word/settings.xml", settings.as_bytes()),
             ("word/media/image1.bmp", bmp.as_slice()),
             ("word/media/image2.wmf", wmf.as_slice()),
             ("word/media/image4.wmz", wmz.as_slice()),
@@ -536,6 +543,19 @@ fn arb_docx_note_mark() -> impl Strategy<Value = String> {
 /// The id of a note, in or out of range.
 fn arb_docx_note_id() -> impl Strategy<Value = &'static str> {
     prop::sample::select(vec!["1", "2", "3", "0", "-1", "99999999999999999999", "x"])
+}
+
+/// How the settings or a section number the notes: formats, starting numbers and restarts that the
+/// standard lists or doesn't.
+fn arb_docx_note_numbers() -> impl Strategy<Value = String> {
+    let kind = prop::sample::select(vec!["footnote", "endnote"]);
+    let format = prop::sample::select(vec!["decimal", "lowerLetter", "upperRoman", "chicago", "custom", "none", ""]);
+    let start = prop::sample::select(vec!["0", "1", "3999", "65535", "65536", "-1", "x"]);
+    let restart = prop::sample::select(vec!["continuous", "eachSect", "eachPage", "x"]);
+    let one = (kind, format, start, restart).prop_map(|(kind, format, start, restart)| {
+        format!("<w:{kind}Pr><w:numFmt w:val=\"{format}\"/><w:numStart w:val=\"{start}\"/><w:numRestart w:val=\"{restart}\"/></w:{kind}Pr>")
+    });
+    prop::collection::vec(one, 0..3).prop_map(|v| v.concat())
 }
 
 /// The inside of a notes part of `kind`: notes and separators, whose ids can be the same, or pieces

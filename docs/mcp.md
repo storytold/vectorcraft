@@ -17426,18 +17426,26 @@ forms (`mc:AlternateContent`) is placed once.
 
 The footnotes, then the endnotes, of a Word document are placed after its text and text boxes with their formatting, in
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
-it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,
-iii for endnotes, counted through the document. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
-and is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
-document. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
-document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
-that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
-says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in
-the text of a note, was left out, and when the footnotes or the endnotes were left out because their part is missing,
-damaged or too large. The main text's part, the footnotes part and the endnotes part share 16 MiB unpacked, in that
-order: a notes part that doesn't fit in what the parts before it leave is left out. With a main text's part of 4 MiB and
-notes parts of 7 MiB each, the footnotes are placed and the endnotes are left out. A notes part that the text doesn't
-refer to, or that is itself left out for its size, takes none of the 16 MiB.
+it comes right after it. The automatic marks are text, at the reference and in the note, with the number format, the
+starting number and the restarts at sections that the document's settings or the section of the reference give (each
+property of the section in place of the document's), or 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through
+the document. A starting number is that of the document's first note and of the first one after each restart. The formats
+are digits (01, 02, 03 and 001, 002, 003 included), letters and roman numerals, both of which are digits past 3,999.
+Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
+(`mc:Fallback`), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section but a
+continuous one; and when the document's settings are there but can't be read, the numbers are those of a document
+without them. A starting number of 0 is 1. A note referred to in a text box counts after the main text's, in the last
+section. These are VectorCraft's own rules. A reference with a custom mark (`w:customMarkFollows`) keeps that mark and
+is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
+document. The place of the notes is VectorCraft's own rule. A note is placed once, and another reference to
+it repeats its number. A note that is only referred to in hidden or deleted text or in a field's instructions is left
+out and not counted. `warnings` says that notes were placed after the text. It also says when a reference
+to a note the document doesn't hold, or one in the text of a note, was left out, and when the footnotes or the endnotes
+were left out because their part is missing, damaged or too large. The main text's part, the footnotes part and the
+endnotes part share 16 MiB unpacked, in that order: a notes part that doesn't fit in what the parts before it leave
+is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the endnotes
+are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none of the
+16 MiB. The settings of a document with notes take theirs after the endnotes.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol

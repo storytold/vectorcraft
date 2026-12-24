@@ -39,7 +39,8 @@
 //!   each from a new paragraph and without blank paragraphs at its end. A text box inside another
 //!   comes right after it. This order is VectorCraft's own.
 //! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
-//!   boxes, and their automatic marks are text, at the reference and in the note.
+//!   boxes, and their automatic marks are text, at the reference and in the note, with the number
+//!   formats, starting numbers and restarts of the document ([`numbers`]).
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
 //! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
@@ -51,8 +52,10 @@
 //! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
 //! text and note marks included; a marker that a list draws is not text) are refused; a document
 //! whose numbering part or notes parts can't be read is placed without them, with a warning. The
-//! main part and then the footnotes and endnotes parts share [`MAX_PART`] bytes unpacked, and a
-//! notes part that doesn't fit in what the ones before it leave can't be read. A document whose
+//! main part and then the footnotes and endnotes parts and, for a document with notes, the settings
+//! part share [`MAX_PART`] bytes unpacked ([`Room`]), and a notes or settings part that doesn't fit in
+//! what the ones before it leave can't be read. Notes are numbered without settings that can't be
+//! read, with a warning. A document whose
 //! package lacks the numbering, styles or theme part that a relationship names is placed without
 //! what that part holds, with a warning. Tables, content controls and other containers nested more
 //! than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
@@ -69,6 +72,7 @@ use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod lists;
 mod notes;
+mod numbers;
 mod pictures;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
@@ -156,8 +160,12 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let notes = notes::read(&zip, &main, &doc, MAX_PART, cmd);
+    let mut room = Room::after(&zip, &main, MAX_PART);
+    let notes = notes::read(&zip, &main, &doc, &mut room, cmd);
     let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, notes: notes::Notes::new(&notes), ..Reader::default() };
+    if notes.iter().flatten().any(|part| part.is_ok()) {
+        r.notes.numbering = numbers::read(&zip, &main, &doc, &mut room, cmd);
+    }
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -236,6 +244,38 @@ fn part(zip: &Archive, name: &str, cmd: &str) -> Result<Option<String>> {
         _ => std::str::from_utf8(&bytes).map(str::to_string),
     };
     text.map(Some).map_err(|_| bad(cmd, format!("`{name}` in the Word document is not UTF-8 or UTF-16 text")))
+}
+
+/// How much the parts that hold a document's text can unpack to together.
+struct Room {
+    /// The bytes for all of them, and the ones left.
+    most: usize,
+    left: usize,
+}
+
+impl Room {
+    /// What the main part `main` leaves of `most` bytes.
+    fn after(zip: &Archive, main: &str, most: usize) -> Self {
+        Self { most, left: most.saturating_sub(zip.size(main).unwrap_or_default()) }
+    }
+
+    /// The XML of the part `name`, which holds `what` when its root is one of the WordprocessingML
+    /// elements `roots`. An error is why the part can't be read.
+    fn read(&mut self, zip: &Archive, name: &str, roots: &[&str], what: &str, cmd: &str) -> std::result::Result<El, String> {
+        // The name is kept as short as a font's.
+        let shown = font_name(name);
+        let Some(size) = zip.size(name) else { return Err(format!("its package has no `{shown}`")) };
+        let Some(left) = self.left.checked_sub(size) else {
+            return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", self.most >> 20));
+        };
+        self.left = left;
+        let xml = part(zip, name, cmd).map_err(reason)?.unwrap_or_default();
+        let doc = parse(&xml, name, cmd).map_err(reason)?;
+        if !local(&doc).is_some_and(|root| roots.contains(&root)) {
+            return Err(format!("`{shown}` doesn't hold {what}"));
+        }
+        Ok(doc)
+    }
 }
 
 /// The XML of the part `name`.
@@ -862,6 +902,9 @@ impl<'a> Reader<'a> {
         } else {
             self.joined = Some((self.para, mark));
         }
+        if let Some(ppr) = ppr {
+            self.notes.numbering.end_paragraph(ppr);
+        }
     }
 
     /// Has the paragraph or cell being written got text on its line?
@@ -975,6 +1018,9 @@ impl<'a> Reader<'a> {
             chars.apply(&props, false);
         }
         for c in r.elements() {
+            if self.full {
+                return;
+            }
             match local(c) {
                 Some("t") => {
                     // A line end in the XML is a space: only `w:br` and `w:cr` break the line.

@@ -22,7 +22,7 @@ const MAX_MARKER: usize = 256;
 
 /// How a list level writes its number (`w:numFmt`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Format {
+pub(super) enum Format {
     /// The level's text is the marker.
     Bullet,
     /// The number is left out of the marker.
@@ -328,7 +328,11 @@ fn level_index(n: &El) -> Option<usize> {
 /// The number format of level `lvl`: its first `w:numFmt`, which is inside a compatibility block
 /// when the format is `custom` (001, 002, 003).
 fn format(lvl: &El) -> Format {
-    let Some(n) = lvl.descendants().find(|n| local(n) == Some("numFmt")) else { return Format::Number(NumberStyle::Arabic) };
+    lvl.descendants().find(|n| local(n) == Some("numFmt")).map_or(Format::Number(NumberStyle::Arabic), number_format)
+}
+
+/// The number format the `w:numFmt` element `n` gives.
+pub(super) fn number_format(n: &El) -> Format {
     Format::Number(match attr(n, "val") {
         Some("bullet") => return Format::Bullet,
         Some("none") => return Format::None,
