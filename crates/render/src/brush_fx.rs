@@ -55,6 +55,8 @@ fn definitions(doc: &Document) -> impl Iterator<Item = (&str, &Arc<Node>)> {
 pub(crate) struct BrushCache {
     /// The document value the library was parsed from (`None` = defaults).
     src: Option<Option<vectorcraft_brush::serde_json::Value>>,
+    /// Whether the library's open paths draw without their fills ([`Document::hides_open_fills`]).
+    open_fills_hidden: bool,
     /// A hash of the local library and mounted reads, recorded by rasters with brushed strokes
     /// ([`crate::fx::Inputs`]).
     key: u64,
@@ -82,6 +84,7 @@ impl Default for BrushCache {
     fn default() -> Self {
         Self {
             src: None,
+            open_fills_hidden: false,
             key: 0,
             mounted_src: None,
             checked: (0, 0),
@@ -119,12 +122,15 @@ impl BrushCache {
         }
         let cur = doc.unknown.get(vectorcraft_brush::DOC_KEY);
         let mounted = doc.mounted_brush_identity();
-        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted {
+        let hidden = doc.hides_open_fills();
+        if self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted && self.open_fills_hidden == hidden {
             return;
         }
         self.src = Some(cur.cloned());
         self.mounted_src = mounted;
+        self.open_fills_hidden = hidden;
         let mut hash = DefaultHasher::new();
+        hidden.hash(&mut hash);
         cur.map(|v| vectorcraft_brush::serde_json::to_string(v).unwrap_or_default()).hash(&mut hash);
         self.mounted_src.hash(&mut hash);
         self.key = hash.finish();
@@ -166,8 +172,14 @@ impl BrushCache {
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last
     /// frame, edited in place.
     pub(crate) fn library_key_now(&mut self, doc: &Document, stamp: u64) -> u64 {
-        self.checked = (u64::MAX, 0);
+        self.forget_document();
         self.library_key(doc, stamp)
+    }
+
+    /// Makes the next lookup check the library again: another document can have the address of the
+    /// one checked last.
+    pub(crate) fn forget_document(&mut self) {
+        self.checked = (u64::MAX, 0);
     }
 }
 
@@ -298,7 +310,7 @@ impl Renderer {
                 f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
             // A piece without bounds leaves the group without them.
             let bounds =
-                if editor_marks { pieces.iter().map(|p| self.frame_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
+                if editor_marks { pieces.iter().map(|p| self.offscreen_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut draw);
         } else {
@@ -626,9 +638,9 @@ mod tests {
         let mut d = doc_with_line(Some("3 pt. Round"), 1.0);
         let a = render(&mut r, &d);
         let mut lib = vectorcraft_brush::library(&d);
-        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut lib[0].kind {
-            c.size = 20.0;
-        }
+        let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind else { panic!("a calligraphic brush") };
+        c.size = 20.0;
         vectorcraft_brush::store(&mut d, &lib);
         let b = render(&mut r, &d);
         assert!(!dark(a.pixel(100, 58)) && dark(b.pixel(100, 58)));

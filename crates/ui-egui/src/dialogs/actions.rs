@@ -359,13 +359,13 @@ fn push_app_data(app: &VectorcraftApp) {
     }
 }
 
-/// Files the folder picks the Batch dialog asked for with the identity of that opening.
-fn ask_batch_folders(app: &mut VectorcraftApp) {
+/// Files the folder and file picks the Batch dialog asked for with the identity of that opening.
+fn ask_batch_paths(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     let asked = dialogs.with(|host| host.get_mut::<BatchDialog>().map(BatchDialog::take_asked));
-    let Some((owner, folders)) = asked else { return };
-    for which in folders {
-        super::action_batch::ask_folder(app, owner.clone(), which);
+    let Some((owner, paths)) = asked else { return };
+    for which in paths {
+        super::action_batch::ask_path(app, owner.clone(), which);
     }
 }
 
@@ -374,7 +374,7 @@ fn ask_batch_folders(app: &mut VectorcraftApp) {
 /// A pass answers only the OK filed in its own pass, so a second pass of the frame finds none.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     push_app_data(app);
-    ask_batch_folders(app);
+    ask_batch_paths(app);
     let mut answered = settle::<NewActionDialog>(app);
     answered |= settle::<SetOptionsDialog>(app);
     answered |= settle::<RecordStopDialog>(app);

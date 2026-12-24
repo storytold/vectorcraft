@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::flare::{DEFAULT_SEED, FlareSpec, json_close, part_node, parts};
 use vectorcraft_doc::{Document, Node, NodeId};
 
+use super::create::{bbox_turn, constrained_turn};
 use super::{EngineError, Result, Session, bad, check_numbers, f64_or, f64_req, given_objects, number_or};
 
 const C: &str = "shape.editFlare";
@@ -86,9 +87,10 @@ fn settings_of(p: &Value, cmd: &str) -> Result<Value> {
 
 /// The objects of a flare drawn with the settings `v`, transformed by `xf`. A new flare's parts
 /// (`old` None) get new ids and take the document's Align New Objects to Pixel Grid. A flare drawn
-/// again from its parts `old` keeps, for each part, the id and pixel-aligned property of the old
-/// part it replaces (the same kind of part, counted in order: the second ring replaces the second
-/// ring); a part that replaces none gets a new id and the first old part's property.
+/// again from its parts `old` keeps, for each part, the id, pixel-aligned property and
+/// bounding-box angle of the old part it replaces (the same kind of part, counted in order: the
+/// second ring replaces the second ring); a part that replaces none gets a new id and the first
+/// old part's property and angle.
 fn part_nodes(d: &mut Document, v: &Value, xf: Affine, old: Option<&[Arc<Node>]>) -> Vec<Arc<Node>> {
     let mut seen: Vec<&str> = vec![];
     parts(v)
@@ -107,14 +109,19 @@ fn part_nodes(d: &mut Document, v: &Value, xf: Affine, old: Option<&[Arc<Node>]>
             if xf != Affine::IDENTITY {
                 n.transform(xf, false);
             }
+            if let Some(like) = replaced.or(old.and_then(|old| old.first())) {
+                n.bbox_angle = like.bbox_angle;
+            }
             Arc::new(n)
         })
         .collect()
 }
 
-/// `shape.flare`: a flare group that keeps its settings.
+/// `shape.flare`: a flare group that keeps its settings. Its bounding box is turned with rays at
+/// General › Constrain Angle ([`constrained_turn`]).
 pub(super) fn flare(s: &mut Session, p: &Value) -> Result<Value> {
     let v = settings_of(p, "shape.flare")?;
+    let turn = bbox_turn(constrained_turn(s, f64_or(&v, "rotation", 0.0)));
     let parent = s.doc()?.target_parent()?;
     let id = s.edit("Flare", |d, sel| {
         let children = part_nodes(d, &v, Affine::IDENTITY, None);
@@ -122,6 +129,9 @@ pub(super) fn flare(s: &mut Session, p: &Value) -> Result<Value> {
         let mut g = Node::group(gid, children);
         g.name = Some("Flare".into());
         g.extras_mut().flare = Some(Box::new(FlareSpec::new(v)));
+        if turn != 0.0 {
+            g.turn_boxes(turn);
+        }
         d.insert(parent, usize::MAX, g)?;
         sel.set([gid]);
         Ok(gid)

@@ -194,6 +194,23 @@ fn auto_leading_style_marks_only_real_overrides() {
     assert!(!overridden(&mut app, Kind::Char, "Automatic"), "no override after clearing");
 }
 
+/// An imported style gives the PostScript name of its font, or null for none.
+#[test]
+fn a_style_with_a_font_selector_marks_only_real_overrides() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    for (name, selector) in [("Installed", Value::Null), ("Named", json!("Test-Custom"))] {
+        app.run("charStyle.new", json!({"name": name, "attrs": {"font_family": "Test", "font_postscript": selector}})).unwrap();
+    }
+    for (name, other) in [("Installed", "Named"), ("Named", "Installed")] {
+        app.run("charStyle.apply", json!({"name": name, "clearOverrides": true})).unwrap();
+        assert!(!overridden(&mut app, Kind::Char, name), "{name} text matches its style");
+        assert!(overridden(&mut app, Kind::Char, other), "{name} text has another selector than {other}");
+    }
+}
+
 /// Styles made from new type hold its Auto alignment and its attributes at their defaults;
 /// the type they were made from shows no override until one of those attributes changes.
 #[test]

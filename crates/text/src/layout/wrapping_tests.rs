@@ -27,6 +27,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             sx: 1.0,
             sy: 1.0,
             spacing_em: face.units_per_em(),
+            spacing: 0.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 8.0,
@@ -47,6 +48,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             level: unicode_bidi::Level::ltr(),
             no_break: false,
             vertical_roman: false,
+            upright: false,
             cursive: false,
             hyphen_language: crate::hyphen::Language::English,
         })
@@ -532,6 +534,12 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
         break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0
     };
     assert_eq!(tall_end(PushInFirst), 4, "Vertical Scale does not widen the gaps: 五 is pushed out with 」");
+    // Standing upright in a column, they close by a tenth of the em at the Vertical Scale: 10 pt.
+    let column_end = |ty: KinsokuShoriType| {
+        break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, true, &[], None).0
+    };
+    assert_eq!(column_end(PushInFirst), 6, "」 is pushed in");
+    assert_eq!(column_end(PushOutOnly), 4);
 
     // No gap closes inside a shaped cluster. 二 is two glyphs here, so the line has five gaps to
     // close by 5 pt, short of the 6 pt it overflows by.
@@ -544,6 +552,34 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
     };
     assert_eq!(split_end(54.0), 5, "五 is pushed out with 」");
     assert_eq!(split_end(55.0), 7, "five gaps close by 5 pt: 」 is pushed in");
+}
+
+/// The half and quarter ems Mojikumi takes off punctuation are of the em along the line: at the
+/// Horizontal Scale in a row, and at the Vertical Scale for a mark standing upright in a column.
+#[test]
+fn mojikumi_halves_the_em_along_the_line() {
+    let mut glyphs = full_width("」「・");
+    for g in &mut glyphs {
+        // A glyph an em wide, standing for the font's vertical form of the mark.
+        let em = g.face.units_per_em();
+        g.gid = (1..5000).find(|&gid| (g.face.advance(gid) - em).abs() <= em * 0.1).expect("a full-width glyph");
+        g.sy = g.sx * 2.0;
+    }
+    for (vertical, em) in [(false, 10.0), (true, 20.0)] {
+        let half = |i: usize, kind| super::vertical::punct_half(&glyphs[i], kind, vertical).expect("full-width punctuation");
+        let quarter = super::vertical::dot_quarter(&glyphs[2], vertical).expect("a full-width dot");
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(half(0, Punct::Closing), em * 0.5) && near(half(1, Punct::Opening), em * 0.5), "vertical {vertical}");
+        assert!(near(quarter, em * 0.25), "vertical {vertical}: {quarter}");
+        let mut halved = glyphs.clone();
+        assert_eq!(super::vertical::halve_punctuation(&mut halved, vertical), [true, false, true]);
+        for g in &halved {
+            assert!(near(g.adv, 10.0 - em * 0.5), "vertical {vertical}, {}: {}", g.ch, g.adv);
+        }
+        let mut shared = glyphs.clone();
+        assert_eq!(super::vertical::compress_punctuation(&mut shared, vertical), [true, false, false]);
+        assert!(near(shared[0].adv, 10.0 - em * 0.5), "」 before 「 loses its half: {}", shared[0].adv);
+    }
 }
 
 /// A zero-width joiner between two CJK characters takes no gap of its own: the layout closes the

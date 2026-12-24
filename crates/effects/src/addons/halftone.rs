@@ -1801,6 +1801,10 @@ pub fn split(n: &Node) -> (Node, Node) {
     g.isolate = std::mem::take(&mut object.isolate);
     g.extras_mut().mask = object.extras_mut().mask.take();
     g.extras_mut().design_mask_link = object.extras_mut().design_mask_link.take();
+    // The group of a graph's copy of a design is still that copy, so its mask follows the graph.
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g.extras_mut().attrs = object.extras_mut().attrs.take();
     (object, g)
 }
@@ -2442,6 +2446,7 @@ mod tests {
         // round part, and no round part ends at a corner on a flat side.
         for t in [0.2, 0.41, 0.44, 0.47, 0.495] {
             let dot = DotShape::Euclidean.path(t, 2.0).to_bezpath();
+            assert!(dot.segments().count() >= 4, "at {t}: {dot:?}");
             let turn = sharpest_turn(&dot);
             assert!(turn < 0.5, "at {t}: a corner of {turn}°");
         }
@@ -3201,6 +3206,10 @@ mod tests {
         assert_eq!((object.opacity, g.opacity, g.id, g.name.as_deref()), (1.0, 0.5, n.id, Some("art")));
         assert_eq!(reach(&n), 4.0);
         assert_eq!(reach(&effect(json!({}))), 0.0);
+        // The group of a graph's copy of a design is marked as that copy; another object's is not.
+        assert!(!g.extras().graph_design_art);
+        n.extras_mut().graph_design_art = true;
+        assert!(split(&n).1.extras().graph_design_art);
     }
 
     /// A level screen of `shape` at 18 lpi (4 pt cells), not clipped, with hybrid screening at a
