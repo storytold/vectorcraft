@@ -240,9 +240,9 @@ private editing data. VectorCraft:
   groups and blends, of type that is threaded, is Dynamic Text, is scaled by two factors, has text wrap options, is in a Lab color,
   is painted with a pattern, has attributes the editing copy leaves out, or has a step that can't be written as type (as
   area type blended with a path does, whose steps are stretched), of area type in a document whose objects have text
-  wrap options, blends of type with text wrap options, or in a group with them, in a document with area type, blends of
-  type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is
-  hidden or isn't a path or compound path, of more than 62 key
+  wrap options, blends of type in the art of a graph written as a graph, blends of type with text wrap options, or in a
+  group with them, in a document with area type, blends of type past 256 or past 1,000 text objects in their key
+  objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key
   objects, with a hidden key object, with a key object that holds a blend of type or a blend that is itself written as
   its steps, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, of key objects the editing copy
   would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or
