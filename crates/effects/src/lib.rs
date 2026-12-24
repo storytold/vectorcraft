@@ -59,6 +59,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 pub mod trap;
+mod type_reach;
 mod util;
 mod warp;
 
@@ -141,6 +142,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
+pub use type_reach::{ProjectedBounds, glyphs_box, placed_type_reach, type_reach_past, type_reach_within};
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
