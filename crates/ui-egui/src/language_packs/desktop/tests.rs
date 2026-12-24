@@ -93,7 +93,8 @@ impl Backend for Fake {
         assert_eq!(locale, "kok");
         let gate = self.install_gate.lock().unwrap().take();
         if let Some(gate) = gate {
-            gate.recv_timeout(WAIT).map_err(|e| e.to_string())?;
+            // Without a limit, which would run while the test works. A test that fails drops its sender.
+            gate.recv().map_err(|e| e.to_string())?;
         }
         progress(1, 1);
         write_konkani_pack(&self.dir);

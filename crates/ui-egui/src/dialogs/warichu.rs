@@ -219,10 +219,12 @@ type StoryFrames = Vec<(NodeId, Option<String>)>;
 /// tool selects, the characters of each frame: the range's frame-local offsets name other characters once
 /// the text or the frame it starts in changes, as typing or a resized earlier frame does. For selected
 /// objects and a story selected whole, only the frames are listed: the change sets all of their text, so
-/// edited characters do not matter, but a frame or another story threaded on since does.
+/// edited characters do not matter, but a frame or another story threaded on since does. New type has no
+/// stories yet.
 fn story_text(doc: &Document, target: &FormatTarget) -> Option<Vec<StoryFrames>> {
     let frames_only = |story: Vec<NodeId>| -> StoryFrames { story.into_iter().map(|frame| (frame, None)).collect() };
     match target {
+        FormatTarget::NewType => Some(Vec::new()),
         FormatTarget::Objects(ids, _) => {
             let mut taken = HashSet::new();
             let mut stories = Vec::new();
@@ -275,10 +277,10 @@ fn shown(app: &VectorcraftApp, id: DialogId) -> Option<(bool, DialogFields)> {
     app.dialogs()?.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), d.fields().clone())))
 }
 
-/// Open Warichu Settings on the characters the Character panel acts on. Its Preview box starts as
-/// Preferences › Type › Preview Warichu Settings as Values Change sets it.
+/// Open Warichu Settings on the characters the Character panel acts on, or for new type with no type
+/// selected. Its Preview box starts as Preferences › Type › Preview Warichu Settings as Values Change sets it.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
-    crate::panels::character::text_style(app).ok_or("select some type first")?;
+    crate::panels::character::char_style(app).ok_or("select some type first")?;
     // A dialog opened again replaces the one before: its preview goes back, and its Preview box is kept.
     if let Some(mut earlier) = app.warichu.take() {
         if let Some((on, _)) = shown(app, earlier.id) {
@@ -653,10 +655,38 @@ mod tests {
         assert_eq!((f.number("warichuLines"), f.number("warichuGap"), f.number("warichuScale")), (Some(3.0), Some(36.0), Some(100.0)));
         driver::ok(&mut app);
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
-        // With no type selected the dialog does not open.
+    }
+
+    /// With no type selected the dialog sets new type: its preview goes back with Cancel, OK keeps the
+    /// changed value without an undo step, and the type on the artboard stays as it was.
+    #[test]
+    fn warichu_settings_set_new_type_with_no_type_selected() {
+        let (mut app, id) = app();
+        app.session.prefs.warichu_preview = true;
         app.run("select.set", json!({"ids": []})).unwrap();
-        assert!(app.run("ui.warichuSettings", json!({})).is_err());
-        assert!(!driver::is_open(&app));
+        let before = settings(&app, id);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let lines = |app: &VectorcraftApp| crate::panels::character::char_style(app).unwrap().warichu_lines;
+        let ctx = app.ui_ctx.clone().unwrap();
+        for ok in [false, true] {
+            app.run("ui.warichuSettings", json!({})).unwrap();
+            assert_eq!(driver::fields(&app).number("warichuLines"), Some(2.0));
+            driver::set(&mut app, "warichuLines", json!(3));
+            pump(&mut app, &ctx);
+            assert_eq!(lines(&app), 3, "the preview");
+            if ok {
+                driver::ok(&mut app);
+            } else {
+                driver::cancel(&mut app);
+                pump(&mut app, &ctx);
+                assert_eq!(lines(&app), 2, "Cancel puts the setting back");
+            }
+            assert!(!driver::is_open(&app));
+        }
+        assert_eq!(lines(&app), 3);
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert_eq!(settings(&app, id), before);
     }
 
     /// (Characters Before Break, Characters After Break) of each run.
