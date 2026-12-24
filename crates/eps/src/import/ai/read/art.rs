@@ -155,8 +155,9 @@ impl<'a> Reader<'a> {
         // (`fill_symbol_type`), in symbol space: the canvas's, which takes the art as it is written.
         // Type whose story isn't known, a threaded frame after the first, type in a symbol whose art
         // is moved off the canvas's space (an envelope's) or one without a template box to place it
-        // is left out.
-        if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
+        // is left out. A look's type leaves the symbol out only when its slot is still there at the
+        // end of the definition (`define_symbol`), as `style_marker` may yet take it out.
+        if self.symbol.is_some() && !look && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
         }
         let gs = self.gs.clone();

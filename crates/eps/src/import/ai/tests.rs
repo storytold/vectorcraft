@@ -8083,7 +8083,7 @@ fn a_symbols_art_it_leaves_out_gives_its_instances_the_box_of_the_rest() {
 /// Type in a symbol's art is kept as the slot of its story, in the symbol's art, for the import to
 /// fill from the text document. The reader skips `An` in the type's frame (its `/Art`).
 /// Type the import can't place leaves the symbol out, its instances coming in as the page draws
-/// them: type a look draws, type without a story, a threaded frame after the first, type in a file
+/// them: type that a look draws for no text object after it, type without a story, a threaded frame after the first, type in a file
 /// without a template box, and type with an unsupported frame operator.
 #[test]
 fn type_in_a_symbols_art_is_kept_as_its_storys_slot() {
@@ -8153,12 +8153,29 @@ fn type_in_a_symbols_art_is_kept_as_its_storys_slot() {
     let unknown_frame = body(story, template).replace("1 An", "1 Zq");
     let e = read(stream(&unknown_frame).as_bytes()).err().unwrap_or_default();
     assert!(e.contains("symbols"), "{e}");
-    // Type that clips its group, or that is in an opacity mask, isn't filled in a symbol.
+    // Type that clips its group, or that is in an opacity mask, isn't filled in a symbol. A look's
+    // type in a compound path isn't one of its paths.
+    let copy = typed("1 /FreeUndo ,\n0 /FrameIndex ,\n3 /StoryIndex ,\n");
     let typed = typed(story);
     let clip = format!("q\n{}{typed}Q\n", dot());
-    let mask_art: String = typed.lines().map(|l| format!("%_{l}\n")).collect();
-    let mask = format!("{}%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n", dot());
-    for (what, art) in [("a clip", clip), ("a mask", mask)] {
+    let masked = |art: &str, typed: &str| {
+        let mask_art = hidden_once(typed);
+        format!("{art}%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n")
+    };
+    let masked_look = |mask_art: &str| {
+        let group = masked(&format!("u\n{}U\n", dot()), mask_art);
+        format!("u\n*u\n{group}*U\nU\n{}1 (Style) XW\n", hidden_once(&typed))
+    };
+    for (what, art) in [
+        ("a clip", clip),
+        ("a mask", masked(&dot(), &typed)),
+        ("a compound path", format!("*u\n{}{copy}*U\n", dot())),
+        ("a group in a compound path", format!("*u\nu\n{}{copy}U\n*U\n", dot())),
+        ("a compound path of nothing else", format!("{}*u\n{copy}*U\n", dot())),
+        ("a masked group in a compound path", format!("*u\n{}*U\n", masked(&format!("u\n{}U\n", dot()), &copy))),
+        ("a masked group in a text object's compound look", masked_look(&copy)),
+        ("a nested mask in a text object's compound look", masked_look(&masked(&dot(), &copy))),
+    ] {
         let defs = symbols(&symbol("Typed", &art, 5));
         let body = format!("{template}{defs}{}", layer(&instance("Typed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])));
         let r = read(stream(&body).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));

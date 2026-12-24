@@ -1077,7 +1077,7 @@ impl<'a> Reader<'a> {
             // other type, carried the style's fills, strokes or effects, now left out. Which type
             // comes in is known once the slots are filled: an object around this one may still go
             // or stay, and a slot's story may be missing.
-            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &HashSet::new()));
+            let lost = type_copies > 1 || (type_copies == 1 && !draws_shown(look));
             if lost {
                 let mut beside = vec![];
                 if type_copies == 1 {
@@ -1143,9 +1143,11 @@ fn holds_type(n: &Node) -> bool {
     slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_type(c))
 }
 
-/// Add to `out` the ids of the text slots in `n` that show when `n` does.
+/// Add to `out` the ids of the text slots in `n` that show when `n` does: not hidden, nor fully
+/// transparent. The importer checks the paints of their type, which has its characters' own once
+/// the slots are filled.
 fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
-    for c in n.children().into_iter().flatten().filter(|c| c.visible) {
+    for c in n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0) {
         if slot_of(c.name.as_deref()).is_some() {
             out.push(c.id);
         } else {
@@ -2164,6 +2166,18 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
         (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| (all || c.visible) && draws_with(c, hidden, all)),
         (NodeKind::Path { .. }, _) => paints,
         _ => true,
+    }
+}
+
+/// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
+/// fully transparent fills and strokes, regardless of `n`'s own opacity.
+fn draws_shown(n: &Node) -> bool {
+    match (&n.kind, n.children()) {
+        (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && c.opacity > 0.0 && draws_shown(c)),
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {
+            draws(n, &HashSet::new()) && n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
+        }
+        _ => draws(n, &HashSet::new()),
     }
 }
 

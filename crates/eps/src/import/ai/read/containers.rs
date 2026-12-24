@@ -1,3 +1,4 @@
+use super::directives::holds_text_slot;
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule, take_attributes};
@@ -12,6 +13,9 @@ use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 /// The note for a text frame whose transparency can't be kept apart from its text's.
 const FRAME_TRANSPARENCY: &str =
     "the frame of some type has a transparency of its own that its fill and stroke can't keep beside the type's: it shows differently";
+
+/// The note for a text frame in a symbol painted with a pattern whose place in the symbol isn't known.
+const SYMBOL_FRAME_PATTERN: &str = "the pattern on the frame of some type in a symbol is left out";
 
 /// The note for type that ends a clipping group in groups whose place it can't take ([`Reader::ungrouped_type`]).
 const TYPE_UNCLIPPED: &str =
@@ -204,20 +208,9 @@ impl<'a> Reader<'a> {
                 self.new_node(NodeKind::Group { children, clip }, &gs)
             }
             Kind::Compound => {
-                // A group in a compound path (`*u u … U *U`) only holds its paths.
-                let mut kids = ungrouped(kids);
-                // A compound clipping path keeps its subpaths' fill when they all paint alike. When they paint
-                // differently, the fills of the filled clipping ones are a compound path of their own, under what it clips.
-                let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
-                if clipping && kids.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
-                    let fills: Vec<Node> = kids
-                        .iter_mut()
-                        .filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. }))
-                        .filter_map(|k| self.fill_apart(k))
-                        .collect();
-                    painted = self.compound(fills, &gs);
-                }
-                let Some(n) = self.compound(kids, &gs) else {
+                let made;
+                (made, painted) = self.end_compound(kids, &gs, clipping, opened_hidden || hidden)?;
+                let Some(n) = made else {
                     if gs.hidden || !self.shown() {
                         self.hidden_unread.extend(unread);
                     } else {
@@ -258,6 +251,37 @@ impl<'a> Reader<'a> {
             self.add(p, opened_hidden || hidden)?;
         }
         Ok(())
+    }
+
+    /// The compound path of `kids`, the members of one that ends (`*U`), `clipping` or not, and the
+    /// fills read apart from it, which go under what it clips. Neither when `kids` hold no path: the
+    /// slots of a look's type that a symbol keeps are then added in its place, `hidden` or not.
+    fn end_compound(&mut self, kids: Vec<Node>, gs: &GState, clipping: bool, hidden: bool) -> Result<(Option<Node>, Option<Node>), String> {
+        // A symbol keeps the slots of a look's type that ungrouping would remove. Slots in
+        // dropped opacity masks leave the symbol incomplete immediately.
+        let mut slots = self.symbol_look_slots(&kids);
+        // A group in a compound path (`*u u … U *U`) only holds its paths.
+        let mut kids = ungrouped(kids);
+        // A compound clipping path keeps its subpaths' fill when they all paint alike. When they paint
+        // differently, the fills of the filled clipping ones are a compound path of their own, under what it clips.
+        let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
+        let mut painted = None;
+        if clipping && kids.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
+            let fills: Vec<Node> =
+                kids.iter_mut().filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. })).filter_map(|k| self.fill_apart(k)).collect();
+            painted = self.compound(fills, gs);
+        }
+        let Some(mut n) = self.compound(kids, gs) else {
+            // With no path to keep the slots with, they are in the compound path's place.
+            for slot in slots {
+                self.add(Arc::unwrap_or_clone(slot), hidden)?;
+            }
+            return Ok((None, None));
+        };
+        if let Some(children) = n.children_mut() {
+            children.append(&mut slots);
+        }
+        Ok((Some(n), painted))
     }
 
     /// The state after the end (`Q`) of a clipping group that `gs` was in force before, with whether that
@@ -432,6 +456,21 @@ impl<'a> Reader<'a> {
             }
         }
         false
+    }
+
+    /// The slots of a look's type that [`ungrouped`] drops from `kids`, a compound path's, in a
+    /// symbol's definition (none elsewhere). A dropped opacity mask with such a slot leaves the
+    /// symbol out.
+    fn symbol_look_slots(&mut self, kids: &[Node]) -> Vec<Arc<Node>> {
+        let mut slots = vec![];
+        if self.symbol.is_some() {
+            for k in kids {
+                if dropped_look_slots(k, &mut slots) {
+                    self.left_out_of_symbol();
+                }
+            }
+        }
+        slots
     }
 
     /// The compound path of `kids`, painted and made transparent as its subpaths say.
@@ -1465,6 +1504,56 @@ impl Reader<'_> {
             self.warn(FRAME_TRANSPARENCY);
         }
     }
+
+    /// The painted frames in `art`, that of the symbol this reader reads, made as
+    /// [`Self::paint_slot_frames`] makes them on the layers. They are kept beside the art, which has
+    /// only the slots until the file is read ([`Self::paint_symbol_frames`]): the box of a symbol the
+    /// page draws instead is measured without its type, which can be out of its frame. A pattern on a
+    /// frame is left out, with a note, unless the symbol's patterns are placed in its own space
+    /// (`pattern_space`).
+    pub(super) fn keep_symbol_frames(&mut self, art: &[Arc<Node>], pattern_space: bool) {
+        if self.painted_frames.is_empty() {
+            return;
+        }
+        self.doc.layers = art.to_vec();
+        self.paint_slot_frames();
+        let mut frames = HashMap::new();
+        for n in std::mem::take(&mut self.doc.layers) {
+            n.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    frames.insert(n.id, t.clone());
+                }
+            });
+        }
+        let mut patterns = false;
+        for paint in frames.values_mut().filter_map(|t| t.type_path_paint.as_mut()).filter(|_| !pattern_space) {
+            let all = paint.items.len();
+            paint.items.retain(|i| !matches!(i.paint(), Paint::Pattern { .. }));
+            patterns |= paint.items.len() < all;
+        }
+        if patterns {
+            self.warn(SYMBOL_FRAME_PATTERN);
+        }
+        self.symbol_frames = frames;
+    }
+
+    /// The slots in the symbols' art take the painted frames kept for them.
+    pub(super) fn paint_symbol_frames(&mut self) {
+        fn paint(n: &mut Arc<Node>, frames: &mut HashMap<NodeId, Box<TextObject>>, depth: usize) {
+            if frames.is_empty() || depth > MAX_DEPTH || !holds_text_slot(n, depth) {
+                return;
+            }
+            let n = Arc::make_mut(n);
+            if let Some(t) = frames.remove(&n.id) {
+                n.kind = NodeKind::Text(t);
+            }
+            n.children_mut().into_iter().flatten().for_each(|c| paint(c, frames, depth + 1));
+        }
+        let mut frames = std::mem::take(&mut self.symbol_frames);
+        if !frames.is_empty() {
+            self.doc.symbols.iter_mut().for_each(|s| paint(&mut s.art, &mut frames, 0));
+        }
+    }
 }
 
 /// The transparency of `n`: its opacity, blending mode, isolation and knockout shape.
@@ -1659,6 +1748,23 @@ fn ungrouped(kids: Vec<Node>) -> Vec<Node> {
         }
     }
     out
+}
+
+/// Collect look slots that are themselves plain groups dropped by [`ungrouped`]. Return whether
+/// any dropped group's opacity mask contains a look slot, including in nested masks.
+fn dropped_look_slots(n: &Node, out: &mut Vec<Arc<Node>>) -> bool {
+    let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+    if super::is_look_slot(n.name.as_deref()) {
+        out.push(Arc::new(n.clone()));
+    }
+    let mut masked_slot = false;
+    if let Some(m) = n.extras().mask.as_ref() {
+        vectorcraft_doc::swatches::walk_with_masks(&m.art, &mut |n| masked_slot |= super::is_look_slot(n.name.as_deref()));
+    }
+    for c in children {
+        masked_slot |= dropped_look_slots(c, out);
+    }
+    masked_slot
 }
 
 #[cfg(test)]

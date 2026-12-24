@@ -278,9 +278,8 @@ pub struct Structure {
     /// The group of a styled text object and its look, by the text object's slot id. The group,
     /// not the type in it, is hidden or locked where the text object was.
     pub text_looks: HashMap<NodeId, NodeId>,
-    /// The type on the layers that comes in without its art style or the copies its look drew: the
-    /// importer notes it once it knows which of it came in. A symbol whose art has such copies is
-    /// left out (`Reader::text_slot`).
+    /// The type on the layers and in the symbols' art that comes in without its art style or the
+    /// copies its look drew: the importer notes it once it knows which of it came in.
     pub type_left_plain: Vec<TypeLeftPlain>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
@@ -801,6 +800,9 @@ struct Reader<'a> {
     /// The transparency (opacity, blending mode, isolation and knockout shape) that each text object of
     /// `painted_frames` had before it took on its groups' ([`Self::ungrouped_type`]), by its slot's id.
     ungrouped_looks: HashMap<NodeId, (f32, BlendMode, bool, bool)>,
+    /// The painted frame of each text object in the symbols' art, as an empty text object in it
+    /// ([`Self::keep_symbol_frames`]), by its slot's id.
+    symbol_frames: HashMap<NodeId, Box<vectorcraft_doc::TextObject>>,
     /// [`Structure::slot_frames`].
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
@@ -1090,6 +1092,7 @@ impl<'a> Reader<'a> {
             painted_frame: None,
             painted_frames: HashMap::new(),
             ungrouped_looks: HashMap::new(),
+            symbol_frames: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             type_groups: HashSet::new(),
