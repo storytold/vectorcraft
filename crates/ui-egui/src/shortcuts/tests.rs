@@ -1579,6 +1579,66 @@ fn a_type_command_moved_to_another_chord_runs_on_it_while_typing() {
     assert!(right(&app), "the new chord: {}", app.ui.status);
 }
 
+/// A shortcut given to an item of Type › Change Case changes the characters the Type tool selects, and the item shows
+/// it; the other items have none of it (#14628).
+#[test]
+fn a_change_case_key_changes_the_characters_the_type_tool_selects() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    bind(&mut app, r#"type.changeCase {"case":"upper"}"#, "Cmd+Shift+F13");
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::F13, cmd() | Modifiers::SHIFT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One TWO", "{}", app.ui.status);
+    assert_eq!(item_shortcut(&app, "type.changeCase", json!({"case": "upper"})).as_deref(), Some("Cmd+Shift+F13"));
+    assert_eq!(item_shortcut(&app, "type.changeCase", json!({"case": "lower"})), None);
+
+    // An Alt chord reaches a command only through the Type tool's own: a text field holds the app's back.
+    bind(&mut app, r#"type.changeCase {"case":"lower"}"#, "Alt+K");
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One two", "{}", app.ui.status);
+}
+
+/// A saved set can write the params of a Change Case entry its own way: its Alt chord still runs while the Type tool
+/// types.
+#[test]
+fn a_change_case_key_spelled_another_way_in_the_set_runs_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert(r#"type.changeCase { "case": "upper" }"#, vec!["Alt+K".to_string()]));
+    app.shortcut_overrides = std::sync::Arc::new(set);
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::K, Modifiers::ALT));
+    assert_eq!(text_and_layers(&mut app, id).0, "One TWO", "{}", app.ui.status);
+}
+
+/// A letter given to a Change Case item types while the Type tool types, and runs the item on the selected type object
+/// otherwise.
+#[test]
+fn a_change_case_letter_key_types_while_the_type_tool_does() {
+    let upper = r#"type.changeCase {"case":"upper"}"#;
+    let (mut typing, id) = editing_hi();
+    bind(&mut typing, upper, "U");
+    let ctx = typing_ready(&mut typing);
+    key_frame(&mut typing, &ctx, typed(Key::U, Modifiers::NONE, "u"));
+    assert_eq!(text_and_layers(&mut typing, id).0, "Hiu");
+
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    bind(&mut app, upper, "U");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, tap(Key::U, Modifiers::NONE));
+    assert_eq!(text_and_layers(&mut app, id).0, "ONE TWO", "{}", app.ui.status);
+}
+
 // ---- Nudge table (kb.C23) ------------------------------------------------------------------
 
 /// The nudge of `dir` with `mods` on the selection.
