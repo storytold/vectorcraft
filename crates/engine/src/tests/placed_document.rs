@@ -5744,6 +5744,150 @@ fn a_see_through_brush_on_the_frame_of_clipping_type_flattens() {
     }
 }
 
+/// What the clipping path of a clipping layer or a clip group paints with transparency of its own is
+/// flattened in files without transparency, a shadow outside the path included. Paint that is
+/// opaque once its geometry effects are applied, a clipping path that paints nothing and a hidden
+/// one need no flattening.
+#[test]
+fn see_through_paint_of_clipping_paths_flattens_in_files_without_transparency() {
+    use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, GradientStop};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let red = || Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let see_through = ["stroke", "object", "blend", "fill", "gradient", "shadow", "stroke shadow", "frame"];
+    let plain = ["opaque", "round corners", "unpainted", "hidden"];
+    let kinds = see_through.map(|k| (k, true)).into_iter().chain(plain.map(|k| (k, false)));
+    for ((kind, flattens), layer) in kinds.flat_map(|k| [(k, true), (k, false)]) {
+        // A clip group is planned with the opacity of its clipping path, painted or not.
+        if kind == "unpainted" && !layer {
+            continue;
+        }
+        let case = format!("{kind}, clipping layer {layer}");
+        let mut s = session();
+        let rect = Rect::new(100.0, 100.0, 300.0, 200.0);
+        let frame = (kind == "frame").then(|| {
+            let params = json!({"x": 100, "y": 100, "size": 48, "area": {"width": 200, "height": 100}, "text": "H"});
+            let id = vectorcraft_doc::NodeId(s.execute("text.create", &params).unwrap()["id"].as_u64().unwrap());
+            s.doc().unwrap().doc.node(id).unwrap().clone()
+        });
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut clip = match kind {
+            "fill" => Node::path(d.alloc_id(), shapes::rectangle(rect), look(RED)),
+            "gradient" => {
+                let mut stops = vec![GradientStop::new(0.0, Color::rgb8(RED[0], RED[1], RED[2])), GradientStop::new(1.0, Color::BLACK)];
+                stops[1].opacity = 0.0;
+                let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+                Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(paint, Paint::None, 0.0))
+            }
+            "unpainted" => Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::None, Paint::None, 0.0)),
+            _ => Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::None, red(), 20.0)),
+        };
+        match kind {
+            "stroke" | "hidden" => clip.appearance.stroke_mut().unwrap().opacity = 0.5,
+            "fill" => clip.appearance.fill_mut().unwrap().opacity = 0.5,
+            "object" | "unpainted" => clip.opacity = 0.5,
+            "blend" => clip.blend = BlendMode::Multiply,
+            "shadow" => clip.appearance.effects.push(effect("stylize.dropShadow", json!({"x": 0, "y": -40, "blur": 0, "opacity": 50}))),
+            "stroke shadow" => {
+                let shadow = effect("stylize.dropShadow", json!({"x": 0, "y": -40, "blur": 0, "opacity": 50}));
+                clip.appearance.stroke_mut().unwrap().effects.push(shadow);
+            }
+            "round corners" => clip.appearance.effects.push(effect("stylize.roundCorners", json!({"radius": 10}))),
+            _ => {}
+        }
+        clip.visible = kind != "hidden";
+        clip.set_clipping_path(true);
+        if let Some(mut text) = frame {
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            let mut paint = look(RED);
+            paint.fill_mut().unwrap().opacity = 0.5;
+            t.type_path_paint = Some(Box::new(paint));
+            clip = text;
+        }
+        // The clipped art leaves the top of the clipping path open.
+        let clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 125.0, 400.0, 300.0)), look(BLUE));
+        let mut children = vec![Arc::new(clip), Arc::new(clipped)];
+        if !layer {
+            children = vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children, clip: true }))];
+        }
+        let l = Arc::make_mut(&mut d.layers[0]);
+        *l.children_mut().unwrap() = children;
+        l.set_clips(layer);
+        let before = picture(&s);
+        let params = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"lineArtPpi": 144, "gradientPpi": 144}});
+        let v = s.execute("document.exportPdf", &params).unwrap();
+        assert_eq!(warns_flattened(&v), flattens, "{case}: {:?}", v["warnings"]);
+        let (page, _) = cmd::fileio::page_document(&decode(&v), 0, &Default::default()).unwrap();
+        assert!(!page.layers.iter().any(|l| l.shows_transparency()), "{case}");
+        let after = vectorcraft_render::Renderer::new().render_region(&page, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
+        // The shadow above the path, its stroke on both sides of the top edge, the open part, the
+        // clipped art, the stroke on both sides of the bottom edge, and clear of it all.
+        for (x, y) in [(200, 60), (200, 95), (200, 105), (200, 118), (200, 140), (200, 195), (200, 205), (20, 20)] {
+            let (before, after) = (picture_at(&before, x, y), picture_at(&after, x, y));
+            assert!(near(before, after), "{case}: {before:?} on the canvas and {after:?} in the file at {x}, {y}");
+        }
+        if kind.ends_with("shadow") {
+            assert!(near(picture_at(&after, 200, 60), [128; 3]), "{case}: {:?}", picture_at(&after, 200, 60));
+        }
+        if kind == "stroke" {
+            for (command, params) in
+                [("document.exportEps", json!({"previewFormat": "none", "thumbnails": false})), ("file.print", json!({"format": "postscript"}))]
+            {
+                let v = s.execute(command, &params).unwrap();
+                assert!(warns_flattened(&v), "{command}, {case}: {:?}", v["warnings"]);
+            }
+        }
+    }
+}
+
+/// See-through art in a clipping layer whose clipping path has an opaque stroke with a geometry
+/// effect is flattened as paths: the stroke needs no flattening, so the layer is not drawn into an
+/// image with it.
+#[test]
+fn an_opaque_reshaped_stroke_of_a_clipping_layer_keeps_flattened_art_as_paths() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), stroke);
+    let effect = vectorcraft_doc::Effect { id: "stylize.roundCorners".into(), params: json!({"radius": 10}), visible: true };
+    clip.appearance.effects.push(effect);
+    clip.set_clipping_path(true);
+    let mut clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    clipped.opacity = 0.5;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(clipped)];
+    l.set_clips(true);
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+    assert!(warns_flattened(&v), "{:?}", v["warnings"]);
+    let (images, paths) = pdf_contents(&decode(&v));
+    assert!(images == 0 && paths > 0, "{images} images and {paths} paths");
+}
+
+/// A see-through stroke without a width on the clipping path of a clipping layer paints nothing, so
+/// see-through art in the layer is still flattened as paths.
+#[test]
+fn an_empty_see_through_stroke_of_a_clipping_layer_keeps_flattened_art_as_paths() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut strokes = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    let mut empty = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0).stroke().unwrap().clone();
+    empty.opacity = 0.5;
+    strokes.items.push(vectorcraft_doc::AppearanceItem::Stroke(empty));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), strokes);
+    clip.set_clipping_path(true);
+    let mut clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    clipped.opacity = 0.5;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(clipped)];
+    l.set_clips(true);
+    let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
+    assert!(warns_flattened(&v), "{:?}", v["warnings"]);
+    let (images, paths) = pdf_contents(&decode(&v));
+    assert!(images == 0 && paths > 0, "{images} images and {paths} paths");
+}
+
 /// Flatten Transparency and the Flattener Preview count the see-through brush of a clip group's
 /// clipping path, and the result keeps the part of the brush art outside the path. A clip group that
 /// is a clipping path itself paints nothing.

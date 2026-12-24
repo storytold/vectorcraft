@@ -1426,7 +1426,14 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
                 })
                 .reduce(|a, b| a.union(b))?
         }
-        _ => n.visual_bounds()?,
+        _ => {
+            let b = n.visual_bounds()?;
+            // The box of a clip group leaves out the effects of its clipping path, whose frame and
+            // strokes paint outside the clip with them.
+            let clip = n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).filter(|clip| effects::clip_has_effects(clip));
+            let paint = clip.map(|clip| clip.clip_paint()).unwrap_or_default();
+            [paint.background, paint.stroke].iter().flatten().filter_map(painted).fold(b, |a, b| a.union(b))
+        }
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
     let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
