@@ -711,6 +711,27 @@ fn only_a_preference_replaced_by_a_gesture_warns_that_it_has_no_effect() {
     assert_eq!(unread_warning(spec("cornerRadius").expect("listed")), None);
 }
 
+/// The Scissors tool's Shift+Alt cut replaced `scissorsCutWidthProfile`: `prefs.set` stores the value and warns,
+/// `prefs.import` stores it without a warning, and `prefs.list` names the gesture.
+#[test]
+fn the_replaced_scissors_preference_is_stored_and_warns_only_when_set() {
+    let mut s = Session::new();
+    let key = "scissorsCutWidthProfile";
+    let reply = set_for_build(&mut s, &json!({"values": {(key): true, "showToolTips": false}}), true, false).unwrap();
+    let warning = "scissorsCutWidthProfile is stored but has no effect: Shift+Alt+Click with the Scissors tool always works.";
+    assert_eq!(reply, json!({(key): true, "showToolTips": false, "warnings": [warning]}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {(key): false}});
+    let reply = import_for_build(&mut s, &json!({"data": file.to_string()}), true, false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+
+    let list = s.execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == key).expect("listed");
+    assert_eq!(row["control"], json!("Shift+Alt+Click with the Scissors tool"));
+}
+
 #[test]
 fn prefs_serde_round_trip_and_tolerates_missing_fields() {
     let p = Prefs { ui_scaling: 1.25, units_general: "millimeters".into(), ..Default::default() };

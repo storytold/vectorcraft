@@ -137,7 +137,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectBlendsAndEnvelopesByArt",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
-                    "scissorsCutWidthProfile",
                     "selectWidthEditedPaths",
                     "widthToolStartArrow",
                     "highlightSimilarObjects",
