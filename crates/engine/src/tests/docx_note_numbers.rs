@@ -77,6 +77,7 @@ fn notes_have_the_number_format_of_the_document() {
         ("decimalZero", ["04", "05"]),
         ("bullet", ["4", "5"]),
         ("bahtText", ["4", "5"]),
+        ("dollarText", ["4", "5"]),
         ("decimalHalfWidth", ["4", "5"]),
     ];
     for (kind, notes, letter, default) in [("footnote", "footnotes", "N", ["4", "5"]), ("endnote", "endnotes", "E", ["iv", "v"])] {
@@ -140,25 +141,61 @@ fn footnotes_and_endnotes_are_numbered_apart() {
     assert_eq!(warnings, [moved("footnotes", "1"), moved("endnotes", "")]);
 }
 
-/// Numbers that restart on each page go on through the section, with a warning once an earlier note
-/// could be on the same page.
+/// The type of a section, which says where it starts.
+fn starts(at: &str) -> String {
+    format!(r#"<w:type w:val="{at}"/>"#)
+}
+
+/// Numbers that restart on each page restart at each section that starts on a new page, with a warning
+/// once an earlier note could be on the same page.
 #[test]
-fn restarts_on_each_page_are_at_each_section() {
+fn restarts_on_each_page_are_at_sections_that_start_a_page() {
     let paged = footnotes("", "", "eachPage");
     let one = paragraph(&refers("One", 1));
     assert_eq!(placed(&one, &paged), ("One1\n1 N1".to_string(), vec![moved("footnotes", "1")]));
     let two = [one, paragraph(&refers("Two", 2))].concat();
     let expected = vec![moved("footnotes", "1"), PAGED.to_string()];
     assert_eq!(placed(&two, &paged), ("One1\nTwo2\n1 N1\n2 N2".to_string(), expected));
-    let sections = [section("", &refers("One", 1)), paragraph(&refers("Two", 2)), last("")].concat();
-    let expected = vec![moved("footnotes", ""), PAGED.to_string()];
-    assert_eq!(placed(&sections, &paged), ("One1\nTwo1\n1 N1\n1 N2".to_string(), expected));
-    // A continuous section can start on the same page: its notes go on with the numbers.
-    let continuous = [section("", &refers("One", 1)), paragraph(&refers("Two", 2)), last(r#"<w:type w:val="continuous"/>"#)].concat();
-    let expected = vec![moved("footnotes", "1"), PAGED.to_string()];
-    assert_eq!(placed(&continuous, &paged), ("One1\nTwo2\n1 N1\n2 N2".to_string(), expected));
-    let (text, _) = placed(&continuous, &footnotes("", "", "eachSect"));
-    assert_eq!(text, "One1\nTwo1\n1 N1\n1 N2", "restarts at each section are at continuous ones too");
+    let sections = |kind: &str| [section("", &refers("One", 1)), paragraph(&refers("Two", 2)), last(kind)].concat();
+    // No earlier note is on the page of a section that starts a new one.
+    for kind in [String::new(), starts("nextPage"), starts("evenPage"), starts("oddPage")] {
+        let expected = ("One1\nTwo1\n1 N1\n1 N2".to_string(), vec![moved("footnotes", "")]);
+        assert_eq!(placed(&sections(&kind), &paged), expected, "{kind}");
+    }
+    // Other sections can start on the same page: their notes go on with the numbers.
+    for kind in ["continuous", "nextColumn"].map(starts) {
+        let expected = ("One1\nTwo2\n1 N1\n2 N2".to_string(), vec![moved("footnotes", "1"), PAGED.to_string()]);
+        assert_eq!(placed(&sections(&kind), &paged), expected, "{kind}");
+        let (text, _) = placed(&sections(&kind), &footnotes("", "", "eachSect"));
+        assert_eq!(text, "One1\nTwo1\n1 N1\n1 N2", "restarts at each section are at every one: {kind}");
+    }
+}
+
+/// The page of a note can hold a note of an earlier section when no section after that one starts on a
+/// new page, whether or not the numbers restart in between.
+#[test]
+fn a_page_can_hold_notes_of_more_than_one_section() {
+    let paged = footnotes("", "", "eachPage");
+    let expected = |warnings: &[&str]| {
+        let moved = moved("footnotes", "");
+        let warnings = [moved.as_str()].iter().chain(warnings).map(|w| w.to_string()).collect::<Vec<_>>();
+        ("One1\nTwo\nThree1\n1 N1\n1 N2".to_string(), warnings)
+    };
+    // Three sections, the second of the type `at` with the restarts `restart` and the text `two`.
+    let body = |at: &str, restart: &str, two: &str| {
+        let middle = [footnotes("", "", restart), starts(at)].concat();
+        let end = [paragraph(&refers("Three", 2)), last(&starts("continuous"))].concat();
+        [section("", &refers("One", 1)), section(&middle, two), end].concat()
+    };
+    assert_eq!(placed(&body("continuous", "eachSect", &words("Two")), &paged), expected(&[PAGED]));
+    // The section without notes starts a page, so no earlier note is on the page of the last one.
+    for restart in ["eachSect", "eachPage", "continuous"] {
+        assert_eq!(placed(&body("nextPage", restart, &words("Two")), &paged), expected(&[]), "{restart}");
+    }
+    // One with a note that goes on with the numbers can share its page with the last note.
+    let (text, warnings) = placed(&body("nextPage", "continuous", &refers("Two", 3)), &paged);
+    assert_eq!(text, "One1\nTwo2\nThree3\n1 N1\n2 N3\n3 N2");
+    assert_eq!(warnings, [moved("footnotes", "1"), PAGED.to_string()]);
 }
 
 /// Another reference to a note repeats its mark in any section. A reference with a mark of its own and
@@ -188,6 +225,11 @@ fn a_note_of_a_text_box_belongs_to_the_last_section() {
     let (text, warnings) = placed(&body, "");
     assert_eq!(text, "Onea\nTwoI\nBoxII\na N1\nI N3\nII N2");
     assert_eq!(warnings, [BOXES.to_string(), moved("footnotes", "")]);
+    // The text box is on the page of an earlier section, where the numbers restart on each page.
+    let body = [section("", &anchored), paragraph(&words("Two")), last("")].concat();
+    let (text, warnings) = placed(&body, &footnotes("", "", "eachPage"));
+    assert_eq!(text, "One1\nTwo\nBox1\n1 N1\n1 N2");
+    assert_eq!(warnings, [BOXES.to_string(), moved("footnotes", ""), PAGED.to_string()]);
 }
 
 /// Section properties in a table, a text box or a note end no section, and neither do those of a

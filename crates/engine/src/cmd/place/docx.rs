@@ -55,10 +55,10 @@
 //! main part and then the footnotes and endnotes parts and, for a document with notes, the settings
 //! part share [`MAX_PART`] bytes unpacked ([`Room`]), and a notes or settings part that doesn't fit in
 //! what the ones before it leave can't be read. Notes are numbered without settings that can't be
-//! read, with a warning. A document whose
-//! package lacks the numbering, styles or theme part that a relationship names is placed without
-//! what that part holds, with a warning. Tables, content controls and other containers nested more
-//! than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! read, with a warning. A document whose package lacks the numbering, styles or theme part that a
+//! relationship names is placed without what that part holds, with a warning. Tables, content
+//! controls and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields
+//! nested deeper.
 
 use std::collections::HashMap;
 
@@ -1074,6 +1074,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.end_story();
+        self.notes.numbering.in_boxes = true;
         // The next text box is the last one.
         let mut boxes: Vec<&'a El> = self.boxes.drain(..).rev().collect();
         while !self.full

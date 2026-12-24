@@ -17432,9 +17432,10 @@ property of the section in place of the document's), or 1, 2, 3 for footnotes an
 the document. A starting number is that of the document's first note and of the first one after each restart. The formats
 are digits (01, 02, 03 and 001, 002, 003 included), letters and roman numerals, both of which are digits past 3,999.
 Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
-(`mc:Fallback`), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section but a
-continuous one; and when the document's settings are there but can't be read, the numbers are those of a document
-without them. A starting number of 0 is 1. A note referred to in a text box counts after the main text's, in the last
+(`mc:Fallback`), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section that starts
+on a new page (not at one of the type `continuous` or `nextColumn`), and are named when an earlier note could be on the
+same page; and when the document's settings are there but can't be read, the numbers are those of a document without
+them. A starting number of 0 is 1. A note referred to in a text box counts after the main text's, in the last
 section. These are VectorCraft's own rules. A reference with a custom mark (`w:customMarkFollows`) keeps that mark and
 is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
 document. The place of the notes is VectorCraft's own rule. A note is placed once, and another reference to

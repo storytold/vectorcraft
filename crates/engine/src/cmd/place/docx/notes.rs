@@ -6,8 +6,9 @@
 //!   the main part refers to its notes, and a part that can't be read is left out with a warning.
 //! - `w:footnoteReference` and `w:endnoteReference` refer to a note by its `w:id`. Their marks have
 //!   the document's own number formats, starting numbers and restarts ([`super::numbers`]), and
-//!   `w:footnoteRef` and `w:endnoteRef` in the note show the same mark. A reference with `w:customMarkFollows` isn't counted: its mark is the text
-//!   after it. One that is a symbol character (`w:sym`) is left out, as every such character is.
+//!   `w:footnoteRef` and `w:endnoteRef` in the note show the same mark. A reference with
+//!   `w:customMarkFollows` isn't counted: its mark is the text after it. One that is a symbol
+//!   character (`w:sym`) is left out, as every such character is.
 //! - The separators (`w:type`) are not notes.
 //!
 //! The rest is VectorCraft's own. The footnotes, then the endnotes, go after the main text and its

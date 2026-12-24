@@ -9,25 +9,35 @@
 //! - Without a format footnotes are numbered 1, 2, 3 and endnotes i, ii, iii: Word's default for
 //!   endnotes, where the standard has 1, 2, 3
 //!   (<https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/a910e9f7-f95f-49ad-ad23-68ea9a7922cd>).
-//!   As Word does, `bullet` and `bahtText` are written 1, 2, 3.
+//!   As Word does, `bullet` (the same page), `bahtText` and `dollarText`
+//!   (<https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/ea3612c8-a099-46c3-99a9-93658a30cb01>)
+//!   are written 1, 2, 3.
 //! - The starting number, 1 when it is left out, is the number of the document's first note and of
 //!   the first one after each restart (§17.11.20,
 //!   <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.numberingstart>).
 //!   It is the starting number of the section that note is in. In a section whose notes go on with the
-//!   numbers of an earlier one's, it has no effect. Without `w:numRestart` the numbers go on through the document (§17.11.19,
+//!   numbers of an earlier one's, it has no effect. Without `w:numRestart` the numbers go on through
+//!   the document (§17.11.19,
 //!   <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.numberingrestart>).
 //! - A section's properties are in its last paragraph's (§17.6.18), and those of the last section are
-//!   at the end of the body (§17.6.17).
+//!   at the end of the body (§17.6.17). Its `w:type` says where it starts: on a new page, or for
+//!   `continuous` and `nextColumn` where the page of the section before it can go on (§17.6.22,
+//!   <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.sectiontype>).
 //!
-//! These rules are VectorCraft's own, the first three with a warning: numbers in a format VectorCraft
-//! doesn't have are written in the format the file has for programs without it (`mc:Fallback`), or
-//! else 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each
-//! section that isn't continuous (`w:type`, §17.6.22); settings that are in the package but can't be read are the default ones; a property that
-//! isn't one the standard lists, and a starting number past 65,535, count as left out; and a starting
-//! number of 0 is 1. A note belongs to the section its reference is in, and one referred to in a text
-//! box to the last section, since text boxes are read after the main text. A `w:sectPr` in a table, a
-//! text box or a note ends no section, and neither does one whose paragraph mark was deleted or moved
-//! away with Track Changes: its text belongs to the next section.
+//! These rules are VectorCraft's own:
+//!
+//! - Numbers in a format VectorCraft doesn't have are written in the format the file has for programs
+//!   without it (`mc:Fallback`), or else 1, 2, 3 or i, ii, iii, with a warning.
+//! - Numbers that restart on each page restart at each section that starts on a new page, and at the
+//!   first note after such a section without notes. There is a warning when an earlier note can be on
+//!   the page of a later one.
+//! - Settings that are in the package but can't be read are the default ones, with a warning. A
+//!   property that isn't one the standard lists, and a starting number past 65,535, count as left out,
+//!   and a starting number of 0 is 1.
+//! - A note belongs to the section its reference is in, and one referred to in a text box to the last
+//!   section, since text boxes are read after the main text.
+//! - A `w:sectPr` in a table, a text box or a note ends no section, and neither does one whose
+//!   paragraph mark was deleted or moved away with Track Changes: its text belongs to the next section.
 
 use vectorcraft_doc::text::NumberStyle;
 
@@ -95,7 +105,7 @@ impl Properties {
 /// The style that writes the format of the `w:numFmt` element `n`; None for one VectorCraft doesn't
 /// have.
 fn style(n: &El) -> Option<NumberStyle> {
-    if let Some("bullet" | "bahtText" | "decimalHalfWidth") = attr(n, "val") {
+    if let Some("bullet" | "bahtText" | "dollarText" | "decimalHalfWidth") = attr(n, "val") {
         return Some(NumberStyle::Arabic);
     }
     match lists::number_format(n) {
@@ -114,22 +124,29 @@ pub(super) struct Rule {
     start: u16,
     /// The numbers restart on each page.
     paged: bool,
+    /// The number of the section.
+    section: u32,
+    /// The number of the last section up to this one that starts on a new page: a note of an earlier
+    /// one can't be on a page of this one.
+    page: u32,
     /// The number of the section the notes are counted from: this one, or the last one before it whose
     /// numbers restart.
     from: u32,
 }
 
 impl Rule {
-    /// The rule for the notes of `kind` (0: footnotes, 1: endnotes) with the properties `p`, counted
-    /// from section `from`.
-    fn new(kind: usize, p: Properties, from: u32) -> Self {
+    /// The rule for the notes of `kind` (0: footnotes, 1: endnotes) with the properties `p` in the
+    /// document's first section.
+    fn new(kind: usize, p: Properties) -> Self {
         let default = STYLES.get(kind).copied().unwrap_or_default();
         Self {
             style: p.format.and_then(|format| format.style).unwrap_or(default),
             replaced: p.format.is_some_and(|format| format.replaced),
             start: p.start.unwrap_or(1).max(1),
             paged: p.restart == Some(Restart::Page),
-            from,
+            section: 0,
+            page: 0,
+            from: 0,
         }
     }
 }
@@ -149,6 +166,8 @@ pub(super) struct Numbering<'a> {
     sections: Vec<Section<'a>>,
     /// The number of the section being read.
     at: usize,
+    /// The main text has been read and its text boxes are next. They can be on the page of any note.
+    pub(super) in_boxes: bool,
     /// Why the settings part can't be read.
     unread: Option<String>,
 }
@@ -160,7 +179,7 @@ pub(super) fn read<'a>(zip: &Archive, main: &str, doc: &'a El, room: &mut Room, 
         Ok(settings) => (settings, None),
         Err(why) => (None, Some(why)),
     };
-    Numbering { sections: sections(doc, Properties::of(settings.as_ref())), at: 0, unread }
+    Numbering { sections: sections(doc, Properties::of(settings.as_ref())), unread, ..Numbering::default() }
 }
 
 /// The settings part; None when the package has none. An error is why it can't be read.
@@ -179,18 +198,22 @@ fn sections(doc: &El, document: [Properties; 2]) -> Vec<Section<'_>> {
     let mut ends = vec![];
     section_ends(body, 0, &mut ends);
     let properties = ends.iter().map(|end| Some(*end)).chain([child(body, "sectPr")]).enumerate();
-    let mut from = [0, 0];
+    let (mut from, mut page) = ([0, 0], 0);
     let section = |(i, section): (usize, Option<&El>)| {
         let [footnotes, endnotes] = Properties::of(section);
         let [document_footnotes, document_endnotes] = document;
         let [from_footnotes, from_endnotes] = &mut from;
-        // A continuous section can start on the page that the one before it ends on.
-        let new_page = section.and_then(|s| child(s, "type")).and_then(|t| attr(t, "val")) != Some("continuous");
+        let i = u32::try_from(i).unwrap_or(u32::MAX);
+        // These can start on the page that the section before ends on.
+        let same_page = matches!(section.and_then(|s| child(s, "type")).and_then(|t| attr(t, "val")), Some("continuous" | "nextColumn"));
+        if !same_page {
+            page = i;
+        }
         let rule = |kind, p: Properties, from: &mut u32| {
-            if p.restart == Some(Restart::Section) || p.restart == Some(Restart::Page) && new_page {
-                *from = u32::try_from(i).unwrap_or(u32::MAX);
+            if p.restart == Some(Restart::Section) || p.restart == Some(Restart::Page) && !same_page {
+                *from = i;
             }
-            Rule::new(kind, p, *from)
+            Rule { section: i, page, from: *from, ..Rule::new(kind, p) }
         };
         [rule(0, footnotes.or(document_footnotes), from_footnotes), rule(1, endnotes.or(document_endnotes), from_endnotes)]
     };
@@ -238,7 +261,8 @@ impl Numbering<'_> {
     /// read.
     pub(super) fn rule(&self, kind: usize) -> Rule {
         let rule = self.sections.get(self.at).and_then(|section| section.rules.get(kind));
-        rule.copied().unwrap_or_else(|| Rule::new(kind, Properties::default(), 0))
+        let rule = rule.copied().unwrap_or_else(|| Rule::new(kind, Properties::default()));
+        if self.in_boxes { Rule { page: 0, ..rule } } else { rule }
     }
 
     /// Why the settings part can't be read.
@@ -254,26 +278,29 @@ pub(super) struct Numbers {
     first: Option<String>,
     /// The last one, and its style.
     pub(super) last: Option<(u32, NumberStyle)>,
+    /// The section of the last one.
+    section: u32,
     /// The section that the last one is counted from.
     from: u32,
     /// One doesn't follow the one before it.
     broken: bool,
     /// The style of the first one in place of a format VectorCraft doesn't have.
     replaced: Option<NumberStyle>,
-    /// Some are counted through a section where the numbers restart on each page.
+    /// The page of one that restarts on each page can hold an earlier one.
     paged: bool,
 }
 
 impl Numbers {
     /// The number of the next note, which `rule` numbers.
     pub(super) fn add(&mut self, rule: Rule) -> String {
-        let before = self.last.filter(|_| self.from == rule.from);
+        // The page of this note can hold the last one.
+        let same_page = self.last.is_some() && self.section >= rule.page;
+        let before = self.last.filter(|_| self.from == rule.from && (same_page || !rule.paged));
         let number = before.map_or(u32::from(rule.start), |(last, _)| last.saturating_add(1));
         self.broken |= self.last.is_some_and(|last| last != (number.saturating_sub(1), rule.style));
-        // Its page can hold an earlier note, of its section or of the one before.
-        self.paged |= rule.paged && self.last.is_some();
+        self.paged |= rule.paged && same_page;
         self.replaced = self.replaced.or(rule.replaced.then_some(rule.style));
-        (self.last, self.from) = (Some((number, rule.style)), rule.from);
+        (self.last, self.section, self.from) = (Some((number, rule.style)), rule.section, rule.from);
         let written = rule.style.format(number);
         self.first.get_or_insert_with(|| written.clone());
         written
@@ -387,7 +414,7 @@ mod tests {
     fn numbers_past_the_letters_and_roman_numerals_are_digits() {
         let numbers = |start: u16, style: NumberStyle| {
             let mut numbers = Numbers::default();
-            let rule = Rule { style, replaced: false, start, paged: false, from: 0 };
+            let rule = Rule { style, start, ..Rule::new(0, Properties::default()) };
             [numbers.add(rule), numbers.add(rule)]
         };
         assert_eq!(numbers(3999, NumberStyle::LowerRoman), ["mmmcmxcix", "4000"]);
