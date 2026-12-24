@@ -22144,15 +22144,21 @@ to left inside a left-to-right paragraph. Characters keep their own strong direc
 set Right to Left still read left to right. `default` leaves the characters to the bidi algorithm. The paragraph's own
 direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `unicode-bidi="embed"` on each run with a
 direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
-with a warning, when it is on a path, justified, holds a tab or an inline graphic, has letter spacing or manual kerning on
-right-to-left characters, is kerned optically, advances by whole points (Fractional Widths off, System Layout), uses a
-Standard composer, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too
+with a warning, when it is on a path, justified, holds a tab, an inline graphic, a list marker, a repeat mark drawn as the
+character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
+has Character Rotation, Tsume, Insert Aki or kerning before the first character of a line, has different Horizontal and
+Vertical Scales, has a Desired word spacing, letter spacing or glyph scaling that is not the default, is kerned optically,
+advances by whole points (Fractional Widths off, System Layout), uses a Standard composer, or has lines that no single base
+direction puts in order. With `embedFonts`, this type is outlined too
 when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
 combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
-font is embedded without its layout features (a subset, or an instance of a variable font). A static font embedded whole
-keeps the type live, and so does `tiny12`, which embeds no fonts. Area type opens again from the SVG as point type, a line
-for each of its lines. Character Direction is Default until set and is saved only when set, and
-character styles captured from type carry it. Each command is one undo step.
+font is embedded without its layout features (a subset, or an instance of a variable font). A left-to-right line of one
+style run stays live, as left-to-right type does: a viewer draws it without the font's own kerning, so characters inside
+that line can move by the kerning. A static font embedded whole
+keeps the type live, and so does `tiny12`, which embeds no fonts. The export checks the type and the fonts it is laid out
+with, not the viewer: without `embedFonts`, a viewer that lacks a font draws the live text in another one. Area type opens
+again from the SVG as point type, a line for each of its lines. Character Direction is Default until set and is saved only
+when set, and character styles captured from type carry it. Each command is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":9,"end":19,"charDirection":"leftToRight"}}}
