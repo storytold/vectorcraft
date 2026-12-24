@@ -1798,7 +1798,11 @@ mod tests {
         }
         assert_eq!(image(&fill).pixels[20 * 40 + 20], Color32::from_rgb(0, 0, 255));
         assert_eq!(image(&hidden).pixels[20 * 40 + 20], Color32::WHITE);
-        assert!(image(&stroke).pixels.iter().any(|c| c.g() > 100 && c.r() < 60 && c.b() < 60), "the stroke shows");
+        // The stroke covers x 8 to 9.6 on the left side of the square, and the square has no fill.
+        let stroked = image(&stroke);
+        let edge = stroked.pixels[20 * 40 + 8];
+        assert!(edge.g() > 100 && edge.r() < 60 && edge.b() < 60, "the stroke shows: {edge:?}");
+        assert_eq!(stroked.pixels[20 * 40 + 20], Color32::WHITE);
     }
 
     /// Merge opens the options dialog; a reorder runs `graphicStyle.move`.
