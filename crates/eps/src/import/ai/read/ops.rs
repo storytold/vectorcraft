@@ -1323,9 +1323,10 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
 }
 
 /// Is `n` a path, a compound path or a group without a clip, with no opacity mask, the objects
-/// whose outline the effects that move it (Transform, Twist, Free Distort) are read on? Images,
-/// type (and a text object's slot, filled with type placed where the page has it) and live objects
-/// draw more than their outline, and a mask stays where it is.
+/// whose outline the effects that move it (Transform, Twist, Free Distort, and Pucker & Bloat at
+/// another amount than 0) are read on? Images, type (and a text object's slot, filled with type
+/// placed where the page has it) and live objects draw more than their outline, and a mask stays
+/// where it is.
 fn outlines_only(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { clip: false, .. })
         && n.extras().mask.is_none()
