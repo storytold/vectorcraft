@@ -190,6 +190,7 @@ fn colorized_images_export_to_pdf_a_in_process_colors() {
             ("a spot color", &ink, false, Some("spot ink")),
             ("a tint", &half, false, Some("spot ink")),
             ("a spot color defined in RGB", &rgb_ink, false, Some("spot ink")),
+            ("an overprinting spot color defined in RGB", &rgb_ink, true, Some("knock out")),
             ("Registration", &all, false, Some("spot ink")),
             ("an overprinting process color", &Paint::solid(red), true, Some("knock out")),
             ("a process color", &Paint::solid(red), false, None),

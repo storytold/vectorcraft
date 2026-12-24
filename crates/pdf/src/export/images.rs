@@ -6,7 +6,7 @@ use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 
 /// The warning for a colorized image whose overprint a PDF/A file can't keep.
-const NO_OVERPRINT: &str = "images in an overprinting color knock out the process inks below them in PDF/A files";
+const NO_OVERPRINT: &str = "images in an overprinting color knock out the art below them in PDF/A files";
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
@@ -79,8 +79,8 @@ impl Exporter<'_> {
     /// a stencil made opaque by Flatten Transparency with Preserve Overprints, while its resampled
     /// image still holds fully opaque binary coverage. In PDF/A files, where the PDF writer refuses
     /// the calculator function every DeviceN space has, a spot color is written in gray, RGB or
-    /// CMYK as a process color is, and an overprinting gray or CMYK color with every process ink, each
-    /// with a warning.
+    /// CMYK as a process color is, and an overprinting spot, gray or CMYK color knocks out, each with a
+    /// warning.
     pub(super) fn colorized_image(
         &mut self,
         im: &vectorcraft_doc::ImageObject,
@@ -147,7 +147,8 @@ impl Exporter<'_> {
         };
         let pdf_a = self.out.standard == Standard::PdfA2b;
         let direct_tints = registration || (!inks.is_empty() && !pdf_a);
-        if pdf_a && !inks.is_empty() {
+        let spot = !inks.is_empty();
+        if pdf_a && spot {
             self.warn("images colored with a spot color are written in process colors in PDF/A files, without the spot ink");
         }
         let spot_colorants =
@@ -163,30 +164,34 @@ impl Exporter<'_> {
             Some(d) if registration => (vec![q(*tint); d.colorants().len()], ImageColorspace::DeviceN, Some(d.clone())),
             Some(d) => (vec![q(*tint)], ImageColorspace::DeviceN, Some(d.clone())),
             None if registration => (vec![q(*tint); 4], ImageColorspace::Cmyk, None),
-            None => match self.page_color(color) {
-                // An overprinting color that needs such a space, in a PDF/A file.
-                Color::Gray { k } if pdf_a && overprint && k > 0.0 => {
+            None => {
+                let page = self.page_color(color);
+                // The colors that would overprint: a spot ink, or gray or CMYK with some ink.
+                let inked = match page {
+                    Color::Gray { k } => k > 0.0,
+                    Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().any(|v| *v > 0.0),
+                    _ => false,
+                };
+                if pdf_a && overprint && (spot || inked) {
                     self.warn(NO_OVERPRINT);
-                    (vec![q(1.0 - k)], ImageColorspace::Luma, None)
                 }
-                Color::Cmyk { c, m, y, k } if pdf_a && overprint && [c, m, y, k].iter().any(|v| *v > 0.0) => {
-                    self.warn(NO_OVERPRINT);
-                    ([c, m, y, k].map(q).to_vec(), ImageColorspace::Cmyk, None)
+                let overprint = overprint && !pdf_a;
+                match page {
+                    // An overprinting gray: black ink only.
+                    Color::Gray { k } if overprint && k > 0.0 => {
+                        (vec![q(k)], ImageColorspace::DeviceN, DeviceNSpace::new([Colorant::Process(Process::Black)]))
+                    }
+                    Color::Gray { k } => (vec![q(1.0 - k)], ImageColorspace::Luma, None),
+                    // An overprinting CMYK color: the process inks it puts down.
+                    Color::Cmyk { c, m, y, k } if overprint && [c, m, y, k].iter().any(|v| *v > 0.0) => {
+                        let inks: Vec<(Process, f32)> = Process::ALL.into_iter().zip([c, m, y, k]).filter(|(_, v)| *v > 0.0).collect();
+                        let space = DeviceNSpace::new(inks.iter().map(|(p, _)| Colorant::Process(*p)));
+                        (inks.iter().map(|(_, v)| q(*v)).collect(), ImageColorspace::DeviceN, space)
+                    }
+                    Color::Cmyk { c, m, y, k } => ([c, m, y, k].map(q).to_vec(), ImageColorspace::Cmyk, None),
+                    other => (other.to_rgb().map(q).to_vec(), ImageColorspace::Rgb, None),
                 }
-                // An overprinting gray: black ink only.
-                Color::Gray { k } if overprint && k > 0.0 => {
-                    (vec![q(k)], ImageColorspace::DeviceN, DeviceNSpace::new([Colorant::Process(Process::Black)]))
-                }
-                Color::Gray { k } => (vec![q(1.0 - k)], ImageColorspace::Luma, None),
-                // An overprinting CMYK color: the process inks it puts down.
-                Color::Cmyk { c, m, y, k } if overprint && [c, m, y, k].iter().any(|v| *v > 0.0) => {
-                    let inks: Vec<(Process, f32)> = Process::ALL.into_iter().zip([c, m, y, k]).filter(|(_, v)| *v > 0.0).collect();
-                    let space = DeviceNSpace::new(inks.iter().map(|(p, _)| Colorant::Process(*p)));
-                    (inks.iter().map(|(_, v)| q(*v)).collect(), ImageColorspace::DeviceN, space)
-                }
-                Color::Cmyk { c, m, y, k } => ([c, m, y, k].map(q).to_vec(), ImageColorspace::Cmyk, None),
-                other => (other.to_rgb().map(q).to_vec(), ImageColorspace::Rgb, None),
-            },
+            }
         };
         if tinted_color_len(samples.len(), n).is_none() {
             self.images.insert(cache, None);
