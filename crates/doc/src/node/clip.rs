@@ -275,9 +275,10 @@ impl Node {
         let (fill, stroke) = (part(true), part(false));
         let background =
             self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
-                if !self.appearance.effects.is_empty() {
+                let effects = self.appearance.effects_on_art();
+                if !effects.is_empty() {
                     let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
-                    outer.appearance.effects = self.appearance.effects.clone();
+                    outer.appearance.effects = effects;
                     frame = outer;
                 }
                 frame.visible = self.visible;

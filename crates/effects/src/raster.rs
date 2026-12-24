@@ -615,6 +615,15 @@ pub fn without_geometry(effects: &[Effect], seed: u64) -> Vec<Effect> {
     followed(effects, Some(seed)).iter().filter(|e| !crate::is_geometry(&e.id)).cloned().collect()
 }
 
+/// [`without_geometry`] for the art of the object `seed` names, when it is no group or layer: without
+/// its visible Pathfinder effects either, which would combine the pieces of that art
+/// ([`Effect::goes_on_art`]).
+pub(crate) fn on_art(effects: &[Effect], seed: u64) -> Vec<Effect> {
+    let mut kept = without_geometry(effects, seed);
+    kept.retain(Effect::goes_on_art);
+    kept
+}
+
 /// Make the raster effects of `effects`, all listed before Transform effect `t` of the object `seed`
 /// names, follow `t` as [`followed`] makes them follow it, for art that applies its effects one at a
 /// time. `false` when `t` leaves them as they are.

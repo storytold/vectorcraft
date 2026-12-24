@@ -1335,6 +1335,21 @@ fn type_takes_part_in_a_clipping_groups_pathfinder_effect_by_the_glyphs_it_clips
     }
 }
 
+/// A Pathfinder effect on clipping type does nothing: the type clips by the letters of all its runs,
+/// as its geometry effect reshapes them, where Subtract would leave the first run alone.
+#[test]
+fn a_pathfinder_effect_on_clipping_type_leaves_its_letters_apart() {
+    let mut clip = painted_type(4, true, false);
+    if let NodeKind::Text(t) = &mut clip.kind {
+        let first = t.runs[0].style.clone();
+        t.runs = vec![vectorcraft_doc::TextRun::new("II", first.clone()), vectorcraft_doc::TextRun::new("II", first)];
+    }
+    clip.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+    let want = extent(&clip);
+    clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+    assert_extent(extent(&clip), want, "clipping type");
+}
+
 /// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still
 /// clips by its members' overlap.
 #[test]

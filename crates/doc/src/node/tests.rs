@@ -1746,6 +1746,28 @@ fn review6_clip_frame_paint_splits_once() {
     assert!(n.clip_paint().stroke.is_none());
 }
 
+/// The groups made of type's frame, as a clipping path's background and apart from the characters,
+/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type.
+#[test]
+fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let mut t = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+    let (add, hidden, shadow) = (effect("pathfinder.add", true), effect("pathfinder.divide", false), effect("stylize.dropShadow", true));
+    n.appearance.effects = vec![add.clone(), hidden.clone(), shadow.clone()];
+    let kept = [hidden, shadow];
+    assert_eq!(n.appearance.effects_on_art(), kept);
+    assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
+    assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
+
+    n.appearance.effects = vec![add];
+    assert!(n.separate_type_path().unwrap().appearance.effects.is_empty());
+    let background = n.clip_paint().background.unwrap();
+    assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
+}
+
 /// A translucent frame stroke is detected while character paint is opaque and object rows are empty.
 #[test]
 fn type_path_frame_stroke_transparency_is_independent_of_characters() {

@@ -23,6 +23,14 @@ impl Effect {
                 "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" | "path.outlineObject"
             )
     }
+
+    /// Whether the group of an object's art carries this effect of the object, for an object that is
+    /// no group or layer (type, a symbol instance, a path drawn as pieces). A visible Pathfinder
+    /// effect does nothing on such an object, but would combine the pieces of its art in the group,
+    /// so it stays off it.
+    pub fn goes_on_art(&self) -> bool {
+        !(self.visible && self.id.starts_with("pathfinder."))
+    }
 }
 
 fn yes() -> bool {

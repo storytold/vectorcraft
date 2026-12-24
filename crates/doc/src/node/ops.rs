@@ -80,8 +80,9 @@ impl Node {
     }
 
     /// Separate drawable type-path artwork from the characters for export preparation.
-    /// The enclosing group owns the source identity, effects and transparency. Frame effects
-    /// enclose only the path.
+    /// The enclosing group owns the source identity, transparency and effects, but for a visible
+    /// Pathfinder effect, which does nothing on type ([`crate::Effect::goes_on_art`]). Frame
+    /// effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -98,7 +99,7 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.appearance.effects.clone(), ..Default::default() }.into();
+        group.appearance = Appearance { effects: self.appearance.effects_on_art(), ..Default::default() }.into();
         Some(group)
     }
 
