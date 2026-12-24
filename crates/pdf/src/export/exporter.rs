@@ -63,6 +63,8 @@ impl<'a> Exporter<'a> {
             rgb_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
+            flattened: false,
+            masked: false,
             translucent_contour: false,
             sweeps: set.standard != Standard::PdfA2b,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
@@ -72,6 +74,7 @@ impl<'a> Exporter<'a> {
             intent: vectorcraft_color::cms::active().settings().intent,
             see_through: HashMap::new(),
             opaque_images: HashMap::new(),
+            repeats_left: None,
             out: Arc::default(),
             convert: true,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -239,14 +242,26 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
 /// group of that opacity that, unlike the writer's opacity groups, is not isolated.
 /// The cover is white, so a reader that takes every soft mask as a luminosity mask shows the same.
 pub(super) fn constant_mask(s: &mut Surface, page: Rect, alpha: f32) -> krilla::mask::Mask {
+    alpha_mask(s, |ms| cover(ms, page, 255, alpha))
+}
+
+/// A mask that shows art drawn through it on `s` where `draw` paints, as opaque as `draw` paints there.
+/// `draw` paints in the current drawing space of `s`, in white: a reader that takes every soft mask as
+/// a luminosity mask then shows the same.
+pub(super) fn alpha_mask(s: &mut Surface, draw: impl FnOnce(&mut Surface)) -> krilla::mask::Mask {
     let transform = s.group_transform();
     let mut sb = s.stream_builder();
     let mut ms = Surface::stream(sb.surface());
     ms.push_transform(&transform);
-    cover(&mut ms, page, 255, alpha);
+    draw(&mut ms);
     ms.pop();
     ms.finish();
     krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Alpha)
+}
+
+/// The white that the masks of [`alpha_mask`] are painted in.
+pub(super) fn white() -> krilla::paint::Paint {
+    rgb::Color::new(255, 255, 255).into()
 }
 
 /// A node's address, to tell the very node apart from equal ones.
