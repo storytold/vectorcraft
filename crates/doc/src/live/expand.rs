@@ -1185,14 +1185,13 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 
 /// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
 /// mode in a compound shape, and the placed documents among its art as their frames
-/// ([`Node::with_placed_frames`]). Live art without placed documents stays live. Past
-/// [`MAX_GENERATED`] it is empty, as in [`expand_deep_hooks`].
+/// ([`Node::with_placed_frames`]). Live art without placed documents stays live. Past the limits of
+/// [`expanded_clip_group`] it is empty.
 pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
     let _generating = Generating::enter();
-    let mut art = expanded_group_hooks(n, Hooks { outline: text, clipping: true, ..Default::default() });
-    if !Generating::charge(art.count()) {
+    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
         return Node::group(n.id, vec![]);
-    }
+    };
     if let Some(framed) = art.with_placed_frames(text) {
         art = framed;
     }
