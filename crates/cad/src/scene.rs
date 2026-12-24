@@ -1749,7 +1749,7 @@ impl<'a> Scene<'a> {
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let decoded = craft_image_codecs::decode(&blob.bytes).map_err(|_| UNDECODED.to_string())?;
+        let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
         let size = decoded.dimensions();
         let mut rgba = decoded.to_rgba8();
         let bytes = match self.o.raster {

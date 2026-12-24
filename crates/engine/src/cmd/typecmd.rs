@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Type on a path, area type with an inset and type with inline graphics keep an uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -747,7 +747,8 @@ fn scale_text_attributes(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if n == 0 {
-            let reason = skipped.first().map_or("Scale Text Attributes: selected type has no scale to bake", |(_, reason)| *reason);
+            let reason =
+                skipped.first().map_or("Scale Text Attributes: selected type has no scale that its attributes can take", |(_, reason)| *reason);
             return Err(EngineError::Other(reason.into()));
         }
         Ok((n, skipped))
@@ -832,7 +833,13 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
             let at = children.len() - usize::from(upper);
             children.splice(at..at, instances);
             let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-            take_instances(&mut letters, &placed);
+            if letters.geometric_bounds().is_none() && effects::outer_effects(n).len() != n.appearance.effects.len() {
+                // Without letters, only the graphics have copies, which carry raster effects of
+                // their own.
+                letters = placed;
+            } else {
+                take_instances(&mut letters, &placed);
+            }
         }
         letters
     } else {
@@ -1124,6 +1131,13 @@ fn clear_paint(n: &mut Node) {
     }
 }
 
+/// Whether `art` holds a symbol instance, the art of its opacity masks included.
+fn holds_instances(art: &Node) -> bool {
+    matches!(art.kind, NodeKind::SymbolInstance { .. })
+        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
+        || art.children().into_iter().flatten().any(|c| holds_instances(c))
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
@@ -1148,8 +1162,15 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
                     break 'glyph;
                 }
                 let id = d.alloc_id();
-                let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
-                children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
+                let placement = d.inline_placement(&art.symbol, t.xf * ig.xf);
+                let mut inst = Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+                // The strokes keep the weight they have in the type. The type scales the art's own
+                // strokes and not those of the instances in it, which the instance would scale too,
+                // so art that holds instances keeps the symbol's weights.
+                if d.symbols.iter().find(|s| s.name == art.symbol).is_some_and(|s| !holds_instances(&s.art)) {
+                    inst.scale_art_strokes(placement.stroke_scale);
+                }
+                children.push(Arc::new(inst));
                 break 'glyph;
             }
             // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
@@ -2447,21 +2468,33 @@ mod ruby_tests {
     #[test]
     fn ruby_reaches_svg_and_pdf_exports() {
         let (mut s, _) = session_with_text();
-        let export = |s: &mut Session, format: &str| -> Vec<u8> {
-            let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        let export = |s: &mut Session, params: Value| -> Vec<u8> {
+            let r = s.execute("document.export", &params).unwrap();
             vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
         };
+        let svg = |s: &mut Session| String::from_utf8(export(s, json!({"format": "svg"}))).unwrap();
+        // The lines of the PDF without its dates and file ID, and without the editing data, which
+        // hold the ruby whether the page draws it or not.
+        let pdf = |s: &mut Session| -> Vec<String> {
+            let file = export(s, json!({"format": "pdf", "compression": {"compressText": false}, "preserveEditing": false}));
+            let text = String::from_utf8_lossy(&file);
+            text.lines().filter(|line| !line.contains("Date") && !line.contains("/ID[")).map(str::to_owned).collect()
+        };
         s.execute("type.ruby", &json!({"text": "かんじ", "start": 0, "end": 6})).unwrap();
-        let svg_ruby = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_ruby = export(&mut s, "pdf");
+        let (svg_ruby, pdf_ruby) = (svg(&mut s), pdf(&mut s));
         assert!(!svg_ruby.contains("<text"), "ruby type is outlined: {svg_ruby}");
         assert!(!pdf_ruby.is_empty());
         s.execute("type.ruby", &json!({"remove": true})).unwrap();
-        let svg_plain = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_plain = export(&mut s, "pdf");
+        let (svg_plain, pdf_plain) = (svg(&mut s), pdf(&mut s));
         assert!(svg_plain.contains("<text"), "without ruby the type stays live text: {svg_plain}");
         assert_ne!(svg_ruby, svg_plain, "the SVG carries the ruby");
         assert_ne!(pdf_ruby, pdf_plain, "the PDF carries the ruby");
+        // Both files have outlined base text, so only the glyphs of the readings can differ.
+        let mut read = |ruby: &str| {
+            s.execute("type.ruby", &json!({"text": ruby, "start": 0, "end": 6})).unwrap();
+            pdf(&mut s)
+        };
+        assert_ne!(read("abc"), read("xyz"), "the PDF draws the ruby");
     }
 
     #[test]

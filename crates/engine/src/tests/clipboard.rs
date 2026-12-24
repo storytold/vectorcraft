@@ -1693,7 +1693,16 @@ fn pasted_brushes_are_not_matched_to_brushes_that_use_another_style() {
     let mut lib = vectorcraft_brush::library(d);
     lib.push(brush);
     vectorcraft_brush::store(d, &lib);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| doc(s).unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let stored = doc_mut(&mut s).unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
     let v = s.execute("edit.paste", &json!({})).unwrap();
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after.len(), before.len() + 1, "{v}");
     let names = renamed(&v);
     let copied = names.iter().find(|(k, from, _)| k == "brush" && *from == name).map(|(_, _, to)| to.clone());
     assert!(names.contains(&("charStyle".to_string(), "Accent".to_string(), "Accent 2".to_string())), "{v}");
