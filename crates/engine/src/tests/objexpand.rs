@@ -2622,7 +2622,7 @@ fn object_expand_reaches_meshes_in_repeats_and_envelopes() {
 fn object_expand_without_object_leaves_a_mesh() {
     let mut s = session();
     let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
-    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 4}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
     let mesh = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 1, 1);
     run(&mut s, "select.set", json!({"ids": [path, mesh.0]}));
     let undo = s.doc().unwrap().history.undo.len();

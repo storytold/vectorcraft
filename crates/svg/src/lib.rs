@@ -76,7 +76,7 @@
 //! * `<symbol>` with `<use>` becomes a symbol and its instances. A `<use>` that shows the symbol
 //!   differently (inherited paint, a viewport that cuts it) or that the canvas would paint
 //!   differently (see the export's symbol rules) becomes plain art, as do `<use>`s of other
-//!   elements.
+//!   elements. Symbols nothing uses are left out (those with art are reported in a warning).
 //! * A `<g id>` layer (top-level, or inside one) that isn't displayed (`display: none`) comes back
 //!   as a hidden layer; other undisplayed objects as hidden objects, unless a `<use>` refers to
 //!   them.
@@ -84,6 +84,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.
@@ -136,7 +138,8 @@ pub enum Styling {
     /// `style="&st1;"`, each distinct declaration block an XML entity declared in the DOCTYPE.
     #[serde(rename = "entities")]
     StyleEntities,
-    /// `class="cls-1"` with a `<style>` element in `<defs>`.
+    /// `class="cls-1"` with a `<style>` element in `<defs>`. The fill, stroke, opacity and
+    /// `display` are written as attributes too, for readers that skip `<style>`.
     #[serde(rename = "css")]
     InternalCss,
 }

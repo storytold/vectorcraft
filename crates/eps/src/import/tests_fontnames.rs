@@ -202,3 +202,63 @@ fn shown_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning
     let note = format!("{}: KeptshowSans-Bold (Keptshow Sans Bold)", vectorcraft_text::OTHER_FACES_NOTE);
     assert!(r.warnings.contains(&note), "{:?}", r.warnings);
 }
+
+/// A font the file only names lists the glyphs type in it can show in its `CharStrings`: prologs
+/// look a glyph up there before they set any type, as MATLAB's does to find the fonts that take a
+/// Latin encoding, and everything after that was left out (#14324). The Symbol font and a font
+/// without the glyph don't list it, and a re-encoded copy keeps the list.
+#[test]
+fn fonts_only_named_list_the_glyphs_they_have() {
+    use super::tests::{check, program_warnings, read};
+    let roman = "/isroman {findfont /CharStrings get /Agrave known} def";
+    let r = read(&format!(
+        "{roman} 10 10 80 20 rectfill /SourceSans3-Regular isroman pop /SourceSans3-Regular findfont 12 scalefont setfont 10 60 moveto (Figure 1) show"
+    ));
+    let mut shown = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            shown.push(t.plain_text());
+        }
+    });
+    assert_eq!(shown, ["Figure 1"]);
+    assert!(program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
+
+    let few = vectorcraft_text::test_fonts::limited_font("Listed Few", "ListedFew-Regular", "A€").unwrap();
+    assert_eq!(FontDb::global().add_font(few), 1);
+    check(&format!("{roman} /SourceSans3-Regular isroman /Symbol isroman not and /ZapfDingbats isroman not and /ListedFew-Regular isroman not and"));
+    let has = |font: &str, glyph: &str| check(&format!("/{font} findfont /CharStrings get /{glyph} known"));
+    for (font, glyph) in [("ListedFew-Regular", "Euro"), ("ListedFew-Regular", ".notdef"), ("ListedFew-Regular", "A")] {
+        has(font, glyph);
+    }
+    // No glyph a name can't set type in.
+    check("/SourceSans3-Regular findfont /CharStrings get /nosuchglyph known not");
+    check(&format!(
+        "{roman} /SourceSans3-Regular findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall currentdict end \
+         /Copy exch definefont pop /Copy isroman"
+    ));
+    // A program that changes one font's list changes no other font's.
+    check(&format!(
+        "{roman} /SourceSans3-Regular findfont /CharStrings get /Agrave undef /SourceSans3-Regular isroman not /ABCDEF+SourceSans3-Regular isroman and"
+    ));
+}
+
+/// `glyphshow` sets the character a glyph's name says, in a font the file only names and, by the
+/// font's own glyph of that name, in one it carries.
+#[test]
+fn glyphshow_sets_the_character_its_name_says() {
+    let shown = |program: &str| {
+        let r = super::tests::read(program);
+        let mut shown = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                shown.push(t.plain_text());
+            }
+        });
+        shown
+    };
+    let set = "findfont 12 scalefont setfont 10 60 moveto";
+    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
+    let (h, _) = super::tests_composite::glyph('H');
+    let carried = super::tests_type42::font(&[h]);
+    assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);
+}
