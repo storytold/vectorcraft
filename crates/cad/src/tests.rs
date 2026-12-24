@@ -2416,6 +2416,26 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
     }
 }
 
+/// An open path that Document Setup leaves unfilled is written as plain lines when nothing else paints
+/// it. Left of the region it is left out, even where the brush of a stroke at 0% opacity has room to
+/// reach the region.
+#[test]
+fn crop_leaves_out_an_unpainted_open_path_whose_clear_brush_could_reach_the_region() {
+    let mut d = Document::new(200.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let open = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M-27 40 L-7 40 L-7 60").unwrap());
+    let mut n = path(&mut d, open, blue, red, 1.0);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("3 pt. Round".into()), 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    for crop in [false, true] {
+        let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+        assert_eq!(entities(&out).is_empty(), crop, "crop={crop}: {:?}", kinds(&out));
+    }
+}
+
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
 #[test]
 fn a_stained_instance_is_written_in_its_stained_color() {

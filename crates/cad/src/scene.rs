@@ -1143,6 +1143,15 @@ impl<'a> Scene<'a> {
         if bp.elements().is_empty() {
             return;
         }
+        // An open path that Document Setup leaves unfilled, with no stroke: the drawing keeps it as
+        // plain lines, which stay open. Off the region they are left out.
+        if n.appearance.keeps_outline() {
+            if !off {
+                let style = self.style([0; 3], 1.0, None, None);
+                self.lines(bp, &style, 0.0, None);
+            }
+            return;
+        }
         for item in &n.appearance.items {
             match item {
                 i if i.paint().is_none() || self.left_out(i.opacity()) => {}

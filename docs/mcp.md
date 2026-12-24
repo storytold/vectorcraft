@@ -10988,8 +10988,8 @@ library. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 1 pt stroke) under one object
-effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
+an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
 `sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
@@ -11419,21 +11419,43 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
+shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
+art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
+object that holds it. One that clips also keeps its type then, while `textToOutlines` outlines the type in one that does
+not clip. With `strokesToOutlines` off, a visible one in the clipping path of a group or layer that the next rule leaves
+out for its 0% opacity also stays live with its type, unless a fill or stroke of a group or layer around it paints its
+region. Flattening a group leaves out the hidden art in it.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
-reported. The rule is the same when only an object inside a group is selected.
+reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
+an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
-repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
-objects that effects such as Transform make in them, those that a later effect takes away again and the copies inside
-one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. In EPS, PDF
-and print output that flattens transparency, only the
-masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
-than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
-the masks of all its objects count. The same goes for the objects under such an effect inside the file. In a blend,
-envelope or repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks when
-the placed file itself has an effect. The linked masks that an envelope bends always count with the art it makes.
+repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The objects the command
+flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
+after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
+paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
+object or a clip group in it that lies outside the exported area. Art that only a clipping path around it hides takes
+from the first limit. The live clipping path of a group or layer that shows no other art takes from the second limit and
+does not make the command fail; one that does not fit keeps its type when the command keeps the object that holds it. A
+hidden one takes nothing when all the other art there is hidden too. The symbol art in the opacity masks of a placed
+file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
+the objects that effects such as Transform make in the masks, those that a later effect takes away again and the copies
+inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
+of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound shape, or in
+a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an effect that
+changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
+exported area count. Where the placed file or a group around it has an effect that does more than change colors or
+move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
+objects count. The same goes for the objects under such an effect inside the file. In a blend, envelope or
+repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks
+when the placed file itself has an effect. The linked masks that an envelope bends always count with
+the art it makes. When the art of the masks does not fit, the command fails without changes: "Flatten Transparency: the
+opacity masks in a placed file make too many objects", or with the first message for a mask on art in a blend, envelope
+or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
@@ -12301,6 +12323,9 @@ Whenever the result includes `warning`, `warningDetails` lists the same warnings
 Expand Appearance skips an object for stroke complexity when a missing brush requires an outline that fails,
 or when a live Outline Stroke effect fails while baking geometry, converting an adjusted symbol instance to art,
 sampling Vector Halftone, or rendering a raster effect. An ordinary complex stroke stays live during vector expansion.
+Expanding a geometry effect on or around a Distort Appearance envelope also checks the visible strokes the envelope
+outlines. A stroke that is too complex to outline stays a stroke when it, or the object it is on, is at 0% opacity, or
+when that object is hidden. Hidden fills and strokes of a visible path in the envelope are left out of the result.
 When Expand Appearance renders a raster effect on or around a Distort Appearance envelope, it checks the strokes
 that the envelope draws. The check skips an envelope or a container holding one when its own opacity is 0%
 and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates
@@ -14469,6 +14494,34 @@ and files saved without it open with it off.
 {"name":"run_command","arguments":{"command":"file.new","params":{"preset":"Letter","alignNewObjectsToPixelGrid":true}}}
 ```
 
+### Don't Fill Open Paths
+
+`document.setup {dontFillOpenPaths: true|false}` turns the document's Don't Fill Open Paths on or off in one undo step,
+as the checkbox in Document Setup › General does; `document.setup` with no params reports it. It is off for new
+documents and for files saved without it, and the native file holds it only when it is on. While it is on, an open path
+shows, prints and exports without its fills, and a click inside it does not select it by them. The object keeps its
+fills: closing the path or turning the setting off shows them again. These rules are VectorCraft's own:
+
+- A path is open when it has no closed subpath, also when its ends meet without being joined. Strokes, opacity and
+  effects stay. A compound path fills only its closed subpaths, and so do the fills of a group or layer. An open key
+  of a blend blends as a key without a fill: the closed steps have the other key's fill.
+- Blends, symbols, patterns, brushes, graph designs and opacity masks follow the document's setting. Type, a clipping
+  path's clipping, the members of a compound shape or of a group with a Pathfinder effect, and placed documents do not
+  change; a placed document follows the setting of its own file. A symbol instance in a compound shape or such a group
+  shows its symbol's art without the fills.
+- An open path left with nothing to paint stays in the files that can hold it. SVG, PDF, EPS, `.ai` and CMX files have it
+  as a path with no fill and no stroke. PDF and EPS have no unpainted objects, so those files hold the path as two clips
+  to it with nothing drawn in them: VectorCraft reads them back as the path, and other apps may not. DXF, DWG and HP-GL
+  files draw it as thin black lines. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
+  nothing for it. `object.flattenTransparency` takes the fill away for good, and the path is then one with no fill and no
+  stroke of its own, which PDF and EPS files leave out.
+- A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
+  setting. The other files hold the art as drawn, without them.
+
+```json
+{"name":"run_command","arguments":{"command":"document.setup","params":{"dontFillOpenPaths":true}}}
+```
+
 The shape Control bar's numeric edits preview changes to selected shapes and future tool settings together.
 Cancel restores both, including the separate scalar radius and per-corner radii. Accept keeps the new settings;
 Undo restores the selected artwork. A canceled edit whose tool or document ownership has ended cannot overwrite
@@ -15200,7 +15253,10 @@ paints. Type, images, live objects and symbol instances are measured by their re
 also measured by its reshaped art when its symbol's art has geometry effects. A group or layer with geometry or
 Pathfinder effects, or with a fill or stroke of its own that has geometry effects or paints members with geometry
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
-measured by its evaluated art, with those objects measured after their effects. A 100 pt square without a stroke,
+measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
+the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
+in the contents of an envelope are not drawn or measured, except a blend's 3D effect when the envelope has Distort
+Appearance on. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -16555,7 +16611,8 @@ as a red outline around each artboard), the transparency grid (size and two colo
 paper colour), the flattener preset and Discard White Overprint (Overprint Preview keeps white overprints visible while
 it is on), the type options (language and its quotes, Use Typographer's Quotes for typed straight quotes and a typed `”` where a quote opens, superscript, subscript
 and small caps proportions, SVG text export), the background contents (white: raster exports are white behind the
-art) and Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+art), Align New Objects to Pixel Grid (see [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)) and
+Don't Fill Open Paths (see [Don't Fill Open Paths](#dont-fill-open-paths)).
 `outlineImages` is Show Images in Outline Mode. While it is off, Outline mode draws a linked image's frame crossed
 from corner to corner, and a placed document as its box crossed the same way without its art; an embedded image
 shows its frame alone. Outline mode draws no effects, so a placed document's crossed box stays where it is whatever
@@ -20762,7 +20819,8 @@ type in a clipping path, or on the clipping group or layer itself, reshape the t
 of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
 outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
-editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
+editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full,
+or when the live object makes too many objects, alone or together with the others the command outlines.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
 Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
 hidden.
@@ -23975,12 +24033,29 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
+Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
+and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
+group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
+Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
+brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
+transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
+characters. An envelope around the instance bends its tiles in that print too.
+Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
 as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on
 the type still bend, and Expand gives the bent outlines with the strokes on them, which Object › Expand or Outline
-Stroke outlines later. Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
+Stroke outlines later. Type that is a clipping path clips to its bent letters. Visible type that is not inside
+another clipping path also keeps its paint there: its characters' fills paint behind the clipped art, their strokes
+over it, and its painted frame or path behind the letters, outside the clip. Expand gives such type with a stroke or a
+painted frame as a group of the clip group and that art. Hidden clipping type, and type whose clip group is in another
+clipping path inside the envelope, supplies only a clipping region: it paints none of that, and Expand adds no
+separate art for its fills, strokes or frame.
+Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
 now draw their strokes at their own weight. A transformed envelope keeps its warp in its own
 frame (`kind.frame` in `document.inspect`; rotating a warp envelope turns the warp with it), and move and scale keep
 it square to the page.
