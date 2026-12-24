@@ -14,7 +14,7 @@ use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::bake::bake_appearance_for_effects;
-use crate::{bake_appearance, bake_type_appearance, clipping_text_runs, outline_text, separate_clipping_text_paint};
+use crate::{bake_appearance, bake_type_appearance, outline_text, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
 /// run's paint ([`outline_text`]).
@@ -86,7 +86,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
     f(Hooks {
         outline: Some(&outline),
-        outline_clip: Some(&clipping_text_runs),
+        outline_clip: Some(&crate::reshape::clipping_text_region),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
@@ -594,6 +594,65 @@ mod tests {
                 let evaluated = crate::reshape::evaluated(Some(&doc), &enveloped(clipping(text.clone()), options));
                 let art = &evaluated.children().unwrap()[1];
                 assert!(!art.clips() && art.children().unwrap().len() == 3, "{art:?}");
+            }
+        }
+    }
+
+    /// An Outline Stroke effect without a width on clipping type gives the region of its characters'
+    /// strokes, 4 pt wide here, also when the envelope takes the paint of the type apart. The fill of
+    /// the characters covers that region.
+    #[test]
+    fn envelopes_keep_the_stroke_that_outline_stroke_takes_on_clipping_type() {
+        use craft_geom::Shape;
+
+        let doc = Document::new(100.0, 100.0);
+        let mut text = painted_type();
+        if let NodeKind::Text(t) = &mut text.kind {
+            t.runs[0].style.stroke_width = 4.0;
+        }
+        text.appearance.effects.push(crate::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true });
+        // The effect of a fill reshapes what the fill paints and leaves the region as it is.
+        let mut filled = text.clone();
+        let mut fill = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).items.remove(0);
+        fill.effects_mut().push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+        filled.appearance.items.push(fill);
+        let bounds = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+        for distort_appearance in [false, true] {
+            let options = EnvelopeOptions { distort_appearance, ..Default::default() };
+            // In a nested clipping path nothing is taken apart, and without strokes the effect takes 1 pt.
+            let nested = bounds(&bent(&doc, clipping(clipping(text.clone())), options).children().unwrap()[0]);
+            let narrow = bounds(&bent(&doc, unpainted(text.clone()), options));
+            assert!(nested.width() > narrow.width() + 2.0, "{nested:?} {narrow:?}");
+
+            for (what, text) in [("the characters' paint", &text), ("a fill of the type", &filled)] {
+                let what = format!("{what}, Distort Appearance {distort_appearance}");
+                let source = enveloped(clipping(text.clone()), options);
+                for art in [expanded_live_group(Some(&doc), &source), crate::reshape::evaluated(Some(&doc), &source)] {
+                    let art = &art.children().unwrap()[1];
+                    let [_behind, inner, over] = art.children().unwrap().as_slice() else {
+                        panic!("{what}: the frame, the clip group and the stroke: {art:?}")
+                    };
+                    let [clip, fill, _shown] = inner.children().unwrap().as_slice() else {
+                        panic!("{what}: the region, the fill and the art: {inner:?}")
+                    };
+                    let region = bounds(clip);
+                    fill.walk(&mut |n| {
+                        let mut strokes = n.appearance.items.iter().filter(|i| !i.is_fill());
+                        assert!(!strokes.any(crate::paints), "{what}: the fill paints no stroke: {n:?}");
+                    });
+                    if text.appearance.items.is_empty() {
+                        let fill = bounds(fill);
+                        assert!((fill.x0 - region.x0).abs() < 0.01 && (fill.x1 - region.x1).abs() < 0.01, "{what}: {fill:?}, want {region:?}");
+                        assert!((fill.y0 - region.y0).abs() < 0.01 && (fill.y1 - region.y1).abs() < 0.01, "{what}: {fill:?}, want {region:?}");
+                    }
+                    assert!((region.x0 - nested.x0).abs() < 0.01 && (region.x1 - nested.x1).abs() < 0.01, "{what}: {region:?}, want {nested:?}");
+                    assert!((region.y0 - nested.y0).abs() < 0.01 && (region.y1 - nested.y1).abs() < 0.01, "{what}: {region:?}, want {nested:?}");
+                    assert!(inner.clips() && !crate::clip_paints(clip), "{what}: the region paints nothing: {clip:?}");
+                    clip.walk(&mut |n| assert!(!n.appearance.items.iter().any(crate::paints), "{what}: a stroke for a command to outline: {n:?}"));
+                    let mut painted = false;
+                    over.walk(&mut |n| painted |= n.appearance.items.iter().any(crate::paints));
+                    assert!(painted, "{what}: the stroke paints over the clip group: {over:?}");
+                }
             }
         }
     }

@@ -113,6 +113,10 @@ pub struct NodeExtras {
     /// effects still use the stroke row after an Envelope maps this path. Documents do not save
     /// this flag.
     pub outlined_text_stroke: bool,
+    /// The fills of clipping type that an envelope takes apart: the strokes of its characters only
+    /// give an Outline Stroke effect their settings, and its glyph outlines get them as hidden
+    /// strokes. Documents do not save this flag.
+    pub hidden_text_strokes: bool,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -286,6 +290,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
+    hidden_text_strokes: false,
     pixelated: false,
     shaper: None,
     graphic_style: None,

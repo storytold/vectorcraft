@@ -563,6 +563,7 @@ impl From<NodeWire> for Node {
             type_outlines: w.type_outlines,
             inline_art: false,
             outlined_text_stroke: false,
+            hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
             slicing_box: None,

@@ -283,7 +283,7 @@ fn plan_keeping(
         .iter()
         .zip(roots)
         .map(|(n, &id)| {
-            let plain = sc.plain_root(n, src, id, regions.map(|rs| OutlineOutput::new(rs, src, id)));
+            let plain = sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id)));
             (plain, (sc.outline_error.take(), std::mem::take(&mut sc.live_refused)))
         })
         .unzip();
@@ -4034,10 +4034,8 @@ fn outline_kept(
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
                 match try_outline_strokes_with_retry(d, brushes, l) {
                     Ok((Some(new), _)) => put(d, l.id, new, &mut root)?,
-                    Err(error) if d.is_visible(l.id) && !regions.is_some_and(|rs| OutlineOutput::new(rs, d, l.id).misses(d, l)) => {
-                        return Err(error);
-                    }
-                    // A shape hidden or outside the output keeps strokes that cannot be outlined.
+                    Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),
+                    // A shape hidden, clipped out or outside the output keeps strokes that cannot be outlined.
                     Ok((None, _)) | Err(_) => {}
                 }
             }

@@ -11801,6 +11801,14 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
+is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
+itself hides the art, as in a corner of the box around a circle. There are two exceptions. A member of a blend, envelope
+or repeat, or of a group with an effect that does more than change colors or move the art, counts where that whole
+object or group paints inside the box. Art that a clipping path hides inside a compound shape, or inside a group with a
+Pathfinder effect, counts where that shape or group paints. Both exceptions also apply to the opacity masks that count
+toward the object limit below. The rules of this paragraph also apply to a blend, envelope or repeat that makes too many
+objects, except when `textToOutlines` outlines type in the clipping path of an object the command keeps.
 The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
 shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
 art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
@@ -11829,7 +11837,8 @@ the objects that effects such as Transform make in the masks, those that a later
 inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
 of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound shape, or in
 a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an effect that
-changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
+changes shapes). Nor does the mask of an object that a clipping path around it hides by its bounding box, as for an
+outline failure. In EPS, PDF and print output that flattens transparency, only the masks of objects in the
 exported area count. Where the placed file or a group around it has an effect that does more than change colors or
 move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
 objects count. The same goes for the objects under such an effect inside the file. In a blend, envelope or
@@ -24741,7 +24750,9 @@ and its strokes paint over it. With Distort Appearance, Expand gives a stroked c
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
 Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
 brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
-the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
+such an effect makes the type clip to the outline of its characters' strokes, or of a 1 pt stroke when the type is
+scaled unevenly, and in the envelope its characters' fills cover the same area.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
 transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
 art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting

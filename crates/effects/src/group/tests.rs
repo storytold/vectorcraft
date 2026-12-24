@@ -4230,6 +4230,10 @@ fn check_empty_type_clip_guides(outline: bool) {
         let mut layer = Node::layer(NodeId(72), "Test", vectorcraft_doc::LayerColor::Preset(0));
         *layer.children_mut().unwrap() = vec![Arc::new(text), sq(71, 0.0, Color::BLACK)].into_iter().chain(guides.iter().cloned()).collect();
         layer.set_clips(true);
+        // The layer's own fill paints inside the clip, above the art.
+        layer.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+        layer.appearance.set_contents_at(1);
+        layer.knockout = vectorcraft_doc::Knockout::On;
         let result = if outline {
             let mut result = layer.clone();
             crate::reshape::paint_type_clip(None, &mut result);
@@ -4243,6 +4247,8 @@ fn check_empty_type_clip_guides(outline: bool) {
         assert!(!children.iter().any(|n| n.id == NodeId(71)), "hidden artwork is removed");
         assert_eq!(children.iter().any(|n| n.id == NodeId(70)), painted_frame, "frame paint survives independently");
         assert!(!result.clips());
+        assert!(result.appearance.items.is_empty() && result.appearance.contents_index.is_none(), "the layer's fill does not paint the frame");
+        assert_eq!(result.knockout, vectorcraft_doc::Knockout::Off, "the frame and the stroke do not knock each other out");
     }
 }
 

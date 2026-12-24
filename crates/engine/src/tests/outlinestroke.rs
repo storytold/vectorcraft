@@ -1081,6 +1081,36 @@ fn flatten_transparency_checks_failed_strokes_inside_their_clip() {
     assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
 }
 
+/// The command leaves out a failed stroke that the clipping path around it hides, in a group it
+/// flattens and in an opaque one it keeps with its strokes outlined.
+#[test]
+fn flatten_transparency_ignores_an_outline_failure_that_a_clipping_path_hides() {
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        for hidden in [true, false] {
+            let (mut s, stroke) = filled_path_with_complex_stroke();
+            let rectangle = translucent_rectangle(&mut s);
+            s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+            let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+            if !hidden {
+                s.execute("object.move", &json!({"ids": [clip], "dx": -110, "dy": -110})).unwrap();
+            }
+            s.execute("select.set", &json!({"ids": [stroke.0, rectangle, clip]})).unwrap();
+            let group = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "opacity": opacity})).unwrap();
+            let apart = translucent_rectangle(&mut s);
+            s.execute("object.move", &json!({"ids": [apart], "dx": 100, "dy": 100})).unwrap();
+            let params = json!({"ids": [group, apart], "strokesToOutlines": strokes_to_outlines});
+
+            if hidden {
+                let out = s.execute("object.flattenTransparency", &params).unwrap();
+                assert!(out["vector"].as_u64().unwrap() > 0, "group opacity {opacity}");
+            } else {
+                assert_flatten_reports_outline_failure(&mut s, params);
+            }
+        }
+    }
+}
+
 #[test]
 fn eps_keeps_a_fully_clipped_failed_stroke_outside_the_layer_blur() {
     let (mut s, stroke) = filled_path_with_complex_stroke();
