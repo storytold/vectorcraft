@@ -1452,7 +1452,8 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
 /// leave the outline as it is; Zig Zag at 0 still draws a curve through its ridges. A Warp or Twist
 /// moves every point of the outline by one map, in pieces of its own, so it draws the same outline
 /// but for the rounding of those pieces, and doesn't count. A hidden effect counts, as it can be
-/// shown again. A fill's or stroke's own effects come after the whole object's, as they are drawn.
+/// shown again, and so does one after a Convert to Shape, whose shape has none of the pieces, as
+/// the Convert to Shape can be hidden. A fill's or stroke's own effects come after the whole object's, as they are drawn.
 /// Those of a fill or stroke whose paint is None don't count: its style text leaves it out
 /// ([`Writer::style_text`]).
 fn distorts_apart(ap: &Appearance) -> bool {

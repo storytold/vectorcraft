@@ -23938,8 +23938,8 @@ with such a Free Distort that the editing data can hold as type stays type with 
 example, is written as its outlines instead. When the `.ai` file's editing data can hold the graphic style, the style is written with
 the effect, with a warning that it draws with `version` 1 once opened again. Otherwise, as when it has a gradient or
 pattern fill, the style is left out with a warning. A style whose `version` 0 Free Distort makes a parallelogram warns too when Pucker & Bloat, Zig Zag,
-Round Corners or another Free Distort to no parallelogram follows it, but not for a Pucker & Bloat or Round Corners
-at 0. Hidden effects count, and a fill's or stroke's own effects follow the whole object's. A style with Roughen or Tweak is
+Round Corners or another Free Distort to no parallelogram follows it, also after a Convert to Shape, but not for a
+Pucker & Bloat or Round Corners at 0. Hidden effects count, and a fill's or stroke's own effects follow the whole object's. A style with Roughen or Tweak is
 left out with a warning. A Free Distort on a fill or stroke whose paint is None is left out with that fill or stroke,
 without a warning; one on a hidden fill or stroke with a paint is kept. The two maps are VectorCraft's own rules.
 `object.envelope.info` reads the selected envelope's settings (`type`, the warp's or mesh's values, `fidelity` and
