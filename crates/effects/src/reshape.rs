@@ -1732,6 +1732,9 @@ thread_local! {
     /// How many [`InlineFrame`]s are held, one inside another, and how many objects of inline
     /// graphics they have taken since the outermost one was entered.
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+    /// How many objects of inline graphics were made only to count the anchors of copies since the
+    /// outermost [`InlineFrame`] was entered ([`resolved`]).
+    static MEASURED_INLINES: Cell<u64> = const { Cell::new(0) };
     /// Whether a limit left the art of an inline graphic, or of a symbol instance or linked opacity
     /// mask in one, out ([`placed_inline`], [`inline_member_art`], [`noting_refusals`],
     /// [`note_inlines_past_depth`], [`note_inline_instance_past_depth`], [`note_inline_art_left`]),
@@ -1786,6 +1789,9 @@ impl InlineFrame {
             return None;
         }
         INLINES.set((frames + 1, if frames == 0 { 0 } else { objects }));
+        if frames == 0 {
+            MEASURED_INLINES.set(0);
+        }
         Some(Self)
     }
 
@@ -2060,29 +2066,45 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 /// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
 /// that hold several instances of others multiply at each level, which the depth limit does not stop.
 #[derive(Debug, Default)]
-pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
+pub(crate) struct SymbolNodes {
+    count: Cell<u64>,
+    /// The objects of art that was expanded only to count the anchors of copies
+    /// ([`Self::measuring`]), against a limit of its own.
+    measured: Cell<u64>,
+}
 
 impl SymbolNodes {
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
     pub(crate) fn restart_with(&self, left: u64) {
-        self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
+        self.count.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
+        self.measured.set(self.count.get());
     }
 
     /// The number of objects the count still takes, or zero after it refuses art.
     pub(crate) fn left(&self) -> u64 {
-        SYMBOL_ART_MAX_NODES.saturating_sub(self.0.get())
+        SYMBOL_ART_MAX_NODES.saturating_sub(self.count.get())
     }
 
     /// Save the current symbol art count before an attempt that may be discarded.
     fn count(&self) -> u64 {
-        self.0.get()
+        self.count.get()
     }
 
     /// Restore a saved count from before a discarded attempt if it was within the allowance.
     fn restore(&self, count: u64) {
         if count <= SYMBOL_ART_MAX_NODES {
-            self.0.set(count);
+            self.count.set(count);
         }
+    }
+
+    /// `make` run to count the anchors of the art it gives, which is not drawn. Its objects are
+    /// counted with those of the other art made this way and take none of the room of drawn art.
+    /// → `false` once they pass the same limit.
+    fn measuring<T>(&self, make: impl FnOnce() -> T) -> (T, bool) {
+        let drawn = self.count.replace(self.measured.get());
+        let out = make();
+        self.measured.set(self.count.replace(drawn));
+        (out, self.measured.get() <= SYMBOL_ART_MAX_NODES)
     }
 
     /// Count `art`'s objects: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then
@@ -2098,20 +2120,20 @@ impl SymbolNodes {
 
     /// Count `count` more objects, as [`Self::charge`] counts those of art.
     pub(crate) fn charge_count(&self, count: u64) -> bool {
-        let total = self.0.get().saturating_add(count);
+        let total = self.count.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
-        self.0.set(if fits { total } else { u64::MAX });
+        self.count.set(if fits { total } else { u64::MAX });
         fits
     }
 
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?
     pub(crate) fn spent(&self) -> bool {
-        self.0.get() > SYMBOL_ART_MAX_NODES
+        self.count.get() > SYMBOL_ART_MAX_NODES
     }
 
     /// Mark the symbol art allowance as exceeded so this counter refuses further art.
     fn spend(&self) {
-        self.0.set(u64::MAX);
+        self.count.set(u64::MAX);
     }
 }
 
@@ -2278,7 +2300,8 @@ fn resolved(
         Some(art)
     };
     // Counting what a copy holds takes none of the objects that the art of symbols and inline graphics
-    // may still have.
+    // may still have. The art made for it has as many of its own, for all copies together, and a copy
+    // past them has no room.
     let copy_anchors = |m: &Node| {
         let none = HashSet::new();
         let outlines = !KeepsType::on();
@@ -2293,19 +2316,28 @@ fn resolved(
         if !evaluates {
             return vectorcraft_doc::live::drawn_anchors(m, &none);
         }
-        let (spent, inlines, dropped) = (nodes.count(), INLINES.get(), INLINES_DROPPED.get());
+        let (inlines, dropped) = (INLINES.get(), INLINES_DROPPED.get());
+        let in_graphic = inlines.0 > 0;
+        if in_graphic {
+            INLINES.set((inlines.0, MEASURED_INLINES.get()));
+        }
         let copy = Node::group(NodeId(0), vec![Arc::new(m.clone())]);
-        let art = crate::geometry::measuring_effects(|| {
-            let mut art = resolved(doc, paint_doc, &copy, outline, nodes, shown, None);
-            if outlines {
-                outline_nested_text(paint_doc, &mut art, false);
-            }
-            art
+        let (art, mut fits) = nodes.measuring(|| {
+            crate::geometry::measuring_effects(|| {
+                let mut art = resolved(doc, paint_doc, &copy, outline, nodes, shown, None);
+                if outlines {
+                    outline_nested_text(paint_doc, &mut art, false);
+                }
+                art
+            })
         });
-        nodes.restore(spent);
-        INLINES.set(inlines);
+        let (_, objects) = INLINES.replace(inlines);
+        if in_graphic {
+            MEASURED_INLINES.set(objects);
+            fits &= objects <= SYMBOL_ART_MAX_NODES;
+        }
         INLINES_DROPPED.set(dropped);
-        vectorcraft_doc::live::drawn_anchors(&art, &none)
+        if fits { vectorcraft_doc::live::drawn_anchors(&art, &none) } else { usize::MAX }
     };
     let _shapes = PathShapes::for_members_of(n);
     let mut art = crate::live::with_distort_hooks(paint_doc, reserve, |h| {
@@ -7680,6 +7712,55 @@ mod inline_member_tests {
         let raised = letter_anchors(&mut doc, InlineArt { baseline_shift: 2000.0, ..InlineArt::new("Plain") });
         assert!(low > 0);
         assert_eq!(raised, low);
+    }
+}
+
+#[cfg(test)]
+mod copy_measure_tests {
+    use super::*;
+
+    /// The symbol art made to count the anchors of a blend's steps stays within one limit for all of
+    /// them, and blends whose steps fit are drawn as they are without a limit on copies.
+    #[test]
+    fn counting_the_copies_of_symbols_has_one_limit() {
+        // Art without anchors, so that the room for anchors never stops the steps.
+        let symbol = Node::group(NodeId(1), (2..11).map(|id| Arc::new(Node::group(NodeId(id), vec![]))).collect());
+        let objects = symbol.count_with_masks() as u64;
+        let made = Cell::new(0_u64);
+        let outline = |n: &Node| {
+            matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| {
+                made.set(made.get() + 1);
+                symbol.clone()
+            })
+        };
+        let key = |id: u64, x: f64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((x, 0.0)) }));
+        let blend = |steps: u32| {
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(steps), ..Default::default() };
+            Arc::new(Node::new(NodeId(20), NodeKind::Blend { children: vec![key(21, 0.0), key(22, 300.0)], spec: Box::new(spec) }))
+        };
+        // How many times the symbol's art is made, and whether copies are left out, with room for the
+        // art of `most` instances.
+        let drawn = |art: &Arc<Node>, most: u64| {
+            let nodes = SymbolNodes::default();
+            nodes.restart_with(most * objects);
+            made.set(0);
+            let group = Node::group(NodeId(30), vec![art.clone()]);
+            let (out, copies) = vectorcraft_doc::live::with_copy_room(1_000_000, || evaluated_with(None, None, &group, &outline, &nodes));
+            (made.get(), copies.cut, out.count())
+        };
+        // Two keys and two steps, each step made once to count it and once to draw it.
+        let (times, cut, count) = drawn(&blend(2), 1000);
+        assert_eq!((times, cut), (6, false));
+        let free = evaluated_with(None, None, &Node::group(NodeId(30), vec![blend(2)]), &outline, &SymbolNodes::default());
+        assert_eq!(count, free.count());
+        // GUARDS: the art of every step was made to count it, however many there were. In a repeat, the
+        // blends in all instances share the limit.
+        let square = Node::path(NodeId(41), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![blend(200), Arc::new(square)], 0.0, 0.0));
+        for art in [blend(200), Arc::new(Node::new(NodeId(40), repeat))] {
+            let (times, cut, _) = drawn(&art, 10);
+            assert!(cut && times < 100, "the symbol's art was made {times} times");
+        }
     }
 }
 

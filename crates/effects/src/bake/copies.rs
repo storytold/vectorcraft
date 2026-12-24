@@ -135,15 +135,18 @@ pub fn bake_copies_again() {
     counting(|c| c.seen.retain(|id, _| *id == NodeId(0)));
 }
 
-/// Can baking `n` make copies: does it, or anything in it, have a Transform effect that copies, or is
-/// it a repeat or a blend, or a symbol instance or placed document whose art can hold them?
+/// Can baking `n` make copies: does it, or anything in it, have a Transform effect that copies (the
+/// path of type included), or is it a repeat or a blend, or a symbol instance or placed document whose
+/// art can hold them?
 fn copies_art(n: &Node) -> bool {
+    let of_effects =
+        |n: &Node| geometry_makes_copies(&n.appearance.effects) || n.appearance.items.iter().any(|i| geometry_makes_copies(item_effects(i)));
     let mut copies = false;
     walk_with_masks(n, &mut |n| {
         copies = copies
             || matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-            || geometry_makes_copies(&n.appearance.effects)
-            || n.appearance.items.iter().any(|i| geometry_makes_copies(item_effects(i)));
+            || of_effects(n)
+            || n.type_path_shape().is_some_and(|path| of_effects(&path));
     });
     copies
 }

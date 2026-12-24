@@ -1152,10 +1152,11 @@ fn transform_moves(fx: &[&Effect]) -> Option<Vec<serde_json::Value>> {
 }
 
 /// Type `n` in each place that Transform effects that only move ([`transform_moves`]) copy its
-/// glyph outlines to: `n` moved there, the original's place first. `None` for other objects; for
-/// type that is hidden, in perspective, has effects, transparency, an opacity mask or fills and
-/// strokes of its own (beyond its characters'), has characters painted with a gradient or pattern,
-/// underlined or struck through, has character strokes and is scaled or sheared, holds inline
+/// glyph outlines to: `n` moved there, the original's place first, with the copies there is room for
+/// ([`vectorcraft_doc::live::copies_fit`]), each of the anchors of `n`'s frame or path. `None` for
+/// other objects; for type that is hidden, in perspective, has effects, transparency, an opacity
+/// mask or fills and strokes of its own (beyond its characters'), has characters painted with a
+/// gradient or pattern, underlined or struck through, has character strokes and is scaled or sheared, holds inline
 /// graphics or has no glyphs; when the effects would stop copies of its outlines early
 /// ([`transform_offsets`]); when the copies would pass [`MAX_TYPE_COPIES`] or
 /// [`MAX_TYPE_COPY_BYTES`]; and when the copies overlap: what one copy paints (its
@@ -1196,10 +1197,13 @@ fn moved_type(n: &Node, moves: &[serde_json::Value]) -> Option<Vec<Node>> {
     if !apart(&offsets, ink.inflate(strokes, strokes)) {
         return None;
     }
+    let held = vectorcraft_doc::live::own_anchors(n);
     Some(
         offsets
             .into_iter()
-            .map(|o| {
+            .enumerate()
+            .take_while(|(copies, _)| *copies == 0 || vectorcraft_doc::live::copies_fit(held.saturating_mul(*copies)))
+            .map(|(_, o)| {
                 let mut c = n.clone();
                 c.transform(Affine::translate(o), false);
                 c

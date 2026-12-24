@@ -2350,6 +2350,52 @@ fn copies_of_symbol_instances_stay_within_the_anchor_limit() {
     }
 }
 
+/// A group whose copies don't fit is baked without those of its type too, and with them when they do.
+#[test]
+fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let d = doc_with(type_group(vec![fx("distort.transform", json!({"moveH": 200.0, "copies": 2}))]));
+    let baked = |limit: usize| {
+        let (baked, copies) = with_copied_anchor_limit(limit, || bake_document(&d).unwrap());
+        (type_origins(&baked).len(), copies)
+    };
+    let (labels, copies) = baked(usize::MAX);
+    assert!(labels == 3 && copies.anchors > 0 && !copies.left_out, "{labels} labels, {copies:?}");
+    // GUARDS: a group baked without the copies of its paths kept those of its type.
+    assert_eq!(baked(copies.anchors), (3, copies));
+    assert_eq!(baked(copies.anchors - 1), (1, BakedCopies { anchors: 0, left_out: true }));
+}
+
+/// The copies that an effect of the frame of type makes stay within the limit.
+#[test]
+fn copies_of_the_frame_of_type_stay_within_the_anchor_limit() {
+    for on_stroke in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+        let mut paint = Appearance::default_art();
+        let copying = fx("distort.transform", json!({"moveH": 100.0, "copies": 3}));
+        if on_stroke {
+            for item in &mut paint.items {
+                if let AppearanceItem::Stroke(s) = item {
+                    s.effects.push(copying.clone());
+                }
+            }
+        } else {
+            paint.effects.push(copying);
+        }
+        t.type_path_paint = Some(Box::new(paint));
+        let d = doc_with(Node::new(NodeId(70), NodeKind::Text(Box::new(t))));
+        let baked = |limit: usize| with_copied_anchor_limit(limit, || bake_document(&d).unwrap()).1;
+        // GUARDS: these copies were made without being counted.
+        let copies = baked(usize::MAX);
+        assert!(copies.anchors > 0 && !copies.left_out, "on its stroke {on_stroke}: {copies:?}");
+        assert_eq!(baked(copies.anchors), copies, "on its stroke {on_stroke}");
+        assert_eq!(baked(copies.anchors - 1), BakedCopies { anchors: 0, left_out: true }, "on its stroke {on_stroke}");
+    }
+}
+
 /// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
 #[test]
 fn fresh_ids_keep_grouped_clipping_paint_excluded() {
