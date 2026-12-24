@@ -532,8 +532,7 @@ fn load_into(
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     if matches!(format.id, "svg" | "svgz") {
-        // `build` puts the art in one more group.
-        group_knockout_layers(&mut doc, 1, &mut warnings);
+        group_knockout_layers(&mut doc, true, &mut warnings);
     }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
@@ -831,13 +830,14 @@ fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
     })
 }
 
-/// Puts the art of each placeable knockout layer of `doc` in one group with the layer's look, for
-/// the readers that leave the layers out: the objects alone would no longer knock each other out.
-/// The group of a clipping layer clips in its place, and hidden sublayers become hidden groups.
-/// Guides and template sublayers are left out, as [`art_of`] does with those of other layers. The
-/// group is one more level, and the caller puts it in `around` more: what they nest too deep in it
-/// is merged, as importers do, with a warning.
-pub(crate) fn group_knockout_layers(doc: &mut Document, around: usize, warnings: &mut Vec<String>) {
+/// Puts the art of each knockout layer of `doc` in one group with the layer's look, for the readers
+/// that leave the layers out: the objects alone would no longer knock each other out. `placed`: for
+/// Place, which leaves hidden layers out and puts the art in one more group; pasting takes the art
+/// of every layer, visible. The group is unlocked, as the objects of other layers arrive. That of a
+/// clipping layer clips in its place, and hidden sublayers become hidden groups. Guides and
+/// template sublayers are left out, as [`art_of`] does with those of other layers. What the added
+/// levels nest too deep in the group is merged, as importers do, with a warning.
+pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
     /// Turns layer `n` into a group, and its sublayers into groups in it.
     fn into_group(n: &mut Node) {
         let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
@@ -852,11 +852,12 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, around: usize, warnings:
     }
     let (mut grouped, mut merged) = (false, false);
     for i in 0..doc.layers.len() {
-        if doc.layers[i].knockout != Knockout::On || !placeable(&doc.layers[i]) {
+        if doc.layers[i].knockout != Knockout::On || (placed && !placeable(&doc.layers[i])) {
             continue;
         }
         let mut group = (*doc.layers[i]).clone();
         group.id = doc.alloc_id();
+        (group.visible, group.locked) = (true, false);
         group.strip_ruler_guides();
         into_group(&mut group);
         // A layer without art makes no group.
@@ -868,7 +869,7 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, around: usize, warnings:
         if let Some(children) = layer.children_mut() {
             *children = vec![Arc::new(group)];
             // A layer is 1 deep, what it holds 2.
-            merged |= vectorcraft_doc::depth::limit(children, 2 + around);
+            merged |= vectorcraft_doc::depth::limit(children, 2 + usize::from(placed));
         }
         grouped = true;
     }

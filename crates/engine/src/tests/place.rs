@@ -1908,11 +1908,33 @@ fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
     assert!(!d.too_deep(None), "as deep as allowed");
     let mut warnings = vec![];
-    crate::cmd::place::group_knockout_layers(&mut d, 0, &mut warnings);
+    crate::cmd::place::group_knockout_layers(&mut d, false, &mut warnings);
     assert!(!d.too_deep(None));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let [group] = d.layers[0].children().unwrap().as_slice() else { panic!("one group") };
     assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }) && group.knockout == Knockout::On, "{group:?}");
+}
+
+/// The objects of a layer arrive without the layer's lock, and pasting takes those of hidden layers
+/// too, visible: so does the group that takes the place of a knockout layer. Place leaves a hidden
+/// layer out, so its objects stay as they are.
+#[test]
+fn the_group_of_a_hidden_or_locked_knockout_layer_arrives_as_other_objects_do() {
+    for (visible, placed, grouped) in [(true, true, true), (true, false, true), (false, true, false), (false, false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for inset in [10.0, 25.0] {
+            let path = shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset));
+            let n = Node::path(d.alloc_id(), path, Appearance::default());
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let l = Arc::make_mut(&mut d.layers[0]);
+        (l.knockout, l.visible, l.locked) = (Knockout::On, visible, true);
+        crate::cmd::place::group_knockout_layers(&mut d, placed, &mut vec![]);
+        let art: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| (n.knockout, n.visible, n.locked)).collect();
+        let want = if grouped { vec![(Knockout::On, true, false)] } else { vec![(Knockout::Neutral, true, false); 2] };
+        assert_eq!(art, want, "visible {visible}, placed {placed}");
+    }
 }
 
 /// Place puts the group that takes the place of a knockout layer in one more group: art one level
