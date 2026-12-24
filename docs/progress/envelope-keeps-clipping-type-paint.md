@@ -1,0 +1,1 @@
+Type that is a clipping path in an envelope keeps its paint, on the canvas and in exports, Expand and Flatten Transparency: its characters' fills paint behind the clipped art, their strokes over it, and its painted frame or path behind the letters. It clips to its bent letters, without the frame.
