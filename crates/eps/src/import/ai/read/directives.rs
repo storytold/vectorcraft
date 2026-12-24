@@ -1551,8 +1551,9 @@ mod tests {
 
     /// A pattern whose placed PDF is left out isn't kept in a file with page art, as its tile would
     /// draw without it: a PDF there is no room for, one that needs a password, and one that draws
-    /// only a level line, which has no box to fit. Without page art it is kept, and either way a
-    /// warning says what is left out. The same pattern with a PDF that is read is kept.
+    /// only a level line or a dot (a line of no length with round caps), which have no box to fit.
+    /// Without page art it is kept, and either way a warning says what is left out. The same pattern
+    /// with a PDF that is read, or that draws nothing, is kept.
     #[test]
     fn a_pattern_whose_placed_pdf_is_left_out_isnt_kept() {
         use crate::import::ai::tests::{placed_pdf, tiny_pdf};
@@ -1561,8 +1562,11 @@ mod tests {
         let locked = pdf(&[PdfPage::new(10.0, 10.0, &squares)], Some("pw"));
         let squares = tiny_pdf(10.0, &squares);
         let line = tiny_pdf(10.0, "1 0 0 RG 1 4 m 5 4 l S");
+        let dot = tiny_pdf(10.0, "1 0 0 RG 1 J 2 w 3 4 m 3 4 l S");
         for (what, pdf, nodes, left_out) in [
             ("read", &squares, 0, false),
+            ("nothing drawn", &tiny_pdf(10.0, "q Q"), 0, false),
+            ("a dot", &dot, 0, true),
             ("no room", &squares, MAX_NODES - 5, true),
             ("a password", &locked, 0, true),
             ("a level line", &line, 0, true),
@@ -1582,7 +1586,8 @@ mod tests {
     }
 
     /// A placed PDF in a symbol counts as at least the smallest share of the limit when its read
-    /// fails, before its page is drawn or after, and when it has pages past the one that counts.
+    /// fails, before its page is drawn or after, and when it has pages past the one that counts. So
+    /// does one whose data can't be decoded. One without a place takes nothing, as it isn't decoded.
     #[test]
     fn placed_pdfs_that_fail_to_read_count_towards_the_imports_limit() {
         use crate::import::ai::read::art::MIN_SYMBOL_PDF_OBJECTS;
@@ -1609,6 +1614,15 @@ mod tests {
             let left = reader.symbol_pdfs.objects;
             reader.define_symbol(symbol_section(name, &placed_pdf(&pdf, -8104.0, 8257.0)).as_bytes());
             assert_eq!(left - reader.symbol_pdfs.objects, MIN_SYMBOL_PDF_OBJECTS, "{name}");
+        }
+        let art = placed_pdf(&tiny_pdf(10.0, square), -8104.0, 8257.0);
+        for (name, part, other, takes) in
+            [("Garbled", "/Data ,\n%", "/Data ,\n%vvvvv", MIN_SYMBOL_PDF_OBJECTS), ("No box", "/Bounds ,", "/Unused ,", 0)]
+        {
+            assert!(art.contains(part), "{name}");
+            let left = reader.symbol_pdfs.objects;
+            reader.define_symbol(symbol_section(name, &art.replace(part, other)).as_bytes());
+            assert_eq!(left - reader.symbol_pdfs.objects, takes, "{name}");
         }
         assert!(reader.doc.symbols.is_empty());
     }

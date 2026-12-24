@@ -8780,9 +8780,10 @@ fn a_symbol_whose_placed_pdf_strokes_past_its_page_isnt_kept() {
 
 /// A symbol with a placed PDF that isn't read whole isn't kept, and its instance has the box of the
 /// rest of its art: a PDF with type, whose place in the instances the page's type isn't matched with;
-/// one with a pattern or a spot ink, which the document doesn't have; one with an image that isn't
-/// read; one with a second page, even an empty one; one with art past its page, whose box isn't
-/// known; one that draws nothing; and any PDF without the template box that gives the canvas's place.
+/// one with a pattern, also one seen through an image mask, or a spot ink, which the document doesn't
+/// have; one with an image that isn't read; one with a second page, even an empty one; one with art
+/// past its page, whose box isn't known; one that draws nothing; and any PDF without the template box
+/// that gives the canvas's place.
 #[test]
 fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
@@ -8798,6 +8799,12 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     );
     let tiled = page(&format!("/Pattern << /P0 {} 0 R >>", first_extra(1)), "/Pattern cs /P0 scn 1 2 4 6 re f");
     let tiled = pdf_with(&[tiled], &[&tile], None);
+    // The pattern seen through an image mask that paints its left half.
+    let stencil = "<< /Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true /BitsPerComponent 1 /Filter /ASCIIHexDecode /Length 3 >>\nstream\n0F>\nendstream";
+    let g = first_extra(1);
+    let resources = format!("/Pattern << /P0 {g} 0 R >> /XObject << /Im0 {} 0 R >>", g + 1);
+    let masked = page(&resources, "/Pattern cs /P0 scn q 4 0 0 6 1 2 cm /Im0 Do Q");
+    let masked = pdf_with(&[masked], &[&tile, stencil], None);
     let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>";
     let ink = format!("/ColorSpace << /CS0 [/Separation /Harbor /DeviceCMYK {tint}] >>");
     let spot = pdf(&[page(&ink, "/CS0 cs 1 scn 1 2 4 6 re f")], None);
@@ -8810,18 +8817,23 @@ fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
     assert!(report(&unread).warnings.iter().any(|w| w == "an image could not be decoded and was skipped"));
     let imported = |pdf: &[u8]| report(pdf).document;
     assert!(imported(&spot).swatches.iter().any(|s| s.spot));
-    let (mut texts, mut tiles) = (0, 0);
+    let mut texts = 0;
     imported(&typed).walk(|n| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
-    imported(&tiled).walk(|n| {
-        let pattern = |it: &AppearanceItem| matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }));
-        tiles += usize::from(n.appearance.items.iter().any(pattern));
+    let tiles = [&tiled, &masked].map(|pdf| {
+        let mut tiles = 0;
+        imported(pdf).walk(|n| {
+            let pattern = |it: &AppearanceItem| matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }));
+            tiles += usize::from(n.appearance.items.iter().any(pattern));
+        });
+        tiles
     });
-    assert_eq!((texts, tiles), (1, 1));
+    assert_eq!((texts, tiles), (1, [1, 1]));
 
     let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
     for (what, pdf, head) in [
         ("type", &typed, template),
         ("a pattern", &tiled, template),
+        ("a pattern through an image mask", &masked, template),
         ("a spot ink", &spot, template),
         ("an image that isn't read", &unread, template),
         ("a second page", &pdf(&[page("", square), page("", "")], None), template),

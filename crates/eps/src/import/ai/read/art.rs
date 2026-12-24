@@ -313,15 +313,6 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         };
-        // One `%` starts each line; the rest, `_` included, is data.
-        let mut encoded = String::with_capacity(text.len());
-        for line in text.split(|b| matches!(b, b'\r' | b'\n')) {
-            encoded.push_str(&String::from_utf8_lossy(line.strip_prefix(b"%").unwrap_or(line)));
-        }
-        let Some(pdf) = ps::ascii85_decode(&encoded) else {
-            self.foreign_left_out(NON_NATIVE_ART_UNREAD);
-            return Ok(());
-        };
         let (rt, origin, bounds) = (o.get("RTransform").map(Self::nums), o.get("Origin").map(Self::nums), o.get("Bounds").map(Self::nums));
         let (Some([a, b, c, d, tx, ty]), Some([ox, oy]), Some([x0, y0, x1, y1])) = (rt.as_deref(), origin.as_deref(), bounds.as_deref()) else {
             self.foreign_left_out(NON_NATIVE_ART_UNREAD);
@@ -339,6 +330,16 @@ impl<'a> Reader<'a> {
             self.left_out_of_symbol();
             return Ok(());
         }
+        // One `%` starts each line; the rest, `_` included, is data. Decoded last, for a PDF that has a
+        // place and counts toward the limit.
+        let mut encoded = String::with_capacity(text.len());
+        for line in text.split(|b| matches!(b, b'\r' | b'\n')) {
+            encoded.push_str(&String::from_utf8_lossy(line.strip_prefix(b"%").unwrap_or(line)));
+        }
+        let Some(pdf) = ps::ascii85_decode(&encoded) else {
+            self.foreign_left_out(NON_NATIVE_ART_UNREAD);
+            return Ok(());
+        };
         // Opening a PDF doesn't check for a cancel: this does before the PDF is opened, and after it,
         // also when it doesn't open.
         cancel::check().map_err(|e| e.to_string())?;
