@@ -4347,9 +4347,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
 /// The raster formats Unembed writes, by extension.
 const UNEMBED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"];
 
-/// Embedded image `blob` re-encoded in the format of extension `ext` (JPEG without alpha). A CMYK
+/// Embedded image `blob` re-encoded in the format of extension `ext` (JPEG without alpha or metadata). A CMYK
 /// image keeps its inks in a TIFF; the other formats get the colors the canvas shows, through the
-/// profile the image embeds with `embedded` ([`vectorcraft_render::cmyk_rgba`]).
+/// profile the image embeds with `embedded` ([`vectorcraft_render::cmyk_rgba`]), with the image's
+/// resolution, EXIF and XMP but not that profile. Where its inks can't be read whole, the pixels
+/// are the decoder's own, as on the canvas.
 fn convert_image(blob: &vectorcraft_doc::ImageBlob, embedded: bool, ext: &str) -> std::result::Result<Vec<u8>, String> {
     let format = match ext.to_ascii_lowercase().as_str() {
         "png" => craft_image_codecs::Format::Png,
@@ -4364,12 +4366,19 @@ fn convert_image(blob: &vectorcraft_doc::ImageBlob, embedded: bool, ext: &str) -
     opts.limits.max_alloc = vectorcraft_doc::MAX_RASTER_ALLOC;
     opts.limits.max_width = u32::MAX;
     opts.limits.max_height = u32::MAX;
-    let img = if blob.is_cmyk() && format != craft_image_codecs::Format::Tiff {
-        let (width, height, rgba) = vectorcraft_render::cmyk_rgba(blob, embedded).ok_or("the image's inks can't be read")?;
-        let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
-        craft_image_codecs::Image::from_raw(width, height, layout, sample, rgba).map_err(|e| e.to_string())?
-    } else {
-        vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| e.to_string())?
+    let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| e.to_string());
+    let shown = if format == craft_image_codecs::Format::Tiff { None } else { vectorcraft_render::cmyk_rgba(blob, embedded) };
+    let img = match shown {
+        Some((width, height, rgba)) => {
+            let (layout, sample) = (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8);
+            let mut img = craft_image_codecs::Image::from_raw(width, height, layout, sample, rgba).map_err(|e| e.to_string())?;
+            img.meta.dpi = vectorcraft_doc::ppi::resolution(&blob.bytes).map(|(x, y)| (x as f32, y as f32));
+            if let Ok(source) = decoded {
+                (img.meta.exif, img.meta.xmp, img.meta.text) = (source.meta.exif, source.meta.xmp, source.meta.text);
+            }
+            img
+        }
+        None => decoded?,
     };
     let raw = if format == craft_image_codecs::Format::Jpeg {
         let rgb: Vec<u8> = img.to_rgba8().as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
