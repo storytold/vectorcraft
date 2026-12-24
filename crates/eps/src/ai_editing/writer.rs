@@ -200,7 +200,8 @@ pub(super) struct Writer<'a> {
     /// Symbols, live objects and pattern tiles being written inside one another.
     nest: u32,
     /// How many objects the one being written is inside, itself included: at least as deep as it is
-    /// read back ([`vectorcraft_doc::MAX_DEPTH`]).
+    /// read back ([`vectorcraft_doc::MAX_DEPTH`]). The art of a symbol, a pattern or a brush is
+    /// counted from its own definition.
     depth: usize,
     /// The XML ids objects are named with so far.
     ids: HashSet<String>,

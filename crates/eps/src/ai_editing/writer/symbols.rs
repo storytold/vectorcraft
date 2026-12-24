@@ -388,7 +388,8 @@ impl Writer<'_> {
         // A definition holds a group: art of another kind, and a plain group of one object (which
         // the reader takes for that group), are written in one.
         let wrap = !matches!(root.kind, NodeKind::Group { clip: false, .. }) || crate::import::symbol_art_member(root).is_some();
-        let nest = std::mem::replace(&mut self.nest, 1);
+        // A definition is read back on its own, so its art is as deep as that group makes it.
+        let (nest, depth) = (std::mem::replace(&mut self.nest, 1), std::mem::replace(&mut self.depth, usize::from(wrap)));
         if wrap {
             self.line("u");
             self.node(root);
@@ -403,7 +404,7 @@ impl Writer<'_> {
             self.objects -= 1;
             self.node(root);
         }
-        self.nest = nest;
+        (self.nest, self.depth) = (nest, depth);
         // Objects the writing doesn't pass through one by one (clipping paths, a clipping group's
         // own path) count as well.
         vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| self.wrote_fixed |= redrawn(m));

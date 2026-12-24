@@ -11243,6 +11243,46 @@ fn the_pieces_of_a_deep_warped_image_keep_their_clipping_paths() {
     }
 }
 
+/// The pieces of a warped image in a symbol or in a pattern's tile are in one clipping group, however
+/// deep the object that first uses the symbol or the pattern is.
+#[test]
+fn a_definition_joins_the_pieces_of_a_warped_image_wherever_it_is_first_used() {
+    // GUARDS: definitions were written as deep as the object that asked for them, so 28 groups around
+    // it left each piece on its own, with its share of the image's outer edge.
+    for pattern in [false, true] {
+        for around in [0, 28] {
+            let doc = photo_doc(|d| {
+                let photo = speckled_photo(d);
+                let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+                let warped = Arc::new(vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false));
+                let user = if pattern {
+                    let tile = Rect::new(0.0, 0.0, 200.0, 200.0);
+                    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Bent", vec![warped]) });
+                    let paint = Paint::Pattern { pattern: "Bent".into(), xf: Affine::IDENTITY };
+                    painted(d, shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)), vec![AppearanceItem::Fill(FillLayer::new(paint))])
+                } else {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bent".into(), art: warped });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::IDENTITY })
+                };
+                (0..around).fold(user, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+            });
+            let case = format!("pattern {pattern}, inside {around} groups");
+            let back = read_back(&doc);
+            let mut group: &Node = if pattern {
+                let [art] = back.pattern("Bent").expect("the pattern is defined").art.as_slice() else { panic!("{case}: one object") };
+                art
+            } else {
+                &back.symbols.iter().find(|s| s.name == "Bent").expect("the symbol is defined").art
+            };
+            while let Some([only]) = group.children().map(Vec::as_slice) {
+                group = only;
+            }
+            assert!(group.clips(), "{case}");
+            assert_eq!(group.children().map(Vec::len), Some(33), "{case}: the image's outline and the 32 pieces");
+        }
+    }
+}
+
 /// The pieces of an opaque warped image, written wider than they are stored, keep their visibility
 /// variables, and a piece's clipping path keeps its own. Pieces that share the id of their group, as
 /// the art of a live object does, are not taken for the object bound by that id.

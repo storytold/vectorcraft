@@ -467,6 +467,8 @@ impl Writer<'_> {
             .geometric_bounds()
             .filter(|b| b.width() > 0.0 && b.height() > 0.0)
             .and_then(|b| craft_geom::shapes::rectangle(b).subpaths.first().cloned());
+        // The section is read back on its own, not inside the object that uses the brush.
+        let depth = std::mem::replace(&mut self.depth, usize::from(frame.is_some()));
         match frame {
             Some(frame) if self.take_objects(2) => {
                 self.line("u\n0 XR");
@@ -484,6 +486,7 @@ impl Writer<'_> {
                 self.nest -= 1;
             }
         }
+        self.depth = depth;
         let body;
         (
             body,
