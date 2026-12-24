@@ -881,7 +881,6 @@ impl Files {
         super::convolve_matrices_ok(&xml).ok()?;
         let mut edits = Edits::default();
         let groups = Groups { mixing: mixing_in_image(text, &xml, &mut edits)?, clip_paths: clip_path_ids(&xml) };
-        self.set_spent(spent.add(cost));
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
@@ -1644,6 +1643,8 @@ mod tests {
             let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
             assert_eq!(matches!(kind, Some(ImageKind::SVG(_))), shown, "{room}");
             assert_eq!(files.left_out().is_empty(), shown, "{room}");
+            // The elements of an image left out leave room for others.
+            assert_eq!(files.spent().elements > 0, shown, "{room}");
         }
     }
 

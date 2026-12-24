@@ -400,6 +400,7 @@ fn kept_images_only_draw_from_the_store_without_decoding() {
     let mut r = Renderer::new();
     let boxed = r.render(&d, 16, 16, quarter, &kept);
     assert!(images::store().peek(&full).is_none(), "not decoded");
+    assert_eq!(boxed.pixels.as_chunks::<4>().0.len(), 16 * 16);
     assert!(boxed.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 40), "a light box where the image is");
     // A frame at full size decodes the full pixels and makes no mip.
     let _ = Renderer::new().render(&d, 64, 64, Affine::IDENTITY, &RenderOptions { image_mips: true, ..Default::default() });
@@ -3273,6 +3274,7 @@ fn a_reduced_cmyk_image_paints_its_own_inks() {
     let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 0.25, &on);
     assert_eq!(inks.len(), 2 * 2 * 4, "2 × 2 pixels of four inks");
     for px in inks.as_chunks::<4>().0 {
+        // test-lint: allow all-unguarded a pixel is always four inks
         assert!(px.iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?} vs {ink:?}");
     }
 }

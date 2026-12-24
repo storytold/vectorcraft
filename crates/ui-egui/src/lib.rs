@@ -183,8 +183,8 @@ pub struct VectorcraftApp {
     pub(crate) spans: caches::FrameSpans,
     /// Docking state that lives for the session only.
     pub(crate) dock_rt: panel_docking::Runtime,
-    /// macOS: the room the app bar keeps at its left for the window buttons over it, in points
-    /// (0 where the OS draws no buttons over the app bar).
+    /// macOS: the room the app bar keeps for the window buttons the host centered on it, in the
+    /// interface's points (0 where the host centers none, and the title bar keeps its own room).
     pub titlebar_inset: f32,
     /// Last applied effect (Effect → Apply Last Effect).
     pub last_effect: Option<(String, serde_json::Value)>,
