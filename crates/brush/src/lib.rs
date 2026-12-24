@@ -1517,6 +1517,73 @@ pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke:
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
 }
 
+/// At least as many objects and points as drawing `brush` along `bp` for `stroke` works out, counted
+/// before any of it is drawn, and at least as many anchors as it then has. `None` when it is more than
+/// `most`, past which nothing is counted, and for a brush this doesn't count: one other than a
+/// Calligraphic or an Art brush, or an Art brush whose art has strokes, opacity masks or objects other
+/// than paths, compound paths and groups.
+pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> Option<usize> {
+    use kurbo::PathEl;
+    let brush = with_stroke_settings(brush, stroke);
+    // What each flattened point adds, what each end of a segment and each subpath add besides, and
+    // the tolerance the path is flattened to.
+    let (each, joint, subpath, tol) = match &brush.kind {
+        BrushKind::Calligraphic(c) => {
+            let samples = if c.uses_pen() { calli::MAX_STEPS as usize } else { 0 };
+            // Each point, each of up to 19 directions fanned in at a corner and each sample has an
+            // anchor on both sides; the caps have 15 each.
+            let seed = track::seed_of(bp, &brush.name, craft_geom::Vec2::ZERO);
+            (2, 2 * 19, 2 * samples + 32, calli::path_tolerance(c, stroke_weight(stroke), seed))
+        }
+        // The path itself, with the points of a width profile and their copies a turn either way on
+        // each subpath. The art along it is counted below.
+        BrushKind::Art(_) => (1, 0, 3 * stroke.profile.as_ref().map_or(0, |p| p.points.len()), warp::TRACK_TOL),
+        _ => return None,
+    };
+    let fans = matches!(brush.kind, BrushKind::Calligraphic(_));
+    let mut count = 0usize;
+    let mut from = craft_geom::Point::ZERO;
+    let mut start = from;
+    for el in bp.iter() {
+        let mut points = 1usize;
+        // The directions fanned in at the corners a curve has between its ends, where it is flattened to
+        // so few points that it turns sharply at them.
+        let mut fanned = 0usize;
+        let extra = if matches!(el, PathEl::MoveTo(_)) { subpath } else { joint };
+        if matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)) {
+            points = 0;
+            let (mut last, mut along) = (from, None);
+            craft_geom::flatten([PathEl::MoveTo(from), el], tol, |to| {
+                points += 1;
+                if let PathEl::LineTo(p) = to
+                    && fans
+                    && last.distance(p) >= track::SAME_POINT
+                {
+                    let next = track::unit(p - last);
+                    fanned += along.map_or(0, |along| calli::fanned(along, next));
+                    (last, along) = (p, Some(next));
+                }
+            });
+        }
+        count = count.saturating_add((points + fanned).saturating_mul(each)).saturating_add(extra);
+        if count > most {
+            return None;
+        }
+        from = match el {
+            PathEl::MoveTo(p) => {
+                start = p;
+                p
+            }
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => p,
+            PathEl::ClosePath => start,
+        };
+    }
+    match &brush.kind {
+        BrushKind::Art(a) => Some(count + warp::art_count(a, bp, stroke_weight(stroke), stroke, most - count)?),
+        _ => Some(count),
+    }
+}
+
 /// Whether any track can draw a pattern brush's start or end tile.
 pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     warp::pattern_has_open_tracks(bp)

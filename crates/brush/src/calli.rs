@@ -12,12 +12,12 @@
 use craft_geom::{BezPath, PathData, Point, SubPath, Vec2};
 use vectorcraft_doc::{Node, StrokeLayer};
 
-use crate::track::{Rng, Track, normal, tracks};
+use crate::track::{Rng, Track, corner_cos, normal, tracks};
 use crate::{Bristle, BristleShape, Calligraphic, PenAt, Variation, filled, tolerance};
 
 /// The most pieces a varying nib cuts one segment of a subpath into, and about how many samples
 /// it takes along a whole subpath.
-const MAX_STEPS: f64 = 1024.0;
+pub(crate) const MAX_STEPS: f64 = 1024.0;
 
 /// An elliptical nib.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +50,19 @@ fn rot(base: Vec2, angle: f64) -> Vec2 {
     base * angle.cos() + normal(base) * angle.sin()
 }
 
+/// How many steps the directions fanned in at a corner that turns `turn` radians take, each of 10° at
+/// most.
+fn fan_steps(turn: f64) -> usize {
+    (turn.abs() / 10f64.to_radians()).ceil().max(1.0) as usize
+}
+
+/// How many directions [`samples`] adds to the one it takes at a vertex where a track turns from unit
+/// direction `a` to `b`: none where that is no corner.
+pub(crate) fn fanned(a: Vec2, b: Vec2) -> usize {
+    let along = a.dot(b);
+    if along < corner_cos() { fan_steps(a.cross(b).atan2(along)) } else { 0 }
+}
+
 /// Samples (point, tangent, fraction of the track's length) along a track, with extra tangents
 /// fanned in at corners so the outer edge of the sweep follows the nib around the corner. `step`
 /// (for a nib that varies along the track): segments are cut into pieces at most that long.
@@ -63,7 +76,7 @@ fn samples(t: &Track, step: Option<f64>) -> Vec<(Point, Vec2, f64)> {
         if t.corner[i] {
             let (a, b) = t.in_out(i);
             let turn = a.cross(b).atan2(a.dot(b));
-            let steps = (turn.abs() / 10f64.to_radians()).ceil().max(1.0) as usize;
+            let steps = fan_steps(turn);
             for k in 0..=steps {
                 out.push((p, rot(a, turn * k as f64 / steps as f64), f));
             }
@@ -145,26 +158,40 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
+/// The tolerance a stroke of `c` flattens its path to, for its narrowest width: the nib's minor axis,
+/// or that of the narrowest nib the pen gives. `base`: its angle, roundness and size ([`randomized`]).
+fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64) -> f64 {
+    if c.uses_pen() {
+        let [light, full] = [0.0, 1.0].map(|p| {
+            let [_, round, size] = pressured(c, base, PenAt::uniform(p));
+            size * round / 100.0
+        });
+        tolerance(light.min(full) * weight)
+    } else {
+        let [_, round, size] = base;
+        tolerance(size * weight * round / 100.0)
+    }
+}
+
+/// The tolerance [`calligraphic`] flattens its path to.
+pub(crate) fn path_tolerance(c: &Calligraphic, weight: f64, seed: u64) -> f64 {
+    flattened_to(c, randomized(c, &mut Rng::new(seed)), weight)
+}
+
 pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
     let mut rng = Rng::new(seed);
     let base = randomized(c, &mut rng);
+    let along = tracks(bp, flattened_to(c, base, weight));
     let subs: Vec<SubPath> = if c.uses_pen() {
         let nib = |f: f64| {
             let [angle, round, size] = pressured(c, base, PenAt::of(stroke, f));
             Nib::new(angle, round / 100.0, size * weight)
         };
-        // Flattened for the narrowest stroke the pen gives.
-        let narrowest = [0.0, 1.0].map(|p| {
-            let [_, round, size] = pressured(c, base, PenAt::uniform(p));
-            size * round / 100.0
-        });
-        let width = narrowest[0].min(narrowest[1]) * weight;
-        tracks(bp, tolerance(width)).iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
+        along.iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
     } else {
         let [angle, round, size] = base;
         let nib = Nib::new(angle, round / 100.0, size * weight);
-        // Flattened for the stroke's narrowest width, the nib's minor axis.
-        tracks(bp, tolerance(size * weight * round / 100.0)).iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
+        along.iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
     };
     if subs.is_empty() {
         return vec![];

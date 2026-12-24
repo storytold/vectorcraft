@@ -4509,6 +4509,105 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     }
 }
 
+/// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
+/// drawing: a nib that follows the pen samples each subpath many times over, and a nib far larger than
+/// the loops of a path flattens them to a few sharp corners, each with many directions fanned in.
+#[test]
+fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
+    let doc = Document::new(100.0, 100.0);
+    let mut zigzag = BezPath::new();
+    zigzag.move_to((0.0, 0.0));
+    for i in 1..40 {
+        zigzag.line_to((10.0 * f64::from(i), f64::from(i % 2) * 300.0));
+    }
+    zigzag.curve_to((900.0, 0.0), (0.0, 900.0), (900.0, 900.0));
+    let mut many = BezPath::new();
+    for i in 0..30 {
+        many.move_to((0.0, 10.0 * f64::from(i)));
+        many.line_to((400.0, 10.0 * f64::from(i)));
+    }
+    let mut loops = BezPath::new();
+    loops.move_to((0.0, 0.0));
+    for _ in 0..40 {
+        loops.curve_to((1.0, 1.0), (-1.0, 1.0), (0.0, 0.0));
+    }
+    let mut pen = calli(30.0, 40.0, 6.0);
+    let BrushKind::Calligraphic(c) = &mut pen.kind else { panic!("calligraphic") };
+    (c.modes, c.variation) = (Some([Variation::Fixed, Variation::Fixed, Variation::Pressure]), [0.0, 0.0, 3.0]);
+    for brush in [calli(30.0, 40.0, 6.0), calli(0.0, 100.0, 20.0), pen.clone()] {
+        for bp in [&zigzag, &many, &loops] {
+            let drawn: usize = stroke_pieces(&doc, &brush, bp, &stroke(1.0))
+                .iter()
+                .flat_map(|n| n.path_data().into_iter().flat_map(|p| p.subpaths.iter().map(|s| s.anchors.len())))
+                .sum();
+            assert!(drawn > 100, "{drawn}");
+            assert_eq!(draw_count(&brush, bp, &stroke(1.0), drawn - 1), None, "{drawn}");
+        }
+    }
+    // A curve that turns gently has no corners between its ends: it counts for its points alone.
+    let mut waves = BezPath::new();
+    waves.move_to((0.0, 0.0));
+    for i in 0..40 {
+        let x = 100.0 * f64::from(i);
+        waves.curve_to((x + 30.0, 5.0), (x + 70.0, 5.0), (x + 100.0, 0.0));
+    }
+    let mut points = 0;
+    craft_geom::flatten(waves.iter(), 0.02, |_| points += 1);
+    assert!(draw_count(&calli(0.0, 100.0, 1.0), &waves, &stroke(1.0), 2 * points + 41 * 40).is_some());
+    assert!(draw_count(&calli(30.0, 40.0, 6.0), &many, &stroke(1.0), 10_000).is_some());
+    assert_eq!(draw_count(&pen, &many, &stroke(1.0), 10_000), None);
+    assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_some());
+}
+
+/// [`draw_count`] never counts fewer points than bending an Art brush's art along a path works out,
+/// and works none out itself: a long path takes thousands of steps for each long edge of the art,
+/// however few anchors the art, the path and the drawn pieces have.
+#[test]
+fn an_art_brush_stroke_is_counted_by_the_steps_it_takes() {
+    let doc = Document::new(100.0, 100.0);
+    let oval =
+        Node::path(NodeId(0), shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let long = line(0.0, 0.0, 100_000.0, 0.0);
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, 0.0));
+    curve.curve_to((900.0, 0.0), (0.0, 900.0), (900.0, 900.0));
+    let mut corners = BezPath::new();
+    for i in 0..20 {
+        let y = 50.0 * f64::from(i);
+        corners.move_to((0.0, y));
+        corners.line_to((200.0, y));
+        corners.line_to((200.0, y + 300.0));
+        corners.close_path();
+    }
+    let mut uneven = stroke(2.0);
+    let points = (0..=40).map(|i| (f64::from(i) / 40.0, 1.0 + f64::from(i % 3), 2.0)).collect();
+    uneven.set_width_profile(Some(vectorcraft_doc::WidthProfile { points }));
+    let mut overlapping = art_brush(oval.clone(), ArtScale::Stretch);
+    let BrushKind::Art(a) = &mut overlapping.kind else { panic!("art") };
+    a.overlap = true;
+    let brushes = [art_brush(rect_art(10.0, 4.0), ArtScale::Stretch), art_brush(oval, ArtScale::BetweenGuides { start: 0.2, end: 0.7 }), overlapping];
+    for brush in &brushes {
+        for bp in [&long, &curve, &corners] {
+            for st in [&stroke(1.0), &uneven] {
+                warp::DENSE_POINTS.set(0);
+                let count = draw_count(brush, bp, st, usize::MAX).unwrap();
+                assert_eq!(warp::DENSE_POINTS.get(), 0);
+                let pieces = stroke_pieces(&doc, brush, bp, st);
+                let made = warp::DENSE_POINTS.get();
+                assert!(!pieces.is_empty() && made > 100, "{made}");
+                assert!(count >= made, "{count} counted, {made} made");
+                assert_eq!((draw_count(brush, bp, st, count), draw_count(brush, bp, st, count - 1)), (Some(count), None));
+            }
+        }
+    }
+    // Each of the two long edges of the block takes all the steps a chord may.
+    assert!(draw_count(&brushes[0], &long, &stroke(1.0), usize::MAX).is_some_and(|n| n > 8_000));
+    // A stroke in the art is outlined along the path, which isn't counted.
+    let mut lined = rect_art(10.0, 4.0);
+    lined.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    assert_eq!(draw_count(&art_brush(lined, ArtScale::Stretch), &long, &stroke(1.0), usize::MAX), None);
+}
+
 #[test]
 fn art_and_pattern_brushes_use_explicit_profile_sides() {
     let bp = line(0.0, 0.0, 100.0, 0.0);

@@ -43,6 +43,8 @@ pub(crate) use brush::{
     turn_over as turn_brush_art_over,
 };
 #[cfg(test)]
+pub(crate) use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS};
+#[cfg(test)]
 pub(crate) use envelope::DASH_CHECKS_MADE;
 pub(crate) use envelope::DRAWN as ENVELOPE_DRAWN;
 pub(crate) use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;

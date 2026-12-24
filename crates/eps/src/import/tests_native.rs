@@ -11164,7 +11164,7 @@ fn warped_style(bend: f64, on: WarpOn) -> String {
 
 /// `outline`, a path in the document's coordinates, as filled paths in a 100 × 100 file's art space,
 /// in the red of [`warped_style`].
-fn drawn_as_operators(outline: &kurbo::BezPath) -> String {
+pub(super) fn drawn_as_operators(outline: &kurbo::BezPath) -> String {
     use kurbo::PathEl;
     let mut out = String::from("0 1 1 0 1 0 0 Xa\n");
     let y = |v: f64| 100.0 - v;

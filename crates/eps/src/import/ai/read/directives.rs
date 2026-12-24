@@ -910,7 +910,8 @@ impl<'a> Reader<'a> {
     /// read whole isn't kept: the brushes that use it aren't read. Kept art's colors are kept with
     /// it, and count as the page's once a brush that is kept uses the art
     /// ([`Reader::count_brush_art_colors`]): each name's first definition in the art, at most
-    /// [`brush::MAX_BRUSH_ART_COLORS`] names.
+    /// [`brush::MAX_BRUSH_ART_COLORS`] names. Art defined again replaces the art, except in
+    /// brushes that a path has opened with ([`Reader::set_brush_art_aside`]).
     fn define_brush_art(&mut self, section: &[u8]) {
         if self.brush_art_sections >= brush::MAX_BRUSH_ART || self.subreader_depth >= MAX_SUBREADERS {
             return;
@@ -957,7 +958,6 @@ impl<'a> Reader<'a> {
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
-        self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         let mut art: Vec<Arc<Node>> = frame
             .children
             .iter()
@@ -973,21 +973,52 @@ impl<'a> Reader<'a> {
         }
         .map(brush::without_frame);
         let Some(node) = node else { return };
+        self.set_brush_art_aside(&name);
+        self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
+        self.brushes_kept.art.remove(&name);
         let mut colors =
             BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
     }
 
+    /// Before the brush art `name` is defined again: when a path has opened with it, the art goes
+    /// under a name of its own, which the brushes with it that paths have opened with then name, so
+    /// they keep the art the paths were compared with. Its other brushes get the new art.
+    fn set_brush_art_aside(&mut self, name: &str) {
+        if !self.brushes_kept.art.get(name).is_some_and(brush::BrushArt::taken) {
+            return;
+        }
+        // How many sections were read makes it one no other art was put under. A brush's parameters
+        // are split at slashes, so no brush in the file names it, and art of that name isn't used.
+        let aside = format!("{name}/{}", self.brush_art_sections);
+        fn rename<T>(map: &mut HashMap<String, T>, name: &str, to: &str) {
+            if let Some(v) = map.remove(name) {
+                map.insert(to.to_string(), v);
+            }
+        }
+        rename(&mut self.brushes_kept.art, name, &aside);
+        rename(&mut self.brush_art, name, &aside);
+        rename(&mut self.brush_art_looks, name, &aside);
+        rename(&mut self.brush_art_colors, name, &aside);
+        for (draft, taken) in self.brush_drafts.iter_mut().zip(&self.brushes_kept.taken) {
+            if taken.get() {
+                draft.kind.rename_art(name, &aside);
+            }
+        }
+    }
+
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// and checking envelopes, aligned dashes, brushes at a path's own settings and the colors of
+    /// drawn looks ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        sub.brush_checks = self.brush_checks;
+        sub.look_comparisons = self.look_comparisons;
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -996,6 +1027,8 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        self.brush_checks = sub.brush_checks;
+        self.look_comparisons = sub.look_comparisons;
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1356,16 +1389,40 @@ mod tests {
             kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
         };
         let drafts: Vec<_> = (0..5).map(draft).collect();
-        let (kept, left_out) = brush::finish_brushes_within(drafts.clone(), &reader.brush_art, None, 3 * nodes);
+        let (kept, left_out) = brush::finish_brushes_within(drafts.clone(), &[], &reader.brush_art, None, 3 * nodes);
         assert_eq!((kept.len(), left_out), (3, 2));
-        let (kept, left_out) = brush::finish_brushes_within(drafts, &reader.brush_art, None, 5 * nodes);
+        let (kept, left_out) = brush::finish_brushes_within(drafts, &[], &reader.brush_art, None, 5 * nodes);
         assert_eq!((kept.len(), left_out), (5, 0));
         // A second brush of the same name is left out without using the budget.
         let mut repeated: Vec<_> = (0..2).map(draft).collect();
         repeated.insert(1, draft(0));
-        assert_eq!(brush::kept_brushes(&repeated, &reader.brush_art, 2 * nodes), [true, false, true]);
-        let (kept, left_out) = brush::finish_brushes_within(repeated, &reader.brush_art, None, 2 * nodes);
+        assert_eq!(brush::kept_brushes(&repeated, &[], &reader.brush_art, 2 * nodes), [true, false, true]);
+        let (kept, left_out) = brush::finish_brushes_within(repeated, &[], &reader.brush_art, None, 2 * nodes);
         assert_eq!((kept.len(), left_out), (2, 1));
+    }
+
+    /// A brush that an object opened with keeps its room in the budget when the art of a brush before it
+    /// is defined again with more points.
+    #[test]
+    fn a_taken_brush_keeps_its_room_in_the_budget_of_copied_nodes() {
+        let mut reader = Reader::new(b"");
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        reader.define_brush_art(b"(B)\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n");
+        let weight = |reader: &Reader<'_>, name: &str| reader.brush_art.get(name).map(brush::art_weight).unwrap_or_default();
+        let budget = 2 * weight(&reader, "A");
+        let draft = |name: &str| brush::BrushDraft {
+            name: name.to_string(),
+            kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: name.to_string(), settings: None },
+        };
+        let drafts = vec![draft("A"), draft("B")];
+        let taken = [false, true].map(std::cell::Cell::new);
+        assert_eq!(brush::kept_brushes(&drafts, &taken, &reader.brush_art, budget), [true, true]);
+        reader.define_brush_art(b"(A)\n0 g\n0 0 m\n4 0 L\n4 2 L\n4 4 L\nf\n");
+        assert!(weight(&reader, "A") > weight(&reader, "B") && weight(&reader, "A") <= budget);
+        assert_eq!(brush::kept_brushes(&drafts, &[], &reader.brush_art, budget), [true, false]);
+        assert_eq!(brush::kept_brushes(&drafts, &taken, &reader.brush_art, budget), [false, true]);
+        let (kept, left_out) = brush::finish_brushes_within(drafts, &taken, &reader.brush_art, None, budget);
+        assert_eq!((kept.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), left_out), (vec!["B"], 1));
     }
 
     /// A Pattern brush holds a copy of its art for each tile, the corner tile's twice, and all of them
@@ -1393,18 +1450,18 @@ mod tests {
             ([true; 5], 5),
         ] {
             let drafts = [draft("Rail", slots)];
-            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes), [true], "{slots:?}");
-            assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, copies * nodes - 1), [false], "{slots:?}");
+            assert_eq!(brush::kept_brushes(&drafts, &[], &reader.brush_art, copies * nodes), [true], "{slots:?}");
+            assert_eq!(brush::kept_brushes(&drafts, &[], &reader.brush_art, copies * nodes - 1), [false], "{slots:?}");
         }
         let drafts = [draft("Rail", [true; 5]), draft("Plain", [true, false, false, false, false])];
-        assert_eq!(brush::kept_brushes(&drafts, &reader.brush_art, 4 * nodes), [false, true]);
+        assert_eq!(brush::kept_brushes(&drafts, &[], &reader.brush_art, 4 * nodes), [false, true]);
         // An Art brush after a Pattern brush takes its name and its share of the budget first.
         let ribbon = |name: &str| brush::BrushDraft {
             name: name.to_string(),
             kind: brush::DraftKind::Art { brush: vectorcraft_brush::ArtBrush::default(), art: "A".to_string(), settings: None },
         };
-        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &reader.brush_art, 5 * nodes), [false, true]);
-        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &reader.brush_art, 6 * nodes), [false, true]);
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Ribbon")], &[], &reader.brush_art, 5 * nodes), [false, true]);
+        assert_eq!(brush::kept_brushes(&[draft("Rail", [true; 5]), ribbon("Rail")], &[], &reader.brush_art, 6 * nodes), [false, true]);
     }
 
     #[test]

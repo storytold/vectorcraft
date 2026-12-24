@@ -759,12 +759,14 @@ impl Reader<'_> {
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes or a centered width
-/// array against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
+/// variable library): it checks no envelope, no stroke with aligned dashes or a centered width array,
+/// no path drawn with its brush and no colors against a drawn look, so it spends none of the import's
+/// checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::super::brush::ChecksLeft`],
+/// [`super::super::brush::MAX_LOOK_COMPARISONS`]), which are the layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
-    (r.envelope_checks, r.dash_checks) = (0, 0);
+    (r.envelope_checks, r.dash_checks, r.look_comparisons) = (0, 0, 0);
+    r.brush_checks = super::super::brush::ChecksLeft::NONE;
     r
 }
 
@@ -1450,8 +1452,8 @@ impl<'a> Reader<'a> {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
-        let settings_unread = brush::settings_unread(&drafts, &self.brush_art);
-        let (lib, left_out) = brush::finish_brushes(drafts, &self.brush_art, self.brush_order.as_deref());
+        let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
+        let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         for (name, art) in &self.brush_art {
             if used.contains(&art.id) {

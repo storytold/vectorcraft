@@ -1444,6 +1444,24 @@ fn alike_within(
     true
 }
 
+/// Would [`warped_alike`] hold for `drawn`, of solid paints, against a look that draws the same, on
+/// `layer`, a layer id no other node has? It has no paint, or it inks a pixel, drawn as the comparison
+/// draws it, twice as strongly as the comparison needs, as a look's numbers are rounded.
+pub(super) fn compares(drawn: &Node, layer: NodeId) -> bool {
+    if !paints(drawn, 0) {
+        return true;
+    }
+    let Some(region) = drawn.visual_bounds().map(|b| b.inflate(2.0, 2.0)) else { return false };
+    if !region.is_finite() || region.width().max(region.height()) > 1e6 {
+        return false;
+    }
+    let images = BTreeMap::new();
+    let doc = alone(drawn, layer, &Shared { patterns: &[], images: &images });
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let pixels = vectorcraft_render::Renderer::new().render_region_with(&doc, region, compare_scale(region), &opts).pixels;
+    pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 16)
+}
+
 /// Does `n`, shown, paint anything: a fill or stroke of its own or of its type with a paint, an
 /// effect, or an object of another kind than a path, type or container (an image, a mesh, a symbol
 /// instance…)? Hidden objects paint nothing. Past `depth` 64 it is taken to paint.

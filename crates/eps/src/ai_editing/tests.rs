@@ -14624,6 +14624,443 @@ fn art_brushes_with_options_are_read_back_with_them() {
     }
 }
 
+/// Art and Scatter brushes in Tints and Shades are written in it, and a path with the Art brush, its art
+/// in black, grays and white, comes back as the path with the brush on its stroke.
+#[test]
+fn brushes_in_tints_and_shades_are_read_back_in_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
+    let colorization = Colorization::TintsAndShades;
+    let block = |(i, v): (usize, f32)| {
+        let r = Rect::new(10.0 * i as f64, 0.0, 10.0 * i as f64 + 10.0, 8.0);
+        let id = vectorcraft_doc::NodeId(i as u64 + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::rgb(v, v, v)), Paint::None, 0.0)))
+    };
+    let grays = Node::group(vectorcraft_doc::NodeId(1), [0.0, 0.25, 0.75, 1.0].into_iter().enumerate().map(block).collect());
+    let lib = [
+        Brush { name: "Shaded".into(), kind: BrushKind::Art(ArtBrush { art: grays, colorization, ..ArtBrush::default() }) },
+        Brush { name: "Spray".into(), kind: BrushKind::Scatter(Scatter { art: brush_art_node(), colorization, ..Scatter::default() }) },
+    ];
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    brushed(&mut doc, "Shaded", (20.0, 50.0), (280.0, 60.0), 1.0);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES || w == writer::STROKES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let got = vectorcraft_brush::library(&back);
+    assert_eq!(got.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Shaded", "Spray"]);
+    let (BrushKind::Art(a), BrushKind::Scatter(s)) = (&got[0].kind, &got[1].kind) else { panic!("{got:?}") };
+    assert_eq!((a.colorization, s.colorization), (colorization, colorization));
+    let n = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "the path, not its look: {n:#?}");
+    assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Shaded"));
+}
+
+/// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
+fn many_shades(name: &str) -> vectorcraft_brush::Brush {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let block = |i: u16| {
+        let v = f32::from(i) / 255.0;
+        let r = Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 8.0);
+        let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::rgb(v, v, v)), Paint::None, 0.0)))
+    };
+    let grays = Node::group(vectorcraft_doc::NodeId(1), (0..256).map(block).collect());
+    let art = ArtBrush { art: grays, colorization: Colorization::TintsAndShades, ..ArtBrush::default() };
+    Brush { name: name.into(), kind: BrushKind::Art(art) }
+}
+
+/// Paths with an Art brush in Tints and Shades past the comparisons one import makes are written as
+/// their brush's art, with a warning, and those before them come back with the brush. One path with
+/// too many for a whole import doesn't keep the brush off the next.
+#[test]
+fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
+    // Which paths of so many lines each come back with the brush, and whether writing them warns.
+    let written = |paths: &[usize]| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("Shaded")]);
+        for (i, lines) in paths.iter().enumerate() {
+            let line = |j: usize| {
+                let y = 20.0 + 20.0 * i as f64 + 2.0 * j as f64;
+                craft_geom::SubPath::polyline(&[(20.0, y).into(), (280.0, y).into()], false)
+            };
+            let red = Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+            let mut path = Node::path(doc.alloc_id(), PathData::new((0..*lines).map(line).collect()), red);
+            path.appearance.stroke_mut().unwrap().brush = Some("Shaded".into());
+            put(&mut doc, path);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let back = read_back(&doc);
+        let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        (live, out.warnings.iter().any(|w| w == writer::STROKES))
+    };
+    assert_eq!(written(&[1]), (vec![true], false));
+    assert_eq!(written(&[5, 1]), (vec![false, true], true));
+    let (live, warned) = written(&[1; 8]);
+    assert!(warned, "some are written as art");
+    assert_eq!((live.first(), live.last()), (Some(&true), Some(&false)), "{live:?}");
+}
+
+/// A save looks at the art of a brush in Tints and Shades as often for many paths past the reader's
+/// comparisons as for few, whether the art's colors were collected before they were spent or were too
+/// much to collect by then. Every path past them is written as its brush's art.
+#[test]
+fn a_save_looks_at_the_art_of_shaded_paths_as_often_for_many_as_for_few() {
+    // The objects a save of `n` paths with each of two brushes visits, and which paths come back
+    // with their brushes.
+    let saved = |n: usize| {
+        let mut doc = Document::new(300.0, 600.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        for (i, brush) in ["First", "Second"].iter().flat_map(|b| std::iter::repeat_n(*b, n)).enumerate() {
+            let y = 20.0 + 20.0 * i as f64;
+            brushed(&mut doc, brush, (20.0, y), (280.0, y), 1.0);
+        }
+        crate::import::PAINTED_VISITS.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let visits = crate::import::PAINTED_VISITS.get();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "both brushes are written: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "some paths are written as art: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        (visits, live)
+    };
+    let ((few, few_live), (many, many_live)) = (saved(6), saved(12));
+    assert!(few > 0);
+    assert_eq!(many, few, "objects visited for twice the paths");
+    // The first brush's paths take the comparisons, and leave too few to collect the second's colors.
+    let first = few_live.iter().take_while(|l| **l).count();
+    assert!((1..6).contains(&first), "{few_live:?}");
+    assert_eq!(few_live, [vec![true; first], vec![false; 12 - first]].concat());
+    assert_eq!(many_live, [vec![true; first], vec![false; 24 - first]].concat());
+}
+
+/// The first layer's objects in `doc` whose stroke has a brush, and how many objects it has.
+fn brushed_strokes(doc: &Document) -> (Vec<StrokeLayer>, usize) {
+    let art = doc.layers[0].children().unwrap();
+    (art.iter().filter_map(|n| n.appearance.stroke()).filter(|s| s.brush.is_some()).cloned().collect(), art.len())
+}
+
+/// Paths whose brushes draw at settings of their own come back with the brush and those settings on
+/// their strokes, a Calligraphic brush's and an Art brush's.
+#[test]
+fn paths_with_their_own_brush_settings_are_read_back_with_them() {
+    use vectorcraft_brush::{Colorization, Variation};
+    let mut doc = Document::new(300.0, 300.0);
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    let modes = [Variation::Fixed, Variation::Fixed, Variation::Tilt];
+    let own = [
+        ("Nib", serde_json::json!({"size": 12.0})),
+        ("Nib", serde_json::json!({"angle": -45.0, "roundness": 75.0, "size": 9.0, "variation": [0.0, 5.0, 1.0], "modes": modes})),
+        ("Ribbon", serde_json::json!({"width": 250.0, "flip_across": true})),
+        ("Ribbon", serde_json::json!({"flip_along": true, "colorization": Colorization::None})),
+        ("Plain ribbon", serde_json::json!({"colorization": Colorization::Tints})),
+    ];
+    for (i, (brush, options)) in own.iter().enumerate() {
+        let y = 30.0 + 50.0 * i as f64;
+        let mut line = Node::path(
+            doc.alloc_id(),
+            shapes::line((20.0, y).into(), (280.0, y + 10.0).into()),
+            Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0),
+        );
+        let stroke = line.appearance.stroke_mut().unwrap();
+        stroke.brush = Some((*brush).into());
+        stroke.brush_options = options.as_object().unwrap().clone();
+        put(&mut doc, line);
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::STROKES || w == writer::BRUSHES), "{:?}", out.warnings);
+    let (strokes, objects) = brushed_strokes(&read_back(&doc));
+    assert_eq!((strokes.len(), objects), (own.len(), own.len()));
+    for (st, (brush, options)) in strokes.iter().zip(&own) {
+        assert_eq!((st.brush.as_deref(), &serde_json::Value::Object(st.brush_options.clone())), (Some(*brush), options));
+    }
+}
+
+/// A path whose Art brush follows its stroke's width profile comes back with the brush and the
+/// profile, the same both sides or not, and with settings of its own beside it. On a closed path, the
+/// profile comes back from the path's start. A profile the brush doesn't follow is written as the
+/// brush's art, and one as wide as the stroke all along comes back as none.
+#[test]
+fn paths_whose_art_brush_follows_their_profile_are_read_back_with_it() {
+    let profile = |points: &[(f64, f64, f64)]| vectorcraft_doc::WidthProfile { points: points.to_vec() };
+    let both = profile(&[(0.0, 2.0, 2.0), (0.5, 0.5, 0.5), (1.0, 1.5, 1.5)]);
+    let sides = profile(&[(0.0, 2.0, 0.25), (0.4, 1.0, 1.0), (1.0, 0.5, 2.0)]);
+    let saved = |shape: PathData, profile: &vectorcraft_doc::WidthProfile, change: &dyn Fn(&mut StrokeLayer)| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library());
+        let mut n = Node::path(doc.alloc_id(), shape, Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0));
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.brush, stroke.profile, stroke.brush_uses_width_profile) = (Some("Ribbon".into()), Some(profile.clone()), true);
+        change(stroke);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let (strokes, objects) = brushed_strokes(&read_back(&doc));
+        assert_eq!(objects, 1);
+        (strokes.first().cloned(), out.warnings.iter().any(|w| w == writer::STROKES))
+    };
+    let line = || shapes::line((20.0, 50.0).into(), (280.0, 60.0).into());
+    let wide = serde_json::json!({"width": 200.0});
+    for (profile, options) in [(&both, None), (&sides, None), (&both, Some(&wide))] {
+        let options = options.map_or_else(Default::default, |o| o.as_object().unwrap().clone());
+        let (st, warned) = saved(line(), profile, &|s| s.brush_options = options.clone());
+        assert!(!warned);
+        let st = st.unwrap();
+        assert_eq!((st.profile.as_ref(), st.brush_uses_width_profile, &st.brush_options), (Some(profile), true, &options));
+    }
+    let ellipse = || shapes::ellipse(Rect::new(40.0, 40.0, 240.0, 160.0));
+    let (st, warned) = saved(ellipse(), &both, &|s| s.profile_start = 0.25);
+    assert!(!warned);
+    let st = st.unwrap();
+    assert_eq!((st.profile_start_norm(), st.brush_uses_width_profile, st.profile), (0.0, true, Some(both.shifted_by(0.25))));
+    let (st, warned) = saved(line(), &both, &|s| s.brush_uses_width_profile = false);
+    assert!(st.is_none() && warned);
+    // As wide as the stroke all along, wherever it starts: the brush draws the same without it.
+    let even = profile(&[(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+    for (shape, start) in [(line(), 0.0), (ellipse(), 0.25)] {
+        let (st, warned) = saved(shape, &even, &|s| s.profile_start = start);
+        assert!(!warned, "{start}");
+        let st = st.unwrap();
+        assert_eq!((st.brush.as_deref(), st.profile, st.brush_uses_width_profile), (Some("Ribbon"), None, false), "{start}");
+    }
+}
+
+/// `change` made to a red line in the brush `brush` with settings of its own `options`, in a document
+/// whose artboard is `board`: the line as it comes back, and whether the save says that a stroke was
+/// written as its art.
+fn own_settings_line(
+    board: Rect,
+    brush: &vectorcraft_brush::Brush,
+    options: &serde_json::Value,
+    change: &dyn Fn(&mut Document, &mut Node),
+) -> (Arc<Node>, bool) {
+    let mut doc = Document::new(board.width(), board.height());
+    vectorcraft_brush::store(&mut doc, std::slice::from_ref(brush));
+    let ap = Appearance::basic(Paint::None, solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    let mut line = Node::path(doc.alloc_id(), shapes::line((20.0, 50.0).into(), (board.width() - 20.0, 60.0).into()), ap);
+    let stroke = line.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.brush_options) = (Some(brush.name.clone()), options.as_object().unwrap().clone());
+    change(&mut doc, &mut line);
+    put(&mut doc, line);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    let back = read_back(&doc);
+    let art = back.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1);
+    (art[0].clone(), out.warnings.iter().any(|w| w == writer::STROKES))
+}
+
+/// A path with brush settings of its own and an opacity mask comes back with both.
+#[test]
+fn a_path_with_its_own_brush_settings_and_a_mask_comes_back_with_both() {
+    let own = serde_json::json!({"size": 12.0});
+    let (n, warned) = own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), &brush_library()[0], &own, &|doc, line| {
+        let white = Appearance::basic(solid(Color::WHITE), Paint::None, 0.0);
+        let half = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 200.0)), white);
+        line.extras_mut().mask = Some(Box::new(OpacityMask::new(half, true)));
+    });
+    assert!(!warned);
+    assert!(matches!(n.kind, NodeKind::Path { .. }) && n.extras().mask.is_some(), "{n:#?}");
+    assert_eq!(n.appearance.stroke().map(|s| serde_json::Value::Object(s.brush_options.clone())), Some(own));
+}
+
+/// A path whose own settings the reader's check couldn't confirm is written as its brush's art, with a
+/// warning: random settings, whose values follow from where the path is, and a stroke too thin for its
+/// length to show in the check.
+#[test]
+fn paths_with_settings_a_check_cant_confirm_are_written_as_art() {
+    use vectorcraft_brush::{BrushKind, Variation};
+    let nib = brush_library().remove(0);
+    let own = serde_json::json!({"size": 12.0});
+    let board = Rect::new(0.0, 0.0, 300.0, 200.0);
+    let mut random = nib.clone();
+    let BrushKind::Calligraphic(c) = &mut random.kind else { panic!("calligraphic") };
+    c.modes = Some([Variation::Random, Variation::Fixed, Variation::Fixed]);
+    let written = |board, brush: &vectorcraft_brush::Brush, options: &serde_json::Value| {
+        let (n, warned) = own_settings_line(board, brush, options, &|_, _| {});
+        (matches!(n.kind, NodeKind::Path { .. }), warned)
+    };
+    assert_eq!(written(board, &nib, &own), (true, false));
+    assert_eq!(written(board, &random, &own), (false, true));
+    // At the brush's own settings there is no check.
+    assert_eq!(written(board, &random, &serde_json::json!({})), (true, false));
+    let long = Rect::new(0.0, 0.0, 14_000.0, 200.0);
+    assert_eq!(written(long, &nib, &serde_json::json!({"size": 1.0, "variation": [0.0, 0.0, 0.0]})), (false, true));
+    assert_eq!(written(long, &nib, &serde_json::json!({"size": 40.0})), (true, false));
+    // Four lines apart, each of them too thin, and the same with a hidden block behind them.
+    let line = |i: u32| {
+        let y = 20.0 * f64::from(i);
+        let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
+        let r = shapes::rectangle(Rect::new(0.0, y, 40.0, y + 0.2));
+        Arc::new(Node::path(id, r, Appearance::basic(solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let mut block = Node::clone(&line(9));
+    block.kind = Node::path(block.id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 60.0)), Appearance::default()).kind;
+    block.visible = false;
+    let lines: Vec<_> = (0..4).map(line).collect();
+    let behind = [vec![Arc::new(block)], lines.clone()].concat();
+    let own = serde_json::json!({"width": 200.0});
+    let thin = |art: Vec<Arc<Node>>| {
+        let art = vectorcraft_brush::ArtBrush { art: Node::group(vectorcraft_doc::NodeId(1), art), ..Default::default() };
+        vectorcraft_brush::Brush { name: "Lines".into(), kind: BrushKind::Art(art) }
+    };
+    let lines = thin(lines);
+    assert_eq!(written(Rect::new(0.0, 0.0, 300.0, 200.0), &lines, &own), (true, false));
+    assert_eq!(written(Rect::new(0.0, 0.0, 5000.0, 200.0), &lines, &own), (false, true));
+    assert_eq!(written(Rect::new(0.0, 0.0, 5000.0, 200.0), &thin(behind), &own), (false, true));
+}
+
+/// A path with settings of its own is written with its brush when the brush's art is a compound path,
+/// whose fill is on the compound path and not on its members.
+#[test]
+fn a_path_with_its_own_settings_of_a_brush_with_compound_art_comes_back_with_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let part = |id: u64, r: Rect| Arc::new(Node::path(vectorcraft_doc::NodeId(id), shapes::rectangle(r), Appearance::default()));
+    let children = vec![part(2, Rect::new(0.0, 0.0, 40.0, 12.0)), part(3, Rect::new(10.0, 4.0, 30.0, 8.0))];
+    let mut frame = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+    frame.appearance = Appearance::basic(solid(Color::BLACK), Paint::None, 0.0).into();
+    let art = ArtBrush { art: frame, colorization: Colorization::None, ..ArtBrush::default() };
+    let frame = Brush { name: "Frame".into(), kind: BrushKind::Art(art) };
+    let own = serde_json::json!({"width": 200.0});
+    let (n, warned) = own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), &frame, &own, &|_, _| {});
+    assert!(!warned && matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let stroke = n.appearance.stroke().unwrap();
+    assert_eq!(stroke.brush.as_deref(), Some("Frame"));
+    assert_eq!(serde_json::Value::Object(stroke.brush_options.clone()), own);
+}
+
+/// A path with settings of its own for a brush whose art has a hidden object comes back with them, the
+/// path hidden or shown: everything in a hidden path's drawn look counts as shown.
+#[test]
+fn a_hidden_path_with_its_own_settings_of_a_brush_with_a_hidden_object_comes_back_with_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let part = |id: u64, r: Rect, visible: bool| {
+        let black = Appearance::basic(solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(vectorcraft_doc::NodeId(id), shapes::rectangle(r), black);
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let block = part(2, Rect::new(0.0, 0.0, 40.0, 20.0), false);
+    let bars = [part(3, Rect::new(0.0, 0.0, 40.0, 4.0), true), part(4, Rect::new(0.0, 16.0, 40.0, 20.0), true)];
+    let group = Node::group(vectorcraft_doc::NodeId(1), [vec![block], bars.to_vec()].concat());
+    let art = ArtBrush { art: group, colorization: Colorization::None, ..ArtBrush::default() };
+    let rails = Brush { name: "Rails".into(), kind: BrushKind::Art(art) };
+    let own = serde_json::json!({"width": 200.0});
+    for visible in [true, false] {
+        let (n, warned) = own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), &rails, &own, &|_, line| line.visible = visible);
+        assert!(!warned && matches!(n.kind, NodeKind::Path { .. }), "{visible}: {n:#?}");
+        assert_eq!(n.visible, visible);
+        let stroke = n.appearance.stroke().unwrap();
+        assert_eq!(stroke.brush.as_deref(), Some("Rails"), "{visible}");
+        assert_eq!(serde_json::Value::Object(stroke.brush_options.clone()), own, "{visible}");
+    }
+}
+
+/// A save writes no more paths with brush settings of their own than an import checks against their
+/// looks ([`crate::import::MAX_BRUSH_CHECKS`]): the next is written as its brush's art, with a warning.
+/// Settings that say what the brush's own do take no check.
+#[test]
+fn paths_with_their_own_brush_settings_past_the_readers_checks_are_written_as_art() {
+    let most = crate::import::MAX_BRUSH_CHECKS;
+    let written = |n: usize, size: f64| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library());
+        for i in 0..n {
+            brushed(&mut doc, "Nib", (20.0, 20.0 + 0.5 * i as f64), (280.0, 25.0 + 0.5 * i as f64), 1.0);
+        }
+        let own = serde_json::json!({"size": size});
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        for n in layer.children_mut().unwrap() {
+            Arc::make_mut(n).appearance.stroke_mut().unwrap().brush_options = own.as_object().unwrap().clone();
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let (strokes, objects) = brushed_strokes(&read_back(&doc));
+        assert_eq!(objects, n);
+        (strokes.len(), out.warnings.iter().any(|w| w == writer::STROKES))
+    };
+    assert_eq!(written(most, 12.0), (most, false));
+    assert_eq!(written(most + 1, 12.0), (most, true));
+    // The brush's own size.
+    assert_eq!(written(most + 1, 6.0), (most + 1, false));
+}
+
+/// Paths with settings of their own for a brush of much art past the work an import may do drawing
+/// them ([`crate::import::BrushesRead::style_reads`]) are written as the brush's art: as many come
+/// back with the brush for more paths, and every path written with it comes back with it.
+#[test]
+fn paths_with_their_own_settings_of_a_large_brush_past_the_readers_work_are_written_as_art() {
+    use vectorcraft_brush::{BrushKind, Colorization};
+    let mut brush = many_shades("Blocks");
+    let BrushKind::Art(a) = &mut brush.kind else { panic!("art") };
+    a.colorization = Colorization::None;
+    let saved = |n: usize| {
+        let mut doc = Document::new(300.0, 600.0);
+        vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+        for i in 0..n {
+            let y = 20.0 + 2.0 * i as f64;
+            brushed(&mut doc, "Blocks", (20.0, y), (280.0, y), 1.0);
+        }
+        let own = serde_json::json!({"width": 200.0});
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        for n in layer.children_mut().unwrap() {
+            Arc::make_mut(n).appearance.stroke_mut().unwrap().brush_options = own.as_object().unwrap().clone();
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "the brush is written: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "some paths are written as art: {:?}", out.warnings);
+        let written = out.program.windows(b"(Art Brush) /Title".len()).any(|w| w == b"(Art Brush) /Title");
+        assert!(written, "some are written with the brush");
+        let back = read_back(&doc);
+        let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        assert_eq!(live.len(), n);
+        live
+    };
+    let (few, many) = (saved(235), saved(250));
+    let first = few.iter().take_while(|l| **l).count();
+    assert!((1..235).contains(&first), "{few:?}");
+    assert_eq!(few, [vec![true; first], vec![false; 235 - first]].concat());
+    assert_eq!(many, [vec![true; first], vec![false; 250 - first]].concat());
+}
+
+/// A path whose brush's art the reader wouldn't bend along it to check it, as that takes too many
+/// points for so long a path, is written as the brush's art, with a warning.
+#[test]
+fn a_long_path_with_its_own_settings_the_reader_wouldnt_draw_is_written_as_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let stripe = |i: u32| {
+        let r = Rect::new(0.0, 10.0 * f64::from(i), 40.0, 10.0 * f64::from(i) + 10.0);
+        let id = vectorcraft_doc::NodeId(u64::from(i) + 2);
+        Arc::new(Node::path(id, shapes::rectangle(r), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let art = Node::group(vectorcraft_doc::NodeId(1), (0..20).map(stripe).collect());
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..ArtBrush::default() });
+    let stripes = Brush { name: "Stripes".into(), kind };
+    let written = |length: f64| {
+        let board = Rect::new(0.0, 0.0, length, 1000.0);
+        let (n, warned) = own_settings_line(board, &stripes, &serde_json::json!({"width": 200.0}), &|_, _| {});
+        (matches!(n.kind, NodeKind::Path { .. }), warned)
+    };
+    assert_eq!(written(2000.0), (true, false));
+    assert_eq!(written(6500.0), (false, true));
+}
+
+/// The colors of a brush's art in Tints and Shades are collected only for a path that has the brush: a
+/// save looks at no art of the brushes in the panel that no path has.
+#[test]
+fn a_save_doesnt_look_at_the_art_of_shaded_brushes_no_path_has() {
+    let visits = |used: bool| {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        if used {
+            brushed(&mut doc, "First", (20.0, 20.0), (280.0, 20.0), 1.0);
+        }
+        crate::import::PAINTED_VISITS.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let visits = crate::import::PAINTED_VISITS.get();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES || w == writer::STROKES), "{:?}", out.warnings);
+        visits
+    };
+    assert_eq!(visits(false), 0);
+    assert!(visits(true) > 0);
+}
+
 /// A compound path with the Calligraphic brush comes back as that compound path with the brush on its
 /// stroke; a filled ellipse with it comes back with its fill and the brush.
 #[test]
@@ -15136,7 +15573,7 @@ fn brushes_write_the_same_bytes_again() {
 /// that leaves it out: an Art brush whose art is a group with a fill of its own, a Scatter brush whose
 /// art is a path without points, an Art brush whose art is a group without members, Pattern and Bristle
 /// brushes, Art brushes overlapping, with a width that varies, in another direction or with guides
-/// that leave no art between them, Art and Scatter brushes in Tints and Shades or Hue Shift, a
+/// that leave no art between them, Art and Scatter brushes in Hue Shift, a
 /// brush whose name holds a slash and a second brush of a name. A brush left out doesn't take its
 /// name from a later one.
 #[test]
@@ -15164,12 +15601,7 @@ fn brushes_the_reader_cant_read_are_left_out() {
         ("width varies", art_with(&|a| a.width_mode = Some(Variation::Pressure))),
         ("direction", art_with(&|a| a.direction = Direction::RightToLeft)),
         ("guides with no art between them", art_with(&|a| a.scale = ArtScale::BetweenGuides { start: 0.5, end: 0.5 })),
-        ("art tints and shades", art_with(&|a| a.colorization = Colorization::TintsAndShades)),
         ("art hue shift", art_with(&|a| a.colorization = hue)),
-        (
-            "scatter tints and shades",
-            BrushKind::Scatter(vectorcraft_brush::Scatter { colorization: Colorization::TintsAndShades, ..scatter.clone() }),
-        ),
         ("scatter hue shift", BrushKind::Scatter(vectorcraft_brush::Scatter { colorization: hue, ..scatter.clone() })),
     ];
     let left_out = |extra: Vec<Brush>, why: &str| {
