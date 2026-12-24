@@ -17,6 +17,8 @@ pub(super) struct InMask {
     pub(super) shown: bool,
     /// How deep it is in the document, where art that several objects share is the deepest.
     pub(super) depth: usize,
+    /// Whether it is the clipping path of the group around it.
+    pub(super) clips: bool,
 }
 
 /// The objects of `wanted` in the art of the opacity masks on `layers` and on the art kept `aside` (each
@@ -51,7 +53,7 @@ impl Find<'_> {
     /// not (`in_mask`).
     fn node(&mut self, n: &Node, shown: bool, depth: usize, in_mask: bool) {
         if in_mask && self.wanted.contains(&n.id) {
-            let found = self.found.entry(n.id).or_insert_with(|| InMask { node: n.clone(), shown, depth });
+            let found = self.found.entry(n.id).or_insert_with(|| InMask { node: n.clone(), shown, depth, clips: false });
             (found.shown, found.depth) = (found.shown || shown, found.depth.max(depth));
         }
         if let Some(mask) = n.extras().mask.as_deref() {
@@ -59,6 +61,10 @@ impl Find<'_> {
         }
         for c in n.children().into_iter().flatten() {
             self.node(c, shown && c.visible, depth + 1, in_mask);
+        }
+        let clip = n.children().and_then(|c| c.first()).filter(|_| in_mask && n.clips());
+        if let Some(found) = clip.and_then(|c| self.found.get_mut(&c.id)) {
+            found.clips = true;
         }
     }
 

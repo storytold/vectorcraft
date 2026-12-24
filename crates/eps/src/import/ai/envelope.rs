@@ -54,9 +54,9 @@ pub(crate) const TYPE_DRAWN: &str = "type in an envelope comes in as the envelop
 /// The note for warped type that keeps its drawn art, before how many.
 pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
 
-/// The note, with how many, for warped type in opacity masks whose saved look would nest past the
-/// depth limit.
-pub(crate) const WARPED_TYPE_DEEP: &str = "warped text objects nested too deep for the art saved with them stay type, which can draw differently";
+/// The note, before how many, for warped type whose saved look can't take its place: in an opacity mask
+/// where the look would nest past the depth limit, or as a clipping path whose look draws its frame.
+pub(crate) const WARPED_TYPE_KEPT: &str = "warped text objects that stay type because the art saved with them can't take their place";
 
 /// The note for an envelope that keeps its drawn art: [`TYPE_DRAWN`] for an envelope of type
 /// (`typed`), else [`DRAWN`].
@@ -1233,8 +1233,9 @@ impl WarpedType {
     /// the same way, in the order they were read among the others and within the same budget: those in
     /// the masks of `doc`'s layers, and those in the masks of the art kept `aside`, which can take its
     /// place in `doc` again (each with how deep it would be). There a look that would nest past the
-    /// depth limit, which would take the whole mask out, doesn't take the type's place. Returns how
-    /// many were replaced, and how many stay type for the depth limit.
+    /// depth limit, which would take the whole mask out, doesn't take the type's place, and nowhere
+    /// does a look with the frame of type that clips its group, which would clip by the frame. Returns
+    /// how many were replaced, and how many stay type for one of those reasons.
     pub(crate) fn settle_with(
         self,
         doc: &mut Document,
@@ -1255,16 +1256,20 @@ impl WarpedType {
         let elsewhere: HashSet<NodeId> = looks.iter().map(|([_, id], _)| *id).filter(|id| !on_layers.contains_key(id)).collect();
         let mut masked = if elsewhere.is_empty() { HashMap::new() } else { objects_in_masks(&doc.layers, aside, &elsewhere) };
         let mut looks_in_masks = HashMap::new();
-        let (mut replaced, mut too_deep) = (0, 0);
+        let (mut replaced, mut kept) = (0, 0);
         for ([text, id], WarpedLook { mut look, left_out, .. }) in looks {
             let in_mask = elsewhere.contains(&id);
             let found = if in_mask {
                 masked.remove(&id)
             } else {
-                doc.node(id).map(|n| InMask { node: n.clone(), shown: shown_ids.contains(&id), depth: 0 })
+                let clips = matches!(doc.position(id), Some((Some(p), 0, _)) if doc.node(p).is_some_and(Node::clips));
+                doc.node(id).map(|n| InMask { node: n.clone(), shown: shown_ids.contains(&id), depth: 0, clips })
             };
-            let Some(InMask { node: whole, shown: shows, depth }) = found else { continue };
-            let Some(name) = text_in(&whole, text).filter(|n| warps(&n.appearance)).map(|n| n.name.clone()) else { continue };
+            let Some(InMask { node: whole, shown: shows, depth, clips }) = found else { continue };
+            let Some(text) = text_in(&whole, text).filter(|n| warps(&n.appearance)) else { continue };
+            // A look that draws the type's frame too would clip by the frame, not by the letters.
+            let frame_clips = clips && text.type_path_shape().is_some();
+            let name = text.name.clone();
             if let Some(mask) = &whole.extras().mask {
                 look.extras_mut().mask = Some(mask.clone());
             }
@@ -1287,9 +1292,13 @@ impl WarpedType {
             if alike {
                 continue;
             }
-            if in_mask && !fits(&look, depth) {
-                too_deep += 1;
+            if frame_clips || in_mask && !fits(&look, depth) {
+                kept += 1;
                 continue;
+            }
+            // As the clipping path of its group, the look paints its fills and strokes as the type did.
+            if clips {
+                look.extras_mut().clip_pieces = true;
             }
             (look.id, look.name, look.visible, look.locked) = (id, name, whole.visible, whole.locked);
             if let Some(wrap) = whole.extras().wrap {
@@ -1307,7 +1316,7 @@ impl WarpedType {
             }
         }
         replace_in_masks(&mut doc.layers, aside, looks_in_masks);
-        (replaced, too_deep)
+        (replaced, kept)
     }
 }
 

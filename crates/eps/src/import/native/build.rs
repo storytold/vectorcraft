@@ -1152,14 +1152,15 @@ type SlotMaps<'a> =
 /// (`bound_text`, by slot), and in the frames of threaded type (`threaded`). Elsewhere the look takes
 /// its place, and one note says how many did. The comparisons with the page leave out the boxes in
 /// `restyled`. Type in the masks of `drawn`, the drawn art kept aside for live envelopes, is settled
-/// too. No variable binds type in a mask ([`bind_variables`]), so none keeps it type; there the depth
-/// limit can keep it type, with a note. Fails as [`resolve_text_wrap`] does when the looks give the
-/// wrap shapes too many anchors. Before that, the envelopes of type open live where they draw as their
-/// drawn art, with the type of their text slots (made type, one text object for the slot, not threaded,
-/// bound to no visibility variable, `bound_visible`, and no wrap object); the others keep their drawn
-/// art, with a note. A text variable doesn't keep the drawn art: it binds the type in the live
-/// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
-/// among them (in the order they were read) and id, with what takes its place again (its hidden
+/// too. No variable binds type in a mask ([`bind_variables`]), so none keeps it type. Type whose look
+/// can't take its place stays type, with a note ([`ai::WARPED_TYPE_KEPT`]). Fails as
+/// [`resolve_text_wrap`] does when the looks give the wrap shapes too many anchors. Before that,
+/// the envelopes of type open live where they draw as their drawn art, with the type of their text
+/// slots (made type, one text object for the slot, not threaded, bound to no visibility variable,
+/// `bound_visible`, and no wrap object); the others keep their drawn art, with a note. A text variable
+/// doesn't keep the drawn art: it binds the type in the live envelope ([`bind_variables`]).
+/// Returns what the envelopes of type did: each live one's place among them (in the order they were
+/// read) and id, with what takes its place again (its hidden
 /// type, then its drawn art), and each hidden text object a live one's type took the place of, with
 /// the id of that type. Type with dashes aligned to corners opens with its style live in place of its
 /// drawn look where it draws as that look; `grouped` has the group of each such look and its type, by
@@ -1223,9 +1224,9 @@ fn settle_warped_type(
     let depth = |id: &NodeId| depths.get(id).copied().unwrap_or(2);
     let of_type = typed.put_back.iter_mut().flat_map(|(_, id, nodes)| nodes.iter_mut().map(move |n| (*id, n)));
     let mut aside: Vec<(usize, &mut Node)> = drawn.iter_mut().map(|(id, n)| (*id, n)).chain(of_type).map(|(id, n)| (depth(&id), n)).collect();
-    let (replaced, too_deep) = warped.settle_with(doc, &mut aside, made, threaded, restyled);
-    if too_deep > 0 {
-        notes.push(format!("{}: {too_deep}", ai::WARPED_TYPE_DEEP));
+    let (replaced, kept) = warped.settle_with(doc, &mut aside, made, threaded, restyled);
+    if kept > 0 {
+        notes.push(format!("{}: {kept}", ai::WARPED_TYPE_KEPT));
     }
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
@@ -3931,6 +3932,65 @@ mod candidate_tests {
         }
     }
 
+    /// The look of warped type that clips its group, on a layer or in an opacity mask, clips it with its
+    /// fills and strokes painted. Where the type has a painted frame, which the look draws too, the type
+    /// stays, with a note.
+    #[test]
+    fn a_look_that_clips_a_group_paints_as_its_type_did() {
+        for (in_mask, framed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (mut text, look) = warped_text_and_look(&mut doc);
+            let slot = text.id;
+            if framed && let NodeKind::Text(t) = &mut text.kind {
+                t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)) };
+                t.type_path_paint = Some(vectorcraft_doc::Appearance::default_art().into());
+            }
+            let clipped = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Default::default());
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(text), Arc::new(clipped)]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            let object = if in_mask {
+                let mut masked = Node::group(doc.alloc_id(), vec![]);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+                masked
+            } else {
+                group
+            };
+            let object = doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+            let filled = std::collections::HashMap::from([(slot, Filled { text: vec![slot], objects: vec![slot] })]);
+            let (none, grouped) = Default::default();
+            let slots = if in_mask { (&none, &filled, &grouped) } else { (&filled, &none, &grouped) };
+            let mut notes = vec![];
+            let warped = ai::WarpedType::unchecked(vec![(slot, look)]);
+            settle_warped_type(warped, &mut doc, &mut [], slots, [&BTreeSet::new(); 3], &mut vec![], &mut notes).unwrap();
+            let object = doc.node(object).unwrap();
+            let group = if in_mask { &*object.extras().mask.as_ref().unwrap().art } else { object };
+            let clip = &group.children().unwrap()[0];
+            assert_eq!((clip.id, matches!(clip.kind, NodeKind::Text(_))), (slot, framed), "{clip:#?}");
+            assert_eq!(clip.extras().clip_pieces, !framed);
+            assert_eq!(notes, [format!("{}: 1", if framed { ai::WARPED_TYPE_KEPT } else { ai::WARPED_TYPE_DRAWN })]);
+        }
+    }
+
+    /// Warped type in the opacity mask of an object in the drawn art kept aside for a live envelope is
+    /// settled too, since that art can take the envelope's place again.
+    #[test]
+    fn warped_type_in_masks_of_art_kept_aside_is_settled() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (text, look) = warped_text_and_look(&mut doc);
+        let slot = text.id;
+        let mut masked = Node::group(doc.alloc_id(), vec![]);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(text, true)));
+        let mut drawn = [(doc.alloc_id(), Node::group(doc.alloc_id(), vec![Arc::new(masked)]))];
+        let filled = std::collections::HashMap::from([(slot, Filled { text: vec![slot], objects: vec![slot] })]);
+        let slots = (&std::collections::HashMap::new(), &filled, &std::collections::HashMap::new());
+        let warped = ai::WarpedType::unchecked(vec![(slot, look.clone())]);
+        settle_warped_type(warped, &mut doc, &mut drawn, slots, [&BTreeSet::new(); 3], &mut vec![], &mut vec![]).unwrap();
+        let art = &drawn[0].1.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+        assert_eq!((art.id, art.children()), (slot, look.children()), "{art:#?}");
+    }
+
     /// A look that would nest past the depth limit in an opacity mask, which would take the mask out,
     /// leaves the type there, with a note.
     #[test]
@@ -3952,7 +4012,7 @@ mod candidate_tests {
             let slots = (&std::collections::HashMap::new(), &filled, &std::collections::HashMap::new());
             let mut notes = vec![];
             settle_warped_type(warped, &mut doc, &mut [], slots, [&BTreeSet::new(); 3], &mut vec![], &mut notes).unwrap();
-            let note = if fits { ai::WARPED_TYPE_DRAWN } else { ai::WARPED_TYPE_DEEP };
+            let note = if fits { ai::WARPED_TYPE_DRAWN } else { ai::WARPED_TYPE_KEPT };
             assert_eq!(notes, [format!("{note}: 1")]);
             assert!(crate::is_loss(&notes[0]));
             doc.limit_depth_noting(&mut notes);
