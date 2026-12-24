@@ -81,6 +81,7 @@ proptest! {
         let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}</w:body></w:document>", body.concat());
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
         let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
+        let fonts = format!("<w:fonts {w}><w:font w:name=\"Marks\"><w:charset w:val=\"02\"/></w:font></w:fonts>");
         let footnotes = format!("<w:footnotes {w} {DOCX_PICTURE_NS}>{footnotes}</w:footnotes>");
         let endnotes = format!("<w:endnotes {w} {DOCX_PICTURE_NS}>{endnotes}</w:endnotes>");
         let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
@@ -94,6 +95,7 @@ proptest! {
             ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
             ("word/numbering.xml", numbering.as_bytes()),
+            ("word/fontTable.xml", fonts.as_bytes()),
             ("word/footnotes.xml", footnotes.as_bytes()),
             ("word/_rels/footnotes.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
             ("word/endnotes.xml", endnotes.as_bytes()),
@@ -515,6 +517,7 @@ fn arb_docx_para() -> impl Strategy<Value = String> {
         1 => arb_docx_picture(),
         1 => arb_docx_group(),
         2 => arb_docx_note_mark(),
+        2 => arb_docx_symbol(),
     ];
     (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
         let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
@@ -531,6 +534,14 @@ fn arb_docx_note_mark() -> impl Strategy<Value = String> {
         3 => (kind(), arb_docx_note_id(), custom).prop_map(|(kind, id, custom)| format!("<w:{kind}Reference{custom} w:id=\"{id}\"/>")),
         1 => kind().prop_map(|kind| format!("<w:{kind}Ref/>")),
     ]
+}
+
+/// A symbol of a font that is known, in the font table, in neither or without a name, with any code
+/// or one that can't be read.
+fn arb_docx_symbol() -> impl Strategy<Value = String> {
+    let font = prop::sample::select(vec!["Wingdings", "Marks", "Arial", ""]);
+    let code = prop_oneof![6 => any::<u16>().prop_map(|c| format!("{c:04X}")), 2 => (0x20u8..).prop_map(|c| format!("{c:X}")), 1 => "[0-9G+]{0,6}"];
+    (font, code).prop_map(|(font, code)| format!("<w:sym w:font=\"{font}\" w:char=\"{code}\"/>"))
 }
 
 /// The id of a note, in or out of range.

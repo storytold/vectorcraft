@@ -17417,6 +17417,15 @@ styles or theme part its package doesn't have is placed without its lists, its s
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
 
+A symbol character of a Word document (`w:sym`), the mark of a note included, places as its character in the font it
+names, without all caps and small caps. In Symbol, Wingdings, Webdings and any font the file's font table marks as a
+symbol font, the codes 0x20 to 0xFF place as U+F020 to U+F0FF. The type keeps that font and character when the font
+isn't installed or doesn't have the character (`text.missingFonts` lists fonts that aren't available). The number of a
+list paragraph whose line starts with a character at U+F000 to U+F0FF, or with any text in Symbol, Wingdings or
+Webdings, is text. A symbol without a font, or whose code isn't one to four hexadecimal digits or is a control character
+or half of a surrogate pair, is left out, and `warnings` says so; it also says when the font table was needed and can't
+be read. These rules are VectorCraft's own.
+
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
@@ -17428,8 +17437,7 @@ The footnotes, then the endnotes, of a Word document are placed after its text a
 the order in which the text refers to them. Each note starts a new paragraph, and the text of the text boxes anchored in
 it comes right after it. The automatic marks are text, at the reference and in the note: 1, 2, 3 for footnotes and i, ii,
 iii for endnotes, counted through the document. A reference with a custom mark (`w:customMarkFollows`) keeps that mark
-and is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
-document. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
+and is not counted. The place of the notes is VectorCraft's own rule, and so is that the number formats and restarts the
 document sets for its notes are not read. A note is placed once, and another reference to it repeats its number. A note
 that is only referred to in hidden or deleted text or in a field's instructions is left out and not counted. `warnings`
 says that notes were placed after the text. It also says when a reference to a note the document doesn't hold, or one in

@@ -60,6 +60,7 @@ mod document_close;
 mod document_move;
 mod docx_notes;
 mod docx_pictures;
+mod docx_symbols;
 mod double_click_adds_anchor;
 mod drag_tool_switch;
 mod draw2;
