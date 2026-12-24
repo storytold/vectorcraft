@@ -25,6 +25,7 @@ mod composite;
 mod css_face;
 mod db;
 mod dirs;
+mod document;
 mod face;
 mod glyph_pen;
 mod gsub;
@@ -60,6 +61,7 @@ pub use dirs::{
 };
 #[cfg(test)]
 pub(crate) use dirs::{sfnt_of, uses_font_service};
+pub use document::{DocumentFont, DocumentFontFile};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub(crate) use face::inter_regular;
@@ -92,7 +94,7 @@ pub use unavailable::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE,
     UnavailableFonts, for_each_text,
 };
-pub use wanted::{WantedFont, WantedFonts};
+pub use wanted::{LookedAt, WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
 #[derive(Default)]
@@ -119,6 +121,8 @@ pub struct FontDb {
     /// never depends on what ran before them. The first lookup registers the bundled faces,
     /// read from the binary in place.
     catalog: Arc<Catalog>,
+    /// The faces open documents use from font files where they are ([`FontDb::use_document_fonts`]).
+    documents: RwLock<Vec<document::DocumentFace>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
