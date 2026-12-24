@@ -3085,8 +3085,9 @@ fn a_stretched_character_stroke_is_written_as_its_outline() {
 }
 
 /// A character stroke whose outline fails under a transform that widens the type four times stays a
-/// stroke, its weight scaled by the transform's mean, with a warning; one that is outlined does not
-/// give that warning.
+/// stroke, its weight scaled by the transform's mean, with a warning. Its alignment would need an
+/// outline, so the file has it as a line centered on the path over the fill. A stroke that is
+/// outlined does not give that warning.
 #[test]
 fn a_character_stroke_too_complex_to_outline_stays_a_stroke() {
     let doc = Document::new(100.0, 100.0);
@@ -3101,31 +3102,75 @@ fn a_character_stroke_too_complex_to_outline_stays_a_stroke() {
         let path = PathData::single(craft_geom::SubPath::polyline(&triangle.repeat(times), true));
         let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
         let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
-        let paths = w.run_paths(path, &st, bounds, Affine::scale_non_uniform(4.0, 1.0));
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let paths = w.run_paths(path.clone(), &st, bounds, xf);
         assert_eq!(paths.len(), if outlined { 2 } else { 1 });
+        let stroke = paths[0].appearance.stroke().map(|s| (s.width, s.align));
+        assert_eq!(stroke, (!outlined).then_some((2.0 * st.stroke_width, vectorcraft_doc::StrokeAlign::Center)));
+
+        w.run_art(path, &st, bounds, xf);
         assert_eq!(w.warnings, [if outlined { STROKES } else { TYPE_STROKES }]);
-        let stroke = paths[0].appearance.stroke().map(|s| s.width);
-        assert_eq!(stroke, (!outlined).then_some(2.0 * st.stroke_width));
+        let painted = |op: &str| w.body.lines().filter(|l| *l == op).count();
+        assert_eq!(painted("b"), usize::from(!outlined), "one path, filled and stroked:\n{}", w.body);
+        assert_eq!(painted("f") > 0, outlined, "filled paths");
     }
 }
 
 /// A character stroke whose dashes are too thin to outline in the type's space stays a stroke, with
-/// its dashes scaled by the transform's mean, instead of being left out.
+/// its dashes scaled by the transform's mean, instead of being left out. A gradient on it, which a
+/// line can't have, is written as the average of its colors, with the warning about transparency
+/// for a stop that isn't opaque, and a dash pattern longer than the format holds as a solid line.
 #[test]
 fn a_character_stroke_too_thin_to_outline_stays_a_stroke() {
     let doc = Document::new(100.0, 100.0);
-    let mut st = style(20.0, Paint::None);
-    st.stroke = red();
-    st.stroke_width = 0.001;
-    st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![1.0, 1.0], ..Default::default() });
-    let bounds = Rect::new(0.0, 0.0, 1000.0, 100.0);
-    let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
-    let paths = w.run_paths(shapes::rectangle(bounds), &st, bounds, Affine::scale_non_uniform(4.0, 1.0));
-    assert_eq!(w.warnings, [TYPE_STROKES]);
-    let [path] = paths.as_slice() else { panic!("{} paths", paths.len()) };
-    let stroke = path.appearance.stroke().unwrap();
-    assert_eq!(stroke.width, 2.0 * st.stroke_width);
-    assert_eq!(stroke.dash.as_ref().unwrap().pattern, [2.0, 2.0]);
+    let faded = GradientStop { opacity: 0.5, ..GradientStop::new(1.0, Color::BLACK) };
+    let fade = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), faded]);
+    let fade = Paint::Gradient(Box::new(GradientPaint::new(fade)));
+    let even = vec![1.0, 1.0];
+    let long = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    for (paint, pattern, line, dashes, warnings) in [
+        (red(), even.clone(), red(), Some(vec![2.0, 2.0]), vec![TYPE_STROKES]),
+        (fade, even, Paint::solid(Color::BLACK), Some(vec![2.0, 2.0]), vec![TYPE_STROKES, TRANSPARENCY]),
+        (red(), long, red(), None, vec![TYPE_STROKES]),
+    ] {
+        let mut st = style(20.0, Paint::None);
+        st.stroke = paint;
+        st.stroke_width = 0.001;
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern, ..Default::default() });
+        let bounds = Rect::new(0.0, 0.0, 1000.0, 100.0);
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        let paths = w.run_paths(shapes::rectangle(bounds), &st, bounds, xf);
+        let [path] = paths.as_slice() else { panic!("{} paths", paths.len()) };
+        let stroke = path.appearance.stroke().unwrap();
+        assert_eq!(stroke.paint, line);
+        assert_eq!(stroke.width, 2.0 * st.stroke_width);
+        assert_eq!(stroke.dash.as_ref().map(|d| d.pattern.clone()), dashes);
+
+        w.run_art(shapes::rectangle(bounds), &st, bounds, xf);
+        assert_eq!(w.warnings, warnings);
+        assert_eq!(w.body.lines().filter(|l| *l == "s").count(), 1, "one stroked path:\n{}", w.body);
+    }
+}
+
+/// A character stroke whose dashes all miss the glyph is left out without a warning, as on the
+/// canvas: the 40 points around the square lie in the 42-point gap. The square stretched to a
+/// quarter of its height would be long enough for a dash of the evenly scaled pattern.
+#[test]
+fn a_character_stroke_whose_dashes_miss_the_glyph_is_left_out() {
+    let doc = Document::new(100.0, 100.0);
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let mut st = style(20.0, red());
+    st.stroke = Paint::solid(Color::BLACK);
+    st.stroke_width = 1.0;
+    // With no offset the first dash is on the square, and the stroke is outlined.
+    for (offset, drawn) in [(2.0, false), (0.0, true)] {
+        st.stroke_dash = Some(vectorcraft_doc::Dash { pattern: vec![1.0, 42.0], offset, align_corners: false });
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.run_art(shapes::rectangle(bounds), &st, bounds, Affine::scale_non_uniform(1.0, 0.25));
+        assert_eq!(w.warnings, if drawn { vec![STROKES] } else { vec![] }, "offset {offset}");
+        assert_eq!(w.body.lines().filter(|l| *l == "f").count(), if drawn { 2 } else { 1 }, "the filled paths:\n{}", w.body);
+    }
 }
 
 /// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,
