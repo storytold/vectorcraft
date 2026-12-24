@@ -2,10 +2,12 @@ use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
 use super::{
     Affine, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
+    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine,
+    TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
+use kurbo::{Point, Vec2};
 use vectorcraft_doc::MAX_COORD;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
@@ -74,6 +76,49 @@ impl Painted {
     pub(super) fn meets(&self, r: Rect) -> bool {
         self.0.iter().any(|a| a.x0 < r.x1 && r.x0 < a.x1 && a.y0 < r.y1 && r.y0 < a.y1)
     }
+}
+
+/// A convex polygon in opaque colors, as its corners: nothing below shows through it.
+pub(super) struct Cover(Vec<Point>);
+
+impl Cover {
+    /// How many anchors a path that is looked at has at most: enough for a circle drawn as lines.
+    pub(super) const MAX_ANCHORS: usize = 64;
+
+    /// The convex polygon that `path` is. `None`: it is not one, or has too many anchors to be read.
+    pub(super) fn new(path: &PathData) -> Option<Self> {
+        let [outline] = path.subpaths.as_slice() else { return None };
+        if outline.anchors.is_empty() || outline.anchors.len() > Self::MAX_ANCHORS {
+            return None;
+        }
+        let mut corners: Vec<Point> = outline.anchors.iter().map(|a| a.p).collect();
+        let middle = (corners.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / corners.len() as f64).to_point();
+        // Every convex polygon holds the middle of its corners.
+        if !craft_geom::hit::polygon_covers_rect(&path.to_bezpath(), Rect::from_points(middle, middle), 0.0) {
+            return None;
+        }
+        if sides(&corners).map(|(a, b)| (b - a).cross(middle - a)).sum::<f64>() < 0.0 {
+            corners.reverse();
+        }
+        Some(Self(corners))
+    }
+
+    /// How many corners a test ([`Self::hides`]) reads.
+    pub(super) fn corners(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Does the polygon cover all of `r`, but for a hundredth of a point?
+    pub(super) fn hides(&self, r: Rect) -> bool {
+        let r = r.inflate(-0.01, -0.01);
+        let all = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+        sides(&self.0).all(|(a, b)| all.iter().all(|p| (b - a).cross(*p - a) >= 0.0))
+    }
+}
+
+/// The sides of the polygon of `corners`, each from a corner to the next.
+fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
+    corners.iter().copied().zip(corners.iter().copied().cycle().skip(1))
 }
 
 /// The transparency groups open now, as far as knockout goes.
@@ -540,6 +585,10 @@ pub(super) struct Builder<'p> {
     pub(super) objects_left: usize,
     /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
     pub(super) clip_anchors_left: usize,
+    /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
+    pub(super) cover_corners_left: usize,
+    /// How many more open frames may be looked through ([`Builder::art_below`]).
+    pub(super) below_frames_left: usize,
     pub(super) open_groups: OpenGroups,
     /// The groups with nothing of their own that are among the art of the open knockout groups because
     /// their objects may show through each other, and the optional content group of each object

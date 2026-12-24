@@ -1080,6 +1080,35 @@ fn a_clipped_knockout_group_in_a_knockout_group_replaces_the_art_below_it() {
     }
 }
 
+/// The contents of a knockout group in another one replace the art below it also when they all have the
+/// same opacity, whether the box of the inner form cuts them or not.
+#[test]
+fn a_knockout_group_of_one_opacity_in_a_knockout_group_replaces_the_art_below_it() {
+    let x = first_extra(1);
+    let outer = stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >> /Resources << /XObject << /X1 {} 0 R >> >>",
+            x + 1
+        ),
+        "0 0.5 0 rg 0 0 100 100 re f /X1 Do",
+    );
+    for (width, clips, at_60) in [(100, vec![], [128, 128, 255]), (55, vec![1], [0, 128, 0])] {
+        let inner = stream(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [0 0 {width} 100] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /H << /ca 0.5 >> >> >>"
+            ),
+            "/H gs 1 0 0 rg 10 40 40 20 re f 0 0 1 rg 30 40 40 20 re f",
+        );
+        let d = open(&one_page("/X0 Do", &format!("/XObject << /X0 {x} 0 R >>"), &[&outer, &inner]));
+        assert_eq!((clip_groups(&d), knockout_groups(&d)), (clips, vec![2, 2]), "{width}");
+        let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+        // Red alone, and blue in place of it, on white with no green.
+        for (at, want) in [(5, [0, 128, 0]), (20, [255, 128, 128]), (40, [128, 128, 255]), (60, at_60), (80, [0, 128, 0])] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
 /// A group with an opacity of its own in a knockout group does not knock out as that group does: its
 /// flag is its own (ISO 32000-1, 11.6.6), whether the knockout group's box cuts the art or not.
 #[test]

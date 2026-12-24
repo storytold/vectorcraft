@@ -6,8 +6,8 @@ use super::entry::{
 };
 use super::reshaped;
 use super::state::{
-    Builder, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, Painted, Saved, TextElement, bounds, gray_png, grouped, may_overlap,
-    mean_scale, paints, round3, stroke_layer, touches, type_stroke,
+    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, Painted, Saved, TextElement, bounds, gray_png, grouped,
+    may_overlap, mean_scale, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
@@ -54,6 +54,14 @@ const MAX_MASKS_IN_MASK: usize = 4096;
 /// ([`Builder::clip_elements`]): a clip of a million anchors is copied once, and one of a hundred some
 /// ten thousand times.
 const MAX_CLIP_COPY_ANCHORS: usize = 1 << 20;
+
+/// The most corners of opaque polygons read in one import to tell whether they hide art
+/// ([`Builder::shows_below`]): beyond them they hide none.
+const MAX_COVER_CORNERS: usize = 1 << 24;
+
+/// The most open frames looked through in one import for the art below a group
+/// ([`Builder::art_below`]): without enough left for all that are open, there may be some everywhere.
+const MAX_BELOW_FRAMES: usize = 1 << 20;
 
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
@@ -133,6 +141,8 @@ impl<'p> Builder<'p> {
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
             clip_anchors_left: MAX_CLIP_COPY_ANCHORS,
+            cover_corners_left: MAX_COVER_CORNERS,
+            below_frames_left: MAX_BELOW_FRAMES,
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             image_masks: HashSet::new(),
@@ -729,8 +739,10 @@ impl<'p> Builder<'p> {
     /// The elements of a knockout group whose art is `children`: the contents of a knockout group
     /// among them take its place when their opacities differ ([`Self::push_knockout`]), and so do
     /// those of a clip group ([`Self::clip_elements`]). They replace each other either way, and an
-    /// opacity within an element lessens what it knocks out ([`lift_opacity`]). `depth`: the clip
-    /// groups of the knockout group that `children` are in.
+    /// opacity within an element lessens what it knocks out ([`lift_opacity`]). An opacity that all of
+    /// them have goes to their group instead. `depth`: the clip groups of the knockout group that
+    /// `children` are in. In one, a plain neutral group knocks out as the knockout group does, and its
+    /// contents count as those of a knockout group. In none, the renderer draws them as elements.
     ///
     /// The objects of a group of [`Self::plain_groups`] take its place, so that they replace the art
     /// below them, and each other too.
@@ -747,11 +759,20 @@ impl<'p> Builder<'p> {
                 continue;
             }
             lift_opacity(Arc::make_mut(&mut n));
+            let neutral = depth > 0 && n.passes_knockout_through();
+            let knocks_out = neutral || (n.knockout == Knockout::On && matches!(n.kind, NodeKind::Group { clip: false, .. }));
+            if knocks_out {
+                let group = Arc::make_mut(&mut n);
+                if let Some(art) = group.children_mut() {
+                    if neutral {
+                        *art = self.knockout_elements(std::mem::take(art), depth);
+                    }
+                    let shared = take_shared_opacity(art);
+                    group.opacity *= shared;
+                }
+            }
             let mask = n.extras().mask.as_deref();
-            let art = match &n.kind {
-                NodeKind::Group { children: art, clip: false } if n.knockout == Knockout::On && !n.isolate => art.as_slice(),
-                _ => &[],
-            };
+            let art = n.children().filter(|_| knocks_out && !n.isolate).map_or(&[][..], Vec::as_slice);
             let differ = art.first().is_some_and(|a| art.iter().any(|c| c.opacity != a.opacity));
             let free =
                 |c: &Arc<Node>| (n.blend == BlendMode::Normal || c.blend == BlendMode::Normal) && (mask.is_none() || c.extras().mask.is_none());
@@ -807,12 +828,9 @@ impl<'p> Builder<'p> {
         let anchors = copies.saturating_mul(path.path_data().map_or(0, PathData::anchor_count));
         let objects = copies.saturating_mul(2);
         if !plain || objects > self.objects_left || anchors > self.clip_anchors_left {
-            let shared = art.first().map(|a| a.opacity).filter(|o| *o < 1.0 && art.iter().all(|c| c.opacity == *o));
-            if shared.is_some() {
-                art.iter_mut().for_each(|c| Arc::make_mut(c).opacity = 1.0);
-            }
+            let shared = take_shared_opacity(&mut art);
             children.extend(art);
-            node.opacity *= shared.unwrap_or(1.0);
+            node.opacity *= shared;
             out.push(n);
             return;
         }
@@ -873,48 +891,62 @@ impl<'p> Builder<'p> {
     fn shows_through_itself(&self, art: &[Arc<Node>]) -> bool {
         let (mut below, mut shows) = (Painted::default(), false);
         self.painted_objects(art, None, 0, &mut |n, r| {
-            shows |= below.meets(r) && !hides_all_below(n);
+            shows = shows || (below.meets(r) && !hides_all_below(n));
             below.add(r);
         });
         shows
     }
 
     /// May art as far as `below` show through an object of `group` ([`Self::plain_groups`]), painting
-    /// within `within`? Not where an object on its own hides it, or one of up to 64 opaque polygons
-    /// under the object in the group.
-    fn shows_below(&self, group: &Node, within: Rect, below: &Painted) -> bool {
-        let mut cards: Vec<BezPath> = vec![];
+    /// within `within`? Not where an object on its own hides it, or one of up to 64 small opaque
+    /// polygons ([`Cover`]) under the object in the group. `corners_left`: how many corners of those may
+    /// be read, less what this reads. Once they are spent, the polygons hide nothing.
+    fn shows_below(&self, group: &Node, within: Rect, below: &Painted, corners_left: &mut usize) -> bool {
+        let mut covers: Vec<Cover> = vec![];
         for n in group.children().into_iter().flatten() {
             let mut shows = false;
             self.painted_objects(std::slice::from_ref(n), Some(within), 0, &mut |n, r| {
-                let covered = || cards.iter().any(|c| craft_geom::hit::polygon_covers_rect(c, r, 0.01));
-                shows |= below.meets(r) && !hides_all_below(n) && !covered();
+                let mut hidden = || {
+                    covers.iter().any(|c| {
+                        let left = corners_left.checked_sub(c.corners());
+                        *corners_left = left.unwrap_or(0);
+                        left.is_some() && c.hides(r)
+                    })
+                };
+                shows = shows || (below.meets(r) && !hides_all_below(n) && !hidden());
             });
             if shows {
                 return true;
             }
             if let NodeKind::Path { path, .. } = &n.kind
-                && cards.len() < 64
+                && covers.len() < 64
                 && n.appearance.fill().is_some_and(|f| f.visible)
                 && hides_all_below(n)
             {
-                cards.push(path.to_bezpath());
+                covers.extend(Cover::new(path));
             }
         }
         false
     }
 
     /// Where the art paints that the knockout groups open now hold so far as elements. The art of a
-    /// group among them that does not knock out is what art over it in that group shows.
+    /// group among them that does not knock out is what art over it in that group shows. Everywhere,
+    /// when more frames are open than may still be looked through ([`MAX_BELOW_FRAMES`]).
     fn art_below(&mut self) -> Painted {
         let mut below = Painted::default();
         if !self.open_groups.in_knockout() {
             return below;
         }
+        let everywhere = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
+        let Some(left) = self.below_frames_left.checked_sub(self.stack.len()) else {
+            below.add(everywhere);
+            return below;
+        };
+        self.below_frames_left = left;
         let knocks_out = |f: &Frame| matches!(f.kind, FrameKind::Group { knockout: true, .. });
         let Some(first) = self.stack.iter().position(knocks_out) else {
             // In a glyph's art, whose reading does not have the frames of the knockout group.
-            below.add(Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX));
+            below.add(everywhere);
             return below;
         };
         let mut elements = true;
@@ -935,20 +967,32 @@ impl<'p> Builder<'p> {
         below
     }
 
+    /// Is a group of [`Self::plain_groups`] among `art`, or in the clip groups of it? `depth`: the clip
+    /// groups `art` is in.
+    fn holds_plain_group(&self, art: &[Arc<Node>], depth: usize) -> bool {
+        art.iter().any(|n| match &n.kind {
+            NodeKind::Group { children, clip: true } => depth < vectorcraft_doc::MAX_DEPTH && self.holds_plain_group(children, depth + 1),
+            _ => self.plain_groups.contains_key(&n.id),
+        })
+    }
+
     /// Keeps the groups of [`Self::plain_groups`] among the art `children` of a knockout group that let
     /// no art of it show, nor of the knockout groups round it ([`Self::shows_below`]): each is one
     /// element, whose objects show through each other.
     fn keep_groups(&mut self, children: &[Arc<Node>]) {
-        if self.plain_groups.is_empty() {
+        // The groups can be those of a knockout group round this one.
+        if self.plain_groups.is_empty() || !self.holds_plain_group(children, 0) {
             return;
         }
         let (mut below, mut kept) = (self.art_below(), vec![]);
+        let mut corners_left = self.cover_corners_left;
         self.painted_objects(children, None, 0, &mut |n, r| {
-            if self.plain_groups.contains_key(&n.id) && !(below.meets(r) && self.shows_below(n, r, &below)) {
+            if self.plain_groups.contains_key(&n.id) && !(below.meets(r) && self.shows_below(n, r, &below, &mut corners_left)) {
                 kept.push(n.id);
             }
             below.add(r);
         });
+        self.cover_corners_left = corners_left;
         for id in kept {
             self.plain_groups.remove(&id);
         }
@@ -2564,6 +2608,14 @@ fn lift_opacity(n: &mut Node) {
     n.opacity *= opacity;
 }
 
+/// Takes the opacity below 1 that all the objects of `art` have off them, for the group they are in
+/// ([`lift_opacity`]). 1: they have none.
+fn take_shared_opacity(art: &mut [Arc<Node>]) -> f32 {
+    let Some(shared) = art.first().map(|a| a.opacity).filter(|o| *o < 1.0 && art.iter().all(|c| c.opacity == *o)) else { return 1.0 };
+    art.iter_mut().for_each(|c| Arc::make_mut(c).opacity = 1.0);
+    shared
+}
+
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and
 /// the blend mode that all of `art` has, and the soft mask of an object alone in it. On the objects in
 /// it, an opacity and a mask lessen what the clip group knocks out, and a blend mode does not reach the
@@ -2929,6 +2981,162 @@ mod tests {
         assert_eq!(clip_elements(5, 9, nested), (vec![(1.0, NORMAL, 3)], 3, 6));
         let blended = |b: &mut Builder<'_>| clip_group(b, &[(0.5, BlendMode::Multiply), (0.5, NORMAL), (0.5, NORMAL)]);
         assert_eq!(clip_elements(2, 3, blended), (vec![(0.5, BlendMode::Multiply, 1), (0.5, NORMAL, 2)], 0, 0));
+    }
+
+    /// The opacity that all the contents of a group in a clip share goes to the group, and from it to the
+    /// clip group, when the group knocks out: as a knockout group, isolated or not, or as a neutral one,
+    /// such as the glyphs of a Type 3 font. The contents of a neutral one that differ are elements. A
+    /// group that does not knock out keeps the opacities.
+    #[test]
+    fn the_opacity_shared_in_a_group_in_a_clip_of_a_knockout_group_goes_to_the_clip_group() {
+        const NORMAL: BlendMode = BlendMode::Normal;
+        let of = |knockout: Knockout, isolate: bool, opacities: [f32; 2]| {
+            clip_elements(2, 3, |b| {
+                let art = opacities.map(|o| {
+                    // As the reader gives them: the opacity on the fill.
+                    let mut fill = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                    fill.opacity = o;
+                    let mut ap = Appearance::default();
+                    ap.items.push(AppearanceItem::Fill(fill));
+                    let mut n = Node::path(b.id(), PathData::from_bezpath(&Rect::new(20.0, 0.0, 90.0, 40.0).to_path(0.1)), ap);
+                    if knockout != Knockout::Neutral {
+                        lift_opacity(&mut n);
+                    }
+                    Arc::new(n)
+                });
+                let mut group = Node::group(b.id(), art.to_vec());
+                (group.knockout, group.isolate) = (knockout, isolate);
+                let mut clip = clip_group(b, &[]);
+                clip.children_mut().unwrap().push(Arc::new(group));
+                clip
+            })
+        };
+        for (knockout, isolate) in [(Knockout::On, false), (Knockout::On, true), (Knockout::Neutral, false)] {
+            assert_eq!(of(knockout, isolate, [0.5, 0.5]), (vec![(0.5, NORMAL, 1)], 2, 3), "{knockout:?}, {isolate}");
+        }
+        for knockout in [Knockout::On, Knockout::Neutral] {
+            assert_eq!(of(knockout, false, [0.5, 0.25]), (vec![(0.5, NORMAL, 1), (0.25, NORMAL, 1)], 0, 0), "{knockout:?}");
+        }
+        assert_eq!(of(Knockout::Off, false, [0.5, 0.5]), (vec![(1.0, NORMAL, 1)], 2, 3));
+    }
+
+    /// The path of the polygon of `corners`.
+    fn polygon(corners: &[(f64, f64)]) -> PathData {
+        let mut path = BezPath::new();
+        for (i, p) in corners.iter().enumerate() {
+            if i == 0 { path.move_to(*p) } else { path.line_to(*p) }
+        }
+        path.close_path();
+        PathData::from_bezpath(&path)
+    }
+
+    /// The polygon of `n` corners on a circle round `x`, 50 of the radius 100.
+    fn round_polygon(n: u32, x: f64) -> PathData {
+        let corners: Vec<_> = (0..n).map(|i| (std::f64::consts::TAU * f64::from(i) / f64::from(n)).sin_cos()).collect();
+        polygon(&corners.iter().map(|(sin, cos)| (x + 100.0 * cos, 50.0 + 100.0 * sin)).collect::<Vec<_>>())
+    }
+
+    /// Only one convex polygon of few anchors is kept to tell what it hides, and it hides what is all in
+    /// it, whichever way it runs.
+    #[test]
+    fn a_cover_is_one_convex_polygon_of_few_anchors() {
+        let r = Rect::new(20.0, 20.0, 80.0, 80.0);
+        let hides = |path: &PathData| Cover::new(path).map(|c| c.hides(r));
+        let mut square = vec![(20.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0)];
+        assert_eq!(hides(&polygon(&square)), Some(true));
+        square.reverse();
+        assert_eq!(hides(&polygon(&square)), Some(true), "the other way round");
+        assert_eq!(hides(&polygon(&[(20.0, 20.0), (79.0, 20.0), (79.0, 80.0), (20.0, 80.0)])), Some(false), "too narrow");
+        assert_eq!(hides(&polygon(&[(50.0, 20.0), (80.0, 50.0), (50.0, 80.0), (20.0, 50.0)])), Some(false), "in its corners alone");
+        assert_eq!(hides(&polygon(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (50.0, 40.0), (0.0, 100.0)])), None, "a notch");
+        assert_eq!(hides(&PathData::from_bezpath(&kurbo::Circle::new((50.0, 50.0), 100.0).to_path(0.1))), None, "curves");
+        let two = [polygon(&square), polygon(&square)].into_iter().flat_map(|p| p.subpaths).collect();
+        assert_eq!(hides(&PathData::new(two)), None, "two outlines");
+        assert_eq!(hides(&PathData::new(vec![])), None);
+        let most = u32::try_from(Cover::MAX_ANCHORS).unwrap();
+        assert_eq!([most, most + 1].map(|n| hides(&round_polygon(n, 50.0))), [Some(true), None]);
+    }
+
+    /// The objects over opaque polygons read a bounded number of their corners: none of polygons with
+    /// many anchors, and no more in one import than there may be. A rectangle under the objects still
+    /// hides the art below them, until the corners are spent.
+    #[test]
+    fn the_corners_read_to_tell_what_opaque_polygons_hide_are_limited() {
+        // Whether art shows through `objects` see-through squares on a white one, drawn over 63 polygons
+        // of `anchors` beside them, and how many of the corners `left` are read.
+        let shows = |anchors: u32, objects: usize, left: usize| {
+            with_builder(1000, usize::MAX, |b| {
+                let mut path = |path: PathData, opacity: f32| {
+                    let mut ap = Appearance::default();
+                    ap.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 1.0)))));
+                    let mut n = Node::path(b.id(), path, ap);
+                    n.opacity = opacity;
+                    Arc::new(n)
+                };
+                let mut art: Vec<_> = (0..63).map(|_| path(round_polygon(anchors, 1000.0), 1.0)).collect();
+                art.push(path(polygon(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]), 1.0));
+                art.extend((0..objects).map(|_| path(polygon(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]), 0.5)));
+                let group = Node::group(b.id(), art);
+                let everywhere = Rect::new(-5000.0, -5000.0, 5000.0, 5000.0);
+                let mut below = Painted::default();
+                below.add(everywhere);
+                let mut after = left;
+                (b.shows_below(&group, everywhere, &below, &mut after), left - after)
+            })
+        };
+        let few = u32::try_from(Cover::MAX_ANCHORS).unwrap();
+        for objects in [2, 200] {
+            // Of the rectangle alone.
+            assert_eq!(shows(1000, objects, MAX_COVER_CORNERS), (false, 4 * objects));
+            assert_eq!(shows(few, objects, MAX_COVER_CORNERS), (false, (63 * Cover::MAX_ANCHORS + 4) * objects));
+            assert_eq!(shows(1000, objects, 7), (true, 7), "one object, and none of the second");
+        }
+        assert_eq!(shows(1000, 2, 8), (false, 8));
+    }
+
+    /// The open frames looked through for the art below the groups of an import are limited: past the
+    /// limit art may be below a group anywhere, so that its objects become elements of the knockout
+    /// group.
+    #[test]
+    fn the_frames_looked_through_for_the_art_below_a_group_are_limited() {
+        with_builder(100, usize::MAX, |b| {
+            let square = |b: &mut Builder<'_>, r: Rect| {
+                let mut n = Node::path(b.id(), PathData::from_bezpath(&r.to_path(0.1)), Appearance::default());
+                n.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
+                n.opacity = 0.5;
+                Arc::new(n)
+            };
+            let (near, far) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(50.0, 50.0, 60.0, 60.0));
+            b.open_groups.push();
+            b.open_groups.set_knockout();
+            let knockout = FrameKind::Group { opacity: 1.0, blend: BlendMode::Normal, mask: None, isolate: false, knockout: true };
+            let mut frame = Frame::new(knockout);
+            frame.children.push(square(b, near));
+            b.stack.push(frame);
+            b.stack.extend((0..98).map(|_| Frame::new(FrameKind::Skip)));
+            assert_eq!(b.stack.len(), 100);
+            b.below_frames_left = 250;
+            let mut look = || {
+                let below = b.art_below();
+                (below.meets(near), below.meets(far), b.below_frames_left)
+            };
+            assert_eq!([look(), look(), look(), look()], [(true, false, 150), (true, false, 50), (true, true, 50), (true, true, 50)]);
+            // The two squares of a group with no art below them stay one element while there is room.
+            for (left, whole) in [(100, true), (99, false)] {
+                b.below_frames_left = left;
+                let art = vec![square(b, far), square(b, far)];
+                let group = Node::group(b.id(), art);
+                b.plain_groups.insert(group.id, vec![None; 2]);
+                // Art with no such group in it needs no look.
+                let other = square(b, far);
+                b.keep_groups(&[other]);
+                assert_eq!((b.plain_groups.len(), b.below_frames_left), (1, left));
+                let mut clip = clip_group(b, &[]);
+                clip.children_mut().unwrap().push(Arc::new(group));
+                b.keep_groups(&[Arc::new(clip)]);
+                assert_eq!((b.plain_groups.is_empty(), b.below_frames_left), (whole, left % 100), "{left}");
+            }
+        });
     }
 
     /// Glyphs drawn alike share a path only up to the length of outlines kept: past it they go on in
