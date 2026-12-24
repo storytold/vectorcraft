@@ -56,11 +56,12 @@ fn prop_at(i: &Interp, o: ObjId, at: usize) -> JsResult<&Prop> {
     meta_of(i, o)?.props.get(at).ok_or_else(|| Abrupt::Internal("an XMPMeta lost a property".into()))
 }
 
-/// The property at `at` of `o` as a tree, or why its value is not read into one.
-fn read_tree(i: &mut Interp, o: ObjId, at: usize) -> JsResult<Result<Tree, XmpError>> {
+/// The property at `at` of `o` as a tree in which `steps` are to be followed, or why its value is not
+/// read into one.
+fn read_tree(i: &mut Interp, o: ObjId, at: usize, steps: &[Step]) -> JsResult<Result<Tree, XmpError>> {
     let bytes = prop_at(i, o, at)?.heap_bytes();
     spend_tree(i, bytes)?;
-    let cost = match Tree::cost(&prop_at(i, o, at)?.value) {
+    let cost = match Tree::cost_to(&prop_at(i, o, at)?.value, steps) {
         Ok(cost) => cost,
         Err(e) => return Ok(Err(e)),
     };
@@ -69,15 +70,15 @@ fn read_tree(i: &mut Interp, o: ObjId, at: usize) -> JsResult<Result<Tree, XmpEr
     Ok(Tree::from_value(&prop_at(i, o, at)?.value))
 }
 
-/// [`read_tree`], throwing when the value is not read.
-fn tree_at(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResult<Tree> {
-    read_tree(i, o, at)?.map_err(|e| xmp_error(i, what, e, ""))
+/// [`read_tree`] for the steps of `t`, throwing when the value is not read.
+fn tree_at(i: &mut Interp, o: ObjId, at: usize, t: &Target, what: &str) -> JsResult<Tree> {
+    read_tree(i, o, at, &t.steps)?.map_err(|e| xmp_error(i, what, e, ""))
 }
 
 /// What `f` gives for the node `t` names, `None` when there is no such node.
 pub(super) fn read<T>(i: &mut Interp, o: ObjId, t: &Target, what: &str, f: impl FnOnce(&Tree) -> Result<T, Fault>) -> JsResult<Option<T>> {
     let Some(at) = meta_of(i, o)?.find(&t.ns, &t.name) else { return Ok(None) };
-    let tree = tree_at(i, o, at, what)?;
+    let tree = tree_at(i, o, at, t, what)?;
     match tree.find(&t.steps).and_then(|node| node.map(f).transpose()) {
         Ok(found) => Ok(found),
         Err(fault) => Err(faulted(i, what, &t.path, fault)),
@@ -90,7 +91,7 @@ pub(super) fn exists(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResu
     if t.steps.is_empty() {
         return Ok(Value::Bool(true));
     }
-    let tree = tree_at(i, o, at, what)?;
+    let tree = tree_at(i, o, at, t, what)?;
     match tree.find(&t.steps) {
         Ok(found) => Ok(Value::Bool(found.is_some())),
         Err(Fault::Kept) => Err(not_handled(i, what, &t.path)),
@@ -118,7 +119,7 @@ fn edit_within(
 ) -> JsResult<()> {
     let at = meta_of(i, o)?.find(&t.ns, &t.name);
     let mut tree = match (at, t.form.array()) {
-        (Some(at), _) => tree_at(i, o, at, what)?,
+        (Some(at), _) => tree_at(i, o, at, t, what)?,
         (None, _) if !make => return Ok(()),
         (None, Some(form)) => Tree::array(form, Vec::new()),
         (None, None) => Tree::fresh(t.steps.first()).map_err(|fault| faulted(i, what, &t.path, fault))?,
@@ -180,7 +181,7 @@ pub(super) fn node_property(i: &mut Interp, o: ObjId, t: &Target, what: &str) ->
 /// The `XMPProperty` of the whole property at `at`, whose value has a language. The language of a
 /// value that is not read by part is left empty.
 pub(super) fn whole_property(i: &mut Interp, o: ObjId, at: usize, ns: &str, path: &str) -> JsResult<Value> {
-    let locale = read_tree(i, o, at)?.ok().and_then(|tree| tree.lang().map(str::to_string)).unwrap_or_default();
+    let locale = read_tree(i, o, at, &[])?.ok().and_then(|tree| tree.lang().map(str::to_string)).unwrap_or_default();
     let value = &prop_at(i, o, at)?.value;
     let (options, bytes) = (value.options(), value.text().map_or(0, str::len));
     spend(i, bytes.saturating_mul(4))?;
@@ -350,11 +351,8 @@ fn set_member(i: &mut Interp, this: &Value, args: &[Value], qualifier: bool, wha
         return Err(faulted(i, what, &t.path, Fault::Missing));
     }
     edit(i, o, &t, what, false, |tree, _| {
-        let value = t.steps.split_last().map_or(&[][..], |(_, value)| value);
-        if tree.find(value)?.is_none() {
-            return Err(Fault::Missing);
-        }
-        let (node, made) = tree.make(&t.steps)?;
+        let (last, value) = t.steps.split_last().ok_or(Fault::Missing)?;
+        let (node, made) = tree.find_mut(value)?.ok_or(Fault::Missing)?.make(std::slice::from_ref(last))?;
         node.put(new, made)
     })?;
     Ok(Value::Undefined)
@@ -419,7 +417,7 @@ pub(super) fn sort(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResul
         if matches!(meta_of(i, o)?.props.get(at).map(|p| &p.value), None | Some(xmp::Value::Simple { .. })) {
             continue;
         }
-        let mut tree = match read_tree(i, o, at)? {
+        let mut tree = match read_tree(i, o, at, &[])? {
             Err(XmpError::TooLarge) => continue,
             read => read.map_err(|e| xmp_error(i, what, e, ""))?,
         };

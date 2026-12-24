@@ -14,9 +14,9 @@
 //! packet declares are registered when it is read, and `XMPMeta.registerNamespace` adds others.
 //! `getNamespacePrefix` and `registerNamespace` give a prefix with its colon. A property path is a
 //! name, `prefix:name`, and either with steps after it ([`crate::xmp::path`]): `[n]` (from 1),
-//! `[last()]`, `[@xml:lang="…"]` or `[prefix:field="…"]` for an array item, `/prefix:name` for a
-//! structure field and `/?prefix:name` for a qualifier. [`nodes`] follows the steps, [`iterate`] has
-//! the iterators, and [`aliases`] the aliases and the other static members.
+//! `[last()]`, `[@xml:lang="…"]`, `[?prefix:name="…"]` or `[prefix:field="…"]` for an array item,
+//! `/prefix:name` for a structure field and `/?prefix:name` for a qualifier. [`nodes`] follows the
+//! steps, [`iterate`] has the iterators, and [`aliases`] the aliases and the other static members.
 //! `insertArrayItem` inserts before the last existing item when its index is `ARRAY_LAST_ITEM`.
 //! `insertArrayItem` and `setArrayItem` store `null` as an empty item value.
 //! Metadata edits charge fuel for size accounting.

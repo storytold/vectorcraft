@@ -4,7 +4,7 @@
 use super::{realm, run, string, thrown, truth};
 use crate::xmp::alias::{Alias, AliasForm, Aliases, Refused};
 use crate::xmp::tree::Tree;
-use crate::xmp::{self, Form, Registry, Value, XmpError};
+use crate::xmp::{self, Form, Registry, Step, Value, XmpError};
 use crate::{JsValue, LimitKind, Limits, RunErrorKind};
 
 /// `m` is empty metadata, and `NS` a registered namespace with the prefix `ex`.
@@ -104,6 +104,135 @@ fn a_language_selects_an_array_item() {
     assert_eq!(text(nested), "Bonjour|2|256");
 }
 
+/// Three items, of which the last two have the same qualifier and the last one has another.
+const QUALIFIED: &str =
+    "m.appendArrayItem(NS, 'list', 0, 'a', XMPConst.PROP_IS_ARRAY); m.appendArrayItem(NS, 'list', 'b'); m.appendArrayItem(NS, 'list', 'c');
+    m.setQualifier(NS, 'list[2]', NS, 'q', 'w'); m.setQualifier(NS, 'list[3]', NS, 'q', 'w'); m.setQualifier(NS, 'list[3]', NS, 'r', 'W');";
+
+/// The first item with the qualifier and the text is the one selected. Case counts.
+#[test]
+fn a_qualifier_selects_an_array_item() {
+    let read = read_twice(
+        QUALIFIED,
+        r#"[m.getProperty(NS, 'list[?ex:q="w"]').value, m.getProperty(NS, "list[@ex:q='w']").value, m.getProperty(NS, 'list[?ex:r="W"]').value,
+            m.getProperty(NS, 'list[?ex:q="W"]'), m.getProperty(NS, 'list[?ex:none="w"]'), m.doesPropertyExist(NS, 'list[?ex:q="x"]'),
+            m.getProperty(NS, 'list[?ex:q="w"]').path, m.getQualifier(NS, 'list[?ex:r="W"]', NS, 'q').value, m.getProperty(NS, 'list[?ex:q="w"]/?ex:q').value].join('|')"#,
+    );
+    assert_eq!(read, [r#"b|b|c|||false|list[?ex:q="w"]|w|w"#; 2]);
+}
+
+#[test]
+fn an_item_selected_by_a_qualifier_is_changed_counted_and_deleted() {
+    let changed = text(&format!(
+        r#"{QUALIFIED} m.setProperty(NS, 'list[?ex:q="w"]', 'B'); m.setQualifier(NS, 'list[?ex:r="W"]', NS, 's', 'z');
+           m.appendArrayItem(NS, 'list', XMPConst.PROP_IS_ARRAY, null, XMPConst.PROP_IS_ARRAY); m.setQualifier(NS, 'list[4]', NS, 'q', 'in');
+           m.appendArrayItem(NS, 'list[?ex:q="in"]', 'x'); m.appendArrayItem(NS, 'list[?ex:q="in"]', 'y');
+           var out = [m.getProperty(NS, 'list[2]').value, m.getQualifier(NS, 'list[2]', NS, 'q').value, m.getProperty(NS, 'list[3]/?ex:s').value,
+               m.countArrayItems(NS, 'list[?ex:q="in"]'), m.getArrayItem(NS, 'list[?ex:q="in"]', 2).value, m.countArrayItems(NS, 'list[?ex:q="none"]')];
+           m.deleteProperty(NS, 'list[?ex:q="none"]'); out.push(m.countArrayItems(NS, 'list'));
+           m.deleteProperty(NS, 'list[?ex:q="w"]'); out.push(m.countArrayItems(NS, 'list'), m.getProperty(NS, 'list[?ex:q="w"]').value);
+           out.join('|')"#
+    ));
+    assert_eq!(changed, "B|w|z|2|y|0|4|3|c");
+}
+
+/// The text of a selector can hold brackets, slashes and quotes, and an iterator gives the selector whole.
+#[test]
+fn the_text_of_a_selector_is_quoted() {
+    let quoted = text(&format!(
+        r#"{QUALIFIED} m.setQualifier(NS, 'list[1]', NS, 'q', 'say "hi"/[x]'); var path = 'list[?ex:q="say ""hi""/[x]"]';
+           [m.getProperty(NS, path).value, m.getProperty(NS, "list[?ex:q='say \"hi\"/[x]']").value, walk(0, NS, path),
+            walk(XMPConst.ITERATOR_JUST_LEAFNAMES, NS, path)].join('|')"#
+    ));
+    assert_eq!(quoted, r#"a|a|ex:list[?ex:q="say ""hi""/[x]"] ex:list[?ex:q="say ""hi""/[x]"]/?ex:q|[?ex:q="say ""hi""/[x]"] ?ex:q"#);
+}
+
+#[test]
+fn a_malformed_selector_throws() {
+    for path in [
+        r#"list[?ex:q]"#,
+        r#"list[?ex:q=w]"#,
+        r#"list[?ex:q="w]"#,
+        r#"list[?ex:q="w""#,
+        r#"list[?ex:q="w"]x"#,
+        r#"list[?ex:q ="w"]"#,
+        r#"list[?ex:1="w"]"#,
+        r#"list[??ex:q="w"]"#,
+        r#"list[?q="w"]"#,
+        r#"list[?="w"]"#,
+        // A prefix that is not registered, and names no field or qualifier has.
+        r#"list[?none:q="w"]"#,
+        r#"list[?rdf:value="w"]"#,
+        r#"list[?xml:base="w"]"#,
+        r#"list[rdf:value="w"]"#,
+        r#"list[xml:lang="fr"]"#,
+    ] {
+        assert_eq!(
+            error(&format!("{QUALIFIED} m.getProperty(NS, {path:?})")),
+            format!("Error: XMPMeta.getProperty: {path} is not a valid property name")
+        );
+    }
+}
+
+/// Following a path compares a selector with each item once, up to the first that matches.
+#[test]
+fn a_selector_looks_at_each_item_once() {
+    let mut realm = realm();
+    let items: String = (0..1000).map(|n| format!("<rdf:li ex:q='n{n}'>v</rdf:li>")).collect();
+    let fields: String = (0..1000).map(|n| format!("<rdf:li rdf:parseType='Resource'><ex:k>n{n}</ex:k></rdf:li>")).collect();
+    let packet = format!(
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>\
+         <ex:list><rdf:Bag>{items}</rdf:Bag></ex:list><ex:things><rdf:Bag>{fields}</rdf:Bag></ex:things></rdf:Description></rdf:RDF>"
+    );
+    realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} m = new XMPMeta({packet:?}); 0")).unwrap();
+    let looked = || crate::xmp::tree::ITEMS_SELECTED_FROM.with(std::cell::Cell::get);
+    for (call, count) in [
+        (r#"m.getProperty(NS, 'list[?ex:q="n0"]').value === 'v'"#, 1),
+        (r#"m.getProperty(NS, 'list[?ex:q="n999"]').value === 'v'"#, 1000),
+        (r#"m.getProperty(NS, 'list[?ex:q="none"]') === undefined"#, 1000),
+        (r#"m.getProperty(NS, 'things[ex:k="n999"]/ex:k').value === 'n999'"#, 1000),
+        (r#"m.iterator(0, NS, 'list[?ex:q="n999"]').next().value === 'v'"#, 1000),
+        (r#"m.setProperty(NS, 'list[?ex:q="n999"]', 'x') === undefined"#, 1000),
+        (r#"m.setQualifier(NS, 'list[?ex:q="n999"]', NS, 'r', 'y') === undefined"#, 1000),
+        (r#"m.deleteProperty(NS, 'list[?ex:q="n999"]') === undefined"#, 1000),
+    ] {
+        let before = looked();
+        assert_eq!(realm.run(call).unwrap(), JsValue::Bool(true), "{call}");
+        assert_eq!(looked() - before, count, "{call}");
+    }
+}
+
+/// A selector's namespace is compared with that of each item, which takes fuel before the value is read.
+#[test]
+fn a_selector_takes_fuel_for_the_names_it_compares() {
+    let long = format!("http://long/{}/", "u".repeat(1000));
+    let packet = format!(
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/' xmlns:w='{long}'>\
+         <ex:list><rdf:Bag>{}</rdf:Bag></ex:list></rdf:Description></rdf:RDF>",
+        "<rdf:li w:q='v'>v</rdf:li>".repeat(10_000)
+    );
+    let meta = xmp::parse(&packet, &mut Registry::default()).unwrap();
+    let prop = &meta.props[0];
+    let step = |ns: &str| [Step::WhereQual { ns: ns.into(), name: "q".into(), text: "none".into() }];
+    let plain = Tree::cost(&prop.value).unwrap().lookups;
+    assert_eq!(Tree::cost_to(&prop.value, &[]).unwrap().lookups, plain);
+    let names = Tree::cost_to(&prop.value, &step(&long)).unwrap().lookups - plain;
+    assert!(names >= 10_000 * 1000, "{names}");
+    // Fuel for reading the value and for half of the names.
+    let fuel = (prop.heap_bytes() as u64 * 64 + plain + names / 2) / 256;
+    let mut realm = realm();
+    realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} m = new XMPMeta({packet:?}); 0")).unwrap();
+    realm.set_limits(Limits { fuel, ..Limits::default() });
+    let reads = || crate::xmp::tree::VALUE_READS.with(std::cell::Cell::get);
+    let before = reads();
+    assert_eq!(realm.run(r#"m.getProperty(NS, 'list[?ex:q="none"]') === undefined"#).unwrap(), JsValue::Bool(true));
+    assert_eq!(reads() - before, 1);
+    let before = reads();
+    let result = realm.run(r#"m.getProperty(NS, 'list[?w:q="none"]')"#);
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
+    assert_eq!(reads() - before, 0, "the value was read");
+}
+
 #[test]
 fn a_change_that_throws_leaves_the_metadata_as_it_was() {
     let start =
@@ -123,6 +252,11 @@ fn a_change_that_throws_leaves_the_metadata_as_it_was() {
         ("m.setProperty(NS, 'thing/a', 'x')", "Error: XMPMeta.setProperty: thing/a is not a valid property name"),
         ("m.setProperty(NS, 'list[0]', 'x')", "Error: XMPMeta.setProperty: list[0] is not a valid property name"),
         ("m.setProperty(NS, 'list[ex:k=\"b', 'x')", "Error: XMPMeta.setProperty: list[ex:k=\"b is not a valid property name"),
+        ("m.setProperty(NS, 'list[?ex:q=\"none\"]', 'x')", "Error: XMPMeta.setProperty: list[?ex:q=\"none\"] does not exist"),
+        ("m.setProperty(NS, 'new[?ex:q=\"none\"]', 'x')", "Error: XMPMeta.setProperty: new[?ex:q=\"none\"] does not exist"),
+        ("m.setStructField(NS, 'list[?ex:q=\"none\"]', NS, 'a', '1')", "Error: XMPMeta.setStructField: list[?ex:q=\"none\"]/ex:a does not exist"),
+        ("m.setQualifier(NS, 'list[?ex:q=\"none\"]', NS, 'r', '1')", "Error: XMPMeta.setQualifier: list[?ex:q=\"none\"]/?ex:r does not exist"),
+        ("m.setProperty(NS, 's[?ex:q=\"w\"]', 'x')", "Error: XMPMeta.setProperty: s[?ex:q=\"w\"] is not an array"),
     ] {
         let got = text(&format!(
             "{start} var before = m.serialize(), thrown = 'no error'; try {{ {change}; }} catch (e) {{ thrown = e.name + ': ' + e.message; }}
