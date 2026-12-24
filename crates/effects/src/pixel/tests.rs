@@ -2010,6 +2010,115 @@ fn finely_sampled_deinterlace_corners_follow_create_and_keep_the_arts_edge() {
     }
 }
 
+/// The lines beside a corner are found however wide the empty border around the art is, and where the
+/// art's own corners are cut off. The empty pixels are not copied into the corners.
+#[test]
+fn finely_sampled_deinterlace_corners_reach_past_a_wide_empty_border() {
+    let w = 40;
+    // The size of a pixel, the turn, the picture's middle, the border and how much of the art's
+    // corners is cut off.
+    for (px, degrees, center, border, cut) in [(0.03, 10f64, 0.6, 4, 0), (0.03, 44.0, 0.6, 4, 6), (0.03, 10.0, 0.6, 7, 0), (0.03, 60.0, 0.6, 4, 6)] {
+        // The first of the art's pixels in its top row.
+        let corner = border + cut;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // Odd lines (even `line`) are dark, even ones light.
+        let line = |x: usize, y: usize| (((y as f64 + 0.5) * px - center) * cos - ((x as f64 + 0.5) * px - center) * sin + center).floor() as i64;
+        let art = |x: usize, y: usize| {
+            let (x, y) = (x.min(w - 1 - x), y.min(w - 1 - y));
+            x >= border && y >= border && x + y >= 2 * border + cut
+        };
+        let src = image(w, w, |x, y| match (art(x, y), line(x, y).rem_euclid(2) == 0) {
+            (false, _) => [0; 4],
+            (true, dark) => grey(if dark { 40 } else { 200 }),
+        });
+        let case = format!("{px}, {degrees}, {border}, {cut}");
+        assert_eq!(at(&src, w, corner, border), grey(40), "{case}");
+        let s = PixelSpace { to_doc: Affine::scale(px), px, center: Point::new(center, center), line: 1.0, ..space(w, w) };
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({"_textureBasis": [cos, sin, -sin, cos]})).apply(&mut d, w, w, &s);
+        assert_eq!(at(&d, w, corner, border), grey(200), "{case}: the corner of the art");
+        for y in 0..w {
+            for x in 0..w {
+                assert_ne!(at(&d, w, x, y), grey(40), "{case}: ({x}, {y}) is left as it was");
+            }
+        }
+    }
+}
+
+/// A pixel between lines that lie in the picture only to its side takes the nearest pixel that covers
+/// at least as much as it does, up to two lines away.
+#[test]
+fn deinterlace_corners_take_the_nearest_pixel_that_covers_enough() {
+    // The picture holds less than half of the line above the one taken out, and of the one below it.
+    let (w, h, px) = (60, 37, 0.05);
+    let s = PixelSpace { to_doc: Affine::translate((0.0, 0.55)) * Affine::scale(px), px, line: 1.0, ..space(w, h) };
+    // The pixel that is made again, 0.5 below the lowest row of the line above and 0.9 below the
+    // highest one.
+    let (row, low, high) = (18, 8, 0);
+    let (own, near, far) = ([40, 40, 40, 200], [180, 180, 180, 200], grey(90));
+    for (case, painted, want) in [
+        // The far pixel is 2.06 away, the near one 1.92.
+        ("beside a fuller pixel out of reach", vec![(37, low, near), (37, high, far)], near),
+        ("behind a pixel out of reach", vec![(37, high, far), (38, low, near)], near),
+        ("behind a pixel farther away", vec![(10, high, far), (11, low, near)], near),
+        ("behind a fainter pixel", vec![(10, low, [9, 9, 9, 64]), (12, low, near)], near),
+        ("out of reach", vec![(39, low, near)], own),
+    ] {
+        let mut d = image(w, h, |x, y| match painted.iter().find(|(px, py, _)| (*px, *py) == (x, y)) {
+            Some((_, _, color)) => *color,
+            None if (x, y) == (0, row) => own,
+            None => [0; 4],
+        });
+        fx("video.deinterlace", json!({"eliminate": "even"})).apply(&mut d, w, h, &s);
+        assert_eq!(at(&d, w, 0, row), want, "{case}");
+    }
+}
+
+/// A line hundreds of pixels tall, as at a low document raster resolution seen close up, keeps few of
+/// its pixels for the corners, and those that cover the most stay among them.
+#[test]
+fn a_tall_deinterlace_line_keeps_few_pixels() {
+    let mut line = video::KeptLine::new(1.0, 0.5);
+    for y in 0..=255u8 {
+        for x in 0..512 {
+            // Fainter toward the line below, which is the one made again.
+            let at = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+            line.add(video::Covered { across: -at.y, at, color: [0, 0, 0, 255 - y / 2] });
+        }
+    }
+    assert_eq!(line.steps.len(), 512);
+    assert!(line.steps.values().all(|s| s.len() == 128), "one for each opacity");
+    assert_eq!(line.nearest(Point::new(100.5, 260.5), 255, 512.0), Some([0, 0, 0, 255]), "the top rows cover the most");
+    assert_eq!(line.nearest(Point::new(100.5, 260.5), 255, 200.0), None, "out of reach");
+    // An opaque last row leaves nothing else to keep.
+    for x in 0..512 {
+        let at = Point::new(f64::from(x) + 0.5, 255.5);
+        line.add(video::Covered { across: -at.y, at, color: grey(7) });
+    }
+    assert!(line.steps.values().all(|s| s.len() == 1));
+    assert_eq!(line.nearest(Point::new(100.5, 260.5), 255, 512.0), Some(grey(7)));
+}
+
+/// Where the line below lies only partly in the picture, the rows without one beside them take the
+/// nearest row, each pixel its own column, also with pixel centers on whole points.
+#[test]
+fn deinterlace_corners_keep_the_detail_along_the_line() {
+    let (w, h) = (40, 13);
+    // Line 1 is rows 0 to 9, line 2 rows 10 to 12.
+    for shift in [0.0, 0.5] {
+        let s = PixelSpace { to_doc: Affine::translate((shift, 0.0)), line: 10.0, ..space(w, h) };
+        let src = image(w, h, |x, y| [6 * x as u8, 10 * y as u8, 0, 255]);
+        let mut d = src.clone();
+        fx("video.deinterlace", json!({})).apply(&mut d, w, h, &s);
+        for y in 0..h {
+            for x in 0..w {
+                let from = if y < 3 { y + 10 } else { y.max(10) };
+                assert_eq!(at(&d, w, x, y), at(&src, w, x, from), "{shift}: ({x}, {y})");
+            }
+        }
+    }
+}
+
 /// Pixel rows centred on the edges of lines each lie in one line, whatever their rounding errors, so
 /// every line taken out is a copy of the one above it.
 #[test]
