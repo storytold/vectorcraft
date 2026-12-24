@@ -26358,6 +26358,9 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   image's file has an EXIF orientation, because earlier versions turned the pixels of such a mask. A trim that removes
   nothing and a recolor that changes no pixel leave the mask as it is, and a mask that hides nothing stays that way
   (unless the image was CMYK, as above).
+- Changing a mask takes more memory than recoloring the pixels. An image that is too large for the first and not for
+  the second, such as one masked on the desktop and recolored in the web app, is recolored, and its mask then hides
+  nothing.
 - The command refuses, and changes nothing, when an object in `ids` is not an image, an image is CMYK, a linked image
   shows its preview (embed or relink it first), an image would need more than the decode allowance, or the mask would
   hide every pixel of an image.
