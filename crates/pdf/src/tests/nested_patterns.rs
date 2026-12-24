@@ -104,6 +104,20 @@ fn a_pattern_in_tile_instances_is_drawn_in_its_tile() {
     }
 }
 
+/// A hidden object of a tile's art is left out, as on the canvas, of a tiling and of tile instances.
+#[test]
+fn a_hidden_object_of_a_tile_is_not_drawn() {
+    for xf in [Affine::IDENTITY, Affine::translate((2e9, 0.0))] {
+        let mut d = striped(xf, path);
+        let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+        let mut hidden = filled(tile.tile, Paint::solid(Color::rgb8(255, 0, 0)));
+        hidden.visible = false;
+        tile.art.push(Arc::new(hidden));
+        assert_stripes(&render_artboard(&d), &format!("the canvas, placed by {xf:?}"));
+        assert_stripes(&render_artboard(&roundtrip(&d)), &format!("the PDF, placed by {xf:?}"));
+    }
+}
+
 /// Pattern space's own coordinates don't limit what is drawn: art past the PDF number limits is
 /// written near 0, with the patterns in it, as a tiling and as tile instances, in a tile that is
 /// there too and in one that isn't.
