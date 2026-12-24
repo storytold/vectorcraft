@@ -14289,11 +14289,20 @@ image, a symbol or a placed file above it covers, locked art included, or that a
 by its whole frame, also where its pixels are transparent, and a pattern fill covers also in the gaps of its tiles. The
 clipping path of a group or a layer is not joined. A gradient fill or a gradient mesh covers no end when one of
 its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
-the two together, so its own opacity and blend mode do not uncover the end. Art that shows
+the two together, so its own opacity, blend mode and opacity mask do not uncover the end. The own fill of a group or a
+layer covers by the shapes of its members as the fill's effects draw them, whatever these paint, but no end in that group or layer, and none while the
+path being drawn is in it. A piece that a live-effect plug-in on that fill returns with a paint or an opacity of its own
+covers by that look. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
-than Normal. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
+than Normal, an object, a group or a layer with an opacity mask that is not disabled, and the frame of an image whose
+pixels are missing or, once it was drawn, turned out not to decode (an opaque fill of the image still covers). The masks
+that cut the pieces of an image warped by an envelope with `preserveShape` set to `transparency` do not count as
+opacity masks here: each piece covers by its outline. An opacity mask on the envelope itself does count. In a
+group with Knockout Group on, such an object or group still covers the ends of the paths below it in
 that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity
-mask. An image that its layer dims covers an end, and so does a template layer that the view shows. The joined
+mask. For those ends the blend modes of its fills and members do not count either; for an end inside that same group
+they do. An image that its
+layer dims covers an end, and so does a template layer that the view shows, also with its Preview off. The joined
 path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
 from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit

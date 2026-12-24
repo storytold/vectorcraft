@@ -940,9 +940,12 @@ type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
 /// Whether each anchor checked so far has no art above it covering it, by its path and its
 /// position. The answers hold for one set of hit-test options and for the [`Measured`] they are kept
-/// in: one document state and the placed files read so far, whose art can cover an anchor.
+/// in: one document state and the placed files read so far, whose art can cover an anchor. Also for
+/// the images found not to decode so far, which cover none.
 struct AnchorCoverage {
     options: vectorcraft_doc::hit::HitOptions,
+    /// [`vectorcraft_doc::hit::image_decodes_revision`] before the first answer.
+    images: u64,
     uncovered: HashMap<(NodeId, u64, u64), bool>,
 }
 
@@ -952,7 +955,7 @@ impl AnchorCoverage {
     const KEPT: usize = 4 * ANCHOR_BUDGET;
 
     fn new(options: vectorcraft_doc::hit::HitOptions) -> Self {
-        Self { options, uncovered: HashMap::new() }
+        Self { options, images: vectorcraft_doc::hit::image_decodes_revision(), uncovered: HashMap::new() }
     }
 
     /// The kept answer for the anchor of `owner` at `at`, else `check`'s, which is then kept. Once
@@ -2226,7 +2229,7 @@ impl SelectionTool {
         let mut coverage = cx
             .preview_memo
             .and_then(|memo| PreviewMemo::current(&mut *memo.0.try_borrow_mut().ok()?, cx).anchor_coverage.take())
-            .filter(|kept| kept.options == cover)
+            .filter(|kept| kept.options == cover && kept.images == vectorcraft_doc::hit::image_decodes_revision())
             .unwrap_or_else(|| AnchorCoverage::new(cover));
         let mut found = None;
         for &(id, _) in nearby {

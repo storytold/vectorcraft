@@ -34,6 +34,11 @@ impl Session {
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
         // Clicks and marquees find the letters that stand out of a type area or off a type path.
         vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
+        // An image that a renderer found it can't decode covers nothing.
+        vectorcraft_doc::hit::set_image_decodes(
+            |blob| vectorcraft_render::image_known_decodable(blob) != Some(false),
+            vectorcraft_render::undecodable_images_noted,
+        );
         vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,

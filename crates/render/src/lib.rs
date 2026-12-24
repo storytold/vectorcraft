@@ -18,7 +18,7 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
 mod ink;
 pub use ink::display_inks;
 pub use renderer::{RegionCoverage, RegionSample};

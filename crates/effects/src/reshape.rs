@@ -1019,14 +1019,41 @@ fn traced_opaque_area(bytes: &[u8]) -> Traced {
 /// its opaque area ([`opaque_area`]), with each fill's or stroke's geometry effects applied as the
 /// renderer applies them. For a symbol instance whose active fill or stroke has a visible geometry
 /// effect ([`has_item_geometry`]), the shapes that the fills and strokes of the art it draws paint
-/// ([`instance_paint`]). Empty for anything else. The swatches and patterns that live-effect
-/// plug-ins painting their pieces name are looked up in `doc`, and the image's pixels in `doc` when
-/// the image does not hold them.
+/// ([`instance_paint`]). For a group or layer with fills of its own that paint, the shapes of its
+/// members ([`crate::member_shapes`]): each once with the topmost of those fills that have no
+/// effects, which all paint the same shapes, and once with each fill that has effects, its geometry
+/// effects applied. Empty for anything else. The
+/// swatches and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`,
+/// and the image's pixels in `doc` when the image does not hold them.
 pub fn image_paint(doc: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, AppearanceItem)> {
     let mut out = vec![];
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         let mut budget = SYMBOL_ART_MAX_NODES;
         instance_paint(doc, n, 1, &mut budget, &mut out);
+        return out;
+    }
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        let fills = n.appearance.items.iter().filter(|i| i.is_fill() && crate::paints(i));
+        let (plain, with_effects): (Vec<&AppearanceItem>, Vec<&AppearanceItem>) = fills.partition(|i| i.effects().is_empty());
+        if plain.is_empty() && with_effects.is_empty() {
+            return out;
+        }
+        let shapes = crate::member_shapes(doc, n);
+        if let Some(fill) = plain.last() {
+            out.extend(shapes.iter().map(|(path, rule)| (path.to_bezpath(), *rule, (*fill).clone())));
+        }
+        if with_effects.is_empty() {
+            return out;
+        }
+        // The art that the canvas draws of such a fill, each shape given with the effects of the fill.
+        let bounds = clip_bounds(n);
+        for fill in with_effects {
+            let at = out.len();
+            if let Some(art) = crate::group::item_art(n.id, fill, &shapes, bounds) {
+                push_fill_art(doc, &art, (1.0, Default::default()), &mut out);
+            }
+            out.iter_mut().skip(at).for_each(|(.., item)| item.effects_mut().clone_from(fill.effects()));
+        }
         return out;
     }
     if !matches!(n.kind, NodeKind::Image(_)) || !has_item_geometry(n) {
@@ -1035,6 +1062,40 @@ pub fn image_paint(doc: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, 
     let Some(art) = reshape(doc, n, None) else { return out };
     art.walk(&mut |c| push_painted(doc, c, &mut out));
     out
+}
+
+/// The shapes that `n`, the art of one own fill of a group or layer ([`crate::group::item_art`]), paints
+/// with that fill's effects: the copies and pieces that they make are shapes of their own
+/// ([`crate::bake_type_appearance`]). Each fill is given the opacity and the blend mode of the objects
+/// that hold it as well, `around` those of the ones around `n`.
+fn push_fill_art(
+    doc: Option<&Document>,
+    n: &Node,
+    around: (f32, vectorcraft_doc::color::BlendMode),
+    out: &mut Vec<(BezPath, FillRule, AppearanceItem)>,
+) {
+    if !n.visible {
+        return;
+    }
+    let normal = vectorcraft_doc::color::BlendMode::Normal;
+    let look = (around.0 * n.opacity, if n.blend == normal { around.1 } else { n.blend });
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            // The baked art carries the opacity and blend mode of `n`.
+            if let Some(pieces) = crate::bake_type_appearance(doc, n) {
+                return push_fill_art(doc, &pieces, around, out);
+            }
+            let at = out.len();
+            push_painted(doc, n, out);
+            for (.., item) in out.iter_mut().skip(at) {
+                if let AppearanceItem::Fill(f) = item {
+                    f.opacity *= look.0;
+                    f.blend = if f.blend == normal { look.1 } else { f.blend };
+                }
+            }
+        }
+        _ => n.children().into_iter().flatten().for_each(|c| push_fill_art(doc, c, look, out)),
+    }
 }
 
 /// The shapes that the fills and strokes of path or compound path `c` paint, each with the
