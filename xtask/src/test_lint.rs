@@ -98,6 +98,8 @@
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
 //! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
 //!   by that name finds the default one ([`default_swatch`]);
+//! * `default-brush`: a test that takes a brush of the default library by its position, so a change
+//!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -228,6 +230,7 @@ mod cache_key;
 mod clock_step;
 mod command_params;
 mod deep_stack;
+mod default_brush;
 mod default_swatch;
 mod document_date;
 mod dropped_frame;
@@ -323,6 +326,7 @@ pub enum Rule {
     NeverRun,
     ExactPixel,
     DefaultSwatch,
+    DefaultBrush,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -358,7 +362,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 50] = [
+    pub const ALL: [Rule; 51] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -377,6 +381,7 @@ impl Rule {
         Rule::NeverRun,
         Rule::ExactPixel,
         Rule::DefaultSwatch,
+        Rule::DefaultBrush,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -431,6 +436,7 @@ impl Rule {
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
             Rule::DefaultSwatch => "default-swatch",
+            Rule::DefaultBrush => "default-brush",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -489,6 +495,9 @@ impl Rule {
             }
             Rule::DefaultSwatch => {
                 "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
+            }
+            Rule::DefaultBrush => {
+                "look the brush up by its name (`vectorcraft_brush::find(&d, \"3 pt. Round\")`) or by its kind: another brush can take its position"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -2931,6 +2940,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_time::hits(&file));
     hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
+    hits.extend(default_brush::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));
