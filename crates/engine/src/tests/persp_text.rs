@@ -1052,8 +1052,8 @@ fn flat_corners(s: &Session, id: NodeId) -> Vec<Point> {
     let doc = &s.doc().unwrap().doc;
     let (symbols, bounds) = (doc.symbol_boxes().quick(), doc.inline_bounds());
     let mut corners = vec![];
-    let place = |art: &vectorcraft_doc::Node, xf: craft_geom::Affine| {
-        corners.extend(path_points(art).into_iter().map(|p| xf * p));
+    let place = |art: &vectorcraft_doc::Node, placement: vectorcraft_doc::InlinePlacement| {
+        corners.extend(path_points(art).into_iter().map(|p| placement.xf * p));
         Ok::<_, ()>(None)
     };
     vectorcraft_render::effects::outline_text_with_inlines(&symbols, &bounds, doc.node(id).unwrap(), &Default::default(), |_| Ok(()), place).unwrap();
