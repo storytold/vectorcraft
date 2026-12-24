@@ -113,6 +113,28 @@ fn beveled_corners_are_measured_where_they_paint() {
     }
 }
 
+/// A closed loop of one curve has a corner where it closes. Its miter there is 5/3 times as long as
+/// the stroke reaches from the path.
+#[test]
+fn the_corner_of_a_closed_path_of_one_curve_is_measured_where_it_paints() {
+    let mut loop_ = BezPath::new();
+    loop_.move_to((20.0, 60.0));
+    loop_.curve_to((100.0, 0.0), (100.0, 120.0), (20.0, 60.0));
+    loop_.close_path();
+    let styles = [(LineJoin::Miter, 10.0), (LineJoin::Miter, 1.5), (LineJoin::Round, 10.0), (LineJoin::Bevel, 10.0)];
+    for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
+        for (join, limit) in styles {
+            let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 6.0);
+            (st.align, st.join, st.miter_limit) = (align, join, limit);
+            let what = format!("{align:?} {join:?} {limit}");
+            check(&loop_, &st, &what);
+            let painted = outline_region(&PathData::from_bezpath(&loop_), FillRule::NonZero, &st).to_bezpath().bounding_box();
+            let bounds = st.bounds_on(&loop_, loop_.bounding_box());
+            assert!((bounds.x0 - painted.x0).abs() < 0.05, "{what}: measured {bounds:?}, paints {painted:?}");
+        }
+    }
+}
+
 #[test]
 fn bounds_and_clicks_cover_what_every_stroke_paints() {
     let profiles = [None, Some(WidthProfile::lens()), Some(WidthProfile { points: vec![(0.0, 2.0, 0.5), (0.6, 0.8, 1.6), (1.0, 1.2, 0.3)] })];

@@ -441,6 +441,42 @@ fn the_miter_at_a_corner_of_thin_curves_is_drawn_no_longer_than_its_box() {
     }
 }
 
+/// A closed loop of one curve whose corner at (55, 50.5) points left, `length` pt from it to its
+/// handles: two anchors at one point, with a segment without length between them. Drawn half a pixel
+/// wide at 100%, its 0.01 pt stroke has a miter that ends 12.5 pixels left of the corner.
+fn one_curve_loop(d: &mut Document, length: f64) -> Node {
+    let (corner, rise) = (Point::new(55.0, 50.5), length / 50.0);
+    let anchors = vec![
+        Anchor::with_handles(corner, corner, corner + Vec2::new(length, -rise)),
+        Anchor::with_handles(corner, corner + Vec2::new(length, rise), corner),
+    ];
+    Node::path(d.alloc_id(), PathData::single(SubPath::new(anchors, true)), black_stroke(0.01, 100.0))
+}
+
+/// The miter where a closed loop of one curve meets itself is drawn in a view that shows only the
+/// page left of the loop, and moving the loop or one of its anchors redraws it. The loops are 0.5 pt
+/// high, less than a pixel, and 1.2 pt high.
+#[test]
+fn the_miter_of_a_closed_path_of_one_curve_is_drawn_and_redrawn() {
+    let opts = on_white();
+    let at_corner = Affine::translate((55.0, 50.5));
+    for length in [40.0, 100.0] {
+        let what = format!("handles {length} pt long");
+        let old = page(|d| one_curve_loop(d, length));
+        for view in [Affine::IDENTITY, at_corner * Affine::scale(4.0) * at_corner.inverse()] {
+            let whole = Renderer::new().render(&old, PAGE, PAGE, view, &opts);
+            assert!(whole.pixel(48, 50)[0] < 230, "{what}: the miter reaches pixel (48, 50): {:?}", whole.pixel(48, 50));
+            assert_tiles_match(&mut Renderer::new(), &old, view, &opts, &whole, &what);
+        }
+        let id = old.layers[0].children().unwrap()[0].id;
+        assert_covers_the_change(&old, &moved_by(&old, &[id], (0.0, 12.0)), Affine::IDENTITY, &opts, &what);
+        for anchor in [0, 1] {
+            let new = move_anchor(&old, id, anchor, Vec2::new(0.0, -1.0));
+            assert_covers_the_change(&old, &new, Affine::IDENTITY, &opts, &format!("{what}, anchor {anchor} moved"));
+        }
+    }
+}
+
 /// Moving the anchor of a corner redraws its miter, on a path of three anchors and on one with
 /// enough of them to be measured only round the anchors that moved.
 #[test]

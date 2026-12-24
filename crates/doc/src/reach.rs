@@ -36,10 +36,11 @@ fn square_corners(mut out: Rect, segs: &[PathSeg], side: f64) -> Rect {
 }
 
 /// The joints between consecutive segments (and, `closed`, where the subpath closes): the point
-/// and the unit tangents in and out.
+/// and the unit tangents in and out. The one segment of a closed subpath, a curve that ends where it
+/// starts, meets itself there.
 fn joints(segs: &[PathSeg], closed: bool) -> impl Iterator<Item = (Point, Vec2, Vec2)> + '_ {
     let n = segs.len();
-    let pairs = if closed && n > 1 { n } else { n.saturating_sub(1) };
+    let pairs = if closed { n } else { n.saturating_sub(1) };
     (0..pairs).map(move |i| {
         let (a, b) = (&segs[i], &segs[(i + 1) % n]);
         (a.end(), tangent(a, 1.0), tangent(b, 0.0))
@@ -387,7 +388,8 @@ impl StrokeLayer {
 
     /// The tip of the miter spike this stroke paints where segment `b` follows segment `a` in a
     /// subpath of its path (`closed`: a closed one), both with length ([`has_length`]), or `None`
-    /// when the join is not a miter, the path does not turn there or the miter limit bevels it.
+    /// when the join is not a miter, the path does not turn there or the miter limit bevels it. The
+    /// only segment with length of a closed subpath follows itself.
     pub fn miter_tip(&self, closed: bool, a: &PathSeg, b: &PathSeg) -> Option<Point> {
         let side = self.side_reach(closed);
         if self.join != LineJoin::Miter || side <= 0.0 {
@@ -1872,6 +1874,78 @@ mod tests {
         .bounds_on(&hat, hat.bounding_box());
         let corner = 10.0 / (10.0_f64 * 10.0 + 50.0 * 50.0).sqrt();
         assert!((b.y0 + 1.0).abs() < 1e-9 && (b.y1 - 50.0 - corner).abs() < 1e-9, "{b:?}");
+    }
+
+    /// A closed loop of one curve whose corner at (0, 0) points left: a stroke's miter there is 5/3
+    /// times half its weight long.
+    fn teardrop() -> BezPath {
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        bp.curve_to((40.0, -30.0), (40.0, 30.0), (0.0, 0.0));
+        bp.close_path();
+        bp
+    }
+
+    #[test]
+    fn a_closed_path_of_one_curve_reaches_as_far_as_the_miter_at_its_corner() {
+        // The same loop between segments without length, as a path of two anchors at one point has.
+        let mut padded = BezPath::new();
+        padded.move_to((0.0, 0.0));
+        padded.line_to((0.0, 0.0));
+        padded.extend(teardrop().elements()[1..2].iter().copied());
+        padded.line_to((0.0, 0.0));
+        padded.close_path();
+        let miter = |limit: f64, align: StrokeAlign| stroke(12.0, |s| (s.miter_limit, s.align) = (limit, align));
+        let join = |join: LineJoin| stroke(12.0, |s| s.join = join);
+        for (name, bp) in [("loop", teardrop()), ("loop beside segments without length", padded)] {
+            // A bevel ends at the corners of the curve's two ends, 3/5 of half the weight left.
+            for (what, st, left) in [
+                ("a limit above the miter", miter(1.7, StrokeAlign::Center), 10.0),
+                ("a limit below it", miter(1.6, StrokeAlign::Center), 3.6),
+                ("a bevel join", join(LineJoin::Bevel), 3.6),
+                ("a round join", join(LineJoin::Round), 6.0),
+                ("an outside stroke", miter(1.7, StrokeAlign::Outside), 20.0),
+                ("an inside stroke", miter(1.7, StrokeAlign::Inside), 0.0),
+            ] {
+                let b = st.bounds_on(&bp, bp.bounding_box());
+                assert!((b.x0 + left).abs() < 1e-9, "{name}, {what}: {b:?} ends {left} pt left of the corner");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_path_that_folds_back_along_a_line_has_no_miter() {
+        let curve = |a: (f64, f64), b: (f64, f64)| {
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.curve_to(a, b, (0.0, 0.0));
+            bp.close_path();
+            bp
+        };
+        let mut line = polyline(&[(0.0, 0.0), (40.0, 0.0)]);
+        line.close_path();
+        for (name, bp) in [
+            ("a line out and back", line),
+            ("a curve out and back", curve((40.0, 0.0), (40.0, 0.0))),
+            ("a curve that runs on through its start", curve((40.0, 0.0), (-40.0, 0.0))),
+        ] {
+            let at = |join: LineJoin| stroke(12.0, |s| (s.join, s.miter_limit) = (join, 1e6)).bounds_on(&bp, bp.bounding_box());
+            assert_eq!(at(LineJoin::Miter), at(LineJoin::Bevel), "{name}");
+        }
+    }
+
+    #[test]
+    fn clicks_hit_the_miter_of_a_closed_path_of_one_curve() {
+        let bp = teardrop();
+        let (on, past) = (Point::new(-9.0, 0.0), Point::new(-10.5, 0.0));
+        let across = |st: &StrokeLayer, x: f64| st.hits_segment(&bp, FillRule::NonZero, Point::new(x, -5.0), Point::new(x, 5.0));
+        let miter = stroke(12.0, |s| s.miter_limit = 1.7);
+        assert!(miter.hits(&bp, FillRule::NonZero, on, 0.1) && across(&miter, on.x), "in the miter");
+        assert!(!miter.hits(&bp, FillRule::NonZero, past, 0.1) && !across(&miter, past.x), "past the miter");
+        let (low, round) = (stroke(12.0, |s| s.miter_limit = 1.6), stroke(12.0, |s| s.join = LineJoin::Round));
+        for (what, st) in [("beveled by the limit", low), ("a round join", round)] {
+            assert!(!st.hits(&bp, FillRule::NonZero, on, 0.1) && !across(&st, on.x), "{what}");
+        }
     }
 
     #[test]
