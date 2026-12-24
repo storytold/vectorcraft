@@ -551,8 +551,8 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
 
 /// `n`, a live object in an instance's art, evaluated so that the instance's fill and stroke effects
 /// reach what it draws: the canvas outlines the type in it, and print does through its outliner.
-/// Both mark the filled paths that were character strokes, so the stroke effects reach those.
-/// `None` when print refuses it.
+/// Both mark the filled paths that were character strokes, or strokes an envelope with Distort
+/// Appearance outlined, so the stroke effects reach those. `None` when print refuses it.
 fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let Some((_, reserve, outline)) = transfer.print else {
         let _marked = MarkedStrokes::enter();
@@ -571,30 +571,25 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
         row_member_art(node, RowTransfer { print, level: transfer.level + level, ..transfer })
     };
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
-    // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
-    // envelope charges each baked or separated node before it maps it.
-    let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node)).flatten();
-    let type_appearance = |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node)).flatten();
-    let clip_appearance = |node: &Node| charge(0).then(|| crate::live::bake_clip_appearance(node)).flatten();
     // The envelope charges what the split returns, so the split itself charges nothing; it only
     // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
     let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
     let separate_type_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
-    let separate_clip_paint = |node: &Node| charge(0).then(|| separate_clip(node)).flatten();
-    let hooks = Hooks {
-        live_member: Some(&live_member),
-        enter_member: Some(&later_effects_of),
-        outline_at_depth: Some(DepthOutliner::new(&outline)),
-        appearance: Some(&appearance),
-        type_appearance: Some(&type_appearance),
-        clip_appearance: Some(&clip_appearance),
-        separate_clip: Some(&separate_type_clip),
-        separate_clip_paint: Some(&separate_clip_paint),
-        symbols: transfer.doc,
-        reserve: Some(&charge),
-        ..Default::default()
-    };
-    let art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
+    // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
+    // envelope charges each baked or separated node before it maps it.
+    let _marked = MarkedStrokes::enter();
+    let art = crate::live::with_distort_hooks(transfer.doc, Some(&charge), |h| {
+        let hooks = Hooks {
+            live_member: Some(&live_member),
+            enter_member: Some(&enter_member),
+            outline_at_depth: Some(DepthOutliner::new(&outline)),
+            separate_clip: Some(&separate_type_clip),
+            symbols: transfer.doc,
+            reserve: Some(&charge),
+            ..h
+        };
+        vectorcraft_doc::live::expand_deep_hooks(n, hooks)
+    });
     (!refused.get()).then_some(art)
 }
 
@@ -619,8 +614,16 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     if reserve(growth) { art } else { empty() }
 }
 
-/// [`Hooks::enter_member`] for `n`: while the live objects in a group, layer or live object are
-/// evaluated, its Transform effects count among those their raster effects still go through
+/// [`Hooks::enter_member`] for `n`: [`later_effects_of`], and while the live objects in a group or
+/// layer that takes the shapes of its members are evaluated, envelopes give the shapes of their
+/// paths ([`PathShapes`]).
+fn enter_member(n: &Node) -> Option<Box<dyn std::any::Any>> {
+    let (later, shapes) = (later_effects_of(n), PathShapes::for_members_of(n));
+    (later.is_some() || shapes.is_some()).then(|| Box::new((later, shapes)) as Box<dyn std::any::Any>)
+}
+
+/// While the live objects in `n`, a group, layer or live object, are evaluated, the Transform
+/// effects of `n` count among those their raster effects still go through
 /// ([`crate::raster::LaterGroups`]). `None` for an Intertwine, which takes no geometry effects, for
 /// paths, and for an object whose 3D effect keeps its effects on it
 /// ([`crate::group::members_as_drawn`], [`builds_solid`]). The boundary's effects on a distorted
@@ -652,13 +655,18 @@ fn boundary_later_effects(n: &Node) -> Option<crate::raster::LaterGroups> {
 }
 
 thread_local! {
-    /// Do the outlines of type mark the character strokes that became filled paths
-    /// ([`MarkedStrokes`])?
+    /// Are the strokes that become filled paths marked ([`MarkedStrokes`])?
     static MARKED_STROKES: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Until it is dropped, the outlines of type mark the character strokes that became filled paths
-/// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]), as print's own outlines do.
+/// Should a stroke that becomes a filled path be marked now ([`MarkedStrokes`])?
+pub(crate) fn marks_strokes() -> bool {
+    MARKED_STROKES.get()
+}
+
+/// Until it is dropped, the outlines of type and [`crate::bake_appearance`] mark the strokes that
+/// became filled paths ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]), as print's own
+/// outlines mark those of type.
 struct MarkedStrokes(bool);
 
 impl MarkedStrokes {
@@ -670,6 +678,39 @@ impl MarkedStrokes {
 impl Drop for MarkedStrokes {
     fn drop(&mut self) {
         MARKED_STROKES.set(self.0);
+    }
+}
+
+thread_local! {
+    /// Do envelopes give the shapes of their paths ([`PathShapes`])?
+    static PATH_SHAPES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, an envelope evaluated for effects ([`crate::live::with_distort_hooks`])
+/// gives the paths it bends with their own fills and strokes, and no outline of a stroke: a
+/// compound shape, a Pathfinder operation, a clipping path or a group's own fill or stroke takes the
+/// shapes of the paths.
+pub(crate) struct PathShapes(bool);
+
+impl PathShapes {
+    pub(crate) fn enter() -> Self {
+        Self(PATH_SHAPES.replace(true))
+    }
+
+    /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
+    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own.
+    fn for_members_of(n: &Node) -> Option<Self> {
+        (crate::group::has_pathfinder(n) || crate::group::has_own_paint(n)).then(Self::enter)
+    }
+
+    pub(crate) fn on() -> bool {
+        PATH_SHAPES.get()
+    }
+}
+
+impl Drop for PathShapes {
+    fn drop(&mut self) {
+        PATH_SHAPES.set(self.0);
     }
 }
 
@@ -1797,7 +1838,7 @@ fn outline_text_art<E>(
         // A stroke outlined for a nonuniform placement is now a filled path, but it still
         // receives the effects of the original stroke row.
         if let Some(stroke) = &mut stroke {
-            if print || MARKED_STROKES.get() {
+            if print || marks_strokes() {
                 stroke.extras_mut().outlined_text_stroke = true;
             }
             for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
@@ -2167,7 +2208,8 @@ fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
 /// ([`Hooks::live_member`]), and its raster effects follow the Transform
 /// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). An
 /// instance that art still holds ends the art of a symbol that holds itself, so it stays an
-/// instance. The effects of `n` itself are left to the caller.
+/// instance. The effects of `n` itself are left to the caller. An envelope bends its strokes and
+/// effects as its options ask, except for [`PathShapes`].
 /// `reserve` is charged for live art while it is generated. It is given only with an `outline` that
 /// leaves symbol instances in place, and a placed document is then expanded without `file_art`,
 /// which does not charge what it makes.
@@ -2210,17 +2252,20 @@ fn resolved(
         note_instances(&art, &mut finished.borrow_mut());
         Some(art)
     };
-    let hooks = Hooks {
-        outline_at_depth: Some(DepthOutliner::new(&inner)),
-        separate_clip: Some(&separate),
-        symbols: doc,
-        placed_art: if reserve.is_none() { Some(&placed) } else { None },
-        live_member: Some(&live_member),
-        enter_member: Some(&later_effects_of),
-        reserve,
-        ..Default::default()
-    };
-    let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
+    let _shapes = PathShapes::for_members_of(n);
+    let mut art = crate::live::with_distort_hooks(paint_doc, reserve, |h| {
+        let hooks = Hooks {
+            outline_at_depth: Some(DepthOutliner::new(&inner)),
+            separate_clip: Some(&separate),
+            symbols: doc,
+            placed_art: if reserve.is_none() { Some(&placed) } else { None },
+            live_member: Some(&live_member),
+            enter_member: Some(&enter_member),
+            reserve,
+            ..h
+        };
+        vectorcraft_doc::live::expand_deep_hooks(n, hooks)
+    });
     instances_as_art(doc, paint_doc, &mut art, outline, nodes, shown, &finished.borrow());
     art
 }
@@ -2288,6 +2333,7 @@ fn instances_as_art(
 ) {
     let Some(ch) = n.children_mut() else { return };
     for c in ch.iter_mut() {
+        let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             if finished.contains_key(&Arc::as_ptr(c)) {
                 continue;
@@ -3352,17 +3398,20 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
             let _later = later_effects_of(art);
             let live_member = |m: &Node, _: usize| live_member(m, Some(&hook_charge));
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
-            let hooks = Hooks {
-                outline: Some(&outline_text),
-                outline_clip: Some(&clipping_text_runs),
-                separate_clip: Some(&separate_type_paint),
-                symbols: doc,
-                reserve: Some(&hook_charge),
-                live_member: Some(&live_member),
-                enter_member: Some(&later_effects_of),
-                ..Default::default()
-            };
-            let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
+            let _shapes = PathShapes::for_members_of(art);
+            let mut out = crate::live::with_distort_hooks(doc, Some(&hook_charge), |h| {
+                let hooks = Hooks {
+                    outline: Some(&outline_text),
+                    outline_clip: Some(&clipping_text_runs),
+                    separate_clip: Some(&separate_type_paint),
+                    symbols: doc,
+                    reserve: Some(&hook_charge),
+                    live_member: Some(&live_member),
+                    enter_member: Some(&enter_member),
+                    ..h
+                };
+                vectorcraft_doc::live::expand_deep_hooks(art, hooks)
+            });
             let expanded = out.count_with_masks();
             outline_nested_text(doc, &mut out, false);
             let outlined = out.count_with_masks().saturating_sub(expanded);
@@ -7727,6 +7776,121 @@ mod row_effect_transfer_tests {
             }
         });
         assert_eq!(moves, [(false, vec![3.0]), (true, vec![7.0])], "the letter's fill, then its stroke");
+    }
+
+    /// The stroke that an envelope with Distort Appearance in symbol art outlines takes the
+    /// instance's stroke effects, not its fill effects, and its pattern fill takes the fill effects
+    /// as one fill, on the canvas and in print.
+    #[test]
+    fn strokes_an_envelope_outlines_take_the_instances_stroke_effects() {
+        use vectorcraft_doc::color::{Color, Paint};
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dot"), Paint::solid(Color::BLACK), 10.0);
+        let square = Node::path(NodeId(21), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), look);
+        let art = Node::new(
+            NodeId(20),
+            NodeKind::Envelope {
+                content: vec![Arc::new(square)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() },
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut doc = Document::new(500.0, 500.0);
+        let tile = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let dot = Node::path(NodeId(9), shapes::rectangle(tile), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mut pattern = vectorcraft_doc::PatternDef::new("Dot", vec![Arc::new(dot)]);
+        pattern.tile = tile;
+        doc.patterns.push(pattern);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let transform = |by: f64| Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": by }), visible: true };
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.effects.push(transform(3.0));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
+        stroke.effects.push(transform(7.0));
+        instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+
+        let mut canvas = art.clone();
+        add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+        let outline = |_: &Node, _: usize, _: usize, _: bool| None;
+        let mut print = art;
+        assert!(transfer.transfer_instance(&instance, &mut print, &|_| true, &outline, &HashSet::new()).is_some());
+        for (what, art) in [("canvas", canvas), ("print", print)] {
+            // Whether each painted row is a fill with a pattern, a plain fill or a stroke, and the
+            // moves of its effects.
+            let mut rows = vec![];
+            art.walk(&mut |n| {
+                for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                    let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
+                    let kind = match item {
+                        AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }) => "pattern",
+                        AppearanceItem::Fill(_) => "fill",
+                        AppearanceItem::Stroke(_) => "stroke",
+                    };
+                    rows.push((kind, by));
+                }
+            });
+            assert_eq!(rows, [("pattern", vec![3.0]), ("fill", vec![7.0])], "{what}: the fill, then the outlined stroke");
+        }
+    }
+
+    /// A stroke with a gradient along it stays a stroke in an envelope that effects then reshape, and
+    /// takes the instance's stroke effects, on the canvas and in print.
+    #[test]
+    fn a_stroke_with_a_gradient_along_it_in_an_envelope_takes_the_instances_stroke_effects() {
+        use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut square = Node::path(NodeId(21), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default());
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(gradient, 10.0);
+        stroke.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        square.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let art = Node::new(
+            NodeId(20),
+            NodeKind::Envelope {
+                content: vec![Arc::new(square)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let mut doc = Document::new(500.0, 500.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let transform = |by: f64| Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": by }), visible: true };
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.effects.push(transform(3.0));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
+        stroke.effects.push(transform(7.0));
+        instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+
+        let mut canvas = art.clone();
+        add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+        let mut print = art;
+        assert!(transfer.transfer_instance(&instance, &mut print, &|_| true, &|_, _, _, _| None, &HashSet::new()).is_some());
+        for (what, art) in [("canvas", canvas), ("print", print)] {
+            let (mut strokes, mut meshes) = (vec![], 0);
+            art.walk(&mut |n| {
+                meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_)));
+                for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                    let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
+                    strokes.push((matches!(item, AppearanceItem::Stroke(_)), by));
+                }
+            });
+            assert_eq!((strokes, meshes), (vec![(true, vec![7.0])], 0), "{what}");
+        }
     }
 
     /// On the canvas, the letters that a placed document in symbol art shows take the instance's fill
