@@ -308,8 +308,9 @@ pub(crate) fn transform_map(b: Rect, p: &Value, seed: u64) -> (Affine, usize) {
 }
 
 /// The one transformation of the Transform effect with params `p` on an object of bounds `b`
-/// (the reference point lies on them; `seed` for Random), whatever Transform Objects says. Each
-/// copy applies it once more to the last.
+/// (the reference point lies on them, with the room of the raster effects before the effect that `p`
+/// holds, [`crate::raster::reference_box`]; `seed` for Random), whatever Transform Objects says.
+/// Each copy applies it once more to the last.
 pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let random = flag(p, "random", false);
     // The share (0..1) of value `k` applied.
@@ -317,7 +318,7 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let scale = |key: &str, k: u64| 1.0 + (num(p, key, 100.0).clamp(-MAX_SCALE, MAX_SCALE) / 100.0 - 1.0) * share(k);
     let moved = |key: &str, k: u64| num(p, key, 0.0).clamp(-MAX_MOVE, MAX_MOVE) * share(k);
     let reflect = |key: &str| if flag(p, key, false) { -1.0 } else { 1.0 };
-    let o = craft_geom::reference_point(b, num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
+    let o = craft_geom::reference_point(crate::raster::reference_box(b, p, seed), num(p, "reference", 4.0).clamp(0.0, 8.0) as usize).to_vec2();
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
     Affine::translate(Vec2::new(moved("moveH", 2), moved("moveV", 3)) + o)
         * Affine::rotate(-(num(p, "rotate", 0.0) * share(4)).to_radians())

@@ -1045,6 +1045,7 @@ fn every_layer_preset() -> Document {
 
 /// #6502: Yellow, Magenta and Cyan (presets 4, 5 and 6) are written as the file's indexes 6, 4
 /// and 5, with their own RGB beside them; every other preset keeps its position.
+// test-lint: allow census the file holds each preset's own index, color and name, written out from the rule above
 #[test]
 fn layer_presets_are_written_with_the_files_colour_index() {
     let text = program(&every_layer_preset());
@@ -1485,6 +1486,7 @@ fn art_the_slice_does_not_cover_is_written_as_plain_paths() {
     assert_eq!(kinds, ["path", "compound", "image", "group", "instance"]);
     let mut all = vec![];
     paths(&layer[3..4], &mut all);
+    assert!(!all.is_empty(), "the type is drawn");
     assert!(all.iter().all(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })));
     // The gradient as a gradient, drawing as it did.
     let bounds = Rect::new(10.0, 10.0, 30.0, 30.0);
@@ -2914,6 +2916,7 @@ fn a_hidden_opacity_mask_art_root_reads_back_shown() {
     }
     let back = read_back(&doc);
     let roots: Vec<_> = back.layers[0].children().unwrap().iter().map(|o| o.extras().mask.as_ref().unwrap().art.clone()).collect();
+    // test-lint: allow all-unguarded the guard of the pattern asks for 2 children first
     assert!(matches!(roots.as_slice(), [p, g] if p.visible && g.visible
         && matches!(p.kind, NodeKind::Path { .. })
         && matches!(&g.kind, NodeKind::Group { children, clip: false } if children.len() == 2 && children.iter().all(|c| c.visible))));
@@ -13624,7 +13627,7 @@ fn other_warped_images_are_written_as_their_drawn_art() {
         assert!(!program_shown(&doc).contains("1 (Anon"), "{what}");
         let back = read_back(&doc);
         let art = back.layers[0].children().unwrap();
-        assert!(art.iter().all(|n| n.appearance.effects.is_empty()), "{what}: {art:#?}");
+        assert!(!art.is_empty() && art.iter().all(|n| n.appearance.effects.is_empty()), "{what}: {art:#?}");
     }
 }
 
@@ -16730,12 +16733,13 @@ fn an_envelope_mapping_from_its_contents_strokes_is_read_back() {
     }
     let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
     options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
-    let margin = options.bounds_margin;
+    let margin: [f32; 4] = options.bounds_margin;
     assert!(margin.iter().all(|m| *m > 0.0), "{margin:?}");
     doc.insert(Some(layer), usize::MAX, envelope).unwrap();
     let (back, warnings, notes) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
     let NodeKind::Envelope { options, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    // test-lint: allow all-unguarded both margins are [f32; 4]
     assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
 }
 
@@ -16766,6 +16770,7 @@ fn a_stroked_straight_line_mapping_from_its_stroke_is_read_back() {
     let (back, warnings, notes) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
     let NodeKind::Envelope { options, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    // test-lint: allow all-unguarded both margins are [f32; 4]
     assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
 }
 
@@ -16860,6 +16865,7 @@ fn large_canvas_envelope_stroke_margin_round_trips_on_both_ai_routes() {
             let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
             options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
             let want = *options;
+            // test-lint: allow all-unguarded the margin is [f32; 4]
             assert!(want.bounds_margin.iter().all(|m| *m > 0.0), "{what}: {want:?}");
             let layer = doc.layers[0].id;
             doc.insert(Some(layer), usize::MAX, envelope).unwrap();
@@ -16869,6 +16875,7 @@ fn large_canvas_envelope_stroke_margin_round_trips_on_both_ai_routes() {
                 let what = format!("{what}, {route}");
                 let NodeKind::Envelope { content, options, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
                 let margin = options.bounds_margin;
+                // test-lint: allow all-unguarded both margins are [f32; 4]
                 assert!(margin.iter().zip(want.bounds_margin).all(|(a, b)| (a - b).abs() < 1e-4), "{what}: {margin:?} {want:?}");
                 assert_eq!(EnvelopeOptions { bounds_margin: want.bounds_margin, ..*options }, want, "{what}");
                 let widths: Vec<f64> = content.iter().filter_map(|c| c.appearance.stroke().map(|s| s.width)).collect();
