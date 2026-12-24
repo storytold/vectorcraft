@@ -10644,6 +10644,65 @@ fn an_object_whose_outline_moves_away_from_its_gradient_keeps_its_drawn_look() {
     assert!(matches!(fill(&a[0]), Paint::Gradient(_)), "{:?}", fill(&a[0]));
 }
 
+#[test]
+fn a_gradient_under_zig_zag_lies_where_the_drawn_look_places_it() {
+    // GUARDS: a path or compound path that opened with Zig Zag live kept its own gradient, wherever
+    // the drawn look placed the gradient.
+    let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
+    let one = "3 /Real (amount) ,\n1 /Real (absoluteness) ,\n1 /Real (ridges) ,\n0 /Real (roundness) ,\n";
+    let styles = distort_styles("Adobe Zigzag", one, gradient);
+    // `path` filled with `G` from (`x`, 20), `length` pt to the right.
+    let shaded = |x: f64, length: f64, path: &str| format!("Bb\n1 (G) {x} 20 0 {length} 1 0 0 1 0 0 Bg\n{path}F\n0 BB\n");
+    // An object `own` with its drawn look `look`.
+    let hidden = |art_: &str| format!("%_{}\n", art_.trim_end().replace('\n', "\n%_"));
+    let object = |look: &str, own: &str| format!("0 Ae\nu\n{look}U\n{}1 (Bent) XW\n", hidden(own));
+    let read = |art_: &str| read_ok(&format!("{GRADIENT_G}{styles}{}", layer(art_)));
+    // A line and its outline under Zig Zag of 3 pt with one ridge per segment, worked out by hand.
+    let (line, ridged) = ("20 20 m\n60 20 L\n", "20 23 m\n40 17 L\n60 23 L\n");
+    // The same with a second line 20 pt up the page, as compound paths: each paints as its last path.
+    let own_pair = format!("*u\n{line}N\n{}*U\n", shaded(20.0, 40.0, "20 40 m\n60 40 L\n"));
+    let ridged_pair = format!("*u\n{}{}*U\n", shaded(20.0, 40.0, ridged), shaded(17.0, 46.0, "20 43 m\n40 37 L\n60 43 L\n"));
+    let own = shaded(20.0, 40.0, line);
+    for (what, art_, x, length) in [
+        ("placed as the object's own", object(&shaded(20.0, 40.0, ridged), &own), 20.0, 40.0),
+        ("placed elsewhere", object(&shaded(17.0, 46.0, ridged), &own), 17.0, 46.0),
+        ("placed elsewhere on a compound path", object(&ridged_pair, &own_pair), 17.0, 46.0),
+        // A copy on `%_` lines in the look isn't drawn. A look that draws nothing leaves the object
+        // its own gradient.
+        ("a look with a copy", object(&format!("{}{}", hidden(&shaded(25.0, 30.0, ridged)), shaded(17.0, 46.0, ridged)), &own), 17.0, 46.0),
+        ("a look of a copy only", object(&hidden(&shaded(17.0, 46.0, ridged)), &own), 20.0, 40.0),
+        ("an empty look", object("", &own), 20.0, 40.0),
+    ] {
+        let r = read(&art_);
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
+        assert_eq!(e.id, "distort.zigZag", "{what}");
+        let Paint::Gradient(g) = fill(&a[0]) else { panic!("{what}: {:?}", a[0].appearance) };
+        let geom = g.geom.expect("the gradient is placed");
+        // The object's first point is (20, 20) in the file.
+        let first = a[0].children().map_or(&a[0], |c| &c[0]).path_data().expect("a path").subpaths[0].anchors[0].p;
+        let (from, to) = (geom.start - first, geom.end - first);
+        assert!((from.x - (x - 20.0)).abs() < 1e-6 && from.y.abs() < 1e-6, "{what}: starts at {from:?}");
+        assert!((to.x - (x + length - 20.0)).abs() < 1e-6 && to.y.abs() < 1e-6, "{what}: ends at {to:?}");
+    }
+    // A look without the gradient, or with it in two places, says nothing about where it lies.
+    let two = format!("{}{}", shaded(17.0, 46.0, ridged), shaded(20.0, 40.0, ridged));
+    let solid = format!("{RED}{ridged}F\n");
+    let unseen = format!("1 Xw\n{}0 Xw\n{solid}", shaded(17.0, 46.0, ridged));
+    for (what, look) in
+        [("a look in a solid color", solid), ("a look with the gradient on a hidden path", unseen), ("a look with two placements", two)]
+    {
+        let r = read(&object(&look, &own));
+        assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: {a:#?}");
+        assert!(a[0].appearance.effects.is_empty(), "{what}: {a:#?}");
+    }
+}
+
 /// A group with style `Bent`, its drawn look one path, holding a red and a blue square.
 fn distort_group() -> String {
     let hidden = |color: &str, x: f64| format!("{color}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0)).replace('\n', "\n%_");

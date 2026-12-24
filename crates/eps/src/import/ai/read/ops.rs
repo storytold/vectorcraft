@@ -927,6 +927,7 @@ impl<'a> Reader<'a> {
                     kept: &self.brushes_kept.kept,
                     bending: &self.brushes_kept.bending,
                     arrowheads: &self.arrowheads,
+                    copies: (!hidden).then_some(&self.hidden_ids),
                     space,
                 },
             )
@@ -1235,6 +1236,9 @@ struct StylePaints<'a> {
     bending: &'a HashMap<String, f64>,
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
+    /// The objects read from `%_` lines, which a drawn look doesn't draw; none for a look that is on
+    /// such lines itself.
+    copies: Option<&'a HashSet<NodeId>>,
     space: Affine,
 }
 
@@ -1255,10 +1259,19 @@ fn tick(vals: &[V]) -> Option<(Affine, Rect, String)> {
 /// The gradients and patterns `look` paints with, placed as it draws them, by their swatch's name
 /// (the first of each; a pattern's name after `PATTERN_KEY`). With `fill_patterns`, a pattern only
 /// where the look fills with it: a style's pattern is a fill, so a path's stack takes it from the
-/// look's fills alone (type keeps taking it from either). `moved` gets each pattern that the look
-/// also places elsewhere than its first placement.
-fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut HashSet<String>, fill_patterns: bool, depth: usize) {
-    if depth > MAX_DEPTH {
+/// look's fills alone (type keeps taking it from either). `moved` gets the key of each gradient and
+/// pattern that the look also places elsewhere than its first placement. A compound path draws with
+/// its own paint, so the paints its members were read with are left out, as are the objects
+/// that aren't `drawn`.
+fn placed_paints(
+    look: &Node,
+    out: &mut HashMap<String, Paint>,
+    moved: &mut HashSet<String>,
+    fill_patterns: bool,
+    drawn: &dyn Fn(&Node) -> bool,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH || !drawn(look) {
         return;
     }
     for item in &look.appearance.items {
@@ -1270,7 +1283,7 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
         if let Some(key) = key {
             match out.get(&key) {
                 Some(first) => {
-                    if matches!(first, Paint::Pattern { .. }) && first != item.paint() {
+                    if first != item.paint() {
                         moved.insert(key);
                     }
                 }
@@ -1280,8 +1293,11 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
             }
         }
     }
+    if matches!(look.kind, NodeKind::Compound { .. }) {
+        return;
+    }
     for c in look.children().into_iter().flatten() {
-        placed_paints(c, out, moved, fill_patterns, depth + 1);
+        placed_paints(c, out, moved, fill_patterns, drawn, depth + 1);
     }
 }
 
@@ -1558,23 +1574,42 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     {
         return None;
     }
+    // Zig Zag on an object other than type. The live effect leaves a gradient where it is placed, so
+    // the drawn look says where that is, unless it draws nothing: the object then keeps its own.
+    let zig_zag = !slot && st.effects.iter().any(|e| e.id == "distort.zigZag");
+    let none = HashSet::new();
+    let copies = paints.copies.unwrap_or(&none);
+    let as_look = zig_zag && draws_as_shown(look, copies);
+    // The objects of the look whose paints count: under Zig Zag, those it draws (as `draws_as_shown`
+    // has them, a hidden look with every object in it shown).
+    let drawn = |n: &Node| !zig_zag || (!copies.contains(&n.id) && (n.visible || !look.visible));
     // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
+    // What the drawn look calls that gradient when the style doesn't name it.
+    let own_name = match own_gradient.map(|f| &f.paint) {
+        Some(Paint::Gradient(g)) if as_look && gradients == 1 => g.swatch.as_deref(),
+        _ => None,
+    };
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
     // drawn look has each where the app placed it.
     let (mut placed, mut moved) = (HashMap::new(), HashSet::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, 0);
+    placed_paints(look, &mut placed, &mut moved, stacked, &drawn, 0);
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the
     // first placement of each name, and which of several is the style's isn't known. The same
-    // placement again (a compound path's look fills each subpath) is still one.
-    if stacked {
+    // placement again (a look with a path per fill of it) is still one. A gradient under Zig Zag is
+    // taken from the look the same way, and only where the look places it one way: the object's own
+    // can lie elsewhere than the drawn outline has it.
+    if stacked || as_look {
         let (mut seen, mut seen_patterns) = (HashSet::new(), HashSet::new());
         let placed_apart = st.items.iter().all(|i| match i {
-            StyleItem::Gradient { name: Some(n), .. } => seen.insert(n) && placed.contains_key(paints.names.get(Global::Gradient, n)),
-            StyleItem::Gradient { name: None, .. } => false,
+            StyleItem::Gradient { name, .. } => name
+                .as_ref()
+                .map(|n| paints.names.get(Global::Gradient, n))
+                .or(own_name)
+                .is_some_and(|key| seen.insert(key) && placed.contains_key(key) && !(as_look && moved.contains(key))),
             StyleItem::Pattern { name, .. } => {
                 let key = format!("{PATTERN_KEY}{}", paints.names.get(Global::Pattern, name));
                 seen_patterns.insert(key.clone()) && placed.contains_key(&key) && !moved.contains(&key)
@@ -1598,10 +1633,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
             StyleItem::Fill(paint) => AppearanceItem::Fill(FillLayer::new(paint.clone())),
             StyleItem::Gradient { name, angle } => {
                 // The drawn look's gradients are keyed by the names they got in the document.
-                let paint = match (name.as_ref().and_then(|n| placed.get(paints.names.get(Global::Gradient, n))), gradients, own_gradient) {
-                    // Other objects than type: the object's own, as they always were (a stack's
+                let shown = name.as_ref().map(|n| paints.names.get(Global::Gradient, n)).or(own_name);
+                let paint = match (shown.and_then(|n| placed.get(n)), gradients, own_gradient) {
+                    // Other objects than type: the object's own (a stack's, and one under Zig Zag,
                     // where its drawn look places it).
-                    (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
+                    (_, 1, Some(own)) if !slot && !stacked && !as_look => own.paint.clone(),
                     (Some(p), ..) => p.clone(),
                     (None, 1, Some(own)) => own.paint.clone(),
                     _ => {
@@ -1654,7 +1690,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let appearance = Appearance { items, effects: st.effects.clone(), contents_index };
     // Zig Zag's ridges are placed by VectorCraft's own rule: on objects other than type it is kept
     // only where they draw the outline the drawn look has.
-    if !slot && st.effects.iter().any(|e| e.id == "distort.zigZag") && !draws_look_outline(object, &appearance, look) {
+    if zig_zag && !draws_look_outline(object, &appearance, look) {
         return None;
     }
     heads_placed(object, look, appearance, paints.space)
@@ -2378,6 +2414,7 @@ mod tests {
             kept: &[true],
             bending: &bending,
             arrowheads: &HashMap::new(),
+            copies: None,
             space: Affine::IDENTITY,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);
@@ -2425,6 +2462,7 @@ mod tests {
             kept: &[],
             bending: &bending,
             arrowheads: &HashMap::new(),
+            copies: None,
             space: Affine::IDENTITY,
         };
         let look = Node::group(NodeId(1), vec![square(2, Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)))]);

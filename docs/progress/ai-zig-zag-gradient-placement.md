@@ -1,0 +1,1 @@
+`.ai` and EPS editing data: a path or compound path that opens with Zig Zag live has its gradient fill where the file's drawn look places it, instead of where the object's own gradient lies. A look that draws something but not with the style's gradient, or that places it in more than one place, stays as the drawn look with the existing note. Both rules are VectorCraft's own.
