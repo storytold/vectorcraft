@@ -105,7 +105,8 @@ fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut
     }
 }
 
-/// The brushes of the strokes of `appearance`, and the symbols and material textures of its effects.
+/// The brushes of the strokes of `appearance`, an object's own or its type path's, and the symbols
+/// and material textures of its effects. [`refs`] visits its paints.
 fn appearance_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
     appearance_graphic_refs(appearance, f);
     appearance.map_material_texture_keys(|key| f(Ref::Image(key, false)));
@@ -1177,7 +1178,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         }
         any
     };
-    let mut dst_brushes = vectorcraft_brush::library(dst);
+    let dst_brushes = vectorcraft_brush::library(dst);
     let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
     let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| a == b && !moves_art(b));
     // Likewise a symbol, pattern or brush whose art uses a resource that moves isn't the
@@ -1247,19 +1248,17 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst.patterns.push(def);
         }
     }
-    let new_brushes = copies(&brushes);
-    if !new_brushes.is_empty() {
-        for (old, new) in new_brushes {
-            if let Some(mut def) = src_brushes.iter().find(|b| b.name == old).cloned() {
-                def.name = new.to_string();
-                for a in brush_art(&mut def) {
-                    refs(a, &mut rename);
-                }
-                dst_brushes.push(def);
+    let mut new_brushes = vec![];
+    for (old, new) in copies(&brushes) {
+        if let Some(mut def) = src_brushes.iter().find(|b| b.name == old).cloned() {
+            def.name = new.to_string();
+            for a in brush_art(&mut def) {
+                refs(a, &mut rename);
             }
+            new_brushes.push(def);
         }
-        vectorcraft_brush::store(dst, &dst_brushes);
     }
+    vectorcraft_brush::append(dst, &new_brushes);
     for (old, new) in copies(&swatches) {
         if let Some(mut w) = src.swatch(old).cloned() {
             w.name = new.to_string();

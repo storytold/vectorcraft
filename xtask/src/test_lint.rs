@@ -183,6 +183,15 @@
 //!   change between them ([`font_version`]).
 //! - `tag-count`: counts of a file's elements by their tags that a test compares only with each other
 //!   ([`tag_count`]).
+//! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
+//!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
+//!   `Document` or `Node` breaks ([`fixed_bytes`]).
+//! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
+//! - `message-borrow`: an `assert_eq!` whose failure message borrows or locks what its operands still
+//!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
+//! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
+//!   a texture ([`dropped_frame`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -216,14 +225,18 @@ mod clock_step;
 mod deep_stack;
 mod default_swatch;
 mod document_date;
+mod dropped_frame;
+mod dropped_parse;
 mod export_date;
 mod fitted_bounds;
+mod fixed_bytes;
 mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
 mod link_time;
 mod memo;
+mod message_borrow;
 mod name_scopes;
 mod os_paths;
 mod panel_dialog;
@@ -237,6 +250,7 @@ mod set_compare;
 mod shared_process;
 mod shared_state;
 mod tag_count;
+mod unbounded_wait;
 mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
@@ -328,10 +342,15 @@ pub enum Rule {
     SectionName,
     FontVersion,
     TagCount,
+    UnboundedWait,
+    FixedBytes,
+    DroppedParse,
+    MessageBorrow,
+    DroppedFrame,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 43] = [
+    pub const ALL: [Rule; 48] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -375,6 +394,11 @@ impl Rule {
         Rule::SectionName,
         Rule::FontVersion,
         Rule::TagCount,
+        Rule::UnboundedWait,
+        Rule::FixedBytes,
+        Rule::DroppedParse,
+        Rule::MessageBorrow,
+        Rule::DroppedFrame,
     ];
 
     pub fn id(self) -> &'static str {
@@ -422,6 +446,11 @@ impl Rule {
             Rule::SectionName => "section-name",
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
+            Rule::UnboundedWait => "unbounded-wait",
+            Rule::FixedBytes => "fixed-bytes",
+            Rule::DroppedParse => "dropped-parse",
+            Rule::MessageBorrow => "message-borrow",
+            Rule::DroppedFrame => "dropped-frame",
         }
     }
 
@@ -514,6 +543,19 @@ impl Rule {
                 "hold `steady_fonts(FontDb::global())` from before the first read (before the app is made): the scan of the system's fonts changes the value when it ends"
             }
             Rule::TagCount => "assert the exact number of the element that the writer emits: counts of a tag it does not use are 0 on both sides",
+            Rule::UnboundedWait => {
+                "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
+            }
+            Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
+            Rule::DroppedParse => {
+                "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::MessageBorrow => {
+                "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
+            }
+            Rule::DroppedFrame => {
+                "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
         }
     }
 
@@ -2630,7 +2672,9 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
-    let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    // `wait_until` panics when a wait takes too long, which checks nothing about the result.
+    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
+    testkit.retain(|(name, ..)| name != "wait_until");
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| (krate.clone(), checking(HashSet::new(), own.iter().chain(if krate == TESTKIT { &[][..] } else { &testkit[..] }))))
@@ -2879,6 +2923,11 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(section_name::hits(&file, &ctx.sections));
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
+    hits.extend(unbounded_wait::hits(&file));
+    hits.extend(fixed_bytes::hits(&file));
+    hits.extend(dropped_parse::hits(&file));
+    hits.extend(message_borrow::hits(&file));
+    hits.extend(dropped_frame::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -17093,6 +17142,9 @@ mod tests {
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        let waits = src.replace("same", "wait_until");
+        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+        assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
     }
 
@@ -20910,7 +20962,9 @@ mod tests {
             "fn wait(q: &Q) {\n    while 3 > { q.len() } {\n        thread::sleep(D);\n    }\n}\n",
         ];
         for src in polls {
-            assert_eq!(hits(src), [], "{src}");
+            // Some of these loops never give up, which `unbounded-wait` reports.
+            let found: Vec<_> = hits(src).into_iter().filter(|h| h.1 != "unbounded-wait").collect();
+            assert_eq!(found, [], "{src}");
         }
         let timed = [
             "fn wait() {\n    for _ in 0..3 {\n        if ready() {\n            thread::sleep(D);\n        }\n    }\n}\n",
