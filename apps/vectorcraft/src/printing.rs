@@ -370,12 +370,13 @@ impl<T: Send + 'static> CatalogLookup<T> {
     }
 
     /// Wait for every worker to end, those whose answer was dropped included. `pause` waits a moment between checks
-    /// and gives false once the time is up. → whether they all ended.
+    /// and gives false once the time is up. → whether they all ended, during the last pause included.
     #[cfg(any(windows, test))]
     fn ended(&self, mut pause: impl FnMut() -> bool) -> bool {
-        while self.started.iter().any(|(_, running)| running.load(std::sync::atomic::Ordering::SeqCst)) {
+        let asking = || self.started.iter().any(|(_, running)| running.load(std::sync::atomic::Ordering::SeqCst));
+        while asking() {
             if !pause() {
-                return false;
+                return !asking();
             }
         }
         true
@@ -1054,6 +1055,24 @@ mod paper_lookup_tests {
             std::thread::yield_now();
             true
         }));
+    }
+
+    #[test]
+    fn setup_opens_when_the_last_paper_worker_ends_in_the_last_pause() {
+        use std::sync::atomic::Ordering;
+        let mut lookup = PaperLookup::default();
+        let (slow, read) = gated("Slow");
+        assert!(matches!(lookup.poll("Card", true, at(0), read), Papers::Pending));
+        let mut pauses = 0;
+        let ended = lookup.ended(|| {
+            pauses += 1;
+            let _ = slow.send(());
+            wait_until("the worker to end", || lookup.workers.load(Ordering::SeqCst) == 0);
+            // The time is up as the worker ends.
+            false
+        });
+        assert_eq!(pauses, 1, "the worker ran when the wait began");
+        assert!(ended, "no worker asks a driver any more");
     }
 
     #[test]
