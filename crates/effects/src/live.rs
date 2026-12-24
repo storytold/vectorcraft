@@ -27,6 +27,13 @@ pub fn text_outliner() -> Outliner<'static> {
 /// Pathfinder operations the symbol instances among their members. The group around the art takes
 /// the instance's box angle, and the art's boxes turn with it, as Break Link turns them.
 pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    outline_object_within(doc, n, None)
+}
+
+/// [`outline_object`], with `None` for an instance whose art `fits` turns down. Before the art is
+/// placed, it gets the objects of the symbol's art, and then the most that 9-slice guides can make of
+/// them.
+pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64) -> bool>) -> Option<Node> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
@@ -38,9 +45,14 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
             }) {
                 return None;
             }
+            // Without a placement limit, the art is not counted above.
+            let counted = || if source_count > 0 { source_count } else { sym.art.count_with_masks() };
+            if fits.is_some_and(|fits| !fits(counted() as u64)) {
+                return None;
+            }
             let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
             let mut art = doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
-                live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
+                fits.is_none_or(|fits| fits(most)) && live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
             })?;
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;

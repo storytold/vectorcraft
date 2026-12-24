@@ -2,6 +2,7 @@
 //! their symbols is stored: its strokes, effects, pattern tiles and unlinked opacity masks take the
 //! placement's scale with the rest of the art, as when the file's art is drawn under the placement.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -73,8 +74,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     if around != Later::NONE {
         // The art of these symbols counts as that of the others does.
         if nodes.left() > 0 {
-            let live =
-                LiveInstances { doc: &host, symbols: placed_symbols(file, true), nodes: SymbolNodes::default(), leave_reshaped: true, tile: None };
+            let live = LiveInstances { leave_reshaped: true, ..LiveInstances::new(&host, placed_symbols(file, true)) };
             live.nodes.restart_with(nodes.left());
             live.outline_in(&mut art, &mut shown.to_vec(), 0);
             nodes.restart_with(live.nodes.left());
@@ -113,7 +113,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
         // The file's art can itself be an instance.
         let mut root = Node::group(NodeId(0), vec![Arc::new(art)]);
         let host = file.resources(doc);
-        let live = LiveInstances { doc: &host, symbols, nodes: SymbolNodes::default(), leave_reshaped: false, tile: None };
+        let live = LiveInstances::new(&host, symbols);
         live.outline_in(&mut root, &mut vec![], 0);
         root.children_mut()?.pop().map(Arc::unwrap_or_clone)?
     } else {
@@ -201,6 +201,8 @@ struct LiveInstances<'a> {
     doc: &'a Document,
     symbols: HashSet<String>,
     nodes: SymbolNodes,
+    /// The objects that `nodes` counted before it refused some art.
+    given: Cell<u64>,
     /// Whether instances with geometry effects stay, and those in a group or layer with some: the
     /// effects are applied next, and they leave the instances' art as the canvas draws it.
     leave_reshaped: bool,
@@ -208,7 +210,27 @@ struct LiveInstances<'a> {
     tile: Option<Tile>,
 }
 
-impl LiveInstances<'_> {
+impl<'a> LiveInstances<'a> {
+    /// For the instances of `symbols` in art that isn't a pattern's tile.
+    fn new(doc: &'a Document, symbols: HashSet<String>) -> Self {
+        Self { doc, symbols, nodes: SymbolNodes::default(), given: Cell::new(0), leave_reshaped: false, tile: None }
+    }
+
+    /// The art of instance `n`, once `nodes` counts it: `None` when it refuses the art, and from then
+    /// on. Every tile of a pattern holds the same instances, so there the most objects that the art
+    /// can have must fit, and art past that is not placed.
+    fn art_of(&self, n: &Node) -> Option<Node> {
+        // The group around the art counts too. Counting `u64::MAX` refuses the art.
+        let fits = |most: u64| most < self.nodes.left() || self.nodes.charge_count(u64::MAX);
+        let fits = self.tile.is_some().then_some(&fits as &dyn Fn(u64) -> bool);
+        let art = crate::live::outline_object_within(Some(self.doc), n, fits)?;
+        if !self.nodes.charge_with_masks(&art) {
+            return None;
+        }
+        self.given.set(crate::SYMBOL_ART_MAX_NODES - self.nodes.left());
+        Some(art)
+    }
+
     /// Replaces the instances in `n`, its opacity masks included, by their art with their look and
     /// live effects. Live objects keep the instances in them, clip groups those that clip, and an
     /// instance in perspective or with paint or effects on fills and strokes of its own stays too.
@@ -225,9 +247,9 @@ impl LiveInstances<'_> {
             Some(tile) => {
                 let mut n = n.clone();
                 n.transform(tile.inverse, false);
-                crate::live::outline_object(Some(self.doc), &n)
+                self.art_of(&n)
             }
-            None => crate::live::outline_object(Some(self.doc), n),
+            None => self.art_of(n),
         };
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && !stays
@@ -237,7 +259,7 @@ impl LiveInstances<'_> {
             && self.nodes.left() > 0
             && n.projection().is_none()
             && !n.appearance.items.iter().any(|i| !i.effects().is_empty() || !i.is_fill() && crate::paints(i))
-            && let Some(mut art) = outlined(n).filter(|art| self.nodes.charge_with_masks(art))
+            && let Some(mut art) = outlined(n)
         {
             shown.push(symbol.clone());
             self.outline_in(&mut art, shown, depth + 1);
@@ -293,23 +315,30 @@ impl<'d> TileSlices<'d> {
         }
         let symbols: HashSet<String> = doc.symbols_with_slices().into_iter().map(str::to_owned).collect();
         let tile = Some(Tile { xf, inverse, origin });
-        Self((!symbols.is_empty()).then(|| LiveInstances { doc, symbols, nodes: SymbolNodes::default(), leave_reshaped: false, tile }))
+        Self((!symbols.is_empty()).then(|| LiveInstances { tile, ..LiveInstances::new(doc, symbols) }))
     }
 
     /// Placed tile art `n` with the instances that 9-slice guides cut given as their art. The
     /// instances that [`LiveInstances`] leaves alone and the inline symbols of type stay as they
-    /// are. `None` when all of them do.
+    /// are. So does an instance whose art would take the art given past
+    /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects, with those after it. `None` when
+    /// all of them do.
     pub fn cut(&self, n: &Node) -> Option<Node> {
-        let live = self.0.as_ref().filter(|_| holds_instance(n))?;
+        let live = self.0.as_ref()?;
+        live.given.set(0);
+        if !holds_instance(n) {
+            return None;
+        }
         live.nodes.restart_with(crate::SYMBOL_ART_MAX_NODES);
         let mut n = n.clone();
         live.outline_in(&mut n, &mut vec![], 0);
         (self.objects() > 0).then_some(n)
     }
 
-    /// The objects of the symbol art that the last [`Self::cut`] gave.
+    /// The objects of the symbol art that the last [`Self::cut`] gave, without art it dropped for
+    /// passing the limit.
     pub fn objects(&self) -> u64 {
-        self.0.as_ref().map_or(0, |live| crate::SYMBOL_ART_MAX_NODES - live.nodes.left())
+        self.0.as_ref().map_or(0, |live| live.given.get())
     }
 }
 
@@ -1018,6 +1047,38 @@ mod mask_tests {
         assert!((width - 20.0).abs() < 1e-9, "{width}");
         assert_eq!(corner(Vec2::new(5.0, 0.0)), (width, Affine::translate((-5.0, 0.0)) * at));
         assert!(TileSlices::new(&doc, &def, Affine::translate((3.0, 4.0)), Vec2::ZERO).cut(&placed).is_none(), "a tile that only moves");
+    }
+
+    /// An instance in a tile whose art is past the symbol art limit stays, and its art does not count
+    /// as given, alone or after an instance that is cut.
+    #[test]
+    fn symbol_art_past_the_limit_is_not_counted_as_cut_from_a_tile() {
+        let mut doc = Document::new(100.0, 100.0);
+        let instance = |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        // The frame leaves the squares in one cell of the guides, where each stays one object.
+        let frame = Node::path(NodeId(12), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        for (name, squares) in [("Few", 3), ("Many", crate::SYMBOL_ART_MAX_NODES as usize)] {
+            let member = Arc::new(square(11));
+            let mut members = vec![member; squares];
+            members.push(Arc::new(frame.clone()));
+            let art = Node::group(NodeId(10), members);
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+            doc.set_symbol_nine_slice(name, Some(Default::default()));
+        }
+        let (few, many) = (instance(20, "Few"), instance(21, "Many"));
+        let def = PatternDef::new("Tiles", vec![Arc::new(few.clone()), Arc::new(many.clone())]);
+        let slices = TileSlices::new(&doc, &def, Affine::scale(2.0), Vec2::ZERO);
+
+        assert!(slices.cut(&many).is_none(), "its instance stays");
+        assert_eq!(slices.objects(), 0, "nothing was given");
+        assert!(slices.cut(&few).is_some());
+        let given = slices.objects();
+        assert!((1..100).contains(&given), "{given}");
+
+        let tile = Node::group(NodeId(22), vec![Arc::new(few.clone()), Arc::new(many), Arc::new(few)]);
+        let cut = slices.cut(&tile).unwrap();
+        let left: Vec<bool> = cut.children().unwrap().iter().map(|c| holds_instance(c)).collect();
+        assert_eq!((left, slices.objects()), (vec![false, true, true], given), "only the first is cut, and only its art counts");
     }
 
     /// Masks that each fit the symbol art limit are drawn when together they are past it, as long as

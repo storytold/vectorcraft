@@ -193,13 +193,18 @@ fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
 }
 
 /// The appearance that holds the maps a placement gave the Transform effects of `n`: its own, or,
-/// for a group or layer without one, that of a painted object in it, which was placed with it.
+/// for a group or layer without one, that of the painted objects in it, which were placed with it.
+/// `None` when these have different maps, or some have none: they were not placed as one.
 fn placed_look(n: &Node) -> Option<&Appearance> {
-    let mut looks = vec![n];
+    let mut looks = vec![];
     if n.appearance == Appearance::default() {
         painted(n, true, &mut looks);
+    } else {
+        looks.push(n);
     }
-    looks.into_iter().map(|n| &*n.appearance).find(|look| effects::has_reference_maps(look))
+    let mut looks = looks.into_iter().map(|n| &*n.appearance);
+    let first = looks.next().filter(|look| effects::has_reference_maps(look))?;
+    looks.all(|look| effects::same_reference_maps(first, look)).then_some(first)
 }
 
 /// The style `n` is linked to (and still looks like).
