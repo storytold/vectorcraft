@@ -5028,7 +5028,9 @@ through `$`:
   `Not found`; `"name" in pageItems` is false then, and assigning to such a name throws `Not found` too
   (VectorCraft's own rule). Every collection that has `getByName` is read this way: `documents`, `textFonts`, the
   document's collections, a layer's, group's or compound path's collections, `tags`, and a text range's
-  `characterStyles` and `paragraphStyles`. A read of one with the text of a number that is not an array index, such as
+  `characterStyles` and `paragraphStyles`. A member of the collection or its prototypes is read before a name, so
+  `tags["length"]` is the number of tags even when a tag is named `length`, and an array index, such as
+  `pageItems["0"]`, is always a position. `getByName` reads the object of such a name. A read of one with the text of a number that is not an array index, such as
   `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, looks for an object of that name and gives `undefined`
   when nothing has it; assigning to such a name is then ignored outside strict mode and throws a `TypeError` in
   strict mode code or with `#strict on`, instead of `Not found`. This applies only to the text JavaScript writes for that number: `pageItems["1.50"]` is a
@@ -5066,7 +5068,8 @@ through `$`:
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
-  and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
+  and delete nothing. Each of these messages is followed by a colon and the id of the object, or for `removeAll()` the ids of up to 20 of
+  those objects. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
   locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()`, `symbolItems.removeAll()`,
   `placedItems.removeAll()` and `rasterItems.removeAll()`, and any `textFrames.removeAll()` that
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
@@ -5790,7 +5793,7 @@ through `$`:
   `graphicStyles.removeAll()` keeps it. `symbolItems.removeAll()` deletes every instance in one step and keeps the
   symbols; when an instance is hidden or locked, or in a hidden or locked layer or group, it throws `cannot delete
   hidden or locked symbol instances`, when one is on a locked artboard it throws `cannot delete objects on a locked
-  artboard`, and it then deletes nothing. A color group takes solid
+  artboard`, each followed by a colon and the ids of up to 20 of those instances, and it then deletes nothing. A color group takes solid
   colors only; `SwatchGroup.remove()` deletes the group with its swatches, and its `removeAll()` deletes the swatches
   and keeps the group. `spots` lists Registration and the spot colors. A spot's color, set through `Spot.color` or
   `Swatch.color`, takes an `RGBColor`, a `CMYKColor` or a `LabColor` in a document of either color space, and the spot
@@ -5827,8 +5830,9 @@ through `$`:
   Point type goes there with `text.create`'s `parent`, which takes a shown, unlocked layer or group and ignores the
   drawing mode, and area type and type on a path go there with `node.move`, in the same undo step. A hidden or
   locked layer or group throws an error and changes nothing. `removeAll()` deletes every type object the collection
-  lists with `edit.clear` in one step; when one is hidden or locked, in a hidden or locked layer or group, or on a
-  locked artboard (`cannot delete objects on a locked artboard`), it throws an error and deletes nothing. A text edit,
+  lists with `edit.clear` in one step; when one is hidden or locked or in a hidden or locked layer or group
+  (`cannot delete hidden or locked type`), or on a locked artboard (`cannot delete objects on a locked artboard`), it
+  throws that error, followed by a colon and the ids of up to 20 of those type objects, and deletes nothing. A text edit,
   `createOutline()` or a conversion of such a type object, and `areaText` or `pathText` given such a path, throw
   `Cannot edit` with nothing changed. A `TextFrame`
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/) is a page item with `kind` (`TextType.POINTTEXT`,
