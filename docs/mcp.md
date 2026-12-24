@@ -14518,8 +14518,9 @@ fills: closing the path or turning the setting off shows them again. These rules
   then one with no fill and no stroke of its own, which PDF and EPS files leave out.
 - A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the
   setting. The other files hold the art as drawn, without them.
-- The Shape Builder and the Eraser take a filled open path as a line. The pieces the Eraser leaves stay open and keep the
-  fill in the document, and so do those of the open subpaths of a path that also has closed ones.
+- The Shape Builder and the Eraser take an open path whose fill the setting hides as a line. The pieces the Eraser leaves
+  of it stay open and keep the fill in the document, and so do those of the open subpaths of a path that also has closed
+  ones. An open path that keeps its fill, as in a group with a Pathfinder effect, works as with the setting off.
 - Live Paint colors its faces from closed paths only, and Pathfinder operations use the area an open path encloses, with
   the setting on or off.
 - Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it
@@ -14529,9 +14530,9 @@ fills: closing the path or turning the setting off shows them again. These rules
   Anchors. When an effect closes the path, the hidden fill is left out of the art. A path, group or symbol instance that
   draws nothing because of the setting stays as it is, in its place and with its fills and effects, when expanding would
   take a fill away: a blur, for one, makes no empty image of it. An effect that draws without the fill, such as Crop
-  Marks or Rasterize with a white background, still becomes art, but Crop Marks do not where another effect closes the
-  path. Beside art that draws, a hidden fill loses the blurs, shadows and other raster effects of its own. An expanded
-  blend has the colors it draws.
+  Marks or Rasterize with a white background, still becomes art, but Crop Marks do not where another effect closes a path
+  that draws nothing else: with a visible stroke, for one, they still do. Beside art that draws, a hidden fill loses the
+  blurs, shadows and other raster effects of its own. An expanded blend has the colors it draws.
 - Rasterize without a background leaves an object that draws nothing because of the setting as it is, and is an error
   when nothing else is selected. The image of a group or of other art that draws holds no hidden fills, and the paths
   that Flatten Transparency makes have none.
