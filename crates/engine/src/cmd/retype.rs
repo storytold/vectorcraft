@@ -2124,8 +2124,10 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                     (None, _) => {}
                     // No letter would be taken: the image is not traced.
                     (Some(threshold), 0) => {
-                        image::validate(d, n, img)?;
-                        truncated |= threshold != 0 && area.is_none_or(|area| image::lies_in(d, n, img, area));
+                        if area.is_none_or(|area| image::lies_in(d, n, img, area)) {
+                            image::validate(d, n, img)?;
+                            truncated |= threshold != 0;
+                        }
                     }
                     (Some(threshold), room) => pieces.extend(match area {
                         Some(area) => image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?,

@@ -22119,9 +22119,12 @@ ground and lettering on a plate with transparent surroundings are read too. A pa
 down before it is traced. A letter that the area cuts is read whole when it ends within 16 times the area's shorter side
 of the area, both measured in the image's pixels, and the part of the image that holds it is within the pixel and tracing
 limits; otherwise it is left out or read in part. A letter that goes on past the area on all four sides, as a large X does
-around a small area in its middle, is left out: ink all around the area is taken for a frame or a background. Without
-`area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included. The
-distances that make a word and an area are VectorCraft's own. The command does not change the document.
+around a small area in its middle, is left out: ink all around the area is taken for a frame or a background. On an
+opaque ground, the part of one tone that holds the most of the area's edge is the ground: an area inside a light label on
+a dark ground reads the dark letters on the label, and an area around the label takes the label for ink. When
+the art around the area holds more than is traced and no letter in the area is read with it, the area is traced alone.
+Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included. These
+rules and the distances that make a word and an area are VectorCraft's own. The command does not change the document.
 
 `retype.find` and Find Matching Fonts run it, list the fonts of the first group, ranked by all of its words, and open the scan mode on
 the canvas ([identify fonts](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html)).

@@ -425,6 +425,66 @@ fn a_crowded_image_around_an_area_does_not_hide_its_letters() {
     assert_eq!(shapes_in(900, 600, page, [100.0, 510.0, 300.0, 580.0]), json!(4));
 }
 
+/// The first margin, as wide as the area, holds more dots than are traced: the area is traced alone.
+#[test]
+fn a_crowded_image_beside_a_large_area_does_not_hide_its_letters() {
+    let page = |x: u32, y: u32| {
+        let dot = y < 290 && x % 6 < 3 && y % 6 < 3;
+        let bar = (400..480).contains(&y) && (350..550).contains(&x) && x % 40 < 10;
+        if dot || bar { 0 } else { 255 }
+    };
+    assert_eq!(shapes_in(900, 600, page, [300.0, 300.0, 600.0, 595.0]), json!(5));
+    // A cross that goes on past the area on every side is left out then too.
+    let cross = |x: u32, y: u32| {
+        let dot = y < 290 && x % 6 < 3 && y % 6 < 3;
+        let arm = ((440..460).contains(&x) && y >= 250) || ((440..460).contains(&y) && (250..650).contains(&x));
+        if dot || arm { 0 } else { 255 }
+    };
+    assert_eq!(shapes_in(900, 600, cross, [300.0, 300.0, 600.0, 595.0]), json!(0));
+}
+
+/// Black lettering on a white label on black: the black around the label is no letter.
+#[test]
+fn an_area_inside_a_light_label_on_a_dark_ground_reads_its_dark_letters() {
+    let mut s = session();
+    let id = lettering(&mut s);
+    let page = {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(img) = &d.node(id).unwrap().kind else { panic!("an image") };
+        vectorcraft_trace::Raster::decode_to_fit(&d.image_blob(img).unwrap().bytes).unwrap()
+    };
+    let (w, h) = (page.width, page.height);
+    let png = vectorcraft_trace::Raster::from_fn(w + 2 * h, 3 * h, |x, y| {
+        let on_label = x >= h && y >= h && x < w + h && y < 2 * h;
+        let v = if on_label { page.pixel(x - h, y - h)[0] } else { 0 };
+        [v, v, v, 255]
+    })
+    .encode_png();
+    s.execute("file.place", &json!({"name": "p.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    let id = s.doc().unwrap().selection.objects[0];
+    let b = image_bounds(&s, id);
+    // 10 pixels inside the label.
+    let inside = b.height() / f64::from(3 * h) * f64::from(h + 10);
+    let r = scan_area(&mut s, id, b.inflate(-inside, -inside));
+    assert_eq!(r["shapes"], json!(9), "{r}");
+    assert!(sans_matched(&r) >= 5, "{r}");
+}
+
+/// An image outside the area is not read, so one without its data does not stop the search.
+#[test]
+fn an_image_outside_the_area_is_not_read() {
+    let mut s = session();
+    let id = lettering(&mut s);
+    let d = &s.doc().unwrap().doc;
+    let b = image_bounds(&s, id);
+    let mut missing = (**d).clone();
+    missing.images.clear();
+    let read = |area: Rect| super::super::retype_pieces_in(&missing, &[id], Some(128), Some(area));
+    let beside = Rect::new(b.x1 + 10.0, b.y0, b.x1 + 60.0, b.y1);
+    assert!(read(beside).unwrap().0.is_empty());
+    assert!(read(b).err().unwrap().to_string().contains("missing"), "the one in the area is");
+}
+
 /// Two bars, 40 by 200 pixels, on white, with `clear` columns at the left transparent.
 fn two_bars(clear: u32) -> vectorcraft_trace::Raster {
     vectorcraft_trace::Raster::from_fn(400, 300, |x, y| {

@@ -356,6 +356,7 @@ fn letters_of(traced: Vec<tr::TracedPath>, keep: impl Fn(Rect) -> bool, truncate
 /// faint lettering and light lettering on a dark ground are read too. The margin holds the whole
 /// of a letter that reaches out of the area: it is as wide as the area's shorter side, and wider ones
 /// are tried, up to [`MAX_MARGINS`], while ink goes on past it, unless they hold more than is traced.
+/// When the first one does and no letter in the area is read, the area is traced alone.
 /// Ink that still goes on past it, or that lies all around the area, is no letter.
 pub(super) fn letters_in_area(
     d: &Document,
@@ -367,6 +368,10 @@ pub(super) fn letters_in_area(
     truncated: &mut bool,
 ) -> Result<Vec<Piece>> {
     vectorcraft_doc::cancel::check()?;
+    // An image elsewhere is not read at all.
+    if !lies_in(d, n, img, area) {
+        return Ok(vec![]);
+    }
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
     let (source, ..) = tr::Raster::decode_source_with_profile(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -392,7 +397,17 @@ pub(super) fn letters_in_area(
             break;
         }
         let mut left_out = false;
-        let cut = match letters_around(&source, seen, if fits { around } else { seen }, tr::MAX_PIXELS, &mut left_out) {
+        let mut found = letters_around(&source, seen, if fits { around } else { seen }, tr::MAX_PIXELS, &mut left_out);
+        // The first margin holds more than is traced and hides every letter: the area alone may not.
+        let hidden = match &found {
+            Err(e) => !matches!(e, EngineError::Cancelled),
+            Ok((read, _)) => left_out && !read.iter().any(|p| area.contains((xf * p.clone()).bounding_box().center())),
+        };
+        if round == 0 && fits && around != seen && hidden {
+            left_out = false;
+            found = letters_around(&source, seen, seen, tr::MAX_PIXELS, &mut left_out);
+        }
+        let cut = match found {
             Err(e) if round == 0 || matches!(e, EngineError::Cancelled) => return Err(e),
             // More is around the area than is traced: the letters of the margin before stay.
             Err(_) => break,
@@ -456,7 +471,9 @@ pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max:
             || (part.y0 < 1.0 && around.y0 > 0.0 && around.y0 < seen.y0)
             || (part.x1 > width - 1.0 && around.x1 < image.x1 && around.x1 > seen.x1)
             || (part.y1 > height - 1.0 && around.y1 < image.y1 && around.y1 > seen.y1);
-        let all_around = part.x0 < seen_in.x0 && part.y0 < seen_in.y0 && part.x1 > seen_in.x1 && part.y1 > seen_in.y1;
+        // Traced alone, what lies around `seen` ends at its sides.
+        let past = if around == seen && seen != image { 1.0 } else { 0.0 };
+        let all_around = part.x0 < seen_in.x0 + past && part.y0 < seen_in.y0 + past && part.x1 > seen_in.x1 - past && part.y1 > seen_in.y1 - past;
         if cut && !all_around && part.overlaps(seen_in) {
             goes_on.set(true);
         }
