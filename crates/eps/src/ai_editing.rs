@@ -440,9 +440,10 @@ fn export_held_inner(
     keep_wraps: bool,
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
+    let drawn = source.with_open_fills_hidden();
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages.
-    let doc = &*source.with_read_symbols_apart();
+    let doc = &*drawn.with_read_symbols_apart();
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -540,6 +541,7 @@ fn export_held_inner(
     }
     let library = w.variable_library() + &w.asset_collection();
     let first = to_art.transform_rect_bbox(board);
+    let symbols = doc.symbol_boxes();
     let art = match eps_page {
         // The reader aligns the private bounding box with the actual printed EPS page.
         Some(page) => (to_art * Affine::scale(1.0 / scale)).transform_rect_bbox(page.abs()),
@@ -547,7 +549,7 @@ fn export_held_inner(
             .layers
             .iter()
             .filter(|l| l.visible)
-            .filter_map(|l| l.visual_bounds())
+            .filter_map(|l| l.visual_bounds_with(&symbols))
             .map(|b| to_art.transform_rect_bbox(b))
             .filter(|b| b.is_finite())
             .reduce(|a, b| a.union(b))
