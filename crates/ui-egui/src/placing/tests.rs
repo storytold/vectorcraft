@@ -543,7 +543,7 @@ fn settled(app: &mut VectorcraftApp) {
 }
 
 /// A PNG with a wide-gamut RGB profile, which the default working space is not.
-fn wide_gamut_png() -> Vec<u8> {
+pub(crate) fn wide_gamut_png() -> Vec<u8> {
     use image::ImageEncoder as _;
     let mut png = vec![];
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);

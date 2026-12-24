@@ -1027,8 +1027,9 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         return Ok(r);
     }
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    // A file that waits for its profile question, asked or queued, is being read too.
-    if app.opening.pending.iter().any(|p| same(&p.path))
+    // A file that waits for its profile question, asked or queued, is being read too. One read as a
+    // template opens as another document.
+    if app.opening.pending.iter().any(|p| !p.template && same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
         || dialogs::profile_mismatch::waits_for(app, same)
     {
@@ -1147,8 +1148,12 @@ fn oversized_freehand_keeps_the_unsaved_drawing() {
         assert!(current.is_dirty());
         assert_eq!(current.doc, before);
     }
-    assert_eq!(new_from_path(&mut app, "renamed.bin".into()).unwrap_err(), "the FreeHand file is larger than can be read");
-    assert_eq!(app.session.doc().unwrap().doc, before);
+    for background in [false, true] {
+        let refused = new_from_path(&mut app, "renamed.bin", background).unwrap_err();
+        assert_eq!(refused, "the FreeHand file is larger than can be read");
+        assert!(app.opening.pending.is_empty());
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
 }
 
 #[test]
@@ -1209,7 +1214,9 @@ fn material_file_open_in_presentation_reports_the_committed_import_as_success() 
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
 /// a path the open dialog starts in the Templates folder. The browser supplies the picked file's
-/// name and bytes for the same template loader.
+/// name and bytes for the same template loader. A file the user picked is decoded off the UI thread
+/// where that is available ([`crate::opening::start_template`]); with `path` the document opens before
+/// the reply, as automation needs.
 pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
     let Some(path) = path else {
         let filters = std::iter::once(("Templates", TEMPLATE_EXTS)).chain(fileio::builtin_open_filters());
@@ -1224,17 +1231,20 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
             }
             picked => {
                 let path = picked.first_path().ok_or("cancelled")?;
-                new_from_path(app, path.to_string_lossy().into_owned())
+                new_from_path(app, &path.to_string_lossy(), crate::opening::available())
             }
         }));
     };
-    new_from_path(app, path)
+    new_from_path(app, &path, false)
 }
 
-/// [`new_from_template`] for the file at `path`.
-fn new_from_path(app: &mut VectorcraftApp, path: String) -> Result<Value, String> {
-    let bytes = read_document(app, &path, fileio::freehand_input_limit(), None)?;
-    open_template(app, &path, &bytes, Some(&path))
+/// [`new_from_template`] for the file at `path`; with `background`, it is decoded off the UI thread.
+fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
+    let bytes = read_document(app, path, fileio::freehand_input_limit(), None)?;
+    if background {
+        return Ok(crate::opening::start_template(app, path, bytes));
+    }
+    open_template(app, path, &bytes, Some(path))
 }
 
 fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value, String> {

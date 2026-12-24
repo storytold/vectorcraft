@@ -1537,6 +1537,63 @@ fn a_read_waits_for_the_profile_answer() {
     assert_eq!(doc_profiles(&opened.doc().unwrap().doc).0, Some(cms::DISPLAY_P3.into()));
 }
 
+/// A document tagged with a profile, read to open or to make a new document from, opens as the
+/// policies and working spaces in force when it opens say, with their notes alone. The work of
+/// Color Settings changed since it was read is left to do again, and a canceled one still is. A
+/// document whose question was answered stays as chosen.
+#[test]
+fn a_read_document_follows_policies_changed_before_it_opens() {
+    use vectorcraft_engine::cancel::{CancelToken, scope};
+    use vectorcraft_engine::cmd::fileio::{open_read, open_template, read_for_open_asking, read_for_template};
+    let _g = settings();
+    let ProfileFiles { tagged, blue, .. } = &profile_files("profile-reread");
+    let bytes = std::fs::read(tagged).unwrap();
+    let name = tagged.to_str().unwrap();
+    for template in [false, true] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"}));
+        let mut read = if template {
+            read_for_template(name, &bytes, Some(name), false, false, false).unwrap()
+        } else {
+            read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap()
+        };
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3}));
+        assert!(!read.read_left(), "template: {template}: a kept profile does not depend on the working space");
+        for change in [json!({"rgbPolicy": "convert"}), json!({"rgb": cms::SRGB})] {
+            exec(&mut s, "edit.colorSettings", change.clone());
+            assert!(read.read_left(), "template: {template}, {change}");
+            let token = CancelToken::new();
+            token.cancel();
+            assert!(scope(&token, None, || read.finish_read()).is_err());
+            assert!(read.read_left(), "template: {template}, {change}: canceled, so left to do");
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "template: {template}, {change}: done");
+        }
+        let opened = open_read(&mut s, read).unwrap();
+        let mut at_once = session();
+        let want = if template {
+            open_template(&mut at_once, name, &bytes, Some(name)).unwrap()
+        } else {
+            exec(&mut at_once, "document.open", json!({"path": name}))
+        };
+        assert_eq!(opened["warnings"], want["warnings"], "template: {template}");
+        assert_eq!(opened["warnings"].as_array().unwrap().len(), 1, "{opened}");
+        assert_eq!(doc_profiles(&s.doc().unwrap().doc).0, None, "template: {template}: converted");
+        assert_eq!(fill_of(&s, *blue), fill_of(&at_once, *blue), "template: {template}: from the file's colors");
+        assert!(s.doc().unwrap().is_dirty());
+    }
+
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"askMismatchOpen": true}));
+    let mut waiting = read_for_open_asking(name, &bytes, Some(name.into()), &json!({}), false, false, true).unwrap();
+    waiting.answer(ProfileChoice::UseEmbedded).unwrap();
+    waiting.finish_read().unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "off"}));
+    assert!(!waiting.read_left(), "the answer stands");
+    open_read(&mut s, waiting).unwrap();
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(cms::WIDE_GAMUT_RGB));
+}
+
 /// An answer is taken only while the question it answers stands: once Color Settings change the
 /// working space so that the question goes away or names another working space, the answer is
 /// refused and the file keeps waiting. Asked again, it takes the answer to the question it asks now.
@@ -3139,6 +3196,61 @@ fn an_image_file_read_before_the_color_settings_change_follows_the_new_ones() {
         } else {
             assert!(blob.bytes.as_slice() == png.as_slice(), "{new}: the file's bytes");
         }
+    }
+}
+
+/// An image file read to open, or to make a new document from, has its image left to take in again
+/// after each change of Color Settings that takes it in otherwise, and after work canceled part way;
+/// not after settings stay or come back. It then opens as it does read with the last settings.
+#[test]
+fn a_read_image_file_is_left_to_do_again_after_each_color_settings_change() {
+    use vectorcraft_engine::cancel::{CancelToken, scope};
+    use vectorcraft_engine::cmd::fileio::{open_read, open_template, read_for_open_asking, read_for_template};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = green_png(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    for template in [false, true] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "convert"}));
+        let mut read = if template {
+            read_for_template("green.png", &png, None, false, false, false).unwrap()
+        } else {
+            read_for_open_asking("green.png", &png, None, &json!({}), false, false, false).unwrap()
+        };
+        assert_eq!(read.is_template(), template);
+        assert!(!read.read_left(), "read through");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3}));
+        assert!(read.read_left(), "template: {template}: the working space changed");
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB}));
+        assert!(!read.read_left(), "template: {template}: the settings came back");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::DISPLAY_P3}));
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(scope(&token, None, || read.finish_read()).is_err());
+        assert!(read.read_left(), "template: {template}: canceled, so left to do");
+        read.finish_read().unwrap();
+        assert!(!read.read_left(), "template: {template}: done");
+
+        exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB}));
+        assert!(read.read_left(), "template: {template}: changed a second time");
+        read.finish_read().unwrap();
+        assert!(!read.read_left());
+        let opened = open_read(&mut s, read).unwrap();
+
+        let mut at_once = session();
+        let want = if template {
+            open_template(&mut at_once, "green.png", &png, None).unwrap()
+        } else {
+            exec(&mut at_once, "document.open", json!({"name": "green.png", "dataBase64": vectorcraft_format::base64_encode(&png)}))
+        };
+        assert_eq!(opened["warnings"], want["warnings"], "template: {template}");
+        assert_eq!(opened["warnings"].as_array().unwrap().len(), 1, "one note, of the last conversion");
+        assert!(only_image(&s).0.bytes == only_image(&at_once).0.bytes, "template: {template}: converted once, from the file's pixels");
+        let (made, direct) = (s.doc().unwrap(), at_once.doc().unwrap());
+        assert_eq!((made.title(), made.is_dirty()), (direct.title(), direct.is_dirty()), "template: {template}");
+        assert_eq!((made.path.as_deref(), made.history.undo.len()), (None, 0), "template: {template}");
     }
 }
 

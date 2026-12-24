@@ -3763,7 +3763,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file. The document is
   not tagged with the image's profile, and with `profileChoice` `assign` the image converts into the profile assigned.
   `warnings` name each profile left out or converted from, and the document opens with unsaved changes when its image
-  changed. `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
+  changed. When Color Settings change while the desktop app reads such a file, or a document tagged with a profile, for
+  the user, the policies are applied again off the UI thread with the new settings before the document opens, and
+  `file.cancelOpen` drops it. A document whose profile question was answered stays as chosen, and an image whose inks
+  were converted to RGB when it was read (below) keeps those colors.
+  `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and

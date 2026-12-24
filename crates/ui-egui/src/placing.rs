@@ -1418,4 +1418,4 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
