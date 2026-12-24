@@ -2663,7 +2663,7 @@ fn an_ai_with_a_stale_editing_copy_places_its_pdf_page() {
     let d = pdf_artwork(&[RED], 0);
     let mut bytes = cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1;
     // Invalidate the seal without moving the PDF objects or changing any of the page bytes.
-    let seal = b"(VectorCraft editing data; page hash ";
+    let seal = b"(VectorCraft editing data; active artboard 0; page hash ";
     let index = bytes.windows(seal.len()).position(|w| w == seal).unwrap() + seal.len();
     bytes[index] = if bytes[index] == b'f' { b'0' } else { b'f' };
     write(&path, &bytes);

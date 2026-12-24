@@ -726,6 +726,13 @@ pub fn ai_opened_artboard_decoded(data: &[u8], doc: &Document) -> Option<u32> {
     active_page(ai::active_artboard(data), doc)
 }
 
+/// The id of the artboard of `doc` at `active`, the index of the editing copy's active artboard
+/// that the document embedded beside that copy says ([`vectorcraft_pdf::Editing::active_artboard`]),
+/// as [`ai_opened_artboard`] gives it from the copy.
+pub fn ai_named_artboard(active: usize, doc: &Document) -> Option<u32> {
+    active_page(Some(active), doc)
+}
+
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the variables, data
 /// sets, active data set and lock of the variable library of its editing data `data`, as [`build`]
 /// gives a document read from the layers, and the note about what of the library wasn't read

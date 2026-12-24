@@ -5992,24 +5992,112 @@ fn the_same_data_of_another_type_is_read_apart() {
 }
 
 /// Past the limits on the samples kept (bytes and images), an image is kept beside them in place
-/// of the one before it, and the others are read again where they come: what is kept stays within
-/// both limits, and the file is the same.
+/// of the one before it. Where the others come again, a linked one, written as a preview, or a
+/// colorized one, written in its color, is read again, and the samples of one written whole in its
+/// own colors are taken from the program: what is kept stays within both limits, and the file is the
+/// same. Of images placed once in their own colors, only a quarter of the bytes is kept.
 #[test]
-fn images_past_the_limits_are_read_again_and_written_the_same() {
+fn images_past_the_limits_are_written_the_same() {
     // Images of 48, 75 and 108 bytes of samples, then two of 48: 123 bytes and two images fit.
     let sizes = [(4, 4), (5, 5), (6, 6), (4, 4), (4, 4)];
     let blobs: Vec<_> = (0u32..).zip(sizes).map(|(i, s)| ImageBlob::png(seeded_png(10 + i, s))).collect();
-    let doc = images_in_turn(&blobs, &["a", "b", "c", "d", "e"], 3);
-    for (limits, kept_most, reads) in [((130, 8), (123, 2), 2 + 3 * 3), ((10_000, 3), (48 + 75 + 108, 3), 3 + 2 * 3)] {
-        writer::SAMPLE_LIMITS.with(|l| l.set(limits));
+    let turns = |times| images_in_turn(&blobs, &["a", "b", "c", "d", "e"], times);
+    // Each image written as `how` makes it; the most bytes and images kept, and whether one was kept
+    // beside them; and the images read.
+    let written = |doc: &Document, how: fn(&mut Node), limits| {
+        let mut doc = doc.clone();
+        for n in Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap() {
+            how(Arc::make_mut(n));
+        }
+        let before = writer::SAMPLE_LIMITS.with(|l| l.replace(limits));
         writer::SAMPLES_KEPT.with(|k| k.set((0, 0, false)));
-        let (kept_reads, last_reads) = reads_for_the_same_file(&doc);
-        let (bytes, images, beside) = writer::SAMPLES_KEPT.with(std::cell::Cell::get);
-        writer::SAMPLE_LIMITS.with(|l| l.set((256 << 20, 256)));
-        assert!(bytes <= limits.0 && images <= limits.1, "{limits:?}: kept {bytes} bytes of {images} images");
-        assert_eq!((bytes, images, beside), (kept_most.0, kept_most.1, true), "{limits:?}");
-        assert_eq!((kept_reads, last_reads), (reads, 15), "{limits:?}");
+        let reads = reads_for_the_same_file(&doc);
+        writer::SAMPLE_LIMITS.with(|l| l.set(before));
+        (writer::SAMPLES_KEPT.with(std::cell::Cell::get), reads)
+    };
+    let colorize = |n: &mut Node| n.extras_mut().colorize = Some(Box::new(solid(Color::rgb(0.0, 0.0, 1.0))));
+    let all = 48 + 75 + 108 + 48 + 48;
+    let cases = [((130, 8), (48 + 75, 2, true), 2 + 3 * 3), ((10_000, 3), (48 + 75 + 108, 3, true), 3 + 2 * 3), ((1000, 8), (all, 5, false), 5)];
+    for (limits, kept, reads) in cases {
+        let doc = turns(3);
+        assert_eq!(written(&doc, |_| {}, limits), (kept, (5, 15)), "{limits:?}");
+        assert_eq!(written(&doc, make_linked, limits), (kept, (reads, 15)), "linked, {limits:?}");
+        assert_eq!(written(&doc, colorize, limits), (kept, (reads, 15)), "colorized, {limits:?}");
     }
+    let once = turns(1);
+    assert_eq!(written(&once, |_| {}, (1000, 8)), ((48 + 75 + 108 + 48, 4, false), (5, 5)));
+    assert_eq!(written(&once, make_linked, (1000, 8)), ((all, 5, false), (5, 5)));
+}
+
+/// Makes the image `n` a linked one.
+fn make_linked(n: &mut Node) {
+    let NodeKind::Image(im) = &mut n.kind else { panic!("not an image") };
+    im.link = Some(vectorcraft_doc::LinkInfo::new("/tmp/seeded.png"));
+}
+
+/// An image let go of once it is written doesn't take the place of the linked one kept beside the
+/// others, so each is read once.
+#[test]
+fn an_image_let_go_of_leaves_the_one_read_last() {
+    // 75 bytes of samples, then 108 that have no room beside them, then 48 that have.
+    let blobs = [(5, 5), (6, 6), (4, 4)].map(|size| ImageBlob::png(seeded_png(20, size)));
+    let mut doc = images_in_turn(&blobs, &["kept", "beside", "own"], 3);
+    for (i, n) in Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().iter_mut().enumerate() {
+        if i % 3 < 2 {
+            make_linked(Arc::make_mut(n));
+        }
+    }
+    let before = writer::SAMPLE_LIMITS.with(|l| l.replace((130, 8)));
+    let reads = reads_for_the_same_file(&doc);
+    writer::SAMPLE_LIMITS.with(|l| l.set(before));
+    assert_eq!(reads, (3, 9));
+}
+
+/// An image with an alpha channel and one of gray, taken from the program again once written whole,
+/// are what was read.
+#[test]
+fn pixels_taken_from_the_program_are_the_ones_read() {
+    let clear = image::RgbaImage::from_fn(6, 5, |x, y| image::Rgba([40 * x as u8, 50 * y as u8, 9, 40 * (x + 1) as u8]));
+    let gray = image::GrayImage::from_fn(7, 3, |x, y| image::Luma([30 * x as u8 + y as u8]));
+    let blobs = [ImageBlob::png(png_of(clear.into())), ImageBlob::png(png_of(gray.into())), ImageBlob::png(seeded_png(6, (4, 4)))];
+    let doc = images_in_turn(&blobs, &["clear", "gray", "rgb"], 3);
+    // No image is kept, and payloads are held as they are, then packed.
+    for raw in [usize::MAX, 0] {
+        let limits = writer::SAMPLE_LIMITS.with(|l| l.replace((0, 0)));
+        let raw_limit = program::RAW_LIMIT.replace(raw);
+        let reads = reads_for_the_same_file(&doc);
+        program::RAW_LIMIT.set(raw_limit);
+        writer::SAMPLE_LIMITS.with(|l| l.set(limits));
+        assert_eq!(reads, (3, 9), "{raw}");
+    }
+}
+
+/// A file's program is compressed without all of its images' samples held at once, an image placed
+/// again is packed once, and the data unpacks to the program that is written in one piece.
+#[test]
+fn the_samples_of_many_images_are_not_held_at_once() {
+    let blobs: Vec<_> = (0..6).map(|i| ImageBlob::png(seeded_png(30 + i, (40, 40)))).collect();
+    let doc = images_in_turn(&blobs, &["a", "b", "c", "d", "e", "f"], 4);
+    let one = 2 + 40 * 40 * 3;
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    let old = AiEditingOptions { version: AiVersion::V14, ..opts() };
+    let whole_14 = export_ai_editing(&doc, &old).unwrap();
+    let raw_limit = program::RAW_LIMIT.replace(2 * one);
+    program::PAYLOADS_HELD.set((0, 0));
+    let (data, _) = private_data(&doc, &opts()).unwrap();
+    let held = program::PAYLOADS_HELD.get();
+    let (data_14, _) = private_data(&doc, &old).unwrap();
+    program::RAW_LIMIT.set(raw_limit);
+    // Two images are held as they are; the 22 others are copies of the six, each packed once.
+    assert_eq!(held, (2 * one, 6));
+    let mut frame = data.data.strip_prefix(ZSTD_MARKER).unwrap();
+    let mut unpacked = vec![];
+    std::io::Read::read_to_end(&mut ruzstd::decoding::StreamingDecoder::new(&mut frame).unwrap(), &mut unpacked).unwrap();
+    assert!(unpacked == whole.program);
+    unpacked.clear();
+    let stream = data_14.data.strip_prefix(ZLIB_MARKER).unwrap();
+    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(stream), &mut unpacked).unwrap();
+    assert!(unpacked == whole_14.program);
 }
 
 /// The time this thread has run, and how it was measured.
