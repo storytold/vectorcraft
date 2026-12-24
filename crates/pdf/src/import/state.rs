@@ -45,7 +45,7 @@ impl Frame {
 }
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
-/// frame's `group`).
+/// `group` of [`Builder::shown_group`]).
 pub(super) fn grouped(
     children: Vec<Arc<Node>>,
     groups: Vec<Option<usize>>,
