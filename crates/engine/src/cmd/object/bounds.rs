@@ -1109,7 +1109,7 @@ fn fitted_size(
                 let oversized = if step_fit {
                     OversizedSide::ProbeLarger { measure: &probe, validate: &validate }
                 } else {
-                    OversizedSide::TryMinimum { scale: least, retry_empty: extent_grids && keeps_copies }
+                    OversizedSide::TryMinimum { scale: least, kept: floors.map(|floor| floor.least), retry_empty: extent_grids && keeps_copies }
                 };
                 fit_drawn_size(measure, refi, size, v, free, oversized, closed)
             } else if preview_fit {
@@ -1342,7 +1342,8 @@ type BoundsMeasure<'a> = &'a dyn Fn(f64, f64) -> Option<Rect>;
 
 /// Choose how to fit a side that stays too large.
 enum OversizedSide<'a> {
-    TryMinimum { scale: f64, retry_empty: bool },
+    /// `kept` holds the scales that replace a `scale` too small to scale back from.
+    TryMinimum { scale: f64, kept: [f64; 2], retry_empty: bool },
     ProbeLarger { measure: BoundsMeasure<'a>, validate: &'a dyn Fn(f64, f64) -> bool },
 }
 
@@ -1371,8 +1372,10 @@ fn nearest_drawn_step(draws: &dyn Fn(f64) -> bool) -> Option<f64> {
 
 /// Fit magnitudes while measuring the signed transform. Try a positive seed when the starting
 /// scale collapses a side with a positive target and nonzero visual size.
-/// With `TryMinimum`, try the given minimum scale when a side stays too large. If a retry is
-/// requested and the starting scales draw nothing, search toward the unchanged size for a drawing sample.
+/// With `TryMinimum`, try the given minimum scale when a side stays too large. A path without a width
+/// can lose the ends of its stroke's corners, which changes its height, so the scale that replaces
+/// the minimum is measured too. If a retry is requested and the starting scales draw nothing, search
+/// toward the unchanged size for a drawing sample.
 /// With `ProbeLarger`, retry an empty start at the unchanged size and sample once at half the
 /// current scale when a side is too large and locally flat. After the search, probe each free
 /// axis for a larger scale that still draws the same oversized box when doubled, up to the
@@ -1411,7 +1414,7 @@ fn fit_drawn_size(
         refit_drawn_box(&measure, size, retry, free, None, step_fit)
     })?;
     let mut scales = [x, y];
-    if let OversizedSide::TryMinimum { scale: least, .. } = oversized {
+    if let OversizedSide::TryMinimum { scale: least, kept, .. } = oversized {
         let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();
         let side = |b: Rect, axis: usize| [b.width(), b.height()][axis];
         for axis in 0..2 {
@@ -1419,13 +1422,18 @@ fn fit_drawn_size(
             if !free[axis] || signs[axis] < 0.0 || scales[axis] <= least || side(b, axis) - size[axis] <= tolerance {
                 continue;
             }
-            let mut minimum = scales;
-            minimum[axis] = least;
-            if let Some(floor) = measure(minimum[0], minimum[1])
-                && side(floor, axis) - size[axis] > tolerance
-                && miss(floor) <= miss(b) + tolerance
-            {
-                (scales, b) = (minimum, floor);
+            for drawn in [least, kept[axis].max(least)] {
+                let mut minimum = scales;
+                minimum[axis] = drawn;
+                // A side already shorter than the length it keeps gets that length back.
+                let slack = if scales[axis] < drawn { LEAST_SIDE } else { tolerance };
+                if let Some(floor) = measure(minimum[0], minimum[1])
+                    && side(floor, axis) - size[axis] > tolerance
+                    && miss(floor) <= miss(b) + slack
+                {
+                    (scales[axis], b) = (least, floor);
+                    break;
+                }
             }
         }
     } else if let OversizedSide::ProbeLarger { measure: probe, validate } = oversized {
@@ -1970,7 +1978,7 @@ mod tests {
                 [-20.0, 20.0],
                 rect,
                 [true; 2],
-                OversizedSide::TryMinimum { scale: 0.0, retry_empty: false },
+                OversizedSide::TryMinimum { scale: 0.0, kept: [0.0; 2], retry_empty: false },
                 (-2.0, 1.0, Point::ORIGIN),
             ),
             None
