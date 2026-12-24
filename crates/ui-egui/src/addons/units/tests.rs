@@ -1,13 +1,18 @@
 //! Unit Converter's state and commands: a typed length that shows in every unit replaces the
 //! length, From Selection reads the selection's size, Apply sets the side picked as one undo step
-//! and adds none when nothing changes, and Copy writes the value with or without its unit.
+//! and adds none when nothing changes, Copy writes the value with or without its unit, and the
+//! panel says when the length shown is an estimate.
 
+use std::sync::Arc;
+
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::json;
-use vectorcraft_doc::Unit;
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, Unit};
 use vectorcraft_engine::Session;
 
-use super::{Converter, Side, apply, document_now, from_selection};
+use super::{Converter, Side, apply, document_now, from_selection, show};
 use crate::VectorcraftApp;
+use crate::tests::panel_harness::Panel;
 
 /// An app with a selected 72 × 36 pt rectangle.
 fn app() -> VectorcraftApp {
@@ -202,7 +207,125 @@ fn a_size_read_from_another_selection_is_dropped() {
 fn from_selection_with_nothing_selected_reports_it_and_keeps_the_length() {
     let mut app = app();
     app.run("select.none", json!({})).unwrap();
-    let mut st = Converter { points: Some(10.0), ..Converter::default() };
+    let mut st = Converter { points: Some(10.0), estimate: Some(10.0), ..Converter::default() };
     assert!(from_selection(&mut app, &mut st).is_err());
-    assert_eq!((st.points, st.size), (Some(10.0), None));
+    assert_eq!((st.points, st.approximate(), st.size), (Some(10.0), true, None), "a failed read leaves the length as it was");
+}
+
+/// A length typed over an estimate is exact, and only for the side it replaces; the estimate shown
+/// stays marked after the size read is dropped.
+#[test]
+fn each_side_keeps_whether_it_is_an_estimate() {
+    let mut st = Converter { size: Some((72.0, 36.0)), estimates: (Some(72.0), Some(36.0)), ..Converter::default() };
+    assert!(!st.approximate(), "no length shown yet");
+    st.pick(Side::Width);
+    assert!(st.approximate());
+    // A length refused: still the estimate, also when its edit ends.
+    st.typed(Some(1.7e308));
+    st.committed();
+    assert!(st.approximate());
+    // A draft that is canceled puts the estimate back.
+    st.typed(Some(100.0));
+    assert!(!st.approximate());
+    st.typed(Some(72.0));
+    assert!(st.approximate());
+    // Once a length is kept, the same number as the estimate is a length of the user's own.
+    st.typed(Some(100.0));
+    st.committed();
+    st.typed(Some(72.0));
+    st.committed();
+    assert!(!st.approximate());
+    st.typed(Some(100.0));
+    st.committed();
+    st.pick(Side::Height);
+    assert_eq!((st.points, st.approximate()), (Some(36.0), true));
+    st.pick(Side::Width);
+    assert_eq!((st.points, st.approximate()), (Some(100.0), false));
+    st.pick(Side::Height);
+    // The size was read at no document, so the active document drops it.
+    let app = app();
+    st.follow(document_now(&app));
+    assert_eq!((st.size, st.points, st.approximate()), (None, Some(36.0), true), "another selection leaves the estimate shown");
+    st.pick(Side::Width);
+    assert!(st.approximate(), "the length shown is still the estimate");
+    st.typed(Some(72.0));
+    assert!(!st.approximate(), "a typed length, though the estimated width was as long");
+}
+
+/// An app with two objects: a selected group of turned symbol instances with more art than
+/// measuring reads, and an 80 × 40 pt rectangle. Returns their ids.
+fn app_with_estimated_size() -> (VectorcraftApp, u64, u64) {
+    let mut doc = Document::new(400.0, 400.0);
+    let corners = [Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)];
+    let triangle = PathData::single(SubPath::polyline(&corners, true));
+    // The clip limits how much geometry each placement measures; the work limit counts all of it.
+    let art = (0..7_999).map(|_| Arc::new(Node::path(doc.alloc_id(), triangle.clone(), Appearance::default_art()))).collect();
+    let art = Node::new(doc.alloc_id(), NodeKind::Group { children: art, clip: true });
+    doc.symbols.push(Symbol { dynamic: false, name: "Triangles".into(), art: Arc::new(art) });
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    // Each size is measured on its own.
+    let instances = (1..=2_001)
+        .map(|i| {
+            let xf = turn * Affine::scale(f64::from(i) / 2_001.0);
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Triangles".into(), xf }))
+        })
+        .collect();
+    let group = Node::group(doc.alloc_id(), instances);
+    let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(200.0, 200.0, 280.0, 240.0)), Appearance::default_art());
+    let (estimated, exact) = (group.id, square.id);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, group).unwrap();
+    doc.insert(Some(layer), 1, square).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(doc, None);
+    app.run("prefs.set", json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    app.run("select.set", json!({"ids": [estimated.0]})).unwrap();
+    (app, estimated.0, exact.0)
+}
+
+/// The panel shows and announces that the size From Selection read is an estimate, also after
+/// another object is selected, until a length is typed or an exact size is read.
+#[test]
+fn the_panel_says_when_the_length_shown_is_an_estimate() {
+    const NOTICE: &str = "Bounds measurement reached its work limit. The length shown is approximate.";
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (app, estimated, exact) = app_with_estimated_size();
+    let mut p = Panel::new(app, show);
+    assert!(!p.shows(NOTICE), "nothing read yet");
+    p.click("From Selection");
+    p.frame();
+    assert!(p.app().addon_panels.units.points.is_some_and(|pt| pt > 0.0));
+    assert!(p.is_live(NOTICE), "the estimate is announced");
+
+    p.app().run("select.set", json!({"ids": [exact]})).unwrap();
+    p.frame();
+    assert!(p.shows(NOTICE), "the fields still show the estimate");
+    p.click("From Selection");
+    p.frame();
+    assert_eq!(p.app().addon_panels.units.points, Some(80.0));
+    assert!(!p.shows(NOTICE), "an exact size");
+
+    p.app().run("select.set", json!({"ids": [estimated]})).unwrap();
+    p.click("From Selection");
+    p.frame();
+    assert!(p.shows(NOTICE));
+    // Escape puts the estimate back, in a field of another unit too.
+    let read = p.app().addon_panels.units.points;
+    p.click_role("Millimeters", craft::ui::contract::Role::SPIN_BUTTON);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("5");
+    p.frame();
+    assert_ne!(p.app().addon_panels.units.points, read, "the typing shows in the other fields");
+    assert!(!p.shows(NOTICE));
+    p.key(egui::Key::Escape, egui::Modifiers::NONE);
+    p.frame();
+    assert_eq!(p.app().addon_panels.units.points, read);
+    assert!(p.shows(NOTICE), "the estimate is back");
+    p.type_into("Points", "50");
+    p.frame();
+    assert_eq!(p.app().addon_panels.units.points, Some(50.0));
+    assert!(!p.shows(NOTICE), "a typed length is exact");
+    p.click("Height");
+    p.frame();
+    assert!(p.shows(NOTICE), "the height is still the estimate");
 }
