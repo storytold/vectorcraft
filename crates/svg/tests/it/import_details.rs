@@ -999,6 +999,54 @@ fn searches_and_curves_past_the_limits_are_refused() {
     assert_eq!(rects(&d), 201);
 }
 
+/// A resource whose links lead into a circle of others is refused, and an SVG image with one is left
+/// out. The first assertion fails, or usvg doesn't end, when such a circle isn't found.
+#[test]
+fn links_into_a_circle_are_refused_and_left_out_of_images() {
+    let linked = |last: &str| {
+        let gradient = |id: &str, to: &str| format!(r##"<linearGradient id="{id}" href="#{to}"/>"##);
+        format!(r#"{}{}{}<rect width="60" height="60" fill="url(#a)"/>"#, gradient("a", "b"), gradient("b", "c"), gradient("c", last))
+    };
+    let err = import_with(&svg(&linked("b")), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::EndlessLinks), "{err:?}");
+    // One that links back to the first, or to itself, ends.
+    for last in ["a", "c"] {
+        let read = import_with(&svg(&linked(last)), &ImportOptions::default());
+        assert!(!matches!(read, Err(SvgError::EndlessLinks)), "{last}");
+    }
+    let shown = format!(r#"{}<rect width="60" height="60"/>"#, image_of("image/svg+xml", &svg(&linked("b"))));
+    let (d, w) = import_with_report(&svg(&shown)).unwrap();
+    let warning = "SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle";
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+    assert_eq!(rects(&d), 1);
+}
+
+/// Long dashes count for each shape that takes them from the group around it, and stops for each shape
+/// when usvg makes a plain color of a radial gradient. Shapes that share short ones import.
+#[test]
+fn values_shapes_share_are_refused_past_the_limits_only() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let dashed = |dashes: usize, shapes: usize| {
+        let shapes = r#"<rect width="60" height="60"/>"#.repeat(shapes);
+        format!(r#"<g stroke="red" stroke-dasharray="{}">{shapes}</g>"#, "4 ".repeat(dashes))
+    };
+    // 100 KiB of dashes count as 100 elements.
+    let err = refused(&dashed(51_200, vectorcraft_svg::MAX_NODES / 100 + 1));
+    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES), "{err:?}");
+    let (d, _) = import_with(&svg(&dashed(4, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+
+    let radial = |stops: usize, shapes: usize| {
+        let stops: String = (0..stops).map(|i| format!(r#"<stop offset="{}" stop-color="red"/>"#, i as f64 / stops as f64)).collect();
+        let shapes = r#"<rect width="60" height="60" fill="url(#g)"/>"#.repeat(shapes);
+        format!(r#"<radialGradient id="g" r="0">{stops}</radialGradient>{shapes}"#)
+    };
+    let err = refused(&radial(10_000, 5_001));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&radial(4, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+}
+
 /// An SVG image in a pattern counts each time the pattern is used, and one beside it once.
 #[test]
 fn an_svg_image_in_a_pattern_counts_at_each_use() {

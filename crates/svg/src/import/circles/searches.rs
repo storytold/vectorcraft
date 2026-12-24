@@ -4,7 +4,8 @@
 //! clip path, mask and filter, drawn or not. For each element in one that names another element by
 //! the property of that resource, it goes through all of the named element too. When it finds a
 //! link that leads back, it drops the link and starts again, from the first element of the SVG. The
-//! copies `<use>`s show are gone through like any other element.
+//! copies `<use>`s show are gone through like any other element. It also reads the `filter` of the
+//! element each `feImage` shows, drawn or not.
 
 use std::collections::HashMap;
 
@@ -15,6 +16,9 @@ use super::{BREAKABLE, FILTER, Measure, Reader, SERVERS, Shows, XNode, circles, 
 /// How many elements looked at in a search count as one element read: usvg only looks for one
 /// attribute of each.
 pub(super) const LOOKS: u64 = 16;
+
+/// How many bytes of a `filter` read count as one element read.
+const FILTER_BYTES: u64 = 32;
 
 /// What the searches in the elements `held` count as in elements read. The elements are looked at a
 /// fixed number of times each here.
@@ -50,7 +54,15 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
         }
         all = all.saturating_add(looks);
     }
-    all / LOOKS
+    // usvg reads the whole `filter` of what each `feImage` shows, to see whether it names the filter
+    // the `feImage` is in.
+    let mut bytes = 0u64;
+    for (image, times) in held.elements.iter().zip(&held.times).filter(|(n, _)| svg_name(**n) == Some("feImage")) {
+        if let Some(shown) = reader.shown_by(*image) {
+            bytes = bytes.saturating_add(reader.filter_bytes(shown).saturating_mul(*times));
+        }
+    }
+    (all / LOOKS).saturating_add(bytes / FILTER_BYTES)
 }
 
 /// The elements that each element names by one property.
