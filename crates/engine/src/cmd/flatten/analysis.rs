@@ -1246,16 +1246,18 @@ fn around_draws_faces(d: &Document, id: NodeId) -> bool {
 /// reshape images too. Placed documents, blends, repeats and groups with a fill or stroke of their own
 /// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary.
 pub(super) fn draws_faces(n: &Node) -> bool {
-    let paths_only = |e: &Effect| {
-        e.visible && e.id != "distort.transform" && !e.id.starts_with("warp.") && (effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id))
-    };
     let distorts = match &n.kind {
         NodeKind::Envelope { .. } => true,
-        // The effects of a distorted Repeater's boundary apply to its copies.
-        NodeKind::Repeat(r) => r.distorted() && r.boundary().is_some_and(|b| b.appearance.effects.iter().any(paths_only)),
+        // The copies of a distorted Repeater take the effects kept from its boundary.
+        NodeKind::Repeat(r) if r.distorted() => match &r.kind {
+            vectorcraft_doc::RepeatKind::Repeater(grid) => {
+                grid.boundary_distortion.as_ref().is_some_and(|d| effects::reshapes_paths_only(&d.effects))
+            }
+            _ => false,
+        },
         _ => false,
     };
-    distorts || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n) || n.appearance.effects.iter().any(paths_only)
+    distorts || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n) || effects::reshapes_paths_only(&n.appearance.effects)
 }
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
@@ -3596,6 +3598,8 @@ mod tests {
             ("off a plane without Rendered mode", false, false, None, false),
             ("on a plane in an offset group", true, true, Some(effect("path.offsetPath", json!({"offset": 2}))), false),
             ("off a plane in an offset group", true, false, Some(effect("path.offsetPath", json!({"offset": 2}))), false),
+            ("on a plane in a united group", true, true, Some(effect("pathfinder.add", json!({}))), false),
+            ("off a plane in a united group", true, false, Some(effect("pathfinder.add", json!({}))), false),
             ("on a plane in a warped group", true, true, Some(effect("warp.arc", json!({"bend": 40}))), true),
             ("off a plane in a painted group", true, false, None, true),
         ] {
@@ -3682,14 +3686,68 @@ mod tests {
             assert!(text.projection().is_some());
             let letters = images_and_paths(&outlined_text(&text).unwrap()).1;
             let mut holder = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+            let mut outlined = d.clone();
             if offset {
-                holder.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true });
+                let effect = Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true };
+                holder.appearance.effects.push(effect.clone());
+                let layer = outlined.ancestry(NodeId(id)).unwrap()[0];
+                outlined.node_mut(layer).unwrap().appearance.effects.push(effect);
             }
 
             let plain = Scratch::new(d, Default::default()).plain(&holder);
+            // Type outlined where it is follows the effects of the layer it is on.
+            let out = outline_text_in_place(&mut outlined, NodeId(id), &mut LiveClipWork::default(), &|_| {}).unwrap().unwrap();
 
-            let (images, paths) = images_and_paths(&plain);
-            assert_eq!((images, paths > letters), (usize::from(image), !image), "{what}: {paths} paths, {letters} of letters");
+            for (how, art) in [("converted", &plain), ("outlined in place", outlined.node(out.id).unwrap())] {
+                let (images, paths) = images_and_paths(art);
+                assert_eq!((images, paths > letters), (usize::from(image), !image), "{what}, {how}: {paths} paths, {letters} of letters");
+            }
+        }
+    }
+
+    /// Each kind of object that reshapes, combines or extrudes the paths in it gives the shaded faces
+    /// of rendered 3D effects, and one that draws them as they are, or reshapes images too, does not.
+    #[test]
+    fn draws_faces_for_objects_that_leave_images_as_they_are() {
+        use serde_json::json;
+        use vectorcraft_doc::repeater::BoundaryDistortion;
+        use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+        let mut d = Document::new(200.0, 200.0);
+        let square = black_square(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let effect = |id: &str| Effect { id: id.into(), params: json!({}), visible: true };
+        let with = |id: &str| {
+            let mut group = Node::group(NodeId(900), vec![Arc::new(square.clone())]);
+            group.appearance.effects.push(effect(id));
+            group
+        };
+        let mut hidden = with("path.offsetPath");
+        hidden.appearance.effects[0].visible = false;
+        let mut compound = Node::group(NodeId(901), vec![Arc::new(square.clone())]);
+        compound.extras_mut().compound_shape = true;
+        let repeater = |distorted: bool, id: &str| {
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(square.clone())], Arc::new(square.clone()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.distorted = distorted;
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect(id)] }));
+            Node::new(NodeId(902), NodeKind::Repeat(spec))
+        };
+        for (what, n, faces) in [
+            ("Offset Path", with("path.offsetPath"), true),
+            ("a hidden Offset Path", hidden, false),
+            ("Transform", with("distort.transform"), false),
+            ("Warp", with("warp.arc"), false),
+            ("Pathfinder", with("pathfinder.add"), true),
+            ("Extrude", with(effects::EXTRUDE), true),
+            ("Revolve", with(effects::REVOLVE), true),
+            ("a compound shape", compound, true),
+            ("an envelope", arched(&mut d, vec![square.clone()], Default::default()), true),
+            ("a Repeater distorted by Offset Path", repeater(true, "path.offsetPath"), true),
+            ("a Repeater distorted by Transform", repeater(true, "distort.transform"), false),
+            ("a Repeater that is not distorted", repeater(false, "path.offsetPath"), false),
+            ("a repeat", Node::new(NodeId(903), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(square.clone())], 5.0, 5.0))), false),
+        ] {
+            assert_eq!(draws_faces(&n), faces, "{what}");
         }
     }
 
@@ -4741,6 +4799,35 @@ mod tests {
         let mut ordinary_alpha = ImageAlpha::default();
         ordinary_alpha.extend(&d, &mut ordinary, |_| panic!("ordinary flattening must not classify pixels"));
         assert_eq!(ordinary_alpha.scanned, 0, "ordinary flattening must not scan keys either");
+    }
+
+    /// Images that hold their own pixels are classified once each, those of an inline graphic in
+    /// outlined type included. The color glyphs of that type are left out.
+    #[test]
+    fn image_alpha_leaves_out_the_color_glyphs_of_outlined_type() {
+        let image = |id, key: &str| {
+            let pixels = Some(Arc::new(ImageBlob::png(vec![0])));
+            let (link, placement) = (None, Default::default());
+            let image = vectorcraft_doc::ImageObject { key: key.into(), width: 1, height: 1, xf: Affine::IDENTITY, link, placement, pixels };
+            Arc::new(Node::new(NodeId(id), NodeKind::Image(Box::new(image))))
+        };
+        let mut inline = Node::group(NodeId(1), vec![image(2, "inline")]);
+        inline.extras_mut().inline_art = true;
+        let mut outlines = Node::group(NodeId(3), vec![image(4, "glyph"), Arc::new(inline)]);
+        outlines.extras_mut().type_outlines = true;
+        let art = Node::group(NodeId(5), vec![Arc::new(outlines), image(6, "solid")]);
+        let mut o = FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let (mut alpha, mut calls) = (ImageAlpha::default(), 0);
+
+        for _ in 0..2 {
+            alpha.extend_made(&art, &mut o, &mut |_| {
+                calls += 1;
+                true
+            });
+        }
+
+        assert_eq!(o.no_transparency, Some(BTreeSet::from(["inline".to_string(), "solid".to_string()])));
+        assert_eq!(calls, 2);
     }
 
     /// What [`overlapping`] gives, comparing every pair.

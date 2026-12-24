@@ -32,7 +32,7 @@ pub const GROUP_OPAQUE_ONLY: &str = "Revolve on a group renders opaque members i
 pub const PATHS_ONLY: &str = "A later effect reshapes the 3D object's paths; showing the shaded faces instead";
 
 /// Do any visible effects reshape paths without also reshaping images in `reshape_leaves`?
-pub(crate) fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
+pub fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| {
         e.visible
             && (crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id))
