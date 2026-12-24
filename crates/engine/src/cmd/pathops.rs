@@ -2033,8 +2033,11 @@ struct PathfinderPlace {
     /// of that art with the looks of the groups in it. An operation in the art, with none around the
     /// art, takes the paths of its members without them.
     in_instance_art: bool,
-    /// Is it in a group with geometry effects (such as Transform) that is in such a group? The
-    /// Pathfinder operations in that group then run first, on their own.
+    /// Do the objects in that art have the looks of the groups in it before any operation or effect in
+    /// the art runs? They do unless a geometry effect on the art, or on a group around it, runs first.
+    has_art_looks: bool,
+    /// Is it in a group with geometry effects (such as Transform) that is in a group that
+    /// [`cuts_members`]? The Pathfinder operations in that group then run first, on their own.
     reshaped: bool,
 }
 
@@ -2042,14 +2045,16 @@ impl PathfinderPlace {
     /// The place of the members of group `g`, which is at this place.
     fn inside(self, g: &Node) -> Self {
         let cuts = cuts_members(g);
-        if cuts && self.reshaped {
+        if cuts && self.reshaped && !self.has_art_looks {
             return PathfinderPlace { taken: true, ..Self::default() };
         }
-        let art = g.extras().instance_art && !g.is_compound_shape();
+        let art = self.taken && g.extras().instance_art && !g.is_compound_shape();
+        let reshaped = self.reshaped || (self.taken && vectorcraft_render::effects::has_geometry(&g.appearance.effects));
         PathfinderPlace {
             taken: self.taken || cuts,
-            in_instance_art: self.in_instance_art || (self.taken && art),
-            reshaped: self.reshaped || (self.taken && vectorcraft_render::effects::has_geometry(&g.appearance.effects)),
+            in_instance_art: self.in_instance_art || art,
+            has_art_looks: self.has_art_looks || (art && !reshaped),
+            reshaped,
         }
     }
 
