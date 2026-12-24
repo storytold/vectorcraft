@@ -751,6 +751,24 @@ impl Document {
         self.editable_read = Some((Arc::new(doc), art));
     }
 
+    /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
+    /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
+    /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
+    pub fn read_with_open_fills_hidden(self, art: Node) -> (Document, Node) {
+        let shown = match self.with_open_fills_hidden() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(drawn) => {
+                let shown = drawn.with_open_fills_hidden_in(&art).into_owned();
+                Some((drawn, shown))
+            }
+        };
+        let Some((mut drawn, shown)) = shown else { return (self, art) };
+        if drawn.editable_read.is_none() {
+            drawn.keep_editable_read(self, Arc::new(art));
+        }
+        (drawn, shown)
+    }
+
     /// Make this output document's verified reads available while measuring and drawing it.
     pub fn use_prepared_placed_reads(&self) -> PlacedReadScope {
         let prepared = PreparedScopeReads { verified: self.prepared_placed.clone(), collected: None };
