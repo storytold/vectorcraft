@@ -588,13 +588,14 @@ mod plugin_field_tests {
     fn fields_and_json_round_trip_by_row_kind() {
         let flag = ParamKind::radio(vec![("true".into(), Label::from("Relative")), ("false".into(), Label::from("Absolute"))], None);
         let params = [Param::new("size", "Size", ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear)), Param::new("relative", "Mode", flag)];
-        let Value::Object(json) = json!({"size": 3, "relative": false, "other": "x", "__effect": "e", "preview": true}) else { return };
+        let Value::Object(json) = json!({"size": 3, "relative": false, "other": "x", "__effect": "e", "preview": true}) else { panic!("an object") };
         assert_eq!(Value::Object(json_of(&params, &fields_of(&params, &json))), json!({"size": 3, "relative": false, "other": "x"}));
     }
 
     /// The `{n} ppi` row keeps the number first and a space before the unit, so every reader of the row (the
     /// resolution fields' units) can show the unit after the number.
     #[test]
+    // test-lint: allow census the rule is about the row of each language's catalog
     fn every_catalog_writes_the_ppi_unit_after_the_number() {
         for lang in crate::i18n::Lang::all() {
             let row = crate::i18n::tr(lang, "{n} ppi");

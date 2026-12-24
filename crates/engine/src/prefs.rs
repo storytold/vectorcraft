@@ -423,6 +423,10 @@ pub struct Prefs {
     /// keeps it with the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fonts_folder_confined: Option<ConfinedFolder>,
+    /// Type › Fonts › Load fonts from the document's Fonts folder: a document that opens without
+    /// some of its fonts uses the exact matches in the Fonts folder next to it while it is open
+    /// ([`crate::cmd::documentfonts`]). Off by default.
+    pub load_document_fonts: bool,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
     /// `fonts_folder_confined` for `plugins_folder`.
@@ -959,6 +963,12 @@ impl Prefs {
             }
             out["svgSizing"] = serde_json::json!("standard");
         }
+        if self.load_document_fonts && out.get("loadDocumentFonts").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["loadDocumentFonts"] = serde_json::json!(true);
+        }
         out
     }
 
@@ -1138,6 +1148,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             fonts_folder_confined: None,
+            load_document_fonts: false,
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,

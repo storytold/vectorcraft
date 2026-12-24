@@ -792,7 +792,7 @@ impl Reader {
                 ..ParaStyle::default()
             })
             .collect();
-        Ok(Story { runs, paras })
+        Ok(Story { runs, paras, right_markers: vec![] })
     }
 }
 
