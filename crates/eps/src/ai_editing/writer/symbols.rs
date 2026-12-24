@@ -1,20 +1,20 @@
 //! Symbols: their definitions, the symbol list and their instances (see [`crate::ai_editing`] for
 //! the form).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, StrokeLayer, SymbolExportType};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, StrokeLayer, SymbolExportType, SymbolOverride};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
-use crate::ps;
+use crate::{ps, symbol_guides};
 
-pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol more than 100 times, instances on the layers of a large canvas and instances of symbols past 4,096 are written as their art in the editing data for other apps";
-pub(in crate::ai_editing) const SYMBOL_OPTIONS: &str =
-    "the 9-slice guides and export types of symbols are left out of the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out or that hold type, live objects, instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art, instances that scale their symbol or the part between its 9-slice guides more than 100 times, instances on the layers of a large canvas and instances of symbols past 4,096 are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes or live effects that change its shape are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
@@ -132,14 +132,24 @@ fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
     super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
 }
 
+/// `overrides` with their gradients placed on the art as its definition holds it: symbol space is
+/// mapped by `xf` there ([`symbol_guides::definition_xf`]).
+fn changes_held(overrides: &[SymbolOverride], xf: Affine) -> Cow<'_, [SymbolOverride]> {
+    if xf == Affine::IDENTITY {
+        return Cow::Borrowed(overrides);
+    }
+    let mut held = overrides.to_vec();
+    for paint in held.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
+        if let Paint::Gradient(g) = paint {
+            g.transform(xf);
+        }
+    }
+    Cow::Owned(held)
+}
+
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
 /// `v14`: the data is version 14's.
-fn changes_kept(
-    art: &Node,
-    overrides: &[vectorcraft_doc::SymbolOverride],
-    omissions: &mut HashMap<*const Node, OmissionFacts>,
-    v14: bool,
-) -> Option<Vec<u8>> {
+fn changes_kept(art: &Node, overrides: &[SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>, v14: bool) -> Option<Vec<u8>> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
@@ -192,7 +202,7 @@ impl Writer<'_> {
     /// fill, generated color, scaled art strokes or appearance changes of its own (which stain or change the art it draws;
     /// a dynamic symbol's instance keeps its changes only when [`changes_kept`] returns their bytes) and without
     /// isolation, knockout or knockout shape of its own (which an instance's transparency doesn't
-    /// hold), of a symbol without 9-slice guides and without pattern paint in its art (the canvas
+    /// hold), of a symbol without pattern paint in its art (the canvas
     /// keeps an instance's pattern tiles where the document puts them, and a definition's art moves
     /// with each instance) whose definition can be written ([`Self::define_symbol`]), by a matrix
     /// that keeps the art's area as it is written and scales it as the definition allows
@@ -207,6 +217,7 @@ impl Writer<'_> {
             || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
             || (!dynamic && !overrides.is_empty());
         let group_state = n.isolate || n.knockout != Knockout::Neutral || n.knockout_shape;
+        let xf = xf * self.definition_xf(symbol).inverse();
         // The matrix as written (to ten decimals) must still keep the art's area.
         let m = Affine::new((self.instance_space * xf).as_coeffs().map(|v| (v * 1e10).round() / 1e10));
         (self.symbols_live || self.in_symbol)
@@ -214,7 +225,6 @@ impl Writer<'_> {
             && self.clip.is_none()
             && !own
             && !group_state
-            && self.doc.symbol_nine_slice(symbol).is_none()
             && m.as_coeffs().iter().all(|v| v.is_finite())
             && m.determinant().abs() >= 1e-12
             && self.define_symbol(symbol)
@@ -222,23 +232,52 @@ impl Writer<'_> {
             && self.keeps_scale(symbol, xf)
             && (overrides.is_empty()
                 || sym.is_some_and(|s| {
-                    let Some(json) = changes_kept(&s.art, overrides, &mut self.symbol_omissions, self.v14) else { return false };
+                    let held = changes_held(overrides, symbol_guides::definition_xf(doc, symbol));
+                    let Some(json) = changes_kept(&s.art, &held, &mut self.symbol_omissions, self.v14) else { return false };
                     let e = format!("%_{} /String ({OVERRIDES_KEY}) ,\n", ps::bytes(hex_encode(&json).as_bytes()));
                     self.instance_entries = Some((n.id, e));
                     true
                 }))
     }
 
+    /// [`symbol_guides::definition_xf`] of symbol `name`.
+    fn definition_xf(&self, name: &str) -> Affine {
+        symbol_guides::definition_xf(self.symbol_doc, name)
+    }
+
+    /// How much an instance of symbol `name` that scales it by `scale` (along its width and height)
+    /// stretches the most stretched part of its art on each axis: with 9-slice guides, the part
+    /// between them takes up what the parts outside them don't. In a symbol's art, the most it does
+    /// for each time an instance of that symbol scales it up.
+    fn stretch(&self, name: &str, scale: [f64; 2]) -> [f64; 2] {
+        let Some(g) = self.symbol_doc.symbol_nine_slice(name) else { return scale };
+        let axis = |scale: f64, near: f64, far: f64| {
+            let start = near.clamp(0.0, 1.0);
+            let middle = (1.0 - far).clamp(start, 1.0) - start;
+            // With no art between the guides, all of it keeps its size at most.
+            if middle <= 0.0 {
+                scale
+            } else if self.in_symbol {
+                scale / middle
+            } else {
+                scale.max((scale - 1.0 + middle) / middle)
+            }
+        };
+        [axis(scale[0], g.left, g.right), axis(scale[1], g.top, g.bottom)]
+    }
+
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
     /// instance. A definition holding art the canvas works out again after placing an instance
-    /// ([`redrawn`], strokes written as outlines or brush art, and instances written as their art)
-    /// takes only matrices that move it;
-    /// any other takes a scale up to [`MAX_SCALE`], nested instances' scales included. A live
-    /// instance in a symbol's art passes both to that symbol.
+    /// ([`redrawn`], strokes written as outlines or brush art, and instances written as their art),
+    /// or without the 9-slice guides the canvas cuts the instance by, takes only matrices that move it;
+    /// any other takes a scale up to [`MAX_SCALE`], nested instances' scales and what 9-slice guides
+    /// add ([`Self::stretch`]) included. A live instance in a symbol's art passes both to that
+    /// symbol, whose instances can scale it up.
     fn keeps_scale(&mut self, symbol: &str, xf: Affine) -> bool {
         let [a, b, c, d, ..] = xf.as_coeffs();
         let fixed = self.fixed_symbols.contains(symbol);
-        let scale = a.hypot(b).max(c.hypot(d)) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
+        let [across, down] = self.stretch(symbol, [a.hypot(b), c.hypot(d)]);
+        let scale = across.max(down) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
         let keeps = if fixed { (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9 } else { scale <= MAX_SCALE };
         if keeps && self.in_symbol {
             self.wrote_fixed |= fixed;
@@ -310,11 +349,12 @@ impl Writer<'_> {
     /// canvas's space turned y up about art space's origin there) as `a b c d tx ty
     /// /RTransformMatrix` (to ten decimals), `;`, then its state block as a group's: `Xy`, `0 0 Xd`
     /// and `6 () XW` when it has transparency, else `9 () XW`. Its dictionary goes between the two.
+    /// The art is as the definition holds it ([`Self::definition_xf`]).
     pub(super) fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, xy: Xy) {
         if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
             self.warn(SYMBOL_CHANGES);
         }
-        let m = self.instance_space * xf;
+        let m = self.instance_space * xf * self.definition_xf(symbol).inverse();
         let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
         for v in m.as_coeffs() {
             self.body.push_str(&super::images::precise(v));
@@ -338,7 +378,9 @@ impl Writer<'_> {
     /// the art in the symbol's space (y down: its numbers are the symbol's own) as a group (`u` …
     /// `U`; art that isn't a group, or is a plain group of one object, in a group of its own), the
     /// symbol's registration point (`AI13PatternRegistrationType`, 1 to 9 from the top left, row by
-    /// row) in that group's dictionary, `9 () XW`, `%AI10_EndSymbol`. Linked images in the
+    /// row), its export type when it is Graphic and its 9-slice guides ([`crate::symbol_guides`]) in
+    /// that group's dictionary, `9 () XW`, `%AI10_EndSymbol`. The art of a symbol with 9-slice guides
+    /// is at its natural size ([`Self::definition_xf`]). Linked images in the
     /// art are embedded. The symbols its art's instances use are defined first, and the art is
     /// written from the top of the nesting whatever the instance that asks for it, so a definition
     /// is the same wherever its first instance lies. False when it can't be: the document doesn't
@@ -361,9 +403,8 @@ impl Writer<'_> {
             self.warn(SYMBOL_COUNT);
             return false;
         }
-        if doc.symbol_export_type(name) != SymbolExportType::default() || doc.symbol_nine_slice(name).is_some() {
-            self.warn(SYMBOL_OPTIONS);
-        }
+        let held = symbol_guides::definition_art(doc, sym);
+        let art: &Node = &held;
         // The art's effects are its own, not those of a drawn look that first places it, and its
         // text wrap options are its own, not left out with the drawn art that first places it.
         let in_look = std::mem::take(&mut self.in_look);
@@ -402,6 +443,8 @@ impl Writer<'_> {
         let origin = self.canvas_origin;
         let about_origin = Affine::new([1.0, 0.0, 0.0, -1.0, -origin.0, origin.1]);
         let page_doc = std::mem::replace(&mut self.doc, doc);
+        // The art's masks' objects are written with their art styles, those of no other art.
+        let styled = self.symbol_styled.get(name).cloned().unwrap_or_default();
         let saved = (
             std::mem::take(&mut self.body),
             (self.to_art, self.grad_space, self.canvas, self.instance_space),
@@ -413,8 +456,7 @@ impl Writer<'_> {
             self.root_entries.take(),
             std::mem::take(&mut self.wrote_pattern),
             (std::mem::take(&mut self.wrote_fixed), std::mem::replace(&mut self.inner_scale, 1.0)),
-            // The art's masks' objects are written with their art styles, those of no other art.
-            (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
+            (std::mem::replace(&mut self.styled, styled), self.mask_level.take()),
         );
         // Gradients' matrices and instances' matrices are written about the canvas point of art
         // space's origin, y up; `Bg` places a gradient on the art as it lies in the symbol's space.
@@ -422,15 +464,37 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         let registration = u16::from(doc.symbol_registration(name).0.min(8)) + 1;
         let mut entries = format!("%_{registration} /Int (AI13PatternRegistrationType) ,\n");
+        if doc.symbol_export_type(name) == SymbolExportType::Graphic {
+            let _ = writeln!(entries, "%_{} /Int ({}) ,", symbol_guides::GRAPHIC, symbol_guides::EXPORT_TYPE_KEY);
+        }
+        // Whether the canvas cuts scaled instances by guides that the definition doesn't hold.
+        let mut uncut = false;
+        if let Some(grid) = self.symbol_grids.get(name).copied() {
+            match grid {
+                Ok(grid) => {
+                    let grid = grid.map(super::images::precise).join(" ");
+                    let _ = write!(
+                        entries,
+                        "%_1 /Bool ({}) ,\n%_{grid} 0 0 /RealMatrix\n%_ ({}) ,\n",
+                        symbol_guides::ENABLED_KEY,
+                        symbol_guides::GRID_KEY
+                    );
+                }
+                Err(cuts) => {
+                    self.warn(SYMBOL_GUIDES);
+                    uncut = cuts;
+                }
+            }
+        }
         if sym.dynamic {
             let _ = writeln!(entries, "%_1 /Int ({DYNAMIC_KEY}) ,");
         }
         // The canvas draws a symbol's art even when its root is hidden, so the root is written shown.
         let shown;
-        let root: &Node = if sym.art.visible {
-            &sym.art
+        let root: &Node = if art.visible {
+            art
         } else {
-            let mut a = (*sym.art).clone();
+            let mut a = art.clone();
             a.visible = true;
             shown = a;
             &shown
@@ -460,7 +524,7 @@ impl Writer<'_> {
         if self.wrote_pattern {
             self.pattern_written.insert(name.to_string());
         }
-        if self.wrote_fixed {
+        if self.wrote_fixed || uncut {
             self.fixed_symbols.insert(name.to_string());
         }
         if self.inner_scale > 1.0 {

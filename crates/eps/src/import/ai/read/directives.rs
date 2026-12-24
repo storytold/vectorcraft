@@ -10,7 +10,7 @@ use super::types::{
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
-use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
+use vectorcraft_doc::{NodeId, Symbol, SymbolExportType, SymbolRegistration};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
@@ -766,6 +766,12 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        if head.graphic {
+            self.doc.set_symbol_export_type(&named, SymbolExportType::Graphic);
+        }
+        if let Some(grid) = head.guides {
+            self.symbol_guides.push((named.clone(), grid));
+        }
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -796,6 +802,7 @@ impl<'a> Reader<'a> {
         self.doc.symbols.retain(|s| !left.contains_key(&s.name));
         for named in left.keys() {
             self.doc.set_symbol_registration(named, SymbolRegistration::CENTER);
+            self.doc.clear_symbol_export_type(named);
         }
         let gone = self.symbol_names.extract_if(|_, named| left.contains_key(named));
         self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));

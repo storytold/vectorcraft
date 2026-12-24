@@ -134,7 +134,10 @@
 //!   (`%AI14_BeginSymbol`, `(name)`, `0 A`, `0 Xw`, `0 Ae`, the art in the symbol's space with y
 //!   down, the registration point as `AI13PatternRegistrationType` 1 to 9 from the top left, row by
 //!   row (VectorCraft's numbering, in the order the scripting reference lists the points), in the
-//!   art's dictionary, `%AI10_EndSymbol`), each after those its art uses; the symbol
+//!   art's dictionary with the export type when it is Graphic (`AI13PatternExportType`, 1) and the
+//!   9-slice guides (`AI13PatternEnableGuides` and their places in
+//!   `AI13Pattern9SliceScalingGridKey`, in points on the art at its natural size),
+//!   `%AI10_EndSymbol`), each after those its art uses; the symbol
 //!   list after the palette (`%AI24_BeginSymbolList`, the names in the Symbols panel's order,
 //!   `%AI24_EndSymbolList`); each instance as `/SymbolInstance :`, `(name) /SymbolRef ,`, the
 //!   matrix taking the art to art space as `a b c d tx ty /RTransformMatrix`, `;`, then its name
@@ -221,15 +224,17 @@
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
 //! a channel at 8 bits, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
-//! own, instances of symbols with 9-slice guides or pattern paint, instances in pattern tiles or in art cut to a
-//! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols holding
-//! type, live objects, instances written as their art, shapes with rounded live corners or strokes
+//! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
+//! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
+//! 9-slice guides are left out or that hold type, live objects, instances written as their art, shapes with rounded live corners or strokes
 //! written as outlines or brush art,
-//! instances that scale their symbol more than 100 times, instances on the layers of a large canvas
+//! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
+//! instances on the layers of a large canvas
 //! and instances of
 //! symbols past 4,096 as their art (symbol art past [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
-//! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
-//! guides, export types left out, gradient meshes the reader wouldn't read back as
+//! in all left out), instances of symbols the document doesn't have as empty groups, the 9-slice
+//! guides of symbols whose art has no width, no height, brushed strokes or live effects that change
+//! its shape left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
 //! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
 //! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
@@ -464,6 +469,7 @@ fn export_held_inner(
     let wraps_held = if keep_wraps { writer::wraps_held(doc, &styled) } else { HashSet::new() };
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
+    let symbol_cuts = crate::symbol_guides::cuts(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let baked = baked(doc);
     let doc = baked.as_ref().unwrap_or(doc);
@@ -506,6 +512,7 @@ fn export_held_inner(
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
+    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts);
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
