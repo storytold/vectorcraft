@@ -161,15 +161,17 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) 
 
 /// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
 /// When that many pieces do not fit the budget of an evaluation, which then leaves art out, the
-/// images are cut as in art of its own size instead, where that leaves nothing out.
+/// images are cut as in art of its own size instead, where that leaves nothing out. A budget the
+/// caller set is then charged for that art only.
 fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
     let density = Density::page_at(max_stretch(placed));
-    let before = live::generation_refusals();
+    let (before, left) = (live::generation_refusals(), live::generation_left());
     let art = expand(Some(density));
     let refused = live::generation_refusals();
     if refused == before || density.tolerance >= Density::PAGE.tolerance {
         return art;
     }
+    live::restore_generation(left);
     let coarse = expand(Some(Density::PAGE));
     if live::generation_refusals() == refused { coarse } else { art }
 }
@@ -250,6 +252,25 @@ mod tests {
         assert_eq!(expanded(4.0, &fine), (2, 2.0), "cut as in art of its own size");
         assert_eq!(expanded(4.0, &|_| true), (1, 0.5), "no cut fits");
         assert_eq!(expanded(1.0, &|_| true), (1, 2.0), "no finer cut to give up");
+    }
+
+    /// The coarser cut has all of the budget around it that the finer one started with, as in a PDF,
+    /// which evaluates live art inside a budget of its own.
+    #[test]
+    fn the_coarser_cut_fits_the_budget_the_finer_one_used_up() {
+        live::with_generation_budget(10, || {
+            let made = |pieces: usize| {
+                let art = for_page(Affine::scale(4.0), |density| {
+                    let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { 20 } else { pieces };
+                    let kept = if live::charge_generated(pieces) { pieces } else { 1 };
+                    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+                    Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
+                });
+                art.children().unwrap().len()
+            };
+            assert_eq!((made(6), live::generation_left()), (6, Some(4)));
+            assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
+        });
     }
 
     /// An envelope of an instance draws its symbol's art whatever the visibility of the art's
