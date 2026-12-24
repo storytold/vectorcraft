@@ -1,5 +1,5 @@
 {
-  description = "VectorCraft — vector illustration, a free alternative to Illustrator, in pure Rust";
+  description = "VectorCraft: open-source vector illustration app in Rust";
 
   inputs = {
     # VectorCraft needs edition 2024 and rustc ≥ 1.100 (workspace `rust-version`). nixpkgs-unstable's default
@@ -10,8 +10,9 @@
 
     # Optional build input of the repository: the fonts that the build embeds when `CRAFT_FONTS_DIR`
     # is set. Official releases always build with them; without them everything works but some
-    # scripts have no glyphs. Pinned to the revision the release workflow uses — bump deliberately
-    # (`nix flake update craft-fonts`).
+    # scripts have no glyphs. Pinned to `craft-fonts-ref` in
+    # .github/workflows/release.yml: when that moves, change the URL here and run
+    # `nix flake update craft-fonts`.
     craft-fonts = {
       url = "github:storytold/craft-fonts/16bbfc3d451fad51971ca3f2a28c1e69e279b67c";
       flake = false;
@@ -82,6 +83,7 @@
           default = {
             type = "app";
             program = lib.getExe self.packages.${system}.vectorcraft;
+            meta.description = self.packages.${system}.vectorcraft.meta.description;
           };
         }
       );
@@ -123,7 +125,7 @@
         pkgs: system: {
           vectorcraft = self.packages.${system}.vectorcraft;
 
-          # `nix fmt` formats the flake; this keeps it formatted.
+          # `nix fmt` formats the tree; this keeps the Nix files formatted.
           formatting =
             pkgs.runCommand "vectorcraft-nix-formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; }
               ''
@@ -133,6 +135,7 @@
         }
       );
 
-      formatter = forAllSystems (pkgs: _: pkgs.nixfmt);
+      # `nix fmt` formats the whole tree (treefmt-based, nixfmt for *.nix); explicit paths also work.
+      formatter = forAllSystems (pkgs: _: pkgs.nixfmt-tree);
     };
 }

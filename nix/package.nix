@@ -4,14 +4,15 @@
 #   nix build          # → ./result/bin/vectorcraft, ./result/bin/vectorcraft-cli
 #
 # Kept in step with the release workflow (.github/workflows/release.yml) and packaging/:
-#   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump. The
-#     git sources (storytold/acadrust, storytold/craft-libs) are fetched at the revision the
-#     lock file pins (`allowBuiltinFetchGit`);
+#   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump. The git
+#     sources (craft-libs, egui, winit, ...) are fetched at the revision it pins
+#     (`allowBuiltinFetchGit`);
 #   * the desktop file, hicolor icons, MIME types and AppStream metadata are the same files the
 #     .deb/.rpm ship (packaging/linux/), so `apt` and NixOS users see one identical VectorCraft;
-#   * `CRAFT_FONTS_DIR` embeds the fonts from storytold/craft-fonts (the `craft-fonts` flake input, pinned to
-#     the revision the release workflow uses); without it everything builds and runs, but some
-#     scripts (e.g. Japanese, Chinese) have no glyphs;
+#   * `CRAFT_FONTS_DIR` with `VECTORCRAFT_EMBED_FONTS=1` compiles the fonts from storytold/craft-fonts
+#     (the `craft-fonts` flake input, pinned to the revision the release workflow uses) into the
+#     binaries; without the input everything builds and runs, but some scripts (e.g. Japanese,
+#     Chinese) have no glyphs;
 #   * `doCheck` is off: the test suite needs corpora and a GPU the Nix sandbox cannot provide
 #     (`cargo xtask ci` is the gate). `pkgs.vectorcraft.overrideAttrs { doCheck = true; }` runs it.
 #
@@ -100,7 +101,11 @@ rustPlatform.buildRustPackage {
     # The Nix files are not part of the build: editing them must not rebuild any Rust.
     filter =
       path: _type:
-      !(builtins.elem (baseNameOf path) [
+      let
+        # Relative to the source root, so only the top-level Nix files are dropped.
+        rel = lib.removePrefix "${toString root}/" (toString path);
+      in
+      !(builtins.elem rel [
         "flake.nix"
         "flake.lock"
         "nix"
@@ -151,6 +156,9 @@ rustPlatform.buildRustPackage {
     CRAFT_FONTS_DIR = toString craft-fonts;
     # A malformed font input must fail the build rather than silently ship without glyphs.
     CRAFT_FONTS_REQUIRED = "1";
+    # Compile the fonts into the binaries (as `cargo install` does) instead of reading them from a
+    # share/vectorcraft/fonts folder, which this package does not install.
+    VECTORCRAFT_EMBED_FONTS = "1";
   };
 
   postInstall = ''
@@ -159,6 +167,12 @@ rustPlatform.buildRustPackage {
     install -Dm644 packaging/linux/${appId}.mime.xml $out/share/mime/packages/${appId}.xml
     mkdir -p $out/share/icons
     cp -r assets/app-icon/hicolor $out/share/icons/
+    # Thumbnailer for the file manager; Exec/TryExec point at this package's CLI so it works
+    # without the binary being on the thumbnailer's PATH.
+    install -Dm644 packaging/linux/${appId}.thumbnailer $out/share/thumbnailers/${appId}.thumbnailer
+    substituteInPlace $out/share/thumbnailers/${appId}.thumbnailer \
+      --replace-fail "TryExec=vectorcraft-cli" "TryExec=$out/bin/vectorcraft-cli" \
+      --replace-fail "Exec=vectorcraft-cli" "Exec=$out/bin/vectorcraft-cli"
     install -d $out/share/metainfo
     substitute packaging/linux/${appId}.metainfo.xml.in \
       $out/share/metainfo/${appId}.metainfo.xml \
@@ -167,12 +181,10 @@ rustPlatform.buildRustPackage {
 
     # Licences for everything embedded in the binaries.
     doc=$out/share/doc/vectorcraft
-    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md assets/ATTRIBUTION.md; do
+    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md ASSETS.md assets/*/OFL*.txt assets/*/LICENSE-*.txt; do
       if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
     done
-    for f in assets/fonts/OFL-*.txt; do
-      if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
-    done
+    if [ -d licenses ]; then cp -r licenses $doc/; fi
   ''
   + lib.optionalString (craft-fonts != null) ''
     for lic in ${toString craft-fonts}/fonts/*/OFL.txt; do
@@ -203,10 +215,13 @@ rustPlatform.buildRustPackage {
       runner and MCP server for AI agents.
     '';
     homepage = "https://getartcraft.com/apps/vectorcraft";
-    license = with lib.licenses; [
-      mit
-      asl20
-    ];
+    license =
+      with lib.licenses;
+      [
+        mit
+        asl20
+      ]
+      ++ lib.optional (craft-fonts != null) ofl;
     sourceProvenance = with lib.sourceTypes; [ fromSource ];
     platforms = lib.platforms.linux;
     # `nix run` and the desktop entry both start the GUI.
