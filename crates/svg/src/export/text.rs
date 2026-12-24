@@ -354,7 +354,7 @@ impl Writer<'_> {
             let once_round = !lay.overflow
                 && path.is_closed()
                 && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9)
-                && ends_on_closed_path(path, lay);
+                && stays_on_closed_path(path, lay);
             if (end.is_some() && !once_round) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
@@ -873,15 +873,23 @@ fn turns_before(lay: &vectorcraft_text::TextLayout, len: f64) -> f64 {
     lay.path_start.map(|s| (s / len + SAME_TURN).floor()).filter(|n| n.is_finite()).unwrap_or(0.0)
 }
 
-/// Does the line of type laid out as `lay` on the closed path `path` end by the path's end, in the
-/// turn it starts in? A line that does not runs on past the path's start.
-fn ends_on_closed_path(path: &PathData, lay: &vectorcraft_text::TextLayout) -> bool {
+/// Does the line of type laid out as `lay` on the closed path `path` stay between the path's start
+/// and its end, in the turn it starts in? A line that does not runs on past the path's start.
+/// Negative tracking or kerning can take a line past either and back, and can leave a glyph whose
+/// middle is past the path's end an advance that ends before it, so each glyph is looked at.
+fn stays_on_closed_path(path: &PathData, lay: &vectorcraft_text::TextLayout) -> bool {
     let len = craft_geom::ArcPath::new(path).len();
-    match (lay.path_start, lay.path_fill) {
-        (Some(s), Some((w, _))) => (s + w) / len - turns_before(lay, len) <= 1.0 + SAME_TURN,
-        // A path with no length draws no type.
-        _ => lay.glyphs.is_empty(),
-    }
+    // A path with no length draws no type.
+    let Some(start) = lay.path_start else { return lay.glyphs.is_empty() };
+    let turns = turns_before(lay, len);
+    let on_path = |at: f64| (-SAME_TURN..=1.0 + SAME_TURN).contains(&(at / len - turns));
+    let mut pen = start;
+    on_path(pen)
+        && lay.glyphs.iter().all(|g| {
+            let middle = pen + g.width_start + g.width * 0.5;
+            pen += g.advance;
+            on_path(middle) && on_path(pen)
+        })
 }
 
 /// Does type on a path `t`, laid out as `lay`, hang glyphs outside its brackets? It does when

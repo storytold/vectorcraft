@@ -670,6 +670,35 @@ fn text_crossing_a_closed_paths_start_with_an_end_bracket_is_outlined() {
     }
 }
 
+/// Type with an end bracket once round a closed path whose negative tracking takes it past the
+/// path's end and back, or before the path's start, or leaves the middle of a glyph past the end, is
+/// outlined although its line ends by the path's end: an SVG 1.1 reader draws no glyph whose middle
+/// is off the path. Type whose negative tracking keeps it on the path stays a `<textPath>`.
+#[test]
+fn text_tracked_back_across_a_closed_paths_start_is_outlined() {
+    use vectorcraft_doc::TextRun;
+    let path = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    let len = 640.0;
+    let style = |size: f64, tracking: f64| CharStyle { size, tracking, ..CharStyle::default() };
+    for (case, bracket, runs, live) in [
+        ("past the end and back", 0.95, vec![TextRun::new("Round round", style(14.0, 0.0)), TextRun::new("i", style(14.0, -10_000.0))], false),
+        ("before the start", 0.0, vec![TextRun::new("i", style(14.0, -10_000.0)), TextRun::new("Round", style(14.0, 0.0))], false),
+        ("a middle past the end", 0.98, vec![TextRun::new("W", style(40.0, -700.0))], false),
+        ("on the path", 0.5, vec![TextRun::new("Round", style(14.0, -50.0))], true),
+    ] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.runs = runs;
+        t.kind = TextKind::OnPath { path: path.clone(), start: bracket, end: Some(bracket) };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let end = lay.path_start.unwrap() + lay.path_fill.unwrap().0;
+        assert!(!lay.overflow && !lay.glyphs.is_empty() && end <= len, "{case}: the line fits and ends at {end}");
+        let id = Document::new(200.0, 200.0).alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        assert_eq!(svg.contains("<textPath"), live, "{case}: {svg}");
+        assert!(svg.contains("<path"), "{case}: {svg}");
+    }
+}
+
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a
 /// `<textPath>` by its glyphs' middles, and align the whole text.
 #[test]
