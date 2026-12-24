@@ -640,6 +640,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("window.control", "Control", "", "{}"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
+        "window.documentBar",
+        "Document Bar",
+        "",
+        "{} toggle the bar of artboard and zoom controls sized for touch, kept with the workspace (on in Touch and off elsewhere until set); it hides while the Home screen shows; returns the new setting",
+    ),
+    (
         "window.control.dock",
         "Dock Control Bar",
         "",

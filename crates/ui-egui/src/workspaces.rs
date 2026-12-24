@@ -70,6 +70,10 @@ pub struct WorkspaceRecord {
     pub task_bar_hidden_actions: BTreeSet<String>,
     pub status_bar: bool,
     pub help_bar: bool,
+    /// Whether the Document Bar shows (built-in workspaces, and workspaces saved without this field: none, which is on
+    /// in Touch and off elsewhere, [`document_bar_on`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_bar: Option<bool>,
     /// Tabs closed together by a panel shortcut.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub docking_hidden_groups: Vec<Vec<String>>,
@@ -104,6 +108,7 @@ impl Default for WorkspaceRecord {
             task_bar_hidden_actions: BTreeSet::new(),
             status_bar: true,
             help_bar: true,
+            document_bar: None,
             docking_hidden_groups: Vec::new(),
             open_panel: None,
             tools_last_used: LastUsed::default(),
@@ -341,6 +346,11 @@ pub(crate) fn saved_task_bar(ui: &UiState) -> bool {
     saved_record(&ui.workspaces, &ui.workspaces.set.current).task_bar
 }
 
+/// Whether Window › Document Bar is on: as it was set in the current workspace, else on in Touch and off elsewhere.
+pub(crate) fn document_bar_on(ui: &UiState) -> bool {
+    ui.document_bar.unwrap_or_else(|| is_current(ui, TOUCH))
+}
+
 /// Preferences › Devices › Enable Touch Workspace (#394): on, a touch screen switches to the Touch
 /// workspace; off, or when no touch screen is reported, the workspace before that switch is
 /// restored if Touch was entered automatically. Each switch keeps the layout it leaves and brings
@@ -413,6 +423,7 @@ pub fn record(ui: &UiState) -> WorkspaceRecord {
         task_bar_hidden_actions: ui.task_bar_hidden_actions.clone(),
         status_bar: ui.status_bar,
         help_bar: ui.help_bar,
+        document_bar: ui.document_bar,
         docking_hidden_groups: ui.docking_hidden_groups.clone(),
         open_panel: ui.open_panel.clone(),
         tools_last_used: ui.tools_last_used.clone(),
@@ -446,6 +457,7 @@ fn apply_record(ui: &mut UiState, w: &WorkspaceRecord) {
     ui.task_bar_hidden_actions = w.task_bar_hidden_actions.clone();
     ui.status_bar = w.status_bar;
     ui.help_bar = w.help_bar;
+    ui.document_bar = w.document_bar;
     ui.docking_hidden_groups = w.docking_hidden_groups.clone();
     ui.open_panel = w.open_panel.clone();
     ui.tools_last_used = w.tools_last_used.clone();
@@ -592,6 +604,8 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_and_units(ui);
     }
+    // A bar that shows because the workspace left is Touch stays on in the one saved from it.
+    ui.document_bar = ui.document_bar.or(document_bar_on(ui).then_some(true));
     let record = record(ui);
     let chrome = chrome_of(&record);
     let layout = DockWorkspace::clone(&ui.dock_workspace);
