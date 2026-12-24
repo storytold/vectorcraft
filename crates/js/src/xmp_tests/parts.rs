@@ -570,6 +570,99 @@ fn serializing_checks_the_heap_first() {
     assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
 }
 
+/// A text made for a call counts beside the string or the array made from it.
+#[test]
+fn a_text_counts_beside_what_is_made_from_it() {
+    let long = "new Array(7 * 1024 + 1).join(new Array(1025).join('x'))";
+    let whole = format!("m.setProperty(NS, 'p', {long})");
+    let calls = [
+        ("for (var n = 0; n < 300; n++) XMPMeta.registerNamespace('urn:' + n + new Array(901).join('u'), 'p' + n)", "XMPMeta.dumpNamespaces()", ""),
+        ("for (var n = 0; n < 300; n++) XMPMeta.registerAlias(NS, 'n' + n + new Array(901).join('n'), DC, 'x' + n)", "XMPMeta.dumpAliases()", ""),
+        (whole.as_str(), "m.serialize()", ""),
+        (whole.as_str(), "m.dumpObject()", ""),
+        (whole.as_str(), "m.getProperty(NS, 'p')", ".value"),
+        ("m.setProperty(NS, 'p', new Array(100001).join('x'))", "m.serializeToArray()", ""),
+    ];
+    for (setup, call, text) in calls {
+        let mut realm = realm();
+        realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} {setup}; var kept; 0")).unwrap();
+        realm.interp().collect_for_room();
+        let baseline = realm.interp().settled_heap_bytes();
+        let Ok(JsValue::Number(length)) = realm.run(&format!("kept = {call}; kept{text}.length")) else { panic!("{call}") };
+        let length = length as usize;
+        realm.interp().collect_for_room();
+        let made = realm.interp().settled_heap_bytes() - baseline;
+        let mut limited = |room: usize| {
+            realm.set_limits(Limits::default());
+            realm.run("kept = undefined; 0").unwrap();
+            realm.interp().collect_for_room();
+            let baseline = realm.interp().settled_heap_bytes();
+            realm.set_limits(Limits { heap_bytes: baseline + room, ..Limits::default() });
+            realm.run(&format!("kept = {call}; 0"))
+        };
+        // Room for what is made and half of the text.
+        let result = limited(made + length / 2);
+        assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{call}: {result:?}");
+        let result = limited(2 * made + 2 * length);
+        assert!(result.is_ok(), "{call}: {result:?}");
+    }
+}
+
+/// A long name or namespace takes fuel for its bytes, also when nothing has it.
+#[test]
+fn long_names_take_fuel() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var long = new Array(1000001).join('n'), brief = 'n', name;
+         XMPMeta.getNamespacePrefix(long); 0"
+    );
+    realm.run(&src).unwrap();
+    for call in [
+        "XMPMeta.resolveAlias(NS, name)",
+        "XMPMeta.deleteAlias(NS, name)",
+        "XMPMeta.registerAlias(NS, name, DC, 'x')",
+        "XMPMeta.deleteNamespace(name)",
+        "XMPMeta.getNamespacePrefix(name)",
+        "XMPMeta.getNamespaceURI(name)",
+        "XMPMeta.registerNamespace(name, 'x')",
+    ] {
+        let ten = |name: &str| format!("name = {name}; for (var n = 0; n < 10; n++) {{ try {{ {call}; }} catch (e) {{}} }} 0");
+        realm.set_limits(Limits { fuel: 10_000, ..Limits::default() });
+        let result = realm.run(&ten("brief"));
+        assert!(result.is_ok(), "{call}: {result:?}");
+        let result = realm.run(&ten("long"));
+        assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{call}: {result:?}");
+    }
+}
+
+/// Looking for a language takes fuel for the languages it is compared with, and the copies of an item's
+/// text count before they are made.
+#[test]
+fn an_item_found_by_its_language_takes_fuel_and_room_first() {
+    let mut realm = realm();
+    let packet = list_packet(
+        "(function () { var tag = new Array(8001).join('t'), all = []; for (var n = 0; n < 500; n++) all.push(\"<rdf:li xml:lang='\" + tag + n + \"'>v</rdf:li>\");
+           all.push(\"<rdf:li xml:lang='fr'>\" + new Array(2 * 1024 + 1).join(new Array(1025).join('x')) + '</rdf:li>'); return all.join(''); })()",
+    );
+    realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} {packet} var found; 0")).unwrap();
+    let exists = |times: usize| format!("for (var n = 0; n < {times}; n++) found = m.doesPropertyExist(NS, \"list[?xml:lang='de']\"); found");
+    // The 500 languages have 4 MB, which is more than 15,000 units of fuel.
+    realm.set_limits(Limits { fuel: 20_000, ..Limits::default() });
+    assert_eq!(realm.run(&exists(1)).unwrap(), JsValue::Bool(false));
+    let result = realm.run(&exists(10));
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
+    realm.set_limits(Limits::default());
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    // Room for one copy of the 2 MiB text and not for two.
+    realm.set_limits(Limits { heap_bytes: baseline + (3 << 20), ..Limits::default() });
+    let copies = || xmp::ITEM_COPIES.with(std::cell::Cell::get);
+    let before = copies();
+    let result = realm.run("m.doesPropertyExist(NS, \"list[?xml:lang='fr']\"); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+    assert_eq!(copies() - before, 0, "the item was copied");
+}
+
 /// The room the elements of a packet take is checked before the packet is read.
 #[test]
 fn reading_a_packet_checks_the_heap_first() {
@@ -681,6 +774,79 @@ fn an_iterator_skips_and_keeps_its_own_copy() {
     assert_eq!(error("m.iterator().next.call(m)"), "TypeError: XMPIterator.next: the object is not an XMPIterator object");
 }
 
+/// Steps through an iterator, renames the namespace `NS` where asked and lists each path, marked with
+/// `!` when `getProperty` does not give the same value for it.
+const RENAMED: &str = "function rename(prefix) { XMPMeta.deleteNamespace(NS); XMPMeta.registerNamespace(NS, prefix); }
+    function step(it) {
+        var p = it.next();
+        if (p === null) return 'end';
+        var q = m.getProperty(p.namespace, p.path);
+        return p.path + (q !== undefined && q.value === p.value && q.options === p.options ? '' : '!');
+    }";
+
+/// A namespace that gets another prefix between two steps has it in every part of the paths after it:
+/// the property, the values around the one given, and the properties still to come.
+#[test]
+fn an_iterator_gives_the_current_prefixes() {
+    let walked = text(&format!(
+        "{RENAMED} m.setStructField(NS, 'thing', NS, 'a', '1'); m.setStructField(NS, 'thing/ex:b', NS, 'c', '2'); m.setStructField(NS, 'thing/ex:b', NS, 'd', '3');
+         m.setProperty(NS, 'last', 'v'); var it = m.iterator(), out = [step(it)];
+         rename('one'); out.push(step(it), step(it)); rename('two'); out.push(step(it)); rename('three'); out.push(step(it));
+         rename('four'); out.push(step(it), step(it)); out.join(' ')"
+    ));
+    assert_eq!(walked, "ex:thing one:thing/one:a one:thing/one:b two:thing/two:b/two:c three:thing/three:b/three:d four:last end");
+}
+
+/// The path a script gave keeps its spelling until a namespace has another prefix.
+#[test]
+fn an_iterator_over_a_named_property_gives_the_current_prefixes() {
+    let start = format!(
+        "{RENAMED} m.setStructField(NS, 'thing', NS, 'a', '1'); m.setLocalizedText(NS, 'title', null, 'en', 'Hi');
+         m.appendArrayItem(NS, 'list', XMPConst.PROP_IS_STRUCT, null, XMPConst.PROP_IS_ARRAY); m.setStructField(NS, 'list[1]', NS, 'k', 'b\"c');
+         m.setQualifier(NS, 'list[1]', NS, 'q', 'w]/[');"
+    );
+    for (path, before, after) in [
+        ("thing/ex:a", "ex:thing/ex:a", "now:thing/now:a"),
+        ("ex:thing/ex:a", "ex:thing/ex:a", "now:thing/now:a"),
+        ("list[ex:k='b\"c']/ex:k", "ex:list[ex:k='b\"c']/ex:k", "now:list[now:k=\"b\"\"c\"]/now:k"),
+        ("list[@ex:q='w]/[']/ex:k", "ex:list[@ex:q='w]/[']/ex:k", "now:list[?now:q=\"w]/[\"]/now:k"),
+        ("title[@xml:lang='en']", "ex:title[@xml:lang='en']", "now:title[?xml:lang=\"en\"]"),
+        ("title[1]", "ex:title[1]", "now:title[1]"),
+        ("title[last()]/?xml:lang", "ex:title[last()]/?xml:lang", "now:title[last()]/?xml:lang"),
+    ] {
+        let given = text(&format!("{start} step(m.iterator(0, NS, {path:?}))"));
+        assert_eq!(given, before, "{path}");
+        let renamed = text(&format!("{start} var it = m.iterator(0, NS, {path:?}); rename('now'); step(it)"));
+        assert_eq!(renamed, after, "{path}");
+    }
+    // An alias stands for the first item, which its path does not name.
+    let alias = text(
+        "XMPMeta.registerAlias(NS, 'author', DC, 'creator', XMPConst.ALIAS_TO_ORDERED_ARRAY); m.setProperty(NS, 'author', 'Ann');
+         var named = m.iterator(0, NS, 'author'), all = m.iterator(XMPConst.ITERATOR_INCLUDE_ALIASES, NS);
+         XMPMeta.deleteNamespace(NS); XMPMeta.registerNamespace(NS, 'now'); [named.next().path, all.next().path].join(' ')",
+    );
+    assert_eq!(alias, "now:author now:author");
+}
+
+/// A step to a value whose path has a deleted namespace throws, and the values with other
+/// namespaces are still given.
+#[test]
+fn an_iterator_passes_a_deleted_namespace() {
+    let message = "XMPIterator.next: the metadata uses a namespace that is not registered";
+    let next = "function next(it) { try { return it.next().path; } catch (e) { return e.message; } }";
+    let roots = text(&format!(
+        "{next} m.setStructField(NS, 'thing', NS, 'a', '1'); m.setProperty(NS, 'p', 'v'); m.setProperty(DC, 'format', 'f');
+         var it = m.iterator(), out = [next(it)]; XMPMeta.deleteNamespace(NS); out.push(next(it), next(it), next(it), it.next()); out.join('|')"
+    ));
+    assert_eq!(roots, format!("ex:thing|{message}|{message}|dc:format|"));
+    // The field given before the deletion does not keep the one after it from being given.
+    let fields = text(&format!(
+        "{next} m.setStructField(DC, 'source', NS, 'a', '1'); m.setStructField(DC, 'source', DC, 'b', '2');
+         var it = m.iterator(), out = [next(it), next(it)]; XMPMeta.deleteNamespace(NS); out.push(next(it), it.next()); out.join('|')"
+    ));
+    assert_eq!(fields, "dc:source|dc:source/ex:a|dc:source/dc:b|");
+}
+
 /// The properties an iterator keeps count toward the heap limit.
 #[test]
 fn iterators_charge_the_heap_for_their_copies() {
@@ -762,6 +928,14 @@ fn a_changed_value_stays_within_reach() {
         run(&format!("{SETUP}{long} m.setProperty(NS, 'list', null, XMPConst.PROP_IS_ARRAY); m.countArrayItems(NS, 'list')")),
         JsValue::Number(70000.0)
     );
+    // Its items are still read one at a time.
+    let items = "[m.getArrayItem(NS, 'list', 70000).value, m.getProperty(NS, 'list[70000]').value, m.getArrayItem(NS, 'list', 70001)].join('|')";
+    assert_eq!(text(&format!("{long} {items}")), "v|v|");
+    let packet = list_packet("new Array(70001).join('<rdf:li>v</rdf:li>') + \"<rdf:li xml:lang='fr'>w</rdf:li>\"");
+    let language = r#"var path = "list[?xml:lang='fr']", none = "list[?xml:lang='de']";
+        [m.getProperty(NS, path).value, m.getProperty(NS, path).locale, m.doesPropertyExist(NS, path), m.getProperty(NS, none), m.doesPropertyExist(NS, none),
+         m.getQualifier(NS, 'list[70001]', XMPConst.NS_XML, 'lang').value, m.doesQualifierExist(NS, 'list[1]', XMPConst.NS_XML, 'lang')].join('|')"#;
+    assert_eq!(text(&format!("{packet} {language}")), "w|fr|true||false|fr|false");
 }
 
 /// Each step of a walk costs the same, however many nodes the property has.
@@ -839,6 +1013,18 @@ fn sorting_orders_properties_fields_and_items() {
     );
 }
 
+/// The values inside a qualifier are sorted, and the qualifiers of a value keep their order.
+#[test]
+fn sorting_goes_into_qualifiers() {
+    let sorted = text(
+        "m.setProperty(DC, 'source', 's'); m.setQualifier(DC, 'source', NS, 'z', 'w');
+         m.setStructField(DC, 'source/?ex:q', NS, 'b', '1'); m.setStructField(DC, 'source/?ex:q', NS, 'a', '2');
+         var before = walk(0, DC, 'source'); m.sort(); before + '|' + walk(0, DC, 'source')",
+    );
+    let (z, q) = ("dc:source dc:source/?ex:z", "dc:source/?ex:q");
+    assert_eq!(sorted, format!("{z} {q} {q}/ex:b {q}/ex:a|{z} {q} {q}/ex:a {q}/ex:b"));
+}
+
 #[test]
 fn a_deleted_namespace_takes_its_aliases_with_it() {
     let deleted = "XMPMeta.registerAlias(NS, 'kind', DC, 'format', 0); m.setProperty(NS, 'p', 'v');
@@ -848,6 +1034,13 @@ fn a_deleted_namespace_takes_its_aliases_with_it() {
         try { m.serialize(); } catch (e) { out.push(e.message); }
         XMPMeta.registerNamespace(NS, 'again'); out.push(m.serialize().indexOf('<again:p>v</again:p>') > 0); out.join('|')";
     assert_eq!(text(deleted), "true||true|true|XMPMeta.serialize: the metadata uses a namespace that is not registered|true");
+    // A structure in the namespace is kept as it was stored, and its property is refused as well.
+    let kept = "m.setStructField(NS, 'thing', DC, 'a', '1'); XMPMeta.deleteNamespace(NS); var out = [];
+        ['serialize', 'dumpObject', 'serializeToArray'].forEach(function (name) { try { m[name](); out.push(name); } catch (e) { out.push(e.message); } });
+        XMPMeta.registerNamespace(NS, 'again'); out.push(new XMPMeta(m.serialize()).getProperty(NS, 'thing/dc:a').value); out.join('|')";
+    let refused =
+        ["serialize", "dumpObject", "serializeToArray"].map(|name| format!("XMPMeta.{name}: the metadata uses a namespace that is not registered"));
+    assert_eq!(text(kept), format!("{}|1", refused.join("|")));
     // An argument that deletes the namespace of the ones before it leaves no alias in it.
     let during = "var late = { toString: function () { XMPMeta.deleteNamespace(NS); return 'format'; } }, message;
         try { XMPMeta.registerAlias(NS, 'a', DC, late); } catch (e) { message = e.message; } message + '|' + XMPMeta.dumpAliases()";

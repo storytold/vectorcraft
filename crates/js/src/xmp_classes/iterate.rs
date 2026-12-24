@@ -24,7 +24,8 @@ fn named_root(i: &mut Interp, o: ObjId, args: &[Value], what: &str) -> JsResult<
         (false, Some(prefix)) => format!("{prefix}:{}", t.path),
         _ => t.path,
     };
-    Ok(Some(Root { ns: t.given.into(), path, prop, steps: t.steps }))
+    let aliased = usize::from(t.form.step().is_some());
+    Ok(Some(Root { ns: t.given.into(), path, prop, steps: t.steps, aliased }))
 }
 
 pub(super) fn iterator(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -58,7 +59,8 @@ pub(super) fn iterator(i: &mut Interp, this: Value, args: &[Value], _: bool) -> 
     let copied = copied.saturating_add(held);
     spend(i, copied.saturating_mul(2))?;
     i.reserve_heap(OBJECT_BYTES.saturating_add(copied))?;
-    let walk = Walk::new(meta_of(i, o)?, roots, options, named);
+    let removals = registry(i)?.removals();
+    let walk = Walk::new(meta_of(i, o)?, roots, removals, options, named);
     let bytes = walk.heap_bytes();
     let proto = ids(i)?.iterator_proto;
     i.reserve_heap(OBJECT_BYTES.saturating_add(bytes))?;
@@ -79,7 +81,8 @@ fn walk_of<'i>(i: &'i mut Interp, this: &Value, what: &str) -> JsResult<&'i mut 
 fn next(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPIterator.next";
     loop {
-        let work = walk_of(i, &this, what)?.work();
+        let removals = registry(i)?.removals();
+        let work = walk_of(i, &this, what)?.work(removals);
         spend_tree(i, work)?;
         let cost = walk_of(i, &this, what)?.cost();
         spend_work(i, cost.lookups)?;
