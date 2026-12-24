@@ -2078,6 +2078,12 @@ fn drawing_area_and_guide_bounds() {
     assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 + 10.0, 0.0, da.x1 + 500.0, 600.0)));
     assert!(!doc.artboard_fits_drawing_area(Rect::new(da.x1 - 100.0, 0.0, da.x1 + 100.0, 600.0)));
     assert!(!doc.artboard_fits_drawing_area(Rect::new(0.0, 0.0, DRAWING_AREA_SIDE + 100.0, 600.0)));
+}
+
+#[test]
+fn drawing_area_union_angled_and_infinite_canvas() {
+    let doc = Document::new(800.0, 600.0);
+    let v_guide = Guide::new(true, 100.0);
 
     // Two 10,000 pt artboards side by side: union exceeds DRAWING_AREA_SIDE, so recenter_canvas promotes to Large Canvas.
     let mut wide_pair = Document::new(10_000.0, 5_000.0);

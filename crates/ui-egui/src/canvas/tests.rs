@@ -12115,5 +12115,5 @@ fn wheel_zooms_a_large_document_below_standard_floor() {
     };
     app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(center), wheel]);
     let pct = crate::state::zoom_display_percent(app.view().unwrap().zoom, app.print_ppi());
-    assert!(pct < 3.13 && pct >= 0.31, "wheel zoom on large canvas must go below 3.13%: {pct}%");
+    assert!((0.31..3.13).contains(&pct), "wheel zoom on large canvas must go below 3.13%: {pct}%");
 }
