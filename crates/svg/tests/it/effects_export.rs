@@ -351,6 +351,32 @@ fn objects_drawn_through_their_outlines_keep_their_attributes() {
     }
 }
 
+/// A live effect or a compound shape in a pattern's tile or in an opacity mask is written as what it
+/// draws: as in the document that holds that art as plain paths. SVG Tiny leaves masks out.
+#[test]
+fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{live_art, masked, tiled};
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..Default::default() };
+    for (what, art) in live_art() {
+        let mut scratch = Document::new(200.0, 200.0);
+        scratch.raise_next_id(10_000);
+        let drawn = vectorcraft_effects::bake_art(&mut scratch, &art).unwrap_or_else(|| panic!("{what} is live"));
+        let drawn = std::sync::Arc::new(drawn);
+        let (tiles, mask) = (tiled(art.clone()), masked(art));
+        let mut plain_tiles = tiles.clone();
+        plain_tiles.patterns[0].art = vec![drawn.clone()];
+        let mut plain_mask = mask.clone();
+        let square = mask.layers[0].children().unwrap()[0].id;
+        plain_mask.node_mut(square).unwrap().extras_mut().mask.as_mut().unwrap().art = drawn;
+        for (place, def, live, plain) in [("a tile", "<pattern ", tiles, plain_tiles), ("a mask", "<mask ", mask, plain_mask)] {
+            let svg = export(&live, &ExportOptions::default());
+            assert!(svg.contains(def), "{what} in {place}: {svg}");
+            assert_eq!(svg, export(&plain, &ExportOptions::default()), "{what} in {place}");
+            assert_eq!(export(&live, &tiny), export(&plain, &tiny), "{what} in {place}, SVG Tiny");
+        }
+    }
+}
+
 /// Clipping type with a geometry effect, filled and stroked: its fill and its stroke link to the
 /// URL, and only the fill has the other attributes, whether the effect is the type's or its
 /// group's.

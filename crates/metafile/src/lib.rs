@@ -122,8 +122,9 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
         regions,
         kind,
         |doc| {
-            // The scene writes layers that do not print and leaves hidden layers and objects out.
-            let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+            // The scene writes layers that do not print and leaves hidden layers and objects and
+            // opacity masks out. Only EMF files hold pattern tiles.
+            let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: kind == Kind::Emf, ..Default::default() };
             vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers)
         },
         write_region,
@@ -227,7 +228,7 @@ pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, Str
 /// Bake the live effects and collect shapes by layer.
 fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, false, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();

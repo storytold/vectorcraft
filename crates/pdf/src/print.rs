@@ -243,7 +243,7 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
     let mut kept = doc.clone();
     keep_layers(&mut kept.layers, set.print_layers);
     vectorcraft_brush::scope_placed_brushes(&mut kept);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() };
     let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
     composite_overprints(&mut d, set);
     let losses = separation_overprint_black(&mut d, set);

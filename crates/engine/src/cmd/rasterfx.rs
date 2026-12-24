@@ -1060,10 +1060,23 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = walk(out, &m.art, report)
+        && let Some(art) = walk_baked(out, &m.art, report)
     {
         m.art = Arc::new(art);
     }
+}
+
+/// [`walk`] for `art` of an opacity mask or a pattern's tile, with its geometry effects baked first,
+/// as those of the layers are: writers bake them too, which would reshape an object but not the
+/// image made for it. A mask in a symbol's art keeps them live: an instance that scales the art does
+/// not scale what they do.
+fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Option<Node> {
+    if !needs(art, report.which) {
+        return None;
+    }
+    let baked = if report.in_symbol { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
+    let Some(baked) = baked else { return walk(out, art, report) };
+    Some(walk(out, &baked, report).unwrap_or(baked))
 }
 
 /// `n` with its raster effects (and its members' and its opacity mask's) as images, `None` when it
@@ -1389,6 +1402,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
     }
+    report.in_symbol = true;
     for i in 0..out.symbols.len() {
         if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| walk(&mut out, &a, report))
             && let Some(s) = out.symbols.get_mut(i)
@@ -1396,10 +1410,15 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
             s.art = Arc::new(art);
         }
     }
+    report.in_symbol = false;
     for i in 0..out.patterns.len() {
-        if let Some(art) = out.patterns.get(i).map(|p| p.art.clone()).and_then(|a| walk_all(&mut out, &a, report))
-            && let Some(p) = out.patterns.get_mut(i)
-        {
+        let Some(mut art) = out.patterns.get(i).map(|p| p.art.clone()).filter(|a| any(a)) else { continue };
+        for n in &mut art {
+            if let Some(m) = walk_baked(&mut out, n, report) {
+                *n = Arc::new(m);
+            }
+        }
+        if let Some(p) = out.patterns.get_mut(i) {
             p.art = art;
         }
     }

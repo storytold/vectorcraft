@@ -820,7 +820,7 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
     if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) || r.width() <= 0.0 || r.height() <= 0.0 {
         return Err("the export region is empty".into());
     }
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: kind == Kind::Emf, ..Default::default() };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let (ops, mut warnings) = crate::scene::Scene::new(doc, r, kind == Kind::Emf).run();
@@ -831,6 +831,24 @@ fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result
 /// A Zig Zag effect with its default settings.
 fn zig_zag() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: "distort.zigZag".into(), params: Default::default(), visible: true }
+}
+
+/// A live effect in a pattern's tile is written in EMF as what it draws: as in the document whose
+/// tile holds that art as plain paths.
+#[test]
+fn a_live_effect_in_a_tile_is_written_as_it_draws() {
+    let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut art = path(shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None, 0.0);
+    art.appearance.effects.push(zig_zag());
+    let mut live = doc_with(100.0, 100.0, vec![path(shapes::rectangle(area), pattern("zig"), Paint::None, 0.0)]);
+    let drawn = vectorcraft_effects::bake_art(&mut live.clone(), &art).unwrap();
+    let mut def = PatternDef::new("zig", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 50.0, 50.0);
+    live.patterns.push(def);
+    let mut plain = live.clone();
+    plain.patterns[0].art = vec![Arc::new(drawn)];
+    let emf = |d: &Document| export(d, area, Kind::Emf).unwrap().bytes;
+    assert!(emf(&live) == emf(&plain), "the tiles hold the zigzag");
 }
 
 /// `boards` 100 pt squares side by side, each holding `paths` rectangles with a live Zig Zag
@@ -865,7 +883,7 @@ fn zig_zag_boards(boards: usize, paths: usize) -> (Document, Vec<Rect>) {
 #[test]
 fn export_regions_writes_what_each_region_writes_alone() {
     let (d, mut regions) = zig_zag_boards(3, 2);
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
     assert!(vectorcraft_effects::bake_document_placing_symbols(&d, true, layers).is_some(), "the document has live effects to apply");
     for _ in 0..2 {
         for kind in [Kind::Emf, Kind::Wmf] {

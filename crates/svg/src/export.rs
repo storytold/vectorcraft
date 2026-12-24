@@ -93,9 +93,11 @@ fn export_scoped(
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
     // Hidden layers and objects are written when the options keep them; layers that do not print
-    // always are. `native` (Preserve Editing) is the document as it is, with its live effects.
+    // always are. SVG Tiny files hold no opacity masks. `native` (Preserve Editing) is the document
+    // as it is, with its live effects.
     let hidden = opts.hidden_layers;
-    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
+    let masks = opts.profile != Profile::Tiny12;
+    let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     if opts.object_ids != ObjectIds::Unique {

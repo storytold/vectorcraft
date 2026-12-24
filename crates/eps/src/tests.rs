@@ -3523,6 +3523,21 @@ fn eps_clear_contour_stops_skip_an_oversized_fill_outline() {
     }
 }
 
+/// A live effect or a compound shape in a pattern's tile is written as what it draws: as in the
+/// document whose tile holds that art as plain paths.
+#[test]
+fn live_art_in_tiles_is_written_as_it_draws() {
+    for (what, art) in vectorcraft_testkit::fixtures::live_art() {
+        let mut scratch = Document::new(200.0, 200.0);
+        scratch.raise_next_id(10_000);
+        let drawn = vectorcraft_effects::bake_art(&mut scratch, &art).unwrap_or_else(|| panic!("{what} is live"));
+        let live = vectorcraft_testkit::fixtures::tiled(art);
+        let mut plain = live.clone();
+        plain.patterns[0].art = vec![Arc::new(drawn)];
+        assert_eq!(page_of(&live, &opts(&live)), page_of(&plain, &opts(&plain)), "{what}");
+    }
+}
+
 #[test]
 fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let build = |count| {

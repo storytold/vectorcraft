@@ -76,7 +76,7 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
+    REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_art_within, bake_document,
     bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
     holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
 };

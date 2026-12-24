@@ -636,6 +636,93 @@ fn the_group_under_an_images_shadow_does_not_take_its_embedded_profile() {
     assert!(!shadow[0].extras().embedded_profile, "the shadow's image has none");
 }
 
+/// The shadow of a group with a geometry effect, of a member of one and of a compound shape follows
+/// the art as the effects leave it in a pattern's tile and in an opacity mask, once the export bakes
+/// that art: as in a layer.
+#[test]
+fn shadows_of_live_art_in_a_tile_and_a_mask_follow_it() {
+    let two = |d: &mut Document| {
+        let gray = Color::rgb(0.5, 0.5, 0.5);
+        let a = rect(d, Rect::new(20.0, 20.0, 40.0, 40.0), gray);
+        let mut b = rect(d, Rect::new(30.0, 30.0, 50.0, 50.0), gray);
+        b.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Exclude;
+        Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)])
+    };
+    let mut d = Document::new(200.0, 200.0);
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 60}), visible: true };
+    let group = with(with(two(&mut d), moved), shadow());
+    let mut compound = two(&mut d);
+    compound.extras_mut().compound_shape = true;
+    compound.appearance.set_fill(Paint::solid(Color::rgb(0.5, 0.5, 0.5)));
+    let compound = with(compound, shadow());
+    let member = with(rect(&mut d, Rect::new(60.0, 60.0, 120.0, 120.0), Color::rgb(0.5, 0.5, 0.5)), shadow());
+    let grown = Effect { id: "path.offsetPath".into(), params: json!({"offset": 15}), visible: true };
+    let around = with(Node::group(d.alloc_id(), vec![Arc::new(member)]), grown);
+    // The boxes of the images and of the paths in `n`.
+    fn boxes(n: &Node) -> (Vec<Rect>, Option<Rect>) {
+        let (mut images, mut paths) = (vec![], None);
+        n.walk(&mut |n| match n.kind {
+            NodeKind::Image(_) => images.extend(n.geometric_bounds()),
+            NodeKind::Path { .. } => paths = craft_geom::union_opt(paths, n.geometric_bounds()),
+            _ => {}
+        });
+        (images, paths)
+    }
+    let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|v| v.abs() < 2.0);
+    let written = effects::WrittenLayers { masks: true, tiles: true, ..Default::default() };
+    for (what, art) in [("a moved group", group), ("a member of a group", around), ("a compound shape", compound)] {
+        let export = |d: &Document| {
+            let flat = crate::flatten_raster_effects(d).unwrap();
+            effects::bake_document_placing_symbols(&flat, true, written).unwrap_or(flat)
+        };
+        let mut layer = d.clone();
+        add(&mut layer, art.clone());
+        let (images, paths) = boxes(&export(&layer).layers[0]);
+        assert_eq!(images.len(), 1, "{what} in a layer");
+        let paths = paths.unwrap();
+        let mut tiled = d.clone();
+        let mut square = rect(&mut tiled, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+        square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        add(&mut tiled, square);
+        tiled.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(art.clone())]));
+        let mut masked = d.clone();
+        let mut square = rect(&mut masked, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+        square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let host = square.id;
+        add(&mut masked, square);
+        let masked = export(&masked);
+        let mask = &masked.node(host).unwrap().extras().mask.as_ref().unwrap().art;
+        for (place, baked) in [("a tile", &export(&tiled).patterns[0].art[0]), ("a mask", mask)] {
+            let (got, drawn) = boxes(baked);
+            assert!(got.len() == 1 && near(got[0], images[0]), "{what} in {place}: the shadow at {got:?}, not {images:?}");
+            assert!(drawn.is_some_and(|b| near(b, paths)), "{what} in {place}: the art at {drawn:?}, not {paths:?}");
+        }
+    }
+}
+
+/// Making images of the shadows bakes the live art of the opacity masks of the layers' objects, and
+/// leaves that in a symbol's art live: an instance that scales the art does not scale what its effects
+/// do.
+#[test]
+fn flattening_bakes_the_live_masks_of_objects_and_not_those_of_symbols() {
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 60}), visible: true };
+    let mut d = masked_square(&[], &[moved.clone(), shadow()], false);
+    let square = d.layers[0].children().unwrap()[0].clone();
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::scale(2.0) });
+    add(&mut d, instance);
+    let mut art = (*square).clone();
+    art.id = d.alloc_id();
+    d.symbols.push(Symbol::new("S", art));
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let live = |host: &Node| {
+        let art = &host.extras().mask.as_ref().unwrap().art;
+        assert!(art.children().is_some_and(|ch| matches!(ch[0].kind, NodeKind::Image(_))), "the mask's shadow is an image");
+        effects::needs_bake(art)
+    };
+    assert!(!live(flat.node(square.id).unwrap()), "the layer's mask");
+    assert!(live(&flat.symbols[0].art), "the symbol's mask");
+}
+
 /// Checks that PDF export preserves the shadow on a group fill below its members.
 #[test]
 fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {

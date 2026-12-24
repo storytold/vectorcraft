@@ -465,8 +465,9 @@ pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, boo
 /// `doc` with its live geometry effects applied and its symbols' art placed, or `None` when
 /// nothing changes.
 fn bake_for_drawings(doc: &Document) -> Option<Document> {
-    // Symbols' art is placed without clipping, as the scene places it.
-    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
+    // Symbols' art is placed without clipping, as the scene places it. The file holds no opacity
+    // masks, and a pattern as one color.
+    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, ..Default::default() };
     vectorcraft_effects::bake_document_placing_symbols(doc, false, layers)
 }
 

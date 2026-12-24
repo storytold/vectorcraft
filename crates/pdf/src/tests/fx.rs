@@ -52,6 +52,32 @@ fn type_path_stack_effects_are_reported() {
     assert!(!hidden.warnings.iter().any(|w| w.contains("raster effects")), "{:?}", hidden.warnings);
 }
 
+/// A live effect or a compound shape in a pattern's tile or in an opacity mask is written, in a PDF
+/// file and in a print job, as what it draws: as in the document that holds that art as plain paths.
+#[test]
+fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{live_art, masked, tiled};
+    let printed = |d: &Document| {
+        let opts = PrintOptions { created: Some(0), uncompressed: true, ..Default::default() };
+        String::from_utf8_lossy(&print(d, &opts).unwrap().bytes).into_owned()
+    };
+    for (what, art) in live_art() {
+        let mut scratch = Document::new(200.0, 200.0);
+        scratch.raise_next_id(10_000);
+        let drawn = Arc::new(vectorcraft_effects::bake_art(&mut scratch, &art).unwrap_or_else(|| panic!("{what} is live")));
+        let (tiles, mask) = (tiled(art.clone()), masked(art));
+        let mut plain_tiles = tiles.clone();
+        plain_tiles.patterns[0].art = vec![drawn.clone()];
+        let mut plain_mask = mask.clone();
+        let square = mask.layers[0].children().unwrap()[0].id;
+        plain_mask.node_mut(square).unwrap().extras_mut().mask.as_mut().unwrap().art = drawn;
+        for (place, live, plain) in [("a tile", tiles, plain_tiles), ("a mask", mask, plain_mask)] {
+            assert!(super::uncompressed(&live) == super::uncompressed(&plain), "{what} in {place}: the PDF file");
+            assert!(printed(&live) == printed(&plain), "{what} in {place}: the print job");
+        }
+    }
+}
+
 /// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a
 /// red fill and 'g' for a green stroke, each with whether a clip group clips it. Clipping paths
 /// themselves are left out.
