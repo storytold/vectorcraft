@@ -304,7 +304,8 @@ fn set_start_t(h: &Host, a: &[Data]) -> Answer {
             to = 0.0;
         }
     }
-    if same(to, b.start) || (b.start >= 0.0 && same(t, segments.t_at(b.start))) {
+    // Type that starts before an open path, however little, is on no place a T value gives.
+    if b.start >= 0.0 && (same(to, b.start) || same(t, segments.t_at(b.start))) {
         return Ok(Data::Undefined);
     }
     edit_text(h, item, "type.pathOptions", &json!({"ids": [item.id.0], "start": to}))?;

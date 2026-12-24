@@ -225,11 +225,15 @@ fn t_values_place_the_ends_of_type_on_an_open_path_by_its_segments() {
     ] {
         refused(&mut s, &format!("{FRAME} {source}"), part);
     }
-    // Type that starts before the path reads 0, and setting 0 brings it to the path's start.
-    s.execute("type.pathOptions", &json!({"ids": [id.0], "start": -0.25})).unwrap();
-    assert_eq!(numbers(&mut s, &both), [0.0, 2.0]);
-    one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
-    assert_eq!(places(&s, id), (0.0, None));
+    // Type that starts before the path, however little, reads 0, and setting 0 brings it to the
+    // path's start.
+    for before in [-0.25, -1e-10] {
+        s.execute("type.pathOptions", &json!({"ids": [id.0], "start": before})).unwrap();
+        assert_eq!(places(&s, id), (before, None));
+        assert_eq!(numbers(&mut s, &both), [0.0, 2.0]);
+        one_step(&mut s, &format!("{FRAME} t.startTValue = 0;"));
+        assert_eq!(places(&s, id), (0.0, None), "from {before}");
+    }
 }
 
 /// A curve's T value is its own parameter, which is not the share of its length.
