@@ -642,7 +642,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.applicationFrame",
         "Application Frame",
         "",
-        "{on?: bool} macOS desktop app: true keeps the bars, panels and documents in one window; false leaves the bars and docked panels at the edges of the screen, lets the desktop show between them and puts each document in a window of its own; the documents go back under their tabs when it is on again; a full screen mode shows the window until it ends; without `on` it toggles; saved with the preferences; an error on other platforms and when the window is not drawn with Metal; returns whether the frame is on",
+        "{on?: bool} macOS desktop app: true keeps the bars, panels and documents in one window; false leaves the bars and docked panels at the edges of the screen, lets the desktop show between them and puts each document in a window of its own; the documents that floated for it go back under their tabs when it is on again, and one that floated before stays in its window; a full screen mode shows the window until it ends; without `on` it toggles; saved with the preferences; an error on other platforms and when the window is not drawn with Metal; returns whether the frame is on",
     ),
     (
         "window.applicationBar",
