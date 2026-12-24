@@ -56,9 +56,11 @@
 //!
 //! Hidden text, deleted revisions, field instructions, pictures and embedded objects, symbols,
 //! comment references and the other stories (headers, footers, their text
-//! boxes, and comments) are left out. The reply's warnings name each kind of content that was left
-//! out or changed, once: pictures and objects, symbols, fields, fields left out (no result, or nested too
-//! deep), the other stories, text boxes, notes, tracked changes and tables. A stream larger than
+//! boxes, and comments) are left out. The reply's warnings name the kinds of content that were left
+//! out or changed: pictures and objects, symbols, fields, fields left out (no result, or nested too
+//! deep), the other stories, text boxes, notes, tracked changes and tables. Each warning comes once;
+//! text boxes or notes of one kind that were partly placed and partly left out have a warning for
+//! each. A stream larger than
 //! [`MAX_STREAM`] bytes, a main text, text boxes and notes that together are longer than
 //! [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph

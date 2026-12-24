@@ -17408,7 +17408,8 @@ text is read, then the text of its text boxes, each from a new paragraph after t
 anchors (text boxes in a group have none of their own and come last), then its footnotes and then its endnotes, each
 from a new paragraph in the order of their references. The reference of an automatically numbered note, and the place of
 the number in the note's text, are placed as numbers counted through the document: 1, 2, 3 for footnotes and i, ii, iii
-for endnotes, whatever number format, starting number or restarts the document sets. Table cells are separated by tabs
+for endnotes (in digits past 3,999, as in numbered lists), whatever number format, starting number or restarts the
+document sets. Table cells are separated by tabs
 and each row is a paragraph, and a field places as its result. Hidden and deleted text, field instructions, pictures and
 embedded objects, symbols that name their own font, headers, footers and comments are left out, and so are a text box
 anchored in text that is left out, a note referred to in such text, and text boxes and notes that can't be read. A text
