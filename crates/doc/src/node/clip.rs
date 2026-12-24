@@ -142,20 +142,38 @@ impl Node {
     /// region ([`Self::clip_shapes`]) as the path of its frame ([`Self::placed_frame`]), for code
     /// that evaluates the object without knowing that it clips. A live object that holds a placed
     /// document becomes the group of the art it clips by, with its effects; an envelope's type is
-    /// outlined by `text`. `None` when no placed document adds to the region.
+    /// outlined by `text`. The placed documents in hidden members and in the source art of a Shaper
+    /// group add nothing and become their frames last, with what is left of the budget that live art
+    /// shares ([`MAX_GENERATED`]). `None` when nothing changes.
     pub fn with_placed_frames(&self, text: Outliner) -> Option<Node> {
+        let region = self.placed_frames_pass(text, true);
+        // One budget for all of these, however many copies the live art has made of them.
+        let rest = with_generation_budget(MAX_GENERATED, || region.as_ref().unwrap_or(self).placed_frames_pass(text, false));
+        rest.or(region)
+    }
+
+    /// One pass of [`Self::with_placed_frames`], over the members that add to the region alone when
+    /// `region_only` is set.
+    pub(crate) fn placed_frames_pass(&self, text: Outliner, region_only: bool) -> Option<Node> {
         if let Some(frame) = self.placed_frame() {
             return Some(frame);
         }
         if is_live(self) {
             let mut placed = false;
             self.walk(&mut |n| placed |= matches!(n.kind, NodeKind::PlacedDocument(_)));
-            return placed.then(|| expanded_with_placed_frames(self, text));
+            return placed.then(|| expanded_with_placed_frames(self, text, region_only));
         }
-        let members = if self.clips() { 1 } else { usize::MAX };
+        let clips = self.clips();
+        let members = if clips { 1 } else { usize::MAX };
+        let source = self.extras().shaper.is_some();
+        // A clip group clips by its first child, shown or hidden.
+        let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
         let mut out: Option<Node> = None;
         for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
-            if let Some(framed) = c.with_placed_frames(text)
+            if region_only && !shapes(i, c) {
+                continue;
+            }
+            if let Some(framed) = c.placed_frames_pass(text, region_only)
                 && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
             {
                 *slot = Arc::new(framed);

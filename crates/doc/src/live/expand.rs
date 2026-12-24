@@ -1185,14 +1185,14 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
 
 /// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
 /// mode in a compound shape, and the placed documents among its art as their frames
-/// ([`Node::with_placed_frames`]). Live art without placed documents stays live. Past the limits of
-/// [`expanded_clip_group`] it is empty.
-pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
+/// ([`Node::with_placed_frames`]), with `region_only` those that add to the region alone. Live art
+/// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
+pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
     let _generating = Generating::enter();
     let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
         return Node::group(n.id, vec![]);
     };
-    if let Some(framed) = art.with_placed_frames(text) {
+    if let Some(framed) = art.placed_frames_pass(text, region_only) {
         art = framed;
     }
     // The effects of a distorted Repeater's boundary run before its own. A Pathfinder effect acts on
