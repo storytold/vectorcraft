@@ -422,7 +422,14 @@ pub(crate) fn export_within(r: &mut Renderer, doc: &Document, region: Rect, opts
     check_size(width, height)?;
     crate::options::check_raster_size(width, height, crate::options::PSD_PEAK_BYTES)?;
     let slices = slices(doc, region, scale, (width, height))?;
-    let ro = opts.render_options(RasterFormat::Psd);
+    let mut ro = opts.render_options(RasterFormat::Psd);
+    // The layers are drawn at the merged image's supersampling, even where a smaller layer could
+    // afford finer (or any, when the merged image can't): a layer and the merged image then show
+    // the same colors (#10546).
+    if ro.supersample {
+        ro.supersample_by = crate::Renderer::region_supersample(doc, region, scale, &ro);
+        ro.supersample = ro.supersample_by.is_some();
+    }
     let (mut merged, mut alpha) = {
         let px = r.render_region_with(doc, region, scale, &ro).to_straight();
         let inks = (o.color_model == ColorModel::Cmyk).then(|| r.render_region_inks(doc, region, scale, &ro));

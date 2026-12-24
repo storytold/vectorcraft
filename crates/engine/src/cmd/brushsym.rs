@@ -46,11 +46,13 @@ use brushes::{
 pub use brushes::{brush_targets, drawn_brush};
 pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
+pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    MAX_EXPAND_NODES, Placement, expand_colored_instance, expand_instances_under, expandable_instances, instance_in_place, natural_size, normalize,
-    place_xf, sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol, stored_natural_size,
+    DEFAULT_SPRAY_DENSITY, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_instances_under, expandable_instances,
+    instance_in_place, natural_size, normalize, place_xf, sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol,
+    stored_natural_size,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
@@ -236,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Symbol Options…",
             [],
             None,
-            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances and the graphics and Map Art maps on 3D objects follow the new name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
+            "{name?, newName?, registration?: 0..8, exportType?: movieClip|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static|dynamic, alignToPixelGrid?: bool} rename a symbol (its instances, inline graphics in type, and the graphics and Map Art maps on 3D objects and type paths follow the new name, also in the art of symbols, patterns, graph designs, brushes and opacity masks and in graphic styles; the areas of a Repeater's template that an unnamed instance fills by the symbol's name take the new name too, or, when another repeated object has the old name, or another repeated object or area has the new one, they keep their name and the instance takes the old name as its object name) and/or set Symbol Options › Registration, Export Type, 9-slice guides (nineSliceGuides [left, top, right, bottom] fractions in from each edge, each -16..16, with left + right < 1 and top + bottom < 1), Symbol Type (a dynamic symbol's instances may change the appearance of objects in its art and stay linked; making it static drops those changes) and Align to Pixel Grid (on: the horizontal and vertical straight segments of the paths in the symbol's art snap to whole points, or half points for an odd centered stroke, at the symbol's natural size, its stroke weights of 1 point or more become whole points, and every instance placed at that size, reflected across one axis or not, moves to whole points and goes back to them after each move; a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's art, is left where it is; the art snaps again after it is edited); values the symbol already has, newName included, change nothing and add no undo step; default name: current → {name, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_doc,
             symbol_options
         ),

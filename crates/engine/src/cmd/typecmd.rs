@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scale Text Attributes",
             ["Type"],
             None,
-            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), leaving rotation and position in the affine. Vertical type and type on a path take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
+            "{ids?|id?} bake each selected type object's transform scale into its character sizes (leading, baseline shift and horizontal scale included), its paragraphs' indents, tab stops and spacing, and its area or path options, leaving rotation and position in the affine. Vertical type, type on a path, area type with an inset and type with inline graphics take the vertical scale into their sizes and keep any uneven stretch in the affine. The strokes, pattern tiles and placed gradients of characters keep the size they are drawn at; under an uneven scale a stroke takes the mean of the two scales, and a placed conic, diamond or freeform gradient takes the nearest placement, as object.scale gives an object's own. Under an uneven scale a gradient fitted to the type gets a placement of its own where it is drawn if fitting it again would reshape it, and later text edits do not refit it; on type that draws nothing, such as empty type, it stays fitted. A bake that cannot preserve a character contour is refused for that object. An error when no selected type has a scale its attributes can take → {ids, changed, skipped?: [{id, reason}], warning?}",
             scale_text_attributes_enabled,
             scale_text_attributes
         ),
@@ -2448,21 +2448,33 @@ mod ruby_tests {
     #[test]
     fn ruby_reaches_svg_and_pdf_exports() {
         let (mut s, _) = session_with_text();
-        let export = |s: &mut Session, format: &str| -> Vec<u8> {
-            let r = s.execute("document.export", &json!({"format": format})).unwrap();
+        let export = |s: &mut Session, params: Value| -> Vec<u8> {
+            let r = s.execute("document.export", &params).unwrap();
             vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
         };
+        let svg = |s: &mut Session| String::from_utf8(export(s, json!({"format": "svg"}))).unwrap();
+        // The lines of the PDF without its dates and file ID, and without the editing data, which
+        // hold the ruby whether the page draws it or not.
+        let pdf = |s: &mut Session| -> Vec<String> {
+            let file = export(s, json!({"format": "pdf", "compression": {"compressText": false}, "preserveEditing": false}));
+            let text = String::from_utf8_lossy(&file);
+            text.lines().filter(|line| !line.contains("Date") && !line.contains("/ID[")).map(str::to_owned).collect()
+        };
         s.execute("type.ruby", &json!({"text": "かんじ", "start": 0, "end": 6})).unwrap();
-        let svg_ruby = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_ruby = export(&mut s, "pdf");
+        let (svg_ruby, pdf_ruby) = (svg(&mut s), pdf(&mut s));
         assert!(!svg_ruby.contains("<text"), "ruby type is outlined: {svg_ruby}");
         assert!(!pdf_ruby.is_empty());
         s.execute("type.ruby", &json!({"remove": true})).unwrap();
-        let svg_plain = String::from_utf8(export(&mut s, "svg")).unwrap();
-        let pdf_plain = export(&mut s, "pdf");
+        let (svg_plain, pdf_plain) = (svg(&mut s), pdf(&mut s));
         assert!(svg_plain.contains("<text"), "without ruby the type stays live text: {svg_plain}");
         assert_ne!(svg_ruby, svg_plain, "the SVG carries the ruby");
         assert_ne!(pdf_ruby, pdf_plain, "the PDF carries the ruby");
+        // Both files have outlined base text, so only the glyphs of the readings can differ.
+        let mut read = |ruby: &str| {
+            s.execute("type.ruby", &json!({"text": ruby, "start": 0, "end": 6})).unwrap();
+            pdf(&mut s)
+        };
+        assert_ne!(read("abc"), read("xyz"), "the PDF draws the ruby");
     }
 
     #[test]
