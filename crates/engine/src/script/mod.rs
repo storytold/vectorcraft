@@ -3061,7 +3061,7 @@ impl Session {
         if text.as_ref().is_some_and(|text| !text.users) && !tool.is_some_and(crate::tooling::holds_text_selection) {
             tool = (!self.tool_has_text_selection()).then_some("type");
         }
-        let objects_chosen = host.dom.objects_chosen();
+        let objects_chosen = self.script_user_text.as_ref().is_some_and(|user| host.dom.objects_chosen(user.uid));
         self.end_job(job, false);
         self.plugin_events_script_ended(true);
         // The edit of the person's text goes on while text of the same type object is selected.
@@ -3078,14 +3078,11 @@ impl Session {
             && let Err(e) = self.select_tool(id, self.last_view)
         {
             report["toolError"] = json!(e.to_string());
-        } else if let Some(text) = &text
-            && text.users
-            && tool.is_none()
-            && let Some(user_text) = user_text.take()
-        {
-            self.give_back_user_text(user_text, &text.selection);
         } else if let Some(text) = text {
             match user_text {
+                Some(user_text) if tool.is_none() && (text.users || user_text.tool == self.tool_id()) => {
+                    self.give_back_user_text(user_text, &text.selection);
+                }
                 Some(user_text) => self.select_user_text(user_text, &text.selection),
                 None => self.set_tool_option("textSelection", &text.selection),
             }

@@ -41,7 +41,7 @@
 //!   the paint away. `strokeWeight` is 0 to 1000 points.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -298,8 +298,8 @@ pub(in crate::script) struct TextState {
     /// The text the person has selected, until the first slice reads it ([`selection::start`]): the
     /// uid of its document and the tool's `textSelection` option.
     pub(in crate::script) users: RefCell<Option<(u64, Value)>>,
-    /// Whether the script selected objects in place of the selected text ([`selection::end_in`]).
-    pub(in crate::script) objects_chosen: Cell<bool>,
+    /// The uids of the documents the script chose the selected objects of ([`selection::end_in`]).
+    pub(in crate::script) objects_chosen: RefCell<HashSet<u64>>,
     /// The selected text at the end of the script, as [`selection::for_tool`] gives it.
     pub(in crate::script) tool_selection: RefCell<Option<selection::ToolText>>,
 }

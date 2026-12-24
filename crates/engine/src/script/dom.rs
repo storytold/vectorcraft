@@ -343,9 +343,9 @@ impl State {
         self.text.tool_selection.borrow().clone()
     }
 
-    /// Whether the script selected objects in place of text that was selected.
-    pub(super) fn objects_chosen(&self) -> bool {
-        self.text.objects_chosen.get()
+    /// Whether the script chose the selected objects of the document `uid`.
+    pub(super) fn objects_chosen(&self, uid: u64) -> bool {
+        self.text.objects_chosen.borrow().contains(&uid)
     }
 }
 
@@ -1157,7 +1157,7 @@ pub(super) fn after_kept_command(h: &Host) {
         (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned), trail.ends_text_selection)
     };
     if ends_text_selection {
-        text::selection::end_for_objects(h, None);
+        text::selection::end_for_objects(h);
     }
     {
         let mut gone = h.dom.resources_gone.borrow_mut();

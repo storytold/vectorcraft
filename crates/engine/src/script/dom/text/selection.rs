@@ -204,16 +204,18 @@ pub(in crate::script::dom) fn end(h: &Host) {
     *h.dom.text.selected.borrow_mut() = None;
 }
 
-/// The script selects objects of the document `uid` in place of its text.
+/// The script chose the selected objects of the document `uid`, so none of its text is selected
+/// from here on.
 pub(in crate::script::dom) fn end_in(h: &Host, uid: u64) {
-    end_for_objects(h, Some(uid));
+    h.dom.text.selected.borrow_mut().take_if(|held| held.uid == uid);
+    h.dom.text.objects_chosen.borrow_mut().insert(uid);
 }
 
-/// The script selects objects in place of the selected text, of the document `uid` when it is
-/// given.
-pub(in crate::script::dom) fn end_for_objects(h: &Host, uid: Option<u64>) {
-    if h.dom.text.selected.borrow_mut().take_if(|held| uid.is_none_or(|uid| held.uid == uid)).is_some() {
-        h.dom.text.objects_chosen.set(true);
+/// [`end_in`] the document that has text selected.
+pub(in crate::script::dom) fn end_for_objects(h: &Host) {
+    let uid = h.dom.text.selected.borrow().as_ref().map(|held| held.uid);
+    if let Some(uid) = uid {
+        end_in(h, uid);
     }
 }
 

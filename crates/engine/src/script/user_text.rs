@@ -17,7 +17,7 @@ pub(crate) struct UserText {
     pub(super) uid: u64,
     /// The type object the caret is in.
     frame: NodeId,
-    tool: &'static str,
+    pub(super) tool: &'static str,
     /// The tool's `textSelection` option.
     pub(super) selection: Value,
     /// The tool that ending the edit goes back to (the `prevTool` option).

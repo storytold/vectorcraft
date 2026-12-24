@@ -192,6 +192,7 @@ fn a_script_changes_or_ends_the_persons_text_selection() {
         let out = log(&mut s, &format!("{FRAME} vc.log(d.selection.contents); {change} vc.log(d.selection.contents);"));
         assert_eq!(out, [json!("two"), json!(now)], "{change}");
         assert_eq!(in_tool(&s), tool(id, range.0, range.1), "{change}");
+        assert_eq!(s.tool_options()["prevTool"], "directSelection", "{change}");
     }
     for (end, objects) in [("d.selection = null;", 0), ("t.selected = true;", 1), ("t.textRange.deSelect();", 1)] {
         let (mut s, id) = editing(7, 4);
@@ -349,6 +350,13 @@ fn a_run_that_leaves_new_type_ends_its_edit() {
         // The range of the text is stale after an edit by `vc.run`.
         ("vc.run('text.editRange', {id: ID, start: 0, end: 0, insert: 'x'});".to_string(), true, None),
         (format!("{T}.selected = true;"), true, Some(true)),
+        (format!("app.selectTool('pen'); {T}.selected = true;"), true, Some(true)),
+        // Objects chosen in another document are not a choice in this one.
+        (
+            "app.selectTool('pen'); var a = app.activeDocument; var b = app.documents.add(); b.selection = null; app.activeDocument = a;".to_string(),
+            true,
+            None,
+        ),
         (format!("{T}.contents = ''; app.activeDocument.selection = null;"), false, Some(false)),
         (format!("{T}.contents = ''; app.documents.add();"), false, None),
     ] {
