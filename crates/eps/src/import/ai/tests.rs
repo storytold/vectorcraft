@@ -2697,8 +2697,8 @@ fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_agai
 }
 
 /// In an opacity mask, where all the art is on `%_` lines, a group before a text object is that
-/// object's look only where the text object ends with `1 (…) XW`. Any other group keeps the type it
-/// draws, also when the text object has a transparency of its own.
+/// object's look only where the text object ends with `1 (…) XW`. Any other group keeps its slots of
+/// type, also when the text object has a transparency of its own.
 #[test]
 fn a_group_before_a_text_object_in_an_opacity_mask_is_its_look_only_with_the_marker() {
     let group = format!("u\n{RED}{}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n9 () XW\n", rect_path(20.0, 0.0, 30.0, 10.0));

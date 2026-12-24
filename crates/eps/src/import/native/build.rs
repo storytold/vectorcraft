@@ -3886,14 +3886,15 @@ mod candidate_tests {
         }
     }
 
-    /// Type under a Warp, and a look for it: a group of one path.
+    /// Type under a Warp, and a look for it: a group of one painted path.
     fn warped_text_and_look(doc: &mut Document) -> (Node, Node) {
         let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 50.0), "TILT", Default::default());
         let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
         let mut appearance = vectorcraft_doc::Appearance::default();
         appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true });
         text.appearance = appearance.into();
-        let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 50.0)), Default::default());
+        let paint = vectorcraft_doc::Appearance::default_art();
+        let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 50.0)), paint);
         let look = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
         (text, look)
     }
@@ -3933,17 +3934,75 @@ mod candidate_tests {
     }
 
     /// The look of warped type that clips its group, on a layer or in an opacity mask, clips it with its
-    /// fills and strokes painted. Where the type has a painted frame, which the look draws too, the type
-    /// stays, with a note.
+    /// fills and strokes painted, the fills behind the clipped art and the strokes over it. The type stays,
+    /// with a note, where the look draws more than its letters (a painted frame, the shape an effect gives
+    /// one fill, crop marks, a stroke drawn as filled shapes), and where the look is an image, or holds one,
+    /// a clipped group or a path that paints nothing.
     #[test]
     fn a_look_that_clips_a_group_paints_as_its_type_did() {
-        for (in_mask, framed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let looks = [
+            "paths",
+            "nested paths",
+            "paths with a frame",
+            "paths with a fill's shape",
+            "paths with crop marks",
+            "outlined stroke",
+            "brushed stroke",
+            "stroke of varied width",
+            "outside stroke",
+            "dashes aligned to corners",
+            "image",
+            "held image",
+            "clipped group",
+            "unpainted path",
+        ];
+        let effect = |id: &str| vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+        for (in_mask, drawn) in [false, true].into_iter().flat_map(|m| looks.map(|l| (m, l))) {
             let mut doc = Document::new(100.0, 100.0);
-            let (mut text, look) = warped_text_and_look(&mut doc);
+            let (mut text, mut look) = warped_text_and_look(&mut doc);
             let slot = text.id;
-            if framed && let NodeKind::Text(t) = &mut text.kind {
-                t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)) };
-                t.type_path_paint = Some(vectorcraft_doc::Appearance::default_art().into());
+            let stays = !matches!(drawn, "paths" | "nested paths");
+            let image =
+                ImageObject { key: "k".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+            let image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+            let mut held = |n: Node| look.children_mut().unwrap().push(Arc::new(n));
+            match drawn {
+                "nested paths" => look = Node::group(doc.alloc_id(), vec![Arc::new(look)]),
+                "image" => look = image,
+                "held image" => held(Node::group(doc.alloc_id(), vec![Arc::new(image)])),
+                "clipped group" => {
+                    if let NodeKind::Group { clip, .. } = &mut look.kind {
+                        *clip = true;
+                    }
+                    look = Node::group(doc.alloc_id(), vec![Arc::new(look)]);
+                }
+                "unpainted path" => {
+                    let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+                    held(Node::path(doc.alloc_id(), shape, vectorcraft_doc::Appearance::default()));
+                }
+                "paths with a frame" => {
+                    if let NodeKind::Text(t) = &mut text.kind {
+                        t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)) };
+                        t.type_path_paint = Some(vectorcraft_doc::Appearance::default_art().into());
+                    }
+                }
+                "paths with a fill's shape" => {
+                    text.appearance.items = vectorcraft_doc::Appearance::default_art().items;
+                    text.appearance.items[0].effects_mut().push(effect("convertToShape.rectangle"));
+                }
+                "paths with crop marks" => text.appearance.effects.push(effect(vectorcraft_effects::CROP_MARKS)),
+                "outlined stroke" => text.appearance.effects.push(effect("path.outlineStroke")),
+                "brushed stroke" | "stroke of varied width" | "outside stroke" | "dashes aligned to corners" => {
+                    text.appearance.items = vectorcraft_doc::Appearance::default_art().items;
+                    let vectorcraft_doc::AppearanceItem::Stroke(stroke) = &mut text.appearance.items[1] else { panic!("a stroke") };
+                    match drawn {
+                        "brushed stroke" => stroke.brush = Some("Round".into()),
+                        "stroke of varied width" => stroke.profile = Some(vectorcraft_doc::WidthProfile::default()),
+                        "outside stroke" => stroke.align = vectorcraft_doc::StrokeAlign::Outside,
+                        _ => stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![4.0], offset: 0.0, align_corners: true }),
+                    }
+                }
+                _ => {}
             }
             let clipped = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Default::default());
             let mut group = Node::group(doc.alloc_id(), vec![Arc::new(text), Arc::new(clipped)]);
@@ -3967,9 +4026,21 @@ mod candidate_tests {
             let object = doc.node(object).unwrap();
             let group = if in_mask { &*object.extras().mask.as_ref().unwrap().art } else { object };
             let clip = &group.children().unwrap()[0];
-            assert_eq!((clip.id, matches!(clip.kind, NodeKind::Text(_))), (slot, framed), "{clip:#?}");
-            assert_eq!(clip.extras().clip_pieces, !framed);
-            assert_eq!(notes, [format!("{}: 1", if framed { ai::WARPED_TYPE_KEPT } else { ai::WARPED_TYPE_DRAWN })]);
+            assert_eq!((clip.id, matches!(clip.kind, NodeKind::Text(_))), (slot, stays), "{drawn}: {clip:#?}");
+            assert_eq!(clip.extras().clip_pieces, !stays, "{drawn}");
+            if !stays {
+                let paint = clip.clip_paint();
+                for (part, fills) in [(paint.fill, true), (paint.stroke, false)] {
+                    let mut kinds = vec![];
+                    part.unwrap().walk(&mut |n| kinds.extend(n.appearance.items.iter().map(|i| i.is_fill())));
+                    assert_eq!(kinds, [fills], "{drawn}");
+                }
+                let mut ids = vec![];
+                clip.walk(&mut |n| ids.push(n.id));
+                let distinct: BTreeSet<NodeId> = ids.iter().copied().collect();
+                assert_eq!(distinct.len(), ids.len(), "{drawn}: {clip:#?}");
+            }
+            assert_eq!(notes, [format!("{}: 1", if stays { ai::WARPED_TYPE_KEPT } else { ai::WARPED_TYPE_DRAWN })], "{drawn}");
         }
     }
 

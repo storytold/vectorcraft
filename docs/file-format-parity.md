@@ -386,7 +386,10 @@ private editing data. VectorCraft:
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
   object doesn't come in as one text object. Warped type in an opacity mask is compared the same way, within the
   same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
-  clips its group and has a painted frame, which that art draws too.
+  clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
+  an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a
+  width profile, an inside or outside alignment, dashes aligned to corners), or it holds more than painted paths,
+  such as an image.
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
   soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules

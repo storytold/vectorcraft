@@ -37,7 +37,7 @@ use vectorcraft_doc::live::{
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeLayer,
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, LayerColor, LineCap, Node, NodeId, NodeKind, PatternDef, StrokeAlign, StrokeLayer,
 };
 
 use super::masked_type::{InMask, fits, objects_in_masks, replace_in_masks};
@@ -55,7 +55,8 @@ pub(crate) const TYPE_DRAWN: &str = "type in an envelope comes in as the envelop
 pub(crate) const WARPED_TYPE_DRAWN: &str = "warped text objects that came in as drawn art, not as editable type";
 
 /// The note, before how many, for warped type whose saved look can't take its place: in an opacity mask
-/// where the look would nest past the depth limit, or as a clipping path whose look draws its frame.
+/// where the look would nest past the depth limit, or as a clipping path whose look draws more than the
+/// letters or holds more than painted paths.
 pub(crate) const WARPED_TYPE_KEPT: &str = "warped text objects that stay type because the art saved with them can't take their place";
 
 /// The note for an envelope that keeps its drawn art: [`TYPE_DRAWN`] for an envelope of type
@@ -1234,8 +1235,11 @@ impl WarpedType {
     /// the masks of `doc`'s layers, and those in the masks of the art kept `aside`, which can take its
     /// place in `doc` again (each with how deep it would be). There a look that would nest past the
     /// depth limit, which would take the whole mask out, doesn't take the type's place, and nowhere
-    /// does a look with the frame of type that clips its group, which would clip by the frame. Returns
-    /// how many were replaced, and how many stay type for one of those reasons.
+    /// does a look take the place of type that clips its group where it would clip elsewhere than the
+    /// letters or lose paint there: one that draws more than the letters, as the type's frame
+    /// ([`draws_letters_alone`]), or one that is or holds anything but painted paths and compound paths
+    /// in plain groups, as an image ([`clips_as_painted`]). Returns how many were replaced, and how many
+    /// stay type for one of those reasons.
     pub(crate) fn settle_with(
         self,
         doc: &mut Document,
@@ -1267,8 +1271,8 @@ impl WarpedType {
             };
             let Some(InMask { node: whole, shown: shows, depth, clips }) = found else { continue };
             let Some(text) = text_in(&whole, text).filter(|n| warps(&n.appearance)) else { continue };
-            // A look that draws the type's frame too would clip by the frame, not by the letters.
-            let frame_clips = clips && text.type_path_shape().is_some();
+            // The look would clip its group elsewhere than the letters do, or lose paint there.
+            let clips_apart = clips && !(draws_letters_alone(text) && clips_as_painted(&look, 0));
             let name = text.name.clone();
             if let Some(mask) = &whole.extras().mask {
                 look.extras_mut().mask = Some(mask.clone());
@@ -1292,12 +1296,13 @@ impl WarpedType {
             if alike {
                 continue;
             }
-            if frame_clips || in_mask && !fits(&look, depth) {
+            if clips_apart || in_mask && !fits(&look, depth) {
                 kept += 1;
                 continue;
             }
             // As the clipping path of its group, the look paints its fills and strokes as the type did.
             if clips {
+                fills_and_strokes_apart(&mut look, &mut || doc.alloc_id());
                 look.extras_mut().clip_pieces = true;
             }
             (look.id, look.name, look.visible, look.locked) = (id, name, whole.visible, whole.locked);
@@ -1377,6 +1382,80 @@ fn text_in(n: &Node, id: NodeId) -> Option<&Node> {
         return Some(n).filter(|n| matches!(n.kind, NodeKind::Text(_)));
     }
     n.children().into_iter().flatten().find_map(|c| text_in(c, id))
+}
+
+/// Does the look of `text` draw the region that `text` clips to and nothing beside it? Not where the type
+/// has a painted frame, nor where a fill or a stroke has an effect of its own: type that clips doesn't
+/// clip by the shapes those effects draw ([`vectorcraft_effects::clip_region_path`]). Nor where a stroke is
+/// one that saved art can draw as filled shapes round the letters: with a brush, a width profile, an
+/// alignment to the inside or outside, or dashes aligned to corners. Of the object's own effects only
+/// those that change its geometry reshape that region; others, as Crop Marks, draw art beside it, and
+/// Outline Stroke and Scribble draw its strokes as shapes round the letters too.
+fn draws_letters_alone(text: &Node) -> bool {
+    let shaped = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => {
+            s.brush.is_some() || s.profile.is_some() || s.align != StrokeAlign::Center || s.dash.as_ref().is_some_and(|d| d.align_corners)
+        }
+        AppearanceItem::Fill(_) => false,
+    };
+    let reshapes = |e: &Effect| vectorcraft_effects::is_geometry(&e.id) && !matches!(e.id.as_str(), "path.outlineStroke" | "stylize.scribble");
+    text.type_path_shape().is_none()
+        && text.appearance.items.iter().filter(|i| i.visible()).all(|i| !shaped(i) && i.effects().iter().all(|e| !e.visible))
+        && text.appearance.effects.iter().filter(|e| e.visible).all(reshapes)
+}
+
+/// Puts the fills and the strokes of each path in the groups of `n` on paths of their own, as the pieces
+/// of a clipping path are ([`vectorcraft_doc::NodeExtras::clip_pieces`]), the ones painted first below.
+/// Fills and strokes that paint nothing go. `new_id` gives an added path its id.
+fn fills_and_strokes_apart(n: &mut Node, new_id: &mut dyn FnMut() -> NodeId) {
+    let NodeKind::Group { children, .. } = &mut n.kind else { return };
+    for mut c in std::mem::take(children) {
+        let piece = Arc::make_mut(&mut c);
+        if matches!(piece.kind, NodeKind::Group { .. }) {
+            fills_and_strokes_apart(piece, new_id);
+            children.push(c);
+            continue;
+        }
+        keep_items(piece, |i| i.visible() && !i.paint().is_none());
+        let lower = piece.appearance.items.first().is_some_and(AppearanceItem::is_fill);
+        let mut upper = piece.clone();
+        keep_items(piece, |i| i.is_fill() == lower);
+        keep_items(&mut upper, |i| i.is_fill() != lower);
+        children.push(c);
+        if !upper.appearance.items.is_empty() {
+            upper.id = new_id();
+            for path in upper.children_mut().into_iter().flatten() {
+                Arc::make_mut(path).id = new_id();
+            }
+            children.push(Arc::new(upper));
+        }
+    }
+}
+
+/// Removes the fills and strokes of `n` that aren't to `keep`.
+fn keep_items(n: &mut Node, keep: impl Fn(&AppearanceItem) -> bool) {
+    for i in (0..n.appearance.items.len()).rev() {
+        if !keep(&n.appearance.items[i]) {
+            n.appearance.remove_item(i);
+        }
+    }
+}
+
+/// Does `n`, as a clipping path, clip where it paints and still paint its fills and strokes
+/// ([`Node::clip_shapes`], [`Node::clip_paint`])? Each shown object in it has to be a path or a compound
+/// path that paints, in groups that don't clip and have no fill or stroke of their own. An image clips by
+/// its whole box, a path that paints nothing adds its shape, and an image, a mesh or a clipped group
+/// paints nothing as a clipping path.
+fn clips_as_painted(n: &Node, depth: usize) -> bool {
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()),
+        NodeKind::Group { children, clip: false } => {
+            depth <= vectorcraft_doc::MAX_DEPTH
+                && n.appearance.items.is_empty()
+                && children.iter().filter(|c| c.visible).all(|c| clips_as_painted(c, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// Can object `id` of `doc` go, or another take its place, with what holds it staying what it is? In
