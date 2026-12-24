@@ -933,13 +933,13 @@ fn splits_items(n: &Node) -> bool {
 }
 
 /// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it
-/// has them, and tinted as the instance tints it) with the instance's appearance and transparency,
+/// has them, clipped to their cells with `clips`, and tinted as the instance tints it) with the instance's appearance and transparency,
 /// which PDF export draws the same: the instance alone has no size to render its effects' image
 /// over. `None` for other objects.
-fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
+fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
     let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
-    let art = d.place_symbol_art(symbol, &art, *xf)?;
+    let art = if clips { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
     let mut g = n.clone();
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
     Some(g)
@@ -1163,7 +1163,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(m);
     }
-    if let Some(g) = placed_symbol(out, n) {
+    if let Some(g) = placed_symbol(out, n, report.clips) {
         return Some(walk(out, &g, report).unwrap_or(g));
     }
     let below = below_only(n);

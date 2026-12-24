@@ -1063,11 +1063,11 @@ fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_only_for
         // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
         let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
-        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        // The group becomes a symbol's art, placed on the second artboard only.
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let art = doc.remove(NodeId(group)).unwrap();
         doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
-        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0));
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
         s

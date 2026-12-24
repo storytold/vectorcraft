@@ -360,6 +360,93 @@ fn an_effect_on_a_sliced_instance_follows_its_guides() {
     assert_written("sliced", &d);
 }
 
+/// WMF can't clip: an image across the guides of a symbol is written once under the shadow of its
+/// instance, not once for each cell.
+#[test]
+fn wmf_writes_sliced_art_under_an_instances_shadow_once() {
+    // The records that draw pixels: META_STRETCHDIB, after a placeable header of 22 bytes and one
+    // of 18. Each starts with its size in 16-bit words.
+    fn pixels(wmf: &[u8]) -> usize {
+        let (mut at, mut found) = (40, 0);
+        while let Some(&[a, b, c, d, e, f]) = wmf.get(at..at + 6) {
+            found += usize::from([e, f] == [0x43, 0x0f]);
+            let words = u32::from_le_bytes([a, b, c, d]) as usize;
+            if words < 3 {
+                break;
+            }
+            at += words * 2;
+        }
+        found
+    }
+    let mut d = Document::new(200.0, 200.0);
+    let blob = ImageBlob::new("image/png", png(50, 50));
+    let key = blob.content_key();
+    d.images.insert(key.clone(), blob);
+    let picture = ImageObject { key, width: 50, height: 50, xf: Affine::scale(2.0), link: None, placement: Default::default(), pixels: None };
+    let picture = Node::new(d.alloc_id(), NodeKind::Image(Box::new(picture)));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(picture)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let inst = instance(&mut d, "Panel", Affine::translate((20.0, 20.0)) * Affine::scale(1.5));
+    add(&mut d, with(inst, shadow()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = d;
+    let out = s.execute("document.export", &json!({"format": "wmf"})).unwrap();
+    let wmf = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(pixels(&wmf), 2, "the shadow and the picture");
+}
+
+/// A pattern stays in place on the page when art painted with it moves, so instances that paint the
+/// art with one, in another symbol or not, have images of their own.
+#[test]
+fn a_pattern_an_instance_paints_its_art_with_keeps_its_place() {
+    use vectorcraft_doc::{PatternDef, SymbolOverride};
+
+    for nested in [false, true] {
+        let mut d = marked(blur());
+        d.symbols[0].dynamic = true;
+        let stripes = [(0.0, [0.9, 0.2, 0.0]), (11.0, [0.0, 0.2, 0.9])]
+            .map(|(x, [r, g, b])| Arc::new(rect(&mut d, Rect::new(x, 0.0, x + 11.0, 22.0), Color::rgb(r, g, b))));
+        d.patterns.push(PatternDef::new("Stripes", stripes.to_vec()));
+        let painted = |d: &mut Document, xf: Affine| {
+            let mut n = instance(d, "Mark", xf);
+            let fill = Some(Paint::Pattern { pattern: "Stripes".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
+            n
+        };
+        if nested {
+            let inner = painted(&mut d, Affine::IDENTITY);
+            d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(inner) });
+        }
+        for x in [47.0, 140.0] {
+            let xf = Affine::translate((x, 100.0)) * Affine::scale(3.0);
+            let n = if nested { instance(&mut d, "Outer", xf) } else { painted(&mut d, xf) };
+            add(&mut d, n);
+        }
+        assert_written(&format!("a pattern, nested {nested}"), &d);
+    }
+}
+
+/// A symbol with large art warns of no low resolution when its instances are small, on the page and in
+/// a symbol drawn at its own size: nothing draws an image of the large art.
+#[test]
+fn large_symbol_art_shown_small_warns_of_no_low_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 300.0;
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 10_000.0, 10_000.0), Color::rgb(0.9, 0.2, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Huge".into(), art: Arc::new(with(art, shadow())) });
+    let inst = instance(&mut d, "Huge", Affine::translate((80.0, 80.0)) * Affine::scale(0.01));
+    add(&mut d, inst);
+    let small = instance(&mut d, "Huge", Affine::scale(0.005));
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(small) });
+    let outer = instance(&mut d, "Outer", Affine::translate((10.0, 10.0)));
+    add(&mut d, outer);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!(flat.symbols.iter().all(|s| s.name != "Huge") && flat.symbols.len() == 3, "{} symbols", flat.symbols.len());
+    assert_written("a small instance of large art", &d);
+}
+
 /// Instances of one size share the image of their effect, wherever they are.
 #[test]
 fn instances_of_one_size_share_the_images_of_their_art() {
