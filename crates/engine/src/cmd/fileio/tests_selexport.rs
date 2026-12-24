@@ -277,6 +277,19 @@ fn members_of_a_clip_group_are_cropped_to_what_its_outline_shows_of_them() {
     assert_eq!(crops.get(NodeId(hidden), false), None);
 }
 
+/// An arm of the clip that reaches into the object's box by less than a hair doesn't widen its crop.
+#[test]
+fn a_clip_arm_along_the_edge_of_a_member_adds_nothing_to_its_crop() {
+    let mut s = session();
+    let bar = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 10})));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    // The clip shows the bar up to x 40; its arm to x 100 ends 0.005 pt below the bar's top edge.
+    let clip = id(&run(&mut s, "path.create", json!({"d": "M0 -20 L100 -20 L100 0.005 L40 0.005 L40 30 L0 30 Z"})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [clip, bar]}));
+    let doc = &s.doc().unwrap().doc;
+    assert_crop(export_crop(doc, &[NodeId(bar)]).unwrap(), Rect::new(0.0, 0.0, 40.0, 10.0));
+}
+
 #[test]
 fn members_of_nested_clip_groups_are_cropped_by_every_outline() {
     // A square clip inside a circle.

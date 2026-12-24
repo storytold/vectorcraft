@@ -148,7 +148,8 @@ impl Shown {
         if b == self.bounds || crop.is_some_and(|c| c.union(b) == c) {
             return Some(b);
         }
-        // Smaller by a hair, so that a box that only touches the outline doesn't count.
+        // Smaller by a hair, so that a box that only touches the outline doesn't count, and neither do
+        // the parts of a box that the outline shows less than a hair of along one of its edges.
         let (dx, dy) = (HAIR.min(b.width() / 4.0), HAIR.min(b.height() / 4.0));
         let inner = b.inflate(-dx, -dy);
         if inner.width() <= 0.0 || inner.height() <= 0.0 {

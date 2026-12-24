@@ -388,14 +388,15 @@ pub(super) fn exported(selection: bool, mut params: Value) -> Value {
 /// File › Export Selection (`document.exportSelection` without params): the save panel picks the
 /// file and its format, then the format's options dialog follows as in Export As, else the file is
 /// written. Each route writes the selected objects alone, cropped to them. Nothing selected to
-/// export stops before the save panel. Selected type that a clip hides can only be written as text,
-/// so another format stops after the save panel.
+/// export stops before the save panel. Selected objects that a clip hides can only be written as DXF or
+/// DWG, or as text when they hold type, so another format stops after the save panel.
 pub fn export_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
     fn check(app: &VectorcraftApp, format: &str) -> Result<(), String> {
         let st = app.session.active().ok_or("no document")?;
         fileio::selection_doc(st, "document.exportSelection", format).map(|_| ()).map_err(|e| e.to_string())
     }
-    check(app, "txt")?;
+    // These formats write selected objects that every other one leaves out.
+    check(app, "txt").or_else(|e| check(app, "dxf").map_err(|_| e))?;
     io::selection_path(app, |app, path| {
         let f = fileio::writable_format(None, Some(&path))?;
         check(app, f.id)?;
