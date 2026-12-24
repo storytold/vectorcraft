@@ -1956,10 +1956,7 @@ mod tests {
             let empty = Subpath { start: [0.0; 2], cubics: vec![], closed: false };
             Item::Compound(Path { subpaths: vec![empty; n], even_odd: false, fill: Fill::None, stroke: None })
         };
-        let image = || {
-            let file = Arc::from([0u8]);
-            Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file })
-        };
+        let image = || Item::Image(Image { origin: [0.0; 2], right: [1.0, 0.0], down: [0.0, 1.0], color: None, file: Arc::default() });
         let clipped_by = |clip: Item| match clip {
             Item::Compound(clip) => Item::ClipGroup { clip, children: vec![path()] },
             other => other,
