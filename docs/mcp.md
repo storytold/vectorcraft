@@ -18167,7 +18167,12 @@ gradient's points) are all at an opacity of 0, with the gradients it uses: the n
 swatch a gradient is linked to, else its kind's name, such as `Linear gradient`, `Radial gradient` or `Freeform gradient`;
 `kinds` gives, for each of `gradients`, the kind (`linear`, `radial`, `conic`, `diamond` or `freeform`) of a gradient
 named by its kind and null for a swatch's name; the gradients category
-lists them as Gradient Objects and `objects.gradients` counts them; gradient swatches no art uses are not listed; with
+lists them as Gradient Objects and `objects.gradients` counts them; an object is also listed with the gradients in its
+opacity mask, unless the mask is disabled, and with those in the art of each symbol it shows, as an instance or as an
+inline graphic in type, symbols nested in that art included; an instance of a dynamic symbol takes its own changes to
+the art; the masks and symbols of objects that do not draw them (those inside a compound path or compound shape, a
+clipping path without paint, a Repeater's boundary) and symbol art that a Repeater paints in a sampled color add nothing;
+gradient meshes, the gradients that effects draw and gradient swatches no art uses are not listed; with
 `selectionOnly`, those in the selection), `gradientNames` (the gradients those objects use), `spotObjects`
 (`[{id, name, spotColors}]`: every object filled or stroked with a spot color swatch, as a solid color or in the
 stops of a gradient that color a part of it above opacity 0 (a stop at opacity 0 counts only where it mixes with a
