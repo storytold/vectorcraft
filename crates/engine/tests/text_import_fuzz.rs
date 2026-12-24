@@ -117,6 +117,7 @@ proptest! {
         istd in 0u16..4,
         stsh in prop_oneof![1 => prop::collection::vec(any::<u8>(), 0..120), 3 => arb_stsh()],
         ffn in prop::collection::vec(any::<u8>(), 0..80),
+        boxes in prop::option::of(arb_text_boxes()),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<bool>(), any::<prop::sample::Index>(), any::<u8>()), 1..4),
@@ -126,6 +127,9 @@ proptest! {
         vectorcraft_text::FontDb::global().set_system_fallback(false);
         let text: String = text.into_iter().collect();
         let (mut wd, mut table) = word97((&text, compressed, prm), &prcs, &chpx, istd, &papx, &stsh, &ffn);
+        if let Some(boxes) = &boxes {
+            boxes.add(&mut wd, &mut table, text.encode_utf16().count());
+        }
         // A changed byte anywhere in either stream: in the FIB, the text, a property page or a
         // table.
         for (in_table, at, byte) in changes {
@@ -486,6 +490,73 @@ fn word97(
         put(154 + 8 * i, &[fc.to_le_bytes(), lcb.to_le_bytes()].concat());
     }
     (wd, table)
+}
+
+/// Text boxes that take the last characters of a [`word97`] document's text.
+#[derive(Debug)]
+struct TextBoxes {
+    /// How many characters are left to the main text.
+    main: prop::sample::Index,
+    /// The PlcftxbxTxt's CPs, and each FTXBXS's `fReusable` and `lid`.
+    cps: Vec<u32>,
+    entries: Vec<(u16, u32)>,
+    /// The CPs end where the text does.
+    whole: bool,
+    /// The PlcfSpa's anchors: a CP and a shape's identifier each.
+    anchors: Vec<(u32, u32)>,
+}
+
+impl TextBoxes {
+    /// Writes them into the streams of a document whose text is `len` characters long.
+    fn add(&self, wd: &mut [u8], table: &mut Vec<u8>, len: usize) {
+        let main = self.main.index(len + 1) as u32;
+        let mut put = |at: usize, v: u32| wd[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // ccpText, ccpFtn and ccpTxbx.
+        put(76, main);
+        put(80, 0);
+        put(100, len as u32 - main);
+        let mut cps = self.cps.clone();
+        if self.whole {
+            cps.retain(|cp| *cp < len as u32 - main);
+            cps.push(len as u32 - main);
+        }
+        let mut text: Vec<u8> = cps.iter().flat_map(|cp| cp.to_le_bytes()).collect();
+        for (reusable, shape) in self.entries.iter().take(cps.len() - 1) {
+            text.extend([&[0; 8][..], &reusable.to_le_bytes(), &[0; 4], &shape.to_le_bytes(), &[0; 4]].concat());
+        }
+        let mut anchors: Vec<u8> = self.anchors.iter().map(|a| a.0).chain([main]).flat_map(u32::to_le_bytes).collect();
+        for (_, shape) in &self.anchors {
+            anchors.extend([&shape.to_le_bytes()[..], &[0; 22]].concat());
+        }
+        for (index, part) in [(40, anchors), (56, text)] {
+            put(154 + 8 * index, table.len() as u32);
+            put(158 + 8 * index, part.len() as u32);
+            table.extend(part);
+        }
+    }
+}
+
+/// Text boxes with CPs mostly in order, shapes that repeat and anchors anywhere.
+fn arb_text_boxes() -> impl Strategy<Value = TextBoxes> {
+    let cps = (prop::collection::vec(0u32..30, 2..8), prop::bool::weighted(0.8)).prop_map(|(mut cps, in_order)| {
+        if in_order {
+            cps.sort_unstable();
+            cps.dedup();
+            // The first text box starts the text boxes' text.
+            cps[0] = 0;
+        }
+        cps
+    });
+    // An entry for each CP but the last, the text's end included.
+    let entries = prop::collection::vec((prop_oneof![4 => Just(0u16), 1 => any::<u16>()], 0u32..4), 8);
+    let anchors = prop::collection::vec((0u32..30, 0u32..4), 0..4);
+    (any::<prop::sample::Index>(), cps, entries, prop::bool::weighted(0.8), anchors).prop_map(|(main, cps, entries, whole, anchors)| TextBoxes {
+        main,
+        cps,
+        entries,
+        whole,
+        anchors,
+    })
 }
 
 /// A well-formed paragraph, or a table row of two such paragraphs.

@@ -18,6 +18,14 @@
 //!   are separated by tabs and each row (a table terminating mark) is a paragraph. Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
 //!   U+0015), its result is read.
+//! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
+//!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
+//!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
+//!   instructions is left out with them; one in a group has no anchor of its own and is always
+//!   placed. A text box whose anchor can't be read is placed after those with one, among those in a
+//!   group in the order the document lists them all, with a warning.
+//!   When the text boxes can't be read, the main text is placed without them. These rules are
+//!   VectorCraft's own.
 //! - Character formatting: the font (`sprmCRgFtc0`, named by the font table SttbfFfn), the size,
 //!   bold, italic, underline (every style but none), strikethrough and double strikethrough, all
 //!   caps, small caps, superscript and subscript, raised and lowered text (`sprmCHpsPos`) and the
@@ -40,11 +48,12 @@
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
 //!
 //! Hidden text, deleted revisions, field instructions, pictures and embedded objects, note and
-//! comment references and the other stories (footnotes, endnotes, headers, footers, comments and
-//! text boxes) are left out. The reply's warnings name each kind of content that was left out or
-//! changed, once: pictures and objects, fields, fields left out (no result, or nested too deep), the
-//! other stories, tracked changes and tables. A stream larger than [`MAX_STREAM`] bytes, a main
-//! text longer than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or
+//! comment references and the other stories (footnotes, endnotes, headers, footers, their text
+//! boxes, and comments) are left out. The reply's warnings name each kind of content that was left
+//! out or changed, once: pictures and objects, fields, fields left out (no result, or nested too
+//! deep), the other stories, text boxes, tracked changes and tables. A stream larger than
+//! [`MAX_STREAM`] bytes, a main text and text boxes that together are longer than
+//! [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or
 //! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
 //! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the property runs and
 //! the pieces' lists (some of which count each time they are applied),
@@ -62,6 +71,8 @@ use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 
+mod boxes;
+
 /// Word 97-2003 documents as `file.place` reports them.
 pub(super) const FORMAT: fileio::Format = fileio::Format {
     id: "doc",
@@ -76,7 +87,7 @@ pub(super) const FORMAT: fileio::Format = fileio::Format {
 
 /// The most bytes a stream read from the compound file may hold.
 const MAX_STREAM: u64 = 64 << 20;
-/// The most pieces the main text may be made of.
+/// The most pieces the document's text may be made of.
 const MAX_PIECES: usize = 100_000;
 /// The most 512-byte pages of character or of paragraph properties read.
 const MAX_PAGES: usize = 16_384;
@@ -120,8 +131,9 @@ pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
         && (fileio::DOC_EXTS.contains(&fileio::extension(name).as_str()) || CompoundFile::open(bytes).is_ok_and(|f| f.has_stream("/WordDocument")))
 }
 
-/// The main text of a Word 97-2003 document's `bytes` (a compound file) with its character and
-/// paragraph formatting, and a warning for each kind of content left out or changed.
+/// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
+/// boxes, with their character and paragraph formatting, and a warning for each kind of content
+/// left out or changed.
 pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
@@ -131,7 +143,8 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let clx = fib.part(&table, CLX, cmd)?.ok_or_else(|| damaged(cmd, "it has no piece table"))?;
     let mut prl_left = MAX_PRL_BYTES;
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
-    let text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
+    let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
+    let boxes = boxes::append(&mut text, &wd, &table, &pieces, &fib, cmd)?;
     let chpx = match fib.part(&table, PLCF_BTE_CHPX, cmd)? {
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
@@ -149,6 +162,8 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
         None => vec![],
     };
     let mut r = Reader::new(&sheet, &fonts, &modifiers);
+    r.seen.unread_boxes = boxes.is_none();
+    r.boxes = boxes.unwrap_or_default();
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
     let warnings = r.warnings(&fib);
     Ok((r.finish(cmd)?, warnings))
@@ -157,6 +172,11 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
 /// The error for a Word document whose structures can't be read.
 fn damaged(cmd: &str, why: impl std::fmt::Display) -> EngineError {
     bad(cmd, format!("can't read this Word document: {why}"))
+}
+
+/// The error for a Word document with more than [`text::MAX_TEXT`] characters.
+fn too_long(cmd: &str) -> EngineError {
+    bad(cmd, format!("the Word document has too much text to place as type (at most {} MB)", text::MAX_TEXT >> 20))
 }
 
 /// Takes `bytes` of properties from `left`, the bytes of the [`MAX_PRL_BYTES`] not yet read; an
@@ -387,14 +407,14 @@ fn permuted(op: &[u8], istd: u16) -> Option<u16> {
     u16_at(op, 5 + 2 * usize::from(istd - first))
 }
 
-/// A character of the main text: the character, the file position of its bytes, their number, and
-/// its piece's properties (Prm).
+/// A character of the text: the character, the file position of its bytes, their number, and its
+/// piece's properties (Prm).
 type Char = (char, u32, u8, u16);
 
 /// The first `ccp` characters of the pieces, read from the WordDocument stream `wd`.
 fn main_text(wd: &[u8], pieces: &[Piece], ccp: u32, cmd: &str) -> Result<Vec<Char>> {
     if ccp as usize > text::MAX_TEXT {
-        return Err(bad(cmd, format!("the Word document has too much text to place as type (at most {} MB)", text::MAX_TEXT >> 20)));
+        return Err(too_long(cmd));
     }
     if pieces.last().is_none_or(|p| p.end < ccp) {
         return Err(damaged(cmd, "its piece table doesn't cover its text"));
@@ -1231,6 +1251,27 @@ struct Seen {
     unread_fields: bool,
     revisions: bool,
     tables: bool,
+    /// Text boxes whose text was placed.
+    text_boxes: bool,
+    /// Text boxes anchored in text that is left out.
+    hidden_boxes: bool,
+    /// Text boxes whose text was placed though their anchor could not be read.
+    unread_anchors: bool,
+    /// Text boxes that could not be read.
+    unread_boxes: bool,
+}
+
+/// Where a story (the main text or a text box) starts in what a [`Reader`] has read.
+#[derive(Default)]
+struct StoryStart {
+    /// The runs before it, and the bytes of text in the last of them.
+    spans: usize,
+    last: usize,
+    /// The bytes of text before it.
+    len: usize,
+    /// The paragraphs before it, and the one that has ended with its break not yet written.
+    paras: usize,
+    pending: Option<(Para, Chars)>,
 }
 
 struct Reader<'a> {
@@ -1262,6 +1303,12 @@ struct Reader<'a> {
     /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or [`text::MAX_TEXT`].
     full: bool,
     seen: Seen,
+    /// The text boxes in the text to read; the main text is before the first.
+    boxes: Vec<boxes::Start>,
+    /// The character of the text being read.
+    at: usize,
+    /// The start of the story being read.
+    story: StoryStart,
 }
 
 impl<'a> Reader<'a> {
@@ -1284,6 +1331,9 @@ impl<'a> Reader<'a> {
             paras: vec![],
             full: false,
             seen: Seen::default(),
+            boxes: vec![],
+            at: 0,
+            story: StoryStart::default(),
         }
     }
 
@@ -1296,15 +1346,30 @@ impl<'a> Reader<'a> {
         let mut directs: Vec<Option<Direct>> = vec![None; chpx.len()];
         // The paragraphs read, shown or not: each paragraph's segment and each line break.
         let mut paragraphs_read = 0usize;
+        // The text boxes whose start has been reached.
+        let mut boxes_read = 0;
         let mut start = 0;
         while start < text.len() && !self.full {
+            let text_box = self.boxes.get(boxes_read).filter(|b| b.at == start).map(|b| b.shown);
+            if text_box.is_some() {
+                self.end_story(boxes_read.checked_sub(1));
+                boxes_read += 1;
+            }
+            let story_end = self.boxes.get(boxes_read).map_or(text.len(), |b| b.at);
+            // A text box anchored in text that is left out is left out with it.
+            if text_box == Some(false) {
+                self.seen.hidden_boxes = true;
+                start = story_end;
+                self.at = start;
+                continue;
+            }
             // A paragraph runs to its mark: a paragraph or cell mark, or a page or section break at
             // the end of its paragraph properties.
             let ends = |&(c, fc, width, _): &Char| {
                 matches!(c, '\r' | '\u{7}')
                     || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
             };
-            let end = text.get(start..).and_then(|rest| rest.iter().position(ends)).map_or(text.len(), |at| start + at + 1);
+            let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
             let segment = text.get(start..end).unwrap_or_default();
             paragraphs_read += 1 + segment.iter().filter(|&&(c, ..)| c == '\u{B}').count();
             if paragraphs_read > MAX_PARAGRAPHS {
@@ -1346,8 +1411,12 @@ impl<'a> Reader<'a> {
                 };
                 cached = Some((key, chars));
                 self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                self.at += 1;
             }
             start = end;
+        }
+        if boxes_read > 0 {
+            self.end_story(Some(boxes_read - 1));
         }
         Ok(())
     }
@@ -1406,6 +1475,77 @@ impl<'a> Reader<'a> {
         (restyled, base)
     }
 
+    /// Ends the story being read, the main text or the text box at `text_box` in the text boxes: its
+    /// open fields and cells end with it, the blank paragraphs at its end are dropped, and the next
+    /// story starts a paragraph.
+    fn end_story(&mut self, text_box: Option<usize>) {
+        // A field still in its instructions has no result.
+        self.seen.unread_fields |= self.in_instructions > 0;
+        self.fields.clear();
+        self.in_instructions = 0;
+        self.field_overflow = 0;
+        self.cell_tab = false;
+        let from = std::mem::take(&mut self.story);
+        let cell = self.cell_end.take();
+        let last = self.pending.take().or(cell).unwrap_or_else(|| (self.para, self.spans.last().map_or(Chars::default(), |s| s.1)));
+        // The first of the breaks after the story's last text: its run, its place there, its
+        // formatting, and the number of breaks from it on.
+        let mut cut: Option<(usize, usize, Chars, usize)> = None;
+        let mut breaks = 0;
+        let mut blank = true;
+        'story: for i in (from.spans.saturating_sub(1)..self.spans.len()).rev() {
+            let Some((s, chars)) = self.spans.get(i) else { continue };
+            let own = if i + 1 == from.spans { from.last } else { 0 };
+            for (at, c) in s.get(own..).unwrap_or_default().char_indices().rev() {
+                if c == '\n' {
+                    breaks += 1;
+                    cut = Some((i, own + at, *chars, breaks));
+                } else if !c.is_whitespace() {
+                    blank = false;
+                    break 'story;
+                }
+            }
+        }
+        if blank {
+            // Nothing of the story is kept.
+            self.keep(from.spans, from.last, from.paras);
+            self.pending = from.pending;
+        } else if let Some((i, at, mark, breaks)) = cut {
+            let paras = self.paras.len().saturating_sub(breaks);
+            self.pending = self.paras.get(paras).map(|para| (*para, mark));
+            self.keep(i + 1, at, paras);
+        } else {
+            self.pending = Some(last);
+        }
+        if let Some(text_box) = text_box.and_then(|i| self.boxes.get(i)).filter(|_| !blank) {
+            self.seen.text_boxes = true;
+            self.seen.unread_anchors |= text_box.unread_anchor;
+        }
+        // The stories read so far, without the blank paragraphs dropped at their ends.
+        self.full |= self.len > text::MAX_TEXT || self.spans.len() > MAX_RUNS;
+        self.story = StoryStart {
+            spans: self.spans.len(),
+            last: self.spans.last().map_or(0, |(s, _)| s.len()),
+            len: self.len,
+            paras: self.paras.len(),
+            pending: self.pending,
+        };
+    }
+
+    /// Drops what was read after the first `spans` runs, with `last` bytes of the last of them, and
+    /// the first `paras` paragraphs.
+    fn keep(&mut self, spans: usize, last: usize, paras: usize) {
+        let mut dropped: usize = self.spans.iter().skip(spans).map(|(s, _)| s.len()).sum();
+        self.spans.truncate(spans);
+        if let Some((s, _)) = self.spans.last_mut() {
+            dropped += s.len().saturating_sub(last);
+            s.truncate(last);
+        }
+        self.len = self.len.saturating_sub(dropped);
+        self.spans.pop_if(|(s, _)| s.is_empty());
+        self.paras.truncate(paras);
+    }
+
     /// A paragraph's formatting and its text's formatting before character styles and direct
     /// formatting, from its properties `run`.
     fn paragraph(&self, run: Option<&Run>) -> (Para, Chars) {
@@ -1447,7 +1587,7 @@ impl<'a> Reader<'a> {
         style.then(&direct.change)
     }
 
-    /// Character `c` of the main text in formatting `chars`; `mark`: it ends its paragraph's
+    /// Character `c` of the text in formatting `chars`; `mark`: it ends its paragraph's
     /// properties (a page or section break that does is a paragraph's end).
     fn character(&mut self, c: char, chars: Chars, mark: bool) {
         if chars.inserted || chars.deleted {
@@ -1500,6 +1640,7 @@ impl<'a> Reader<'a> {
             '\u{7}' => self.cell(para, chars),
             '\u{C}' if mark => self.end_paragraph(para, chars),
             '\u{B}' => self.end_paragraph(para, chars),
+            '\u{8}' if boxes::show(&mut self.boxes, self.at) => {}
             '\u{1}' | '\u{8}' => self.seen.pictures = true,
             '\u{1E}' => self.put('\u{2011}', chars),
             '\u{1F}' => self.put('\u{AD}', chars),
@@ -1560,14 +1701,16 @@ impl<'a> Reader<'a> {
         self.push('\n', mark);
     }
 
-    /// Adds `c` to the text in formatting `chars`.
+    /// Adds `c` to the text in formatting `chars`. The limits hold for the story being read alone:
+    /// [`Self::end_story`] checks it with the ones before it, once the blank paragraphs at its end
+    /// are dropped.
     fn push(&mut self, c: char, chars: Chars) {
         self.len += c.len_utf8();
-        if self.len > text::MAX_TEXT {
+        if self.len.saturating_sub(self.story.len) > text::MAX_TEXT {
             self.full = true;
             return;
         }
-        let runs = self.spans.len();
+        let runs = self.spans.len().saturating_sub(self.story.spans);
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
@@ -1595,9 +1738,19 @@ impl<'a> Reader<'a> {
         if self.seen.tables {
             out.push("the Word document's tables were placed as paragraphs with their cells separated by tabs".to_string());
         }
+        if self.seen.text_boxes {
+            out.push("the Word document's text boxes were placed after its text".to_string());
+        }
+        if self.seen.hidden_boxes {
+            out.push("the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out".to_string());
+        }
+        if self.seen.unread_anchors {
+            out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
+        }
         let names = ["footnotes", "headers and footers", "comments", "endnotes", "text boxes"];
-        let [ftn, hdd, atn, edn, txbx, hdr_txbx] = fib.stories;
-        let present = [ftn, hdd, atn, edn, txbx.max(hdr_txbx)];
+        let [ftn, hdd, atn, edn, _, hdr_txbx] = fib.stories;
+        // The headers and footers take their text boxes with them.
+        let present = [ftn, hdd.max(hdr_txbx), atn, edn, u32::from(self.seen.unread_boxes)];
         let stories: Vec<&str> = names.iter().zip(present).filter(|(_, n)| *n > 0).map(|(name, _)| *name).collect();
         if let Some((last, rest)) = stories.split_last() {
             let list = if rest.is_empty() { (*last).to_string() } else { format!("{} and {last}", rest.join(", ")) };
@@ -1694,5 +1847,49 @@ mod tests {
         let grpprl = [0x35, 0x08, 0x01, 0x43, 0x4A, 24, 0, 0x70, 0x68, 1, 2, 3, 0, 0x2A, 0xC6, 2, 9, 9, 0x43, 0x4A, 1];
         each_prl(&grpprl, |sprm, op| seen.push((sprm, op.to_vec())));
         assert_eq!(seen, [(0x0835, vec![1]), (0x4A43, vec![24, 0]), (0x6870, vec![1, 2, 3, 0]), (0xC62A, vec![9, 9])]);
+    }
+
+    #[test]
+    fn blank_text_dropped_at_the_end_of_a_story_does_not_count_toward_the_limit() {
+        let sheet = Sheet::default();
+        let mut r = Reader::new(&sheet, &[], &[]);
+        let bold = Chars { bold: true, ..Chars::default() };
+        let mut sizes = vec![];
+        // Blank paragraphs after text, a blank story in two runs, then text.
+        for story in [&[("a\r\r\r", bold)][..], &[("\u{3000}\r", bold), (" \r\r", Chars::default())], &[("é\r", bold)]] {
+            for (text, chars) in story {
+                text.chars().for_each(|c| r.character(c, *chars, false));
+            }
+            r.end_story(None);
+            sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
+        }
+        assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);
+    }
+
+    #[test]
+    fn a_blank_story_past_the_limits_is_dropped_and_text_past_them_is_refused() {
+        let sheet = Sheet::default();
+        let (plain, bold) = (Chars::default(), Chars { bold: true, ..Chars::default() });
+        // Main texts two bytes and one run short of a limit, the last run bold.
+        let text = vec![("a".repeat(text::MAX_TEXT - 2), bold)];
+        let runs = (1..MAX_RUNS).map(|i| ("a".to_string(), if i % 2 == 0 { plain } else { bold })).collect();
+        for (limit, main) in [("text", text), ("runs", runs)] {
+            let mut r = Reader::new(&sheet, &[], &[]);
+            r.len = main.iter().map(|(s, _)| s.len()).sum();
+            r.spans = main;
+            let before = (r.len, r.spans.len());
+            // The end of the main text, a blank story past the limit, one that ends at it, one past it.
+            let mut full = vec![];
+            let mut blank = None;
+            for story in [&[('\r', bold)][..], &[('\u{3000}', plain), (' ', bold), ('\r', plain)], &[('b', plain), ('\r', bold)], &[('c', plain)]] {
+                story.iter().for_each(|&(c, chars)| r.character(c, chars, false));
+                r.end_story(None);
+                full.push(r.full);
+                if full.len() == 2 {
+                    blank = Some((r.len, r.spans.len()));
+                }
+            }
+            assert_eq!((blank, full), (Some(before), vec![false, false, false, true]), "{limit}");
+        }
     }
 }

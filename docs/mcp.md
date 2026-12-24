@@ -18513,17 +18513,27 @@ as they are stored.
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
 font, the paragraph style and the character style (and the styles each is based on) and direct formatting, but its list
-numbers and bullets are left out. Its main text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
-and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
-are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
-tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
-warning. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
-changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+numbers and bullets are left out. Its main
+text is read, then the text of its text boxes, each from a new paragraph after the main text, in the order of their
+anchors (text boxes in a group have none of their own and come last); table cells are separated by tabs and each row is
+a paragraph, and a field places as its result. Hidden and deleted text, field instructions, pictures and embedded
+objects, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
+text boxes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
+the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
+warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
+or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
+that holds no anchor; anchors in placed text that no text box takes count as pictures. A text box with only blank text places
+nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (pictures and
+objects, fields, tracked changes, tables, text boxes, and the other stories the document has), each warning once; when
+some text boxes were placed and others were left out, there is a warning for each, and a field with no result is left
+out with its own warning. A document last saved with fast save
+places as it was last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or
+Word 95 and encrypted or password-protected documents
 are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
-placed type, one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text or of a text box count toward the limits of that one alone; the characters the document stores are added up over the main text and the text boxes before anything is dropped, so a blank text box can still take a document past the most it may store, 4,194,304 UTF-16 code units), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.
