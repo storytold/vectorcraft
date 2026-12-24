@@ -1,4 +1,5 @@
-//! Circles of patterns, masks, clip paths and filters, found in the XML before usvg runs.
+//! Circles of patterns, masks, clip paths and filters, and how many times usvg converts each,
+//! found in the XML before usvg runs.
 //!
 //! usvg converts a pattern, mask, clip path or filter where it is used, with all it holds, by
 //! recursion. One that holds something using it again, directly or through others, is converted
@@ -27,18 +28,36 @@
 //! conditions, `inherit`), every possible link counts. So do three rare links usvg leaves out: a
 //! `filter` inside the filter it names, one back to a resource from a resource inside another, and
 //! the markers of a shape whose `visibility` hides it.
+//!
+//! Without a circle a resource can still be converted very many times: when each of a chain of
+//! masks uses the next one twice, every mask doubles the conversions of those after it. usvg keeps
+//! what it converted, for the next use, only for a pattern, and for a mask, clip path or filter
+//! whose units are all `userSpaceOnUse`; the others, markers and what a `feImage` shows are
+//! converted again at each use. Even what it keeps is read again at each use, by usvg to list the
+//! resources of its tree and by the import. One that comes out empty isn't kept itself, but is
+//! converted again at each use with the resources in it, which are; so what a kept one uses counts
+//! at each of its uses, unless it holds a plain shape and can't come out empty. usvg converts a
+//! paint for a `<use>` too, but makes nothing of it: that counts as read. A pattern whose units
+//! aren't all `userSpaceOnUse` is copied at each use.
+//! Both are counted here without converting anything ([`Reuse`]): the elements made
+//! converting resources, copies included, and the elements read in them at each use. Each part's
+//! uses are added up once, after those of all the parts that lead to it. The import makes a pattern
+//! usvg keeps once, so the elements read again in one count for less when they use no resource
+//! ([`LISTED_READS`]). An element with a long value counts as one for every [`ELEMENT_BYTES`] the
+//! value may take once read. An SVG past the limits of [`Cost`] is refused.
 
 use std::collections::{HashMap, HashSet};
 
 use usvg::roxmltree;
 
-use super::budget::{Measure, Shows, XLINK_NS, is_part, rule_matches, shown_id, svg_name};
-use super::{SVG_NS, XNode};
+use super::budget::{Cost, ELEMENT_BYTES, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
+use super::{MAX_NODES, SVG_NS, XNode};
 use crate::MAX_ELEMENT_DEPTH;
 
 /// The properties read of each element, by index.
 const PROPS: [&str; 10] = ["fill", "stroke", "marker-start", "marker-mid", "marker-end", "clip-path", "mask", "filter", "display", "text-decoration"];
 const STROKE: usize = 1;
+const MARKER_MID: usize = 3;
 const CLIP: usize = 5;
 const MASK: usize = 6;
 const FILTER: usize = 7;
@@ -51,6 +70,38 @@ const SERVERS: [&str; 8] = ["pattern", "pattern", "marker", "marker", "marker", 
 /// The properties usvg drops links of that make the shortest circles.
 const BREAKABLE: [usize; 4] = [0, STROKE, CLIP, MASK];
 
+/// The properties whose whole value usvg copies: the dashes into each shape and text it converts,
+/// the fonts into each text.
+fn copied_kind(property: &str) -> Option<usize> {
+    match property {
+        "stroke-dasharray" => Some(0),
+        "font-family" | "font" => Some(1),
+        _ => None,
+    }
+}
+
+/// The bytes of the longest value of each [`copied_kind`].
+type Longest = [u64; 2];
+
+/// The attributes whose whole value usvg copies into what it makes of their element.
+const DATA: [&str; 9] = ["d", "points", "values", "kernelMatrix", "tableValues", "id", "result", "in", "in2"];
+
+/// The memory a byte of those values may take once read (bytes): a line of two bytes in a path
+/// takes nine, and a short arc more than a hundred.
+const VALUE_BYTES: u64 = 8;
+
+/// How many elements in a filter count as one element made: each takes about 500 bytes.
+const FILTER_ELEMENTS: u64 = ELEMENT_BYTES / 512;
+
+/// The bytes of a value each function in a `filter` counts as: usvg makes a filter of about 500
+/// bytes for it.
+const FUNCTION_BYTES: usize = 512 / VALUE_BYTES as usize;
+
+/// How many reads of an element in a simple pattern usvg keeps ([`Reader::is_simple`]) count as one,
+/// after the first: VectorCraft's own number. usvg goes over the element four times to list
+/// resources, and makes nothing of it.
+const LISTED_READS: u64 = 4;
+
 /// How many of [`PROPS`], from the first, pass to the elements inside.
 const INHERITED: usize = 5;
 /// How many of those are paints.
@@ -61,9 +112,6 @@ const PAINTS: usize = 2;
 const LINK_LOOKS: usize = 256;
 /// Most looks in one SVG: each link of one with many links gets fewer, but at least one.
 const LOOKS: usize = 200_000;
-
-/// The level of a link that any element in its part may make: counted as the deepest one.
-const ANYWHERE: usize = usize::MAX;
 
 /// The value an element gives a property itself.
 #[derive(Clone, Copy, Default)]
@@ -101,6 +149,122 @@ struct Link {
     /// The index of the property that makes it, when an element inside `from` (or `from` itself)
     /// gives that property itself. usvg looks for the circles it breaks among these.
     own: Option<usize>,
+    kind: Kind,
+}
+
+/// How one part uses another.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    /// It takes the content of the other as its own, so usvg converts that content for it also when
+    /// it keeps the other.
+    Content,
+    /// Its shapes or text are painted with the other, a pattern.
+    Paint,
+    Other,
+}
+
+impl Kind {
+    /// Of a link by the property at index `prop`.
+    fn of(prop: usize) -> Kind {
+        if prop < PAINTS { Kind::Paint } else { Kind::Other }
+    }
+}
+
+/// How many times a part uses another, and how deep in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Times {
+    /// In what usvg makes of the part.
+    used: u64,
+    /// By `<use>`s, for which usvg converts a paint but draws nothing with it.
+    looked_up: u64,
+    /// How deep in the part the deepest element is that uses it, from 1 for the part itself.
+    level: usize,
+}
+
+impl Times {
+    /// `n` times, by an element at `level`.
+    fn used(n: u64, level: usize) -> Times {
+        Times { used: n, looked_up: 0, level }
+    }
+
+    fn add(&mut self, other: Times) {
+        self.used = self.used.saturating_add(other.used);
+        self.looked_up = self.looked_up.saturating_add(other.looked_up);
+        self.level = self.level.max(other.level);
+    }
+
+    /// `n` parts of `all` of it, rounded up.
+    fn share(self, n: u64, all: u64) -> Times {
+        let of = |times: u64| u64::try_from((u128::from(times) * u128::from(n)).div_ceil(u128::from(all.max(1)))).unwrap_or(u64::MAX);
+        Times { used: of(self.used), looked_up: of(self.looked_up), level: self.level }
+    }
+}
+
+/// How often usvg converts the patterns, masks, clip paths, filters and markers of an SVG.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Reuse {
+    /// The elements made converting them again: `budget` counts each once.
+    converted: u64,
+    /// The elements read in them, at each use.
+    walked: u64,
+    /// Those of `walked` read again in simple patterns usvg keeps ([`Reader::is_simple`]), which the
+    /// import reads once: only usvg goes over them, to list the resources of its tree.
+    listed: u64,
+    /// What usvg does with an image inside them, by its `href`, besides what it does with it each
+    /// time it asks for it.
+    images: HashMap<String, Usage>,
+}
+
+impl Reuse {
+    /// What an SVG of `elements` elements costs besides those: the document, or an SVG image usvg
+    /// uses as `usage` tells.
+    pub(super) fn cost(&self, elements: u64, usage: Usage) -> Cost {
+        let of = |times: u64, resources: u64| resources.saturating_mul(times).saturating_add(elements.saturating_mul(times.saturating_sub(1)));
+        let walked = self.walked.saturating_sub(self.listed).saturating_add(self.listed.div_ceil(LISTED_READS));
+        Cost { converted: of(usage.copies, self.converted), walked: of(usage.reads, walked), ..Cost::default() }
+    }
+
+    /// What usvg does with the images of the SVG, itself used as `usage` tells.
+    pub(super) fn into_images(self, usage: Usage) -> Images {
+        Images { by_href: self.images.into_iter().map(|(href, image)| (href, image.within(usage))).collect(), other: usage }
+    }
+}
+
+/// What usvg does with the images of an SVG.
+pub(super) struct Images {
+    /// All together with those of an `href`, where that is more than `other` each time it asks.
+    by_href: HashMap<String, Usage>,
+    /// With an image each time it asks for it.
+    other: Usage,
+}
+
+impl Images {
+    /// What usvg does with the image it asks for by `href`. All that it does with those of the
+    /// `href` counts for the first.
+    pub(super) fn ask(&mut self, href: &str) -> Usage {
+        self.by_href.remove(href).unwrap_or(self.other)
+    }
+}
+
+impl Default for Images {
+    fn default() -> Images {
+        Images { by_href: HashMap::new(), other: Usage::ONCE }
+    }
+}
+
+/// How many times usvg copies and reads what it makes of an image it asks for once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Usage {
+    copies: u64,
+    reads: u64,
+}
+
+impl Usage {
+    pub(super) const ONCE: Usage = Usage { copies: 1, reads: 1 };
+
+    fn within(self, outer: Usage) -> Usage {
+        Usage { copies: self.copies.saturating_mul(outer.copies), reads: self.reads.saturating_mul(outer.reads) }
+    }
 }
 
 /// Where an element being read stands.
@@ -126,8 +290,6 @@ struct Step<'a, 'i> {
     around: [Giver<'a, 'i>; INHERITED],
     /// Whether it is part of a copy a `<use>` makes.
     copied: bool,
-    /// How deep it is in the part, from 1.
-    depth: usize,
 }
 
 struct Reader<'a, 'i, 'm> {
@@ -144,22 +306,47 @@ struct Reader<'a, 'i, 'm> {
     parts: Vec<Part<'a, 'i>>,
     /// How deep the elements in each part read are, and the part itself.
     heights: Vec<usize>,
+    /// The size of each part read, without the parts it uses.
+    sizes: Vec<Size>,
+    /// The images each part read shows, and how many times.
+    images: Vec<HashMap<XNode<'a, 'i>, u64>>,
+    /// The longest values elements may take from the style sheets or around a copy.
+    longest: Longest,
+    /// The longest values each element gives or may take from those around it, when they are long.
+    longest_at: HashMap<roxmltree::NodeId, Longest>,
+    /// Whether each part read is never empty where usvg converts it ([`Reader::is_filled`]).
+    filled: Vec<bool>,
+    /// The same of the content of each resource looked at for it.
+    plain_in: HashMap<roxmltree::NodeId, bool>,
+    /// Whether each part read is a pattern whose elements use no resource ([`Reader::is_simple`]).
+    simple: Vec<bool>,
+    /// The same of the content of each pattern looked at for it.
+    simple_in: HashMap<roxmltree::NodeId, bool>,
+    /// Whether nothing but an element itself and those around it can drop it from what is drawn.
+    plain: bool,
+    /// In the part being read, what gives a property around an element, or a copy of it, that gives
+    /// it both `inherit` and a value, and how many times: what is inside takes either.
+    outer: HashMap<(roxmltree::NodeId, bool, usize), HashMap<Giver<'a, 'i>, u64>>,
+    /// Whether the SVG has a marker.
+    markers: bool,
+    /// How many times a `marker-mid` is drawn on each shape measured.
+    vertices: HashMap<roxmltree::NodeId, u64>,
     index: HashMap<(roxmltree::NodeId, bool), usize>,
-    /// Each link, with how deep in its part, from 1 for the part itself, the deepest element is that
-    /// makes it: [`ANYWHERE`] when that isn't kept.
-    links: HashMap<Link, usize>,
+    /// How many times one conversion of the part a link is from makes each, and how deep in it.
+    links: HashMap<Link, Times>,
     /// Each pattern, clip path or mask read, with one of its kind that some element inside it
     /// names, drawn or not, and the index of the property naming it.
     given: HashSet<(roxmltree::NodeId, roxmltree::NodeId, usize)>,
 }
 
-/// Would usvg convert `xml` without end? Without recursion; each element is read once for each
-/// part that holds it, and a few times more when the properties given around it differ. `xml` has
-/// passed `budget::check`, which bounds the copies `<use>`s make.
-pub(super) fn endless(xml: &roxmltree::Document) -> bool {
+/// How often usvg converts the resources of `xml`: `None` when it would convert them without end.
+/// Without recursion; each element is read once for each part that holds it, and a few times more
+/// when the properties given around it differ. `xml` has passed `budget::check`, which bounds the
+/// copies `<use>`s make.
+pub(super) fn measure(xml: &roxmltree::Document) -> Option<Reuse> {
     let elements = elements(xml.root_element());
     if !elements.iter().any(|n| matches!(svg_name(*n), Some("pattern" | "mask" | "clipPath" | "filter" | "marker"))) {
-        return false;
+        return Some(Reuse::default());
     }
     let (mut ids, mut repeated) = (HashMap::new(), HashSet::new());
     for n in &elements {
@@ -171,6 +358,9 @@ pub(super) fn endless(xml: &roxmltree::Document) -> bool {
     }
     let measure = Measure::new(xml);
     let gives = |rule: &&simplecss::Rule| rule.declarations.iter().any(|d| d.name == "marker" || PROPS.contains(&d.name));
+    let (longest, longest_at) = longest(&elements, measure.rules());
+    let markers = elements.iter().any(|n| svg_name(*n) == Some("marker"));
+    let moves = measure.rules().iter().flat_map(|rule| &rule.declarations).any(|d| d.name.starts_with("transform"));
     let mut reader = Reader {
         rules: measure.rules().iter().filter(gives).collect(),
         measure: &measure,
@@ -180,6 +370,19 @@ pub(super) fn endless(xml: &roxmltree::Document) -> bool {
         unfiltered: HashSet::new(),
         parts: vec![],
         heights: vec![],
+        sizes: vec![],
+        images: vec![],
+        longest,
+        longest_at,
+        filled: vec![],
+        plain_in: HashMap::new(),
+        simple: vec![],
+        simple_in: HashMap::new(),
+        // Markers may be painted in place of a shape without paints.
+        plain: !markers && !moves,
+        outer: HashMap::new(),
+        markers,
+        vertices: HashMap::new(),
         index: HashMap::new(),
         links: HashMap::new(),
         given: HashSet::new(),
@@ -193,7 +396,44 @@ pub(super) fn endless(xml: &roxmltree::Document) -> bool {
         reader.read(at, part);
         at += 1;
     }
-    reader.has_circle()
+    reader.reuse()
+}
+
+/// The longest values of `elements` that count for more than one element: those any element may
+/// take, from the style sheets' `rules` or around a `<use>`, and those each may take from itself or
+/// the elements around it. Each of `elements` comes after its parent, and is read once.
+fn longest(elements: &[XNode], rules: &[simplecss::Rule]) -> (Longest, HashMap<roxmltree::NodeId, Longest>) {
+    let add = |all: &mut Longest, property: &str, value: &str| {
+        if let Some(most) = copied_kind(property).and_then(|kind| all.get_mut(kind)) {
+            *most = (*most).max(value.len() as u64);
+        }
+    };
+    let join = |all: &mut Longest, more: Longest| all.iter_mut().zip(more).for_each(|(a, b)| *a = (*a).max(b));
+    let (mut any, mut at) = (Longest::default(), HashMap::new());
+    rules.iter().flat_map(|rule| &rule.declarations).for_each(|d| add(&mut any, d.name, d.value));
+    // The `<use>`s, and the elements around them.
+    let mut around_use = HashSet::new();
+    for n in elements.iter().filter(|n| svg_name(**n) == Some("use")) {
+        let _ = n.ancestors().find(|a| !around_use.insert(a.id()));
+    }
+    for n in elements {
+        let mut own = Longest::default();
+        for a in n.attributes() {
+            if a.name() == "style" {
+                simplecss::DeclarationTokenizer::from(a.value()).for_each(|d| add(&mut own, d.name, d.value));
+            } else {
+                add(&mut own, a.name(), a.value());
+            }
+        }
+        let mut most: Longest = n.parent().and_then(|p| at.get(&p.id())).copied().unwrap_or_default();
+        if own.iter().any(|bytes| bytes * VALUE_BYTES > ELEMENT_BYTES) {
+            join(if around_use.contains(&n.id()) { &mut any } else { &mut most }, own);
+        }
+        if most != Longest::default() {
+            at.insert(n.id(), most);
+        }
+    }
+    (any, at)
 }
 
 /// `root` and the elements usvg reads inside it, in document order.
@@ -219,12 +459,76 @@ fn read_ns(ns: Option<&str>) -> bool {
     matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI))
 }
 
+/// The value of attribute `name` of `n`, as usvg reads it.
+fn attribute<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
+    n.attributes().find(|a| a.name() == name && read_ns(a.namespace())).map(|a| a.value())
+}
+
 fn id_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
-    n.attributes().find(|a| a.name() == "id" && read_ns(a.namespace())).map(|a| a.value()).filter(|id| !id.is_empty())
+    attribute(n, "id").filter(|id| !id.is_empty())
+}
+
+/// At most how many times a `marker-mid` is drawn on shape `n`: at each vertex but the ends.
+fn vertices(n: XNode) -> u64 {
+    // Four sides, and corners or an ellipse of four arcs, each up to four curves.
+    const ROUND: usize = 1 + 4 + 4 * 4 + 1;
+    let count = match svg_name(n) {
+        Some("path") => attribute(n, "d").map_or(0, |d| svgtypes::SimplifyingPathParser::from(d).take_while(Result::is_ok).count()),
+        // A polygon is closed.
+        Some("polygon" | "polyline") => attribute(n, "points").map_or(0, |p| svgtypes::PointsParser::from(p).count() + 1),
+        Some("line") => 2,
+        Some("rect") if attribute(n, "rx").or(attribute(n, "ry")).is_none() => 5,
+        _ => ROUND,
+    };
+    count.saturating_sub(2) as u64
 }
 
 fn is_shape(name: &str) -> bool {
     matches!(name, "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "rect")
+}
+
+/// Is `n` a rectangle, circle or path that usvg makes a path of whatever is around it: is its size
+/// given by plain numbers, none so large or small that the path could be dropped?
+fn is_plain_shape(n: XNode) -> bool {
+    const SIZES: std::ops::RangeInclusive<f64> = 1e-3..=1e6;
+    let within = |v: f64| v.abs() <= *SIZES.end();
+    // What usvg can't read, such as a space at the end, leaves the shape without a size.
+    let number = |name: &str| {
+        attribute(n, name).map(|v| match v.parse::<svgtypes::Length>() {
+            Ok(svgtypes::Length { number, unit: svgtypes::LengthUnit::None }) => number,
+            _ => f64::NAN,
+        })
+    };
+    let place = |names: [&str; 2]| names.into_iter().all(|name| number(name).is_none_or(within));
+    let size = |name: &str| number(name).is_some_and(|v| SIZES.contains(&v));
+    match svg_name(n) {
+        Some("rect") => size("width") && size("height") && place(["x", "y"]) && place(["rx", "ry"]),
+        Some("circle") => size("r") && place(["cx", "cy"]),
+        // A line or curve, and nothing far away. usvg reads the path up to its first fault.
+        Some("path") => {
+            use svgtypes::PathSegment::*;
+            let mut drawn = 0;
+            for segment in attribute(n, "d").into_iter().flat_map(svgtypes::PathParser::from).map_while(Result::ok) {
+                let near = match segment {
+                    MoveTo { x, y, .. } => within(x) && within(y),
+                    ClosePath { .. } => true,
+                    LineTo { x, y, .. } | SmoothQuadratic { x, y, .. } => within(x) && within(y),
+                    HorizontalLineTo { x, .. } => within(x),
+                    VerticalLineTo { y, .. } => within(y),
+                    CurveTo { x1, y1, x2, y2, x, y, .. } => [x1, y1, x2, y2, x, y].into_iter().all(within),
+                    SmoothCurveTo { x2, y2, x, y, .. } => [x2, y2, x, y].into_iter().all(within),
+                    Quadratic { x1, y1, x, y, .. } => [x1, y1, x, y].into_iter().all(within),
+                    EllipticalArc { .. } => false,
+                };
+                if !near {
+                    return false;
+                }
+                drawn += usize::from(!matches!(segment, MoveTo { .. } | ClosePath { .. }));
+            }
+            drawn > 0
+        }
+        _ => false,
+    }
 }
 
 /// The spans usvg reads directly inside `n`, a text or a span.
@@ -326,36 +630,33 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         urls(prop, value).into_iter().filter_map(|id| self.ids.get(id).copied()).filter(|t| svg_name(*t) == SERVERS.get(prop).copied()).collect()
     }
 
-    /// Adds link `l`, which an element at `level` in its part makes ([`Reader::links`]).
-    fn add(&mut self, l: Link, level: usize) {
-        let deepest = self.links.entry(l).or_default();
-        *deepest = level.max(*deepest);
+    /// Counts link `link` `times` more times.
+    fn add_link(&mut self, link: Link, times: Times) {
+        self.links.entry(link).or_default().add(times);
     }
 
-    /// Links part `from`, by an element at `level` in it, to what `value` of the property at index
-    /// `prop` names: `own` as in [`Link::own`]. `giver` is the element that gives the value, when it is
-    /// certain and the element isn't a copy: usvg drops the value when it names a resource the element
-    /// is in.
-    fn link(&mut self, (from, level): (usize, usize), prop: usize, value: &str, own: bool, giver: Option<XNode<'a, 'i>>) {
+    /// Links part `from`, `times` times, to what `value` of the property at index `prop` names:
+    /// `own` as in [`Link::own`]. `giver` is the element that gives the value, when it is certain and
+    /// the element isn't a copy: usvg drops the value when it names a resource the element is in.
+    fn link(&mut self, from: usize, prop: usize, value: &str, own: bool, giver: Option<XNode<'a, 'i>>, times: Times) {
         for target in self.named(prop, value) {
             if BREAKABLE.contains(&prop) && giver.is_some_and(|g| g.ancestors().any(|a| a == target)) {
                 continue;
             }
             let to = self.part(target, false);
-            self.add(Link { from, to, own: own.then_some(prop) }, level);
+            self.add_link(Link { from, to, own: own.then_some(prop), kind: Kind::of(prop) }, times);
         }
     }
 
-    /// Links a part, by `n` at a level in it (`from`, as for [`Reader::link`]), to what the own
-    /// `clip-path`, `mask` or `filter` of `n`, or of a copy of it when `copied`, names. `inherit` takes
-    /// the parent's.
-    fn link_own(&mut self, from: (usize, usize), n: XNode<'a, 'i>, prop: usize, copied: bool) {
+    /// Links part `from`, `times` times, to what the own `clip-path`, `mask` or `filter` of `n`, or
+    /// of a copy of it when `copied`, names. `inherit` takes the parent's.
+    fn link_own(&mut self, from: usize, n: XNode<'a, 'i>, prop: usize, copied: bool, times: Times) {
         let mut next = Some(n);
         while let Some(e) = next {
             let own = self.own(e)[prop];
             if let Some(value) = own.value {
                 let certain = e == n && !own.inherits;
-                self.link(from, prop, value, certain, (certain && !copied).then_some(n));
+                self.link(from, prop, value, certain, (certain && !copied).then_some(n), times);
             }
             next = e.parent_element().filter(|_| own.inherits);
         }
@@ -378,33 +679,118 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// Links the part at index `at` to the parts usvg converts while it converts this one.
     fn read(&mut self, at: usize, part: Part<'a, 'i>) {
         let clip = !part.shown && svg_name(part.node) == Some("clipPath");
-        let first = |node| Step { node, place: Place::Child, around: [None; INHERITED], copied: false, depth: 1 };
-        let mut stack: Vec<Step> = self.contents(at, part).into_iter().map(first).collect();
-        let mut deepest = 0;
-        let mut seen = HashSet::new();
-        // The inherited properties some shape or text takes, by index, with what gives each, and the
-        // level of the deepest one that takes it.
-        let mut taken: HashMap<(usize, Giver), usize> = HashMap::new();
-        while let Some(step) = stack.pop() {
-            if seen.insert(step) {
-                deepest = deepest.max(step.depth);
-                for given in self.element(at, step, clip, &mut stack) {
-                    let level = taken.entry(given).or_default();
-                    *level = (step.depth + 1).max(*level);
+        let first = |node| (Step { node, place: Place::Child, around: [None; INHERITED], copied: false }, 1);
+        let mut height = 1;
+        // A shown element is read below.
+        let mut size = if part.shown { Size::default() } else { self.size(part.node) };
+        let mut images = HashMap::new();
+        if !part.shown && svg_name(part.node) == Some("filter") {
+            // What usvg makes of an element in a filter is small, but for its long values.
+            let inside = part.node.descendants().skip(1).filter(is_part);
+            let all = inside.fold(Size::default(), |sum, n| sum.add(self.size(n), 1));
+            size.made = size.made.saturating_add(all.made - all.read + all.read / FILTER_ELEMENTS);
+            size.read = size.read.saturating_add(all.read);
+            images.extend(part.node.children().filter(|n| svg_name(*n) == Some("feImage")).map(|n| (n, 1)));
+        }
+        // The elements at one depth, each with how many times the part shows it there, then those
+        // inside them: each is read once, after all that lead to it.
+        let mut level: HashMap<Step, u64> = self.contents(at, part).into_iter().map(first).collect();
+        // The inherited properties some shape, text or `<use>` takes, by index, with what gives each,
+        // how many times, and the level of the deepest one that takes it.
+        let mut taken: HashMap<(usize, Giver), Times> = HashMap::new();
+        self.outer.clear();
+        while !level.is_empty() {
+            height += 1;
+            let mut inside: HashMap<Step, u64> = HashMap::new();
+            for (step, times) in level {
+                size = size.add(self.size(step.node), times);
+                if svg_name(step.node) == Some("image") {
+                    let n: &mut u64 = images.entry(step.node).or_default();
+                    *n = n.saturating_add(times);
+                }
+                let mut next = vec![];
+                for (prop, giver) in self.element(at, step, clip, Times::used(times, height), &mut next) {
+                    let more = if svg_name(step.node) == Some("use") {
+                        Times { used: 0, looked_up: times, level: height }
+                    } else {
+                        Times::used(if prop == MARKER_MID { times.saturating_mul(self.drawn_mid(step.node)) } else { times }, height)
+                    };
+                    taken.entry((prop, giver)).or_default().add(more);
+                }
+                for step in next {
+                    let n = inside.entry(step).or_default();
+                    *n = n.saturating_add(times);
                 }
             }
+            level = inside;
         }
-        self.heights.push(deepest + 1);
-        for ((prop, giver), level) in taken {
-            match giver {
-                Some((n, copied)) => {
-                    if let Some(value) = self.own(n).get(prop).and_then(|own| own.value) {
-                        self.link((at, level), prop, value, true, (!copied).then_some(n));
+        self.heights.push(height);
+        let filled = self.is_filled(part);
+        self.filled.push(filled);
+        let simple = filled && self.is_simple(part);
+        self.simple.push(simple);
+        // Values are read again by the import, which keeps patterns, and by usvg converting a pattern
+        // that comes out empty.
+        if part.shown || svg_name(part.node) != Some("pattern") || !filled {
+            size.read = size.read.max(size.made);
+        }
+        self.sizes.push(size);
+        self.images.push(images);
+        // From what gives each value outward, past those that also give `inherit`: at most one at
+        // each depth, and what is around the part.
+        for _ in 0..height {
+            let mut around: HashMap<(usize, Giver), Times> = HashMap::new();
+            for ((prop, giver), times) in taken {
+                let Some((n, copied)) = giver else {
+                    self.link_around(at, part, prop, times);
+                    continue;
+                };
+                let own = self.own(n)[prop];
+                if let Some(value) = own.value {
+                    let certain = !own.inherits;
+                    self.link(at, prop, value, certain, (certain && !copied).then_some(n), times);
+                }
+                if let Some(outer) = self.outer.get(&(n.id(), copied, prop)) {
+                    let all = outer.values().fold(0, |sum: u64, n| sum.saturating_add(*n));
+                    for (giver, n) in outer {
+                        around.entry((prop, *giver)).or_default().add(times.share(*n, all));
                     }
                 }
-                None => self.link_around((at, level), part, prop),
             }
+            taken = around;
         }
+    }
+
+    /// The size of `n` alone: it counts as more than one element made when the values copied into it
+    /// take more than [`ELEMENT_BYTES`].
+    fn size(&mut self, n: XNode<'a, 'i>) -> Size {
+        let Some(name) = svg_name(n) else { return Size { made: 1, read: 1 } };
+        let mut bytes: usize = n.attributes().filter(|a| DATA.contains(&a.name())).map(|a| a.value().len()).sum();
+        let text = matches!(name, "a" | "text" | "tspan" | "tref" | "textPath");
+        if text {
+            bytes += n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).map(str::len).sum::<usize>();
+        }
+        // The functions in its `filter`, which `inherit` takes from its parent.
+        let mut next = Some(n);
+        while let Some(e) = next {
+            let own = self.own(e)[FILTER];
+            bytes += own.value.map_or(0, |v| v.matches('(').count() * FUNCTION_BYTES);
+            next = e.parent_element().filter(|_| own.inherits);
+        }
+        let [dashes, fonts] = self.longest;
+        let [dashes_at, fonts_at] = self.longest_at.get(&n.id()).copied().unwrap_or_default();
+        let dashes = if text || is_shape(name) { dashes.max(dashes_at) } else { 0 };
+        let fonts = if text { fonts.max(fonts_at) } else { 0 };
+        let bytes = (bytes as u64).saturating_add(dashes).saturating_add(fonts);
+        Size { made: bytes.saturating_mul(VALUE_BYTES).div_ceil(ELEMENT_BYTES).max(1), read: 1 }
+    }
+
+    /// [`vertices`] of shape `n`, found once; 0 in an SVG without markers.
+    fn drawn_mid(&mut self, n: XNode) -> u64 {
+        if !self.markers {
+            return 0;
+        }
+        *self.vertices.entry(n.id()).or_insert_with(|| vertices(n))
     }
 
     /// The elements to read in a part. A filter and a pattern without content of its own have none:
@@ -416,13 +802,13 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         self.note_given(node);
         match svg_name(node) {
-            Some("clipPath") => self.link_own((at, 1), node, CLIP, false),
-            Some("mask") => self.link_own((at, 1), node, MASK, false),
+            Some("clipPath") => self.link_own(at, node, CLIP, false, Times::used(1, 1)),
+            Some("mask") => self.link_own(at, node, MASK, false, Times::used(1, 1)),
             Some(name @ ("pattern" | "filter")) => {
                 let Some(holder) = self.holder(node) else { return vec![] };
                 if holder != node {
                     let to = self.part(holder, false);
-                    self.add(Link { from: at, to, own: None }, 1);
+                    self.add_link(Link { from: at, to, own: None, kind: Kind::Content }, Times::used(1, 1));
                     return vec![];
                 }
                 if name == "filter" {
@@ -457,16 +843,16 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
             if let Some(target) = shown_id(image).and_then(|id| self.ids.get(id)).copied() {
                 let to = self.part(target, true);
-                self.add(Link { from: at, to, own: None }, 1);
+                self.add_link(Link { from: at, to, own: None, kind: Kind::Other }, Times::used(1, 1));
             }
         }
     }
 
-    /// Links part `at`, a clip path when `clip`, to what the element of `step` uses, and adds the
-    /// elements inside it to `stack`. Gives the inherited properties it takes, by index, with what
-    /// gives each.
-    fn element(&mut self, at: usize, step: Step<'a, 'i>, clip: bool, stack: &mut Vec<Step<'a, 'i>>) -> Vec<(usize, Giver<'a, 'i>)> {
-        let Step { node: n, place, mut around, copied, depth } = step;
+    /// Links part `at`, a clip path when `clip`, which shows the element of `step` `times` times at
+    /// their level, to what that element uses, and adds the elements inside it to `next`. Gives the
+    /// inherited properties it takes, by index, with what gives each.
+    fn element(&mut self, at: usize, step: Step<'a, 'i>, clip: bool, times: Times, next: &mut Vec<Step<'a, 'i>>) -> Vec<(usize, Giver<'a, 'i>)> {
+        let Step { node: n, place, mut around, copied } = step;
         // Before the values, which are found by matching the style sheets' rules.
         let Some(name) = svg_name(n) else { return vec![] };
         let own = self.own(n);
@@ -485,31 +871,29 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             "a" | "g" | "svg" | "switch" | "symbol" => (n.children().filter(is_part).map(|c| (c, Place::Child)).collect(), copied),
             _ => (vec![], copied),
         };
-        let from = (at, depth + 1);
         if place != Place::Text {
-            self.link_own(from, n, CLIP, copied);
+            self.link_own(at, n, CLIP, copied, times);
         }
         if place != Place::Text && !clip {
-            self.link_own(from, n, MASK, copied);
+            self.link_own(at, n, MASK, copied, times);
             // What inherits a `filter` usvg drops keeps it.
             let kept = |r: &mut Self| inside.iter().any(|(c, _)| svg_name(*c).is_some() && r.own(*c)[FILTER].inherits);
             if copied || !self.unfiltered.contains(&n.id()) || (name == "use" && inside.is_empty()) || kept(self) {
-                self.link_own(from, n, FILTER, copied);
+                self.link_own(at, n, FILTER, copied, times);
             }
         }
-        for (prop, (own, giver)) in own.iter().zip(&mut around).enumerate().filter(|_| !clip) {
-            match own.value {
-                // Whichever elements inside `n` take it.
-                Some(value) if own.inherits => self.link((at, ANYWHERE), prop, value, false, None),
-                Some(_) => *giver = Some((n, copied)),
-                None => {}
+        for (prop, (own, giver)) in own.iter().zip(&mut around).enumerate().filter(|(_, (own, _))| !clip && own.value.is_some()) {
+            if own.inherits {
+                let n = self.outer.entry((n.id(), copied, prop)).or_default().entry(*giver).or_default();
+                *n = n.saturating_add(times.used);
             }
+            *giver = Some((n, copied));
         }
         // The line under, over or through a span has the paints of the element that asks for it, which
         // may be a hidden span around it. Whether a span inside is drawn without that line isn't read.
         let line = |v: &str| v.split(' ').any(|v| matches!(v, "underline" | "overline" | "line-through"));
         let lined = !inside.is_empty() && (own[DECORATION].inherits || own[DECORATION].value.is_some_and(line));
-        stack.extend(inside.into_iter().map(|(node, place)| Step { node, place, around, copied: copy, depth: depth + 1 }));
+        next.extend(inside.into_iter().map(|(node, place)| Step { node, place, around, copied: copy }));
         let uses = if clip {
             0
         } else if is_shape(name) {
@@ -522,10 +906,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         around.into_iter().enumerate().take(uses).collect()
     }
 
-    /// Links `part`, by an element at a level in it (`from`, as for [`Reader::link`]), to what the
-    /// inherited property at index `prop` names around its contents: in the resource itself, or the
-    /// nearest element around it that gives the property.
-    fn link_around(&mut self, from: (usize, usize), part: Part<'a, 'i>, prop: usize) {
+    /// Links part `at`, `times` times, to what the inherited property at index `prop` names around
+    /// its contents: in the resource itself, or the nearest element around it that gives the
+    /// property.
+    fn link_around(&mut self, at: usize, part: Part<'a, 'i>, prop: usize, times: Times) {
         let Part { node, shown } = part;
         let mut next = if shown { node.parent_element() } else { Some(node) };
         // An `inherit` holds a value of its own that usvg doesn't drop with the one it was taken from.
@@ -534,7 +918,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             let own = self.own(e)[prop];
             certain &= !own.inherits;
             if let Some(value) = own.value {
-                self.link(from, prop, value, certain && e == node, certain.then_some(e));
+                self.link(at, prop, value, certain && e == node, certain.then_some(e), times);
             }
             next = e.parent_element().filter(|_| own.value.is_none() || own.inherits);
         }
@@ -555,26 +939,29 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // usvg finds patterns by id, so another with the id of either may make it drop the link
         // the other way instead.
         let twice = |p: &Part| id_of(p.node).is_some_and(|id| self.repeated.contains(id));
-        let back =
-            self.given.contains(&(to.node.id(), from.node.id(), prop)) || self.links.contains_key(&Link { from: l.to, to: l.from, own: Some(prop) });
+        let link_back = Link { from: l.to, to: l.from, own: Some(prop), kind: Kind::of(prop) };
+        let back = self.given.contains(&(to.node.id(), from.node.id(), prop)) || self.links.contains_key(&link_back);
         to.node.id().get() < from.node.id().get() && back && !(prop <= STROKE && (twice(from) || twice(to)))
     }
 
-    /// Is there a circle among the parts the root leads to that doesn't end, or that nests too deep
-    /// before it does?
-    fn has_circle(&self) -> bool {
+    /// How often usvg converts the parts the root leads to: `None` when a circle among them doesn't
+    /// end, or nests too deep before it does.
+    fn reuse(&self) -> Option<Reuse> {
         // The parts each part leads to, and those leading to it.
         let (mut to, mut back) = (vec![vec![]; self.parts.len()], vec![vec![]; self.parts.len()]);
+        // What each part leads to by each link, and how many times.
+        let mut uses = vec![vec![]; self.parts.len()];
         // The level of the deepest element in the first part that leads to the second.
         let mut levels = Levels::new();
-        for (l, level) in self.links.iter().filter(|(l, _)| !self.dropped(l)) {
-            if let (Some(to), Some(back)) = (to.get_mut(l.from), back.get_mut(l.to)) {
+        for (l, times) in self.links.iter().filter(|(l, _)| !self.dropped(l)) {
+            if let (Some(to), Some(back), Some(uses)) = (to.get_mut(l.from), back.get_mut(l.to), uses.get_mut(l.from)) {
                 let deepest = levels.entry((l.from, l.to)).or_insert_with(|| {
                     to.push(l.to);
                     back.push(l.from);
                     0
                 });
-                *deepest = self.height(l.from).min(*level).max(*deepest);
+                *deepest = times.level.max(*deepest);
+                uses.push((*l, *times));
             }
         }
         let is_marker = |at: usize| self.parts.get(at).is_some_and(|p| svg_name(p.node) == Some("marker"));
@@ -583,22 +970,23 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // lead to each other don't nest in each other, nor does the art beside the element that leads
         // to a part. What is around the first circle is left to `depth`.
         let mut around: Vec<Option<usize>> = vec![None; self.parts.len()];
-        for circle in circles(&to, &back) {
+        let groups = circles(&to, &back);
+        for circle in &groups {
             // How deep what is around each part nests: `None` before the first circle.
             let nested = if let [only] = circle[..] {
                 // A marker isn't drawn in itself.
                 if !is_marker(only) && to.get(only).is_some_and(|to| to.contains(&only)) {
-                    return true;
+                    return None;
                 }
                 vec![(only, around.get(only).copied().flatten().filter(|before| *before > 0))]
             } else if circle.iter().all(|at| is_marker(*at)) {
-                self.marker_depths(&circle, &to, &levels, &around).into_iter().map(|(at, before)| (at, Some(before))).collect()
+                self.marker_depths(circle, &to, &levels, &around).into_iter().map(|(at, before)| (at, Some(before))).collect()
             } else {
-                return true;
+                return None;
             };
             for (at, before) in nested {
                 if before.is_some_and(|before| before + self.height(at) > MAX_ELEMENT_DEPTH) {
-                    return true;
+                    return None;
                 }
                 for next in to.get(at).into_iter().flatten() {
                     let nested = before.map_or(0, |before| before + level(&levels, at, *next));
@@ -608,7 +996,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 }
             }
         }
-        false
+        Some(self.count(&groups, &uses))
     }
 
     /// How deep the elements in the part at index `at` are, with the part itself.
@@ -661,6 +1049,290 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         depths.into_iter().collect()
     }
+
+    /// The conversions of the parts in `groups`, each group after all that lead to it. `uses` holds
+    /// what each part leads to, and how many times.
+    fn count(&self, groups: &[Vec<usize>], uses: &[Vec<(Link, Times)>]) -> Reuse {
+        let mut reuse = Reuse::default();
+        let mut images: HashMap<XNode, Usage> = HashMap::new();
+        // The uses of each part by name, and those of its content ([`Kind::Content`]).
+        let mut found = vec![(Uses::default(), Uses::default()); self.parts.len()];
+        if let Some((named, _)) = found.first_mut() {
+            *named = Uses::ONCE;
+        }
+        // The links followed in the circles of markers: usvg converts a marker for about each of them,
+        // so an SVG with more is past the limit on conversions.
+        let mut left = MAX_NODES;
+        for group in groups {
+            let times = |at: &usize| (*at, found.get(*at).map_or(Uses::default(), |(named, content)| self.kept(*at, *named).add(*content)));
+            let mut all: HashMap<usize, Uses> = group.iter().map(times).collect();
+            if all.len() > 1 {
+                all = nested_uses(&all, uses, &mut left);
+            }
+            for (at, part) in &all {
+                for (link, n) in uses.get(*at).into_iter().flatten().filter(|(l, _)| !all.contains_key(&l.to)) {
+                    if let Some((named, content)) = found.get_mut(link.to) {
+                        let sum = if link.kind == Kind::Content { content } else { named };
+                        *sum = sum.add(part.through(link, *n));
+                    }
+                }
+            }
+            // The root's own elements are counted as elements.
+            for (at, part) in all.into_iter().filter(|(at, _)| *at != 0) {
+                let size = self.sizes.get(at).copied().unwrap_or_default();
+                reuse.converted = reuse.converted.saturating_add(part.made.saturating_sub(1).saturating_mul(size.made));
+                reuse.walked = reuse.walked.saturating_add(part.read.max(part.inside).saturating_mul(size.read));
+                reuse.listed = reuse.listed.saturating_add(part.listed.saturating_mul(size.read));
+                for (image, times) in self.images.get(at).into_iter().flatten() {
+                    let usage = images.entry(*image).or_insert(Usage::ONCE);
+                    usage.copies = usage.copies.saturating_add(part.made.saturating_sub(part.asked).saturating_mul(*times));
+                    usage.reads = usage.reads.saturating_add(part.read.saturating_sub(part.asked).saturating_mul(*times));
+                }
+            }
+        }
+        for (image, more) in images.into_iter().filter(|(_, usage)| *usage != Usage::ONCE) {
+            // usvg asks for an image by its `href`, or by its `xlink:href` when it has no other.
+            if let Some(href) = link_of(image) {
+                let usage = reuse.images.entry(href.to_owned()).or_insert(Usage::ONCE);
+                usage.copies = usage.copies.saturating_add(more.copies - 1);
+                usage.reads = usage.reads.saturating_add(more.reads - 1);
+            }
+        }
+        reuse
+    }
+
+    /// What `uses` of the part at index `at` by name come to, when usvg keeps what it made of it. It
+    /// keeps any pattern, and copies it at each use when [`Reader::keeps`] doesn't hold.
+    fn kept(&self, at: usize, uses: Uses) -> Uses {
+        let pattern = self.parts.get(at).is_some_and(|p| !p.shown && svg_name(p.node) == Some("pattern"));
+        let once = |keeps: bool, n: u64| if keeps { n.min(1) } else { n };
+        let keeps = self.keeps(at);
+        let filled = self.filled.get(at).copied().unwrap_or(false);
+        let simple = self.simple.get(at).copied().unwrap_or(false);
+        Uses {
+            made: once(keeps, uses.made),
+            asked: once(keeps || pattern, uses.asked),
+            inside: once(filled && (keeps || pattern), uses.inside),
+            listed: if simple && keeps { uses.read.saturating_sub(1) } else { 0 },
+            ..uses
+        }
+    }
+
+    /// Is `part` a pattern whose elements have no paint server, clip path (as a nested `<svg>` has),
+    /// mask, filter or image, nor show others? usvg looks each of those up among all it found so far,
+    /// so reading them again takes longer than reading a shape.
+    fn is_simple(&mut self, part: Part<'a, 'i>) -> bool {
+        if part.shown || svg_name(part.node) != Some("pattern") {
+            return false;
+        }
+        let Some(holder) = self.holder(part.node) else { return false };
+        if let Some(found) = self.simple_in.get(&holder.id()) {
+            return *found;
+        }
+        let painted = |own: &[Own]| {
+            own.iter().take(PAINTS).filter_map(|o| o.value).any(|v| {
+                matches!(
+                    svgtypes::Paint::from_str(v),
+                    Ok(svgtypes::Paint::FuncIRI(..) | svgtypes::Paint::ContextFill | svgtypes::Paint::ContextStroke)
+                )
+            })
+        };
+        let given = |o: &Own| o.inherits || o.value.is_some_and(|v| v != "none");
+        let found = !holder.ancestors().filter(|n| n.is_element()).any(|n| painted(&self.own(n)))
+            && !elements(holder).into_iter().skip(1).any(|n| {
+                let own = self.own(n);
+                matches!(svg_name(n), Some("use" | "image" | "svg")) || painted(&own) || own[CLIP..=FILTER].iter().any(given)
+            });
+        self.simple_in.insert(holder.id(), found);
+        found
+    }
+
+    /// Is `part` a pattern, mask or clip path that never comes out empty where usvg converts its
+    /// content: does it hold a plain shape, alone or in plain groups? A property that may drop the
+    /// shape, or one of the groups, makes it not plain, whatever its value.
+    fn is_filled(&mut self, part: Part<'a, 'i>) -> bool {
+        // The view box of a pattern may scale its content past any number.
+        let (holder, link) = match svg_name(part.node).filter(|_| self.plain && !part.shown) {
+            Some("pattern") if self.linked_attribute(part.node, "viewBox").is_none() => (self.holder(part.node), None),
+            Some("mask") => (Some(part.node), Some(MASK)),
+            Some("clipPath") => (Some(part.node), Some(CLIP)),
+            _ => return false,
+        };
+        // An empty mask of a mask drops it, as does the clip path of a clip path.
+        if link.map(|prop| self.own(part.node)[prop]).is_some_and(|o| o.value.is_some() || o.inherits) {
+            return false;
+        }
+        holder.is_some_and(|n| self.holds_plain_shape(n, link == Some(CLIP)))
+    }
+
+    /// Does resource `holder`, a clip path when `clip`, hold a plain shape ([`Reader::is_filled`])?
+    /// Reads the content that many patterns take from one once.
+    fn holds_plain_shape(&mut self, holder: XNode<'a, 'i>, clip: bool) -> bool {
+        if let Some(found) = self.plain_in.get(&holder.id()) {
+            return *found;
+        }
+        let mut found = false;
+        let mut stack: Vec<_> = holder.children().collect();
+        while let Some(n) = stack.pop() {
+            let group = svg_name(n) == Some("g") && !clip;
+            // The style sheets' rules are matched only for what may be plain.
+            if !(group || is_plain_shape(n)) || self.own(n)[CLIP..=DISPLAY].iter().any(|o| o.value.is_some() || o.inherits) {
+                continue;
+            }
+            let dropped = |a: roxmltree::Attribute| match a.name() {
+                "transform" | "requiredFeatures" | "requiredExtensions" | "systemLanguage" => true,
+                "style" => a.value().contains("transform"),
+                _ => false,
+            };
+            if n.attributes().any(dropped) {
+                continue;
+            }
+            if !group {
+                found = true;
+                break;
+            }
+            stack.extend(n.children());
+        }
+        self.plain_in.insert(holder.id(), found);
+        found
+    }
+
+    /// Does usvg keep what it made of the part at index `at`, and use it again without a copy: a
+    /// pattern, mask, clip path or filter whose units are all `userSpaceOnUse`?
+    fn keeps(&self, at: usize) -> bool {
+        let Some(Part { node, shown: false }) = self.parts.get(at).copied() else { return false };
+        // Each attribute, and whether it stands for `userSpaceOnUse` when it isn't given.
+        let units: &[(&str, bool)] = match svg_name(node) {
+            Some("clipPath") => &[("clipPathUnits", true)],
+            Some("mask") => &[("maskUnits", false), ("maskContentUnits", true)],
+            Some("pattern") => &[("patternUnits", false), ("patternContentUnits", true)],
+            Some("filter") => &[("filterUnits", false), ("primitiveUnits", true)],
+            _ => return false,
+        };
+        units.iter().all(|(name, default)| match self.linked_attribute(node, name) {
+            Some("userSpaceOnUse") => true,
+            Some("objectBoundingBox") => false,
+            _ => *default,
+        })
+    }
+
+    /// Attribute `name` of resource `n`, or for a pattern or filter without it, of the first one
+    /// that has it along its `href`s.
+    fn linked_attribute(&self, n: XNode<'a, 'i>, name: &str) -> Option<&'a str> {
+        let linked = matches!(svg_name(n), Some("pattern" | "filter"));
+        let mut seen = HashSet::new();
+        let mut next = Some(n);
+        while let Some(e) = next.filter(|e| svg_name(*e) == svg_name(n) && seen.insert(e.id())) {
+            if let Some(value) = attribute(e, name) {
+                return Some(value);
+            }
+            next = shown_id(e).filter(|_| linked).and_then(|id| self.ids.get(id)).copied();
+        }
+        None
+    }
+}
+
+/// How many elements a part holds.
+#[derive(Clone, Copy, Default)]
+struct Size {
+    /// As usvg makes them: an element with long values counts as more.
+    made: u64,
+    /// As it reads them.
+    read: u64,
+}
+
+impl Size {
+    /// With `n` times `other`.
+    fn add(self, other: Size, n: u64) -> Size {
+        Size { made: self.made.saturating_add(other.made.saturating_mul(n)), read: self.read.saturating_add(other.read.saturating_mul(n)) }
+    }
+}
+
+/// How many times usvg uses a part.
+#[derive(Clone, Copy, Default)]
+struct Uses {
+    /// How many times it makes what it makes of the part, copies among them.
+    made: u64,
+    /// How many of those at least it converts, asking for the images in the part.
+    asked: u64,
+    /// How many times it reads it.
+    read: u64,
+    /// How many times it may convert the part, with what the part uses: at each use, also when it
+    /// keeps the part, as it doesn't keep one that comes out empty.
+    inside: u64,
+    /// How many of `read` only go over a simple pattern usvg keeps again ([`Reuse::listed`]).
+    listed: u64,
+}
+
+impl Uses {
+    /// Those of the document's root.
+    const ONCE: Uses = Uses { made: 1, asked: 1, read: 1, inside: 1, listed: 0 };
+    const ENDLESS: Uses = Uses { made: u64::MAX, asked: u64::MAX, read: u64::MAX, inside: u64::MAX, listed: 0 };
+
+    fn add(self, other: Uses) -> Uses {
+        Uses {
+            made: self.made.saturating_add(other.made),
+            asked: self.asked.saturating_add(other.asked),
+            read: self.read.saturating_add(other.read),
+            inside: self.inside.saturating_add(other.inside),
+            listed: self.listed.saturating_add(other.listed),
+        }
+    }
+
+    /// What `times` of `link` from the part come to for the part it leads to. Content is made with the
+    /// part that takes it, and a paint is copied with a pattern that is.
+    fn through(self, link: &Link, times: Times) -> Uses {
+        let made = match link.kind {
+            Kind::Content => self.made,
+            Kind::Paint => self.made.max(self.inside),
+            Kind::Other => self.inside,
+        };
+        Uses {
+            made: made.saturating_mul(times.used),
+            asked: self.asked.saturating_mul(times.used),
+            read: self.read.saturating_mul(times.used),
+            inside: self.inside.saturating_mul(times.used.saturating_add(times.looked_up)),
+            // A pattern reads the content it takes from another as often as itself.
+            listed: if link.kind == Kind::Content { self.listed.saturating_mul(times.used) } else { 0 },
+        }
+    }
+}
+
+/// The uses of each marker of a circle, `from` holding those from outside it and `uses` what each part
+/// leads to: usvg follows every way through the circle, and draws no marker inside itself. Takes the
+/// links it follows from `left`; when there are no more, each marker counts as used without end.
+fn nested_uses(from: &HashMap<usize, Uses>, uses: &[Vec<(Link, Times)>], left: &mut usize) -> HashMap<usize, Uses> {
+    let within = |at: &usize| {
+        let links = uses.get(*at).into_iter().flatten().filter(|(l, _)| l.to != *at && from.contains_key(&l.to));
+        (*at, links.copied().collect::<Vec<_>>())
+    };
+    let links: HashMap<usize, Vec<(Link, Times)>> = from.keys().map(within).collect();
+    let mut all: HashMap<usize, Uses> = from.keys().map(|at| (*at, Uses::default())).collect();
+    // Markers to follow, each with its uses there and how many are around it.
+    let mut stack: Vec<(usize, Uses, usize)> = from.iter().map(|(at, part)| (*at, *part, 0)).collect();
+    // The markers around the one being followed, and the same ones to look one up.
+    let (mut way, mut drawn) = (vec![], HashSet::new());
+    while let Some((at, part, around)) = stack.pop() {
+        for left_behind in way.drain(around..) {
+            drawn.remove(&left_behind);
+        }
+        if part.inside == 0 {
+            continue;
+        }
+        if let Some(sum) = all.get_mut(&at) {
+            *sum = sum.add(part);
+        }
+        way.push(at);
+        drawn.insert(at);
+        let next = links.get(&at).map_or(&[][..], Vec::as_slice);
+        let Some(fewer) = left.checked_sub(next.len()) else {
+            *left = 0;
+            return from.keys().map(|at| (*at, Uses::ENDLESS)).collect();
+        };
+        *left = fewer;
+        stack.extend(next.iter().filter(|(l, _)| !drawn.contains(&l.to)).map(|(l, n)| (l.to, part.through(l, *n), way.len())));
+    }
+    all
 }
 
 /// The level of the deepest element in the first part that leads to the second, from 1 for the part
@@ -712,7 +1384,12 @@ mod tests {
     }
 
     fn is_endless(body: &str) -> bool {
-        endless(&roxmltree::Document::parse(&svg(body)).unwrap())
+        measured(body).is_none()
+    }
+
+    /// What [`measure`] counts in `body`.
+    fn measured(body: &str) -> Option<Reuse> {
+        measure(&roxmltree::Document::parse(&svg(body)).unwrap())
     }
 
     /// `body` isn't endless, and usvg reads it to the end.
@@ -1043,5 +1720,311 @@ mod tests {
         };
         assert_read(&circle("<rect width='2' height='2' fill='red'/>"));
         assert!(is_endless(&circle("<rect width='2' height='2' fill='red'/><rect width='2' height='2'/>")));
+    }
+
+    /// The elements counted as made again and as read in the resources of `body`.
+    fn counted(body: &str) -> (u64, u64) {
+        measured(body).map(|r| (r.converted, r.walked)).unwrap()
+    }
+
+    /// `n` resources `name` with the attributes `units`, each with two rectangles that use the next
+    /// one by `prop`, and a rectangle that uses the first. The last one's rectangles use none.
+    fn layers(n: usize, name: &str, units: &str, prop: &str) -> String {
+        let rect = |next: usize| if next < n { format!("<rect width='2' height='2' {prop}='url(#r{next})'/>") } else { "<rect/>".into() };
+        let resources: String =
+            (0..n).map(|i| format!("<{name} id='r{i}' width='4' height='4' {units}>{}</{name}>", rect(i + 1).repeat(2))).collect();
+        format!("{resources}{}", rect(0))
+    }
+
+    #[test]
+    fn a_resource_usvg_does_not_keep_counts_at_each_use() {
+        // Each layer has twice the uses of the one before, of a resource and its two rectangles.
+        let all = |n: u32| 3 * ((1 << n) - 1);
+        let own = "objectBoundingBox";
+        for (name, units, prop) in [
+            ("mask", String::new(), "mask"),
+            ("mask", format!("maskUnits='userSpaceOnUse' maskContentUnits='{own}'"), "mask"),
+            ("clipPath", format!("clipPathUnits='{own}'"), "clip-path"),
+            ("pattern", String::new(), "fill"),
+            ("pattern", format!("patternUnits='userSpaceOnUse' patternContentUnits='{own}'"), "stroke"),
+            ("marker", String::new(), "marker-start"),
+        ] {
+            // All but the first conversion of each layer.
+            assert_eq!(counted(&layers(6, name, &units, prop)), (all(6) - 6 * 3, all(6)), "{name} {units}");
+        }
+    }
+
+    #[test]
+    fn a_resource_usvg_keeps_is_made_once_and_read_at_each_use() {
+        for (name, units, prop) in [
+            ("mask", "maskUnits='userSpaceOnUse'", "mask"),
+            ("clipPath", "", "clip-path"),
+            ("clipPath", "clipPathUnits='none'", "clip-path"),
+            ("pattern", "patternUnits='userSpaceOnUse'", "fill"),
+        ] {
+            assert_eq!(counted(&layers(6, name, units, prop)), (0, 3 * 63), "{name} {units}");
+        }
+        // Many uses of one resource add up; they don't multiply.
+        let masked = "<rect width='2' height='2' mask='url(#r0)'/>".repeat(999);
+        assert_eq!(counted(&format!("{}{masked}", layers(1, "mask", "", "mask"))), (3 * 999, 3000));
+        assert_eq!(counted(&format!("{}{masked}", layers(1, "mask", "maskUnits='userSpaceOnUse'", "mask"))), (0, 3000));
+    }
+
+    /// The import reads a pattern usvg keeps once, so its other reads count for less, up to a limit.
+    #[test]
+    fn more_shapes_may_share_a_kept_pattern_than_other_resources() {
+        let cost = |body: &str| measured(body).unwrap().cost(0, Usage::ONCE);
+        let own = "patternUnits='userSpaceOnUse' maskUnits='userSpaceOnUse'";
+        let shared = |name: &str, units: &str, prop: &str, inside: &str, shapes: &str| {
+            format!("<{name} id='r' width='4' height='4' {units}>{inside}</{name}><defs><rect id='u' {prop}='url(#r)'/></defs>{shapes}")
+        };
+        let dot = "<circle r='1'/>";
+        // The pattern and its dot are read once, and sixteen more times as four.
+        let (nine, seventeen) = ("<use href='#u'/>".repeat(9), "<use href='#u'/>".repeat(17));
+        assert_eq!(cost(&shared("pattern", own, "fill", dot, &seventeen)).walked, 2 + 16 * 2 / LISTED_READS);
+        assert_eq!(cost(&shared("mask", own, "mask", dot, &nine)).walked, 9 * 2);
+        // The import reads each copy of a pattern usvg copies, and usvg converts one that comes out
+        // empty again.
+        assert_eq!(cost(&shared("pattern", "", "fill", dot, &nine)).walked, 9 * 2);
+        assert_eq!(cost(&shared("pattern", own, "fill", "<circle/>", &nine)).walked, 9 * 2);
+        // So do those with a resource, which usvg looks up again at each read.
+        for painted in ["fill='url(#g)'", "style='stroke:url(#g)'", "clip-path='url(#g)'", "filter='blur(1)'"] {
+            let inside = format!("{dot}<circle r='1' {painted}/>");
+            assert_eq!(cost(&shared("pattern", own, "fill", &inside, &nine)).walked, 9 * 3, "{painted}");
+        }
+        let nested = format!("{dot}<svg width='1' height='1'/>");
+        assert_eq!(cost(&shared("pattern", own, "fill", &nested, &nine)).walked, 9 * 3);
+        assert_eq!(cost(&format!("<g stroke='url(#g)'>{}</g>", shared("pattern", own, "fill", dot, &nine))).walked, 9 * 2);
+        // The units of the pattern that takes the content of another tell whether usvg keeps it.
+        let linked = |units: &str, content: &str, shapes: &str| {
+            cost(&format!("<pattern id='b' {content}>{dot}</pattern>{}", shared("pattern", &format!("{units} href='#b'"), "fill", "", shapes))).walked
+        };
+        assert_eq!(linked(own, "", &seventeen), 3 + 16 * 3 / LISTED_READS);
+        assert_eq!(linked("patternUnits='objectBoundingBox'", own, &nine), 9 * 3);
+
+        // 524,288 shapes.
+        let double = |i: usize| format!("<g id='u{}'><use href='#u{i}'/><use href='#u{i}'/></g>", i + 1);
+        let shapes = format!("<defs><g id='u0'><use href='#u'/></g>{}</defs><use href='#u19'/>", (0..19).map(double).collect::<String>());
+        let opens = |name: &str, prop: &str, dots: usize| cost(&shared(name, own, prop, &dot.repeat(dots), &shapes)).conversions_within(None).is_ok();
+        assert!(opens("pattern", "fill", 100));
+        assert!(!opens("pattern", "fill", 400));
+        assert!(!opens("mask", "mask", 100));
+    }
+
+    /// usvg doesn't keep a mask that comes out empty, but keeps the masks it converted in it, again
+    /// at each use.
+    #[test]
+    fn what_a_kept_resource_uses_counts_at_each_use() {
+        let masks = "<mask id='n'><rect width='2' height='2'/></mask>\
+                     <mask id='m' maskUnits='userSpaceOnUse'><rect width='2' height='2' mask='url(#n)'/></mask>";
+        let masked = "<rect width='2' height='2' mask='url(#m)'/>".repeat(3);
+        assert_eq!(counted(&format!("{masks}{masked}")), (2 * 2, 3 * 2 + 3 * 2));
+        // Unless a plain shape keeps it from coming out empty: its other shape's mask is made once.
+        let own = "patternUnits='userSpaceOnUse' maskUnits='userSpaceOnUse'";
+        let held = |resource: &str, prop: &str, beside: &str| {
+            let inside = format!("{beside}<rect width='2' height='2' mask='url(#n)'/>");
+            let users = format!("<rect width='2' height='2' {prop}='url(#m)'/>").repeat(3);
+            let resource = format!("<{resource} id='m' width='4' height='4' {own}>{inside}</{resource}>");
+            counted(&format!("<mask id='n'><rect width='2' height='2'/></mask>{resource}{users}")).0
+        };
+        for (resource, prop) in [("mask", "mask"), ("pattern", "fill")] {
+            for plain in ["<rect width='2' height='2'/>", "<g><circle r='2'/></g>", "<path d='M0 0h1'/>"] {
+                assert_eq!(held(resource, prop, plain), 0, "{resource} {plain}");
+            }
+            // Each of these may be dropped.
+            for dropped in [
+                "",
+                "<rect width='2'/>",
+                "<rect width='2' height='0'/>",
+                "<rect width='2 ' height='2'/>",
+                "<rect width='2' height='2' rx='0em' font-size='1e39'/>",
+                "<rect width='2' height='2' display='none'/>",
+                "<rect width='2' height='2' style='transform:scale(0)'/>",
+                "<g transform='scale(0)'><rect width='2' height='2'/></g>",
+                "<g systemLanguage='xx'><rect width='2' height='2'/></g>",
+                "<path d='M0 0'/>",
+                "<style>rect{transform:scale(0)}</style><rect width='2' height='2'/>",
+            ] {
+                assert_eq!(held(resource, prop, dropped), 2 * 2, "{resource} {dropped}");
+            }
+        }
+    }
+
+    /// Each shape that takes a paint copies it, also from an element that gives `inherit` as well,
+    /// and a `<use>` around it doesn't.
+    #[test]
+    fn a_paint_counts_for_each_shape_that_takes_it() {
+        let tile = |id: &str| format!("<pattern id='{id}' width='4' height='4'><rect width='2' height='2'/></pattern>");
+        let rects = "<rect width='2' height='2'/>".repeat(3);
+        let taken = |group: &str| counted(&format!("{}{}<g fill='url(#q)'><g {group}>{rects}</g></g>", tile("p"), tile("q")));
+        assert_eq!(taken("fill='url(#p)'"), (2 * 2, 3 * 2));
+        // Either value may be the one.
+        assert_eq!(taken("fill='inherit' style='fill:url(#p)'"), (2 * 2 * 2, 2 * 3 * 2));
+        let marked = "<marker id='m'><rect width='2' height='2'/></marker>\
+                      <path marker-mid='inherit' style='marker-mid:url(#m)' d='M0 0L1 0L1 1L2 1L2 2'/>";
+        assert_eq!(counted(marked), (2 * 2, 3 * 2));
+
+        let shown = "<use href='#r'/>".repeat(3);
+        let used = |shape: &str| counted(&format!("<defs>{shape}</defs>{}<g fill='url(#p)'>{shown}</g>", tile("p")));
+        assert_eq!(used("<rect id='r' width='2' height='2'/>"), (2 * 2, 3 * 2));
+        // One conversion is all a paint no shape takes needs.
+        assert_eq!(used("<rect id='r' width='2' height='2' fill='red'/>"), (0, 2));
+        // One that comes out empty is converted for each `<use>`.
+        let empty = "<pattern id='e' width='4' height='4'><rect/></pattern><defs><rect id='r' fill='red'/></defs>";
+        assert_eq!(counted(&format!("{empty}<g fill='url(#e)'>{shown}</g>")), (0, 3 * 2));
+
+        // A shape shown by many uses takes the paint around each once, not that of all the others.
+        let around = "<g fill='url(#q)'><use href='#s'/></g>".repeat(3);
+        let either = format!("<defs><rect id='s' width='2' height='2' fill='inherit' style='fill:red'/></defs>{}{around}", tile("q"));
+        assert_eq!(counted(&either), (2 * 2, 3 * 2));
+    }
+
+    /// The counts grow with the layers without reading a layer more than once.
+    #[test]
+    fn counts_past_any_number_stop_at_the_largest() {
+        assert_eq!(counted(&layers(80, "mask", "", "mask")), (u64::MAX, u64::MAX));
+        assert_eq!(counted(&layers(80, "clipPath", "", "clip-path")), (0, u64::MAX));
+    }
+
+    #[test]
+    fn what_a_filter_image_shows_counts_at_each_use() {
+        // Two filters: each has two images of a rectangle, those of the first with the second filter.
+        let filters = |units: &str| {
+            format!(
+                "<defs><rect id='a' width='2' height='2' filter='url(#g)'/><rect id='b' width='2' height='2'/></defs>\
+                 <filter id='f' {units}><feImage href='#a'/><feImage href='#a'/></filter>\
+                 <filter id='g' {units}><feImage href='#b'/><feImage href='#b'/></filter>\
+                 <rect width='2' height='2' filter='url(#f)'/>"
+            )
+        };
+        // Made: f once, a twice, g twice as one element, b four times. Read: f and g with their images.
+        assert_eq!(counted(&filters("")), (1 + 1 + 3, 3 + 2 + 2 * 3 + 4));
+        // g is made once, and what it shows may be made at each of its uses.
+        assert_eq!(counted(&filters("filterUnits='userSpaceOnUse'")), (1 + 3, 15));
+        // Sixteen elements in a filter count as one more made, and long values as more.
+        let filtered = |inside: &str| counted(&format!("<filter id='f'>{inside}</filter>{}", "<rect filter='url(#f)'/>".repeat(2)));
+        assert_eq!(filtered(&"<feFlood/>".repeat(15)), (1, 2 * 16));
+        assert_eq!(filtered(&"<feFlood/>".repeat(16)), (2, 2 * 17));
+        assert_eq!(filtered(&format!("<feColorMatrix values='{}'/>", "1 ".repeat(1536))), (1 + 2, 2 * 3));
+    }
+
+    #[test]
+    fn content_taken_by_a_link_counts_for_each_resource_that_takes_it() {
+        // a and b (1 each) each make the content of c (2); c is read again for its own use.
+        let body = "<pattern id='a' href='#c'/><pattern id='b' href='#c'/>\
+                    <pattern id='c' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='2'/></pattern>\
+                    <rect width='2' height='2' fill='url(#a)' stroke='url(#b)'/><rect width='2' height='2' fill='url(#c)' stroke='url(#c)'/>";
+        assert_eq!(counted(body), (2 * 2, 1 + 1 + 4 * 2));
+        // The linked pattern's units hold for one that gives none.
+        let body = "<pattern id='a' href='#c'/><pattern id='c' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='2'/></pattern>\
+                    <rect width='2' height='2' fill='url(#a)' stroke='url(#a)'/>";
+        assert_eq!(counted(body), (0, 2 + 2 * 2));
+    }
+
+    #[test]
+    fn a_marker_counts_at_each_place_it_is_drawn() {
+        let marked = |by: &str, shape: &str| format!("<marker id='m'><rect width='2' height='2'/></marker><{shape} style='{by}:url(#m)'/>");
+        let path = "path d='M0 0L1 0L1 1L2 1L2 2'";
+        assert_eq!(counted(&marked("marker-start", path)), (0, 2));
+        assert_eq!(counted(&marked("marker-mid", path)), (2 * 2, 3 * 2));
+        assert_eq!(counted(&marked("marker", path)), (4 * 2, 5 * 2));
+        // The last vertex of a polyline counts too: that of a polygon has a marker.
+        assert_eq!(counted(&marked("marker-mid", "polygon points='0,0 1,0 1,1 2,1'")), (2 * 2, 3 * 2));
+        assert_eq!(counted(&marked("marker-mid", "path d=''")), (0, 0));
+        assert_eq!(counted(&marked("marker-mid", "line x2='1'")), (0, 0));
+        assert_eq!(counted(&marked("marker-mid", "rect width='1' height='1'")), (2 * 2, 3 * 2));
+    }
+
+    /// Markers of a circle nest in one another, each once.
+    #[test]
+    fn markers_in_a_circle_count_each_nesting() {
+        let marker = |id: &str, next: &str| format!("<marker id='{id}'><path d='M0 0L1 0' style='marker-start:url(#{next})'/></marker>");
+        assert_eq!(counted(&format!("{}{}<path d='M0 0L1 0' style='marker-start:url(#a)'/>", marker("a", "b"), marker("b", "a"))), (0, 4));
+        // A marker with sixteen paths, each with a marker of its own that has the first again: each is
+        // drawn once, as none is drawn inside itself.
+        let path = |next: usize| format!("<path d='M0 0L1 0' style='marker-start:url(#m{next})'/>");
+        let hub: String = (1..=16).map(path).collect();
+        let leaves: String = (1..=16).map(|i| format!("<marker id='m{i}'>{}</marker>", path(0))).collect();
+        assert_eq!(counted(&format!("<marker id='m0'>{hub}</marker>{leaves}{}", path(0))), (0, 17 + 16 * 2));
+        // Twelve markers with each other: more ways than are followed.
+        let all: String = (0..12).map(|i| format!("<marker id='m{i}'>{}</marker>", (0..12).map(path).collect::<String>())).collect();
+        assert_eq!(counted(&format!("{all}{}", path(0))), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn copies_and_long_values_count() {
+        // Made twice: (made again, read).
+        let twice = |elements: u64| (elements, 2 * elements);
+        let masks = |inside: &str| format!("<mask id='m'>{inside}</mask>{}", "<rect width='2' height='2' mask='url(#m)'/>".repeat(2));
+        // The mask, and two `<use>`s of the group with its two rectangles.
+        let copies = masks("<use href='#g'/><use href='#g'/>");
+        assert_eq!(counted(&format!("<defs><g id='g'><rect/><rect/></g></defs>{copies}")), twice(1 + 2 * 4));
+        // A `d` whose 3,072 bytes may take 24 KiB counts for three elements.
+        let long = format!("<path d='M0 0  {}'/>", "h1 ".repeat(1022));
+        assert_eq!(counted(&masks(&long)), twice(1 + 3));
+        // So does an id of 3,072 bytes, and 48 functions in a filter.
+        assert_eq!(counted(&masks(&format!("<rect id='{}'/>", "a".repeat(3072)))), twice(1 + 3));
+        let functions = "blur(1) ".repeat(48);
+        assert_eq!(counted(&masks(&format!("<rect filter='{functions}'/>"))), twice(1 + 3));
+        assert_eq!(counted(&masks(&format!("<g filter='{functions}'><rect filter='inherit'/></g>"))), twice(1 + 3 + 3));
+        // Reading a pattern again reads no values.
+        let tiles = |units: &str| {
+            let filled = "<rect width='2' height='2' fill='url(#p)'/>".repeat(2);
+            counted(&format!("<pattern id='p' width='4' height='4' {units}>{long}</pattern>{filled}"))
+        };
+        assert_eq!((tiles(""), tiles("patternUnits='userSpaceOnUse'")), ((1 + 3, 2 * 2), (0, 2 * 2)));
+        // But converting one again that comes out empty does.
+        let moves = format!("<path d='{}'/>", "M0 0".repeat(768));
+        let empty = format!("<pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'>{moves}</pattern>");
+        assert_eq!(counted(&format!("{empty}{}", "<rect width='2' height='2' fill='url(#p)'/>".repeat(2))), (0, 2 * (1 + 3)));
+        // Dashes count for each shape inside what gives them, for the shapes they may reach by a
+        // `<use>` or a style sheet, and for no other.
+        let (rect, dashes) = (masks("<rect/>"), "1 ".repeat(1024));
+        let given = |around: &str, beside: &str| counted(&format!("<g stroke-dasharray='{dashes}'>{around}</g>{beside}"));
+        assert_eq!(given(&rect, ""), twice(1 + 2));
+        assert_eq!(given("", &rect), twice(1 + 1));
+        assert_eq!(given("<use href='#g'/>", &rect), twice(1 + 2));
+        // The longest of those around a shape counts, whichever gives it.
+        let longer = |inside: &str| format!("<g stroke-dasharray='{}'>{inside}</g>", "1 ".repeat(1536));
+        assert_eq!(given(&longer(&rect), ""), twice(1 + 3));
+        assert_eq!(counted(&longer(&format!("<g stroke-dasharray='{dashes}'>{rect}</g>"))), twice(1 + 3));
+        assert_eq!(counted(&format!("<style>.a{{stroke-dasharray:{dashes}1}}</style>{rect}")), twice(1 + 3));
+        // Fonts count for text, and a value usvg copies into nothing doesn't.
+        let long = "a".repeat(ELEMENT_BYTES as usize);
+        assert_eq!(counted(&format!("<g style='font-family:{long};background:{long}'>{rect}</g>")), twice(1 + 1));
+    }
+
+    /// usvg asks for an image once when it keeps what it made of the resource holding it, and
+    /// copies it with a pattern it copies.
+    #[test]
+    fn images_are_read_and_copied_with_what_holds_them() {
+        let used = |name: &str, units: &str, prop: &str| {
+            let image = "<image href='a.svg' width='2' height='2'/>";
+            let resource = format!("<{name} id='r' width='4' height='4' {units}>{image}</{name}>");
+            let uses = format!("<rect width='2' height='2' {prop}='url(#r)'/>").repeat(5);
+            let mut images = measured(&format!("{resource}{uses}{image}{image}")).unwrap().into_images(Usage::ONCE);
+            // The first time usvg asks for it stands for all it does with it in the resource.
+            let first = images.ask("a.svg");
+            assert_eq!((images.ask("a.svg"), images.ask("b.svg")), (Usage::ONCE, Usage::ONCE), "{name} {units}");
+            first
+        };
+        assert_eq!(used("mask", "maskUnits='userSpaceOnUse'", "mask"), Usage { copies: 1, reads: 5 });
+        assert_eq!(used("mask", "", "mask"), Usage::ONCE);
+        assert_eq!(used("pattern", "patternUnits='userSpaceOnUse'", "fill"), Usage { copies: 1, reads: 5 });
+        assert_eq!(used("pattern", "", "fill"), Usage { copies: 5, reads: 5 });
+
+        // An image with both links is one image, which usvg asks for by its `href`.
+        let both = "<mask id='r' maskUnits='userSpaceOnUse'><image xlink:href='b.svg' href='a.svg' width='2' height='2'/></mask>";
+        let uses = "<rect width='2' height='2' mask='url(#r)'/>".repeat(5);
+        let mut images = measured(&format!("{both}{uses}")).unwrap().into_images(Usage::ONCE);
+        assert_eq!((images.ask("a.svg"), images.ask("b.svg")), (Usage { copies: 1, reads: 5 }, Usage::ONCE));
+
+        // What an SVG image costs when it is itself copied and read again.
+        let reuse = Reuse { converted: 10, walked: 20, listed: 0, images: [("a.svg".into(), Usage { copies: 2, reads: 3 })].into() };
+        let shown = Usage { copies: 4, reads: 5 };
+        let cost = reuse.cost(100, shown);
+        assert_eq!((cost.elements, cost.converted, cost.walked), (0, 4 * 10 + 3 * 100, 5 * 20 + 4 * 100));
+        let mut images = reuse.into_images(shown);
+        assert_eq!((images.ask("a.svg"), images.ask("b.svg")), (Usage { copies: 8, reads: 15 }, shown));
     }
 }

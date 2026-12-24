@@ -233,12 +233,12 @@ pub(crate) fn import_finding(
     };
     let read = prepared.as_ref().unwrap_or(&xml);
     let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
-    // Before usvg converts them by recursion.
-    if circles::endless(read) {
-        return Err(SvgError::EndlessLinks);
-    }
+    // Before usvg converts them by recursion, each as many times as the SVG makes it.
+    let reuse = circles::measure(read).ok_or(SvgError::EndlessLinks)?;
+    let once = circles::Usage::ONCE;
+    let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
-    files.spent_by_svg(spent);
+    files.spent_by_svg(spent, reuse.into_images(once));
     let height = height_as_read(&src, rewritten | (src != svg), repeats_ids, height)?;
     let tree = {
         let opt = usvg::Options {
@@ -489,8 +489,9 @@ struct Importer {
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,
-    /// Pattern swatch made for each usvg pattern.
-    patterns: HashMap<usize, String>,
+    /// Pattern swatch made for each usvg pattern: `None` for one without any art, which isn't read
+    /// again either.
+    patterns: HashMap<usize, Option<String>>,
     /// Midpoint stops by gradient id (see [`midpoint_stops`]).
     midpoints: HashMap<String, Vec<Option<f32>>>,
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
