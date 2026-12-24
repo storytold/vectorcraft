@@ -7242,6 +7242,9 @@ that a group's masks draw count toward that group's 65,536 objects.
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
 then composite against the art below it). SVG has no non-isolated groups, so there such groups stay isolated.
+SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
+blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
+(`data-vc-blend-through`), and import opens those as they were.
 
 `transparency.viewOpacityMask {on?, id?}` is Alt-clicking the mask thumbnail: the canvas shows only the mask of `id`
 (default: the mask being edited, else the first selected masked object) as greyscale coverage (white = opaque) and the

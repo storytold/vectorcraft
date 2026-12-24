@@ -18,7 +18,7 @@
 //! and the resolver decodes the URL once, the first time a key comes, within what the data URLs
 //! may decode to together ([`MAX_DATA_URL_BYTES`]); every later use of it gets the same image.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,8 @@ use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
+use super::convert::clip_path_ids;
+use super::prepass::mixing_in_image;
 use super::{Edits, budget, depth, href, variables};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
@@ -99,6 +101,9 @@ pub(in crate::import) struct Files {
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
+    /// What the import has to know of each SVG image shown, by where its tree keeps the root's children:
+    /// the tree itself moves, into the tree of the SVG around it.
+    groups: Mutex<HashMap<usize, Groups>>,
     /// The warnings about the custom properties of SVG images ([`variables`]).
     variables: Mutex<Vec<String>>,
 }
@@ -794,6 +799,11 @@ impl Files {
         tree
     }
 
+    /// The groups of SVG image `tree`.
+    pub(in crate::import) fn groups(&self, tree: &usvg::Tree) -> Groups {
+        self.groups.lock().ok().and_then(|all| all.get(&children_at(tree)).cloned()).unwrap_or_default()
+    }
+
     /// [`Files::svg`]'s image once it is counted.
     fn svg_tree(&self, text: &str, file: Option<Arc<SvgFile>>, opts: &usvg::Options) -> Option<ImageKind> {
         // The SVG holding it is refused already: no more images are read.
@@ -852,6 +862,8 @@ impl Files {
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
         let mut edits = Edits::default();
+        let groups = Groups { mixing: mixing_in_image(text, &xml, &mut edits)?, clip_paths: clip_path_ids(&xml) };
+        self.set_spent(spent.add(cost));
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
@@ -892,8 +904,25 @@ impl Files {
             return None;
         };
         self.note_text(text);
+        if let Ok(mut all) = self.groups.lock() {
+            all.insert(children_at(&tree), groups);
+        }
         Some(ImageKind::SVG(tree))
     }
+}
+
+/// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)).
+#[derive(Clone, Default)]
+pub(in crate::import) struct Groups {
+    /// The ids of the clip paths of those export marked as not isolated.
+    pub(in crate::import) mixing: HashSet<String>,
+    /// The ids of its own clip paths.
+    pub(in crate::import) clip_paths: HashSet<String>,
+}
+
+/// Where the children of the root of `tree` are.
+fn children_at(tree: &usvg::Tree) -> usize {
+    tree.root().children().as_ptr() as usize
 }
 
 /// How usvg holds a raster of `format`, for the formats it reads.

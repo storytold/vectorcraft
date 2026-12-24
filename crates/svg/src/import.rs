@@ -42,7 +42,7 @@ mod prepass;
 
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -272,6 +272,9 @@ pub(crate) fn import_finding(
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
         ellipses: found.ellipses,
+        mixing: found.mixing,
+        clip_paths: clip_path_ids(&xml),
+        blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
         max_nodes,
@@ -376,7 +379,7 @@ pub(crate) fn import_finding(
             let name = im.name_of(g.id()).to_string();
             let mut art = im.children(g, ts);
             // A clip path with no shape shows nothing of the layer: it stays, empty.
-            let clip = match g.clip_path() {
+            let clip = match im.clip(g) {
                 Some(cp) => {
                     art = im.clipped(cp, ts, art, &format!("layer '{name}'")).unwrap_or_default();
                     !art.is_empty()
@@ -389,6 +392,7 @@ pub(crate) fn import_finding(
             let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
+            l.isolate = g.isolate() || im.limits_blending(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -509,6 +513,13 @@ struct Importer {
     filter_clips: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
+    /// Ids of the clip paths of the groups our export marked as not isolated ([`prepass`]).
+    mixing: HashSet<String>,
+    /// The ids of the file's own clip paths ([`Importer::isolates`]).
+    clip_paths: HashSet<String>,
+    /// Whether something in a group blends with the art below the group, unless it is isolated, by
+    /// address in the usvg tree ([`Importer::blends`]).
+    blending: HashMap<usize, bool>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling
     /// stroke's width is measured in.
     screen: f64,
