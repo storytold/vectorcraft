@@ -1094,8 +1094,11 @@ impl Interp<'_> {
                             super::file_fonts::mark(&mut t);
                         }
                         // `kshow`'s procedure can have changed the paint.
-                        self.keep(paint_of_run(&t))?;
-                        self.push_type(t);
+                        let bytes = paint_of_run(&t);
+                        self.keep(bytes)?;
+                        if !self.push_type(t) {
+                            self.unalloc(bytes);
+                        }
                     }
                 }
                 pen += *d;
@@ -1163,9 +1166,9 @@ impl Interp<'_> {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                if self.push_type(t)
-                    && let Some(after) = self.out.drawn.get_mut(start..)
-                {
+                if !self.push_type(t) {
+                    self.unalloc(kept_bytes);
+                } else if let Some(after) = self.out.drawn.get_mut(start..) {
                     after.rotate_right(1);
                 }
             }

@@ -216,7 +216,10 @@ impl Interp<'_> {
         self.spend_bytes(bytes)?;
         self.keep(bytes)?;
         let (paint, overprint) = (self.g.paint.clone(), self.g.overprint);
-        self.out.fill(bp, rule, paint, overprint, &self.g.clips);
+        if !self.out.fill(bp, rule, paint, overprint, &self.g.clips) {
+            // The object left out took its copy with it.
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -239,14 +242,17 @@ impl Interp<'_> {
         if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
             return Ok(());
         }
-        self.keep(super::paint_bytes(&paint))?;
+        let bytes = super::paint_bytes(&paint);
+        self.keep(bytes)?;
         if let Some(pts) = extent {
             self.clip_with(polygon(&pts), FillRule::NonZero);
         }
         let item = AppearanceItem::Fill(FillLayer { overprint: self.g.overprint, ..FillLayer::new(paint) });
         let node = Node::path(NodeId(0), PathData::from_bezpath(&area), Appearance { items: vec![item], ..Appearance::default() });
         let inside = std::mem::replace(&mut self.g.clips, clips);
-        self.out.push(node.with_mask(mask.map(Box::new)), &inside);
+        if self.out.push(node.with_mask(mask.map(Box::new)), &inside).is_none() {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 
@@ -255,8 +261,11 @@ impl Interp<'_> {
             return Ok(());
         }
         let st = self.stroke_layer()?;
-        self.keep(super::paint_bytes(&st.paint))?;
-        self.out.stroke(bp, st, &self.g.clips);
+        let bytes = super::paint_bytes(&st.paint);
+        self.keep(bytes)?;
+        if !self.out.stroke(bp, st, &self.g.clips) {
+            self.unalloc(bytes);
+        }
         Ok(())
     }
 

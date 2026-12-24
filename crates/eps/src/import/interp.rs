@@ -1889,6 +1889,9 @@ fn equal(a: &Obj, b: &Obj) -> bool {
         (Obj::Bool(x), Obj::Bool(y)) => x == y,
         (Obj::Array { items: x, .. }, Obj::Array { items: y, .. }) => x.same(y),
         (Obj::Dict(x), Obj::Dict(y)) => Rc::ptr_eq(x, y),
+        (Obj::File { stream: x, .. }, Obj::File { stream: y, .. }) => Rc::ptr_eq(x, y),
+        (Obj::GState(x), Obj::GState(y)) => Rc::ptr_eq(x, y),
+        (Obj::Save(x), Obj::Save(y)) => x == y,
         (Obj::Op(x), Obj::Op(y)) => x == y,
         _ => match (a.as_num(), b.as_num()) {
             (Some(x), Some(y)) => x == y,
