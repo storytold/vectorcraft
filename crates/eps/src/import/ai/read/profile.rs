@@ -204,10 +204,11 @@ fn decode(text: &[u8]) -> Option<Vec<u8>> {
     }
     let mut encoded = vec![];
     for line in lines.filter(|line| !line.is_empty()) {
-        encoded.extend_from_slice(line.strip_prefix(b"%")?);
-        if encoded.len() > MAX_ENCODED {
+        let characters = line.strip_prefix(b"%")?;
+        if encoded.len() + characters.len() > MAX_ENCODED {
             return None;
         }
+        encoded.extend_from_slice(characters);
     }
     encoded.extend_from_slice(b"~>");
     crate::ps::ascii85_decode_within(std::str::from_utf8(&encoded).ok()?, MAX_ICC)
