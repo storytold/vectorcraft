@@ -11,6 +11,7 @@
 //! the art of a symbol or pattern changes, the pieces of brushes and strokes that can show one are
 //! made again.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -178,11 +179,18 @@ impl BrushCache {
 /// members, as the renderer measures a group by its members (`Renderer::bounds_of`). Hidden art is
 /// measured as [`crate::fx::measuring_left_out`] measures it.
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n))
+    cull_bounds_leaving(symbols, n, 0.0)
 }
 
-/// [`cull_bounds`] of `n`, measured as its visibility asks.
-fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// [`cull_bounds`] of `n`, a symbol instance or live object, with at least `room` left past it for
+/// brush art. The room for the members of a live object is part of its box
+/// ([`crate::fx::brushed_cull_bounds`]), so `room` comes on top of that room.
+pub(crate) fn cull_bounds_leaving(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
+    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n, room))
+}
+
+/// [`cull_bounds_leaving`] of `n`, measured as its visibility asks.
+fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
     // In Outline view an object is drawn, so measured, without its effects.
     let plain = {
         let _mode = crate::placed_document::enter_layer(n);
@@ -193,7 +201,7 @@ fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return b;
     }
     let b = crate::fx::brushed_cull_bounds(symbols, n)?;
-    let pad = pad(symbols, n);
+    let pad = pad(symbols, n).max(room);
     Some(b.inflate(pad, pad))
 }
 
@@ -207,23 +215,71 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
     }))
 }
 
-/// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: `16 × w + 8`, where `w` is the widest stroke (at least 1) of `n` when it
-/// has a visible brushed stroke with a paint and of the objects in that art that have one
-/// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
-/// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too.
+/// How far brush art can paint past `n`'s brushed strokes ([`vectorcraft_brush::reach`]), or past
+/// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
+/// and in the pieces live-effect plug-ins paint for that art
+/// ([`crate::fx::instance_painted_brush`]), and 0 when none has one. The exports leave the room for
+/// `n`'s own strokes and for its symbol's art too. 0 while [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let own = vectorcraft_brush::reach(n);
-    let art = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
-            let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-            symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| w.max(1.0))
+    if BRUSH_ART_LEFT_OUT.get() {
+        return 0.0;
+    }
+    let own = vectorcraft_brush::reach(symbols, n);
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| room.reach(width));
+    own.max(vectorcraft_brush::instance_reach(symbols, n, symbol)).max(pieces)
+}
+
+/// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
+/// brushed stroke, show a symbol whose art draws one, or have a live-effect plug-in that paints
+/// pieces, which can have one?
+pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut measures = crate::node_checks::holds_brush(n);
+    if !measures {
+        n.walk(&mut |c| {
+            measures = measures
+                || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                    if symbols.instance_brush_width(c, symbol).is_some() || crate::fx::instance_painted_brush(symbols, c).is_some())
+        });
+    }
+    measures
+}
+
+thread_local! {
+    /// Set while [`without_brush_art`] measures.
+    static BRUSH_ART_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `measure` returns when [`pad`] and [`art_bounds`] leave out brush art, so each brushed stroke
+/// is measured by its width. [`SymbolBoxes`] keep what they measure: `measure` needs its own.
+pub(crate) fn without_brush_art<T>(measure: impl FnOnce() -> T) -> T {
+    leaving_brush_art_out(true, measure)
+}
+
+/// What `make` returns with brush art in every measure, also when [`without_brush_art`] measures: for
+/// art that is kept for drawing.
+pub(crate) fn with_brush_art<T>(make: impl FnOnce() -> T) -> T {
+    leaving_brush_art_out(false, make)
+}
+
+fn leaving_brush_art_out<T>(out: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BRUSH_ART_LEFT_OUT.set(self.0);
         }
-        _ => None,
-    };
-    art.map_or(own, |w| own.max(16.0 * w + 8.0))
+    }
+    let _restore = Restore(BRUSH_ART_LEFT_OUT.replace(out));
+    run()
+}
+
+/// The visual bounds of `n` with the art its brushed strokes draw ([`vectorcraft_brush::expand`]).
+/// `None` when it draws none, and while [`without_brush_art`] measures.
+pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if BRUSH_ART_LEFT_OUT.get() || !vectorcraft_brush::has_brush(n) {
+        return None;
+    }
+    vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
 }
 
 pub use vectorcraft_brush::instance_art;

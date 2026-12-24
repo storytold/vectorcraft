@@ -92,7 +92,7 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
         }
         _ => {
             if let Some(b) = n.visual_bounds_with(symbols) {
-                let reach = vectorcraft_brush::reach_within(n);
+                let reach = vectorcraft_brush::reach_within(symbols, n);
                 f(if reach > 0.0 { b.inflate(reach, reach) } else { b });
             }
         }
@@ -102,7 +102,7 @@ fn printed(n: &Node, symbols: &SymbolBoxes, f: &mut impl FnMut(Rect)) {
 /// Is there art that prints in `r`? The box of a symbol instance whose art holds brushed strokes
 /// grows by as far as their brush art can paint ([`SymbolBoxes::with_brush_art`]).
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut any = false;
     for l in &doc.layers {
         printed(l, &symbols, &mut |b| any |= b.intersect(r).area() > 0.0 || r.contains_rect(b));
@@ -113,7 +113,7 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
 /// The bounds of all the art that prints, with the brush art it paints. The box of a symbol
 /// instance whose art holds brushed strokes grows as in [`has_art`].
 fn art_bounds(doc: &Document) -> Option<Rect> {
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
         printed(l, &symbols, &mut |b| all = Some(all.map_or(b, |a| a.union(b))));

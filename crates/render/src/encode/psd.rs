@@ -705,7 +705,7 @@ impl Parts<'_> {
         let (region, s) = (self.region, self.scale);
         let bounds = bounds.or_else(|| {
             // `base` is drawn as it is held.
-            let b = super::art_bounds_as_held(&self.base)?;
+            let b = super::output_bounds_as_held(&self.base)?;
             // A pixel's margin for anti-aliasing.
             Some(Rect::new(
                 ((b.x0 - region.x0) * s).floor() - 1.0,

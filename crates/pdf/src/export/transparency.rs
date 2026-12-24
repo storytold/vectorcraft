@@ -381,7 +381,7 @@ impl<'s, 'a> Search<'s, 'a> {
             let bar = xf.transform_rect_bbox(bar.bounding_box());
             Some(bounds.map_or(bar, |b| b.union(bar)))
         });
-        let reach = n.appearance.outset().max(art.text.char_paint_reach()) + vectorcraft_brush::reach(n);
+        let reach = n.appearance.outset().max(art.text.char_paint_reach()) + vectorcraft_brush::reach(&self.ex.symbols, n);
         if bounds.is_none_or(|b| meets(b.inflate(reach, reach))) {
             return true;
         }

@@ -291,7 +291,7 @@ const FIT_CHECKS: usize = 8;
 /// points and a few hundredths off between them, so a straight edge bends about as closely.
 const FIT_SHARE: f64 = 0.25;
 /// Tolerance paths are flattened to before art is laid along them.
-const TRACK_TOL: f64 = 0.05;
+pub(crate) const TRACK_TOL: f64 = 0.05;
 
 pub(crate) fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     tracks(bp, TRACK_TOL).iter().any(|track| !track.closed)

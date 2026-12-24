@@ -6,7 +6,7 @@ use craft_geom::shapes::{self, CornerKind};
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Justify, LiveShape, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, export};
+use vectorcraft_svg::{CssOptions, CssRule, CssUnits, ExportOptions, Styling, css_rules, css_rules_with, export};
 
 fn doc() -> Document {
     Document::new(400.0, 300.0)
@@ -93,6 +93,29 @@ fn position_is_from_the_artboard_whose_edge_holds_the_center() {
         let id = add(&mut d, n);
         let r = one(&d, id, &opts);
         assert_eq!((prop(&r, "left"), prop(&r, "top")), (Some(want.0), Some(want.1)), "at ({x}, {y})");
+    }
+}
+
+/// A rule written as a picture is positioned from the artboard that holds the center of the art
+/// without brush art, also when the center of the picture is on another one.
+#[test]
+fn a_picture_is_positioned_from_the_artboard_of_its_object() {
+    let mut d = doc();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(400.0, 0.0, 800.0, 300.0);
+    d.artboards.push(second);
+    let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(370.0, 100.0), Point::new(370.0, 140.0)), look);
+    let id = add(&mut d, line);
+
+    let opts = CssOptions { position: true, rasterize: true, ..CssOptions::default() };
+    let picture = Rect::new(340.0, 100.0, 480.0, 140.0);
+    // The second art is moved to the other artboard by an effect.
+    for (art, left) in [(Rect::new(369.0, 100.0, 371.0, 140.0), "340px"), (Rect::new(469.0, 100.0, 471.0, 140.0), "-60px")] {
+        let sheet = css_rules_with(&d, &[id], &opts, &|_| Some((picture, art)));
+        let r = &sheet.rules[0];
+        assert!(r.image.is_some(), "{r:?}");
+        assert_eq!(prop(r, "left"), Some(left), "{art:?}");
     }
 }
 

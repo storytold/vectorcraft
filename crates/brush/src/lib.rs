@@ -14,9 +14,11 @@
 mod calli;
 mod colorize;
 mod defaults;
+mod reach;
 pub mod stored_art;
 pub mod track;
 mod warp;
+pub use reach::{Room, instance_reach, largest_copy, reach, reach_within, room, room_along};
 pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
 
 use std::collections::HashMap;
@@ -1956,44 +1958,6 @@ pub fn has_brush(n: &Node) -> bool {
 /// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
     stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
-}
-
-/// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
-/// stroke of `n` (at least 1), when `n` has a visible brushed stroke with a paint; 0 when it has
-/// none, as a brushed stroke without a paint draws no brush art. Drawable type-path strokes count too.
-/// This is the room the renderer and
-/// the exports leave for brush art when they cull.
-pub fn reach(n: &Node) -> f64 {
-    let paints = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
-    let frame = n.type_path_shape();
-    let items = || n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter()));
-    if !items().any(paints) {
-        return 0.0;
-    }
-    let w = items()
-        .filter_map(|i| {
-            if let AppearanceItem::Stroke(s) = i {
-                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
-            } else {
-                None
-            }
-        })
-        .fold(1.0, f64::max);
-    16.0 * w + 8.0
-}
-
-/// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and
-/// live objects. Of a group or layer with a clipping path only the clipping path counts, as the
-/// clip keeps its members' brush art inside it. A compound path counts its own strokes only, as
-/// it is painted with its own appearance and not its paths'. Symbol art is not looked into
-/// ([`vectorcraft_doc::SymbolBoxes::with_brush_art`] measures it).
-pub fn reach_within(n: &Node) -> f64 {
-    let members = match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
-        NodeKind::Compound { .. } => &[],
-        _ => n.children().map_or(&[][..], |c| &c[..]),
-    };
-    members.iter().map(|c| reach_within(c)).fold(reach(n), f64::max)
 }
 
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any
