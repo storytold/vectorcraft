@@ -107,6 +107,9 @@ pub(super) struct Writer<'a> {
     /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
     /// group clips is not in a clipping path, even when that clip group is one.
     clipping: bool,
+    /// The symbols whose art the node being written is in. An instance of one of them has no end to
+    /// its art, so it is written as its fallback.
+    showing: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
@@ -124,6 +127,7 @@ impl<'a> Writer<'a> {
             profiles: [None, None],
             session: None,
             clipping: false,
+            showing: Vec::new(),
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
@@ -379,25 +383,24 @@ impl<'a> Writer<'a> {
                 }
             }
             NodeKind::Text(t) => return text::to_objects(self, n, t, mode, own),
-            NodeKind::SymbolInstance { .. } => {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if self.showing.contains(symbol) {
+                    own.push(needs::LIVE_OBJECT);
+                    return Some(CoKind::Group(Group::default()));
+                }
                 // Other apps have no symbols: the instance is the art it shows, on its perspective
                 // plane when it has one.
-                let projected = on_plane(&self.doc, n);
-                if projected.is_none() && n.projection().is_some() {
+                let projected = n.projection().is_some();
+                let mut shown = shown_art(&self.doc, n, projected);
+                if projected && shown.is_none() {
                     own.push(needs::PERSPECTIVE);
+                    shown = shown_art(&self.doc, n, false);
                 }
-                let shown = projected.or_else(|| with_three_d_art(draws_faces(n), || instance_group(&self.doc, n)));
-                let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
-                // The outer node carries the instance's name, visibility, transparency, mask and
-                // effects.
-                art.name = None;
-                art.visible = true;
-                art.opacity = 1.0;
-                art.blend = BlendMode::Normal;
-                art.appearance.effects.clear();
-                art.extras_mut().mask = None;
-                let node = self.node(&art, knockout, mode, own)?;
-                return Some(CoKind::Group(Group { children: vec![node], ..Group::default() }));
+                let Some(art) = shown else { return Some(CoKind::Group(Group::default())) };
+                self.showing.push(symbol.clone());
+                let node = self.node(&art, knockout, mode, own);
+                self.showing.pop();
+                return Some(CoKind::Group(Group { children: vec![node?], ..Group::default() }));
             }
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
@@ -757,8 +760,9 @@ impl<'a> Writer<'a> {
     }
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
-    /// expanded); `None` when it can't expand. The images of an object that holds a distorted one
-    /// have their pixels, which the document Expand ran in keeps.
+    /// expanded); `None` when it can't expand. The symbol instances that Expand leaves are the art they
+    /// show ([`draw_instances`]). The images of an object that holds a distorted one have their pixels,
+    /// which the document Expand ran in keeps.
     fn expanded(&mut self, n: &Node) -> Option<Vec<Node>> {
         let mut doc = self.doc.clone();
         let mut top = 0;
@@ -774,8 +778,13 @@ impl<'a> Writer<'a> {
             s.execute("object.expand", &json!({ "fill": false })).ok()?;
             let st = s.doc().ok()?;
             let mut nodes: Vec<Node> = st.doc.layers.first()?.children()?.iter().map(|c| (**c).clone()).collect();
-            for n in nodes.iter_mut().filter(|n| distorted_images(n) > 0) {
-                hold_pixels(n, &st.doc);
+            for n in &mut nodes {
+                if holds_instance(n) {
+                    draw_instances(n, &st.doc, &mut Vec::new());
+                }
+                if distorted_images(n) > 0 {
+                    hold_pixels(n, &st.doc);
+                }
             }
             Some(nodes)
         })();
@@ -824,29 +833,36 @@ impl<'a> Writer<'a> {
         if count == 0 || count > MAX_DISTORTED_IMAGES {
             return (count == 0).then_some(());
         }
+        let scale = FALLBACK_SCALE * unit;
+        if scale < MIN_FALLBACK_SCALE {
+            return None;
+        }
+        // Every image is measured before the first one is drawn.
+        let mut pixels = FALLBACK_SIDE * FALLBACK_SIDE;
+        let mut bounds = std::collections::VecDeque::new();
         let mut rest = art.to_vec();
-        let mut lost = Vec::new();
         for n in &mut rest {
             each_distorted_image(n, &mut |n| {
+                let b = self.drawn_bounds(&unshown(n))?;
+                pixels -= b.area() * scale * scale;
+                if b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
+                    return None;
+                }
+                bounds.push_back(b);
                 *n = Node::group(n.id, Vec::new());
                 Some(())
             })?;
+        }
+        let mut lost = Vec::new();
+        for n in &rest {
             self.node(n, false, Mode::Core, &mut lost);
         }
         if !lost.is_empty() {
             return None;
         }
-        let scale = FALLBACK_SCALE * unit;
-        let mut pixels = FALLBACK_SIDE * FALLBACK_SIDE;
         let mut bytes = self.offer_limit.saturating_sub(self.stored_image_bytes);
         let mut draw = |n: &mut Node| {
-            let plain = unshown(n);
-            let b = self.drawn_bounds(&plain)?;
-            pixels -= b.area() * scale * scale;
-            if scale < MIN_FALLBACK_SCALE || b.width().max(b.height()) * scale > FALLBACK_SIDE || pixels < 0.0 {
-                return None;
-            }
-            let (png, (width, height), xf) = self.picture(plain, b, scale)?;
+            let (png, (width, height), xf) = self.picture(unshown(n), bounds.pop_front()?, scale)?;
             bytes = bytes.checked_sub(png.len())?;
             let blob = ImageBlob::png(png);
             let (key, held) = (blob.content_key(), Some(Arc::new(blob)));
@@ -892,6 +908,39 @@ fn each_distorted_image(n: &mut Node, f: &mut impl FnMut(&mut Node) -> Option<()
         each_distorted_image(Arc::make_mut(c), f)?;
     }
     Some(())
+}
+
+/// Whether `n` is a symbol instance or holds one. Clipping paths and masks are left out.
+fn holds_instance(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().skip(usize::from(n.clips())).any(|c| holds_instance(c))
+}
+
+/// Replace each symbol instance in `n`, and in the art of those, with a group of the art it shows
+/// ([`shown_art`]), which keeps the instance's transparency, mask and effects: [`Writer::kind`] writes
+/// both the same way, and the images in a group can be found and drawn. Clipping paths, masks, an
+/// instance that is not complete on its perspective plane and one of the symbols `showing`, whose
+/// art `n` is in, stay.
+fn draw_instances(n: &mut Node, doc: &Document, showing: &mut Vec<String>) {
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        if showing.contains(symbol) {
+            return;
+        }
+        if let Some(mut art) = shown_art(doc, n, n.projection().is_some()) {
+            if holds_instance(&art) {
+                showing.push(symbol.clone());
+                draw_instances(&mut art, doc, showing);
+                showing.pop();
+            }
+            // The art has the instance's own fills and strokes.
+            n.appearance.items.clear();
+            n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
+        }
+        return;
+    }
+    let clip = usize::from(n.clips());
+    for c in n.children_mut().into_iter().flatten().skip(clip).filter(|c| holds_instance(c)) {
+        draw_instances(Arc::make_mut(c), doc, showing);
+    }
 }
 
 /// Give each image in `n`, its masks included, the pixels that `doc` has for it.
@@ -966,6 +1015,20 @@ pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     plain.appearance.effects.clear();
     // Without its effects, nothing reshapes the paths of the art drawn here.
     with_three_d_art(false, || vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref()))
+}
+
+/// The art that symbol instance `n` of `doc` shows, on its perspective plane ([`on_plane`]) with
+/// `projected`, without the name, visibility, transparency, mask and effects of `n`, which the object
+/// that holds the art carries.
+fn shown_art(doc: &Document, n: &Node, projected: bool) -> Option<Node> {
+    let mut art = if projected { on_plane(doc, n) } else { with_three_d_art(draws_faces(n), || instance_group(doc, n)) }?;
+    art.name = None;
+    art.visible = true;
+    art.opacity = 1.0;
+    art.blend = BlendMode::Normal;
+    art.appearance.effects.clear();
+    art.extras_mut().mask = None;
+    Some(art)
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

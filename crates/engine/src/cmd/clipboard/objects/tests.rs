@@ -970,6 +970,19 @@ fn type_in_perspective_copies_with_its_inline_graphics_on_the_plane() {
     assert_bounds_near(back.geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Check that each image in the objects of `clip` has pixels that show.
+fn assert_images_show(clip: &Clipboard, what: &str) {
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Image(im) = &c.kind {
+                let (w, h, rgba) = clip.images[&im.key].rgba().unwrap();
+                let shown = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+                assert!(shown > 0, "{what}: none of the {w} by {h} pixels show");
+            }
+        });
+    }
+}
+
 /// Give the art of symbol "Box" a member with Extrude, in Rendered mode with `rendered`, and in a
 /// group with Offset Path with `offset`.
 fn box_with_solid(s: &mut crate::Session, rendered: bool, offset: bool) {
@@ -991,7 +1004,11 @@ fn type_in_perspective_copies_a_rendered_member_of_its_inline_graphic_as_an_imag
         [("rendered", true, false, true), ("shaded", false, false, false), ("rendered in an offset group", true, true, false)]
     {
         let (mut s, _, text) = in_perspective();
-        let copied = |s: &crate::Session| round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0.nodes.remove(0);
+        let copied = |s: &crate::Session| {
+            let mut clip = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0;
+            assert_images_show(&clip, what);
+            clip.nodes.remove(0)
+        };
         let (_, letters) = images_and_paths(&copied(&s));
         s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
         box_with_solid(&mut s, rendered, offset);
@@ -1108,6 +1125,141 @@ fn a_warped_rendered_member_in_perspective_copies_as_one_image() {
         assert_eq!(back.nodes.len(), 1, "{what}");
         let (images, paths) = images_and_paths(&back.nodes[0]);
         assert_eq!((images, paths > 0), (1, letters), "{what}: {paths} paths");
+        assert_images_show(&back, what);
+    }
+}
+
+/// A group with a fill of its own that holds type on a perspective plane pastes with the image of a
+/// rendered member of the type's inline graphic, and its letters as paths. Object › Expand leaves
+/// that graphic a symbol instance on the plane, also when its symbol holds an instance of the symbol
+/// with the member. Without Rendered mode the member pastes as its shaded faces.
+#[test]
+fn a_group_with_a_fill_copies_the_rendered_member_in_its_type_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (symbol, rendered) in [("Box", true), ("Box", false), ("Outer", true), ("Outer", false)] {
+        let (mut s, _, text) = in_perspective();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+        let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(nested)]));
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), art, dynamic: false });
+        s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": symbol, "shift": 80})).unwrap();
+        box_with_solid(&mut s, rendered, false);
+        let doc = &s.doc().unwrap().doc;
+        let mut group = Node::group(NodeId(9000), vec![Arc::new(doc.node(text).unwrap().clone())]);
+        group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+
+        let (back, report) = round_trip(&Clipboard::gather(doc, vec![group]));
+
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_container_paint".into())), "{:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!(images, usize::from(rendered), "{symbol}, rendered {rendered}");
+        assert!(paths > 1, "{symbol}, rendered {rendered}: {paths} paths");
+        assert_images_show(&back, "in a group with a fill");
+    }
+}
+
+/// The objects a symbol instance off a perspective plane is written as, for readers that leave its
+/// effects out, hold the image of a member in Rendered mode, which the instance's Transform moves, and
+/// its shaded faces without Rendered mode.
+#[test]
+fn an_instance_with_a_transform_is_written_with_the_image_of_a_rendered_member() {
+    fn count(n: &CoNode, images: &mut usize, paths: &mut usize) {
+        match &n.kind {
+            CoKind::Group(g) => g.children.iter().for_each(|c| count(c, images, paths)),
+            CoKind::Image(_) => *images += 1,
+            CoKind::Path(_) => *paths += 1,
+            _ => {}
+        }
+    }
+    for rendered in [true, false] {
+        let (mut s, instance, _) = in_perspective();
+        box_with_solid(&mut s, rendered, false);
+        let doc = &s.doc().unwrap().doc;
+        let mut flat = doc.node(instance).unwrap().clone();
+        flat.extras_mut().perspective = None;
+        flat.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+
+        let payload = to_objects(&Clipboard::gather(doc, vec![flat]));
+
+        let (mut images, mut paths) = (0, 0);
+        assert_eq!(payload.nodes.len(), 1);
+        assert_eq!(payload.nodes[0].requires, ["vectorcraft_effects"]);
+        count(&payload.nodes[0], &mut images, &mut paths);
+        assert_eq!((images, paths > 0), (usize::from(rendered), !rendered), "rendered {rendered}: {paths} paths");
+    }
+}
+
+/// A group with a fill of its own that holds a 10 pt square and an image, 32 pixels a side without
+/// see-through ones, for each of `boxes`, whose corners it is distorted to: its lower corners stand in
+/// from the box by a tenth of the width.
+fn group_with_distorted_images(boxes: &[Rect]) -> Clipboard {
+    let mut noise = 1_u32;
+    let pixels = image::RgbaImage::from_fn(32, 32, |_, _| {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [r, g, b, _] = noise.to_be_bytes();
+        image::Rgba([r, g, b, 255])
+    });
+    let mut png = Vec::new();
+    pixels.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).unwrap();
+    let blob = ImageBlob::png(png);
+    let key = blob.content_key();
+    let mut members = vec![Arc::new(path(1, shapes::rectangle(Rect::new(40.0, 0.0, 50.0, 10.0)), vec![fill(Paint::solid(Color::BLACK))]))];
+    for (id, b) in (2..).zip(boxes) {
+        let image =
+            ImageObject { key: key.clone(), width: 32, height: 32, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(id), NodeKind::Image(Box::new(image)));
+        let inset = b.width() / 10.0;
+        n.set_image_corners([Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1 - inset, b.y1), Point::new(b.x0 + inset, b.y1)])
+            .unwrap();
+        members.push(Arc::new(n));
+    }
+    let mut group = Node::group(NodeId(9000), members);
+    group.appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    Clipboard { nodes: vec![group], images: [(key, blob)].into(), ..Clipboard::default() }
+}
+
+/// Distorted images paste as images of their own beside the paths of their group while each fits in
+/// 4096 pixels a side at 2 pixels a point and together they have no more than 4096 by 4096 pixels.
+/// Past either limit the group pastes as one image.
+#[test]
+fn distorted_images_too_large_to_draw_paste_as_one_image_of_their_group() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
+    for (what, boxes, own) in [
+        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
+        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
+        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
+        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+    ] {
+        let (back, _) = round_trip(&group_with_distorted_images(&boxes));
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (if own { boxes.len() } else { 1 }, own), "{what}: {paths} paths");
+        assert_images_show(&back, what);
+    }
+}
+
+/// Distorted images paste as images of their own while the clipboard has room for the bytes of each,
+/// and with one byte less their group pastes as one image.
+#[test]
+fn distorted_images_with_too_many_bytes_paste_as_one_image_of_their_group() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let clip = group_with_distorted_images(&[Rect::new(0.0, 0.0, 100.0, 80.0); 2]);
+    let sizes: Vec<usize> = to_objects(&clip).assets.iter().map(|(_, asset)| asset.bytes.len()).collect();
+    // The two images look the same, so the payload stores one file of their pixels and one of how
+    // they are drawn, before it draws them for the group.
+    let [source, drawn] = sizes[..] else { panic!("two files: {sizes:?}") };
+    let enough = source + drawn + 2 * drawn;
+    for (limit, own) in [(enough, true), (enough - 1, false)] {
+        let payload = super::to_objects_with_limit(&clip, limit).unwrap();
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (if own { 2 } else { 1 }, own), "{limit} bytes: {paths} paths");
     }
 }
 
