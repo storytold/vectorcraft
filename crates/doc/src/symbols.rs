@@ -31,8 +31,9 @@ const MAX_REACHES: usize = 4096;
 const MAX_UNKEPT_REACHES: usize = 16_384;
 
 /// What an effect reach measures ([`SymbolBoxes::effects_reach`], [`SymbolBoxes::outline_reach`],
-/// [`SymbolBoxes::part_reach`]), and the name of the symbol it is measured for.
-type ReachKey = (&'static str, String);
+/// [`SymbolBoxes::part_reach`]), the name of the symbol it is measured for, and the paints in the art
+/// that overrides change ([`SymbolBoxes::overridden_part_reach`]).
+type ReachKey = (&'static str, String, crate::symbol_overrides::PaintKey);
 
 /// Most transformed symbol measurements retained within one query.
 const MAX_MEASURED_PLACEMENTS: usize = 4096;
@@ -193,9 +194,9 @@ pub struct SymbolBoxes<'a> {
     reaches: RefCell<HashMap<(ReachKey, [u64; 4]), f64>>,
     /// How many of them are of symbols whose art holds instances.
     holders: Cell<usize>,
-    /// The farthest effect reach measured so far for each symbol, of each kind.
+    /// The farthest effect reach measured so far for each [`ReachKey`].
     farthest: RefCell<HashMap<ReachKey, f64>>,
-    /// The effect reach of each symbol's art with no transform, of each kind, measured past
+    /// The effect reach of the art of each [`ReachKey`] with no transform, measured past
     /// [`MAX_REACHES`] ([`Self::unplaced_reach`]).
     unplaced: RefCell<HashMap<ReachKey, f64>>,
     /// How many times [`Self::measure_art`] has run a measure on symbol art ([`Self::art_measured`]).
@@ -1329,7 +1330,22 @@ impl<'a> SymbolBoxes<'a> {
     /// The reaches of each kind are kept apart and count toward the same [`MAX_REACHES`] limit,
     /// past which the same estimate stands in.
     pub fn part_reach(&self, kind: &'static str, name: &str, linear: [f64; 4], measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
-        let key: ReachKey = (kind, name.to_string());
+        self.overridden_part_reach(kind, name, &[], linear, measure)
+    }
+
+    /// [`Self::part_reach`] of the art with `overrides` on it, which `measure` puts there. The
+    /// reaches are kept apart for each set of paints that the overrides change, by what in those
+    /// paints can change a box: a solid paint counts whatever its color, and an opacity and a blend
+    /// mode do not count.
+    pub fn overridden_part_reach(
+        &self,
+        kind: &'static str,
+        name: &str,
+        overrides: &[crate::SymbolOverride],
+        linear: [f64; 4],
+        measure: &dyn Fn([f64; 4]) -> f64,
+    ) -> f64 {
+        let key: ReachKey = (kind, name.to_string(), crate::symbol_overrides::paint_key(overrides));
         let placed = (key.clone(), linear.map(f64::to_bits));
         if let Some(r) = self.reaches.borrow().get(&placed) {
             return *r;
@@ -1383,8 +1399,8 @@ impl<'a> SymbolBoxes<'a> {
         Some(self.in_art(|| map.place_with(art, self)))
     }
 
-    /// [`Self::part_reach`] of `key` with no transform, measured once for each symbol, also past
-    /// [`MAX_REACHES`].
+    /// [`Self::overridden_part_reach`] of `key` with no transform, measured once for each key, also
+    /// past [`MAX_REACHES`].
     fn unplaced_reach(&self, key: &ReachKey, measure: &dyn Fn([f64; 4]) -> f64) -> f64 {
         const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
         if let Some(r) = self.reaches.borrow().get(&(key.clone(), IDENTITY.map(f64::to_bits))) {
