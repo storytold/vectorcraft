@@ -977,7 +977,8 @@ fn outline_colour_glyphs<E>(
 /// the stroke the thickness the canvas paints in each direction: `piece` keeps only the run's fill,
 /// and the returned path is the area the run's stroke paints around `piece` in text space
 /// ([`crate::stroke::outline_region`]: dashes, caps, joins and alignment), placed by `xf` and
-/// filled with the stroke's paint, to paint over `piece`. `None` under a similarity and for a run
+/// filled with the stroke's paint, to paint over `piece`. Tiny type that `xf` enlarges is outlined
+/// as precisely as type of the size it is placed at. `None` under a similarity and for a run
 /// without a stroke.
 pub fn paint_type_piece(piece: &mut Node, style: &vectorcraft_doc::CharStyle, bounds: Rect, xf: Affine) -> Option<Node> {
     try_paint_type_piece(piece, style, bounds, xf, &|_| Ok::<_, std::convert::Infallible>(())).unwrap_or_else(|never| match never {})
@@ -993,7 +994,7 @@ fn try_paint_type_piece<E>(
     let scaling = vectorcraft_doc::Scaling { strokes: true, patterns: true, ..Default::default() };
     let mut ap = style.appearance();
     ap.pin_gradients(bounds);
-    let stroke = if is_similarity(xf) { None } else { filled_stroke(piece, &mut ap, reserve)? };
+    let stroke = if is_similarity(xf) { None } else { filled_stroke(piece, &mut ap, xf, reserve)? };
     piece.appearance = ap.into();
     piece.transform(xf, scaling);
     Ok(stroke.map(|mut s| {
@@ -1011,15 +1012,30 @@ pub(crate) fn is_similarity(xf: Affine) -> bool {
     x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0 && (x - y).abs() <= tol && (a * c + b * d).abs() <= tol * x.max(y)
 }
 
+/// The area stroke `st` paints along `path`, both in text space, for a caller that places it by
+/// `xf`. A stroke that `xf` enlarges is outlined as precisely as the most `xf` stretches any
+/// direction needs ([`crate::geometry::live_outline_region_enlarged`]), as far as the enlarged
+/// stroke stays within the document's coordinates ([`vectorcraft_doc::MAX_COORD`]).
+fn placed_stroke_region(path: &PathData, st: &vectorcraft_doc::StrokeLayer, xf: Affine) -> PathData {
+    let reach = path.bounds().map_or(0.0, |b| [b.x0, b.y0, b.x1, b.y1].into_iter().fold(0.0, |far, v| v.abs().max(far))) + st.width;
+    let scale = vectorcraft_doc::image_quad::max_stretch(xf).min(vectorcraft_doc::MAX_COORD / reach);
+    if scale > 1.0 {
+        crate::geometry::live_outline_region_enlarged(path, FillRule::NonZero, st, scale)
+    } else {
+        crate::geometry::live_outline_region(path, FillRule::NonZero, st)
+    }
+}
+
 /// Takes the stroke out of `ap`, the appearance of `piece` (a path or compound path in text space),
 /// and returns the area it paints there as a path filled with its paint, opacity, blend mode,
-/// effects and overprint, with `piece`'s id. `None` when `ap` has no stroke or it paints nothing.
-fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+/// effects and overprint, with `piece`'s id. The area is as precise as the size `xf` places it at
+/// needs ([`placed_stroke_region`]). `None` when `ap` has no stroke or it paints nothing.
+fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, xf: Affine, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
     let Some(i) = ap.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(_))) else { return Ok(None) };
     let AppearanceItem::Stroke(st) = ap.items.remove(i) else { return Ok(None) };
     let Some(path) = piece.stroke_path() else { return Ok(None) };
     let path = PathData::from_bezpath(&path);
-    let region = crate::geometry::live_outline_region(&path, FillRule::NonZero, &st);
+    let region = placed_stroke_region(&path, &st, xf);
     if region.is_empty() {
         return Ok(None);
     }
