@@ -19,7 +19,7 @@
 //! - A received value that the method uses, such as a reply that it passes on, or can use, as the value
 //!   of a match arm, of a closure or of the method.
 //! - A fake that goes on when the time runs out (`let _ = gate.recv_timeout(WAIT);`), so that a test of
-//!   what must not wait for it ends.
+//!   what must not wait for it ends, or that can go on: an `unwrap_or_else` with a `match` or an `if`.
 //! - `Drop`, which runs on the thread of the test.
 
 use super::flow::{Span, receiver};
@@ -85,7 +85,11 @@ fn fails(m: &[u8], at: usize) -> bool {
         match name {
             b"map_err" => {}
             b"unwrap" | b"expect" => return is_thrown_away(m, at, end),
-            b"unwrap_or_else" => return norm(&m[arguments.0..arguments.1]).contains("panic!(") && is_thrown_away(m, at, end),
+            b"unwrap_or_else" => {
+                // `|e| match e { Timeout => (), Disconnected => panic!("…") }` can go on.
+                let branches = [&b"match"[..], b"if"].iter().any(|word| !words(m, word, arguments.0, arguments.1).is_empty());
+                return !branches && norm(&m[arguments.0..arguments.1]).contains("panic!(") && is_thrown_away(m, at, end);
+            }
             _ => return false,
         }
     }
@@ -172,6 +176,8 @@ mod tests {
             "let _ = gate.recv_timeout(WAIT);",
             "gate.recv_timeout(WAIT).ok();",
             "gate.recv_timeout(WAIT).unwrap_or_else(|_| self.gave_up());",
+            "gate.recv_timeout(WAIT).unwrap_or_else(|e| match e {\n    RecvTimeoutError::Timeout => (),\n    RecvTimeoutError::Disconnected => panic!(\"the test dropped the gate\"),\n});",
+            "gate.recv_timeout(WAIT).unwrap_or_else(|e| if e != RecvTimeoutError::Timeout { panic!(\"{e}\") });",
             "assert!(gate.recv_timeout(WAIT).is_ok() || self.stopped());",
             // The value is used.
             "let reply = self.replies.recv_timeout(WAIT).unwrap();",
