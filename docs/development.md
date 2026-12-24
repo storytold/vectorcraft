@@ -548,7 +548,7 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 `vectorcraft_brush::defaults()[0]` is "3 pt. Round" until someone adds a brush in front of it. The test then runs on a brush of another type, and `if let BrushKind::Calligraphic(c) = &mut lib[0].kind` skips its edit without a message. The lint also fails on a hit of `default-brush`, which reports a test that takes a brush by its position (`[0]`, `first()`, `last()`, `remove(0)`, `iter().next()`) from `defaults()` or from the `library(&d)` of a new document. It also reports an `if let` without an `else` on the `kind` of such an entry of any document's library. Look the brush up by its name, `vectorcraft_brush::find(&d, "3 pt. Round").unwrap()`, or by its kind.
 
-The rule does not report an assertion about the name of the entry, a list that the test has changed, or a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
+The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
 
 ## Tests
 

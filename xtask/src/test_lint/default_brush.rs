@@ -12,7 +12,8 @@
 //! `iter().nth(0)` of them. The library of a document counts in two cases:
 //!
 //! - `d` is a local that holds `Document::new(…)`, `Document::new_with_mode(…)`, a clone of such a
-//!   local or what a function of the file that makes one returns, and nothing has stored brushes in it.
+//!   local or what a function of the file that makes one returns, and nothing can have stored brushes in
+//!   it: `d` has no `mut`, or the code before the read stores no brushes in any document.
 //! - The entry's `kind` is the value of an `if let` without an `else`, whatever the document: the test
 //!   goes on when the brush is of another type.
 //!
@@ -22,7 +23,7 @@
 //!   and the other uses of that entry of the same list.
 //! - An entry of a list that the test has changed, and one that the test replaces (`lib[0] = nib`).
 //! - A slice, a loop, or a search with `find` or `position`.
-//! - The library of a document that the rule cannot follow.
+//! - The library of a document that the rule cannot follow, outside such an `if let`.
 //!
 //! The other lists of a new document have no such rule. It has no symbols or patterns of its own, and
 //! tests take a swatch or a graphic style by position as a base whose name and paint they replace.
@@ -30,9 +31,10 @@
 use std::cell::OnceCell;
 
 use super::flow::{Callable, Span, arguments, callables, called, path_start, plain_let, unborrowed, whole_call};
+use super::shared_process::type_head;
 use super::{
-    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, in_regions, inner_binding, is_assert_macro, is_assignment, is_ident,
-    let_binding, let_pattern_end, macro_calls, matching, norm, skip_ws, split_args, statement_end, use_leaves, words,
+    File, Hit, Rule, block_close, bound_at, calls_at, contains, enclosing_open, guard_arg_count, in_regions, inner_binding, is_assert_macro,
+    is_assignment, is_ident, let_binding, let_pattern_end, macro_calls, matching, norm, skip_ws, split_args, statement_end, use_leaves, words,
 };
 
 /// How many locals and functions the rule follows from a document to `Document::new`.
@@ -43,6 +45,14 @@ const READS: &[&str] = &["as_slice", "clone", "contains", "get", "is_empty", "it
 
 /// The methods that give the entries of a list, or a list or an iterator of all of them in order.
 const PASSES: &[&str] = &["as_slice", "clone", "cloned", "copied", "into_iter", "iter", "iter_mut", "to_vec"];
+
+/// An expression that takes an entry of a list by its position.
+#[derive(Clone, Copy)]
+struct Entry {
+    span: Span,
+    /// `None` for the last entry.
+    index: Option<usize>,
+}
 
 /// A name that a document can be changed through.
 struct Document {
@@ -84,24 +94,49 @@ impl Source<'_> {
             return false;
         }
         let path = String::from_utf8_lossy(&m[path_start(m, at)..at]).into_owned();
-        if self.file.path.starts_with("crates/brush/") {
-            return ["", "crate::", "super::", "crate::defaults::"].contains(&path.as_str())
-                && !self.callables().iter().any(|c| c.scope.is_none() && c.name == name);
+        // `let defaults = || [7];` hides the function.
+        if path.is_empty() && bound_at(m, name.as_bytes(), at) {
+            return false;
         }
-        let imported = |leaf: &str| {
-            words(m, b"use", 0, m.len()).into_iter().any(|at| {
-                let tree = String::from_utf8_lossy(&m[at + "use".len()..statement_end(m, at)]).into_owned();
-                // One space between words, as around `as`, and none beside a bracket or a `::`.
-                let tree = tree.split_whitespace().collect::<Vec<_>>().join(" ").replace(", ", ",").replace("{ ", "{").replace(" }", "}");
-                use_leaves(&tree).iter().any(|own| own == leaf)
-            })
-        };
+        // A call without a path runs no method.
+        let function = |c: &&Callable| c.scope.is_none() && c.name == name && type_head(m, c.span.0).is_none();
+        let functions = || self.callables().iter().filter(function).map(|c| c.span.0).collect::<Vec<_>>();
+        if self.file.path.starts_with("crates/brush/") {
+            return ["", "crate::", "super::", "crate::defaults::"].contains(&path.as_str()) && functions().is_empty();
+        }
         match path.as_str() {
             "vectorcraft_brush::" => true,
-            "brush::" => ["vectorcraft_brush as brush", "vectorcraft_brush::self as brush"].into_iter().any(imported),
-            "" => imported(&format!("vectorcraft_brush::{name}")),
+            "brush::" => self.imported("brush", at, &["vectorcraft_brush as brush", "vectorcraft_brush::self as brush"], &[]),
+            "" => self.imported(name, at, &[&format!("vectorcraft_brush::{name}")], &functions()),
             _ => false,
         }
+    }
+
+    /// Whether `name` at `at` is one of the imports `leaves`. The `use` of an inner block or module
+    /// hides one around it, and so does an item of the name that starts at one of `others`. A
+    /// `use super::brush;` only passes on the one around it.
+    fn imported(&self, name: &str, at: usize, leaves: &[&str], others: &[usize]) -> bool {
+        let m = self.m;
+        let imports = words(m, b"use", 0, m.len()).into_iter().filter_map(|from| {
+            let tree = String::from_utf8_lossy(&m[from + "use".len()..statement_end(m, from)]).into_owned();
+            // One space between words, as around `as`, and none beside a bracket or a `::`.
+            let tree = tree.split_whitespace().collect::<Vec<_>>().join(" ").replace(", ", ",").replace("{ ", "{").replace(" }", "}");
+            let gives = |leaf: &String| match leaf.rsplit_once(" as ") {
+                Some((_, own)) => own == name,
+                None => {
+                    let (module, own) = leaf.trim_end_matches("::self").rsplit_once("::").unwrap_or(("", leaf));
+                    own == name && !module.split("::").all(|part| ["super", "self", "crate"].contains(&part))
+                }
+            };
+            let own: Vec<String> = use_leaves(&tree).into_iter().filter(gives).collect();
+            (!own.is_empty()).then(|| (from, own.iter().any(|leaf| leaves.contains(&leaf.as_str()))))
+        });
+        let found = imports.chain(others.iter().map(|&from| (from, false)));
+        let around = found.filter_map(|(from, brush)| {
+            let open = enclosing_open(m, from);
+            (open < Some(at) && at < block_close(m, from)).then_some((open, brush))
+        });
+        around.max().is_some_and(|(_, brush)| brush)
     }
 
     /// The entries that the test takes by position from the list that the call at `at` gives.
@@ -111,53 +146,57 @@ impl Source<'_> {
         let Some(end) = matching(m, skip_ws(m, at + name.len())).map(|close| close + 1) else { return vec![] };
         let mut gates = vec![start];
         let mut entries = match self.taken(end) {
-            Some(taken) => vec![(start, taken)],
+            Some((end, index)) => vec![Entry { span: (start, end), index }],
             None => {
                 let Some((bound, list)) = self.bound(start, end) else { return vec![] };
                 gates.push(bound);
                 self.all_taken(&list, bound, start)
             }
         };
-        // `lib.first()` is the `lib[0]` that an assertion names.
-        let text = |(from, to): Span| norm(&m[from..to]);
-        let place = |entry: Span| text(entry).replace(".first_mut()", "[0]").replace(".first()", "[0]").replace(".last_mut()", ".last()");
-        let checked: Vec<_> = entries.iter().copied().filter(|&entry| self.is_checked(entry)).map(place).collect();
-        entries.retain(|&entry| !checked.contains(&place(entry)));
+        // `lib.first()` and `lib.get(0)` are the `lib[0]` that an assertion names.
+        let checked: Vec<_> = entries.iter().filter(|entry| self.is_checked(entry.span)).map(|entry| entry.index).collect();
+        entries.retain(|entry| !checked.contains(&entry.index));
         if name == "library" && !entries.is_empty() {
             match arguments(m, at).first().and_then(|&document| self.new_document(document, FUEL)) {
                 Some(made) => gates.push(made),
-                None => entries.retain(|&entry| self.passes_over(entry)),
+                None => entries.retain(|entry| self.passes_over(entry.span)),
             }
         }
         let list = if name == "defaults" { "the default library" } else { "the brush library of a document" };
-        let hit = |entry: Span| {
-            let note = format!("takes a brush of {list} by its position: `{}`", text(entry));
-            let mut hit = self.file.hit(entry.0, Rule::DefaultBrush, self.file.test_at(entry.0), note);
-            hit.last = self.file.lines.of(entry.1);
+        let hit = |Entry { span: (from, to), .. }: Entry| {
+            let note = format!("takes a brush of {list} by its position: `{}`", norm(&m[from..to]));
+            let mut hit = self.file.hit(from, Rule::DefaultBrush, self.file.test_at(from), note);
+            hit.last = self.file.lines.of(to);
             hit.gates.extend(gates.iter().map(|&at| self.file.lines.of(at)));
             hit
         };
         entries.into_iter().map(hit).collect()
     }
 
-    /// The end of the expression that takes one entry by position from the list that ends at `at`.
-    fn taken(&self, mut at: usize) -> Option<usize> {
+    /// The end of the expression that takes one entry by position from the list that ends at `at`, and
+    /// the entry's index: `None` for the last one.
+    fn taken(&self, mut at: usize) -> Option<(usize, Option<usize>)> {
         let m = self.m;
-        let digits = |(from, to): Span| {
+        // `3`, `1_0` and `3usize`
+        let number = |(from, to): Span| {
             let index = m[from..to].trim_ascii();
-            index.first().is_some_and(u8::is_ascii_digit) && index.iter().all(|&c| is_ident(c))
+            let digits = index.iter().take_while(|&&c| c.is_ascii_digit() || c == b'_').filter(|&&c| c != b'_');
+            let digits: String = digits.map(|&c| char::from(c)).collect();
+            digits.parse::<usize>().ok().filter(|_| index.iter().all(|&c| is_ident(c)))
         };
+        let mut skipped = 0usize;
         loop {
             at = skip_ws(m, at);
             if m.get(at) == Some(&b'[') {
                 let close = matching(m, at)?;
-                return digits((at + 1, close)).then_some(close + 1);
+                return Some((close + 1, Some(number((at + 1, close))?)));
             }
             let (method, args, end) = self.method(at)?;
             match method {
-                "first" | "last" | "first_mut" | "last_mut" | "pop" | "next" => return Some(end),
-                "get" | "get_mut" | "nth" | "remove" | "swap_remove" => return digits(args).then_some(end),
-                "skip" if digits(args) => at = end,
+                "first" | "first_mut" | "next" => return Some((end, Some(skipped))),
+                "last" | "last_mut" | "pop" => return Some((end, None)),
+                "get" | "get_mut" | "nth" | "remove" | "swap_remove" => return Some((end, Some(skipped.saturating_add(number(args)?)))),
+                "skip" => (at, skipped) = (end, skipped.saturating_add(number(args)?)),
                 _ if PASSES.contains(&method) => at = end,
                 _ => return None,
             }
@@ -190,10 +229,12 @@ impl Source<'_> {
     }
 
     /// The entries that the code after the `let` at `bound` takes by position from `list`, up to where it
-    /// changes the list.
-    fn all_taken(&self, list: &str, bound: usize, value: usize) -> Vec<Span> {
+    /// changes the list, without the ones that it has replaced.
+    fn all_taken(&self, list: &str, bound: usize, value: usize) -> Vec<Entry> {
         let m = self.m;
-        let mut entries = vec![];
+        let (mut entries, mut replaced) = (vec![], vec![]);
+        // The length of the list is not known here, so `lib[13]` can be the replaced `lib.last()`.
+        let own_brush = |replaced: &[Option<usize>], index: Option<usize>| replaced.iter().any(|r| *r == index || r.is_none() != index.is_none());
         let own = |at: usize| let_binding(m, list.as_bytes(), at) == Some(bound) && inner_binding(m, list, at).is_none_or(|inner| inner < bound);
         for at in words(m, list.as_bytes(), statement_end(m, value), block_close(m, bound)) {
             let head = m[..at].trim_ascii_end();
@@ -202,11 +243,16 @@ impl Source<'_> {
             }
             let after = at + list.len();
             let taken = self.taken(after);
-            // `lib[0] = nib;` puts another brush there.
-            if is_assignment(m, skip_ws(m, taken.unwrap_or(after))) {
-                break;
+            match taken {
+                // `lib[0] = nib;` and `*lib.first_mut().unwrap() = nib;` put another brush there.
+                Some((end, index)) if is_assignment(m, skip_ws(m, self.unwrapped(end))) => {
+                    replaced.push(index);
+                    continue;
+                }
+                Some((end, index)) if !own_brush(&replaced, index) => entries.push(Entry { span: (at, end), index }),
+                None if is_assignment(m, skip_ws(m, after)) => break,
+                _ => {}
             }
-            entries.extend(taken.map(|end| (at, end)));
             let changes = |method: &str| !READS.contains(&method) && !["first", "first_mut", "last", "last_mut"].contains(&method);
             if self.method(after).is_some_and(|(method, ..)| changes(method)) || taken.is_none() && head.ends_with(b"mut") {
                 break;
@@ -233,9 +279,14 @@ impl Source<'_> {
             && self.in_assertion(from)
     }
 
+    /// Whether `at` is in what an assertion checks, not in its message.
     fn in_assertion(&self, at: usize) -> bool {
-        let asserts = macro_calls(self.m, 0, self.m.len()).into_iter().filter(|a| is_assert_macro(&a.name));
-        asserts.into_iter().any(|a| a.args.iter().any(|&(from, to)| from <= at && at < to))
+        let mut asserts = macro_calls(self.m, 0, self.m.len()).into_iter().filter(|a| is_assert_macro(&a.name));
+        asserts.any(|a| {
+            // Which arguments of another macro (`assert_matches!`) are its message is not known.
+            let checked = Some(guard_arg_count(&a.name)).filter(|&count| count > 0).unwrap_or(a.args.len());
+            a.args.iter().take(checked).any(|&(from, to)| from <= at && at < to)
+        })
     }
 
     /// Whether the kind of the entry at `from..to` is the value of an `if let` without an `else`.
@@ -281,7 +332,9 @@ impl Source<'_> {
             return None;
         }
         let new = self.gives_document(value, place.flatten(), fuel);
-        (new && self.keeps_brushes((value.1, at), &[Document { name: name.to_owned(), reference: false }], &mut vec![])).then_some(bound)
+        // A local stays as it was made when its `let` has no `mut`, also not in a `&mut own` that it holds.
+        let fixed = words(m, b"mut", bound, statement_end(m, equals)).is_empty();
+        (new && (fixed || self.keeps_brushes((value.1, at), &[Document { name: name.to_owned(), reference: false }], &mut vec![]))).then_some(bound)
     }
 
     /// Whether the expression in `span`, or the part of a tuple at `place` in it, is a new document with
@@ -333,7 +386,7 @@ impl Source<'_> {
 
     /// Whether the code in `span`, with the functions of the file that it calls, stores no brushes in a
     /// document, and lends the documents `names` to no method and no function of another file that can
-    /// change them.
+    /// change them. Which document a `store` writes to is not followed.
     fn keeps_brushes(&self, (from, to): Span, names: &[Document], seen: &mut Vec<usize>) -> bool {
         let m = self.m;
         let stores = ["unknown", "DOC_KEY"].iter().any(|word| !words(m, word.as_bytes(), from, to).is_empty());
@@ -436,6 +489,7 @@ mod tests {
         fn copied() -> Document {\n    let (d, _) = doc_line();\n    d\n}\n\
         fn stored() -> Document {\n    let mut d = Document::new(9.0, 9.0);\n    vectorcraft_brush::store(&mut d, &[nib()]);\n    d\n}\n\
         fn put(d: &mut Document) {\n    vectorcraft_brush::append(d, &[nib()]);\n}\n\
+        fn renamed(d: &mut Document) {\n    let doc = d;\n    vectorcraft_brush::store(doc, &[nib()]);\n}\n\
         fn prepare(d: &mut Document) {\n    kit::add_brushes(d);\n}\n\
         fn lent<'a>(d: &'a mut Document) {\n    kit::add_brushes(&mut *d);\n}\n\
         fn pair() -> (Document, Document) {\n    let d = Document::new(9.0, 9.0);\n    (d, load(FILE).unwrap())\n}\n\
@@ -468,11 +522,29 @@ mod tests {
             "edit(|d| {\nlet mut lib = vectorcraft_brush::library(d);\nif let BrushKind::Calligraphic(c) = &mut lib.first_mut().unwrap().kind {\nc.size = 9.0;\n}\n});",
             "edit(|d| {\nlet mut lib = vectorcraft_brush::library(d);\nif let BrushKind::Calligraphic(c) = &mut lib[0].kind && c.size < max(9.0, 2.0) {\nc.size = 9.0;\n}\n});",
             "let lib = vectorcraft_brush::defaults();\nassert_eq!(lib[0].name, \"3 pt. Round\");\nlet b = &lib[3];",
+            "let lib = vectorcraft_brush::defaults();\nassert_eq!(lib.get(0).unwrap().name, \"3 pt. Round\");\nlet b = lib.get(1).unwrap();",
+            "let lib = vectorcraft_brush::defaults();\nassert_eq!(lib[0].name, \"3 pt. Round\");\nlet b = lib.iter().skip(1).next().unwrap();",
+            // Another entry is replaced.
+            "let mut lib = vectorcraft_brush::defaults().to_vec();\nlib[0] = nib();\nlet b = &lib[1];",
+            // The brushes are stored in another document: `d` has no `mut`.
+            "let d = Document::new(9.0, 9.0);\nlet mut other = Document::new(9.0, 9.0);\nvectorcraft_brush::store(&mut other, &[nib()]);\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let d = Document::new(9.0, 9.0);\nlet mut other = Document::new(9.0, 9.0);\nvectorcraft_brush::store(&mut other, &vectorcraft_brush::library(&d));\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let d = Document::new(9.0, 9.0);\nedit(|d| vectorcraft_brush::store(d, &[nib()]));\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "use vectorcraft_brush::defaults;\nimpl Kit {\nfn defaults(&self) -> Brush {\ndefaults()[0].clone()\n}\n}",
+            // The `let` is in another block than the call.
+            "use vectorcraft_brush::defaults;\n{\nlet defaults = || [7];\n}\nlet b = defaults()[0].clone();",
         ] {
             assert_eq!(in_test(body), 1, "{body}");
         }
         assert_eq!(in_test("let lib = vectorcraft_brush::defaults();\nlet a = lib[0].clone();\nlet b = lib[1].clone();"), 2, "each entry");
+        for message in ["assert!(ready, \"brush: {}\", lib[0].name);", "assert_eq!(n, 14, \"brush: {}\", lib[0].name);"] {
+            let body = format!("let lib = vectorcraft_brush::defaults();\n{message}\nlet b = &lib[0];");
+            assert_eq!(in_test(&body), 2, "a name in a message is not checked: {message}");
+        }
         assert_eq!(hits_in("crates/brush/src/tests.rs", "#[test]\nfn t() {\nlet b = defaults()[0].clone();\n}\n").len(), 1);
+        let passed_on =
+            "use vectorcraft_brush as brush;\nmod tests {\nuse super::brush;\n#[test]\nfn t() {\nlet b = brush::defaults()[0].clone();\n}\n}\n";
+        assert_eq!(hits(passed_on).len(), 1, "an import of the module around");
     }
 
     #[test]
@@ -486,6 +558,10 @@ mod tests {
             // The order of the library is what the test is about.
             "assert_eq!(vectorcraft_brush::defaults()[0].name, \"3 pt. Round\");",
             "let lib = vectorcraft_brush::defaults();\nassert_eq!(lib.first().map(|b| b.name.as_str()), Some(\"3 pt. Round\"));\nlet b = &lib[0];",
+            "let lib = vectorcraft_brush::defaults();\nassert_eq!(lib.get(0).unwrap().name, \"3 pt. Round\");\nlet b = &lib[0];",
+            "let lib = vectorcraft_brush::defaults();\nassert_eq!(lib[3].name, \"Flat\");\nlet b = lib.iter().skip(1).nth(2).unwrap();",
+            "let lib = vectorcraft_brush::defaults();\nassert!(lib[0].name == \"3 pt. Round\", \"another brush is first\");\nlet b = &lib[0];",
+            "let lib = vectorcraft_brush::defaults();\nassert_matches!(lib[0].name.as_str(), \"3 pt. Round\");\nlet b = &lib[0];",
             // The library is not the default one.
             "let d = stored();\nlet b = &vectorcraft_brush::library(&d)[0];",
             "let mut d = Document::new(9.0, 9.0);\nvectorcraft_brush::store(&mut d, &[nib()]);\nlet b = &vectorcraft_brush::library(&d)[0];",
@@ -506,10 +582,28 @@ mod tests {
             // The test changes the list first, or replaces the entry.
             "let mut lib = vectorcraft_brush::defaults().to_vec();\nlib.insert(0, nib());\nlet b = &lib[0];",
             "let mut lib = vectorcraft_brush::defaults().to_vec();\nlib[0] = nib();\nlet b = &lib[0];",
+            "let mut lib = vectorcraft_brush::defaults().to_vec();\n*lib.first_mut().unwrap() = nib();\nlet b = &lib[0];",
+            "let mut lib = vectorcraft_brush::defaults().to_vec();\n*lib.last_mut().unwrap() = nib();\nlet b = &lib[13];",
+            "let mut lib = vectorcraft_brush::defaults().to_vec();\nlib[13] = nib();\nlet b = lib.last().unwrap();",
+            "let mut lib = vectorcraft_brush::defaults().to_vec();\nlib = nibs();\nlet b = &lib[0];",
+            // A closure can store in the document that it is given.
+            "let put = |d: &mut Document| vectorcraft_brush::store(d, &[nib()]);\nlet mut d = Document::new(9.0, 9.0);\nput(&mut d);\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut d = Document::new(9.0, 9.0);\nlet put = |d: &mut Document| vectorcraft_brush::store(d, &[nib()]);\nput(&mut d);\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut d = Document::new(9.0, 9.0);\nd.edit(|d| vectorcraft_brush::store(d, &[nib()]));\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut d = Document::new(9.0, 9.0);\nd.edit(|t| vectorcraft_brush::store(t, &[nib()]));\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut d = Document::new(9.0, 9.0);\nrenamed(&mut d);\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut d = Document::new(9.0, 9.0);\nlet put = |t: &mut Document| vectorcraft_brush::store(t, &[nib()]);\nd.edit(put);\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut d = Document::new(9.0, 9.0);\nlet mut other = Document::new(9.0, 9.0);\nvectorcraft_brush::store(&mut other, &[nib()]);\nd.clone_from(&other);\nlet b = &vectorcraft_brush::library(&d)[0];",
+            "let mut own = Document::new(9.0, 9.0);\nlet (d, n) = (&mut own, 1);\nvectorcraft_brush::store(d, &[nib()]);\nlet b = &vectorcraft_brush::library(d)[0];",
+            "let mut own = Document::new(9.0, 9.0);\nlet d = &mut own;\nvectorcraft_brush::store(d, &[nib()]);\nlet b = &vectorcraft_brush::library(d)[0];",
             // Other lists of the same name.
             "let b = parser::defaults()[0].clone();",
             "let b = defaults()[0].clone();",
             "let b = brush::defaults()[0].clone();",
+            "use vectorcraft_brush::defaults;\nassert!(!defaults().is_empty());\nlet defaults = || [7];\nassert_eq!(defaults()[0], 7);",
+            "use vectorcraft_brush::defaults;\n{\nuse parser::defaults;\nlet b = defaults()[0].clone();\n}",
+            "use vectorcraft_brush::defaults;\n{\nfn defaults() -> [u8; 1] {\n[7]\n}\nlet b = defaults()[0];\n}",
+            "{\nuse vectorcraft_brush::defaults;\n}\nlet b = defaults()[0].clone();",
             "let nib = brush_library().remove(0);",
         ] {
             assert_eq!(in_test(body), 0, "{body}");
