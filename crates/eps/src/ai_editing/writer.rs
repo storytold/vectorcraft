@@ -302,9 +302,9 @@ pub(super) struct Writer<'a> {
     styled_copy: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
-    /// The type of the document's own tree whose dictionary is being written on `%_` lines, after
-    /// its art style's drawn look ([`Self::styled_object`]).
-    bound_type: Option<NodeId>,
+    /// The `%_` lines and nesting ([`Self::hidden`], [`Self::nest`]) at which an object of the
+    /// document's own tree is being written after its art style's drawn look ([`Self::styled_object`]).
+    own_level: Option<(u32, u32)>,
     /// The objects bound to variables so far, in the order they are written: each one's id, its XML
     /// id and the variables it is bound to ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
@@ -422,9 +422,8 @@ pub(super) struct Writer<'a> {
     blend_budget: usize,
     /// The entries naming a blend's key object in its dictionary, and the key's id.
     blend_role: Option<(NodeId, String)>,
-    /// The visibility variables that the dictionary of the object of this id is written with: of an
-    /// object whose dictionary is on `%_` lines ([`Self::styled_object`]), or of a clipping path, for
-    /// its paint written apart ([`Self::clip_paint_part`]).
+    /// The visibility variables that the dictionary of the object of this id is written with: of a
+    /// clipping path, for its paint written apart ([`Self::clip_paint_part`]).
     lent_bound: Option<(NodeId, Vec<String>)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
@@ -468,7 +467,7 @@ impl<'a> Writer<'a> {
             other_rgb: false,
             styled_copy: false,
             typed: false,
-            bound_type: None,
+            own_level: None,
             bound: vec![],
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
@@ -1069,12 +1068,12 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type and on objects whose style only
-    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
-    /// ([`Self::with_style`]). `None` when it is written as its art.
+    /// graph, and without an art style anywhere in it but on objects that a graph's art has without
+    /// one ([`styles::plain_in_graphs`]), which are written so there ([`Self::with_style`]). `None`
+    /// when it is written as its art.
     fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
+            styled.get(&n.id).is_some_and(|orig| !styles::plain_in_graphs(orig))
                 || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;

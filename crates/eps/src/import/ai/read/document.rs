@@ -1805,6 +1805,7 @@ impl<'a> Reader<'a> {
             slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
             restyled: self.restyled,
+            restyled_instances: self.restyled_instances,
             placeholders: self.placeholders,
             placed_elsewhere: self.placed_elsewhere,
             placed_pages: self.placed_pages,

@@ -9781,6 +9781,65 @@ fn a_group_with_a_listed_style_is_linked() {
     assert_eq!(a[0].extras().graphic_style, Some(1));
 }
 
+/// An instance of the symbol `Dot`, 8 points wide, after its drawn look: a square, or with `live` the
+/// instance itself. It has the art style `name`.
+fn styled_instance(name: &str, live: bool) -> String {
+    let own = instance("Dot", [2.0, 0.0, 0.0, -2.0, 20.0, 50.0]);
+    let look = if live { own.clone() } else { format!("{RED}{}f\n", rect_path(16.0, 46.0, 24.0, 54.0)) };
+    let hidden: String = own.lines().map(|l| format!("%_{l}\n")).collect();
+    format!("0 Ae\nu\n{look}U\n1 0.6 0 2 0 Xy\n6 () XW\n%_0 1 0 0 0 Xy\n{hidden}1 ({name}) XW\n")
+}
+
+/// A symbol instance with a style of effects alone comes in as the instance, with the effects live
+/// and the look's transparency. One whose style has a fill, and one in a symbol's art, stay as they
+/// are drawn.
+#[test]
+fn a_symbol_instance_takes_a_style_of_effects() {
+    let styles = styles_and_list(&[shadow_style("Shadow"), fill_style("Blue", "0 0 0 0 0 0 1 Xa\n")], &["Shadow", "Blue"]);
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Shadow", true))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(&a[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot"), "{a:#?}");
+    let effects: Vec<&str> = a[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!((effects, a[0].opacity), (vec!["stylize.dropShadow"], 0.6));
+    // Its look holds the instance, whose area is left out of the comparison with the page.
+    assert_eq!(r.restyled_instances, [a[0].id]);
+
+    let r = read_ok(&(styles.clone() + &symbols(&symbol("Dot", &dot(), 5)) + &layer(&styled_instance("Blue", false))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(!matches!(a[0].kind, NodeKind::SymbolInstance { .. }), "{a:#?}");
+
+    let outer = symbols(&(symbol("Dot", &dot(), 5) + &symbol("Outer", &styled_instance("Shadow", false), 5)));
+    let placed = layer(&instance("Outer", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+    let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{outer}{placed}"));
+    let Some(outer) = r.doc.symbols.iter().find(|s| s.name == "Outer") else { panic!("{:#?}", r.doc.symbols) };
+    let mut live = 0;
+    vectorcraft_doc::swatches::walk_with_masks(&outer.art, &mut |n| live += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(live, 0, "{:#?}", outer.art);
+}
+
+/// An envelope on `%_` lines after its drawn look takes its style across the plugin's `XP`: a live
+/// envelope, whose drawn art, kept in case it takes its place again, takes the style too, and one
+/// that stays its drawn art.
+#[test]
+fn an_envelope_takes_a_style_of_effects_live_or_as_its_drawn_art() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let apart = format!("{RED}{}f\n", rect_path(30.0, 10.0, 170.0, 90.0));
+    for (drawn, live) in [(envelope_content(), true), (apart, false)] {
+        let own = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), ENVELOPE_KEYS, &envelope_content(), 2, &drawn);
+        let hidden: String = own.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+        let r = read_ok(&(styles.clone() + &layer(&format!("0 Ae\nu\n{drawn}U\n1 0.6 0 2 0 Xy\n0 0 Xd\n6 () XW\n{hidden}1 (Shadow) XW\n"))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "live: {live}: {a:#?}");
+        assert_eq!(matches!(a[0].kind, NodeKind::Envelope { .. }), live, "{:#?}", a[0]);
+        let look = |n: &Node| (n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), n.opacity, n.blend);
+        assert_eq!(look(&a[0]), (vec!["stylize.dropShadow".to_string()], 0.6, BlendMode::Multiply), "live: {live}");
+        let kept: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, look(n))).collect();
+        assert_eq!(kept, if live { vec![(a[0].id, look(&a[0]))] } else { vec![] });
+    }
+}
+
 #[test]
 fn an_object_whose_transparency_differs_from_its_listed_style_is_not_linked() {
     let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");

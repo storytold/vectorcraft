@@ -676,6 +676,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
+        self.envelope_ended = false;
         self.legacy_apart = None;
         if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
             self.layer_state = None;
@@ -832,7 +833,8 @@ impl<'a> Reader<'a> {
         use crate::import::ai::style::{ArtStyle, StyleItem};
         let code = Self::nums(vals).last().copied().unwrap_or(0.0);
         let style = vals.iter().rev().find_map(|v| self.names.text(v)).unwrap_or_default();
-        let after = std::mem::take(&mut self.after_object);
+        // An envelope's plugin `XP` comes between its art and its style.
+        let after = std::mem::take(&mut self.after_object) | std::mem::take(&mut self.envelope_ended);
         // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
         if code == 6.0 {
             self.layer_state = None;
@@ -913,7 +915,8 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
-        let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
+        let keeps_look = unchecked || unresolved_instance(object, self.symbol.is_some());
+        let appearance = self.styles.get(&style).filter(|st| !keeps_look && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
                 look,
@@ -988,6 +991,7 @@ impl<'a> Reader<'a> {
             if let Some(b) = left_out {
                 self.restyled.push(b);
             }
+            note_instance(&mut self.restyled_instances, &object, !hidden && look.visible);
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own.
@@ -1007,6 +1011,7 @@ impl<'a> Reader<'a> {
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+            style_drawn_envelope(&mut self.envelopes_drawn, &object);
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
             // what it holds.
             self.hidden_ids.remove(&object.id);
@@ -1526,6 +1531,12 @@ fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
     matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && checks > 0
 }
 
+/// Is `object` a symbol instance in a symbol's art? It keeps its drawn look: whether the file has the
+/// symbol it names is known only once all symbols are read ([`Reader::check_symbols`]).
+fn unresolved_instance(object: &Node, in_symbol: bool) -> bool {
+    in_symbol && matches!(object.kind, NodeKind::SymbolInstance { .. })
+}
+
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
 /// `None` when it has none or more than one, or when the stroke's widths would not show even with
 /// nothing past it in the comparison ([`WeighedStroke::new`]).
@@ -1547,11 +1558,32 @@ pub(super) fn show_members(n: &mut Node) {
     }
 }
 
+/// Give the drawn art of envelope `object`, the last of `drawn` ([`super::Structure::envelopes_drawn`])
+/// when it is one, the appearance and transparency `object` took from its art style and look: the art
+/// may take the envelope's place again.
+fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
+    let Some((id, art)) = drawn.last_mut() else { return };
+    if *id == object.id {
+        art.appearance = object.appearance.clone();
+        (art.opacity, art.blend, art.isolate, art.knockout, art.knockout_shape) =
+            (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape);
+    }
+}
+
+/// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
+/// it is a visible symbol instance whose look `shows`: the look may hold the instance itself, whose box
+/// is known only with its symbol's art.
+fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
+    if shows && object.visible && matches!(object.kind, NodeKind::SymbolInstance { .. }) {
+        instances.push(object.id);
+    }
+}
+
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.
 const PATTERN_KEY: &str = "\u{1}pattern ";
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
-/// this reads, asks a group for fills or strokes, has Pathfinder effects on anything but a group
+/// this reads, asks a group or symbol instance for fills or strokes, has Pathfinder effects on anything but a group
 /// with no fills or strokes, or moves the outline of an object it isn't read on ([`moves_with`]).
 fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, paints: &StylePaints) -> Option<Appearance> {
     use crate::import::ai::style::StyleItem;
@@ -1561,9 +1593,11 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // One Warp on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_warp = !st.simple && image_warps(object, st);
-    // A symbol instance draws its symbol's art: it keeps its drawn look.
+    // A symbol instance draws its symbol's art: fills and strokes in its style paint over that art,
+    // which its own fills and strokes stain instead, so it keeps its drawn look.
+    let instance = matches!(object.kind, NodeKind::SymbolInstance { .. });
     if !st.plain
-        || matches!(object.kind, NodeKind::SymbolInstance { .. })
+        || (instance && !st.items.is_empty())
         // The caller checks a stroke with one centered width array against a look that draws.
         || (!slot && !st.simple && !stacked && !image_warp && !st.uneven)
         || (object.is_container() && !slot && !matches!(object.kind, NodeKind::Compound { .. }) && !st.items.is_empty())

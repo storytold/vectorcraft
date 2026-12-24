@@ -234,6 +234,9 @@ pub struct Structure {
     /// Where the drawn looks lay that objects read with their art style took the place of (the
     /// document's coordinates): the page draws Illustrator's rendering of those styles there.
     pub restyled: Vec<Rect>,
+    /// The visible symbol instances read with their art style, whose drawn look may hold the instance:
+    /// their boxes, measured once their symbols' type is made, are left out as [`Self::restyled`] is.
+    pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
     /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the
     /// image's pixels.
@@ -609,6 +612,9 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
+    /// An envelope's plugin `XP` was just read: the envelope, or the drawn art it stays, is the last
+    /// child of the innermost frame, and its style marker ([`Reader::style_marker`]) may follow.
+    envelope_ended: bool,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
@@ -768,6 +774,8 @@ struct Reader<'a> {
     palette: super::palette::Palette,
     /// See [`Structure::restyled`].
     restyled: Vec<Rect>,
+    /// See [`Structure::restyled_instances`].
+    restyled_instances: Vec<NodeId>,
     /// See [`Structure::placeholders`].
     placeholders: Vec<Rect>,
     /// See [`Structure::placed_elsewhere`].
@@ -1001,6 +1009,7 @@ impl<'a> Reader<'a> {
             place: None,
             foreign_data: None,
             after_object: false,
+            envelope_ended: false,
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
@@ -1068,6 +1077,7 @@ impl<'a> Reader<'a> {
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
+            restyled_instances: vec![],
             placeholders: vec![],
             placed_elsewhere: vec![],
             placed_pages: vec![],

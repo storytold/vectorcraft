@@ -13,14 +13,16 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::bez::subpaths;
-use craft_geom::{BezPath, FillRule, Rect, Shape};
+use craft_geom::{Affine, BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
-use super::{Writer, Xy, blend_code, compound_path, hide, texts};
+use super::blends::LiveBlend;
+use super::envelopes::Record;
+use super::{Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
@@ -29,7 +31,11 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes and images with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
+pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, knockout shapes and other objects that aren't written with their graphic style";
+
+/// The objects of a symbol instance written with an art style: its drawn look's group, the instance
+/// in it and the instance itself.
+const STYLED_INSTANCE: usize = 3;
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
 /// graphic style.
@@ -52,11 +58,15 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
 /// style or (paths and compound paths) with a paint stack ([`paint_stack`]) or a brush on a stroke, images with one Warp
-/// ([`warped_image`]), and type with fills, strokes or live effects of its own or linked to a graphic
-/// style ([`Writer::with_style`] tells which of it is), without Opacity & Mask Define
+/// ([`warped_image`]), symbol instances with live effects or linked to a graphic style, gradient
+/// meshes, blends without an opacity mask and envelopes without type, with such effects or such a
+/// link, nothing baking changes and no fills or strokes of their own, and type with
+/// fills, strokes or live effects of its own or linked to a graphic
+/// style ([`Writer::with_style`] tells which of these are), without Opacity & Mask Define
 /// Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
-/// groups, none with effects or anything baking changes.
+/// groups, none with effects or anything baking changes; a clipping group clips by a path or
+/// compound path with points, and no other member needs a style of its own ([`clips_plain_art`]).
 pub(in crate::ai_editing) fn styled_objects(doc: &Document) -> StyledMap {
     styled_in(&doc.layers, true)
 }
@@ -208,11 +218,47 @@ fn candidate(n: &Node, wrapping: bool) -> bool {
     match &n.kind {
         NodeKind::Path { path, guide: false, clipping: false, .. } => has_points(path),
         NodeKind::Compound { .. } => has_points(&compound_path(n)),
-        NodeKind::Group { children, clip: false } => !n.is_compound_shape() && children.iter().all(|c| plain_member(c)),
+        NodeKind::Group { children, clip } => {
+            !n.is_compound_shape() && (!clip || clips_plain_art(children)) && children.iter().all(|c| plain_member(c))
+        }
         NodeKind::Image(_) => warped_image(n),
-        NodeKind::Text(_) => true,
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } => true,
+        NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } => {
+            let read = match n.kind {
+                NodeKind::Blend { .. } => n.extras().mask.is_none(),
+                // The reader makes such an envelope once its type is laid out, after it reads styles.
+                NodeKind::Envelope { .. } => !holds_type(n),
+                _ => true,
+            };
+            read && n.appearance.items.is_empty() && !bakes_members(n)
+        }
         _ => false,
     }
+}
+
+/// Does the first of clipping group `children` clip by a path or compound path with points, and none of
+/// the others, which a group's style leaves without styles, need an art style of its own: for a brush, a
+/// paint stack ([`paint_stack`]) or a link to a graphic style?
+fn clips_plain_art(children: &[Arc<Node>]) -> bool {
+    fn needs_style(n: &Node) -> bool {
+        brushed(n) || paint_stack(n) || n.extras().graphic_style.is_some() || n.children().is_some_and(|c| c.iter().any(|c| needs_style(c)))
+    }
+    children.split_first().is_some_and(|(first, rest)| clip_path(first).is_some() && !rest.iter().any(|c| needs_style(c)))
+}
+
+/// Is `orig`, one of the [`styled_objects`], written without an art style in a graph, which then
+/// stays a graph: type, a symbol instance, a clipping group, a gradient mesh, a blend, an envelope or
+/// an object whose style only holds its fills and strokes ([`only_stacked`])?
+pub(super) fn plain_in_graphs(orig: &Node) -> bool {
+    matches!(
+        orig.kind,
+        NodeKind::Text(_)
+            | NodeKind::SymbolInstance { .. }
+            | NodeKind::Group { clip: true, .. }
+            | NodeKind::Mesh(_)
+            | NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+    ) || only_stacked(orig)
 }
 
 /// Is `n` type, or a group holding any?
@@ -290,7 +336,7 @@ fn paint_stack(n: &Node) -> bool {
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
 /// ([`paint_stack`]): without live effects, a graphic style or a brush?
-pub(super) fn only_stacked(n: &Node) -> bool {
+fn only_stacked(n: &Node) -> bool {
     n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
 }
 
@@ -986,9 +1032,18 @@ impl Writer<'_> {
     /// drawn look for the reader to take. A style of its own that isn't written leaves no gradient
     /// definition or warning behind.
     pub(super) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
-        if let NodeKind::Group { children, .. } = &orig.kind
+        // An instance's members are its symbol's art, which the reader has from the definition.
+        let symbols = self.symbol_doc;
+        let members = match &orig.kind {
+            NodeKind::Group { children, .. } => children.as_slice(),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                symbols.symbols.iter().find(|s| &s.name == symbol).map_or(&[][..], |s| std::slice::from_ref(&s.art))
+            }
+            _ => &[],
+        };
+        if !members.is_empty()
             && bakes_members(orig)
-            && (!children.iter().all(|c| self.member_keeps_outline(c)) || pathfinder_changes(orig, children))
+            && (!members.iter().all(|c| plain_member(c) && self.member_keeps_outline(c)) || pathfinder_changes(orig, members))
         {
             return None;
         }
@@ -1035,11 +1090,11 @@ impl Writer<'_> {
         Some(self.styles.object_style(text))
     }
 
-    /// Is member `m` of a styled group whose effects change its members' outlines (and each of its
-    /// own members) written on the outline those effects draw on: every fill and stroke as the
-    /// object paints it ([`Self::direct`], [`Self::direct_stroke`]), not as filled outlines, brush
-    /// art or pattern tiles, and no gradient that fits its object, which the effects would fit to
-    /// the new outline?
+    /// Is member `m` of a styled group, or of a styled instance's symbol, whose effects change its
+    /// members' outlines (and each of its own members) written on the outline those effects draw on:
+    /// every fill and stroke as the object paints it ([`Self::direct`], [`Self::direct_stroke`]), not
+    /// as filled outlines, brush art or pattern tiles, and no gradient that fits its object, which
+    /// the effects would fit to the new outline?
     fn member_keeps_outline(&self, m: &Node) -> bool {
         let items_keep = m.appearance.items.iter().all(|i| match i {
             AppearanceItem::Fill(f) => f.paint.is_none() || self.direct(&f.paint),
@@ -1067,21 +1122,46 @@ impl Writer<'_> {
     }
 
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
-    /// one that the reader reads as its appearance ([`Self::object_style`]). False, writing nothing,
-    /// when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
+    /// one that the reader reads as its appearance ([`Self::object_style`]) and room for it. False,
+    /// writing nothing, when there isn't. Type is written so on the layers only, outside symbols' art, opacity masks
     /// and the art of a graph written as a graph, and only when the text document holds its story
     /// ([`Self::styled_type`]), which is taken out again when it isn't written with a style. A style
     /// is looked for once: the outlines the type is written as without one have its id. Type that
-    /// baking made into its outlines warns here when it is written as them. Other objects of a graph
-    /// written as a graph have no style either, outside its opacity masks' art.
+    /// baking made into its outlines warns here when it is written as them. A symbol instance is
+    /// written so only when it is written as an instance ([`Self::styled_instance`]), and a gradient
+    /// mesh, blend or envelope only when it is written live ([`Self::live_art`]). Other objects of
+    /// a graph written as a graph have no style either, outside its opacity masks' art.
     pub(super) fn with_style(&mut self, n: &Node, orig: &Node) -> bool {
         let NodeKind::Text(t) = &orig.kind else {
             if self.in_graph && self.hidden == 0 {
                 return false;
             }
-            let Some(name) = self.object_style(n, orig) else { return false };
-            self.styled_object(n, orig, &name, None);
-            return true;
+            if matches!(orig.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. }) {
+                let budget = self.blend_budget;
+                let Some(live) = self.live_art(n) else { return false };
+                let name = self.object_style(n, orig);
+                let written = name.is_some_and(|name| self.styled_object(n, orig, &name, None, Some(&live)));
+                if !written {
+                    // Without a style, the blend takes its share again.
+                    self.blend_budget = budget;
+                }
+                return written;
+            }
+            if let NodeKind::SymbolInstance { symbol, xf } = &orig.kind
+                && !self.styled_instance(orig, symbol, *xf)
+            {
+                return false;
+            }
+            let Some(name) = self.object_style(n, orig) else {
+                // The entries that [`Self::styled_instance`] prepared.
+                if matches!(orig.kind, NodeKind::SymbolInstance { .. }) {
+                    self.instance_entries = None;
+                }
+                return false;
+            };
+            let left_out = self.left_out;
+            // Without room even for the start of it, the object is left out.
+            return self.styled_object(n, orig, &name, None, None) || self.left_out != left_out;
         };
         self.styled.remove(&orig.id);
         let on_layers = self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph;
@@ -1093,7 +1173,7 @@ impl Writer<'_> {
             let typed = self.styled_type(orig.id, t);
             name = typed.as_ref().and_then(|_| self.object_style(n, orig));
             let written = match (&name, &typed) {
-                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed)),
+                (Some(name), Some(typed)) => self.styled_object(n, orig, name, Some(typed), None),
                 _ => false,
             };
             if !written {
@@ -1105,6 +1185,50 @@ impl Writer<'_> {
         }
         // Without room for its objects, the type is left out, as other objects are.
         name.is_some()
+    }
+
+    /// Whether `orig`, an instance of `symbol` placed by `xf`, is written as an instance
+    /// ([`Self::live_instance`], which prepares its dictionary's entries) when it is written with an
+    /// art style: outside symbols' art, where the reader keeps an instance's drawn look, with
+    /// nothing but its effects that baking changes, and with room for its look's group, the instance
+    /// in it and the instance itself ([`STYLED_INSTANCE`]), kept before its symbol's definition is
+    /// written. Without that room it is written without a style, with the limit's warning.
+    fn styled_instance(&mut self, orig: &Node, symbol: &str, xf: Affine) -> bool {
+        if self.in_symbol || vectorcraft_effects::needs_bake(&without_effects(orig)) {
+            return false;
+        }
+        if self.objects.saturating_add(STYLED_INSTANCE) > self.max_objects {
+            self.warn(super::OBJECT_LIMIT);
+            return false;
+        }
+        let left_out = self.left_out;
+        self.objects += STYLED_INSTANCE;
+        let live = self.live_instance(orig, symbol, xf);
+        self.objects -= STYLED_INSTANCE;
+        if !live {
+            // A definition that doesn't fit is tried again when the instance is written without a style.
+            self.left_out = left_out;
+        }
+        live
+    }
+
+    /// What gradient mesh, blend or envelope `n` is written live with, apart from its effects, which its
+    /// art style holds; `None` when it is written as its art ([`Self::mesh_record`],
+    /// [`Self::live_blend`], [`Self::envelope_record`]). A blend's share of the reader's budget is
+    /// taken.
+    fn live_art(&mut self, n: &Node) -> Option<LiveArt> {
+        match &n.kind {
+            NodeKind::Mesh(m) => self.mesh_record(m).map(LiveArt::Mesh),
+            NodeKind::Blend { .. } => {
+                let plain = without_effects(n);
+                self.live_blend(&plain).map(|b| LiveArt::Blend(plain, b))
+            }
+            NodeKind::Envelope { .. } => {
+                let plain = without_effects(n);
+                self.envelope_record(&plain).map(|r| LiveArt::Envelope(plain, r))
+            }
+            _ => None,
+        }
     }
 
     /// The story of type `t` of object `id`, added to the text document for the type to be written
@@ -1136,26 +1260,42 @@ impl Writer<'_> {
     /// glows or feathers, the object's transparency
     /// after the group's end, `0 0 Xd`, `6 () XW`); the object itself on `%_` lines (a path's or
     /// compound path's points painted with nothing, or with its gradient fill when its style has
-    /// one; a group with its members; an image with its pixels, or on the layers a linked image as
+    /// one; a group with its members, a clipping group's as [`Self::clipped`] writes them; a symbol
+    /// instance as its record; an image with its pixels, or on the layers a linked image as
     /// a placed file with its path, folder and preview; type as the text object of its story,
-    /// `typed`), its name, opacity mask and visibility variables and, for type, text variables; then
-    /// `1 (name) XW`.
+    /// `typed`; a gradient mesh, blend or envelope live, as `live` holds it, without the state block
+    /// that would end what follows it), its name, opacity mask and variables ([`Self::own_level`]);
+    /// then `1 (name) XW`. A
+    /// group, symbol instance, gradient mesh, blend or envelope whose look, object and mask don't all
+    /// fit within the object limit is
+    /// taken out again ([`Self::undo_style`]; false), to be written without a style.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
-    /// room for them, nothing is written (false), and the object counts neither as written with its
+    /// room for them, the object is left out (false; with `live` it is written without a style), and
+    /// counts neither as written with its
     /// graphic style nor as written with a brush on its stroke. An image written as an image takes
     /// one of the reader's checks ([`Self::check_left`]).
-    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
+    fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>, live: Option<&LiveArt>) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
-            NodeKind::Group { .. } | NodeKind::Image(_) => 1,
+            NodeKind::Group { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => 1,
+            _ if live.is_some() => 1,
             _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
         };
+        // An instance's entries ([`Self::styled_instance`]) go in the object's own dictionary; the
+        // instance in its look prepares them again for its own.
+        let entries = self.instance_entries.take();
+        // A group, an instance and live art draw their art twice, and are taken out again when it doesn't
+        // all fit.
+        let twice = live.is_some() || matches!(orig.kind, NodeKind::Group { .. } | NodeKind::SymbolInstance { .. });
+        let start = twice.then(|| self.style_start());
         if !self.take_objects(1 + own) {
+            // One object, such as a mesh, may still fit without its look.
+            if let Some(start) = start.filter(|_| live.is_some()) {
+                self.undo_style(orig.id, start, "");
+            }
             return false;
         }
-        // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).
-        let bound = typed.is_none().then(|| self.bound_variables(n, false, false));
         let linked = orig
             .extras()
             .graphic_style
@@ -1181,8 +1321,10 @@ impl Writer<'_> {
         if look.extras().mask.is_some() {
             look.extras_mut().mask = None;
         }
-        match &look.kind {
-            NodeKind::Group { children, clip: false } => {
+        match (&look.kind, live) {
+            (_, Some(LiveArt::Mesh(record))) => self.write_mesh(record, Xy::PLAIN),
+            (_, Some(LiveArt::Blend(plain, _) | LiveArt::Envelope(plain, _))) => self.drawn_art(plain, Xy::PLAIN, None, false),
+            (NodeKind::Group { children, clip: false }, _) => {
                 for c in children.clone() {
                     self.node(&c);
                 }
@@ -1201,10 +1343,15 @@ impl Writer<'_> {
         let on_layers = self.hidden == 0;
         self.hidden += 1;
         let fit = drawn_outline(n, orig).map(|p| p.bounding_box());
-        // A path's or an image's objects were kept for it above; it counts them itself.
-        if !matches!(orig.kind, NodeKind::Group { .. } | NodeKind::Text(_)) {
+        // A path's, an image's or live art's objects were kept for it above; it counts them itself.
+        if !matches!(orig.kind, NodeKind::Group { .. } | NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) {
             self.objects -= own;
         }
+        self.instance_entries = entries;
+        // The document's own object, whose variables its dictionary names, and its members'.
+        let of_document = self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        // Another object being written so may hold this one, in a member's opacity mask.
+        let around = std::mem::replace(&mut self.own_level, of_document.then_some((self.hidden, self.nest)));
         match &orig.kind {
             NodeKind::Path { path, rule, .. } => self.styled_outline(orig, path, *rule, fit, xy),
             NodeKind::Compound { rule, .. } => self.styled_outline(orig, &compound_path(orig), *rule, fit, xy),
@@ -1216,31 +1363,104 @@ impl Writer<'_> {
                 }
                 self.styled_copy = was;
             }
-            NodeKind::Group { children, .. } => {
-                self.line("u");
-                for c in children {
-                    self.node(c);
+            NodeKind::Group { children, clip } => {
+                let at_q = self.state;
+                self.line(if *clip { "q" } else { "u" });
+                if *clip {
+                    self.clipped(children);
+                    self.state = at_q;
+                } else {
+                    for c in children {
+                        self.node(c);
+                    }
                 }
-                self.line("U");
+                self.line(if *clip { "Q" } else { "U" });
             }
+            NodeKind::SymbolInstance { symbol, xf } => self.instance_record(orig, symbol, *xf),
             _ => {
                 if let Some(typed) = typed {
                     self.styled_stub(typed, xy);
-                    // It is the document's own object, whose variables its dictionary names.
-                    self.bound_type = self.doc.node(n.id).filter(|d| std::ptr::eq(*d, n)).map(|d| d.id);
                 }
             }
         }
-        self.lent_bound = bound.map(|names| (orig.id, names));
-        self.dictionary(orig);
-        self.bound_type = None;
+        let written = live.is_none_or(|live| self.styled_live(live, xy));
+        // Taken before the dictionary, whose opacity mask art may hold envelopes of its own.
+        let deform = std::mem::take(&mut self.deform);
+        if written {
+            self.dictionary(orig);
+        }
+        if deform {
+            self.line(&super::envelopes::plugin_line());
+        }
+        self.own_level = around;
         self.hidden -= 1;
         self.shown = shown_by;
         let part = std::mem::replace(&mut self.body, saved);
+        if let Some(start) = start
+            && (!written || self.left_out_since(start.charges))
+        {
+            self.undo_style(orig.id, start, &part);
+            return false;
+        }
         hide(&part, &mut self.body);
         self.block_end = usize::MAX;
         let _ = writeln!(self.body, "1 {} XW", ps::bytes(name.as_bytes()));
         true
+    }
+
+    /// Live art `live` of transparency `xy` with an art style, on `%_` lines after its drawn look: as it
+    /// is written without a style, but for the state block after it. The reader takes its transparency
+    /// from the look. False when it isn't written: at the object limit.
+    fn styled_live(&mut self, live: &LiveArt, xy: Xy) -> bool {
+        match live {
+            LiveArt::Mesh(record) => self.styled_mesh(record, xy),
+            LiveArt::Blend(plain, blend) => self.write_blend(blend, plain),
+            LiveArt::Envelope(plain, record) => {
+                if !self.write_envelope(record, plain, Xy::PLAIN) {
+                    return false;
+                }
+                if self.block_end == self.body.len() {
+                    self.body.truncate(self.block_start);
+                }
+                self.block_end = usize::MAX;
+                true
+            }
+        }
+    }
+
+    /// Where an object starts, for [`Self::undo_style`].
+    fn style_start(&self) -> StyleStart {
+        StyleStart {
+            charges: self.charges(),
+            body: self.body.len(),
+            lists: (self.bound.len(), self.asset_order.len(), self.defined_symbols.len()),
+            texts: self.texts.written(),
+            state: (self.state, self.gs),
+            checks: self.checks_left,
+        }
+    }
+
+    /// Take object `id`, written with an art style since `start`, out again: its drawn look, in the
+    /// body, and the object itself, `part`. Symbols defined since stay. The object is written without
+    /// a style from here on, so objects nested in one another's masks aren't each tried again.
+    fn undo_style(&mut self, id: NodeId, start: StyleStart, part: &str) {
+        let (bound, assets, defined) = start.lists;
+        let mut lines = self.body.split_off(start.body);
+        lines.push_str(part);
+        self.give_back(start.charges, &lines);
+        self.left_out = start.charges.left_out;
+        self.bound.truncate(bound);
+        self.assets_back(assets);
+        // A definition written since may name some of the stories, and hold envelopes and images that
+        // take the reader's checks.
+        if self.defined_symbols.len() == defined {
+            self.texts.take_back(start.texts);
+            self.checks_left = start.checks;
+        }
+        (self.state, self.gs) = start.state;
+        self.block_end = usize::MAX;
+        self.instance_entries = None;
+        self.styled.remove(&id);
     }
 
     /// The text object of type written with an art style ([`texts::stub`]), and the warning
@@ -1314,6 +1534,35 @@ struct StyledType<'t> {
     fitted: bool,
     /// Its story in the text document.
     story: usize,
+}
+
+/// What was written when an object with an art style started ([`Writer::style_start`]).
+struct StyleStart {
+    charges: super::Charges,
+    /// Where the body ended.
+    body: usize,
+    /// How many objects were bound to variables, objects of assets written and symbols defined.
+    lists: (usize, usize, usize),
+    texts: texts::TextMark,
+    /// The lock and hidden state, and the transparency, in force.
+    state: (Option<(bool, bool)>, Option<Xy>),
+    /// How many of the reader's envelope checks were left.
+    checks: usize,
+}
+
+/// What a gradient mesh, blend or envelope is written live with ([`Writer::live_art`]): the mesh's
+/// record, or the blend or envelope without its effects and what its data holds.
+enum LiveArt {
+    Mesh(String),
+    Blend(Node, LiveBlend),
+    Envelope(Node, Record),
+}
+
+/// `n` without its live effects.
+fn without_effects(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    plain
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.
@@ -1390,9 +1639,11 @@ fn may_lose_strokes(n: &Node) -> bool {
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no fills or
-/// strokes of its own, with effects that move the outline only where the reader reads them
-/// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
+/// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group, symbol instance,
+/// gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
+/// of a path or compound path), with effects that move the outline only where the reader reads them
+/// ([`crate::import::parsed_moves_with`]) and Pathfinder effects only on a group that doesn't clip,
+/// or an image ([`warped_image`]) with a style of one Warp?
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
 /// gives its Pathfinder effects no strokes that an app may leave out when it draws them again
@@ -1411,17 +1662,20 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         return !empty && !read.pathfinder && same_appearance(&read.appearance, &n.appearance);
     }
     let group = matches!(n.kind, NodeKind::Group { .. });
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
+    let live = matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
+    let zig_zag = || read.appearance.effects.iter().any(|e| e.id == "distort.zigZag");
     if (image && !(read.image_warp && warped_image(n)))
         || (!image && !(read.simple || read.stacked && paint_stack(n)))
-        || (group && !read.appearance.items.is_empty())
-        || (!group && read.pathfinder)
+        || ((group || instance || live) && (!read.appearance.items.is_empty() || zig_zag()))
+        || (!matches!(n.kind, NodeKind::Group { clip: false, .. }) && read.pathfinder)
         || (group && may_lose_strokes(n))
         || !crate::import::parsed_moves_with(st, n)
     {
         return false;
     }
-    if !group {
+    if !group && !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. }) {
         // A path's contents are nothing: the reader keeps the object's own.
         read.appearance.contents_index = n.appearance.contents_index;
     }

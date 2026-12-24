@@ -1226,6 +1226,11 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                // On `%_` lines as its steps are, it is an object after its drawn look
+                // ([`Self::style_marker`]).
+                if self.hidden_ids.contains(&steps.id) {
+                    self.hidden_ids.insert(blend.id);
+                }
                 f.children.push(blend);
             }
             None => {
@@ -1264,6 +1269,7 @@ impl<'a> Reader<'a> {
             self.wait_for_type(p, at);
             return;
         }
+        self.envelope_ended = true;
         let live = (self.envelope_checks > 0).then(|| crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)).flatten();
         let Some(kind) = live else {
             self.warn(crate::import::ai::envelope::DRAWN);
@@ -1288,9 +1294,11 @@ impl<'a> Reader<'a> {
         }
         self.envelope_checks -= 1;
         // The drawn art's own properties (name, visibility, lock, transparency, appearance, mask,
-        // attributes) become the envelope's.
+        // attributes) become the envelope's. So does its id, which the XML ids and the assets name
+        // it by: the art takes the envelope's place when it is put back, and is never beside it.
+        let on_hidden_lines = self.hidden_ids.contains(&drawn.id);
         let mut envelope = drawn.clone();
-        (envelope.id, envelope.kind) = (self.doc.alloc_id(), kind);
+        envelope.kind = kind;
         let layer = self.doc.alloc_id();
         let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
         let mut shown = envelope.clone();
@@ -1320,6 +1328,10 @@ impl<'a> Reader<'a> {
             }
         }
         forget(&envelope, &mut self.hidden_ids);
+        // The envelope itself still is one, after its drawn look ([`Self::style_marker`]).
+        if on_hidden_lines {
+            self.hidden_ids.insert(envelope.id);
+        }
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)
         {

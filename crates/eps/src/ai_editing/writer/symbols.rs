@@ -311,16 +311,7 @@ impl Writer<'_> {
     /// /RTransformMatrix` (to ten decimals), `;`, then its state block as a group's: `Xy`, `0 0 Xd`
     /// and `6 () XW` when it has transparency, else `9 () XW`. Its dictionary goes between the two.
     pub(super) fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, xy: Xy) {
-        if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
-            self.warn(SYMBOL_CHANGES);
-        }
-        let m = self.instance_space * xf;
-        let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
-        for v in m.as_coeffs() {
-            self.body.push_str(&super::images::precise(v));
-            self.body.push(' ');
-        }
-        self.body.push_str("/RTransformMatrix\n;\n");
+        self.instance_record(n, symbol, xf);
         // An instance with isolation, knockout or knockout shape of its own is written as its art
         // ([`Self::live_instance`]); these are the values of the others.
         let xy = Xy { isolate: false, knockout: Knockout::Neutral, shape: false, ..xy };
@@ -332,6 +323,21 @@ impl Writer<'_> {
             self.line("0 0 Xd\n6 () XW");
         }
         self.block_end = self.body.len();
+    }
+
+    /// The record of instance `n` of `symbol`, placed by `xf` ([`Self::symbol_instance`]), and the
+    /// warning about its appearance changes, which its dictionary holds.
+    pub(super) fn instance_record(&mut self, n: &Node, symbol: &str, xf: Affine) {
+        if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
+            self.warn(SYMBOL_CHANGES);
+        }
+        let m = self.instance_space * xf;
+        let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
+        for v in m.as_coeffs() {
+            self.body.push_str(&super::images::precise(v));
+            self.body.push(' ');
+        }
+        self.body.push_str("/RTransformMatrix\n;\n");
     }
 
     /// Write symbol `name`'s definition, once: `%AI14_BeginSymbol`, `(name)`, `0 A`, `0 Xw`, `0 Ae`,

@@ -327,6 +327,12 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
     restyled
 }
 
+/// The boxes of `doc`'s symbol instances `ids`, measured by their symbols' art.
+fn instance_boxes(doc: &Document, ids: &[NodeId]) -> Vec<Rect> {
+    let symbols = doc.symbol_boxes();
+    ids.iter().filter_map(|id| doc.node(*id)?.visual_bounds_with(&symbols)).collect()
+}
+
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
 /// The other dimension must still match; unrelated page-size mismatches remain errors.
 fn capped_pdf_page(doc: &Document, visible: &Document, board: Rect, page: Rect, unit: f64) -> bool {
@@ -481,6 +487,7 @@ pub(super) fn build_weighing(
         slot_frames,
         type_clips,
         restyled,
+        restyled_instances,
         placeholders,
         placed_elsewhere,
         placed_pages,
@@ -768,6 +775,7 @@ pub(super) fn build_weighing(
     match frame {
         Some(frame) => {
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
+            restyled.extend(instance_boxes(&doc, &restyled_instances));
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -3658,6 +3666,24 @@ mod candidate_tests {
         let offsets: Vec<_> = ids.iter().map(|id| doc.node(*id).and_then(|n| n.extras().wrap)).collect();
         let wrap = |offset| Some(vectorcraft_doc::TextWrap { offset, invert: true });
         assert_eq!(offsets, [wrap(60.0), wrap(1000.0), wrap(-1000.0)]);
+    }
+
+    /// The boxes left out of the comparison for symbol instances read with their art style are those
+    /// of the art their symbols draw where they place it; an id the document lost has none.
+    #[test]
+    fn an_instances_box_is_its_symbols_art_placed() {
+        let mut doc = Document::new(100.0, 100.0);
+        let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(-1.0, -2.0, 1.0, 2.0)), Default::default());
+        doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+        let xf = Affine::translate((40.0, 30.0)) * Affine::scale(3.0);
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf })).unwrap();
+        let boxes = super::instance_boxes(&doc, &[NodeId(id.0 + 100), id]);
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let b = boxes[0];
+        for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
+            assert!((side - want).abs() < 1e-6, "{b:?}");
+        }
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
