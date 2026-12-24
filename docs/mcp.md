@@ -2896,13 +2896,23 @@ layers at 0% opacity in symbol art are left out subject to the container and 9-s
 plug-in that paints its pieces counts as one that paints, a clear gradient included.
 An image or a mesh with a Crop Marks effect, or with a Vector Halftone effect that makes dots, is measured.
 Such objects in the art of a symbol are left out of its instances too, and an instance whose symbol holds nothing
-else is left out unless the instance has a fill, a stroke or an effect of its own that draws. A group in the art of a
-symbol whose own fill or stroke paints, or that has an effect, is measured with all it holds. In the art of a dynamic
+else is left out unless the instance has one of the effects above of its own, or a fill or stroke with a live-effect plug-in that
+paints its pieces. The instance's own fill only stains solid colors in the art and its stroke draws nothing. A repeat whose
+source holds nothing else is left out too, unless the repeat has one of these effects or paint of its own, is distorted by its
+boundary's effects, colors its copies so that they draw, or is in a layer or group whose own fill or stroke paints. A group in the art of a
+symbol whose own fill or stroke paints, or that has a geometry, Pathfinder, 3D, Crop Marks or Vector Halftone effect, is
+measured with all it holds. In the art of a dynamic
 symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
 that goes through 9-slice guides is placed through them first, and
 such objects are then left out of the placed art. In the cases above where the whole art of a symbol is taken in, a
 symbol with 9-slice guides, and one whose instances are in its art, is measured with its non-printing layers and
-layers at 0% opacity too, so the page can be larger than the plot.
+layers at 0% opacity too, so the page can be larger than the plot. A
+Template Repeater, a Repeater that draws one of several sources in each cell, and one whose cell a hex grid fits place a
+symbol instance by the box of its symbol's whole art. The copies are measured at those places without what the plot, or
+the PDF or `.ai` page, leaves out. A clipped one is measured by its boundary. One with an effect or paint of its own or
+around it, one that its boundary's effects distort, one that repeats a symbol whose art goes through 9-slice guides, one in
+the art of a dynamic symbol, of a symbol with 9-slice guides or of a symbol that such a Repeater or an effect uses, and one that would take the page past 100,000 copied objects are measured with the whole
+art of those symbols, so the page can be larger than the plot.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
