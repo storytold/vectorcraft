@@ -776,8 +776,16 @@ fn a_closed_stderr_keeps_the_exit_status() {
     let status = Command::new(crate::bin()).arg("not-a-subcommand").stderr(closed()).status().unwrap();
     assert_eq!(status.code(), Some(1));
 
-    let mut server =
-        Command::new(crate::bin()).args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(closed()).spawn().unwrap();
+    let root = tmp("closed-stderr");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.to_str().unwrap();
+    let mut server = Command::new(crate::bin())
+        .args(["mcp", "--headless", "--automation-read-root", root, "--automation-write-root", root])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(closed())
+        .spawn()
+        .unwrap();
     // The server may be gone already when this is written: the empty answer below then says so.
     let _ = writeln!(server.stdin.take().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}));
     let out = server.wait_with_output().unwrap();
