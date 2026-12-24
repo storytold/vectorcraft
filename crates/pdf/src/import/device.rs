@@ -195,6 +195,8 @@ impl<'a> Device<'a> for Builder<'_> {
         let mut boxed = shading.filter(|sp| sp.shading.clip_path.is_some()).and_then(|sp| {
             let painted = match draw_mode {
                 PathDrawMode::Fill(_) => None,
+                // It opens at its average width, in places wider than the file draws it.
+                PathDrawMode::Stroke(p) if nonuniform_stroke(transform, p) => return sp.shading.clip_path.clone(),
                 PathDrawMode::Stroke(p) => stroke_outline(path, transform, p, true),
             };
             box_clip(sp, painted.as_ref().unwrap_or(&bp).bounding_box())
@@ -257,7 +259,6 @@ impl<'a> Device<'a> for Builder<'_> {
             PathDrawMode::Fill(_) => 0.0,
         };
         let band = shading.and_then(|sp| extend_clip(sp, bp.bounding_box().inflate(width, width)));
-        let plain = band.is_none() && boxed.is_none();
         // A gradient that extends past both ends hides its background.
         let background = background.filter(|_| band.is_some());
         let (opacity, both) = if background.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
@@ -285,7 +286,9 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             PathDrawMode::Stroke(props) => {
                 // Preserve a visible strip even if the average-width editable stroke would miss it.
-                if plain && let Some(outline) = visible_off_page {
+                if band.is_none()
+                    && let Some(outline) = visible_off_page
+                {
                     self.last_fill = None;
                     let mut fill = FillLayer::new(paint);
                     (fill.opacity, fill.overprint) = (opacity, overprint);
@@ -294,7 +297,7 @@ impl<'a> Device<'a> for Builder<'_> {
                         PathData::from_bezpath(&outline),
                         Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() },
                     );
-                    self.push_node(art);
+                    self.push_shaded(Some(art), None, boxed.as_ref(), None);
                     return;
                 }
                 let mut st = stroke_layer(paint, opacity, props, mean_scale(transform));
@@ -307,7 +310,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     Some(_) => self.masked.last_mut(),
                     None => self.stack.last_mut().and_then(|f| f.children.last_mut()),
                 };
-                if plain
+                if band.is_none()
+                    && boxed.is_none()
                     && let Some(last) = last
                     && let Some((id, outline)) = fill
                     && last.id == id

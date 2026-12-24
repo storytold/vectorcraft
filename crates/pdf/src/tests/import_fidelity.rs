@@ -1103,6 +1103,23 @@ fn boxed_shading(entries: &str, matrix: &str, content: &str) -> Document {
     open(&one_page(content, &resources, &[]))
 }
 
+/// GUARDS: a stroke in an unevenly scaled space, which opens at its average width, or as its
+/// outline when that would miss the page.
+#[test]
+fn a_shading_box_clips_an_unevenly_scaled_stroke() {
+    // Half a point to each side of the line in the file, 2 pt as it opens: the box clips it.
+    let d = boxed_shading("/Extend [true true] /BBox [0 49 100 51]", UNMOVED, "/Pattern CS /P0 SCN 1 w 16 0 0 1 0 50 cm 1 0 m 5 0 l S");
+    let clips = clip_groups(&d);
+    let [c] = clips.as_slice() else { panic!("one clip group: {clips:#?}") };
+    assert!(c.geometric_bounds().unwrap().height() < 2.1, "{:?}", c.geometric_bounds());
+    // A line off the page whose stroke reaches 2 pt onto it: the strip stays, in the box.
+    let d = boxed_shading("/Extend [true true] /BBox [0 30 1 70]", UNMOVED, "/Pattern CS /P0 SCN 8 w 2 0 0 1 0 0 cm -3 0 m -3 100 l S");
+    assert_eq!(clip_groups(&d).len(), 1);
+    let objs = objects(&d);
+    let [n] = objs.as_slice() else { panic!("one object: {objs:#?}") };
+    assert!(n.visual_bounds().unwrap().x1 > 1.0, "{:?}", n.visual_bounds());
+}
+
 /// The clip groups of `d`.
 fn clip_groups(d: &Document) -> Vec<Node> {
     all(d).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).collect()
