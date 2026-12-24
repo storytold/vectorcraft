@@ -53,8 +53,8 @@ impl Renderer {
         for ig in &g.inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let Some(sym) = f.symbols.symbol(&art.symbol) else { continue };
-            // Strokes scale with the art (it is sized to the type, as in the SVG `<use>`).
-            let (node, kept) = self.placed_art(&sym.art, t.xf * ig.xf * f.doc.symbol_natural_xf(&art.symbol), true, None);
+            let placement = f.doc.inline_placement(&art.symbol, t.xf * ig.xf);
+            let (node, kept) = self.placed_art(&sym.art, placement.xf, Some(placement.stroke_scale), None);
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
             self.draw_placed_art(ctx, &frame, &node, kept);
@@ -64,14 +64,14 @@ impl Renderer {
 
     /// Symbol art `art` as an instance or an inline graphic draws it ([`place`]), and whether it is
     /// kept. Art that is a group, a layer or a live object without an appearance of its own is kept
-    /// between frames under the art's `Arc`, `xf`, `scale_strokes` and the stain of instance
+    /// between frames under the art's `Arc`, `xf`, `stroke_scale` and the stain of instance
     /// `inst`: it and its members keep their `Arc`s from frame to frame, and the caches keyed by a
     /// node's address (geometry, stroke outlines, glyphs, live-effect geometry, evaluated live
     /// objects) hit for them. Other art is placed again in every frame, and so is art that holds
     /// symbol instances, type with inline graphics, images, placed documents or raster effects
     /// ([`depends_on_document`]), and art that the cache has no room for. Art that holds type is
     /// placed again when the fonts or the hyphenation exceptions change.
-    pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, scale_strokes: bool, inst: Option<&Node>) -> (Arc<Node>, bool) {
+    pub(super) fn placed_art(&mut self, art: &Arc<Node>, xf: Affine, stroke_scale: Option<f64>, inst: Option<&Node>) -> (Arc<Node>, bool) {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         // An instance with appearance changes of its own, or that scales the strokes in its art,
         // isn't kept: the key doesn't tell them apart.
@@ -79,10 +79,10 @@ impl Renderer {
             !i.extras().symbol_overrides.is_empty() || i.extras().repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(i)
         });
         if !kept_kind || overridden || fx::has_object_fx(art) {
-            return (place(art, xf, scale_strokes, inst), false);
+            return (place(art, xf, stroke_scale, inst), false);
         }
         let stain = stain_bits(inst.and_then(vectorcraft_brush::stain));
-        let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), scale_strokes, stain);
+        let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), stroke_scale.map(f64::to_bits), stain);
         if let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
             && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
@@ -90,10 +90,10 @@ impl Renderer {
         {
             return match &e.placed {
                 Some(placed) => (placed.clone(), true),
-                None => (place(art, xf, scale_strokes, inst), false),
+                None => (place(art, xf, stroke_scale, inst), false),
             };
         }
-        let placed = place(art, xf, scale_strokes, inst);
+        let placed = place(art, xf, stroke_scale, inst);
         let inserted = self.keep_placed(key, art, &placed, None);
         (placed, inserted)
     }
@@ -119,7 +119,7 @@ impl Renderer {
     ) -> Option<(Arc<Node>, bool)> {
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         let stain = stain_bits(vectorcraft_brush::stain(inst));
-        let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), false, stain);
+        let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), None, stain);
         // As in `placed_art`, an instance with appearance changes of its own isn't kept.
         let overridden = !inst.extras().symbol_overrides.is_empty()
             || inst.extras().repeater_color.is_some()
@@ -498,7 +498,7 @@ impl Renderer {
         let view = Affine::translate((-x0, -y0)) * output;
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
-        let frame = Frame { mt: false, view, visible, px, output: view, ..*f };
+        let frame = Frame { mt: false, view, visible, px, coarser: 1.0, output: view, ..*f };
         let threshold = match t.anti_alias {
             TypeAntiAlias::None => AntiAlias::None.threshold(),
             // The frame's pixels are smaller than the output's in a supersampled export, whose art
@@ -734,7 +734,7 @@ impl Renderer {
     /// Draw COLR glyph `art` (its layers in text space) through `xf` (text space → document), as
     /// art: kept between frames as symbol art is ([`Self::placed_art`]).
     fn draw_colour_glyph(&mut self, ctx: &mut RenderContext, f: &Frame, art: &Arc<Node>, xf: Affine) {
-        let (node, kept) = self.placed_art(art, xf, true, None);
+        let (node, kept) = self.placed_art(art, xf, Some(xf.determinant().abs().sqrt()), None);
         let node = if f.opts.outline { node } else { proof::generated_colors(f.doc, f.opts, &node) };
         let outer = std::mem::replace(&mut self.made_again, !kept);
         let type_outer = self.outline_type;
