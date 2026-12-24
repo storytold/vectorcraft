@@ -286,6 +286,51 @@ fn moving_an_object_slice_off_the_canvas_is_refused() {
     assert_eq!((rect_of(&mut s, a), undo_steps(&s)), ([10.0, 10.0, 20.0, 20.0], steps));
 }
 
+/// A clipping group measures as its clipping path. A slice move that would put the art it clips off
+/// the canvas is refused too, for a slice of the group and for one of its layer.
+#[test]
+fn moving_the_clipped_art_of_a_slice_off_the_canvas_is_refused() {
+    let mut s = session();
+    let far = rect(&mut s, vectorcraft_doc::MAX_COORD - 40.0, 10.0, 20.0, 20.0);
+    let near = rect(&mut s, vectorcraft_doc::MAX_COORD - 60.0, 10.0, 20.0, 20.0);
+    let mask = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "select.set", json!({"ids": [far, near, mask]}));
+    let group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [group]}));
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    run(&mut s, "select.none", json!({}));
+    let lefts = |s: &Session| [far, near, mask].map(|id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0);
+    let (before, steps) = (lefts(&s), undo_steps(&s));
+    for id in [group, layer] {
+        let e = s.execute("object.slice.move", &json!({"slices": [id], "dx": 30, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would leave the canvas"), "{e}");
+        assert_eq!((lefts(&s), undo_steps(&s)), (before, steps));
+    }
+    // A move that keeps the clipped art on the canvas is taken.
+    for id in [group, layer] {
+        run(&mut s, "object.slice.move", json!({"slices": [id], "dx": 5, "dy": 0}));
+    }
+    assert_eq!(lefts(&s), before.map(|x| x + 10.0));
+    // Clipped art that is off the canvas already does not keep the slice from moving.
+    s.edit("Move", |d, _| {
+        d.node_mut(NodeId(far)).unwrap().transform(craft_geom::Affine::translate((60.0, 0.0)), vectorcraft_doc::Scaling::default());
+        Ok(())
+    })
+    .unwrap();
+    for id in [group, layer] {
+        run(&mut s, "object.slice.move", json!({"slices": [id], "dx": -5, "dy": 0}));
+    }
+    let now = [before[0] + 60.0, before[1], before[2]];
+    assert_eq!(lefts(&s), now);
+    // The other clipped object is still kept on the canvas.
+    for id in [group, layer] {
+        let e = s.execute("object.slice.move", &json!({"slices": [id], "dx": 50, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would leave the canvas"), "{e}");
+        assert_eq!(lefts(&s), now);
+    }
+}
+
 #[test]
 fn releasing_a_user_slice_leaves_an_unpainted_rectangle() {
     let mut s = session();

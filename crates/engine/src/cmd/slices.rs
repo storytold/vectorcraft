@@ -799,6 +799,8 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     if moved.is_empty() {
         return Ok(json!({ "ids": ids_json(&targets) }));
     }
+    // Clipped art that is off the canvas already does not stop a move, so it can come back.
+    let outside = d.objects_beyond_canvas(&moved);
     s.edit("Move Slice", |d, _| {
         for id in &moved {
             match d.slice_mut(*id) {
@@ -813,8 +815,9 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        // The edit's own check covers the selected objects only.
-        if !crate::sanity::objects_in_range(d, &moved) {
+        // The edit's own check covers the selected objects only, and measures a clipping group as its
+        // clipping path. The art it clips moves too.
+        if !crate::sanity::objects_in_range(d, &moved) || !d.objects_beyond_canvas(&moved).is_subset(&outside) {
             return Err(bad(C, "the slice would leave the canvas"));
         }
         Ok(())
