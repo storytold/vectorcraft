@@ -13,6 +13,8 @@
 //!   attributes, unless the `pasteTextFormatting` preference is `plain`. With `plain`, and for the
 //!   text of type that was copied as objects, the pasted text takes the attributes of the text it
 //!   is put into and has no inline graphics, and nothing is pasted when no text is left.
+//! - An inline graphic shows the symbol of its name in the document it is pasted into, as in the
+//!   Type tool, and is an empty slot when that document has no such symbol.
 //! - A text range that starts or ends at the insertion point does not take the pasted text in.
 //! - The clipboard holds one copy, the last one. Art other than type, artboards and ruler guides
 //!   are pasted as `edit.paste` does, which ends the text selection.

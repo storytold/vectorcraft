@@ -361,6 +361,12 @@ pub(super) fn follow_text_selection(h: &Host, id: &str, params: &Value, reply: &
     if h.dom.saving() { Ok(()) } else { text::selection::after(h, id, params, reply) }
 }
 
+/// Selects the text frame the text the script selected is in now, before a call that may read the
+/// selected objects or act on them ([`text::selection::settle`]).
+pub(super) fn settle_text_selection(h: &Host) -> std::result::Result<(), HostError> {
+    text::selection::settle(h)
+}
+
 /// The uid of the document the script has text selected in, with that document's selection. `None`
 /// with no text selected, and inside an object-model call, which sets the selected text itself.
 pub(super) fn held_text_selection(h: &Host) -> Option<(u64, crate::Selection)> {
@@ -497,6 +503,7 @@ fn call(link: &Link, f: Member, flushing: bool) -> HostFunction {
         if flushing {
             flush(&h)?;
         }
+        settle_text_selection(&h)?;
         f(&h, &a)
     })
 }

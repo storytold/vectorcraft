@@ -282,6 +282,59 @@ fn a_whole_story_or_text_in_one_of_its_frames_is_selected() {
     assert_eq!(s.tool_options()["story"], Value::Null);
 }
 
+/// Text put in before the selected word takes the word into the second frame, which is then the
+/// selected object, so commands on the selection and the Type tool act on the frame the word is in.
+#[test]
+fn selected_text_that_flows_into_another_frame_selects_that_frame() {
+    let story = "var d = app.activeDocument, st = d.stories[0], a = st.textFrames[0], b = st.textFrames[1];";
+    let push = "st.words[0].contents = 'alpha alpha alpha alpha';";
+    let (mut s, _, (b, _)) = threaded();
+    let out = log(
+        &mut s,
+        &format!("{story} st.words[1].select(); vc.log([a.selected, b.selected]); {push} vc.log([a.selected, b.selected, d.selection.contents]);"),
+    );
+    assert_eq!(out, [json!([true, false]), json!([false, true, "beta"])]);
+    assert_eq!(selected(&s), vec![b]);
+    let text = match &s.active().unwrap().doc.node(b).unwrap().kind {
+        NodeKind::Text(t) => t.plain_text(),
+        _ => panic!("not text"),
+    };
+    let at = text.find("beta").unwrap();
+    assert_eq!(in_tool(&s), (json!(b.0), json!(at), json!(at + 4)));
+    // It is selected before a command acts on the selection, and at the end of a run that reads
+    // nothing after the edit.
+    let (mut s, ..) = threaded();
+    let out = log(&mut s, &format!("{story} st.words[1].select(); {push} vc.run('object.hide', {{}}); vc.log([a.hidden, b.hidden]);"));
+    assert_eq!(out, [json!([false, true])]);
+    let (mut s, _, (b, _)) = threaded();
+    log(&mut s, &format!("{story} st.words[1].select(); {push}"));
+    assert_eq!(selected(&s), vec![b]);
+    assert_eq!(in_tool(&s).0, json!(b.0));
+    // A frame that was selected as an object before `select(true)` stays selected.
+    let (mut s, ..) = threaded();
+    let out = log(&mut s, &format!("{story} d.selection = a; st.words[1].select(true); {push} vc.log([a.selected, b.selected]);"));
+    assert_eq!(out, [json!([true, true])]);
+    // A larger size moves the word too, and Undo and Redo take the selection back and forth with it.
+    let (mut s, ..) = threaded();
+    let read = "vc.log([a.selected, b.selected, d.selection.contents]);";
+    let out = log(&mut s, &format!("{story} st.words[1].select(); a.words[0].size = 40; {read} app.undo(); {read} app.redo(); {read}"));
+    assert_eq!(out, [json!([false, true, "beta"]), json!([true, false, "beta"]), json!([false, true, "beta"])]);
+    // The layer the script chose stays the current one.
+    let (mut s, ..) = threaded();
+    let layer = "var n = d.layers.add(); n.name = 'New'; st.words[1].select(); d.activeLayer = n;";
+    let out = log(&mut s, &format!("{story} {layer} {push} vc.log([a.selected, b.selected, d.activeLayer.name]);"));
+    assert_eq!(out, [json!([false, true, "New"])]);
+    // Neither the text nor the frame it was in is selected any more when the frame it flows into
+    // cannot be selected, so Cut leaves the first frame alone.
+    let (mut s, (a, _), _) = threaded();
+    let read = "vc.log([a.selected, b.selected, st.textSelection.length]);";
+    let out = log(&mut s, &format!("{story} b.locked = true; st.words[1].select(); {push} {read} app.cut();"));
+    assert_eq!(out, [json!([false, false, 0])]);
+    assert!(s.active().unwrap().doc.node(a).is_some());
+    assert_eq!(selected(&s), vec![]);
+    assert_eq!(s.tool_id(), "selection");
+}
+
 #[test]
 fn text_of_a_hidden_or_locked_frame_is_not_selected() {
     for hide in ["t.locked = true;", "t.hidden = true;"] {

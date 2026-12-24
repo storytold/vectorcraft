@@ -139,8 +139,10 @@ fn the_persons_whole_story_follows_the_scripts_edits() {
         let caret_in = if second_frame { b } else { a };
         select_text(&mut s, "type", caret_in, 0, 0);
         s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": caret_in.0}));
-        let source = "st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND); vc.log([st.textRange.contents, d.selection.contents]);";
-        assert_eq!(log(&mut s, &format!("{story} {source}")), [json!(["abab", "ab"])]);
+        // The frame with the caret is the selected object during the run, also once the text is read.
+        let source = "var b = st.textFrames[1]; st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND); vc.log(b.selected);\
+                      vc.log([st.textRange.contents, d.selection.contents]); vc.log(b.selected);";
+        assert_eq!(log(&mut s, &format!("{story} {source}")), [json!(second_frame), json!(["abab", "ab"]), json!(second_frame)]);
         assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(2)]);
         assert_eq!(s.tool_options()["story"], Value::Null);
         assert_eq!(s.tool_options()["prevTool"], "directSelection");
@@ -158,6 +160,23 @@ fn the_persons_whole_story_follows_the_scripts_edits() {
     assert!(now.len() > first.len(), "the first frame has more bytes of text: {now:?}");
     assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(now.len())]);
     assert_eq!(s.tool_options()["story"], json!([a.0, b.0]));
+
+    // The frame the person put the caret in stays the selected one while the whole story is selected.
+    let (mut s, [a, b], _) = threaded(LONG);
+    select_text(&mut s, "type", b, 0, 0);
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": b.0}));
+    let source = "st.words[1].contents = 'two'; vc.log([d.selection.contents === st.textRange.contents, st.textFrames[0].selected, st.textFrames[1].selected]);";
+    assert_eq!(log(&mut s, &format!("{story} {source}")), [json!([true, false, true])]);
+    assert_eq!(in_tool(&s)[0], json!(b.0));
+    assert_eq!(s.tool_options()["story"], json!([a.0, b.0]));
+    assert_eq!(selected(&s), [b]);
+    // It is still selected after a script that puts the text back as it was.
+    let (options, text) = (s.tool_options(), plain(&s, a));
+    let edit = format!("vc.run('text.editRange', {{id: {}, start: 0, end: 0, insert: 'x'}});", a.0);
+    let out = log(&mut s, &format!("{edit} vc.log(app.documents.length); app.undo();"));
+    assert_eq!(out, [json!(1)]);
+    assert_eq!(plain(&s, a), text);
+    assert_eq!(s.tool_options(), options);
 }
 
 #[test]
@@ -295,6 +314,20 @@ fn a_cut_in_type_of_a_selected_group_keeps_the_group_selected() {
     assert_eq!(plain(&s, id), "one  three");
     assert_eq!(selected(&s), group);
     assert_eq!(in_tool(&s), [json!(id.0), json!(4), json!(4)]);
+
+    // Also when the insertion point, or the selected text, is in another frame of the group then.
+    let duplicate = "var st = app.activeDocument.stories[0]; st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND);";
+    for (source, caret) in [("app.cut();", 0), (duplicate, 2)] {
+        let (mut s, [a, b], _) = threaded("ab");
+        select_text(&mut s, "type", b, 0, 0);
+        s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap();
+        let group = selected(&s);
+        assert_eq!(group.len(), 1, "{source}");
+        s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": b.0}));
+        log(&mut s, source);
+        assert_eq!(selected(&s), group, "{source}");
+        assert_eq!(in_tool(&s), [json!(a.0), json!(0), json!(caret)], "{source}");
+    }
 }
 
 #[test]
@@ -389,6 +422,18 @@ fn a_run_in_the_app_gives_the_text_back_when_it_ends_or_is_stopped() {
     assert_eq!(pump(&mut s).unwrap()["log"], json!(["two"]));
     assert_eq!(s.tool_id(), "selection");
     assert_eq!(selected(&s), [id]);
+    // Another type tool does not go on with the text either, also when it is in another frame then.
+    for caret_in in [0, 1] {
+        let (mut s, frames, _) = threaded("ab");
+        select_text(&mut s, "type", frames[caret_in], 0, 0);
+        s.set_tool_option("selectAll", &json!({"story": frames.map(|id| id.0), "editing": frames[caret_in].0}));
+        start(&mut s, "var st = app.activeDocument.stories[0]; st.words[0].duplicate(st.textRange, ElementPlacement.PLACEATEND);");
+        s.select_tool("areaType", ViewInfo::default()).unwrap();
+        pump(&mut s).unwrap();
+        assert_eq!(plain(&s, frames[0]), "abab", "{caret_in}");
+        assert_eq!(s.tool_id(), "areaType", "{caret_in}");
+        assert_eq!(s.tool_options()["editing"], Value::Null, "{caret_in}");
+    }
     // Unless the script selected text or left an insertion point, which needs a type tool.
     for (source, range) in [("app.activeDocument.textFrames[0].words[0].select();", [0, 3]), ("app.cut();", [4, 4])] {
         let (mut s, id) = editing(7, 4);

@@ -5782,7 +5782,9 @@ through `$`:
   range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
-  Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call is one step for `app.undo()`, and one that throws changes nothing. Members
+  Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call that
+  changes the text is one step for `app.undo()`. A call that leaves the text as it is, such as duplicating or moving an
+  empty range or moving a range to its own start or end, makes no step, and one that throws changes nothing. Members
   the help pages list that are not here, such as `TextFrame.lines` and
   `TextFrame.textPath`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
@@ -5808,19 +5810,27 @@ through `$`:
   deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold selected text. A command for
   selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so also when it selects the text
   frame that is selected already; a command that edits the text frame, given by `ids` or not, keeps the text selected.
-  Selecting text changes no document and adds no undo step. When the run ends without an error and the document with
-  the selected text is the active one, the text is selected in the current tool, or in the tool `app.selectTool` chose,
-  when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text.
+  When a change moves text that was selected through its story, such as a word of `story.words`, into another text
+  frame, that frame is selected in place of the one that selecting the text selected, and other selected objects stay
+  selected. The steps of one `command.batch` act on the objects that were selected before the text moved. When the
+  frame cannot be selected, neither the text nor the frame it was in is selected any more. The current layer and the
+  default fill and stroke stay as they are. Selecting text changes no document and adds no undo step. When the run
+  ends without an error and the document with the selected text is the active one, the text is selected in the current
+  tool, or in the tool `app.selectTool` chose, when that is a type tool or the Eyedropper Tool, and otherwise in the
+  Type Tool. A run that fails selects no text.
   A run starts with the text the person has selected in the active document with a type tool, or that the Eyedropper Tool
   holds for one: `selection` is that text range, or the insertion point when no characters are selected, and typing in
   progress is applied to the document first, as its own undo step. New point type that is still empty is removed before
   the script starts, as when its edit ends. The text counts toward the data a run can pass. When the script does
   not select other text or end the selection, and chooses no tool, the same tool has the text selected after the run, with
-  the caret at the same end. When no text of that text frame is selected any more, the text's edit ends as it does when
-  the person chooses another tool. It also ends when the person has chosen a tool while the script ran, unless the script
-  has selected text of that frame itself or left an insertion point there with `app.cut()` or `app.paste()`. A run that
-  fails leaves the person's text selection as it was. In a document in the back, `selection` lists objects until the
-  script selects text there. Commands run with `vc.run` act on the selected objects.
+  the caret at the same end. After Select All in a threaded story, the frame with the caret is the selected object until
+  the run ends, also when the script adds text to the story. When the selected text is then in another frame alone and is
+  not all of the story, that frame is selected. When no text of the frame the person was editing is selected any more,
+  the text's edit ends as it does when the person chooses another tool. It also ends when the person has chosen a tool
+  while the script ran, unless the script has selected text of that frame itself or left an insertion point there with
+  `app.cut()` or `app.paste()`. A run that fails leaves the person's text selection as it was. In a document in the
+  back, `selection` lists objects until the script selects text there. Commands run with `vc.run` act on the selected
+  objects.
 - `app.copy()`, `app.cut()` and `app.paste()` while text of the active document is selected, by the script or by the
   person (https://ai-scripting.docsforadobe.dev/jsobjref/Application/), follow Copy, Cut and Paste in the Type Tool.
   VectorCraft's own rules: `copy` takes the selected characters with their character and paragraph attributes. `cut`
@@ -5829,13 +5839,14 @@ through `$`:
   insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
   the `pasteTextFormatting` preference is `plain`. With `plain`, and for the text of type copied as objects, the pasted
   text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
-  left. A text range that starts or ends at the insertion point does not take the pasted text in. An insertion point that
-  would be in a text frame that cannot be selected is at the start or the end of the text of the frame that was edited,
-  and the next `paste` goes there. The clipboard holds what was copied last, objects or characters, and `paste` of
-  other art, artboards or ruler guides runs `edit.paste`, which ends the text selection. `cut` and `paste` over a whole
-  story throw `Cannot edit TextFrame` and change nothing when one of the text frames that hold its text is hidden,
-  locked or on a locked artboard. Copied and pasted text counts toward the limit on data a run may pass before it is
-  copied.
+  left. An inline graphic shows the symbol of its name in the document it is pasted into, as in the Type Tool, and is an
+  empty slot when that document has no such symbol. A text range that starts or ends at the insertion point does
+  not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start
+  or the end of the text of the frame that was edited, and the next `paste` goes there. The clipboard holds what was copied
+  last, objects or characters, and `paste` of other art, artboards or ruler guides runs `edit.paste`, which
+  ends the text selection. `cut` and `paste` over a whole story throw `Cannot edit TextFrame` and change nothing when
+  one of the text frames that hold its text is hidden, locked or on a locked artboard. Copied and
+  pasted text counts toward the limit on data a run may pass before it is copied.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,

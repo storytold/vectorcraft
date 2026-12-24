@@ -1558,7 +1558,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let bytes = args.iter().map(data_size).sum();
     host.charge_call(bytes)?;
     bump(&host.counts.vc_run);
-    let r = command(host, &id, &params);
+    // The point changes that wait may move the selected text to another frame.
+    let r = dom::flush(host).and_then(|()| dom::settle_text_selection(host)).and_then(|()| command(host, &id, &params));
     dom::forget_removed(host)?;
     r
 }
@@ -1793,6 +1794,7 @@ pub(crate) fn retained_style_lists(s: &Session) -> usize {
 /// of a crossing throws a `RangeError`.
 fn vc_document(host: &Host) -> std::result::Result<Data, HostError> {
     dom::flush(host)?;
+    dom::settle_text_selection(host)?;
     let s = host.session.borrow();
     let Some(st) = s.active() else { return Ok(Data::Null) };
     let ids: Vec<u64> = st.selection.objects.iter().take(1_000).map(|i| i.0).collect();
@@ -3100,6 +3102,8 @@ impl Session {
                     self.give_back_user_text(user_text, &text.selection);
                 }
                 Some(user_text) => self.select_user_text(user_text, &text.selection),
+                // The person chose another tool while the script ran.
+                None if text.users && tool.is_none() && prev_tool.is_none() => {}
                 None => {
                     self.set_tool_option("textSelection", &text.selection);
                     if let Some(prev_tool) = prev_tool {
