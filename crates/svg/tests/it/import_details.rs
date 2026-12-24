@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_with, import_with_report, import_within};
+use vectorcraft_svg::{
+    ImportOptions, ImportSizing, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_noting_placeholders, import_with, import_with_report,
+    import_within,
+};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
 fn svg(body: &str) -> String {
@@ -141,6 +144,26 @@ fn each_missing_file_has_its_own_placeholder_key() {
     assert_eq!(a.key, a2.key, "one file, one key");
     assert!(d.images[&a.key].is_proxy() && d.images[&b.key].is_proxy(), "placeholders, not the files");
     assert_eq!(d.images[&a.key].bytes, d.images[&b.key].bytes, "the same placeholder");
+}
+
+/// Import returns each placeholder the document shows by its image key, with its warning: one for
+/// each spelling of the file's name, and none for a file that was read or an image never shown.
+#[test]
+fn placeholders_are_returned_with_their_warnings() {
+    let dir = folder("noted-placeholders");
+    std::fs::write(dir.join("img").join("read.png"), png(4, 4)).unwrap();
+    let body = r#"<defs><image href="img/unused.png" width="10" height="10"/></defs><image href="img/read.png" width="10" height="10"/><image href="img/gone.png" x="20" width="10" height="10"/><image href="./img/gone.png" x="40" width="10" height="10"/>"#;
+    let folder = dir.to_string_lossy();
+    let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
+    let r = import_noting_placeholders(&svg(body), &opts, &Default::default(), ImportSizing::Legacy).unwrap();
+    let [_, (_, gone), (_, again)] = images(&r.document)[..] else { panic!("{:?}", art(&r.document)) };
+    assert_eq!(gone.key, again.key, "one file, one key");
+    let [first, second] = &r.placeholders[..] else { panic!("{:?}", r.placeholders) };
+    assert!(first.key == gone.key && second.key == gone.key, "{first:?} {second:?}");
+    assert!(first.warning.contains("'img/gone.png'") && second.warning.contains("'./img/gone.png'"), "{first:?} {second:?}");
+    let [unused, rest @ ..] = &r.warnings[..] else { panic!("no warnings") };
+    assert!(unused.contains("'img/unused.png'"), "{unused}");
+    assert_eq!(rest, [first.warning.clone(), second.warning.clone()]);
 }
 
 /// Two files with the same pixels are linked under keys of their own: the images of one file share

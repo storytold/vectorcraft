@@ -48,6 +48,9 @@ pub struct Loaded {
     pub svg_physical_size: bool,
     /// A native EPS was explicitly saved with an editing copy for other applications.
     pub(crate) native_editable_eps: bool,
+    /// The placeholders SVG import made for linked images it didn't read, whose warnings
+    /// [`Self::clear_resolved_link_warnings`] drops once their files are read.
+    pub(crate) svg_placeholders: Vec<vectorcraft_svg::LinkPlaceholder>,
 }
 
 impl Loaded {
@@ -866,6 +869,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
     let mut native_pdf_compatible = None;
     let mut native_has_preview = false;
     let mut svg_physical_size = false;
+    let mut svg_placeholders = vec![];
     let (mut doc, mut warnings, restored) = match format.id {
         // EPS, .ps and PostScript .ai: the document our EPS files carry, else the PostScript read.
         _ if matches!(format.id, "eps" | "ps") || vectorcraft_pdf::is_postscript(bytes) => {
@@ -905,7 +909,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref(), opts.svg_sizing))?;
+            let (mut doc, warnings, restored) = restore_or_import(editing, || {
+                let read = open_svg(&text, folder.as_deref(), opts.svg_sizing)?;
+                svg_placeholders = read.placeholders;
+                Ok((read.document, read.warnings))
+            })?;
             // A point-sized root also establishes provenance for older embedded documents.
             // Responsive roots have no size, so retain the provenance the document carries.
             doc.svg_size_in_points |= size_in_points;
@@ -1269,6 +1277,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         native_has_preview,
         svg_physical_size,
         native_editable_eps,
+        svg_placeholders,
     })
 }
 
@@ -1277,31 +1286,32 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
 /// [`vectorcraft_svg::ImportOptions`]).
 pub(crate) fn import_svg(text: &str, folder: Option<&str>) -> Result<(Document, Vec<String>)> {
     import_svg_finding(text, folder, &std::collections::HashSet::new(), vectorcraft_svg::ImportSizing::Legacy)
-        .map(|(doc, warnings, _)| (doc, warnings))
+        .map(|read| (read.document, read.warnings))
 }
 
 /// [`import_svg`] for a document opened from an SVG: with the variable data the file carries (SVG
 /// Options › Include Variable Data), read as [`crate::cmd::variablecmds::svg_library`] says. Variable
 /// data that can't be read is left out with a warning; the art opens either way.
-fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<(Document, Vec<String>)> {
+fn open_svg(text: &str, folder: Option<&str>, sizing: vectorcraft_svg::ImportSizing) -> Result<vectorcraft_svg::Imported> {
     let library = crate::cmd::variablecmds::svg_library(text);
     let ids = library.as_ref().and_then(|library| library.as_ref().ok()).map(|library| library.elements()).unwrap_or_default();
-    let (mut doc, mut warnings, found) = import_svg_finding(text, folder, &ids, sizing)?;
+    let mut read = import_svg_finding(text, folder, &ids, sizing)?;
     match library {
-        Some(Ok(library)) => warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut doc, library, &found)),
-        Some(Err(error)) => warnings.push(format!("the file's variable data wasn't read: {error}")),
+        Some(Ok(library)) => read.warnings.extend(crate::cmd::variablecmds::give_svg_library(&mut read.document, library, &read.found)),
+        Some(Err(error)) => read.warnings.push(format!("the file's variable data wasn't read: {error}")),
         None => {}
     }
-    Ok((doc, warnings))
+    Ok(read)
 }
 
-/// [`import_svg`], also returning the object made of each element whose id `ids` lists.
+/// [`import_svg`], also returning the object made of each element whose id `ids` lists and the
+/// placeholders of the linked images SVG import didn't read.
 fn import_svg_finding(
     text: &str,
     folder: Option<&str>,
     ids: &std::collections::HashSet<String>,
     sizing: vectorcraft_svg::ImportSizing,
-) -> Result<(Document, Vec<String>, vectorcraft_svg::Found)> {
+) -> Result<vectorcraft_svg::Imported> {
     let _fonts = own_fonts_only();
     // The importer reads on a thread of its own (for its stack): what may be read is what may be
     // read here.
@@ -1318,7 +1328,7 @@ fn import_svg_finding(
             Some((bytes, link))
         })
     };
-    vectorcraft_svg::import_finding_with_sizing(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
+    vectorcraft_svg::import_noting_placeholders(text, &vectorcraft_svg::ImportOptions { folder, read: Some(&read) }, ids, sizing).map_err(err)
 }
 
 /// Open a file's bytes as the new active document (what `document.open` does) →
@@ -1384,19 +1394,46 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
-/// Import reads linked previews and placeholders before resolving their files. Keep each notice
-/// only while some linked artwork still shows that kind of preview, after the files have been read.
-fn clear_resolved_link_warnings(loaded: &mut Loaded) {
+/// Import reads linked previews and placeholders before resolving their files. Keep each notice of
+/// `warnings` only while some linked artwork of `doc` still shows that kind of preview, after the
+/// files have been read.
+pub(crate) fn clear_resolved_preview_notices(doc: &Document, warnings: &mut Vec<String>) {
     use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
-    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
-    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
-    loaded.warnings.retain(|w| match w.as_str() {
+    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(doc);
+    warnings.retain(|w| match w.as_str() {
         LINKED_PLACEHOLDERS => shows_placeholder,
         LINKED_PREVIEWS => shows_preview,
         _ => true,
     });
+}
+
+impl Loaded {
+    /// Drops the warnings of linked images whose files [`crate::cmd::links::resolve`] has read
+    /// since the import: the notices of [`clear_resolved_preview_notices`], and the warning of each
+    /// SVG placeholder no linked image shows any more.
+    pub(crate) fn clear_resolved_link_warnings(&mut self) {
+        clear_resolved_preview_notices(&self.doc, &mut self.warnings);
+        if self.svg_placeholders.is_empty() {
+            return;
+        }
+        let shown = crate::cmd::links::previewed_images(&self.doc);
+        // Two files of one name in different folders have the same warning: as many are dropped as
+        // files were read.
+        let mut read: HashMap<String, usize> = HashMap::new();
+        for p in self.svg_placeholders.extract_if(.., |p| !shown.contains(&p.key)) {
+            *read.entry(p.warning).or_default() += 1;
+        }
+        self.warnings.retain(|w| match read.get_mut(w) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
@@ -1451,6 +1488,7 @@ fn text_or_load(name: &str, bytes: &[u8], p: &Value, opts: &LoadOptions) -> Resu
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1627,7 +1665,7 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
-        clear_resolved_link_warnings(&mut self.loaded);
+        self.loaded.clear_resolved_link_warnings();
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1718,6 +1756,7 @@ fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, opts: &LoadOptions
         native_has_preview: false,
         svg_physical_size: false,
         native_editable_eps: false,
+        svg_placeholders: vec![],
     })
 }
 
@@ -1792,7 +1831,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
-    clear_resolved_link_warnings(&mut loaded);
+    loaded.clear_resolved_link_warnings();
     let fonts = if s.prefs.load_document_fonts { finish_type(&mut loaded, path, true)? } else { None };
     vectorcraft_doc::cancel::check()?;
     let mut reply = open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)?;

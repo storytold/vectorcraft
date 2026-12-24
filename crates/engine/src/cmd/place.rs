@@ -520,6 +520,7 @@ fn load_into(
         // Linked images show their files, found from its folder.
         let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
         vectorcraft_doc::cancel::check()?;
+        l.clear_resolved_link_warnings();
         if matches!(format.id, "dxf" | "dwg") {
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
@@ -743,6 +744,7 @@ pub(crate) fn pdf_art(
         && let Some(_reading) = document::Reading::enter(bytes)
     {
         super::links::resolve(&mut doc, base, false, false);
+        fileio::clear_resolved_preview_notices(&doc, &mut warnings);
     }
     // A nested read Cancel cut short leaves a link unresolved; such art isn't returned to be cached.
     vectorcraft_doc::cancel::check()?;

@@ -61,6 +61,8 @@ pub(in crate::import) struct Files {
     within: Mutex<Vec<Option<Arc<SvgFile>>>>,
     /// The link of each linked raster or placeholder, by the address of the bytes usvg got.
     links: HashMap<usize, Linked>,
+    /// The warning of each placeholder and the path its link keeps, in the order warned of.
+    pub(in crate::import) placeholders: Vec<(String, String)>,
     /// An SVG image had text (which isn't imported).
     text: AtomicBool,
     /// How deep the SVGs around the SVG image being read nest, added up: usvg reads an SVG image
@@ -419,8 +421,10 @@ impl Files {
                     Some(outcome) => outcome.source,
                 };
                 let source = source.or_else(|why| {
-                    reading.warnings.push(format!("linked image '{h}' {why}: a placeholder keeps its place until it is relinked"));
+                    let warning = format!("linked image '{h}' {why}: a placeholder keeps its place until it is relinked");
+                    reading.warnings.push(warning.clone());
                     let bytes = Arc::new(reading.placeholder.get_or_insert_with(missing_placeholder).clone().ok_or(why)?);
+                    self.placeholders.push((warning, path.clone()));
                     self.links.insert(key(&bytes), Linked { link: LinkInfo::new(path), missing: true });
                     Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes))
                 });

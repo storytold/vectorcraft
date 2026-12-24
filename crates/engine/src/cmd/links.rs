@@ -2954,6 +2954,22 @@ pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
     (shows_placeholder, shows_preview)
 }
 
+/// The keys of the linked images of `d` that show a preview or a placeholder, their files not read,
+/// wherever they are stored.
+pub(crate) fn previewed_images(d: &Document) -> BTreeSet<String> {
+    let view = with_brush_art(d);
+    let mut keys = BTreeSet::new();
+    view.visit_stored(|n, _| {
+        if let Some((_, key, None)) = linked(n)
+            && previewing(&view, key)
+            && !keys.contains(key)
+        {
+            keys.insert(key.to_string());
+        }
+    });
+    keys
+}
+
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
 /// read again (their images had the preview), modified ones are read again when `update`, links
 /// found away from their path take the new path. A link nothing is known of whose image, or placed
