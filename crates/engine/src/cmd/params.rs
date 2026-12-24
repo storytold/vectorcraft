@@ -974,9 +974,10 @@ fn screen_option_keys() -> Vec<&'static str> {
     keys
 }
 
-/// A format row of Export for Screens, or the settings of a format, without the keys the export
-/// refuses in it ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too:
-/// a saved row or preset that holds a key that is no longer read loads without it.
+/// A format row of Export for Screens without the keys the export refuses in it
+/// ([`check_screen_rows`]), inside `marks`, `svg` and the other object options too: a saved row
+/// that holds a key that is no longer read loads without it. The settings of a format go through
+/// [`drop_unread_format_settings`].
 pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
     fn retain_tree(o: &mut serde_json::Map<String, Value>, schema: &serde_json::Map<String, Value>) {
         o.retain(|k, _| schema.contains_key(k));
@@ -994,6 +995,14 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
             retain_tree(v, schema);
         }
     }
+}
+
+/// The settings of a format in Export for Screens without the keys the export refuses in them
+/// ([`drop_unread_row_options`]) and without a row's own keys (`ppi`, `scale`, `suffix`…), which
+/// only a row of `formats` sets.
+pub fn drop_unread_format_settings(settings: &mut serde_json::Map<String, Value>) {
+    settings.retain(|k, _| !super::fileio::SCREEN_ROW_KEYS.contains(&k.as_str()));
+    drop_unread_row_options(settings);
 }
 
 /// [`option_trees`] of Export for Screens: its remembered settings mark PDF security whose

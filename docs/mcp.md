@@ -4117,7 +4117,13 @@ takes an exporter plug-in's format. The error names the row (`formats[1].marks.u
 another format takes is accepted and not used, and the reply's `warnings` name it as the request does
 ("`formats[0].quality` was not used: PNG files don't read it", `settings.png.quality`), with the `.ai` rules of an
 export. A key in a format's settings gets a warning only when no row of that format, as the export writes it, reads it.
-A row's own keys (`scale`, `suffix`…), `includeArtboardFill`, `richBlack`, `params` and an artboard choice get no
+A row's own keys (`format`, `scale`, `ppi`, `width`, `height`, `suffix` and `folder`) are used only in a row of
+`formats`. In a format's settings they are accepted and not used, and `warnings` name them
+("`settings.png.ppi` was not used: only a row of `formats` sets it"). In a row, `width` wins over
+`height`, `height` over `ppi`, and `ppi` over `scale`, so to export at 300 ppi, give the row `"scale": "300ppi"` or
+`"ppi": 300` and none of the keys that win over it. Both set the number of pixels in every raster file, and the file
+stores the resolution except in GIF, WebP and Targa: write another format, such as PNG, when the file has to state it.
+`includeArtboardFill`, `richBlack`, `params` and an artboard choice get no
 warning, and neither do the options of an `exportPreset` or, for `assets.export`, the settings the document keeps.
 `document.exportPresets.save` checks its `settings`, with the rows and settings in it, the same way, and `assets.export`
 and `assets.settings.set` check the rows and settings they are given.
@@ -4140,7 +4146,8 @@ CSS export rejects a stylesheet and companion image that resolve to the same des
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
-the settings it sends, so their export is not refused.
+the settings it sends, so their export is not refused. Both also leave a row's own keys (`ppi`, `scale`…) out of a
+format's settings.
 
 An unknown command id is matched the same way as an unknown parameter key: the error names the nearest command id when
 one is near, ignoring case. A step of `command.batch` or `action.batch` gets the same suggestion in its step error:
