@@ -1198,17 +1198,22 @@ impl<'a> Reader<'a> {
 
     /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
     fn finish(mut self, cmd: &str) -> Result<Story> {
-        if self.full {
-            return Err(bad(
+        let too_much = || {
+            bad(
                 cmd,
                 format!(
                     "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs, {MAX_BOXES} text boxes and {} MB of text)",
                     text::MAX_TEXT >> 20
                 ),
-            ));
+            )
+        };
+        if self.full {
+            return Err(too_much());
         }
-        let last = self.pending.take().map_or(self.para, |(para, _)| para);
-        self.paras.push(last);
+        let last = self.pending.take();
+        // Where all of the text was blank, [`Self::end_story`] has counted its last paragraph.
+        let counted = usize::from(last.is_none() && self.dropped.paras > 0);
+        self.paras.push(last.map_or(self.para, |(para, _)| para));
         let mut all: String = self.spans.iter().map(|(s, _)| s.as_str()).collect();
         while self.paras.len() > 1
             && let Some(at) = all.rfind('\n')
@@ -1216,6 +1221,10 @@ impl<'a> Reader<'a> {
         {
             all.truncate(at);
             self.paras.pop();
+        }
+        // [`Self::flush`] doesn't count the last paragraph, which no text follows.
+        if self.paras.len() + self.dropped.paras > MAX_PARAGRAPHS + counted {
+            return Err(too_much());
         }
         // Each right-aligned marker's paragraph, characters and formatting: its first character's.
         let mut right: Vec<(usize, String, Chars)> = vec![];
@@ -1432,5 +1441,38 @@ mod tests {
         let plain = story("<w:r><w:t>\u{A0}</w:t></w:r>");
         assert_eq!(dropped("a", vec![&plain; 3]), (9, 3, 0));
         assert_eq!(dropped("", vec![&plain; 3]), (9, 3, 1));
+    }
+
+    /// The last paragraph with text counts towards the most paragraphs, after text and after blank
+    /// text boxes, and the last of a document without text counts once.
+    #[test]
+    fn the_last_paragraph_counts_towards_the_most_paragraphs() {
+        let places = |n: usize| {
+            let mut r = Reader::default();
+            for _ in 0..n {
+                r.flush();
+                r.push('a', Chars::default());
+                r.pending = Some((Para::default(), Chars::default()));
+            }
+            r.finish("test").is_ok()
+        };
+        assert!(places(MAX_PARAGRAPHS));
+        assert!(!places(MAX_PARAGRAPHS + 1));
+        let story = |paragraphs: &str| {
+            parse(&format!(r#"<w:txbxContent xmlns:w="{}">{paragraphs}</w:txbxContent>"#, W[0]), "box", "test").unwrap()
+        };
+        let blank = |n: usize| story(&"<w:p/>".repeat(n));
+        let half = MAX_PARAGRAPHS / 2;
+        let (first, text) = (blank(half), story("<w:p><w:r><w:t>Box</w:t></w:r></w:p>"));
+        let boxes_place = |second: usize, last: Option<&El>| {
+            let second = blank(second);
+            let mut r = Reader { boxes: [&first, &second].into_iter().chain(last).collect(), ..Reader::default() };
+            r.text_boxes();
+            r.finish("test").is_ok()
+        };
+        assert!(boxes_place(half - 1, Some(&text)));
+        assert!(!boxes_place(half, Some(&text)));
+        assert!(boxes_place(half, None));
+        assert!(!boxes_place(half + 1, None));
     }
 }

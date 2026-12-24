@@ -1183,7 +1183,7 @@ fn an_object_shows_all_the_shapes_of_its_preview() {
 }
 
 /// An object whose preview picture can't be read is left out with a warning, a hidden one, also
-/// with a second form, and one without a preview picture without one.
+/// with a second form, one cropped away and one without a preview picture without one.
 #[test]
 fn an_object_without_a_picture_to_place_is_left_out() {
     let mut s = session();
@@ -1193,7 +1193,12 @@ fn an_object_without_a_picture_to_place_is_left_out() {
     let unseen = object(&format!(r#"<v:shape style="visibility:hidden"><v:imagedata r:id="rId1"/></v:shape>{}"#, inline("rId1", (30, 15))));
     let missing = shape(r#"<v:imagedata r:id="rIdNone"/>"#);
     let linked = shape(r#"<v:imagedata r:id="rId2"/>"#);
-    let runs = [&hidden, &unseen, &shape(""), &object(""), &missing, &linked].map(|r| run(r)).concat();
+    let cropped = |name: &str| {
+        let linked = format!(r#"<v:shape style="width:30pt;height:15pt"><v:imagedata {name}="rId2" croptop="0.5" cropbottom="0.5"/></v:shape>"#);
+        object(&format!("{linked}{}", inline("rId1", (30, 15))))
+    };
+    let cropped = ["r:id", "r:href"].map(|name| run(&cropped(name))).concat();
+    let runs = [&hidden, &unseen, &shape(""), &object(""), &missing, &linked].map(|r| run(r)).concat() + &cropped;
     let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/preview.wmz")];
     let red = png(20, 10, RED);
     let docx = package(&main_part(&paragraph(&[words("Text"), runs].concat())), &rels, &[("word/media/image1.png", &red)]);
