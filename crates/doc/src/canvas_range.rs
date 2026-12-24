@@ -219,6 +219,24 @@ impl Document {
             || !in_range(self.ruler_origin.y, limit)
     }
 
+    /// The objects of `ids`, and in the layers and groups of `ids`, that reach beyond the canvas
+    /// ([`Document::coord_limit`]). A layer or group is looked into object by object, so the art a
+    /// clipping path hides counts too. Ids that are not in the document are left out.
+    pub fn objects_beyond_canvas(&self, ids: &[NodeId]) -> BTreeSet<NodeId> {
+        fn visit(n: &Node, limit: f64, out: &mut BTreeSet<NodeId>) {
+            if clipping(n).is_some() {
+                n.children().into_iter().flatten().for_each(|c| visit(c, limit, out));
+            } else if beyond(n, limit) {
+                out.insert(n.id);
+            }
+        }
+        let mut out = BTreeSet::new();
+        for n in ids.iter().filter_map(|id| self.node(*id)) {
+            visit(n, self.coord_limit(), &mut out);
+        }
+        out
+    }
+
     /// Remove what a read file has beyond the canvas ([`Document::coord_limit`], or not finite): objects
     /// (see [`BeyondCanvas::objects`]; a top-level layer clipping by a path beyond it is emptied
     /// and stops clipping), artboards with their ruler origins and artboard guides (their ids

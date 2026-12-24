@@ -298,12 +298,13 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
     ctx.request_repaint();
 }
 
-/// Starts the `job`, an install or a removal, for the active drawing. One that the user asked for always ends, also
-/// when the app quits.
+/// Starts the `job`, an install or a removal, for the active drawing. Quit waits for one that the user asked for.
 fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, job: Asked, caller: Caller, automatic: bool) {
     let Some(state) = app.session.active().filter(|state| studio.uid == Some(state.uid)) else { return };
     // Not what a dialog previews: the preview may still be canceled.
     let (uid, doc) = (state.uid, state.history_document().clone());
+    // Type in the drawing keeps the fonts next to its file until the build is done, also when the drawing closes.
+    let document_fonts = state.document_fonts();
     let updated = studio.install.installed(&fonts, &studio.family, studio.features.style);
     let ticket = Arc::new(AtomicBool::new(false));
     let font = studio.font();
@@ -323,6 +324,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
         lost.finish(app, Err(tl_later!("The font could not be installed or removed.").into()), None);
     });
     let work = move || -> crate::background::Lookup {
+        let _document_fonts = document_fonts;
         // The fingerprint of the build, once the store has it.
         let mut stored = None;
         let result = if job == Asked::Remove {
@@ -681,7 +683,7 @@ mod tests {
         panel.frame();
         let_go(held);
         // As before the app quits.
-        crate::background::wait_all(&mut panel.app());
+        crate::background::wait_before_quit(&mut panel.app());
         assert!(fonts.installed("Proof", Style::Regular));
         assert_eq!(panel.app().ui.status, "The font was installed.");
     }

@@ -505,10 +505,14 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
+            if let (Some(before), Some(st)) = (active.and_then(|i| start.get(i)), s.active_mut()) {
+                st.document_fonts.clone_from(&before.document_fonts);
+                st.looked_for_document_fonts.clone_from(&before.looked_for_document_fonts);
+            }
             if let Some((range, generation)) = font_selection
                 && generation != super::super::fonts::generation()
             {
-                // The document was restored, but the available fonts survived the discard.
+                // The available fonts may have changed while the steps ran.
                 // Remap the restored range before the outer command's quiet font poll.
                 s.notify_text_tool("batch.rollBack");
                 if s.measure_type_in_fonts_now(true).0 {

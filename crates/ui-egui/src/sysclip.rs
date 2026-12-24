@@ -711,314 +711,6 @@ fn non_bitmap_paste_order() -> Vec<&'static str> {
     PASTE_ORDER.into_iter().filter(|m| !imports_as_image(m)).collect()
 }
 
-#[cfg(test)]
-mod deferred_tests {
-    use craft::platform::clipboard::{ClipboardBackend, ClipboardImage, MemoryClipboard, TryLaterRead};
-    use std::path::PathBuf;
-    use vectorcraft_color::cms;
-    use vectorcraft_engine::Session;
-
-    use super::{
-        BITMAP, BUSY, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG, SystemPaste,
-        TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
-    };
-
-    /// Like an X11 owner offering a Craft Objects clipboard while a read of its other formats fails at preparation.
-    struct PublicPreparation {
-        held: MemoryClipboard,
-        failure: Option<ClipboardError>,
-    }
-
-    impl ClipboardBackend for PublicPreparation {
-        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
-            self.held.write(flavors)
-        }
-        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-            self.held.read(mimes, limit)
-        }
-        fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
-            self.held.read_image(limit)
-        }
-        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
-            self.held.read_files(limit)
-        }
-        fn has(&mut self, mimes: &[&str]) -> bool {
-            self.held.has(mimes)
-        }
-        fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
-            if mimes == PUBLIC_ORDER
-                && let Some(error) = &self.failure
-            {
-                return Err(error.clone());
-            }
-            self.held.try_read_later(mimes, limit)
-        }
-    }
-
-    fn prepared_copy(flavors: &[Flavor], failure: Option<ClipboardError>) -> VectorcraftApp {
-        let mut held = MemoryClipboard::default();
-        held.write(flavors).unwrap();
-        let services = crate::Services { clipboard: Some(Box::new(PublicPreparation { held, failure })), ..Default::default() };
-        VectorcraftApp::new(Session::new(), services)
-    }
-
-    fn source_copy() -> Flavor {
-        use serde_json::json;
-        let mut session = Session::new();
-        session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-        let id = session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap()["id"].clone();
-        session.execute("select.set", &json!({"ids": [id]})).unwrap();
-        session.execute("edit.copy", &json!({})).unwrap();
-        Flavor::new(OBJECTS, session.clipboard.to_objects_bundle().unwrap())
-    }
-
-    #[test]
-    fn deferred_native_copy_survives_public_preparation_error() {
-        let mut app = prepared_copy(&[source_copy()], Some(ClipboardError::Other("incorrect public format type".into())));
-        let make = app.read_copy_later().expect("native copy remains available").expect("deferred native copy");
-        let (Ok(Some(SystemPaste::Copy(copy))), forget) = make() else { panic!("the native copy must paste") };
-        assert!(copy.clip.has_art());
-        assert!(!forget);
-    }
-
-    #[test]
-    fn deferred_native_copy_reports_public_error_if_no_copy_decodes() {
-        let mut app = prepared_copy(&[Flavor::new(OBJECTS, b"not a bundle".to_vec())], Some(ClipboardError::Undecodable));
-        let make = app.read_copy_later().expect("deferred invalid copy").unwrap();
-        assert_eq!(make().0.err().as_deref(), Some(UNREADABLE));
-    }
-
-    #[test]
-    fn deferred_native_copy_keeps_terminal_public_errors() {
-        for (failure, message) in [(ClipboardError::Busy, BUSY), (ClipboardError::Other(OFFER_CHANGED.into()), OFFER_CHANGED)] {
-            let mut app = prepared_copy(&[source_copy()], Some(failure));
-            assert!(matches!(app.read_copy_later(), Err(error) if error.to_string() == message));
-        }
-    }
-
-    #[test]
-    fn deferred_native_copy_still_uses_valid_public_fallback() {
-        let mut app = prepared_copy(&[Flavor::new(OBJECTS, b"not a bundle".to_vec()), Flavor::new(SVG, b"<svg/>".to_vec())], None);
-        let make = app.read_copy_later().unwrap().unwrap();
-        let (Ok(Some(SystemPaste::Flavour(svg))), _) = make() else { panic!("the SVG must be used") };
-        assert_eq!(svg.mime, SVG);
-    }
-
-    /// `make`'s flavour; these tests offer no copy.
-    fn run(make: MakeFlavour) -> (Result<Option<Flavour>, String>, bool) {
-        let (read, forget) = make();
-        (read.map(|f| f.map(SystemPaste::into_flavour)), forget)
-    }
-
-    fn saved_text_probe(held: Option<&str>, responses: Vec<Result<Option<Flavor>, ClipboardReadError>>) -> (Result<Option<Flavour>, String>, bool) {
-        let expected_count = responses.len();
-        let mut responses = responses.into_iter().enumerate();
-        let (called, calls) = channel();
-        let read = Box::new(move |mimes: &[&str]| {
-            let (call, response) = responses.next().expect("unexpected clipboard read");
-            assert_eq!(mimes, [&[TEXT][..], &non_bitmap_paste_order(), PUBLIC_ORDER, &[BITMAP]][call]);
-            called.send(()).unwrap();
-            response
-        });
-        let result = run(defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec())), cms::working()));
-        assert_eq!(calls.try_iter().count(), expected_count, "clipboard read count");
-        result
-    }
-
-    #[test]
-    fn saved_text_probe_reports_its_error_when_no_later_format_reads() {
-        for later in [[Ok(None), Ok(None)], [Err("SVG read failed".into()), Err("PNG read failed".into())]] {
-            let (result, forget) = saved_text_probe(Some("old text"), [Err("TEXT read failed".into())].into_iter().chain(later).collect());
-            assert_eq!(result.unwrap_err(), "TEXT read failed");
-            assert!(!forget);
-        }
-    }
-
-    #[test]
-    fn saved_text_probe_stops_on_terminal_errors_at_each_stage() {
-        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
-            for (earlier, expected_forget) in [
-                (vec![], false),
-                (vec![Err("TEXT read failed".into())], false),
-                (vec![Err("TEXT read failed".into()), Err("SVG read failed".into())], false),
-                (vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text("https://example.test/picture.png")))], true),
-            ] {
-                let (result, forget) = saved_text_probe(Some("old text"), earlier.into_iter().chain([Err(error.clone())]).collect());
-                assert_eq!(result.unwrap_err(), error.to_string());
-                assert_eq!(forget, expected_forget);
-            }
-        }
-    }
-
-    #[test]
-    fn saved_text_probe_matching_the_failed_copy_uses_the_internal_clipboard() {
-        let (result, forget) = saved_text_probe(Some("old text"), vec![Ok(Some(Flavor::text("old text")))]);
-        assert!(result.unwrap().is_none());
-        assert!(!forget);
-    }
-
-    #[test]
-    fn recovered_saved_text_in_the_non_bitmap_read_uses_the_internal_copy() {
-        let held = "old text";
-        let (result, forget) = saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held))), Ok(None)]);
-        assert!(result.unwrap().is_none());
-        assert!(!forget);
-    }
-
-    #[test]
-    fn recovered_saved_text_in_the_non_bitmap_read_still_allows_a_png() {
-        let held = "old text";
-        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
-        let (result, forget) = saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held))), Ok(Some(png))]);
-        assert_eq!(result.unwrap().unwrap().mime, PNG);
-        assert!(!forget);
-    }
-
-    #[test]
-    fn recovered_saved_text_in_the_full_read_uses_the_internal_copy() {
-        for held in ["old text", "https://example.test/picture.png"] {
-            for bitmap in [Ok(None), Err("PNG read failed".into())] {
-                let (result, forget) =
-                    saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held))), bitmap]);
-                assert!(result.unwrap().is_none(), "the saved text must use the internal copy");
-                assert!(!forget);
-            }
-        }
-    }
-
-    #[test]
-    fn recovered_saved_picture_address_in_the_full_read_still_allows_a_png() {
-        let held = "https://example.test/picture.png";
-        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
-        let (result, forget) =
-            saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held))), Ok(Some(png))]);
-        assert_eq!(result.unwrap().unwrap().mime, PNG);
-        assert!(!forget);
-    }
-
-    #[test]
-    fn a_picture_address_survives_unreadable_bitmap_data_but_not_an_invalid_offer() {
-        let address = "https://example.test/picture.png";
-        let unreadable = ClipboardError::Undecodable.into();
-        for error in [unreadable, ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
-            let failure = error.clone();
-            let read = Box::new(move |mimes: &[&str]| {
-                if mimes == PUBLIC_ORDER {
-                    Ok(Some(Flavor::text(address)))
-                } else if mimes == [BITMAP] {
-                    Err(failure.clone())
-                } else {
-                    assert_eq!(mimes, non_bitmap_paste_order());
-                    Ok(None)
-                }
-            });
-            let (result, forget) = run(defer_system_flavour(read, None, cms::working()));
-            if error.is_terminal() {
-                assert_eq!(result.unwrap_err(), error.to_string());
-            } else {
-                let text = result.unwrap().unwrap();
-                assert_eq!((text.mime, text.data.as_slice()), (TEXT, address.as_bytes()));
-            }
-            assert!(!forget);
-        }
-    }
-
-    #[test]
-    fn recovered_saved_text_preserves_terminal_errors() {
-        let held = "https://example.test/picture.png";
-        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
-            for earlier in [
-                vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held)))],
-                vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held)))],
-            ] {
-                let (result, forget) = saved_text_probe(Some(held), earlier.into_iter().chain([Err(error.clone())]).collect());
-                assert_eq!(result.unwrap_err(), error.to_string());
-                assert!(!forget);
-            }
-        }
-    }
-
-    #[test]
-    fn recovered_different_text_clears_the_failed_copy_with_or_without_saved_text() {
-        let outcomes = [Some("old text"), None].map(|held| {
-            let changed = || Ok(Some(Flavor::text("different text")));
-            let (non_bitmap, forget_non_bitmap) = saved_text_probe(held, vec![Err("TEXT read failed".into()), changed()]);
-            let (full, forget_full) = saved_text_probe(held, vec![Err("TEXT read failed".into()), Ok(None), changed()]);
-            for result in [non_bitmap, full] {
-                let text = result.unwrap().unwrap();
-                assert_eq!(text.mime, TEXT);
-                assert_eq!(text.data, b"different text");
-            }
-            (forget_non_bitmap, forget_full)
-        });
-        assert_eq!(outcomes, [(true, true); 2], "(non-bitmap, full) with saved text and with no saved text");
-    }
-
-    #[test]
-    fn recovered_different_text_clears_the_failed_copy_even_when_a_picture_is_chosen() {
-        let address = Flavor::text("https://example.test/picture.png");
-        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
-        let (result, forget) = saved_text_probe(Some("old text"), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(address)), Ok(Some(png))]);
-        assert_eq!(result.unwrap().unwrap().mime, PNG);
-        assert!(forget);
-    }
-
-    #[test]
-    fn preflight_failure_allows_a_readable_bitmap() {
-        let mut calls = 0;
-        let read = Box::new(move |mimes: &[&str]| {
-            calls += 1;
-            if calls == 1 {
-                assert!(!mimes.contains(&BITMAP));
-                return Err("SVG read failed".into());
-            }
-            assert!(mimes.contains(&BITMAP));
-            Ok(Some(Flavor { mime: PNG.into(), data: crate::tests::sysclip::blue_png() }))
-        });
-        let (result, forget) = run(defer_system_flavour(read, None, cms::working()));
-        assert!(!forget);
-        assert_eq!(result.unwrap().unwrap().mime, PNG);
-    }
-
-    /// Matching written vector formats use the internal clipboard on either read. Changed vector
-    /// bytes and text use the system clipboard.
-    #[test]
-    fn preflight_failure_is_reported_when_no_format_reads() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        for full_request_fails in [false, true] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let attempts = Arc::clone(&calls);
-            let read = Box::new(move |_: &[&str]| {
-                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Err("SVG read failed".into())
-                } else if full_request_fails {
-                    Err("PNG read failed".into())
-                } else {
-                    Ok(None)
-                }
-            });
-            assert_eq!(run(defer_system_flavour(read, None, cms::working())).0.unwrap_err(), "SVG read failed");
-            assert!(calls.load(Ordering::Relaxed) > 1);
-        }
-    }
-
-    #[test]
-    fn preflight_busy_and_offer_invalidation_stop_format_attempts() {
-        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
-            let expected = error.to_string();
-            let mut called = false;
-            let read = Box::new(move |_: &[&str]| {
-                assert!(!called, "terminal errors must not try another format");
-                called = true;
-                Err(error.clone())
-            });
-            assert_eq!(run(defer_system_flavour(read, None, cms::working())).0.unwrap_err(), expected);
-        }
-    }
-}
-
 /// What a failed write of a Copy's or Cut's formats left.
 struct Unwritten {
     /// The system clipboard's text after the write failed.
@@ -1972,6 +1664,314 @@ impl VectorcraftApp {
             self.clipboard.has(&PASTE_ORDER)
         } else {
             self.system_clipboard_text().is_some_and(|t| looks_like_svg(&t))
+        }
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use craft::platform::clipboard::{ClipboardBackend, ClipboardImage, MemoryClipboard, TryLaterRead};
+    use std::path::PathBuf;
+    use vectorcraft_color::cms;
+    use vectorcraft_engine::Session;
+
+    use super::{
+        BITMAP, BUSY, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG, SystemPaste,
+        TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
+    };
+
+    /// Like an X11 owner offering a Craft Objects clipboard while a read of its other formats fails at preparation.
+    struct PublicPreparation {
+        held: MemoryClipboard,
+        failure: Option<ClipboardError>,
+    }
+
+    impl ClipboardBackend for PublicPreparation {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            self.held.write(flavors)
+        }
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.held.read(mimes, limit)
+        }
+        fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            self.held.read_image(limit)
+        }
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+            self.held.read_files(limit)
+        }
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.held.has(mimes)
+        }
+        fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+            if mimes == PUBLIC_ORDER
+                && let Some(error) = &self.failure
+            {
+                return Err(error.clone());
+            }
+            self.held.try_read_later(mimes, limit)
+        }
+    }
+
+    fn prepared_copy(flavors: &[Flavor], failure: Option<ClipboardError>) -> VectorcraftApp {
+        let mut held = MemoryClipboard::default();
+        held.write(flavors).unwrap();
+        let services = crate::Services { clipboard: Some(Box::new(PublicPreparation { held, failure })), ..Default::default() };
+        VectorcraftApp::new(Session::new(), services)
+    }
+
+    fn source_copy() -> Flavor {
+        use serde_json::json;
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let id = session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap()["id"].clone();
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        session.execute("edit.copy", &json!({})).unwrap();
+        Flavor::new(OBJECTS, session.clipboard.to_objects_bundle().unwrap())
+    }
+
+    #[test]
+    fn deferred_native_copy_survives_public_preparation_error() {
+        let mut app = prepared_copy(&[source_copy()], Some(ClipboardError::Other("incorrect public format type".into())));
+        let make = app.read_copy_later().expect("native copy remains available").expect("deferred native copy");
+        let (Ok(Some(SystemPaste::Copy(copy))), forget) = make() else { panic!("the native copy must paste") };
+        assert!(copy.clip.has_art());
+        assert!(!forget);
+    }
+
+    #[test]
+    fn deferred_native_copy_reports_public_error_if_no_copy_decodes() {
+        let mut app = prepared_copy(&[Flavor::new(OBJECTS, b"not a bundle".to_vec())], Some(ClipboardError::Undecodable));
+        let make = app.read_copy_later().expect("deferred invalid copy").unwrap();
+        assert_eq!(make().0.err().as_deref(), Some(UNREADABLE));
+    }
+
+    #[test]
+    fn deferred_native_copy_keeps_terminal_public_errors() {
+        for (failure, message) in [(ClipboardError::Busy, BUSY), (ClipboardError::Other(OFFER_CHANGED.into()), OFFER_CHANGED)] {
+            let mut app = prepared_copy(&[source_copy()], Some(failure));
+            assert!(matches!(app.read_copy_later(), Err(error) if error.to_string() == message));
+        }
+    }
+
+    #[test]
+    fn deferred_native_copy_still_uses_valid_public_fallback() {
+        let mut app = prepared_copy(&[Flavor::new(OBJECTS, b"not a bundle".to_vec()), Flavor::new(SVG, b"<svg/>".to_vec())], None);
+        let make = app.read_copy_later().unwrap().unwrap();
+        let (Ok(Some(SystemPaste::Flavour(svg))), _) = make() else { panic!("the SVG must be used") };
+        assert_eq!(svg.mime, SVG);
+    }
+
+    /// `make`'s flavour; these tests offer no copy.
+    fn run(make: MakeFlavour) -> (Result<Option<Flavour>, String>, bool) {
+        let (read, forget) = make();
+        (read.map(|f| f.map(SystemPaste::into_flavour)), forget)
+    }
+
+    fn saved_text_probe(held: Option<&str>, responses: Vec<Result<Option<Flavor>, ClipboardReadError>>) -> (Result<Option<Flavour>, String>, bool) {
+        let expected_count = responses.len();
+        let mut responses = responses.into_iter().enumerate();
+        let (called, calls) = channel();
+        let read = Box::new(move |mimes: &[&str]| {
+            let (call, response) = responses.next().expect("unexpected clipboard read");
+            assert_eq!(mimes, [&[TEXT][..], &non_bitmap_paste_order(), PUBLIC_ORDER, &[BITMAP]][call]);
+            called.send(()).unwrap();
+            response
+        });
+        let result = run(defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec())), cms::working()));
+        assert_eq!(calls.try_iter().count(), expected_count, "clipboard read count");
+        result
+    }
+
+    #[test]
+    fn saved_text_probe_reports_its_error_when_no_later_format_reads() {
+        for later in [[Ok(None), Ok(None)], [Err("SVG read failed".into()), Err("PNG read failed".into())]] {
+            let (result, forget) = saved_text_probe(Some("old text"), [Err("TEXT read failed".into())].into_iter().chain(later).collect());
+            assert_eq!(result.unwrap_err(), "TEXT read failed");
+            assert!(!forget);
+        }
+    }
+
+    #[test]
+    fn saved_text_probe_stops_on_terminal_errors_at_each_stage() {
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            for (earlier, expected_forget) in [
+                (vec![], false),
+                (vec![Err("TEXT read failed".into())], false),
+                (vec![Err("TEXT read failed".into()), Err("SVG read failed".into())], false),
+                (vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text("https://example.test/picture.png")))], true),
+            ] {
+                let (result, forget) = saved_text_probe(Some("old text"), earlier.into_iter().chain([Err(error.clone())]).collect());
+                assert_eq!(result.unwrap_err(), error.to_string());
+                assert_eq!(forget, expected_forget);
+            }
+        }
+    }
+
+    #[test]
+    fn saved_text_probe_matching_the_failed_copy_uses_the_internal_clipboard() {
+        let (result, forget) = saved_text_probe(Some("old text"), vec![Ok(Some(Flavor::text("old text")))]);
+        assert!(result.unwrap().is_none());
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_in_the_non_bitmap_read_uses_the_internal_copy() {
+        let held = "old text";
+        let (result, forget) = saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held))), Ok(None)]);
+        assert!(result.unwrap().is_none());
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_in_the_non_bitmap_read_still_allows_a_png() {
+        let held = "old text";
+        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
+        let (result, forget) = saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held))), Ok(Some(png))]);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+        assert!(!forget);
+    }
+
+    #[test]
+    fn recovered_saved_text_in_the_full_read_uses_the_internal_copy() {
+        for held in ["old text", "https://example.test/picture.png"] {
+            for bitmap in [Ok(None), Err("PNG read failed".into())] {
+                let (result, forget) =
+                    saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held))), bitmap]);
+                assert!(result.unwrap().is_none(), "the saved text must use the internal copy");
+                assert!(!forget);
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_saved_picture_address_in_the_full_read_still_allows_a_png() {
+        let held = "https://example.test/picture.png";
+        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
+        let (result, forget) =
+            saved_text_probe(Some(held), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held))), Ok(Some(png))]);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+        assert!(!forget);
+    }
+
+    #[test]
+    fn a_picture_address_survives_unreadable_bitmap_data_but_not_an_invalid_offer() {
+        let address = "https://example.test/picture.png";
+        let unreadable = ClipboardError::Undecodable.into();
+        for error in [unreadable, ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            let failure = error.clone();
+            let read = Box::new(move |mimes: &[&str]| {
+                if mimes == PUBLIC_ORDER {
+                    Ok(Some(Flavor::text(address)))
+                } else if mimes == [BITMAP] {
+                    Err(failure.clone())
+                } else {
+                    assert_eq!(mimes, non_bitmap_paste_order());
+                    Ok(None)
+                }
+            });
+            let (result, forget) = run(defer_system_flavour(read, None, cms::working()));
+            if error.is_terminal() {
+                assert_eq!(result.unwrap_err(), error.to_string());
+            } else {
+                let text = result.unwrap().unwrap();
+                assert_eq!((text.mime, text.data.as_slice()), (TEXT, address.as_bytes()));
+            }
+            assert!(!forget);
+        }
+    }
+
+    #[test]
+    fn recovered_saved_text_preserves_terminal_errors() {
+        let held = "https://example.test/picture.png";
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            for earlier in [
+                vec![Err("TEXT read failed".into()), Ok(Some(Flavor::text(held)))],
+                vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(Flavor::text(held)))],
+            ] {
+                let (result, forget) = saved_text_probe(Some(held), earlier.into_iter().chain([Err(error.clone())]).collect());
+                assert_eq!(result.unwrap_err(), error.to_string());
+                assert!(!forget);
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_different_text_clears_the_failed_copy_with_or_without_saved_text() {
+        let outcomes = [Some("old text"), None].map(|held| {
+            let changed = || Ok(Some(Flavor::text("different text")));
+            let (non_bitmap, forget_non_bitmap) = saved_text_probe(held, vec![Err("TEXT read failed".into()), changed()]);
+            let (full, forget_full) = saved_text_probe(held, vec![Err("TEXT read failed".into()), Ok(None), changed()]);
+            for result in [non_bitmap, full] {
+                let text = result.unwrap().unwrap();
+                assert_eq!(text.mime, TEXT);
+                assert_eq!(text.data, b"different text");
+            }
+            (forget_non_bitmap, forget_full)
+        });
+        assert_eq!(outcomes, [(true, true); 2], "(non-bitmap, full) with saved text and with no saved text");
+    }
+
+    #[test]
+    fn recovered_different_text_clears_the_failed_copy_even_when_a_picture_is_chosen() {
+        let address = Flavor::text("https://example.test/picture.png");
+        let png = Flavor::new(PNG, crate::tests::sysclip::blue_png());
+        let (result, forget) = saved_text_probe(Some("old text"), vec![Err("TEXT read failed".into()), Ok(None), Ok(Some(address)), Ok(Some(png))]);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+        assert!(forget);
+    }
+
+    #[test]
+    fn preflight_failure_allows_a_readable_bitmap() {
+        let mut calls = 0;
+        let read = Box::new(move |mimes: &[&str]| {
+            calls += 1;
+            if calls == 1 {
+                assert!(!mimes.contains(&BITMAP));
+                return Err("SVG read failed".into());
+            }
+            assert!(mimes.contains(&BITMAP));
+            Ok(Some(Flavor { mime: PNG.into(), data: crate::tests::sysclip::blue_png() }))
+        });
+        let (result, forget) = run(defer_system_flavour(read, None, cms::working()));
+        assert!(!forget);
+        assert_eq!(result.unwrap().unwrap().mime, PNG);
+    }
+
+    /// Matching written vector formats use the internal clipboard on either read. Changed vector
+    /// bytes and text use the system clipboard.
+    #[test]
+    fn preflight_failure_is_reported_when_no_format_reads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for full_request_fails in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let attempts = Arc::clone(&calls);
+            let read = Box::new(move |_: &[&str]| {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err("SVG read failed".into())
+                } else if full_request_fails {
+                    Err("PNG read failed".into())
+                } else {
+                    Ok(None)
+                }
+            });
+            assert_eq!(run(defer_system_flavour(read, None, cms::working())).0.unwrap_err(), "SVG read failed");
+            assert!(calls.load(Ordering::Relaxed) > 1);
+        }
+    }
+
+    #[test]
+    fn preflight_busy_and_offer_invalidation_stop_format_attempts() {
+        for error in [ClipboardReadError::OfferChanged, ClipboardError::Busy.into()] {
+            let expected = error.to_string();
+            let mut called = false;
+            let read = Box::new(move |_: &[&str]| {
+                assert!(!called, "terminal errors must not try another format");
+                called = true;
+                Err(error.clone())
+            });
+            assert_eq!(run(defer_system_flavour(read, None, cms::working())).0.unwrap_err(), expected);
         }
     }
 }

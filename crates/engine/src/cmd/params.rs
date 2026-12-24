@@ -788,6 +788,7 @@ pub const UNCHECKED: &[&str] = &[
     "edit.colors.adjustBalance",
     "edit.colors.invert",
     "edit.colors.saturate",
+    "edit.colors.toCMY",
     "edit.colors.toCMYK",
     "edit.colors.toGrayscale",
     "edit.colors.toRGB",

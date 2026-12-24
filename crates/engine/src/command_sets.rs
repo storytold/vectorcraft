@@ -183,6 +183,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "prefs.reset",
     "prefs.import",
     "text.addFontFiles",
+    "text.useDocumentFonts",
 ];
 
 /// Does command `id`, run on its own, first apply the edit the active tool is computing on
@@ -195,9 +196,10 @@ pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
 }
 
-/// Does command `id` scan the fonts again, so that type may be laid out again and the reply may hold the scan's warning?
+/// Does command `id` change the fonts available and lay the type of the open documents out again as it runs? A selected
+/// range of text can then be lost, and the reply may hold a warning about the fonts.
 pub fn refreshes_fonts(id: &str) -> bool {
-    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "document.installFont" | "document.removeInstalledFont")
+    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts" | "document.installFont" | "document.removeInstalledFont")
 }
 
 /// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's
