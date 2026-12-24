@@ -581,11 +581,12 @@ fn stored_effects_tell_the_seed_and_keep_no_texture_image() {
         assert_eq!(crate::is_id_seeded(&n.appearance.effects[2]), random);
     }
     let pastels = fx("artistic.roughPastels", json!({"texture": "loaded", "textureImage": "AAAA"}));
-    let mut n = square(32, vec![pastels, doubled()]);
+    // Rough Pastels paints nothing past the art: the shadow is what makes the list worth storing.
+    let mut n = square(32, vec![shadow(10.0, 0.0, 0.0), pastels, doubled()]);
     crate::pin_transforms(&mut n);
-    let stored = &n.appearance.effects[1].params["_rasterEffects"][0];
+    let stored = &n.appearance.effects[2].params["_rasterEffects"][1];
     assert_eq!((stored["id"].as_str(), stored["params"].get("textureImage")), (Some("artistic.roughPastels"), None));
-    assert_eq!(n.appearance.effects[0].params["textureImage"], "AAAA");
+    assert_eq!(n.appearance.effects[1].params["textureImage"], "AAAA");
 }
 
 /// Copies are made about the same point: the first copy of a square with a shadow doubles about the
