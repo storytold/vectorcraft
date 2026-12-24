@@ -12758,12 +12758,12 @@ readings, as a single point does.
 The command refuses another mode with an error that names its key, and a variation outside its range, and the document
 does not change. In the
 desktop app the Blob Brush's tip outline at the pointer takes the angle, roundness and size the pen gives while it
-paints, and the outline of the area a drag covers takes, at each step, the tip the pen's readings give halfway along
-it. A Random value shows as the value itself there. The tip keeps the
-size when Size is set to Stylus Wheel during the drag, which the release then paints at. A drag that starts on Fixed
-also keeps the size when Size is set to Pressure. A drag that starts on Stylus Wheel records the pen pressure at each
-point, so when Size is set to Pressure the tip and the release follow that pressure from the start of the drag, if the
-pen pressed less than fully anywhere; otherwise they keep the size.
+paints, and the outline of the area a drag covers goes, along each step, from the tip the pen's readings give at its
+start to the tip they give at its end. A Random value shows as the value itself there. When Size is
+set to another mode during the drag, the tip and the release follow the readings of the drag if it has recorded them
+from its start, and otherwise keep the size. A drag that starts with Angle, Roundness or Size on Tilt, Bearing,
+Rotation or Stylus Wheel and a Variation above 0 records all the pen's readings, and one that starts with a value on
+Pressure records the pressure. Pressure is followed only when the pen pressed less than fully anywhere in the drag.
 `tool.setOption {tool: "blobBrush"}` takes the same six keys.
 In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure and a Variation above 0, or a
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every

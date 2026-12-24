@@ -126,7 +126,8 @@ fn pen_lean(tilt: [f32; 2]) -> ([f64; 2], f64) {
 /// a pen nearer upright than that).
 pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
     let ([x, y], from_upright) = pen_lean(q.tilt?);
-    (from_upright >= 1.0).then(|| (-y).atan2(x).to_degrees())
+    // Leaning straight left is 180°, also where `-y` is -0 and `atan2` gives -180°.
+    (from_upright >= 1.0).then(|| craft_geom::normalize_deg((-y).atan2(x).to_degrees()))
 }
 
 /// The 0..1 that each of the Blob Brush's and the Eraser's variation modes Pressure, Tilt, Bearing,

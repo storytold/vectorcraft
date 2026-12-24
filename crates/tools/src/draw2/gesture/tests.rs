@@ -4258,6 +4258,168 @@ fn the_eraser_drag_area_takes_the_new_tip_halfway_along_a_step_whose_end_tip_sta
     press(&mut t, 85.0, PointerKind::Up, 150.0);
 }
 
+/// Within one step of a Blob Brush drag the outline goes from the tip at the step's start to the tip
+/// at its end, as `path.blob` paints it, with no line inside the area. A barrel that passes 180°
+/// turns the tip from one end of its range to the other there.
+#[test]
+fn the_blob_brush_drag_area_follows_the_tip_along_a_step() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let step = |t: &mut GestureTool, from: PenPose, to: PenPose| {
+        t.pointer(&cx, &PointerEvent { pen: Some(from), ..PointerEvent::new(PointerKind::Down, 100.0, 150.0) });
+        t.pointer(&cx, &PointerEvent { pen: Some(to), ..PointerEvent::new(PointerKind::Drag, 200.0, 150.0) });
+    };
+    let shown = |t: &GestureTool| {
+        drain_area(t, &cx);
+        shown_points(&t.overlays(&cx))
+    };
+    let options = |t: &mut GestureTool, values: &[(&str, Value)]| {
+        for (k, v) in values {
+            t.set_option(k, v);
+        }
+    };
+    // 20 pt long, and flat with the wheel at 0 to round with it at 1.
+    let mut t = GestureTool::new("blobBrush");
+    options(&mut t, &[("size", json!(20)), ("roundness", json!(50)), ("roundnessMode", json!("stylusWheel")), ("roundnessVariation", json!(50))]);
+    let wheel = |w: f32| PenPose { tilt: None, rotation: None, wheel: Some(w) };
+    step(&mut t, wheel(0.0), wheel(1.0));
+    let gap = |lines: &[(Point, Point)], x: f64, y: f64| lines.iter().map(|l| distance_to_line(Point::new(x, y), *l)).fold(f64::INFINITY, f64::min);
+    let lines = shown(&t);
+    // The tip is x / 10 pt high `x` pt along, and the hull of the tips at the two ends, whose edge
+    // goes straight from the flat tip's left end to the round tip, is (x + 10) / 11 pt there. The
+    // nearest line to the drag is between the two all along, so nothing shows inside.
+    assert!(gap(&lines, 90.0, 150.0) < 0.05 && gap(&lines, 210.0, 150.0) < 0.05, "the ends of the area");
+    for x in [10.0, 25.0, 50.0, 75.0, 95.0] {
+        let away = gap(&lines, 100.0 + x, 150.0);
+        assert!((x / 10.0 - 0.05..(x + 10.0) / 11.0 + 0.05).contains(&away), "{x} pt along, the nearest line is {away} from the drag");
+    }
+    // The wheel turned back with the pen held in place at the end: the step is flat all along.
+    t.pointer(&cx, &PointerEvent { pen: Some(wheel(0.0)), ..PointerEvent::new(PointerKind::Drag, 200.0, 150.0) });
+    let flat = shown(&t);
+    assert!(!flat.is_empty() && flat.iter().all(|(a, _)| (a.y - 150.0).abs() < 0.05), "{flat:?}");
+    t.pointer(&cx, &PointerEvent { pen: Some(wheel(0.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    // The barrel passing 180° turns a tip 20 by 2 pt from 42.5° through 45° to −45° and −42.5°.
+    options(&mut t, &[("roundness", json!(10)), ("roundnessMode", json!("fixed")), ("angleMode", json!("rotation")), ("angleVariation", json!(45))]);
+    let barrel = |degrees: f32| PenPose { tilt: None, rotation: Some(degrees), wheel: None };
+    step(&mut t, barrel(-170.0), barrel(170.0));
+    let lines = shown(&t);
+    let (across, up) = (10.0 * 42.5f64.to_radians().cos(), 10.0 * 42.5f64.to_radians().sin());
+    assert!(gap(&lines, 100.0 - across, 150.0 + up) < 0.1 && gap(&lines, 100.0 - across, 150.0 - up) > 3.0, "the tip at the start");
+    assert!(gap(&lines, 200.0 + across, 150.0 + up) < 0.1 && gap(&lines, 200.0 + across, 150.0 - up) > 3.0, "the tip at the end");
+    t.pointer(&cx, &PointerEvent { pen: Some(barrel(170.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    // At 180° the tip is turned 45°. A barrel that passes 180° there, at the start or the end of the
+    // step, shows that tip and the one turned -45° crossed, with nothing between their arms.
+    let arm = 10.0 * 45f64.to_radians().cos();
+    for (from, to, x) in [(180.0, 170.0, 100.0 - arm), (170.0, 180.0, 200.0 + arm)] {
+        step(&mut t, barrel(from), barrel(to));
+        let lines = shown(&t);
+        for y in [150.0 - arm, 150.0 + arm] {
+            assert!(gap(&lines, x, y) < 0.15, "{from}° to {to}°: an arm ends at {x}, {y}");
+        }
+        assert!(gap(&lines, x, 150.0) > 3.0, "{from}° to {to}°: nothing joins the two arms at {x}");
+        t.pointer(&cx, &PointerEvent { pen: Some(barrel(to)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    }
+    // A pen that leans straight left all along has a bearing of 180°: the tip stays turned 45°.
+    options(&mut t, &[("angleMode", json!("bearing"))]);
+    let left = PenPose { tilt: Some([-30.0, 0.0]), rotation: None, wheel: None };
+    step(&mut t, left, left);
+    let lines = shown(&t);
+    assert!(gap(&lines, 200.0 + arm, 150.0 - arm) < 0.15 && gap(&lines, 200.0 + arm, 150.0 + arm) > 3.0, "one steady tip");
+    t.pointer(&cx, &PointerEvent { pen: Some(left), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    options(&mut t, &[("angleMode", json!("rotation"))]);
+    // A flat tip turned from 60° through upright to 120° covers all the area between its ends, more
+    // than 8 pt to either side, and no line shows inside.
+    options(&mut t, &[("angle", json!(90)), ("roundness", json!(0)), ("angleVariation", json!(90))]);
+    step(&mut t, barrel(60.0), barrel(-60.0));
+    let lines = shown(&t);
+    for x in [115.0, 130.0, 137.5, 150.0, 162.5, 170.0, 185.0] {
+        for y in [143.0, 146.0, 150.0, 154.0, 157.0] {
+            assert!(gap(&lines, x, y) > 1.0, "a line inside the area at {x}, {y}");
+        }
+        assert!(gap(&lines, x, 140.6) < 1.0 && gap(&lines, x, 159.4) < 1.0, "the edge at {x}");
+    }
+    t.pointer(&cx, &PointerEvent { pen: Some(barrel(-60.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+    // Roundness and Size both from 0 to 100 with the wheel: the tip's height goes up slowly at first,
+    // and halfway along the outline stays well inside the hull of the tips at the ends of the step,
+    // whose edge is 25 pt from the drag there.
+    options(
+        &mut t,
+        &[
+            ("angle", json!(0)),
+            ("angleMode", json!("fixed")),
+            ("roundness", json!(50)),
+            ("roundnessMode", json!("stylusWheel")),
+            ("roundnessVariation", json!(50)),
+            ("size", json!(50)),
+            ("sizeMode", json!("stylusWheel")),
+            ("sizeVariation", json!(50)),
+        ],
+    );
+    step(&mut t, wheel(0.0), wheel(1.0));
+    let away = gap(&shown(&t), 150.0, 150.0);
+    assert!((15.0..20.0).contains(&away), "halfway along, the nearest line is {away} from the drag");
+    t.pointer(&cx, &PointerEvent { pen: Some(wheel(1.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 150.0) });
+}
+
+/// A thin stretch of a Blob Brush drag that another stretch crosses loses only what lies inside the
+/// other one, also where the pen could give a much wider tip.
+#[test]
+fn the_blob_brush_drag_area_keeps_the_edges_of_a_thin_crossed_step() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("blobBrush");
+    for (k, v) in [("size", json!(100)), ("sizeMode", json!("pressure")), ("sizeVariation", json!(100))] {
+        t.set_option(k, &v);
+    }
+    // About 2 pt wide, a little wider at each point: across by 11 pt steps, then back and down
+    // through the middle of the third step.
+    let path = [(100.0, 150.0), (111.0, 150.0), (122.0, 150.0), (133.0, 150.0), (144.0, 150.0), (144.0, 130.0), (127.5, 130.0), (127.5, 170.0)];
+    for (i, (x, y)) in path.into_iter().enumerate() {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        t.pointer(&cx, &PointerEvent { pressure: 0.01 + 0.0001 * i as f32, ..PointerEvent::new(kind, x, y) });
+    }
+    drain_area(&t, &cx);
+    let lines = shown_points(&t.overlays(&cx));
+    let gap = |x: f64, y: f64| lines.iter().map(|l| distance_to_line(Point::new(x, y), *l)).fold(f64::INFINITY, f64::min);
+    for x in [123.0, 125.0, 130.0, 132.0] {
+        assert!(gap(x, 149.0) < 0.1 && gap(x, 151.0) < 0.1, "both edges of the crossed step at {x}");
+    }
+    assert!(gap(127.5, 150.0) > 0.9, "nothing inside where they cross");
+}
+
+/// The outline of a Blob Brush drag whose angle follows the pen keeps up with the pen: a call for
+/// each step of a wide, flat tip that turns 25° a step leaves nothing for later calls.
+#[test]
+fn the_blob_brush_drag_area_keeps_up_with_a_turning_tip() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut t = GestureTool::new("blobBrush");
+    for (k, v) in [("size", json!(50)), ("roundness", json!(25)), ("angleMode", json!("pressure")), ("angleVariation", json!(180))] {
+        t.set_option(k, &v);
+    }
+    for i in 0..=200u16 {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        // The pressure goes up and down between 0 and 0.98 by 0.07 a step.
+        let up = i % 28;
+        let pressure = 0.07 * f32::from(up.min(28 - up));
+        t.pointer(&cx, &PointerEvent { pressure, ..PointerEvent::new(kind, 100.0 + 3.0 * f64::from(i), 150.0) });
+        t.overlays(&cx);
+        assert!(!t.overlays_pending(), "step {i}: {:?}", area_work(&t));
+    }
+    // Nothing shows inside: every line is at least as far from the drag as half the tip's short axis.
+    let inside = shown_points(&t.overlays(&cx))
+        .into_iter()
+        .flat_map(|(a, b)| [a, a.midpoint(b), b])
+        .find(|q| (100.0..=700.0).contains(&q.x) && (q.y - 150.0).abs() < 6.0);
+    assert_eq!(inside, None);
+}
+
 /// The outline of a long Eraser drag whose tip turns and changes shape with the pen is built a
 /// bounded amount per frame, and once finished it shows nothing inside the area: no point of it
 /// lies well inside the area of any step, each step with the tip halfway along it.

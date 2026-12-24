@@ -50,7 +50,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
-use area::{AreaKey, AreaPreview};
+use area::{AreaKey, AreaPreview, StepTips};
 use line::LinePreview;
 use settle::{Settle, settle_ends};
 
@@ -838,6 +838,16 @@ fn spans_cover(spans: &[(f64, f64)], from: f64, to: f64) -> bool {
     i > 0 && spans.get(i - 1).is_some_and(|s| s.1 >= to)
 }
 
+/// A step from a bearing or rotation that reads `a` to one that reads `b` (½ plus the angle over
+/// 360°, [`super::pen_controls`]): the angle it starts at and how far it turns the shorter way round,
+/// in degrees. Exactly half way round counts as 180°, not -180°.
+fn angle_step(a: f64, b: f64) -> (f64, f64) {
+    let (from, to) = ((a - 0.5) * 360.0, (b - 0.5) * 360.0);
+    let turn = craft_geom::normalize_deg(to - from);
+    // The readings round an exact half turn to a little less or more.
+    (from, if turn.abs() > 180.0 - 1e-9 { 180.0 } else { turn })
+}
+
 /// The paths a stroke can redraw for selected object `id`: the path itself, or a compound path's
 /// member paths.
 fn redraw_targets(cx: &ToolContext, id: NodeId) -> Vec<NodeId> {
@@ -1353,19 +1363,45 @@ impl GestureTool {
         self.poses.len() == self.points.len()
     }
 
-    /// The tip halfway along the step from point `j` to point `j + 1`, as `path.blob` and
-    /// `path.eraseRegion` read the pen there: the pressure and tilt halfway between those at the two
-    /// points, and the bearing and rotation halfway between them the shorter way round. A tip whose
-    /// angle follows the pressure from 0 at one point to 1 at the next lies level there, not turned
-    /// as at either end.
+    /// The tip halfway along the step from point `j` to point `j + 1` ([`Self::tip_along`]). A tip
+    /// whose angle follows the pressure from 0 at one point to 1 at the next lies level there, not
+    /// turned as at either end.
     fn tip_between(&self, j: usize) -> [f64; 3] {
+        self.tip_along(j, 0.5)
+    }
+
+    /// The tip along the step from point `j` to point `j + 1`, `t` from 0 at the first to 1 at the
+    /// second, as `path.blob` and `path.eraseRegion` read the pen there: the pressure, tilt and
+    /// wheel that far between those at the two points, and the bearing and rotation that far between
+    /// them the shorter way round.
+    fn tip_along(&self, j: usize, t: f64) -> [f64; 3] {
         let (a, b) = (self.controls_of_point(j), self.controls_of_point(j + 1));
-        // Bearing and rotation read ½ plus the angle over 360° ([`super::pen_controls`]).
+        let even = |a: f64, b: f64| a + (b - a) * t;
         let turn = |a: f64, b: f64| {
-            let (a, b) = ((a - 0.5) * 360.0, (b - 0.5) * 360.0);
-            0.5 + craft_geom::normalize_deg(a + craft_geom::normalize_deg(b - a) / 2.0) / 360.0
+            // Each end reads what its point does.
+            if t <= 0.0 {
+                return a;
+            }
+            if t >= 1.0 {
+                return b;
+            }
+            let (from, turn) = angle_step(a, b);
+            0.5 + craft_geom::normalize_deg(from + turn * t) / 360.0
         };
-        self.tip_of_controls([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, turn(a[2], b[2]), turn(a[3], b[3]), (a[4] + b[4]) / 2.0])
+        self.tip_of_controls([even(a[0], b[0]), even(a[1], b[1]), turn(a[2], b[2]), turn(a[3], b[3]), even(a[4], b[4])])
+    }
+
+    /// Where along the step from point `j` to point `j + 1` ([`Self::tip_along`]) the bearing and the
+    /// rotation pass ±180°, when a tip value follows them: the value jumps there from one end of its
+    /// range to the other. At ±180° it is at the 180° end, so a turn on past 180° from there jumps at
+    /// 0, and a turn that ends on -180° jumps at 1.
+    fn tip_jumps(&self, j: usize) -> [Option<f64>; 2] {
+        let (a, b) = (self.controls_of_point(j), self.controls_of_point(j + 1));
+        [(Variation::Bearing, 2), (Variation::Rotation, 3)].map(|(mode, i)| {
+            let (from, turn) = angle_step(a[i], b[i]);
+            let passes = from + turn > 180.0 || from + turn <= -180.0;
+            (self.tip_modes().contains(&mode) && passes).then(|| ((180.0f64.copysign(turn) - from) / turn).clamp(0.0, 1.0))
+        })
     }
 
     /// What each of the variation modes Pressure, Tilt, Bearing and Rotation reads at point `i` of
@@ -2128,9 +2164,11 @@ impl Tool for GestureTool {
         }
         let color = if self.id == "eraser" { [0x80, 0x80, 0x80] } else { FEEDBACK };
         // A tip that is not round shows the outline of the area it covers, each step of the drag
-        // with the tip the pen gives there on the modes that follow the pen. So does a round Blob
-        // Brush tip: a line as wide as the brush would end square, where the stroke it adds is
-        // round at both ends (#4343). The outline is built a bounded amount per call ([`AreaPreview`]).
+        // with the tip the pen gives there on the modes that follow the pen: the one halfway along
+        // the step for the Eraser, and those from its start to its end for the Blob Brush, as each
+        // command sweeps them. So does a round Blob Brush tip: a line as wide as the brush would end
+        // square, where the stroke it adds is round at both ends (#4343). The outline is built a
+        // bounded amount per call ([`AreaPreview`]).
         let [angle_varies, roundness_varies, size_varies] = self.tip_varies();
         // An angle varies the tip only when it is not round.
         let shaped = roundness_varies || (angle_varies && self.roundness < 100.0);
@@ -2150,7 +2188,7 @@ impl Tool for GestureTool {
             };
             let mut area = self.area.take().filter(|a| a.fits(key, &self.points)).unwrap_or_else(|| AreaPreview::new(key, self.points[0]));
             let sized = |[angle, roundness, size]: [f64; 3]| [angle, roundness, if size_varies { size } else { self.size }];
-            area.step(&self.points, &|j| sized(self.tip_between(j)));
+            area.step(&self.points, &StepTips { at: &|j, t| sized(self.tip_along(j, t)), jumps: &|j| self.tip_jumps(j) });
             let paths = area.paths(&self.points);
             o.extend(paths.settled.into_iter().map(|path| Overlay::SharedPath { path, color, dash: None }));
             o.extend(paths.live.into_iter().map(|path| Overlay::Path { path, color, width: 1.0, dashed: false }));
