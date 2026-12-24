@@ -1772,7 +1772,7 @@ fn transform_review_rejects_a_preview_floor_that_would_put_area_type_out_of_rang
     let id = NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap());
     preview(&mut s, false);
     let before = s.doc().unwrap().doc.node(id).unwrap().clone();
-    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [vectorcraft_doc::canvas::MAX_COORD_INFINITE - 100.0, 0]});
+    let mut params = json!({"basis": "page", "width": -0.001, "typeAreas": true, "origin": [999_950_000, 0]});
     s.begin_interaction("Set Bounds").unwrap();
     let err = s.preview("object.setBounds", &params).unwrap_err();
     assert!(err.to_string().contains("outside its allowed range"), "{err}");
