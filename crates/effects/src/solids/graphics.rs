@@ -288,6 +288,42 @@ struct Piece {
     paint: Paint,
     opacity: f32,
     blend: BlendMode,
+    /// Does it draw anything ([`draws`])? One that does not still counts in the bounds of the art.
+    draws: bool,
+}
+
+/// Does `paint` at `opacity` draw anything in `doc`? Not with no opacity, with a gradient that is
+/// clear all over, or with a pattern whose tile is [`blank`], which `blanks` remembers by the
+/// pattern's name. A pattern that `doc` does not have draws gray.
+fn draws(doc: &Document, paint: &Paint, opacity: f32, blanks: &mut HashMap<String, bool>) -> bool {
+    opacity > 0.0
+        && match paint {
+            Paint::None => false,
+            Paint::Solid { .. } => true,
+            Paint::Gradient(g) => g.gradient.stops.is_empty() || vectorcraft_doc::coverage::gradient_has_positive_opacity(g),
+            Paint::Pattern { pattern, .. } => {
+                if let Some(blank) = blanks.get(pattern) {
+                    return !blank;
+                }
+                let is_blank = doc.pattern(pattern).is_some_and(|p| p.art.iter().all(|n| blank(n)));
+                blanks.insert(pattern.clone(), is_blank);
+                !is_blank
+            }
+        }
+}
+
+/// Is `n`, art of a pattern's tile, plainly without anything to draw: at no opacity, or paths and
+/// plain groups of them without a fill or stroke that paints? Any other object counts as drawing,
+/// and so does one with an effect.
+fn blank(n: &Node) -> bool {
+    let unpainted =
+        || n.appearance.effects.is_empty() && n.appearance.items.iter().all(|i| i.effects().is_empty() && (!crate::paints(i) || i.opacity() <= 0.0));
+    n.opacity <= 0.0
+        || match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
+            NodeKind::Group { children, clip: false } => unpainted() && children.iter().all(|c| blank(c)),
+            _ => false,
+        }
 }
 
 /// Cached symbol reads for one effect evaluation, or for the texture pictures of one 3D export
@@ -323,7 +359,7 @@ impl<'a> SymbolArt<'a> {
         let (doc, boxes) = (self.doc?, self.boxes.as_ref()?);
         let symbol = doc.symbols.iter().find(|s| s.name == name)?;
         // Keep the work spent even when the read fails. Exceeding the limit exhausts the budget.
-        let mut reading = Reading { work: &mut self.work, boxes, measured: &mut self.measured };
+        let mut reading = Reading { work: &mut self.work, boxes, measured: &mut self.measured, blanks: HashMap::new() };
         let read = pieces_in(doc, symbol, &mut reading).map(Arc::new);
         self.read.insert(symbol.name.as_str(), read.clone());
         Some(read)
@@ -497,7 +533,9 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
                 Paint::Pattern { xf: placed, .. } => *placed = xf * *placed,
                 Paint::None | Paint::Solid { .. } => {}
             }
-            out.push(Piece { path: area, rule, paint, opacity: opacity * item_opacity, blend });
+            let opacity = opacity * item_opacity;
+            let draws = draws(doc, &paint, opacity, &mut cx.blanks);
+            out.push(Piece { path: area, rule, paint, opacity, blend, draws });
         }
         Ok(())
     }
@@ -513,6 +551,8 @@ struct Reading<'r, 'a> {
     work: &'r mut usize,
     boxes: &'r SymbolBoxes<'a>,
     measured: &'r mut HashSet<String>,
+    /// Whether the tile of each pattern met so far is [`blank`].
+    blanks: HashMap<String, bool>,
 }
 
 /// `path` through `map`: exactly for an affine map, otherwise with each curve cut into
@@ -788,7 +828,8 @@ pub(super) fn points_bounds(points: &[Point]) -> Option<Rect> {
 /// and unclipped: the fills and stroke outlines of each graphic ([`MappedGraphic`]) or of the symbol
 /// Map Art maps ([`SurfaceMap`]) at its place, back to front, as one group of objects with id `id`. A
 /// graphic whose symbol the document of `symbols` does not have, or whose art is past the limits of
-/// [`pieces_in`], is left out, as the canvas leaves it out.
+/// [`pieces_in`], is left out, as the canvas leaves it out. So are fills and strokes that draw
+/// nothing, such as those with no opacity, though they count in the bounds the art is placed by.
 /// Every call that shares `symbols` (the pictures of one export) reads each symbol once, within one
 /// work limit. `Ok(None)` when nothing is drawn; an error when the graphics' art draws more than
 /// [`MAX_ELEMENTS`] path elements together.
@@ -803,6 +844,9 @@ pub fn mesh_graphics_art(symbols: &mut SymbolArt<'_>, id: NodeId, graphics: &Mes
             elements = elements.saturating_add(drawn_elements(&piece.path, 1));
             if elements > MAX_ELEMENTS {
                 return Err("The graphics are too complex: simplify the symbols' art".into());
+            }
+            if !piece.draws {
+                continue;
             }
             let mut paint = piece.paint.clone();
             if let Paint::Pattern { xf, .. } = &mut paint {

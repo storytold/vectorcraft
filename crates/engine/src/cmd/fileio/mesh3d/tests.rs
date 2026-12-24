@@ -365,6 +365,43 @@ fn a_graphic_reaches_a_face_with_its_filled_area() {
     assert!(shows("M60 20C60 -10 90 -10 90 20C90 50 60 50 60 20Z", nonzero), "a curved area");
 }
 
+/// Contours that lie on each other can leave no filled area between them, and then their edges on a
+/// face are no overlap.
+#[test]
+fn contours_that_cancel_each_other_do_not_reach_a_face() {
+    let face = [(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+    let shows = |d: &str, rule: FillRule| reaches(&area(d, rule), &face, &[[0, 1, 2], [0, 2, 3]], &mut 0);
+    let (nonzero, even_odd) = (FillRule::NonZero, FillRule::EvenOdd);
+    let (once, back) = ("M10 10L60 10L60 30L10 30Z", "M10 10L10 30L60 30L60 10Z");
+    let twice = format!("{once} {once}");
+    assert!(!shows(&twice, even_odd), "the same contour twice");
+    assert!(shows(&twice, nonzero), "the same contour twice, filled wherever it goes around");
+    let undone = format!("{once} {back}");
+    assert!(!shows(&undone, nonzero) && !shows(&undone, even_odd), "a contour and its reverse");
+    assert!(shows(&format!("{twice} {once}"), even_odd), "the same contour three times");
+    // Turned, the corners' coordinates are rounded.
+    for degrees in 0..180 {
+        let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+        let corner = |x: f64, y: f64| format!("{} {}", 50.0 + x * cos - y * sin, 20.0 + x * sin + y * cos);
+        let [a, b, c, d] = [corner(-8.0, -5.0), corner(8.0, -5.0), corner(8.0, 5.0), corner(-8.0, 5.0)];
+        let turned = format!("M{a}L{b}L{c}L{d}Z M{a}L{d}L{c}L{b}Z");
+        assert!(!shows(&turned, nonzero), "a contour and its reverse, turned {degrees} degrees");
+    }
+    // The same square with more corners has the same edges in shorter pieces.
+    assert!(!shows(&format!("{once} M10 10L25 10L60 10L60 22L60 30L10 30Z"), even_odd), "split edges");
+    let parts = "M20 10L60 10L60 30L20 30Z M10 10L20 10L20 30L10 30Z";
+    assert!(!shows(&format!("{once} {parts}"), even_odd), "two parts that add up to the first");
+    let other = "M40 5L80 5L80 20L40 20Z";
+    assert!(!shows(&format!("{twice} {other} {other}"), even_odd), "two canceled squares that cross");
+    // Two bars that cross and the outline of both leave the 10 x 10 square where the bars cross. It
+    // lies beside parts of the bars' edges, away from the middle of every edge.
+    let bars = "M10 10L90 10L90 20L10 20Z M70 2L80 2L80 98L70 98Z";
+    let outline = "M70 2L80 2L80 10L90 10L90 20L80 20L80 98L70 98L70 20L10 20L10 10L70 10Z";
+    let corners = [(0.0, 0.0), (200.0, 0.0), (0.0, 200.0)].map(|(x, y)| Point::new(x, y));
+    let crossing = area(&format!("{bars} {outline}"), even_odd);
+    assert!(reaches(&crossing, &corners, &[[0, 1, 2]], &mut 0), "the square where the bars cross");
+}
+
 /// A group of one path `d`, filled by `rule`.
 fn area(d: &str, rule: FillRule) -> Node {
     let path = PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap());
