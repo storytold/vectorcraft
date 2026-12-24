@@ -48,7 +48,7 @@ fn app(background: bool) -> VectorcraftApp {
 /// Runs the export `id` to its end: its files are written, or it asks.
 fn export(app: &mut VectorcraftApp, id: &str, p: &Value) {
     let r = match id {
-        JOINT => stage_joint_assets(app, p.clone(), p.clone()).and_then(|staged| {
+        JOINT => stage_joint_assets(app, p.clone(), ("assets.export", p.clone())).and_then(|staged| {
             let asking = ReplaceAsk::new(app, "");
             staged.write(app, asking)
         }),
