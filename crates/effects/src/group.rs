@@ -219,7 +219,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
 /// instances carries the geometry effects of its own active fill and stroke ([`art_with_rows`]), and
 /// one with geometry effects of its own or in perspective is drawn with them, as it is outside a
 /// symbol ([`instance_as_drawn`]). An instance that [`stays_with_effects`] stays in the art, for
-/// [`draw_left_instances`]. `None` when `n` is inside the art of its own symbol
+/// [`draw_left_instances`], with the names of the symbols around it
+/// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). `None` when `n` is inside the art of its own symbol
 /// or [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep ([`SHOWN`]), and when `nodes` has no room
 /// for the art, its opacity masks included.
 fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
@@ -231,11 +232,22 @@ fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &Sym
     let art = hook(n).filter(|art| nodes.charge_with_masks(art))?;
     shown.push(symbol.clone());
     let masked = RefCell::new(HashMap::new());
+    let around: RefCell<Option<Arc<[String]>>> = RefCell::new(None);
     let draw = |m: &Node| {
-        // An instance inside the art of its own symbol ends here: a later pass would draw it.
+        // An instance inside the art of its own symbol ends here.
         let cycle = matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if SHOWN.with_borrow(|shown| shown.contains(symbol)));
-        let stays = !cycle && !nodes.spent() && stays_with_effects(doc, m, &mut masked.borrow_mut());
-        if stays { Some(m.clone()) } else { instance_as_drawn(doc, m, hook, nodes) }
+        if cycle || nodes.spent() || !stays_with_effects(doc, m, &mut masked.borrow_mut()) {
+            return instance_as_drawn(doc, m, hook, nodes);
+        }
+        // Instances beside each other share the names.
+        let names = SHOWN.with_borrow(|shown| match &*around.borrow() {
+            Some(names) if **names == **shown => names.clone(),
+            _ => shown.as_slice().into(),
+        });
+        *around.borrow_mut() = Some(names.clone());
+        let mut left = m.clone();
+        left.extras_mut().inside_symbols = Some(names);
+        Some(left)
     };
     Some(crate::reshape::symbol_art_with(&art, &|m: &Node| art_with_rows(doc, m, hook, nodes), &draw, nodes, &shown))
 }
@@ -273,8 +285,9 @@ fn instance_as_drawn(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes:
 
 /// Replace the visible symbol instances with geometry effects of their own that evaluation left in the
 /// groups and layers of `n` by the art they draw ([`instance_as_drawn`]): those whose effects run
-/// after the ones of the group or instance around them. A group or layer with geometry effects that
-/// holds one is reshaped by them first.
+/// after the ones of the group or instance around them. Each is drawn inside the art of the symbols
+/// that it names ([`vectorcraft_doc::NodeExtras::inside_symbols`]), and one without art draws nothing.
+/// A group or layer with geometry effects that holds one is reshaped by them first.
 fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
     fn holds_left(n: &Node) -> bool {
         let mut members = n.children().into_iter().flatten().filter(|c| c.visible);
@@ -293,11 +306,11 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             *c = Arc::new(art);
         }
         if crate::reshape::has_instance_geometry(c) {
-            if let Some(art) = instance_as_drawn(doc, c, hook, nodes) {
-                let mut art = crate::reshape::in_place_of(art, c);
-                transparency_onto_members(&mut art);
-                *c = Arc::new(art);
-            }
+            let around = c.extras().inside_symbols.clone().unwrap_or_default();
+            let art = in_symbols(&around, || instance_as_drawn(doc, c, hook, nodes));
+            let mut art = crate::reshape::in_place_of(art.unwrap_or_else(|| Node::group(c.id, vec![])), c);
+            transparency_onto_members(&mut art);
+            *c = Arc::new(art);
         } else if is_container(c) {
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
         }

@@ -268,3 +268,33 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
         }
     }
 }
+
+/// The same goes for the art of a mask on an object in the mask: an object at 0% opacity there, and
+/// all the art of a disabled mask, take nothing from the budget.
+#[test]
+fn art_that_draws_nothing_in_the_mask_of_an_object_in_a_mask_takes_nothing() {
+    let d = Document::new(100.0, 100.0);
+    let mut shown = copied(3);
+    shown.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "copies": 1000})));
+    let clear = Node { opacity: 0.0, ..shown.clone() };
+    let mut disabled = masked(5, shown.clone());
+    disabled.extras_mut().mask.as_mut().unwrap().disabled = true;
+    let cases = [
+        ("clear art", masked(5, clear.clone()), true),
+        ("a clear member of the art", masked(5, Node::group(NodeId(6), vec![Arc::new(clear)])), true),
+        ("a disabled mask", disabled, true),
+        ("art that draws", masked(5, shown), false),
+    ];
+    for (name, member, fits) in cases {
+        let source = masked(1, Node::group(NodeId(4), vec![Arc::new(copied(2)), Arc::new(member.clone())]));
+        let mut n = source.clone();
+        let mut left = 50;
+        assert_eq!(draw_masks(&d, &mut n, &mut left), fits, "{name}");
+        if fits {
+            let art = &n.extras().mask.as_ref().unwrap().art;
+            assert_eq!(mask_count(&art.children().unwrap()[1]), mask_count(&member), "{name}: it stays as it is");
+        } else {
+            assert_eq!((left, &n), (0, &source), "{name}: the mask does not fit");
+        }
+    }
+}

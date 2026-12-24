@@ -1985,7 +1985,8 @@ pub(crate) fn evaluated_with(doc: Option<&Document>, n: &Node, outline: OutlineH
 /// symbol last, with the live objects and symbol instances inside it given as their art as
 /// [`evaluated_with`] does. `draw` gives the art of each visible instance with geometry effects of
 /// its own ([`has_instance_geometry`]) or in perspective outside the envelopes, called inside the art
-/// of the symbols around the instance ([`crate::group::in_symbols`]). One without art draws nothing.
+/// of the symbols around the instance ([`crate::group::in_symbols`]). A visible instance without art,
+/// such as one inside the art of its own symbol, draws nothing.
 pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, draw: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
     resolved_with(None, art, outline, nodes, shown, InstanceEffects::Draw(draw))
 }
@@ -2116,10 +2117,13 @@ fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, 
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             let art = match effects {
                 InstanceEffects::Stay if has_instance_geometry(c) => continue,
-                InstanceEffects::Draw(draw) if has_instance_geometry(c) || c.projection().is_some() => {
-                    Some(draw(c).unwrap_or_else(|| Node::group(c.id, vec![])))
-                }
+                InstanceEffects::Draw(draw) if has_instance_geometry(c) || c.projection().is_some() => draw(c),
                 _ => art_of(doc, c, outline, nodes, shown, effects),
+            };
+            let art = match effects {
+                // An instance left in the art would be drawn outside the symbols around it.
+                InstanceEffects::Draw(_) => Some(art.unwrap_or_else(|| Node::group(c.id, vec![]))),
+                _ => art,
             };
             if let Some(art) = art {
                 let mut art = in_place_of(art, c);

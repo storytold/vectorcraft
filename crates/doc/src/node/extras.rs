@@ -73,6 +73,10 @@ pub struct NodeExtras {
     /// With [`Self::drawn_object`]: the object is a symbol instance, whose pieces have the ids of its
     /// symbol's art. Copies keep it. Documents do not save it.
     pub drawn_instance: bool,
+    /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
+    /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
+    /// Copies keep them. Documents do not save them.
+    pub inside_symbols: Option<std::sync::Arc<[String]>>,
     /// The shared Global Edit grid token and this mesh's current linear frame.
     /// Undo snapshots keep them until the grid changes or loses its affine frame. Files omit them.
     pub mesh_grid: Option<(u64, Affine)>,
@@ -275,6 +279,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     mask_copied_whole: None,
     drawn_object: false,
     drawn_instance: false,
+    inside_symbols: None,
     mesh_grid: None,
     expanded_mesh_session: None,
     mask: None,

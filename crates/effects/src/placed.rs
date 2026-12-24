@@ -218,12 +218,16 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout:
     let instances = SymbolNodes::default();
     instances.restart_with(nodes.left());
     let room = instances.left();
-    let fits = within(nodes, || {
+    let mut fits = within(nodes, || {
         crate::group::counted_in(&instances, || crate::group::members_as_drawn(Some(doc), n));
-        let made = if instances.spent() { usize::MAX } else { usize::try_from(room - instances.left()).unwrap_or(usize::MAX) };
+        // A refused instance makes no art, so a placement limit around this one keeps its room.
+        let made = if instances.spent() { 0 } else { usize::try_from(room - instances.left()).unwrap_or(usize::MAX) };
         ((), made)
     })
     .is_some();
+    if instances.spent() {
+        fits = nodes.charge_count(u64::MAX);
+    }
     for (path, was) in aside {
         if let Some(c) = member_at(n, &path) {
             *c = was;
@@ -232,8 +236,13 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout:
     fits
 }
 
+/// The step of a path from [`undrawn_members`] into the art of an object's opacity mask.
+const MASK_STEP: usize = usize::MAX;
+
 /// Adds to `out` the indices, from `n` down, of the visible objects in it that [`draws`] leaves out
-/// with `knockout`, that of `n`. `path` leads to `n`.
+/// with `knockout`, that of `n`. The linked opacity masks of the other members, whose art takes its
+/// effects with them, are searched too ([`MASK_STEP`]); a disabled mask draws nothing. `path` leads
+/// to `n`.
 fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
     let inside = member_knockout(n, knockout);
     for (i, c) in n.children().into_iter().flatten().enumerate().filter(|(_, c)| c.visible) {
@@ -242,6 +251,15 @@ fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out:
         path.push(i);
         if draws(c, Some(k)) {
             undrawn_members(c, Some(k), path, out);
+            if let Some(mask) = c.extras().mask.as_deref().filter(|m| m.linked && m.art.visible) {
+                path.push(MASK_STEP);
+                if !mask.disabled && draws(&mask.art, IN_MASK) {
+                    undrawn_members(&mask.art, IN_MASK, path, out);
+                } else {
+                    out.push(path.clone());
+                }
+                path.pop();
+            }
         } else {
             out.push(path.clone());
         }
@@ -252,7 +270,7 @@ fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out:
 /// The object of `n` that `path`, from [`undrawn_members`], leads to.
 fn member_at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Arc<Node>> {
     let (first, rest) = path.split_first()?;
-    let c = n.children_mut()?.get_mut(*first)?;
+    let c = if *first == MASK_STEP { &mut n.extras_if_any()?.mask.as_mut()?.art } else { n.children_mut()?.get_mut(*first)? };
     if rest.is_empty() { Some(c) } else { member_at(Arc::make_mut(c), rest) }
 }
 

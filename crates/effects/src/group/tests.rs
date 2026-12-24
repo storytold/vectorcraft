@@ -2229,6 +2229,38 @@ fn a_masked_instance_in_its_own_symbol_adds_nothing_inside_another_symbol() {
     }
 }
 
+/// A symbol that holds itself through another symbol ends there too: symbol "b" shows a 100 pt square
+/// and "x" with Offset Path, and "x" shows a 10 pt square and "b" again. With and without a mask on
+/// "x" each square takes part once, also when another symbol holds "b".
+#[test]
+fn a_symbol_in_itself_through_another_symbol_takes_part_once() {
+    let plain = with_effect(instance_of(7, "x"), offset_10());
+    let masked = masked_by(plain.clone(), image_node(4), true);
+    for (what, inner) in [("plain", plain), ("masked", masked)] {
+        let doc = doc_with_symbols(vec![
+            ("x", Node::group(NodeId(20), vec![Arc::new(white_square(61)), Arc::new(instance_of(9, "b"))])),
+            ("b", Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(inner)])),
+            ("outer", Node::group(NodeId(22), vec![Arc::new(instance_of(8, "b"))])),
+        ]);
+        for symbol in ["b", "outer"] {
+            let widths: Vec<f64> = leaf_boxes(&doc, &instance_of(6, symbol)).iter().map(|b| b.width().round()).collect();
+            assert_eq!(widths, [100.0, 30.0], "{what}: {symbol}");
+        }
+    }
+}
+
+/// An instance without effects in the art of its own symbol adds nothing when the instance around them
+/// has an effect: the 100 pt square takes part once, offset by 10 pt.
+#[test]
+fn a_symbol_in_itself_takes_part_once_under_the_effect_of_an_instance_around_it() {
+    let doc = doc_with_symbols(vec![
+        ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100()), Arc::new(instance_of(7, "s"))])),
+        ("outer", Node::group(NodeId(21), vec![Arc::new(instance_of(8, "s"))])),
+    ]);
+    let widths: Vec<f64> = leaf_boxes(&doc, &with_effect(instance_of(6, "outer"), offset_10())).iter().map(|b| b.width().round()).collect();
+    assert_eq!(widths, [120.0]);
+}
+
 /// The copies that an instance's Transform effect makes in an envelope count toward the symbol art
 /// before they are made, multiplied with those of the instances nested in its symbol.
 #[test]
