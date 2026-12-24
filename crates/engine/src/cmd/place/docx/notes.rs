@@ -3,7 +3,8 @@
 //!
 //! - The main part's relationships name the footnotes part (`w:footnotes`) and the endnotes part
 //!   (`w:endnotes`), else `footnotes.xml` and `endnotes.xml` next to it. A part is opened only when
-//!   the main part refers to its notes, and a part that can't be read is left out with a warning.
+//!   the main part refers to its notes in text that isn't deleted or a run that isn't itself hidden,
+//!   and a part that can't be read is left out with a warning.
 //! - `w:footnoteReference` and `w:endnoteReference` refer to a note by its `w:id`. Their marks have
 //!   the document's own number formats, starting numbers and restarts ([`super::numbers`]), and
 //!   `w:footnoteRef` and `w:endnoteRef` in the note show the same mark. A reference with
@@ -20,7 +21,7 @@
 use std::collections::HashMap;
 
 use super::numbers::{Numbering, Numbers};
-use super::{Archive, El, Reader, Room, attr, local, reason, relationship};
+use super::{Archive, El, Reader, Room, attr, child, local, on, reason, relationship};
 
 /// The names of footnotes or endnotes.
 struct Kind {
@@ -52,12 +53,29 @@ pub(super) type Parts = [Option<Result<Part, String>>; KINDS.len()];
 /// The notes parts that the main part `main`, parsed as `doc`, refers to, as far as they fit in `room`.
 pub(super) fn read(zip: &Archive, main: &str, doc: &El, room: &mut Room, cmd: &str) -> Parts {
     KINDS.map(|kind| {
-        doc.descendants().any(|n| local(n) == Some(kind.reference)).then(|| {
+        refers(doc, kind.reference).then(|| {
             let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
             let name = relationship(zip, main, kind.notes, cmd).map_err(reason)?.unwrap_or_else(|| format!("{folder}{}.xml", kind.notes));
             let doc = room.read(zip, &name, &[kind.notes], kind.notes, cmd)?;
             Ok(Part { name, doc })
         })
+    })
+}
+
+/// Does `n` hold a `reference` to a note, one in text that was deleted or moved away or in a run that
+/// its own properties hide aside? One that is left out for another reason, such as a hidden style or a
+/// field's instructions, counts: that is known once the text is read.
+fn refers(n: &El, reference: &str) -> bool {
+    n.elements().any(|c| {
+        let marked = |props: &str, mark: &str| child(c, props).is_some_and(|p| child(p, mark).is_some());
+        let left_out = match local(c) {
+            Some("del" | "moveFrom") => true,
+            Some("tr") => marked("trPr", "del"),
+            Some("tc") => marked("tcPr", "cellDel"),
+            Some("r") => child(c, "rPr").and_then(|p| p.elements().filter(|p| local(p) == Some("vanish")).last()).is_some_and(on),
+            _ => false,
+        };
+        !left_out && (local(c) == Some(reference) || refers(c, reference))
     })
 }
 
@@ -295,6 +313,48 @@ mod tests {
         assert_eq!(held(all - 1), [true, false]);
         assert_eq!(held(main.len() + foot.len() - 1), [false, true]);
         assert_eq!(held(main.len()), [false, false]);
+    }
+
+    /// A notes part that only deleted text, or a run with its own hidden formatting, refers to is not
+    /// opened, so its bytes are left for the endnotes. A reference that isn't left out there counts.
+    #[test]
+    fn references_in_deleted_and_hidden_text_do_not_open_a_notes_part() {
+        let run = |props: &str| format!(r#"<w:r>{props}<w:footnoteReference w:id="1"/></w:r>"#);
+        let table = |row: &str, cell: &str| format!("<w:tbl><w:tr>{row}<w:tc>{cell}<w:p>{}</w:p></w:tc></w:tr></w:tbl>", run(""));
+        let hidden = |vanish: &str| format!("<w:p>{}</w:p>", run(&format!("<w:rPr>{vanish}</w:rPr>")));
+        let opened = |body: &str| {
+            let main =
+                format!(r#"<w:document xmlns:w="{}"><w:body>{body}<w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#, W[0]);
+            let [foot, end] = KINDS.map(|k| format!(r#"<w:{0} xmlns:w="{1}"><w:{2} w:id="1"><w:p/></w:{2}></w:{0}>"#, k.notes, W[0], k.note));
+            let zip = zip::store(&[("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)]).unwrap();
+            let zip = Archive::open(&zip, MAX_FILES).unwrap();
+            let doc = parse(&main, "word/document.xml", "test").unwrap();
+            // The main part and one notes part fit.
+            let mut room = Room::after(&zip, "word/document.xml", main.len() + foot.len().max(end.len()));
+            let [foot, end] = read(&zip, "word/document.xml", &doc, &mut room, "test");
+            assert_eq!(foot.is_some(), end.unwrap().is_err(), "{body}");
+            foot.is_some()
+        };
+        for left_out in [
+            format!("<w:p><w:del>{}</w:del></w:p>", run("")),
+            format!("<w:p><w:moveFrom>{}</w:moveFrom></w:p>", run("")),
+            table("<w:trPr><w:del/></w:trPr>", ""),
+            table("", "<w:tcPr><w:cellDel/></w:tcPr>"),
+            hidden("<w:vanish/>"),
+            hidden(r#"<w:vanish w:val="0"/><w:vanish/>"#),
+        ] {
+            assert!(!opened(&left_out), "{left_out}");
+        }
+        for kept in [
+            format!("<w:p>{}</w:p>", run("")),
+            format!("<w:p><w:ins>{}</w:ins></w:p>", run("")),
+            table("<w:trPr/>", "<w:tcPr/>"),
+            hidden(r#"<w:vanish w:val="0"/>"#),
+            hidden(r#"<w:vanish/><w:vanish w:val="false"/>"#),
+            hidden(r#"<w:rStyle w:val="Hidden"/>"#),
+        ] {
+            assert!(opened(&kept), "{kept}");
+        }
     }
 
     /// However often the text and the notes refer to a note, it is read once.

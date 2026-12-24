@@ -17412,7 +17412,8 @@ out. A package with more than 10,000 files, an XML part that unpacks to more tha
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
 100,000 paragraphs or runs (those of its text boxes and notes and blank ones that are left out included) or 10,000 text
 boxes are refused, except that a document whose numbering part is too large, nested too deep or damaged is placed
-without its lists, with a warning. A document that names a numbering,
+without its lists, with a warning, one whose notes can't be read is placed without them, and one whose settings can't be
+read has its notes numbered without them, as below. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers
 `format: "docx"`.
@@ -17431,11 +17432,13 @@ starting number and the restarts at sections that the document's settings or the
 property of the section in place of the document's), or 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through
 the document. A starting number is that of the document's first note and of the first one after each restart. The formats
 are digits (01, 02, 03 and 001, 002, 003 included), letters and roman numerals, both of which are digits past 3,999.
-Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
+Numbers in the formats `bullet`, `bahtText`, `dollarText` and `decimalHalfWidth` are 1, 2, 3 for footnotes and endnotes
+alike, without a warning. Three changes are named in `warnings`: numbers in any other format have the one the file gives for programs without it
 (`mc:Fallback`), or else are 1, 2, 3 or i, ii, iii; numbers that restart on each page restart at each section that starts
 on a new page (not at one of the type `continuous` or `nextColumn`), and are named when an earlier note could be on the
 same page; and when the document's settings are there but can't be read, the numbers are those of a document without
-them. A starting number of 0 is 1. A note referred to in a text box counts after the main text's, in the last
+them. A starting number of 0 is 1, and one that isn't a whole number from 0 to 65,535 counts as left out: that of a
+section gives way to the document's, and that of the document to 1. A note referred to in a text box counts after the main text's, in the last
 section. These are VectorCraft's own rules. A reference with a custom mark (`w:customMarkFollows`) keeps that mark and
 is not counted; a mark that is a symbol character (`w:sym`) is left out, as such characters are everywhere in the
 document. The place of the notes is VectorCraft's own rule. A note is placed once, and another reference to
@@ -17446,14 +17449,16 @@ were left out because their part is missing, damaged or too large. The main text
 endnotes part share 16 MiB unpacked, in that order: a notes part that doesn't fit in what the parts before it leave
 is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the endnotes
 are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none of the
-16 MiB. The settings of a document with notes take theirs after the endnotes.
+16 MiB. A reference in deleted text, or in a run with its own hidden formatting, doesn't count as one here; a reference
+that a style hides or that is in a field's instructions does. The settings of a document with notes take theirs after the endnotes.
 
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
 crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
-inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
-picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
+inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. A
+turned picture in a stretched group is stretched along its own sides and is not skewed, as ECMA-376 Part 1 §L.4.7.5
+describes. The picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
 frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and

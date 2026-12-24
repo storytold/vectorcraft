@@ -597,14 +597,19 @@ fn a_picture_in_a_group_is_scaled_turned_and_flipped_with_it() {
         // A length with a unit isn't in the group's units.
         vml(r#"style="width:100pt;height:50pt" coordsize="7,7""#, "", "width:30pt;height:15pt"),
     ];
-    let runs: Vec<String> = drawings.iter().map(|d| run(&frame("inline", d, (100, 100)))).chain(vml.iter().map(|v| run(v))).collect();
+    // A picture turned by 30 degrees in a stretched group is stretched along its own sides, to 30 by
+    // 20 points, and not skewed.
+    let slanted = frame("inline", &group("", (100, 100), (200, 100), &picture(r#"rot="1800000""#)), (100, 100));
+    let drawings = drawings.iter().map(|d| frame("inline", d, (100, 100)));
+    let runs: Vec<String> = drawings.chain(vml).chain([slanted]).map(|d| run(&d)).collect();
     let body: String = runs.iter().map(|r| paragraph(r)).collect();
     let (t, warnings) = place(&mut s, &with_picture(&body));
     assert_eq!(warnings, Vec::<String>::new());
     let art = drawn(&t);
     let sizes = [(30.0, 10.0), (60.0, 10.0), (10.0, 60.0), (20.0, 30.0), (20.0, 60.0), (60.0, 20.0), (20.0, 5.0), (40.0, 50.0), (30.0, 15.0)];
-    assert_eq!(art.len(), sizes.len());
-    for ((bounds, _), size) in art.iter().zip(sizes) {
+    let slanted = (30.0 * 0.75_f64.sqrt() + 10.0, 15.0 + 20.0 * 0.75_f64.sqrt());
+    assert_eq!(art.len(), sizes.len() + 1);
+    for ((bounds, _), size) in art.iter().zip(sizes.into_iter().chain([slanted])) {
         assert_size(*bounds, size);
     }
     let names: Vec<String> = shown(&t).iter().map(|n| n.to_string()).collect();
