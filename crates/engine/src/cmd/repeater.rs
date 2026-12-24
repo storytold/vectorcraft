@@ -8,6 +8,7 @@
 //! panel. Release and Expand are the Repeat commands (`object.repeat.release`,
 //! `object.repeat.expand`): Release gives the shapes and the boundary back, Expand turns the
 //! Repeater into a clip group when clipped, otherwise a group of whole copies.
+//! `object.repeater.toSymbolSet` turns it into a symbol set, which the symbolism tools change.
 //! [`last`] keeps the Repeater made, changed or released last, whose settings a new Repeater can
 //! start from.
 
@@ -37,6 +38,7 @@ use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cm
 pub(crate) mod last;
 mod sources;
 mod stores;
+mod symbol_set;
 
 /// The number options, in the order the panel shows them.
 const NUMBERS: [&str; 12] =
@@ -96,6 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ];
     specs.extend(sources::specs());
     specs.extend(stores::specs());
+    specs.extend(symbol_set::specs());
     specs
 }
 

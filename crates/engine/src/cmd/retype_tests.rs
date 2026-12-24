@@ -2976,23 +2976,267 @@ fn an_image_inside_a_selected_group_is_not_read() {
     assert!(e.contains("not available right now"), "{e}");
 }
 
-#[test]
-fn light_lettering_on_a_dark_background_stays_in_the_image() {
-    let mut s = session();
-    let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
-    let (png, _) = drawn(&outline_of(&s, g), 3.0, 12.0);
+/// "Type" in white on black, drawn into an image that is placed and selected alone: its id.
+fn light_lettering(s: &mut Session) -> u64 {
+    let g = outlined(s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+    let (png, _) = drawn(&outline_of(s, g), 3.0, 12.0);
     let r = vectorcraft_trace::Raster::decode_to_fit(&png).unwrap();
-    let w = r.width as usize;
     let inverted = vectorcraft_trace::Raster::from_fn(r.width, r.height, |x, y| {
-        let c = r.rgba[(y as usize * w + x as usize) * 4];
+        let [c, ..] = r.pixel(x, y);
         [255 - c, 255 - c, 255 - c, 255]
     })
     .encode_png();
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
     s.execute("object.hide", &json!({})).unwrap();
-    placed_image(&mut s, &inverted);
-    let e = s.execute("type.retype", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("no selected shape matches a glyph"), "{e}");
+    placed_image(s, &inverted).0
+}
+
+#[test]
+fn light_lettering_on_a_dark_background_becomes_light_type() {
+    let mut s = session();
+    let img = light_lettering(&mut s);
+    // Find Matching Fonts compares the four letters, not the background and the counters.
+    let listed = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    assert_eq!(listed["shapes"], json!(4), "{listed}");
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!(r["texts"], json!(["Type"]), "{r}");
+    assert_eq!((r["unmatched"].clone(), r["imageLettersUnmatched"].clone()), (json!([]), json!(0)), "{r}");
+    assert!(s.doc().unwrap().doc.node(NodeId(img)).is_some(), "the image stays");
+    let fill = text_of(&s, r["ids"][0].as_u64().unwrap()).first_style().fill.clone();
+    let vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } = fill else { panic!("a solid fill: {fill:?}") };
+    assert!([r, g, b].iter().all(|c| *c >= 252.0 / 255.0), "white ink, within the anti-aliased edges' pull: {fill:?}");
+}
+
+#[test]
+fn light_type_from_a_colorized_image_takes_a_tint_of_its_paint() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let img = light_lettering(&mut s);
+    // The fill of each letter read from the image while it is colorized with `paint`, opaque or not,
+    // overprinting with its white pixels clear on the canvas or not.
+    let mut fills = |paint: &Paint, opaque: bool, clear_on_screen: bool| -> Vec<Paint> {
+        s.edit("test", |d, _| {
+            let mut extras = d.node_mut(NodeId(img)).unwrap().extras_mut();
+            extras.colorize = Some(Box::new(paint.clone()));
+            extras.colorize_opaque = opaque;
+            (extras.colorize_overprint, extras.colorize_clear_on_screen) = (clear_on_screen, clear_on_screen);
+            Ok(())
+        })
+        .unwrap();
+        let (pieces, ..) = super::retype_pieces(&s.doc().unwrap().doc, &[NodeId(img)], Some(128)).unwrap();
+        pieces.iter().map(|pc| pc.appearance.fill_paint()).collect()
+    };
+    let blue = Color::rgb8(20, 40, 200);
+    for swatch in [None, Some("Bay Ink".to_string())] {
+        // The blue shows on the black background, and the white letters stay white.
+        let opaque = fills(&Paint::Solid { color: blue, swatch: swatch.clone(), tint: 1.0 }, true, false);
+        assert_eq!(opaque.len(), 4, "T, y, p and e");
+        for fill in opaque {
+            let Paint::Solid { color, swatch: linked, tint } = fill else { panic!("a solid fill") };
+            let [r, g, b] = color.to_rgb();
+            assert!(r.min(g).min(b) >= 0.95, "{color:?}");
+            assert_eq!(linked, swatch);
+            assert!(if swatch.is_some() { tint < 0.05 } else { tint == 1.0 }, "{tint}");
+        }
+    }
+    // An image that is not opaque, or not on the canvas, leaves its white pixels clear: the letters
+    // have no color, and the blue parts are read.
+    let paint = Paint::solid(blue);
+    for (opaque, clear_on_screen) in [(false, false), (true, true)] {
+        let clear = fills(&paint, opaque, clear_on_screen);
+        assert!(!clear.is_empty(), "opaque: {opaque}");
+        for fill in clear {
+            assert_eq!(fill, paint, "opaque: {opaque}");
+        }
+    }
+}
+
+#[test]
+fn lettering_is_light_on_a_mostly_dark_or_a_clear_background() {
+    use super::image::{Backdrop, light_ink};
+    const DARK: [u8; 4] = [30, 30, 30, 255];
+    const LIGHT: [u8; 4] = [220, 220, 220, 255];
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+    let within = |x: u32, y: u32, pad: u32| (pad..20 - pad).contains(&x) && (pad..20 - pad).contains(&y);
+    // The background, the ink on it, how far the ink is from the border, the threshold, and what the
+    // lettering stands on when it is light.
+    for (background, ink, pad, threshold, backdrop) in [
+        (DARK, LIGHT, 6, 128, Some(Backdrop::Dark)),
+        (LIGHT, DARK, 6, 128, None),
+        // A light page in a dark frame, and a dark one in a light frame.
+        (DARK, LIGHT, 1, 128, None),
+        (LIGHT, DARK, 1, 128, None),
+        (CLEAR, LIGHT, 6, 128, Some(Backdrop::Clear)),
+        (CLEAR, DARK, 6, 128, None),
+        // No pixel is light, none is anything else, or none is ink.
+        (DARK, DARK, 6, 128, None),
+        (LIGHT, LIGHT, 6, 128, None),
+        (DARK, LIGHT, 6, 240, None),
+        (DARK, LIGHT, 6, 0, None),
+        (CLEAR, LIGHT, 6, 0, None),
+        (CLEAR, CLEAR, 6, 128, None),
+    ] {
+        let raster = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if within(x, y, pad) { ink } else { background });
+        assert_eq!(light_ink(&raster, threshold).unwrap(), backdrop, "{ink:?} on {background:?}, {pad} px in, at {threshold}");
+    }
+    // Dark lettering on a light label with a clear background stays dark.
+    let label = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| match (within(x, y, 8), within(x, y, 3)) {
+        (true, _) => DARK,
+        (_, true) => LIGHT,
+        _ => CLEAR,
+    });
+    assert_eq!(light_ink(&label, 128).unwrap(), None);
+    // Light lettering on a dark badge whose rounded corners are clear.
+    let badge = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| match (within(x, y, 6), (3..17).contains(&x) || (3..17).contains(&y)) {
+        (true, _) => LIGHT,
+        (_, true) => DARK,
+        _ => CLEAR,
+    });
+    assert_eq!(light_ink(&badge, 128).unwrap(), Some(Backdrop::Dark));
+    // One with a clear margin all around: most of the image is dark, and none of its border.
+    let inset = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| match (within(x, y, 7), within(x, y, 2)) {
+        (true, _) => LIGHT,
+        (_, true) => DARK,
+        _ => CLEAR,
+    });
+    assert_eq!(light_ink(&inset, 128).unwrap(), None);
+    // A heavy dark E cropped to its edges: its two gaps leave a sixth of the border light. A light
+    // one on a clear background covers most of the border.
+    let e = |ink: [u8; 4], gap: [u8; 4]| {
+        vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if x >= 6 && ((3..9).contains(&y) || (11..17).contains(&y)) { gap } else { ink })
+    };
+    assert_eq!(light_ink(&e(DARK, LIGHT), 128).unwrap(), None);
+    assert_eq!(light_ink(&e(LIGHT, CLEAR), 128).unwrap(), Some(Backdrop::Clear));
+    // A light card whose corners are clear is no lettering.
+    let card = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if (3..17).contains(&x) || (3..17).contains(&y) { LIGHT } else { CLEAR });
+    assert_eq!(light_ink(&card, 128).unwrap(), None);
+    let empty = vectorcraft_trace::Raster::from_fn(0, 0, |_, _| DARK);
+    assert_eq!(light_ink(&empty, 128).unwrap(), None);
+}
+
+#[test]
+fn heavy_light_lettering_on_a_clear_background_is_read_as_light() {
+    use super::image::{Ink, ink_parts};
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+    // A light block with this many small counters: on black these are labels with dark text.
+    for counters in [1, 3] {
+        let ink = |x: u32, y: u32| {
+            let counter = (30..50).contains(&y) && x >= 40 && (x - 40) % 15 < 6 && (x - 40) / 15 < counters;
+            (30..90).contains(&x) && (20..60).contains(&y) && !counter
+        };
+        let on = |background: [u8; 4]| {
+            let raster = vectorcraft_trace::Raster::from_fn(120, 80, |x, y| if ink(x, y) { [255, 255, 255, 255] } else { background });
+            let (parts, read) = ink_parts(&raster, 128, true).unwrap();
+            (parts.len(), read)
+        };
+        assert_eq!(on(CLEAR), (1, Ink::light(128)), "{counters} counters");
+        // The background and each counter are dark parts.
+        assert_eq!(on([0, 0, 0, 255]), (counters as usize + 1, Ink::dark(128)), "{counters} counters");
+    }
+}
+
+/// A dark hyphen cropped to its edges with one lighter edge pixel: the tracer drops a light part that
+/// small, so the hyphen is the ink.
+#[test]
+fn a_dark_stroke_cropped_to_its_edges_is_read_as_dark() {
+    use super::image::{Backdrop, Ink, ink_parts, light_ink};
+    for speck in [(0, 0), (10, 3)] {
+        let hyphen = vectorcraft_trace::Raster::from_fn(24, 8, |x, y| if (x, y) == speck { [200, 200, 200, 255] } else { [0, 0, 0, 255] });
+        assert_eq!(light_ink(&hyphen, 128).unwrap(), Some(Backdrop::Dark), "{speck:?}");
+        let (parts, read) = ink_parts(&hyphen, 128, true).unwrap();
+        assert_eq!((parts.len(), read), (1, Ink::dark(128)), "{speck:?}");
+    }
+}
+
+#[test]
+fn dark_lettering_on_a_light_panel_in_a_dark_image_is_read_as_dark() {
+    use super::image::{Ink, ink_parts};
+    let within = |x: u32, y: u32, across: std::ops::Range<u32>, down: std::ops::Range<u32>| across.contains(&x) && down.contains(&y);
+    let from_center = |x: u32, y: u32| (f64::from(x) - 59.5).hypot(f64::from(y) - 39.5);
+    // The first `n` of three upright bars, as text.
+    let bar = |x: u32, y: u32, n: u32| (30..50).contains(&y) && x >= 40 && (x - 40) % 15 < 6 && (x - 40) / 15 < n;
+    type Shape<'a> = &'a dyn Fn(u32, u32) -> bool;
+    let card: Shape = &|x, y| within(x, y, 30..90, 20..60);
+    let disc: Shape = &|x, y| from_center(x, y) < 32.0;
+    let disc_and_speck: Shape = &|x, y| disc(x, y) || within(x, y, 5..8, 5..7);
+    let round_letter: Shape = &|x, y| (20.0..32.0).contains(&from_center(x, y));
+    let narrow_letter: Shape = &|x, y| within(x, y, 48..72, 20..60) && !within(x, y, 54..66, 26..54);
+    let turned_card: Shape = &|x, y| (f64::from(x) - 59.5).abs() + (f64::from(y) - 39.5).abs() < 36.0;
+    let heavy_letters: Shape = &|x, y| {
+        let letter = |left: u32| within(x, y, left..left + 24, 20..60) && !within(x, y, left + 8..left + 16, 35..45);
+        letter(30) || letter(66)
+    };
+    let framed: Shape = &|x, y| within(x, y, 10..110, 10..70) && !within(x, y, 13..107, 13..67) || bar(x, y, 3);
+    // Cards with three such bars, too far apart for either to hold the other.
+    let page =
+        |x: u32, y: u32, left: u32| within(x, y, left..left + 45, 20..60) && !((30..50).contains(&y) && x >= left + 6 && (x - left - 6) % 15 < 6);
+    let two_pages: Shape = &|x, y| page(x, y, 10) || page(x, y, 65);
+    let page_and_block: Shape = &|x, y| page(x, y, 10) || within(x, y, 65..110, 20..60);
+    // The card with holes across `holes` and down `down`.
+    let pierced = |x: u32, y: u32, holes: &[std::ops::Range<u32>], down: std::ops::Range<u32>| {
+        card(x, y) && !(down.contains(&y) && holes.iter().any(|hole| hole.contains(&x)))
+    };
+    // 58% inked with three holes and with two, and 40% inked with three.
+    let heavy_page: Shape = &|x, y| pierced(x, y, &[34..48, 53..67, 72..86], 28..52);
+    let two_heavy_bars: Shape = &|x, y| pierced(x, y, &[34..55, 65..86], 28..52);
+    let grid: Shape = &|x, y| pierced(x, y, &[33..48, 52..67, 71..86], 24..56);
+    // The light shape on black, how many dark bars it carries, whether its image paints its light
+    // pixels, and how many parts of which ink are read.
+    for (name, shape, bars, paints_light, count, ink) in [
+        // The bars are read with the background.
+        ("card", card, 1, true, 2, Ink::dark(128)),
+        ("card", card, 2, true, 3, Ink::dark(128)),
+        ("card", card, 3, true, 4, Ink::dark(128)),
+        ("disc", disc, 1, true, 2, Ink::dark(128)),
+        ("disc and speck", disc_and_speck, 1, true, 2, Ink::dark(128)),
+        ("disc", disc, 3, true, 4, Ink::dark(128)),
+        ("turned card", turned_card, 3, true, 4, Ink::dark(128)),
+        // Three holes make a page of a part that is under three quarters inked or has other light
+        // ink beside it.
+        ("two pages", two_pages, 0, true, 7, Ink::dark(128)),
+        ("heavy page", heavy_page, 0, true, 4, Ink::dark(128)),
+        // Two holes do not, nor do three in a part under half inked, nor a page with less light ink
+        // than the rest of the image.
+        ("two heavy bars", two_heavy_bars, 0, true, 1, Ink::light(128)),
+        ("grid", grid, 0, true, 1, Ink::light(128)),
+        ("page and block", page_and_block, 0, true, 2, Ink::light(128)),
+        // A solid shape, letters with counters, and letters in a frame are light ink.
+        ("heavy letters", heavy_letters, 0, true, 2, Ink::light(128)),
+        ("card", card, 0, true, 1, Ink::light(128)),
+        ("round letter", round_letter, 0, true, 1, Ink::light(128)),
+        ("narrow letter", narrow_letter, 0, true, 1, Ink::light(128)),
+        ("framed bars", framed, 0, true, 4, Ink::light(128)),
+        // The background and the counter.
+        ("round letter", round_letter, 0, false, 2, Ink::dark(128)),
+    ] {
+        // White, and a color whose gray is 128 and so is that of its negative.
+        for light in [[255, 255, 255, 255], [135, 123, 131, 255]] {
+            let raster = vectorcraft_trace::Raster::from_fn(120, 80, |x, y| if shape(x, y) && !bar(x, y, bars) { light } else { [0, 0, 0, 255] });
+            let (parts, read) = ink_parts(&raster, 128, paints_light).unwrap();
+            assert_eq!((parts.len(), read), (count, ink), "{name} in {light:?}, {bars} bars, light pixels painted: {paints_light}");
+        }
+    }
+}
+
+#[test]
+fn light_ink_takes_the_mean_color_of_its_solid_pixels() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::Color;
+    let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(None, true);
+    let color = |raster: &vectorcraft_trace::Raster, letters: &[kurbo::BezPath]| {
+        super::image::profiled_ink_color(raster, super::image::Ink::light(128), letters, &profile, None).unwrap()
+    };
+    let letter = [Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)];
+    // A column of dark pixels and one of edge pixels beside the solid light ones.
+    let mixed = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| match x {
+        0 => [10, 10, 10, 255],
+        1 => [150, 150, 150, 255],
+        _ => [240, 230, 200, 255],
+    });
+    assert_eq!(color(&mixed, &letter), Color::rgb8(240, 230, 200));
+    let edges = vectorcraft_trace::Raster::from_fn(10, 10, |_, _| [150, 150, 150, 255]);
+    assert_eq!(color(&edges, &letter), Color::rgb8(150, 150, 150));
+    assert_eq!(color(&edges, &[]), Color::rgb8(255, 255, 255));
 }
 
 #[test]
@@ -4075,7 +4319,7 @@ fn fitted_image_ink_averages_converted_source_pixels() {
         let expected = Raster::fitted(&converted, 4);
         let [r, g, b, _] = expected.pixel(0, 0);
         let path = Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1);
-        let ink = super::image::profiled_ink_color(&fitted, 128, &[path], &profile, Some(&converted)).unwrap();
+        let ink = super::image::profiled_ink_color(&fitted, super::image::Ink::dark(128), &[path], &profile, Some(&converted)).unwrap();
         assert_eq!(ink, Color::rgb8(r, g, b), "conversion precedes the alpha-weighted source average");
     });
 }
