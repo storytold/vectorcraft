@@ -272,7 +272,7 @@ pub fn family_style(name: &str) -> (String, String) {
 /// `28-Days-Later-Regular` gives `28 Days Later` and `Regular`. A name with no such part splits at
 /// its hyphen when it has just one (`MyriadPro-BoldCond`); otherwise the whole name is the family,
 /// in Regular (`Black-Ops-One` is Black Ops One). The family's hyphens become spaces.
-fn split_name(name: &str) -> (String, String) {
+pub(super) fn split_name(name: &str) -> (String, String) {
     let one_hyphen = || name.find('-').filter(|_| name.matches('-').count() == 1);
     let (family, style) = match vectorcraft_pdf::style_split(name).or_else(one_hyphen) {
         Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
@@ -712,6 +712,11 @@ impl Interp<'_> {
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
         let font = DictRef::new(d);
+        if let Some(encoding) = super::symbol::encoding(&text) {
+            // Up to 220 names, each with text of its own.
+            self.alloc(256 * 64)?;
+            font.borrow_mut().insert(Key::name("Encoding"), encoding);
+        }
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
     }
@@ -776,11 +781,12 @@ impl Interp<'_> {
 
     /// The character each code of `s` stands for in the current font (one found by name, whose
     /// program isn't in the file): the one its glyph name says (the standard encodings by their
-    /// codes' names), else the code read as Latin-1.
+    /// codes' names, Symbol's and ITC Zapf Dingbats' as [`super::symbol`] lists them), else the code read as Latin-1.
     fn named_chars(&self, s: &[u8]) -> Vec<char> {
         let Some(font) = self.g.font.clone() else { return s.iter().map(|b| char::from(*b)).collect() };
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
+        let own = f.get(&Key::name("FontName")).and_then(Obj::text).and_then(|font| super::symbol::chars(&font));
         s.iter()
             .map(|&code| {
                 let mut name = glyph_name(&f, code);
@@ -791,7 +797,7 @@ impl Interp<'_> {
                 }
                 match &*name {
                     ".notdef" => char::from(code),
-                    n => named_char(code, n).unwrap_or(char::from(code)),
+                    n => named_char(code, n).or_else(|| own?.get(n).copied()).unwrap_or(char::from(code)),
                 }
             })
             .collect()
@@ -1769,7 +1775,8 @@ impl Interp<'_> {
             return Ok(fm * Point::new(advance, 0.0) - fm * Point::ZERO);
         }
         // Set as type in the descendant's font, under the composite font's matrix.
-        let c = g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
+        // `show` reads the code through the descendant's encoding.
+        let c = g.name.as_deref().map_or(char::from(g.code), |n| named_char(0, n).unwrap_or('\u{2022}'));
         let Ok(byte) = u8::try_from(u32::from(c)) else { return Ok(Vec2::ZERO) };
         // Scaling the descendant copies its dictionary for every character: charged by its size,
         // so a huge font dictionary shown in a loop runs out of the budget.

@@ -57,6 +57,51 @@ fn abbreviated_styles_in_postscript_names_are_spelled_out() {
     assert_eq!(crate::family_style("Helvetica-BoldOblique").1, "Bold Oblique");
 }
 
+/// Symbol and ITC Zapf Dingbats have encodings of their own: a code of theirs isn't a Latin letter
+/// (#14499). Copies keep the encoding but for the codes they give other names.
+#[test]
+fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
+    let shown = |program: &str| {
+        let r = super::tests::read(program);
+        let mut shown = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                shown.push(t.plain_text());
+            }
+        });
+        shown
+    };
+    let set = "findfont 12 scalefont setfont 10 60 moveto";
+    for font in ["Symbol", "SymbolMT", "ABCDEF+Symbol"] {
+        assert_eq!(shown(&format!("/{font} {set} (abgS\\245 1\\346) show")), ["αβγΣ∞ 1⎛"], "{font}");
+    }
+    // Fonts whose names only start or end alike are Latin.
+    assert_eq!(shown(&format!("/Symbolia {set} (ab) show /MySymbol {set} (ab) show")), ["ab", "ab"]);
+
+    let copy = |encoding: &str| {
+        format!(
+            "/Symbol findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall \
+             /Encoding Encoding 256 array copy {encoding} def currentdict end /Copy exch definefont pop /Copy {set}"
+        )
+    };
+    assert_eq!(shown(&format!("{} (ab\\001) show", copy("dup 1 /gamma put dup 98 /b put"))), ["αbγ"]);
+
+    // As a descendant of a composite font.
+    assert_eq!(
+        shown(&format!(
+            "/C 5 dict dup begin /FontType 0 def /FMapType 2 def /FontMatrix [1 0 0 1 0 0] def /Encoding [0] def \
+             /FDepVector [/Symbol findfont] def end definefont pop /C {set} (\\000a) show"
+        )),
+        ["α"]
+    );
+
+    assert_eq!(shown(&format!("/ZapfDingbatsNowhere {set} (a4\\300) show")), ["❁✔①"]);
+    // An installed dingbats font that has its ornaments at the codes of letters keeps the codes.
+    let by_code = vectorcraft_text::test_fonts::limited_font("Zapf Dingbats Coded", "ZapfDingbatsCoded", "a4").unwrap();
+    assert_eq!(FontDb::global().add_font(by_code), 1);
+    assert_eq!(shown(&format!("/ZapfDingbatsCoded {set} (a4) show")), ["a4"]);
+}
+
 /// A family can hold hyphens: the name splits before the part that names the style, not at its
 /// first hyphen, and a name with several hyphens and no such part is all family (#13177).
 #[test]
