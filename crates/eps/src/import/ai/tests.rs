@@ -3205,12 +3205,15 @@ fn document_raster_effects_settings_come_from_the_document() {
     assert_eq!((white.color_model, white.background), (RasterColorModel::Document, Background::White));
     let (_, document) = settings("%_4 /Int (colr) ,\n");
     assert_eq!((document.color_model, document.background), (RasterColorModel::Document, Background::Transparent));
+    // A CMYK document's number on white.
+    let (_, white) = settings("%_1 /Int (colr) ,\n");
+    assert_eq!((white.color_model, white.background), (RasterColorModel::Document, Background::White));
     // Values of another type, out of range or unknown leave the defaults.
     let defaults = (72.0, RasterEffectsSettings::default());
     for bad in [
         "%_150 /Real (dpi.) ,\n%_1 /Int (mask) ,\n%_7 /Int (padd) ,\n%_6 /Real (colr) ,\n",
         "%_5000 /Int (dpi.) ,\n%_2 /Bool (alis) ,\n%_-1 /Real (padd) ,\n%_3 /Int (colr) ,\n",
-        "%_0 /Int (dpi.) ,\n%_(0) /Bool (spot) ,\n%_2000 /Real (padd) ,\n%_1 /Int (colr) ,\n",
+        "%_0 /Int (dpi.) ,\n%_(0) /Bool (spot) ,\n%_2000 /Real (padd) ,\n%_2 /Int (colr) ,\n",
         "%_150.5 /Int (dpi.) ,\n%_0.5 /Bool (mask) ,\n%_4.5 /Int (colr) ,\n",
     ] {
         assert_eq!(settings(bad), defaults, "{bad}");

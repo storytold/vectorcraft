@@ -11233,8 +11233,8 @@ fn art_styles_are_written_in_their_forms() {
     // A drop shadow on the object, after its stack and before its transparency.
     assert!(
         p.contains(
-            "/BasicFilter :\n(Adobe Drop Shadow) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n1 /Int (blnd) ,\n0.6 /Real (opac) ,\n\
-             4 /Real (vert) ,\n6 /Real (horz) ,\n4 /Real (blur) ,\n/FillStyle : 0 O\n"
+            "/BasicFilter :\n(Adobe Drop Shadow) 1 0 /Filter ,\n1 /Visible ,\n(DropShadow.aip) /PluginFileName ,\n(Drop Shadow) /Title ,\n\
+             /Dictionary : /NotRecorded ,\n1 /Int (blnd) ,\n0.6 /Real (opac) ,\n100 /Real (dark) ,\n4 /Real (vert) ,\n6 /Real (horz) ,\n4 /Real (blur) ,\n/FillStyle : 0 O\n"
         ),
         "{p}"
     );
@@ -11261,6 +11261,106 @@ fn art_styles_are_written_in_their_forms() {
     };
     assert_eq!((two.matches("/KnownStyle :").count(), two.matches("1 (Anon 1) XW\n").count()), (1, 2), "{two}");
     assert!(!two.contains("%AI9_BeginArtStyleList"), "{two}");
+}
+
+/// Every effect's filter names its plug-in's file and the effect, on an object, a group and one fill
+/// of a graphic style, hidden or shown, in the newest form and in version 14's; so does a brush's on
+/// a stroke. A style's own filters name none.
+#[test]
+fn a_live_effect_names_the_plug_in_that_draws_it() {
+    let mut doc = styles_document();
+    vectorcraft_brush::store(&mut doc, &brush_library());
+    let mut line = Node::path(
+        doc.alloc_id(),
+        shapes::line((20.0, 220.0).into(), (180.0, 220.0).into()),
+        Appearance::basic(Paint::None, solid(Color::BLACK), 2.0),
+    );
+    line.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+    put(&mut doc, line);
+    let turn = fx("distort.transform", serde_json::json!({"scaleH": 80.0, "rotate": 20.0}));
+    let turned = Appearance { effects: vec![turn], ..Appearance::basic(solid(Color::BLACK), Paint::None, 0.0) };
+    let mut style = vectorcraft_doc::GraphicStyle::new("Turned", turned);
+    style.id = 41;
+    doc.graphic_styles.push(style);
+    let filter = |name: &str, visible: u8, file: &str, title: &str| {
+        format!("({name}) 1 0 /Filter ,\n{visible} /Visible ,\n({file}) /PluginFileName ,\n({title}) /Title ,\n")
+    };
+    for version in [AiVersion::Current, AiVersion::V14] {
+        let p = shown(&export_ai_editing(&doc, &AiEditingOptions { version, ..opts() }).unwrap().program);
+        for (name, visible, file, title) in [
+            ("Adobe Drop Shadow", 1, "DropShadow.aip", "Drop Shadow"),
+            ("Adobe Outer Glow", 0, "DropShadow.aip", "Outer Glow"),
+            ("Adobe Fuzzy Mask", 1, "FuzzyEffect.aip", "Feather"),
+            ("Adobe Offset Path", 1, "OffsetPath.aip", "Offset Path"),
+            ("Adobe Pathfinder", 1, "Pathfinder.aip", "Pathfinder"),
+            ("Adobe Deform", 1, "Deform.aip", "Warp"),
+            ("Adobe Twirl", 1, "TwirlTool.aip", "Twist"),
+            ("Adobe Calligraphic Brush Tool", 1, "CalligraphicBrushTool.aip", "Calligraphic Brush"),
+        ] {
+            assert!(p.contains(&filter(name, visible, file, title)), "{name}, {version:?}\n{p}");
+        }
+        assert_eq!(p.matches(" 1 0 /Filter ,\n").count(), p.matches(" /PluginFileName ,\n").count(), "{version:?}");
+        assert!(p.contains("(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n"), "{version:?}");
+        // Transform's scales and angle as its dialog shows them, beside the ones it uses.
+        for entry in ["80 /Real (scaleH_Percent) ,\n", "100 /Real (scaleV_Percent) ,\n", "20 /Real (rotate_Degrees) ,\n"] {
+            assert!(p.contains(entry), "{entry}{version:?}");
+        }
+    }
+}
+
+/// Document Raster Effects Settings, which shadows, glows and feathers are drawn with, are written
+/// before the artboards and read back, in both forms.
+#[test]
+fn document_raster_effects_settings_are_read_back() {
+    use vectorcraft_doc::{Background, ColorMode, RasterColorModel, RasterEffectsSettings};
+    let mut doc = Document::new(200.0, 100.0);
+    doc.raster_effects_ppi = 300.0;
+    doc.raster_effects = RasterEffectsSettings {
+        color_model: RasterColorModel::Grayscale,
+        background: Background::Transparent,
+        anti_alias: false,
+        clipping_mask: true,
+        add_around: 36.5,
+        preserve_spot_colors: false,
+    };
+    let entries = "%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Dictionary :\n%_0 /Bool (spot) ,\n%_300 /Int (dpi.) ,\n%_6 /Int (colr) ,\n\
+                   %_0 /Bool (alis) ,\n%_1 /Bool (mask) ,\n%_36.5 /Real (padd) ,\n%_; (AI Auto Rasterize) ,\n%_/Array :\n";
+    for version in [AiVersion::Current, AiVersion::V14] {
+        let options = AiEditingOptions { version, ..opts() };
+        assert!(shown(&export_ai_editing(&doc, &options).unwrap().program).contains(entries), "{version:?}");
+        let back = crate::ai_alone(&private_data(&doc, &options).unwrap().0.data).unwrap().0;
+        assert_eq!((back.raster_effects_ppi, &back.raster_effects), (300.0, &doc.raster_effects), "{version:?}");
+    }
+    // The document's own model is written as the one it is, RGB or CMYK.
+    doc.raster_effects.color_model = RasterColorModel::Document;
+    for (mode, background, number) in [
+        (ColorMode::Rgb, Background::White, 0),
+        (ColorMode::Cmyk, Background::White, 1),
+        (ColorMode::Rgb, Background::Transparent, 4),
+        (ColorMode::Cmyk, Background::Transparent, 5),
+    ] {
+        (doc.color_mode, doc.raster_effects.background) = (mode, background);
+        assert!(program(&doc).contains(&format!("%_{number} /Int (colr) ,\n")), "{mode:?} {background:?}");
+        assert_eq!(read_back(&doc).raster_effects, doc.raster_effects, "{mode:?} {background:?}");
+    }
+    // Of a model and background the data has no number for, one is kept, with a warning for the other.
+    let (white, gray, document) = (Background::White, RasterColorModel::Grayscale, RasterColorModel::Document);
+    for (model, warning, read) in
+        [(RasterColorModel::Bitmap, RASTER_BITMAP, (document, white)), (gray, RASTER_GRAY_WHITE, (gray, Background::Transparent))]
+    {
+        (doc.raster_effects.color_model, doc.raster_effects.background) = (model, white);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [warning]);
+        let (color_model, background) = read;
+        assert_eq!(read_back(&doc).raster_effects, RasterEffectsSettings { color_model, background, ..doc.raster_effects.clone() });
+    }
+    // A pair it has a number for gives none.
+    doc.raster_effects.background = Background::Transparent;
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    // The data holds whole resolutions only.
+    doc.raster_effects_ppi = 72.5;
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [RASTER_WHOLE_PPI]);
+    assert_eq!(read_back(&doc).raster_effects_ppi, 73.0);
 }
 
 /// A document with `k` of each object a save checks a style on, on rows 20 pt apart: objects linked

@@ -526,7 +526,8 @@ impl Writer<'_> {
         }
         let ops = self.color_ops(&st.paint, true);
         let mut d = String::new();
-        let title = match &kind {
+        let filter = super::styles::plugin_filter(plugin, visible)?;
+        match &kind {
             // The reader gives a Calligraphic stroke no width points, so one that follows them is
             // written as it is drawn.
             BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
@@ -542,19 +543,16 @@ impl Writer<'_> {
                     let _ = writeln!(d, "{} /Int ({key}DependsOn) ,", mode as i64);
                 }
                 d.push_str("0 /Int (AngleRelativeTo) ,\n");
-                "(Calligraphic Brush) /Title ,\n"
             }
             BrushKind::Art(a) => {
                 d.push_str("15 /Int (Adobe Effect Expand Before Version) ,\n"); // brand-ok: the entry's name in the files
                 for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
-                "(Art Brush) /Title ,\n"
             }
             _ => return None,
-        };
-        super::styles::basic(s, plugin, true, visible);
-        s.push_str(title);
+        }
+        s.push_str(&filter);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
         s.push_str(&d);
         s.push_str("/StrokeStyle : 0 R\n");

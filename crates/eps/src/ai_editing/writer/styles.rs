@@ -331,8 +331,45 @@ const NO_LINE: &str = "0 J 0 j 1 w 10 M []0 d\n";
 
 /// A basic filter's start: its name and kind numbers (`1 0` for an effect, `0 0` for the
 /// style's own filters), `/Visible` and the dictionary's start.
-pub(super) fn basic(s: &mut String, name: &str, effect: bool, visible: bool) {
+fn basic(s: &mut String, name: &str, effect: bool, visible: bool) {
     let _ = write!(s, "/BasicFilter :\n{} {} 0 /Filter ,\n{} /Visible ,\n", ps::bytes(name.as_bytes()), u8::from(effect), u8::from(visible));
+}
+
+/// The filters written here that a plug-in draws, by name: the plug-in's file (`/PluginFileName`)
+/// and the effect's or brush's name in its menu or panel (`/Title`), as files that hold them have
+/// them.
+const PLUGINS: [(&str, &str, &str); 20] = [
+    ("Adobe Drop Shadow", "DropShadow.aip", "Drop Shadow"), // brand-ok: the filter's name in the files
+    ("Adobe Inner Glow", "DropShadow.aip", "Inner Glow"),   // brand-ok: the filter's name in the files
+    ("Adobe Outer Glow", "DropShadow.aip", "Outer Glow"),   // brand-ok: the filter's name in the files
+    ("Adobe Fuzzy Mask", "FuzzyEffect.aip", "Feather"),     // brand-ok: the filter's name in the files
+    ("Adobe Round Corners", "Round.aip", "Round Corners"),  // brand-ok: the filter's name in the files
+    ("Adobe Scribble Fill", "ScribbleFill.aip", "Scribble"), // brand-ok: the filter's name in the files
+    ("Adobe Shape Effects", "ShapeEffect.aip", "Shape"),    // brand-ok: the filter's name in the files
+    ("Adobe Offset Path", "OffsetPath.aip", "Offset Path"), // brand-ok: the filter's name in the files
+    ("Adobe Outline Stroke", "OffsetPath.aip", "Outline Stroke"), // brand-ok: the filter's name in the files
+    ("Adobe Outline Type", "ArtConverters.aip", "Outline Object"), // brand-ok: the filter's name in the files
+    ("Adobe Pathfinder", "Pathfinder.aip", "Pathfinder"),   // brand-ok: the filter's name in the files
+    ("Adobe Deform", "Deform.aip", "Warp"),                 // brand-ok: the filter's name in the files
+    ("Adobe Transform", "Transform.aip", "Transform"),      // brand-ok: the filter's name in the files
+    ("Adobe Free Distort", "Distort.aip", "Free Distort"),  // brand-ok: the filter's name in the files
+    ("Adobe Punk and Bloat", "Punk.aip", "Pucker & Bloat"), // brand-ok: the filter's name in the files
+    ("Adobe Twirl", "TwirlTool.aip", "Twist"),              // brand-ok: the filter's name in the files
+    ("Adobe Zigzag", "ZigZag.aip", "Zig Zag"),              // brand-ok: the filter's name in the files
+    ("Adobe PSL Gaussian Blur", "PSLFilterAdapter.aip", "Gaussian Blur"), // brand-ok: the filter's name in the files
+    ("Adobe Calligraphic Brush Tool", "CalligraphicBrushTool.aip", "Calligraphic Brush"), // brand-ok: the filter's name in the files
+    ("Adobe ArtOnPath Brush Tool", "ArtOnPathBrushTool.aip", "Art Brush"), // brand-ok: the filter's name in the files
+];
+
+/// The start ([`basic`]) of the filter `name` that a plug-in draws, with its plug-in's file and its
+/// title ([`PLUGINS`]). `None` for a filter whose plug-in isn't known: an app that finds the plug-in
+/// by its file can't draw it, so it isn't written.
+pub(super) fn plugin_filter(name: &str, visible: bool) -> Option<String> {
+    let (_, file, title) = PLUGINS.iter().find(|(filter, ..)| *filter == name)?;
+    let mut s = String::new();
+    basic(&mut s, name, true, visible);
+    let _ = write!(s, "{} /PluginFileName ,\n{} /Title ,\n", ps::bytes(file.as_bytes()), ps::bytes(title.as_bytes()));
+    Some(s)
 }
 
 /// The filter that stands for the object's contents in its stack.
@@ -618,8 +655,7 @@ impl Writer<'_> {
         } else {
             Self::path_entries(id, &p, &mut d)?
         };
-        let mut s = String::new();
-        basic(&mut s, name, true, e.visible);
+        let mut s = plugin_filter(name, e.visible)?;
         s.push_str("/Dictionary : /NotRecorded ,\n");
         s.push_str(&d.0);
         s.push_str(END_BASIC);
@@ -633,9 +669,9 @@ impl Writer<'_> {
                 d.int("blnd", i64::from(mode_code(p.get("mode")?.as_str()?)?));
                 d.real("opac", num(p, "opacity")? / 100.0);
                 let darkness = word(p, "shade").as_deref() == Some("darkness");
-                if darkness {
-                    d.real("dark", num(p, "darkness")?);
-                }
+                // Written for a shadow in a color too, whose `csrc` says it isn't used.
+                let dark = num(p, "darkness");
+                d.real("dark", if darkness { dark? } else { dark.unwrap_or(100.0).clamp(0.0, 100.0) });
                 d.real("vert", num(p, "y")?);
                 d.real("horz", num(p, "x")?);
                 d.real("blur", num(p, "blur")? / 2.0);
@@ -755,12 +791,17 @@ impl Writer<'_> {
                 "Adobe Deform" // brand-ok: the filter's name in the files
             }
             "distort.transform" => {
-                d.real("scaleH_Factor", num(p, "scaleH")? / 100.0);
-                d.real("scaleV_Factor", num(p, "scaleV")? / 100.0);
+                // The scales and the angle are written twice, as the dialog shows them and as they are used.
+                let (h, v, rotate) = (num(p, "scaleH")?, num(p, "scaleV")?, num(p, "rotate")?);
+                d.real("scaleH_Percent", h);
+                d.real("scaleV_Percent", v);
+                d.real("scaleH_Factor", h / 100.0);
+                d.real("scaleV_Factor", v / 100.0);
                 d.real("moveH_Pts", num(p, "moveH")?);
                 // Art space has y up.
                 d.real("moveV_Pts", 0.0 - num(p, "moveV")?);
-                d.real("rotate_Radians", num(p, "rotate")?.to_radians());
+                d.real("rotate_Degrees", rotate);
+                d.real("rotate_Radians", rotate.to_radians());
                 d.int("numCopies", num(p, "copies")? as i64);
                 d.int("pinPoint", num(p, "reference")? as i64);
                 d.bool("reflectX", flag(p, "reflectX")?);
