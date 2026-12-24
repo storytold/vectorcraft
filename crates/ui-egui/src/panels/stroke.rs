@@ -1823,7 +1823,7 @@ mod tests {
     fn a_brushed_stroke_takes_uniform_from_the_keyboard() {
         for (end, kept) in [(egui::Key::Enter, false), (egui::Key::Escape, true)] {
             let (mut app, path) = profiled_line(Some(json!("lens")));
-            app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+            app.run("brush.apply", json!({"ids": [path["id"]], "name": "Bristle Round"})).unwrap();
             let before = current_stroke(&app).unwrap();
             let mut panel = Panel::new(app, show);
             panel.focus(tl!("Profile"));
@@ -1887,7 +1887,7 @@ mod tests {
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
         let path = app.run("shape.line", json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
         app.run("stroke.set", json!({"weight": 4, "profile": "lens"})).unwrap();
-        app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+        app.run("brush.apply", json!({"ids": [path["id"]], "name": "Bristle Round"})).unwrap();
 
         let mut panel = Panel::new(app, show);
         assert_eq!(panel.value_role(tl!("Profile"), Role::COMBO_BOX).as_deref(), Some(tl!("Lens")), "the face names the profile");

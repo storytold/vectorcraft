@@ -2119,6 +2119,31 @@ fn bristle_path_keeps_and_draws_its_pen_pose() {
     assert_ne!(vectorcraft_svg::export(&doc, &Default::default()), vectorcraft_svg::export(&neutral, &Default::default()));
 }
 
+/// A width profile chosen for new art before the Paintbrush paints leaves the brush its own size, so
+/// a pressure-sized brush still follows the pen, as when the brush is applied to a path. One edited on
+/// a stroke with the brush carries over to the next stroke of that brush.
+#[test]
+fn a_new_brush_stroke_keeps_its_own_size_under_the_new_art_profile() {
+    let mut s = session();
+    pressure_round(&mut s);
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("stroke.set", &json!({"profile": "lens"})).unwrap();
+    let points = json!([[0, 50, 0.2], [100, 50, 0.9]]);
+    let paint = json!({"points": points, "style": "brush", "brush": "3 pt. Round"});
+    let first = NodeId(s.execute("brush.freehand", &paint).unwrap()["id"].as_u64().unwrap());
+    let follows = |s: &Session, id: NodeId| {
+        let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+        (st.profile.is_some(), st.brush_uses_width_profile)
+    };
+    assert_eq!(follows(&s, first), (true, false));
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    select(&mut s, &[first]);
+    s.execute("stroke.set", &json!({"profile": "taperStart"})).unwrap();
+    assert_eq!(follows(&s, first), (true, true));
+    let next = NodeId(s.execute("brush.freehand", &paint).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(follows(&s, next), (true, true));
+}
+
 /// Pen pressure belongs to its path: new art, graphic styles and Brush Options' edits leave it.
 #[test]
 fn pressure_stays_with_its_own_path() {

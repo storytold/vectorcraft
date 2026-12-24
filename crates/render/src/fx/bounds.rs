@@ -356,7 +356,8 @@ pub(crate) fn painted_brush_width(symbols: &SymbolBoxes, symbol: &str) -> Option
                 width = width.into_iter().chain(nested).reduce(f64::max);
                 if let Some(pieces) = painted_art(symbols, n) {
                     each_brushed_piece(&pieces, &mut |p| {
-                        let widths = p.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None });
+                        let widths =
+                            p.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.brush_weight()) } else { None });
                         width = Some(widths.fold(width.unwrap_or(0.0), f64::max));
                     });
                 }
