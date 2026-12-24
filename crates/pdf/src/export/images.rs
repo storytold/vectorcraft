@@ -403,7 +403,7 @@ impl Exporter<'_> {
         if !n.is_distorted_image() {
             return self.masked_image(im, &shown, m, interpolate, false);
         }
-        let g = expanded.insert(vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+        let g = expanded.insert(vectorcraft_effects::expand_live_deep_placed(self.doc, n, self.tile_placement));
         let pieces = g.children().and_then(|c| c.first()).map_or(&[][..], |art| vectorcraft_doc::image_quad::distorted_pieces(art));
         let shared =
             self.warp_image_size(pieces).map(|s| SharedSize { key: shown.key.clone(), width: shown.width, height: shown.height, size: s.size });

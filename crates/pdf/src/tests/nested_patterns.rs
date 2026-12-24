@@ -267,6 +267,73 @@ fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
     assert_eq!(widths, ["75"]);
 }
 
+/// A 40 × 40 document filled with a pattern of `art` in a tile that is 40 pt large on the page at
+/// `scale`, placed past the PDF number limits, so it is written as tile instances.
+fn in_an_instance(mut d: Document, art: Node, scale: f64) -> Document {
+    let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0 / scale, 40.0 / scale);
+    d.patterns.push(def);
+    // A whole number of tiles away.
+    let xf = Affine::translate((4e9, 0.0)) * Affine::scale(scale);
+    add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
+    d
+}
+
+/// A small stroke with a width profile is written as its outline, which is as round on the page
+/// that tile instances enlarge it on as any other.
+#[test]
+fn a_stroke_in_enlarged_tile_instances_is_outlined_for_the_page() {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 0)), 0.01);
+    look.stroke_mut().unwrap().profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let circle = Node::path(NodeId(0), shapes::ellipse(Rect::new(0.02, 0.02, 0.06, 0.06)), look);
+    let back = roundtrip(&in_an_instance(Document::new(40.0, 40.0), circle, 500.0));
+    // The ring is 5 pt wide round a circle of 10 pt in the middle of each 40 pt tile.
+    let (mut inner, mut outer) = (0, 0);
+    back.walk(|n| {
+        let red = n.appearance.fill_paint().color().is_some_and(|c| c.to_rgba8(1.0) == [255, 0, 0, 255]);
+        let Some(path) = n.path_data().filter(|_| red) else { return };
+        for seg in path.to_bezpath().segments() {
+            for i in 0..8 {
+                let p = kurbo::ParamCurve::eval(&seg, f64::from(i) / 8.0);
+                let r = (p.x.rem_euclid(40.0) - 20.0).hypot(p.y.rem_euclid(40.0) - 20.0);
+                let (edge, count) = if r < 10.0 { (7.5, &mut inner) } else { (12.5, &mut outer) };
+                assert!((r - edge).abs() < 0.1, "{r} pt from the middle");
+                *count += 1;
+            }
+        }
+    });
+    assert!(inner > 0 && outer > 0, "{inner} and {outer} points");
+}
+
+/// The pieces of a distorted image in tile instances overlap by as much on the page as those of an
+/// image placed directly, however much the instances enlarge it.
+#[test]
+fn a_distorted_image_in_enlarged_tile_instances_is_cut_for_the_page() {
+    use image::ImageEncoder;
+    let mut png = vec![];
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[90; 100 * 100], 100, 100, image::ExtendedColorType::L8).unwrap();
+    let mut d = Document::new(40.0, 40.0);
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let xf = Affine::scale(0.02);
+    let im = ImageObject { key: "pic".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+    let mut pic = Node::new(NodeId(0), NodeKind::Image(Box::new(im)));
+    pic.set_image_corners([(1.6, 1.0), (2.4, 1.0), (3.5, 3.0), (0.5, 3.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+    let back = roundtrip(&in_an_instance(d, pic, 10.0));
+    // How far the clips of the pieces reach past the image's top edge, at y = 10.
+    let mut past = f64::NEG_INFINITY;
+    back.walk(|n| {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let Some(b) = children.first().and_then(|c| c.path_data()).and_then(|p| p.bounds())
+            && b.width() < 39.0
+            && b.x0 >= 0.0
+            && b.x1 <= 40.0
+        {
+            past = past.max(10.0 - b.y0);
+        }
+    });
+    assert!(past > 0.0 && past < 2.0, "{past} pt");
+}
+
 /// A turned and scaled outer pattern turns and scales the pattern in its tile with it.
 #[test]
 fn a_turned_pattern_turns_the_pattern_in_its_tile() {

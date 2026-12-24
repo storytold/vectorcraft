@@ -170,9 +170,10 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
-/// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.
-pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
-    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))
+/// Evaluate live objects for a writer that draws mounted placements rebased to `origin`, under
+/// `placed` as [`expand_live_deep_placed`] does.
+pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
+    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density: Some(page_density(placed)), ..h }))
 }
 
 #[cfg(test)]

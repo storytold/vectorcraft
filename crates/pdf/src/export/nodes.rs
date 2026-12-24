@@ -932,11 +932,11 @@ impl Exporter<'_> {
         let g = expanded.unwrap_or_else(|| {
             vectorcraft_doc::symbol_overrides::with_source_inks(|| {
                 if let Some(source) = &n.extras().mounted_live_source {
-                    let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO);
+                    let mut art = vectorcraft_effects::expand_live_deep_mounted(self.doc, source, craft_geom::Vec2::ZERO, self.tile_placement);
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut art, self.mounted_origin);
                     art
                 } else {
-                    vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin)
+                    vectorcraft_effects::expand_live_deep_mounted(self.doc, n, self.mounted_origin, self.tile_placement)
                 }
             })
         });
@@ -1404,7 +1404,7 @@ impl Exporter<'_> {
             false
         };
         let region = if contour {
-            match stroke::contour_region(&geometry, rule, st, 0.0) {
+            match stroke::contour_region_placed(&geometry, rule, st, self.tile_placement) {
                 Ok(region) => region,
                 Err(_) => {
                     self.contour_stroke_left_out();
@@ -1412,7 +1412,7 @@ impl Exporter<'_> {
                 }
             }
         } else {
-            stroke::outline_region(&geometry, rule, st)
+            stroke::outline_region_placed(&geometry, rule, st, self.tile_placement)
         };
         if region.is_empty() {
             return;
@@ -1452,7 +1452,7 @@ impl Exporter<'_> {
             return;
         }
         let Some(paint) = self.paint(s, &st.paint, st.paint_bounds(bounds)) else { return };
-        let w = stroke::for_writer(bp, r, st);
+        let w = stroke::for_writer_placed(bp, r, st, self.tile_placement);
         // A stroke whose width, caps or miter spikes reach beyond [`MAX_COORD`] is left out.
         if !writable(s, Affine::IDENTITY, w.reach(st, bp.control_box()).inflate(1.0, 1.0)) {
             return;
@@ -1514,7 +1514,7 @@ impl Exporter<'_> {
             WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
                 // A gradient along or across the stroke: slices clipped to its outlines, under
                 // the stroke's opacity as a group.
-                if let Some(ws) = stroke::written_slices(bp, r, st, outlines)
+                if let Some(ws) = stroke::written_slices_placed(bp, r, st, outlines, self.tile_placement)
                     && let Some(clip) = to_path(s, &ws.clip)
                 {
                     self.warn("gradients along or across strokes are exported as slices of linear gradients");

@@ -187,6 +187,47 @@ fn a_dense_pattern_in_a_scaled_tile_is_written_as_one_color() {
     }
 }
 
+/// Fills, strokes and characters in a scaled tile: with a missing pattern they are gray on a
+/// composite page and left out of a plate, and with a pattern that needs too many tiles they take
+/// its art's color on both. The square beside them is drawn at the tile's scale each time.
+#[test]
+fn missing_and_dense_patterns_in_a_scaled_tile_are_told_apart_on_plates() {
+    let looks: [fn(Paint) -> Node; 3] = [
+        |p| Node::path(NodeId(0), shapes::rectangle(Rect::new(4.0, 1.0, 9.0, 9.0)), Appearance::basic(p, Paint::None, 0.0)),
+        |p| Node::path(NodeId(0), shapes::rectangle(Rect::new(5.0, 2.0, 8.0, 8.0)), Appearance::basic(Paint::None, p, 1.0)),
+        |p| {
+            let style = vectorcraft_doc::CharStyle { size: 8.0, fill: p, ..Default::default() };
+            Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::new(4.0, 8.0), "H", style))))
+        },
+    ];
+    for (i, look) in looks.into_iter().enumerate() {
+        for missing in [true, false] {
+            let mut d = Document::new(80.0, 80.0);
+            let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(red(), Paint::None, 0.0));
+            define(&mut d, "Dots", dot);
+            let name = if missing { "gone" } else { "Dots" };
+            let item = look(Paint::Pattern { pattern: name.into(), xf: Affine::scale(1e-4) });
+            let blue = Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+            let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 10.0)), blue);
+            define(&mut d, "Tile", Node::group(NodeId(0), vec![Arc::new(square), Arc::new(item)]));
+            let layer = d.layers[0].id;
+            let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(4.0) };
+            let page = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), paint, Paint::None, 0.0);
+            d.insert(Some(layer), usize::MAX, page).unwrap();
+            for plate in [false, true] {
+                let case = format!("item {i}, missing: {missing}, plate: {plate}");
+                let out = crate::scene::Scene::new(&d, &opts(&d)).on_plate(plate).run();
+                assert!(out.body.contains("[4 0 0 4 ") && out.body.contains("0 0 1 rg"), "{case}: {}", out.body);
+                assert_eq!(out.body.contains("0.5 g\n"), missing && !plate, "{case}: {}", out.body);
+                assert_eq!(out.body.contains("1 0 0 rg"), !missing, "{case}: {}", out.body);
+                let warned = |text: &str| out.warnings.iter().any(|w| w.contains(text));
+                let got = [warned(crate::scene::MISSING_PATTERN_OFF_PLATE), warned("mid-grey"), warned(crate::scene::PATTERN_TILES)];
+                assert_eq!(got, [missing && plate, missing && !plate, !missing], "{case}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
 /// A stroke outside two crossing bars leaves the crossing clear in a tile drawn four times as large,
 /// as on the canvas.
 #[test]

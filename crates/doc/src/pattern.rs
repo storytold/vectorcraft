@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, Paint};
 
 use crate::appearance::AppearanceItem;
 use crate::node::{Node, NodeId, NodeKind, Scaling};
@@ -434,10 +434,11 @@ impl PatternDef {
 
     /// One paint for a fill whose tiles aren't placed ([`Self::exceeds_tile_limit`]), and whether it
     /// overprints: the first solid fill or stroke its art shows, or the first visible stop of a
-    /// gradient. `Paint::None` for art that paints nothing, and `None` for art whose color isn't
-    /// looked up (images, symbols, type, brushed strokes and other patterns). In a document
-    /// separated for one plate (`plate`), an overprinting item without a paint is one that puts no
-    /// ink on that plate, and is the first there too, so that every plate takes the same item.
+    /// gradient (the first visible point of a freeform one that has its own). `Paint::None` for art
+    /// that paints nothing, and `None` for art whose color isn't looked up (images, symbols, type,
+    /// brushed strokes and other patterns). In a document separated for one plate (`plate`), an
+    /// overprinting item without a paint is one that puts no ink on that plate, and is the first
+    /// there too, so that every plate takes the same item.
     pub fn stand_in_paint(&self, plate: bool) -> Option<(Paint, bool)> {
         let mut other = false;
         let first = self.art.iter().find_map(|a| first_paint(a, plate, &mut other));
@@ -493,6 +494,12 @@ fn first_paint(n: &Node, plate: bool, other: &mut bool) -> Option<(Paint, bool)>
             Paint::None => {}
             _ if matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) => *other = true,
             p @ Paint::Solid { .. } => return Some((p.clone(), i.overprint())),
+            // A freeform gradient with points of its own is drawn from them, not from its stops.
+            Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && g.has_freeform_points() => {
+                if let Some(p) = g.freeform.iter().flat_map(|f| &f.points).find(|p| p.opacity > 0.0) {
+                    return Some((Paint::solid(p.color), i.overprint()));
+                }
+            }
             Paint::Gradient(g) => {
                 if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
                     // A spot ink mixed with process inks is written as the mix looks.
@@ -5397,6 +5404,27 @@ mod tests {
         assert_eq!(stand_in(vec![clear.clone(), mixed, last]), Some(Paint::solid(Color::WHITE)));
         let faded = GradientStop { offset: 1.0, ..clear.clone() };
         assert_eq!(stand_in(vec![clear, faded]), Some(Paint::None));
+    }
+
+    /// A freeform gradient is drawn from its points, so its stand-in paint is the first visible one,
+    /// not a stop. One without points of its own takes the colors of its stops.
+    #[test]
+    fn the_stand_in_paint_of_a_freeform_gradient_is_its_first_visible_point() {
+        use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop};
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let stand_in = |points: Vec<FreeformPoint>| {
+            let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, stops));
+            g.freeform = Some(Freeform { points, ..Freeform::default() });
+            let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+            let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false).map(|(p, _)| p)
+        };
+        let clear = FreeformPoint { opacity: 0.0, ..FreeformPoint::new(Point::new(2.0, 5.0), blue) };
+        let shown = FreeformPoint::new(Point::new(8.0, 5.0), red);
+        assert_eq!(stand_in(vec![clear, shown]), Some(Paint::solid(red)));
+        assert_eq!(stand_in(vec![clear]), Some(Paint::None));
+        assert_eq!(stand_in(vec![]), Some(Paint::solid(Color::WHITE)));
     }
 
     #[test]
