@@ -1635,6 +1635,38 @@ mod tests {
         assert!(piece.knockout_outline().is_none());
     }
 
+    /// A bending map moves the pieces of a mesh-warped image with the pixels at their corners, so that
+    /// the pieces still meet. The overlap of a thin, sheared piece reaches across several cells.
+    #[test]
+    fn moved_warp_pieces_keep_their_corners_where_the_map_takes_them() {
+        let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / 400.0);
+        let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
+        for xf in [Affine::IDENTITY, Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0])] {
+            let im = crate::ImageObject { key: "pic".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
+            let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+            // The pieces as they were cut, and scaled out of proportion since.
+            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5)] {
+                let mut g = mesh_warp_image(&n, &im, &bend, 10, false, false);
+                g.transform(since, true);
+                let pieces = g.children().unwrap();
+                assert_eq!(pieces.len(), 200);
+                for (at, piece) in pieces.iter().enumerate() {
+                    let mut piece = (**piece).clone();
+                    move_warp_piece(&mut piece, &next, 10);
+                    let NodeKind::Image(moved) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                    // Two pieces a cell of 40 by 40 pixels, by rows.
+                    let (x, y) = (40.0 * (at / 2 % 10) as f64, 40.0 * (at / 20) as f64);
+                    let corner = if at % 2 == 0 { (40.0, 0.0) } else { (0.0, 40.0) };
+                    for (dx, dy) in [(0.0, 0.0), (40.0, 40.0), corner] {
+                        let p = Point::new(x + dx, y + dy);
+                        let want = next(since * bend(xf * p));
+                        assert!((moved.xf * p).distance(want) < 1e-6, "{xf:?} {since:?} piece {at}: {:?} {want:?}", moved.xf * p);
+                    }
+                }
+            }
+        }
+    }
+
     /// Each piece of a mesh-warped colorized image keeps its color and whether it overprints.
     #[test]
     fn mesh_warp_image_pieces_keep_an_overprinting_color() {
