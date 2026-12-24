@@ -1,4 +1,4 @@
-use super::predicates::{has_fx, has_object_fx, is_container};
+use super::predicates::{as_layers_draw, has_fx, has_object_fx, is_container, without_own_effects};
 use super::raster::doc_raster_ppi;
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
@@ -1533,10 +1533,11 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// turn or move them past the keys' own boxes, and a repeat's copies and an envelope's bent art as
 /// [`placed_effect_bounds`] measures them. `type_art` is how the art around `n` draws the type in
 /// it. `None` for any other object. The pieces are made only to be measured, as in
-/// [`own_drawn_box`].
+/// [`own_drawn_box`], and count without the effects that a layer drawn in outline leaves out
+/// ([`piece_as_drawn`]).
 fn placed_drawn_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
     let type_art = type_art.within(n);
-    let shown = |c: &Node| if c.visible { piece_bounds(symbols, c, type_art) } else { None };
+    let shown = |c: &Node| if c.visible { piece_bounds(symbols, &piece_as_drawn(n, c), type_art) } else { None };
     effects::measuring_effects(|| {
         if is_blend_on_spine(n) {
             effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
@@ -1544,6 +1545,15 @@ fn placed_drawn_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Op
             placed_effect_bounds(symbols, n, &shown)
         }
     })
+}
+
+/// `c`, a piece that live object `n` places, as the layers in it draw it ([`as_layers_draw`]). A piece
+/// of an envelope with Distort Appearance is measured as Preview draws it.
+fn piece_as_drawn<'a>(n: &Node, c: &'a Node) -> std::borrow::Cow<'a, Node> {
+    match &n.kind {
+        NodeKind::Envelope { options, .. } if options.distort_appearance => std::borrow::Cow::Borrowed(c),
+        _ => as_layers_draw(c),
+    }
 }
 
 /// Is `n` a blend with a stored spine or Align to Path, which can turn or move its keys and steps?
@@ -1581,7 +1591,8 @@ fn blend_steps_reach(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> f64 
     let type_art = type_art.within(n);
     let drawn = effects::measuring_effects(|| {
         let pieces = effects::expand_live(Some(symbols.document()), n);
-        pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, evaluated_bounds(symbols, c, type_art)))
+        let shown = |c: &Node| evaluated_bounds(symbols, &piece_as_drawn(n, c), type_art);
+        pieces.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, shown(c)))
     });
     past_box(drawn, n.visual_bounds_with(symbols))
 }
@@ -1860,7 +1871,7 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
     let mut baked = false;
     n.walk(&mut |c| baked |= matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance));
     let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
-    walk_shown_art(n, culls, &mut |c| {
+    walk_shown_art(n, culls, baked, &mut |c| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
@@ -1882,25 +1893,40 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
 /// sources of a clipped Repeater, whose boundary holds what they paint, and the members under the
 /// clipping path of a clip group or clipping layer, which hides what they paint past it. The clip
 /// hides the raster effects of the clipping path's fills too ([`effects::without_clipped_raster`]).
-fn walk_shown_art(n: &Node, culls: bool, f: &mut impl FnMut(&Node)) {
+/// Unless `culls`, each object is visited in the mode its layers draw it in, and without its own
+/// effects where that is outline, as [`as_layers_draw`] leaves them out. They stay when `baked`, as in
+/// [`member_effects_reach`], and in an object that draws in Preview by its evaluated art.
+fn walk_shown_art(n: &Node, culls: bool, baked: bool, f: &mut impl FnMut(&Node)) {
     if culls {
         n.walk_art(&mut |c| f(c));
         return;
     }
-    f(n);
+    let mode = crate::placed_document::LayerMode::now().and_then(|m| m.inside(n));
+    let _mode = mode.filter(|m| !(baked && m.outline)).map(crate::placed_document::LayerMode::enter);
+    let outline = draws_in_outline();
+    let plain = if outline && !baked { without_own_effects(n) } else { None };
+    f(plain.as_ref().unwrap_or(n));
+    let baked = baked || !outline && (has_object_fx(n) || effects::has_pathfinder(n));
     for c in art_members(n).iter().take(shown_members(n, culls)) {
-        if n.clips() {
-            walk_shown_art(&effects::without_clipped_raster(c), culls, f);
+        if n.clips() && !outline {
+            walk_shown_art(&effects::without_clipped_raster(c), culls, baked, f);
         } else {
-            walk_shown_art(c, culls, f);
+            walk_shown_art(c, culls, baked, f);
         }
     }
 }
 
-/// How many of the first members of `n` can paint past it: the clipping path when `n` clips, unless
-/// `culls`, as Outline view draws the members under a clipping path without the clip. Else all.
+/// Is art on this thread being drawn or measured in outline, in Outline view or in a layer whose
+/// Preview is off?
+fn draws_in_outline() -> bool {
+    crate::placed_document::LayerMode::now().is_some_and(|m| m.outline)
+}
+
+/// How many of the first members of `n` can paint past it: the clipping path when `n` clips, else
+/// all. Art drawn in outline shows the members under a clipping path without the clip, so all count
+/// there too ([`draws_in_outline`]), and when `culls`.
 fn shown_members(n: &Node, culls: bool) -> usize {
-    if n.clips() && !culls { 1 } else { usize::MAX }
+    if n.clips() && !culls && !draws_in_outline() { 1 } else { usize::MAX }
 }
 
 /// How the object around some art draws the type in that art. Outlines paint the raster effects on
@@ -1961,8 +1987,11 @@ fn outlines_type(n: &Node) -> bool {
 /// ([`shown_members`]). `baked` is true when an envelope bakes the effects in symbol art, as in
 /// [`live_content_reach`]. 0 for a clipped Repeater, as there. A clipping path that holds an
 /// Intertwine group with effects paints without them. [`reshaped_region_reach`] measures the region
-/// that its geometry effects reshape.
+/// that its geometry effects reshape. The members of a layer are measured in the mode its Layer
+/// Options draw it in, except that with `baked` a layer whose Preview is off stays in Preview.
 fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
+    let mode = crate::placed_document::LayerMode::now().and_then(|m| m.inside(n));
+    let _mode = mode.filter(|m| !(baked && m.outline)).map(crate::placed_document::LayerMode::enter);
     let type_art = type_art.within(n);
     let art_of = |i: usize, c: &Node| match type_art {
         _ if !n.clips() => type_art,
@@ -2010,12 +2039,21 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// When `culls`, the object is measured with the room culling leaves ([`cull_bounds`],
 /// [`placed_type_reach_in`]), and the farthest that the effects on its type's own fills and strokes
 /// reach is added to that ([`type_rows_reach`]). In an envelope, the effects of the Intertwine groups
-/// in `c`, which draw only there, count too ([`with_bent_intertwines`]).
+/// in `c`, which draw only there, count too ([`with_bent_intertwines`]). Unless `baked`, effects that
+/// Outline view or a layer whose Preview is off leaves out do not count: the drawn measure takes `c`
+/// without them ([`as_layers_draw`]), and [`cull_bounds`] measures it so.
 fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return 0.0;
     }
     let effected = has_visible_effects(c);
+    if !culls
+        && !baked
+        && (effected || matches!(c.kind, NodeKind::Text(_)))
+        && let std::borrow::Cow::Owned(plain) = as_layers_draw(c)
+    {
+        return member_reach(symbols, &plain, culls, type_art, baked);
+    }
     match &c.kind {
         _ if effected || matches!(c.kind, NodeKind::Text(_)) => {}
         NodeKind::SymbolInstance { .. } => return if type_art == TypeArt::Bent { art_type_reach(symbols, c, culls, true, baked) } else { 0.0 },
@@ -2060,20 +2098,22 @@ fn bent_members_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 
 /// [`member_reach`] of the art of symbol instance `n` when its type is drawn as outlines, with
 /// `bent` as an envelope draws them ([`TypeArt`]), measured as Preview draws it when `baked` is true
-/// and in the current layer mode otherwise, as [`art_effects_reach_in`] measures art. 0 for any other
+/// and in the current layer mode otherwise, as [`art_effects_reach_in`] measures art. The reaches in
+/// Outline view, in Preview and with `baked` are kept apart ([`placed_art_reach`]). 0 for any other
 /// kind of object.
 fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, baked: bool) -> f64 {
     let type_art = if bent { TypeArt::Bent } else { TypeArt::Outlined };
     let outline = crate::placed_document::LayerMode::now().filter(|m| m.outline);
-    let kind = match (bent, culls, outline.is_some() && !baked) {
-        (false, false, false) => "outlined type art reach",
-        (false, true, false) => "outlined type art room",
-        (true, false, false) => "bent type art reach",
-        (true, true, false) => "bent type art room",
-        (false, false, true) => "outlined type art reach in Outline view",
-        (false, true, true) => "outlined type art room in Outline view",
-        (true, false, true) => "bent type art reach in Outline view",
-        (true, true, true) => "bent type art room in Outline view",
+    let [in_preview, in_outline, in_baked] = match (bent, culls) {
+        (false, false) => ["outlined type art reach", "outlined type art reach in Outline view", "baked outlined type art reach"],
+        (false, true) => ["outlined type art room", "outlined type art room in Outline view", "baked outlined type art room"],
+        (true, false) => ["bent type art reach", "bent type art reach in Outline view", "baked bent type art reach"],
+        (true, true) => ["bent type art room", "bent type art room in Outline view", "baked bent type art room"],
+    };
+    let kind = match outline {
+        _ if baked => in_baked,
+        Some(_) => in_outline,
+        None => in_preview,
     };
     placed_art_reach(symbols, n, kind, &|art| {
         let _preview = outline.filter(|_| baked).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
@@ -2082,9 +2122,12 @@ fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, bake
 }
 
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
-/// as the linear part of the instance's transform places it, as in [`art_effects_reach`]. `symbols`
-/// keeps the reach of art without overrides as `kind` ([`SymbolBoxes::part_reach`]). 0 for art
-/// without effects and any other kind of object.
+/// as the linear part of the instance's transform places it, as in [`art_effects_reach`], or through
+/// the symbol's 9-slice guides when that reaches farther ([`SymbolBoxes::place_for_reach`]). `symbols`
+/// keeps the reach of art without overrides as `kind` ([`SymbolBoxes::part_reach`]). Past the limit of
+/// [`SymbolBoxes::measure_unkept_reach`], art with overrides takes a reach kept for the paints that they
+/// change ([`SymbolBoxes::overridden_part_reach`]). Past the limit on placed objects the reach is
+/// estimated from the art as it is stored. 0 for art without effects and any other kind of object.
 fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure: &dyn Fn(&Node) -> f64) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
     if !symbols.has_effects(symbol) {
@@ -2092,18 +2135,43 @@ fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure
     }
     let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
     let past = |art: &Node, [m0, m1, m2, m3]: [f64; 4]| {
-        let mut placed = art.clone();
-        // An instance draws the root of its symbol's art even when that is hidden.
-        placed.visible = true;
-        placed.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
-        measure(&placed)
+        let linear = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
+        let reach = |mut placed: Node| {
+            // An instance draws the root of its symbol's art even when that is hidden.
+            placed.visible = true;
+            measure(&placed)
+        };
+        let whole = || {
+            let mut whole = art.clone();
+            whole.transform(linear, false);
+            reach(whole)
+        };
+        let Some(map) = symbols.slice_map(symbol, linear) else { return whole() };
+        match symbols.place_for_reach(&map, art) {
+            // The guides can leave a cell of art smaller than its natural size empty, so the reach
+            // that stands in for others past the limit takes in the art placed without them.
+            Some(sliced) => reach(sliced).max(whole()),
+            None => reach(art.clone()) * std::f64::consts::SQRT_2 * symbols.placed_stretch(symbol, linear).max(1.0),
+        }
     };
-    if n.extras().symbol_overrides.is_empty() {
-        let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| past(art, linear)).unwrap_or(0.0);
-        symbols.part_reach(kind, symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
-    } else {
-        symbols.measure_art(symbol, |art| past(&dynamic_art(art, n), [m0, m1, m2, m3])).unwrap_or(0.0)
+    let overrides = &n.extras().symbol_overrides;
+    if !overrides.is_empty()
+        && let Some(reach) = symbols.measure_unkept_reach(symbol, |art| past(&dynamic_art(art, n), [m0, m1, m2, m3]))
+    {
+        return reach;
     }
+    let measure = |linear: [f64; 4]| {
+        let shown = |art: &Arc<Node>| {
+            if overrides.is_empty() {
+                return past(art, linear);
+            }
+            let mut art = (**art).clone();
+            vectorcraft_doc::symbol_overrides::apply(&mut art, overrides);
+            past(&art, linear)
+        };
+        symbols.measure_art(symbol, shown).unwrap_or(0.0)
+    };
+    symbols.overridden_part_reach(kind, symbol, overrides, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
 }
 
 /// [`art_effects_reach`] of symbol instance `n`, and when its own effects draw the type in its art as
@@ -3448,6 +3516,265 @@ mod tests {
         assert!(placed.contains_rect(expanded_bounds), "{placed:?} holds the expanded art's {expanded_bounds:?}");
         let culled = cull_bounds(&symbols, &live).unwrap();
         assert!(culled.contains_rect(expanded_bounds), "{culled:?} holds the expanded art's {expanded_bounds:?}");
+    }
+
+    /// In Preview, a symbol's layer whose Preview is off draws an Intertwine group in it in outline,
+    /// without its effects. An envelope with Distort Appearance measures it with them, and the same
+    /// boxes keep the two reaches apart, whichever is measured first.
+    #[test]
+    fn an_intertwine_group_in_an_outlined_layer_has_a_reach_of_its_own_in_a_baked_envelope() {
+        let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut woven = Node::new(NodeId(2), NodeKind::Intertwine { children: vec![square.clone(), square] });
+        woven.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+        let mut layer = Node::layer(NodeId(3), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+        (*preview, *children) = (false, vec![Arc::new(woven)]);
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(layer) });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY });
+        let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        for order in [[false, true], [true, false]] {
+            let symbols = doc.symbol_boxes();
+            for baked in order {
+                for culls in [true, false] {
+                    let reach = art_type_reach(&symbols, &instance, culls, true, baked);
+                    assert_eq!(reach > 199.0, baked, "baked {baked}, culls {culls}, measured in the order {order:?}: {reach}");
+                }
+            }
+        }
+    }
+
+    /// A symbol's layer whose Preview is off draws in outline, without the effects of a group in it or
+    /// its own, in an envelope that does not bake them. A template layer keeps them in Outline view.
+    #[test]
+    fn effects_that_an_outlined_layer_leaves_out_are_not_measured_in_an_envelope() {
+        let widen = Effect { id: "distort.transform".into(), params: json!({"scaleH": 200, "scaleV": 100, "reference": 4}), visible: true };
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look));
+        let layer = |is_template: bool, member: Node| {
+            let mut layer = Node::layer(NodeId(3), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { preview, template, children, .. } = &mut layer.kind else { panic!("a layer") };
+            (*preview, *template, *children) = (is_template, is_template, vec![Arc::new(member)]);
+            layer
+        };
+        let group = |effects: Vec<Effect>| {
+            let mut group = Node::group(NodeId(2), vec![square.clone()]);
+            group.appearance.effects = effects;
+            group
+        };
+        // Each effect draws 20 pt past the square's right edge.
+        for effect in [shadow(20.0), widen] {
+            let mut own = layer(false, group(vec![]));
+            own.appearance.effects.push(effect.clone());
+            let inside = layer(false, group(vec![effect.clone()]));
+            let kept = layer(true, group(vec![effect.clone()]));
+            for (what, art, want) in [("a group in the layer", inside, 0.0), ("the layer", own, 0.0), ("a group in a template layer", kept, 20.0)] {
+                let mut doc = Document::new(200.0, 200.0);
+                doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+                let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+                let [(_, envelope), ..] = live_holders(&instance);
+                for outline in [false, true] {
+                    let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+                    let symbols = doc.symbol_boxes();
+                    let what = format!("{} on {what}, outline {outline}", effect.id);
+                    let reach = art_type_reach(&symbols, &instance, false, true, false);
+                    assert!((reach - want).abs() < 0.01, "{what}: the art is measured {reach}, not {want}");
+                    let reach = past_box(drawn_bounds(&symbols, &envelope), envelope.visual_bounds_with(&symbols));
+                    assert!((reach - want).abs() < 0.01, "{what}: the envelope is measured {reach}, not {want}");
+                    let baked = art_type_reach(&symbols, &instance, false, true, true);
+                    assert!((baked - 20.0).abs() < 0.01, "{what}: baked, the art is measured {baked}, not 20");
+                }
+            }
+        }
+    }
+
+    /// Outline view draws the members under a clipping path without the clip, so the shadow of a group
+    /// in a template layer there counts, 20 pt past the group. In Preview the clip hides it.
+    #[test]
+    fn a_clip_hides_the_effects_under_it_in_preview_and_not_in_outline_view() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look.clone()));
+        let mut group = Node::group(NodeId(2), vec![square(1)]);
+        group.appearance.effects.push(shadow(20.0));
+        let mut layer = Node::layer(NodeId(3), "Template", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template, children, .. } = &mut layer.kind else { panic!("a layer") };
+        (*template, *children) = (true, vec![Arc::new(group)]);
+        let clipped = Node::new(NodeId(4), NodeKind::Group { children: vec![square(5), Arc::new(layer)], clip: true });
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(clipped) });
+        let instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        for (outline, want) in [(false, 0.0), (true, 20.0)] {
+            let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+            let reach = art_type_reach(&doc.symbol_boxes(), &instance, false, true, false);
+            assert!((reach - want).abs() < 0.01, "outline {outline}: measured {reach}, not {want}");
+        }
+    }
+
+    /// A path with a 20 pt shadow in a layer in a live object counts it where the layer draws it: not
+    /// in a layer whose Preview is off, and in a template layer in such a layer also under a clipping
+    /// path, as outline draws the members of a clip whole. A template layer that clips hides it.
+    #[test]
+    fn the_shadow_of_a_path_in_a_live_object_counts_where_its_layer_draws_it() {
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look.clone());
+        let mut shadowed = square(1);
+        shadowed.appearance.effects.push(shadow(20.0));
+        let layer = |id: u64, is_template: bool, clips: bool, members: Vec<Node>| {
+            let mut layer = Node::layer(NodeId(id), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { preview, template, clip, children, .. } = &mut layer.kind else { panic!("a layer") };
+            (*preview, *template, *clip) = (is_template, is_template, clips);
+            *children = members.into_iter().map(Arc::new).collect();
+            layer
+        };
+        let outlined = layer(2, false, false, vec![shadowed.clone()]);
+        let kept = layer(4, false, true, vec![square(3), layer(2, true, false, vec![shadowed.clone()])]);
+        let hidden = layer(2, true, true, vec![square(3), shadowed]);
+        let doc = Document::new(200.0, 200.0);
+        for (what, art, want) in [("outlined", outlined, 0.0), ("template under a clip", kept, 20.0), ("clipping template", hidden, 0.0)] {
+            let [(_, envelope), ..] = live_holders(&art);
+            for outline in [false, true] {
+                let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+                let reach = live_content_reach(&doc.symbol_boxes(), &envelope, false, TypeArt::Live);
+                assert!((reach - want).abs() < 0.01, "{what}, outline {outline}: measured {reach}, not {want}");
+            }
+        }
+    }
+
+    /// A layer with a geometry effect of its own that draws in Preview evaluates the layer in it with
+    /// that layer's effects, also when the inner layer's Preview is off. The inner effect draws 20 pt
+    /// past the square on each side, and the outer one moves that 5 pt to the right.
+    #[test]
+    fn a_geometry_effect_around_an_outlined_layer_keeps_the_effects_in_it() {
+        let transform = |params| Effect { id: "distort.transform".into(), params, visible: true };
+        let look = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+        let mut group = Node::group(NodeId(2), vec![Arc::new(square)]);
+        group.appearance.effects.push(transform(json!({"scaleH": 200, "scaleV": 100, "reference": 4})));
+        let layer = |id: u64, shows: bool, member: Node| {
+            let mut layer = Node::layer(NodeId(id), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+            (*preview, *children) = (shows, vec![Arc::new(member)]);
+            layer
+        };
+        let mut outer = layer(4, true, layer(3, false, group));
+        outer.appearance.effects.push(transform(json!({"moveH": 5})));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: Arc::new(outer) });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        let reach = art_type_reach(&doc.symbol_boxes(), &instance, false, true, false);
+        assert!(reach > 19.99, "the widened square, moved, reaches 25, measured {reach}");
+    }
+
+    /// An Intertwine group 8 points high and scaled to 900% by its effect, in the middle cell of a
+    /// symbol drawn five times the size its art is stored at. The instance is 200 points high: the
+    /// group is 120 and its effect reaches 480 past it. Once the boxes have measured all the reaches
+    /// they keep, the estimate for the instance is no shorter.
+    #[test]
+    fn a_reach_estimated_past_the_limit_holds_an_intertwine_group_in_nine_slice_guides() {
+        let square = |id, half: f64, a| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(-half, -half, half, half)), a));
+        let fill = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let mut woven = Node::new(NodeId(1), NodeKind::Intertwine { children: vec![square(2, 4.0, fill.clone()), square(3, 4.0, fill.clone())] });
+        woven.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleV": 900}), visible: true });
+        let instance = |id, symbol: &str, xf| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        let leaf = Arc::new(instance(4, "Leaf", Affine::IDENTITY));
+        let mut doc = Document::new(200.0, 200.0);
+        let art = Arc::new(Node::group(NodeId(5), vec![square(6, 10.0, Appearance::default()), leaf, Arc::new(woven)]));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Leaf".into(), art: square(7, 1.0, fill) });
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Holder".into(), art });
+        doc.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({ "Holder": [100.0, 100.0] }));
+        doc.set_symbol_nine_slice("Holder", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let placed = instance(8, "Holder", Affine::scale_non_uniform(5.0, 10.0));
+        for culls in [true, false] {
+            let measured = art_type_reach(&doc.symbol_boxes(), &placed, culls, true, false);
+            assert!((479.999..500.0).contains(&measured), "culls {culls}, {measured}: the effect reaches 480, and 320 without the guides");
+            let full = doc.symbol_boxes();
+            for i in 0..4096 {
+                full.part_reach("other", "Holder", [1.0, 0.0, 0.0, 1.0 + f64::from(i)], &|_| 0.0);
+            }
+            let estimated = art_type_reach(&full, &placed, culls, true, false);
+            assert!(estimated >= measured, "culls {culls}: {estimated} past the limit, {measured} measured");
+        }
+    }
+
+    /// Two instances with overrides in the art of each of 16 symbols, one inside the other, draw the
+    /// innermost art 2^16 times, and 2^17 measures would run without a limit. The reaches of art that
+    /// holds instances are measured at most 16,384 times with overrides and 4,096 times without, and
+    /// each of those measures the innermost art at most twice. A few more measures for each symbol make
+    /// the boxes and estimates. The shadow in that art still counts past the limits.
+    #[test]
+    fn nested_instances_with_overrides_measure_their_reach_within_the_limit() {
+        let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut art = Node::group(NodeId(2), vec![Arc::new(square)]);
+        art.appearance.effects.push(shadow(20.0));
+        let mut doc = Document::new(200.0, 200.0);
+        let instance = |id: u64, level: usize, scale: f64| {
+            let xf = Affine::scale_non_uniform(scale, 1.0);
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("Level {level}"), xf });
+            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+            n
+        };
+        for level in 0..=16 {
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: format!("Level {level}"), art: Arc::new(art) });
+            let id = 10 * (level as u64 + 1);
+            art = Node::group(NodeId(id), vec![Arc::new(instance(id + 1, level, 1.1)), Arc::new(instance(id + 2, level, 1.2))]);
+        }
+        let symbols = doc.symbol_boxes();
+        let reach = art_type_reach(&symbols, &instance(1000, 16, 1.1), true, true, false);
+        assert!(reach >= 19.999, "{reach}: the shadow reaches 20");
+        assert!(symbols.art_measured() < 70_000, "{} measures", symbols.art_measured());
+    }
+
+    /// Past the limit on measures of nested instances with overrides, the reach of such an instance
+    /// still counts the paints that its overrides change, apart for each set of them: a fill with a
+    /// 20 pt shadow that an override shows, alone and with another that takes away the 8 pt stroke
+    /// around the shadow's side, and the same art with that fill still unpainted.
+    #[test]
+    fn overrides_past_the_limit_count_the_effects_that_they_show() {
+        use vectorcraft_color::{Color, Paint};
+        let black = || Paint::solid(Color::BLACK);
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(black(), Paint::None, 0.0));
+        let mut hidden_fill = shadowed_fill();
+        *hidden_fill.paint_mut() = Paint::None;
+        let mut group = Node::group(NodeId(2), vec![Arc::new(square(1))]);
+        group.appearance.items.push(hidden_fill);
+        let instance = |id, symbol: &str, change: vectorcraft_doc::SymbolOverride| {
+            let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides.push(change);
+            n
+        };
+        let faded = || vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() };
+        let shown = |stroke| vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(black()), stroke, ..Default::default() };
+        let mut stroked = group.clone();
+        stroked.appearance.items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 8.0)));
+        let mut doc = Document::new(200.0, 200.0);
+        let symbol = |name: &str, members: Vec<Node>| vectorcraft_doc::Symbol {
+            dynamic: true,
+            name: name.into(),
+            art: Arc::new(Node::group(NodeId(10), members.into_iter().map(Arc::new).collect())),
+        };
+        doc.symbols.push(symbol("Leaf", vec![square(3)]));
+        doc.symbols.push(symbol("Plain", vec![group, instance(4, "Leaf", faded())]));
+        doc.symbols.push(symbol("Stroked", vec![stroked, instance(4, "Leaf", faded())]));
+        doc.symbols.push(symbol("Fill shown", vec![instance(5, "Plain", shown(None))]));
+        doc.symbols.push(symbol("Fill unpainted", vec![instance(6, "Plain", faded())]));
+        doc.symbols.push(symbol("Fill for stroke", vec![instance(7, "Stroked", shown(Some(Paint::None)))]));
+        let full = doc.symbol_boxes();
+        let mut refused = false;
+        full.measure_unkept_reach("Fill shown", |_| {
+            refused = (0..20_000).any(|_| full.measure_unkept_reach("Plain", |_| 0.0).is_none());
+            0.0
+        });
+        assert!(refused, "the boxes measure no more nested instances with overrides");
+        for culls in [true, false] {
+            for (name, want) in [("Fill shown", 20.0), ("Fill unpainted", 0.0), ("Fill for stroke", 20.0)] {
+                let outer = instance(8, name, faded());
+                let measured = art_type_reach(&doc.symbol_boxes(), &outer, culls, true, false);
+                assert!((measured - want).abs() < 0.01, "{name}, culls {culls}: measured {measured}, not {want}");
+                let past_limit = art_type_reach(&full, &outer, culls, true, false);
+                assert!((past_limit - measured).abs() < 0.01, "{name}, culls {culls}: {past_limit} past the limit, {measured} measured");
+            }
+        }
     }
 
     #[test]
