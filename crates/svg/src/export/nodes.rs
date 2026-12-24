@@ -153,7 +153,7 @@ fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Optio
 }
 
 /// The node's appearance and, for type outside perspective, its drawable type path's appearance.
-fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+pub(super) fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
     let type_path = match &n.kind {
         NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
         _ => None,
@@ -162,7 +162,7 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 }
 
 /// Whether [`Writer::shape`] writes `i`: it is visible, painted and, as a stroke, has a width.
-fn item_paints(i: &AppearanceItem) -> bool {
+pub(super) fn item_paints(i: &AppearanceItem) -> bool {
     match i {
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
@@ -1154,7 +1154,7 @@ impl Writer<'_> {
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
+    pub(super) fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.

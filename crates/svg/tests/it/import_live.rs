@@ -915,6 +915,65 @@ fn a_feather_filter_without_its_solid_step_stays_a_filter() {
     }
 }
 
+/// A Feather blurs sRGB values. A filter whose Feather does so on linear RGB values looks different
+/// and stays a filter; a linear blur before the Feather is one of its own.
+#[test]
+fn a_feather_filter_that_blurs_linear_values_stays_a_filter() {
+    let effects = [json!({"radius": 3.0}), json!({"radius": 4.0})];
+    let effects: Vec<Effect> =
+        ["blur.gaussian", "stylize.feather"].into_iter().zip(effects).map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    let written = export(&faded_square(1.0, BlendMode::Normal, &effects, false), &ExportOptions::default());
+    let linear = |svg: &str, blur: &str| {
+        let changed = svg.replace(blur, &blur.replace("/>", " color-interpolation-filters=\"linearRGB\"/>"));
+        assert_ne!(svg, changed, "{svg}");
+        changed
+    };
+    let first = linear(&written, r#"<feGaussianBlur in="SourceGraphic" stdDeviation="1.5"/>"#);
+    let both = linear(&first, r#"<feGaussianBlur stdDeviation="2"/>"#);
+    for (svg, ids) in [(&first, vec!["blur.gaussian", "stylize.feather"]), (&both, vec!["svg.filter"])] {
+        let read: Vec<Effect> = art(&import(svg).unwrap()).iter().flat_map(|n| n.appearance.effects.clone()).collect();
+        assert_eq!(read.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ids, "{svg}");
+    }
+}
+
+/// A blur on a fill or member that isn't drawn changes nothing of the Feather around it.
+#[test]
+fn a_hidden_blur_leaves_the_feather_around_it_alone() {
+    let blurred = |mut n: Node| {
+        let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 8.0}), visible: true };
+        n.appearance.fill_mut().unwrap().effects.push(blur);
+        n
+    };
+    let square = || {
+        let shape = shapes::rectangle(Rect::new(70.0, 30.0, 130.0, 90.0));
+        Node::path(vectorcraft_doc::NodeId(0), shape, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let drawn = |mut n: Node| {
+        let mut d = Document::new(200.0, 120.0);
+        n.id = d.alloc_id();
+        n.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 20.0}), visible: true });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        resvg_render(&export(&d, &ExportOptions::default()), 200, 120)
+    };
+    let group = |members: Vec<Node>| {
+        let members = members.into_iter().zip(100..).map(|(n, id)| Arc::new(Node { id: vectorcraft_doc::NodeId(id), ..n })).collect();
+        Node::group(vectorcraft_doc::NodeId(0), members)
+    };
+    let mut two_fills = square();
+    let mut hidden = blurred(square()).appearance.items.remove(0);
+    if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut hidden {
+        f.visible = false;
+    }
+    two_fills.appearance.items.push(hidden);
+    let mut hidden = blurred(square());
+    hidden.visible = false;
+    for (what, plain, with) in [("fill", square(), two_fills), ("member", group(vec![square()]), group(vec![square(), hidden]))] {
+        let (plain, with) = (drawn(plain), drawn(with));
+        assert!(plain.ink() > 100);
+        assert_eq!(vectorcraft_testkit::raster::perceptual_diff(&plain, &with, 2.0).bad_pixels, 0, "a hidden blurred {what}");
+    }
+}
+
 /// A Feather fades to nothing at the object's outline and an Inner Glow from the edge is strongest
 /// there, in the file as on the canvas.
 #[test]
@@ -929,6 +988,7 @@ fn exported_feathers_and_inner_glows_fade_as_the_canvas_draws_them() {
         ("a feather on a faint fill", 80.0, 0.3, vec![feather(20.0)], 25),
         ("a feather on a blurred faint fill", 80.0, 0.3, vec![blur(4.0), feather(20.0)], 25),
         ("a feather on a blur as wide", 80.0, 1.0, vec![blur(8.0), feather(8.0)], 25),
+        ("a feather on a blur between two of radius 0", 80.0, 1.0, vec![blur(0.0), blur(8.0), blur(0.0), feather(8.0)], 25),
         ("a feather on a wider blur of narrow art", 20.0, 1.0, vec![blur(40.0), feather(5.0)], 25),
         ("an inner glow", 80.0, 1.0, vec![glow], 25),
         // Narrow art fades out more than on the canvas, but not whole.
