@@ -456,7 +456,7 @@ impl<'a> Reader<'a> {
         let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
-                Some(to_doc) => m.entry(vals, to_doc),
+                Some(to_doc) => m.entry_in(vals, to_doc, &self.names),
                 None => m.unread = true,
             }
         }

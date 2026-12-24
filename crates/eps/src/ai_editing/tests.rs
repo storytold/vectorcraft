@@ -1181,7 +1181,45 @@ fn the_palette_starts_with_registration() {
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     assert!(program(&doc).contains("0 0 Pb\n1 1 1 1 ([Registration]) 0 Xs\n([Registration]) Pc\n"));
     // It's the built-in swatch: reading back adds no swatch.
-    assert_eq!(swatches(&read_back(&doc)), swatches(&doc));
+    let mut back = read_back(&doc);
+    back.swatch_mut("Sky").unwrap().paint = solid(SKY);
+    assert_eq!(swatches(&back), swatches(&doc));
+}
+
+/// A CMYK document's spot color defined in RGB is written with its CMYK equivalent, and opens again
+/// in it: its swatch and the art linked to it at a tint. Without the document's color model it
+/// opens in RGB.
+#[test]
+fn a_cmyk_documents_rgb_spot_color_opens_again_in_its_cmyk_values() {
+    let mut doc = sample();
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let text = program(&doc);
+    let written: Vec<f32> = text.split(" 0.25 0.5 1 (Sky) ").next().unwrap().rsplit([' ', '\n']).take(4).map(|v| v.parse().unwrap()).collect();
+    let [k, y, m, c] = written[..] else { panic!("{written:?}") };
+    let sky = Color::cmyk(c, m, y, k);
+    assert_ne!([c, m, y, k], [0.0; 4]);
+    let linked_to_sky = |doc: &Document| {
+        let mut found = vec![];
+        for layer in &doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                for paint in [n.appearance.fill().map(|f| &f.paint), n.appearance.stroke().map(|s| &s.paint)].into_iter().flatten() {
+                    if let Paint::Solid { color, swatch: Some(name), tint } = paint
+                        && name == "Sky"
+                    {
+                        found.push((*color, *tint));
+                    }
+                }
+            });
+        }
+        found
+    };
+    for (data, ink) in [(text.clone(), sky), (text.replace("%AI9_ColorModel: 2\n", ""), SKY)] {
+        let back = crate::ai_alone(data.as_bytes()).unwrap().0;
+        assert_eq!(back.swatch("Sky").and_then(|s| s.paint.color()), Some(ink));
+        let art = linked_to_sky(&back);
+        assert_eq!(art.iter().map(|(_, tint)| *tint).collect::<Vec<_>>(), linked_to_sky(&doc).iter().map(|(_, tint)| *tint).collect::<Vec<_>>());
+        assert!(!art.is_empty() && art.iter().all(|(color, tint)| *color == ink.tinted(*tint)), "{art:?}");
+    }
 }
 
 #[test]

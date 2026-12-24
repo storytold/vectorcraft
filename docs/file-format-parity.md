@@ -144,6 +144,9 @@ private editing data. VectorCraft:
   fallback font, so the last one ends more than a descent past the bottom), the frame grows by the least that shows as
   many lines as the file sets in it, plus 0.05 pt unless that shows more lines than the file sets. When even the least
   height shows more, as a frame of columns can, the frame doesn't grow for them (#2769). Neither rule fits vertical type.
+  A spot or global process color that the file defines in RGB, with CMYK values beside them, takes its CMYK values in a CMYK
+  document and its RGB values in an RGB one (#13740): its swatch, and the art, type, gradient stops, patterns, images and
+  gradient meshes in it. One without CMYK values keeps its RGB values in both.
   RGB in the PDF page's `ICCBased` spaces keeps the file's numbers in a `.ai` (the `uncalibrated_rgb`
   import option, on for editor documents, off for PDFs), so `.ai` files tagged with a non-sRGB RGB profile
   open with different, unconverted RGB colours than before.
