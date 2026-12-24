@@ -598,7 +598,8 @@ fn text_on_path_options_svg_cannot_express_are_outlined() {
 }
 
 /// An end bracket at the start of type on a closed path takes it once round, as no end bracket
-/// does, so it is written as the same `<textPath>`; one that stops it sooner is outlined.
+/// does, so a line that ends by the path's end is written as the same `<textPath>`; a bracket that
+/// stops it sooner outlines it.
 #[test]
 fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     let svg = |start: f64, end: Option<f64>| {
@@ -615,6 +616,58 @@ fn text_once_round_a_closed_path_keeps_its_text_path_with_an_end_bracket() {
     }
     let stopped = svg(0.25, Some(0.75));
     assert!(!stopped.contains("<textPath"), "{stopped}");
+}
+
+/// Type with an end bracket once round a closed path is a `<textPath>` only when its line ends by
+/// the path's end: an SVG 1.1 reader draws no glyph past it. The `<textPath>` of a line that starts
+/// or ends right at the path's start has its anchor where the whole line is on the path, and every
+/// glyph reads back where it was, on a path of two closed subpaths too.
+#[test]
+fn text_crossing_a_closed_paths_start_with_an_end_bracket_is_outlined() {
+    use vectorcraft_doc::Justify;
+    let one = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0));
+    let mut two = one.clone();
+    two.subpaths.extend(shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0)).subpaths);
+    let long = ["Round"; 14].join(" ");
+    for (path, text, justify, bracket, offset) in [
+        (&one, "Round", Justify::Left, 0.99, None),
+        (&one, "Round", Justify::Center, 0.5, None),
+        (&one, "Round", Justify::Right, 0.01, None),
+        (&two, long.as_str(), Justify::Right, 0.25, None),
+        (&one, "Round", Justify::Left, 0.0, Some(0.0)),
+        (&one, "Round", Justify::Left, 1.0, Some(0.0)),
+        (&one, "Round", Justify::Right, 0.0, Some(100.0)),
+        (&one, "Round", Justify::Right, 1.0, Some(100.0)),
+        (&one, "Round", Justify::Right, 0.25, Some(25.0)),
+        (&one, "Round", Justify::Center, 0.75, Some(25.0)),
+        (&two, "Round", Justify::Right, 0.25, Some(25.0)),
+    ] {
+        let case = format!("{text} {justify:?} at {bracket}, {} subpaths", path.subpaths.len());
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 14.0, ..CharStyle::default() });
+        t.para.justify = justify;
+        t.kind = TextKind::OnPath { path: path.clone(), start: bracket, end: Some(bracket) };
+        let glyphs = |t: &TextObject| {
+            let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            (l.overflow, l.glyphs.iter().map(|g| (g.byte, g.origin)).collect::<Vec<_>>())
+        };
+        let before = glyphs(&t);
+        assert!(!before.0 && !before.1.is_empty(), "{case}: the line fits: {before:?}");
+        let id = Document::new(200.0, 200.0).alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        let Some(offset) = offset else {
+            assert!(!svg.contains("<textPath") && svg.contains("<path"), "{case}: {svg}");
+            continue;
+        };
+        let at = svg.split("startOffset=\"").nth(1).and_then(|r| r.split('%').next()).and_then(|n| n.parse::<f64>().ok());
+        assert!(at.is_some_and(|at| (at - offset).abs() < 2e-3), "{case}: {at:?}, not {offset}: {svg}");
+        let r = import(&svg).unwrap();
+        let NodeKind::Text(t) = &art(&r)[0].kind else { panic!("{case}: not type") };
+        let after = glyphs(t);
+        assert!(!after.0 && after.1.len() == before.1.len(), "{case}: every glyph reads back: {after:?}");
+        for ((b, p), (_, q)) in before.1.iter().zip(&after.1) {
+            assert!((*p - *q).hypot() < 0.05, "{case}, byte {b}: at {p:?}, read back at {q:?}");
+        }
+    }
 }
 
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a

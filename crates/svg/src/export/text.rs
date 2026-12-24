@@ -349,8 +349,12 @@ impl Writer<'_> {
             // path draws type that fits as type with no end bracket. Type that overflows it is cut
             // before the first glyph that ends past the bracket, and starts at the start bracket
             // also when centered or right-aligned; a reader cuts a `<textPath>` by the glyphs'
-            // middles and aligns the whole text.
-            let once_round = !lay.overflow && path.is_closed() && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9);
+            // middles and aligns the whole text. A line that runs on past the path's start stays
+            // outlined too: an SVG 1.1 reader draws no glyph past the path's end.
+            let once_round = !lay.overflow
+                && path.is_closed()
+                && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9)
+                && ends_on_closed_path(path, lay);
             if (end.is_some() && !once_round) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
@@ -756,9 +760,16 @@ impl Writer<'_> {
             }
             _ => from,
         };
-        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. On an
+        // A closed path's span runs past its start point; `startOffset` can't, so it is counted from
+        // the turn the line starts in, and wrapped when the anchor is past that turn. A line that
+        // ends at the path's end keeps its end there, and one that starts there starts at 0. On an
         // open path the tracking can take the anchor past the path's end.
-        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) { at.rem_euclid(1.0) } else { at };
+        let at = if path.is_closed() {
+            let at = at - turns_before(lay, len);
+            if (-SAME_TURN..=1.0 + SAME_TURN).contains(&at) { at.clamp(0.0, 1.0) } else { at.rem_euclid(1.0) }
+        } else {
+            at
+        };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
         let offset = fmt_num(at * 100.0, 3);
@@ -851,6 +862,26 @@ fn handed<'a>(
     #[cfg(not(test))]
     let _ = (t, again);
     lay
+}
+
+/// Two places on a closed path, as shares of its length, are the same within this.
+const SAME_TURN: f64 = 1e-9;
+
+/// How many whole turns of its closed path, `len` long, lie before the start of the line of type
+/// laid out as `lay`: 1 when its alignment starts it at the path's start again or past it, else 0.
+fn turns_before(lay: &vectorcraft_text::TextLayout, len: f64) -> f64 {
+    lay.path_start.map(|s| (s / len + SAME_TURN).floor()).filter(|n| n.is_finite()).unwrap_or(0.0)
+}
+
+/// Does the line of type laid out as `lay` on the closed path `path` end by the path's end, in the
+/// turn it starts in? A line that does not runs on past the path's start.
+fn ends_on_closed_path(path: &PathData, lay: &vectorcraft_text::TextLayout) -> bool {
+    let len = craft_geom::ArcPath::new(path).len();
+    match (lay.path_start, lay.path_fill) {
+        (Some(s), Some((w, _))) => (s + w) / len - turns_before(lay, len) <= 1.0 + SAME_TURN,
+        // A path with no length draws no type.
+        _ => lay.glyphs.is_empty(),
+    }
 }
 
 /// Does type on a path `t`, laid out as `lay`, hang glyphs outside its brackets? It does when
