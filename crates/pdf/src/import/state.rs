@@ -326,7 +326,8 @@ pub(super) fn same_stroke(a: Option<&StrokeProps>, b: Option<&StrokeProps>) -> b
 /// The stroke `p` draws a path with in `paint` at `scale`, its numbers within the ranges a
 /// document takes ([`StrokeLayer::keep_in_range`]): the reader gives a miter limit or a dash phase
 /// too large for its 32-bit numbers as an infinite one. Unless `in_range`
-/// ([`crate::ImportOptions::strokes_in_range`]), the weight and dashes stay as the file sets them.
+/// ([`crate::ImportOptions::strokes_in_range`]), the weight and dashes stay as the file sets them,
+/// but an infinite phase still gives a solid stroke.
 pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f64, in_range: bool) -> StrokeLayer {
     let mut st = StrokeLayer::new(paint, line_width(p, scale));
     st.opacity = opacity;
@@ -348,8 +349,8 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
         align_corners: false,
     };
     // An invalid dash array (a negative value, or all zeros) strokes solid, and so does a phase
-    // too large for the reader's numbers.
-    st.dash = dash.is_dashed().then_some(dash);
+    // too large for the reader's numbers, also when the caller keeps the stroke in range.
+    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash);
     if in_range {
         st.keep_in_range();
     }

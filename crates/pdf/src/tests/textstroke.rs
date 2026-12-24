@@ -229,27 +229,32 @@ fn imported_stroked_type_keeps_the_files_dash_pattern() {
 }
 
 /// A path's dashes and phase are kept within the range a character's stroke takes, as those of
-/// type are; a phase too large to read as a finite number strokes it solid.
+/// type are, unless the caller keeps them in range itself; a phase too large to read as a finite
+/// number strokes it solid for both.
 #[test]
 fn imported_paths_keep_dashes_and_phase_in_range() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let short = Some((vec![4.0, 2.0], 1.0));
     let cases = [
-        ("[4 2] 1 d", Some((vec![4.0, 2.0], 1.0))),
+        ("[4 2] 1 d", short.clone(), short),
         // 1000000 from the end of the dash, which is 3000000 into the cut one.
-        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0))),
-        ("[4 2] 10000000000000000000000000000000000000000 d", None),
+        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0)), Some((vec![6_000_000.0, 2.0], 5_000_000.0))),
+        ("[4 2] 10000000000000000000000000000000000000000 d", None, None),
     ];
-    for (settings, want) in cases {
+    for (settings, kept, raw) in cases {
         let content = format!("0 0 0 RG 2 w {settings} 20 100 m 280 100 l S");
         let bytes = pdf(&[PdfPage::new(300.0, 200.0, content.as_str())], None);
-        let mut dashes = vec![];
-        import(&bytes).unwrap().walk(|n| {
-            dashes.extend(n.appearance.items.iter().filter_map(|i| {
-                let AppearanceItem::Stroke(s) = i else { return None };
-                Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
-            }));
-        });
-        assert_eq!(dashes, [want], "{content}");
+        for (strokes_in_range, want) in [(true, kept), (false, raw)] {
+            let opts = ImportOptions { strokes_in_range, ..Default::default() };
+            let mut dashes = vec![];
+            import_with_report(&bytes, &opts).unwrap().document.walk(|n| {
+                dashes.extend(n.appearance.items.iter().filter_map(|i| {
+                    let AppearanceItem::Stroke(s) = i else { return None };
+                    Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
+                }));
+            });
+            assert_eq!(dashes, [want], "{content}, strokes_in_range: {strokes_in_range}");
+        }
     }
 }
 
