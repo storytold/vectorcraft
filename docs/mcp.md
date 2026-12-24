@@ -14365,8 +14365,9 @@ fills: closing the path or turning the setting off shows them again. These rules
   Anchors. When an effect closes the path, the hidden fill is left out of the art. A path, group or symbol instance that
   draws nothing because of the setting stays as it is, in its place and with its fills and effects, when expanding would
   take a fill away: a blur, for one, makes no empty image of it. An effect that draws without the fill, such as Crop
-  Marks or Rasterize with a white background, still becomes art. Beside art that draws, a hidden fill loses the blurs,
-  shadows and other raster effects of its own. An expanded blend has the colors it draws.
+  Marks or Rasterize with a white background, still becomes art, but Crop Marks do not where another effect closes the
+  path. Beside art that draws, a hidden fill loses the blurs, shadows and other raster effects of its own. An expanded
+  blend has the colors it draws.
 - Rasterize without a background leaves an object that draws nothing because of the setting as it is, and is an error
   when nothing else is selected. The image of a group or of other art that draws holds no hidden fills, and the paths
   that Flatten Transparency makes have none.

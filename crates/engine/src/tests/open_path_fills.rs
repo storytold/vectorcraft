@@ -1300,6 +1300,16 @@ fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path(
     let mut effects = 0;
     doc(&s).walk(|n| effects += n.appearance.effects.len());
     assert_eq!(effects, 0, "the dashes are baked");
+    // Nor those of a symbol instance the fill of a stroked path in its symbol.
+    let mut s = session();
+    let path = filled(&mut s, BENT);
+    stroked(&mut s, path);
+    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [path.0]}))["id"].as_u64().unwrap());
+    own_effect(&mut s, instance, effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4})));
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[instance], json!({}));
+    let found = paths(doc(&s));
+    assert!(found.iter().any(|(p, fill, _)| *fill && p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
     // Close Path does close it: the art has no fill that was not drawn.
     let mut s = session();
     let path = filled(&mut s, BENT);

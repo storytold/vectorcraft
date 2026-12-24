@@ -1461,8 +1461,10 @@ struct DrawnSymbols(HashMap<(String, PlacedArt), String>);
 struct PlacedArt {
     /// Is an effect baked into it?
     baked: bool,
-    /// Can such an effect close an open path?
+    /// Can such an effect close a path of open subpaths ([`can_close_open`])?
     closes: bool,
+    /// Can one close an open piece of a path that also has closed subpaths ([`can_close`])?
+    parts: bool,
     /// Can the overrides of an instance change what it paints?
     overridden: bool,
 }
@@ -1471,13 +1473,14 @@ impl DrawnSymbols {
     /// Point the instances in `n` that a baked effect reshapes at such symbols. `around`: what reshapes
     /// `n`. A Pathfinder operation and a compound shape join the art of their instances as it is drawn.
     fn place(&mut self, d: &mut Document, n: &mut Node, around: PlacedArt) {
-        let around = if open_fills::joins_members(n) { PlacedArt { baked: true, closes: true, ..around } } else { around };
+        let around = if open_fills::joins_members(n) { PlacedArt { baked: true, closes: true, parts: true, ..around } } else { around };
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
         let items = n.appearance.items.iter().filter(|_| instance).flat_map(|i| i.effects());
         let fx: Vec<&Effect> = n.appearance.effects.iter().chain(items).collect();
         let at = PlacedArt {
             baked: around.baked || fx.iter().any(|e| bakes(e)),
-            closes: around.closes || fx.iter().any(|e| can_close(e)),
+            closes: around.closes || fx.iter().any(|e| can_close_open(e)),
+            parts: around.parts || fx.iter().any(|e| can_close(e)),
             overridden: around.overridden || !n.extras().symbol_overrides.is_empty(),
         };
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
@@ -1503,18 +1506,16 @@ impl DrawnSymbols {
             return made.clone();
         }
         let Some(own) = d.symbol(name).cloned() else { return name.to_string() };
-        let mut made = format!("{name}\0{}", at.closes);
+        let closes = at.closes || at.parts && open_fills::has_closed_part(&own.art);
+        let mut made = format!("{name}\0{closes}");
         while d.symbol(&made).is_some() || self.0.values().any(|other| *other == made) {
             made.push('\0');
         }
         self.0.insert(key, made.clone());
-        let baked = if at.closes { None } else { super::live::with_baked_blends(d, &own.art, true, &bakes, &HashSet::new()) };
+        let baked = if closes { None } else { super::live::with_baked_blends(d, &own.art, true, &bakes, &HashSet::new()) };
         let baked = baked.map_or_else(|| own.art.clone(), Arc::new);
-        let mut art = if at.closes {
-            d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone())
-        } else {
-            (*baked).clone()
-        };
+        let mut art =
+            if closes { d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone()) } else { (*baked).clone() };
         // An override can give a path a stroke, which its raster effects then draw with.
         if !at.overridden {
             without_blank_images(d, &mut art, &baked);

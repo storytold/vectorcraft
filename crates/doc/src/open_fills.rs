@@ -510,8 +510,16 @@ pub fn has_closed_part(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => count_parts(n).1 > 0,
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            // The fill paints the region that a clip group clips to.
-            joins_members(n) || n.clips() || children.iter().any(|c| c.visible && has_closed_part(c))
+            if n.clips() {
+                // The fill paints the region that a clip group clips to: one area for a group, and what
+                // its own effects make of a path.
+                let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id) && !keeps_ends(&e.id);
+                return children.first().is_some_and(|c| {
+                    let rows = c.appearance.items.iter().flat_map(|i| i.effects());
+                    c.children().is_some() || has_closed_part(c) || c.appearance.effects.iter().chain(rows).any(reshapes)
+                });
+            }
+            joins_members(n) || children.iter().any(|c| c.visible && has_closed_part(c))
         }
         // The own fills of a group take no shape from these.
         NodeKind::RulerGuide { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => false,
@@ -1240,6 +1248,23 @@ mod tests {
             [vec![OPEN_PARTS, moved[0], moved[1]], vec![CLOSED_PARTS, moved[0], moved[1]], moved.to_vec()],
             "the fills, then the stroke"
         );
+    }
+
+    #[test]
+    fn the_fill_of_a_clip_group_goes_by_its_clipping_path() {
+        let offset = Effect { id: "path.offsetPath".into(), params: serde_json::Value::Null, visible: true };
+        for (closed, effect, nothing) in [(false, None, true), (true, None, false), (false, Some(offset), false)] {
+            let mut clip = path(11, &[closed], Appearance::default());
+            clip.appearance.effects.extend(effect);
+            let mut g = Node::group(NodeId(10), vec![Arc::new(clip), Arc::new(path(12, &[true], filled()))]);
+            if let NodeKind::Group { clip, .. } = &mut g.kind {
+                *clip = true;
+            }
+            let mut ap = filled();
+            close_parts(&mut ap);
+            assert!(ap.items.iter().any(fills_only_closed));
+            assert_eq!(ap.items.iter().filter(|i| fills_only_closed(i)).all(|i| fills_nothing(&g, i)), nothing);
+        }
     }
 
     #[test]
