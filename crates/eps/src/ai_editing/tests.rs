@@ -17827,7 +17827,9 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
         let text = program(&doc);
         assert_eq!((text.matches("%_Gs\n").count(), text.matches("%_GS\n").count()), (1, 1), "{what}: {text}");
-        assert!(text.contains("U\n%_2 ") && text.contains(" 0 0 Go\n%_/ArtDictionary :\n"), "{what}: the tag comes before the series' name: {text}");
+        // Tagged on no axis, or on the right one.
+        let named = [0, 4].iter().any(|axis| text.contains(&format!(" 0 {axis} Go\n%_/ArtDictionary :\n")));
+        assert!(text.contains("U\n%_2 ") && named, "{what}: the tag comes before the series' name: {text}");
         let written = sample::graphs(&doc);
         let read = read_back(&doc);
         let graphs = sample::graphs(&read);

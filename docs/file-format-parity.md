@@ -397,7 +397,7 @@ private editing data. VectorCraft:
   drawn art. A grouped column, stacked column, line, area, pie or scatter graph also keeps its table, type, axes and
   settings when every record has the shape and values the version 7 specification's appendix A gives
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
-  and 146–158), its table holds at least one number, its art draws the plot's left and bottom edges (a pie graph's art
+  and 146–158), its table holds at least one number, its art draws the plot's bottom edge and those its value axis is on (a pie graph's art
   draws its wedges instead, as below), and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
   paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
   default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
@@ -420,10 +420,14 @@ private editing data. VectorCraft:
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
   plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
-  with a separate scale for each axis and those series on the right; one with every series on the right stays plain,
-  and so does one whose series differ in another setting of the style. A paint style given to the series, their marks
-  or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick marks leaves the
-  graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
+  with a separate scale for each axis and those series on the right (a scatter graph's stays plain). One with every
+  series on one axis has its value axis on that side, or on both sides when `useBothAxis` is 1 (printed p. 149),
+  which show the values of the axis with the series. Three rules here are VectorCraft's own: each axis keeps its own
+  tick marks and text, the set values of an axis that isn't shown stay with the graph, and a graph that shows the right
+  axis' values on both sides has separate scales with its series on the right, so that a series added to it is measured
+  on the left. A graph stays plain when its series differ in another setting of the style. A paint style given to the
+  series, their marks or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick
+  marks leaves the graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
   that stroke's miter limit must not cut off a corner that the graph draws pointed. A graph may set 4,096
   customizations, VectorCraft's own limit; one with more comes in as plain art.
   Other graphs (pie graphs

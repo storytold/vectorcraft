@@ -5,17 +5,18 @@
 //! drawn art in one group (objects followed by `%_… Go`), then `%_GS`. The drawn art is always
 //! read as it is. The group also keeps the graph's data and settings ([`GraphSpec`]) when every
 //! record has the shape and values appendix A gives and the model holds each setting, the table
-//! has data, the art draws the plot's left and bottom edges (a pie graph's, the wedges of its pies in
-//! the plot), and each series' group is tagged, is one of the graph's own groups and paints its paths
-//! with one fill and one stroke, which the graph keeps as the series' paint. A line or scatter graph's
-//! series may instead have the line the graph draws by default beside marks without a stroke.
+//! has data, the art draws the plot's bottom edge and those of its value axes ([`axis_edges`]; a pie
+//! graph's, the wedges of its pies in the plot), and each series' group is tagged, is one of the graph's
+//! own groups and paints its paths with one fill and one stroke, which the graph keeps as the series'
+//! paint. A line or scatter graph's series may instead have the line the graph draws by default beside
+//! marks without a stroke.
 //!
 //! The customizations the model holds, each applied by `Gx` and `GX`, are:
 //! - Column and mark designs set for a series or for all of them (`Gl`, `GD`, `Ge`). A design is named
 //!   after a pattern definition of the setup (§3.4), whose art and tile become a graph design of the
 //!   document; a series drawn with one has a group for each copy of it.
 //! - The graph style of a series or of all of them (`Gy`): a type that combines with the graph's, and the
-//!   axis the series is measured against, where both axes have series ([`Records::series_styles`]).
+//!   axis the series is measured against ([`Records::series_styles`]).
 //! - The paint style (`1 Gp`) of a series, its marks or its legend's, which the drawn art has, and that of
 //!   axis lines and tick marks, when the art draws all of them with one stroke ([`axis_stroke`]). The
 //!   paint and type operators that give it go on `%_` lines too.
@@ -25,7 +26,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use kurbo::{PathSeg, Point};
 use vectorcraft_doc::{
     Appearance, ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, MAX_GRAPH_CATEGORIES,
     MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, SeriesPaint, TickLength, ValueAxisSide,
@@ -35,8 +35,8 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_design, draws_lines, flat, framed_by,
-    one_stroke, pie_layout, square,
+    Edges, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_design, draws_lines,
+    edges_drawn, flat, framed_by, one_stroke, pie_layout, square,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -150,7 +150,7 @@ enum Cell {
 struct Records {
     stage: Stage,
     spec: GraphSpec,
-    /// `Gd`'s `useBothAxis`: an axis without series shows the other one's values.
+    /// `Gd`'s `useBothAxis`: with every series on one axis, the other axis shows that one's values too.
     copies_axis: bool,
     axes: [Axis; 3],
     /// `Gw`: the first column and how many widths.
@@ -605,9 +605,14 @@ impl Records {
     /// series' type and axis, and the settings the model has once for the whole graph. `None` when the series differ in
     /// one of these (the drop shadow, the order of the rows and the legend, and among the series drawn as
     /// lines the marks, the connecting lines and their shapes), when a type doesn't combine with the
-    /// graph's, and when all series are measured against the right axis, or none is and the axes show the
-    /// same values: the model has a scale on the right only beside series on the left.
-    fn series_styles(&self, series: usize, spec: &mut GraphSpec) -> Option<()> {
+    /// graph's, and when the series of a scatter or pie graph are on both axes.
+    ///
+    /// With every series on one axis, that axis is the graph's value axis, or with `useBothAxis` both are
+    /// and show its values. The model's one scale of such a graph is the left axis' of its settings, so
+    /// `true` says that the right axis' values go there. A graph that shows the right axis' values on both
+    /// sides keeps them as the right axis' with separate scales, except a scatter or pie graph, whose
+    /// series the model has on the left.
+    fn series_styles(&self, series: usize, spec: &mut GraphSpec) -> Option<bool> {
         // A style set for all series gives the graph's type.
         let base = self.styles.all.or(self.style)?;
         base.kind.combines_with(spec.kind).then_some(())?;
@@ -631,13 +636,21 @@ impl Records {
         spec.series_kinds = styles.iter().map(|s| (s.kind != base.kind).then_some(s.kind)).collect();
         spec.series_kinds.truncate(spec.series_kinds.iter().rposition(Option::is_some).map_or(0, |s| s + 1));
         spec.right_series = styles.iter().enumerate().filter(|(_, s)| s.right).map(|(s, _)| s).collect();
-        let (right, both) = (!spec.right_series.is_empty(), spec.right_series.len() < series);
-        // A scatter graph's series keep to the left axis, and a pie graph has none.
-        (if right { both && !matches!(base.kind, GraphKind::Scatter | GraphKind::Pie) } else { !self.copies_axis }).then_some(())?;
-        if right {
-            (spec.value_axis, spec.separate_scales) = (ValueAxisSide::Both, true);
+        let one_scale = matches!(base.kind, GraphKind::Scatter | GraphKind::Pie);
+        let (right, all_right) = (!spec.right_series.is_empty(), spec.right_series.len() == series);
+        (spec.value_axis, spec.separate_scales) = match (right, all_right, self.copies_axis) {
+            // `useBothAxis` means nothing while each axis has series.
+            (true, false, _) if one_scale => return None,
+            (true, false, _) => (ValueAxisSide::Both, true),
+            (true, true, true) => (ValueAxisSide::Both, !one_scale),
+            (true, true, false) => (ValueAxisSide::Right, false),
+            (false, _, true) => (ValueAxisSide::Both, false),
+            (false, _, false) => (ValueAxisSide::Left, false),
+        };
+        if !spec.separate_scales {
+            spec.right_series.clear();
         }
-        Some(())
+        Some(right && !spec.separate_scales)
     }
 
     /// The graph's data and settings, its strings read as names in `names`; `None` when the table
@@ -645,13 +658,13 @@ impl Records {
     fn finish(&self, names: &mut obj::Names) -> Option<GraphSpec> {
         let [rows, cols, first_row, first_col] = self.size?;
         let mut spec = self.spec.clone();
-        self.series_styles((cols - first_col).div_ceil(columns_per_series(spec.kind)), &mut spec)?;
+        let right_values = self.series_styles((cols - first_col).div_ceil(columns_per_series(spec.kind)), &mut spec)?;
         let text = |names: &mut obj::Names, b: &[u8], max: usize| {
             let t = names.quiet(b);
             (t.chars().count() <= max && !t.chars().any(char::is_control)).then(|| names.bytes(b))
         };
-        // Axes: the bottom one is the category axis, the left one the value axis; the right one is drawn
-        // where series are measured against it, and keeps its settings otherwise.
+        // Axes: the bottom one is the category axis, the others are value axes; one that isn't drawn keeps its
+        // settings too.
         let [bottom, left, right] = &self.axes;
         (bottom.before.is_empty() && bottom.after.is_empty() && !bottom.manual).then_some(())?;
         (!left.between_labels && !right.between_labels).then_some(())?;
@@ -666,8 +679,9 @@ impl Records {
         (spec.tick_length, spec.tick_marks) = (left.tick, left.small.max(1));
         (spec.right_tick_length, spec.right_tick_marks) = (right.tick, right.small.max(1));
         (spec.category_tick_marks <= MAX_TICK_MARKS && spec.tick_marks <= MAX_TICK_MARKS && spec.right_tick_marks <= MAX_TICK_MARKS).then_some(())?;
-        (spec.ticks, spec.axis_min, spec.axis_max) = values(left)?;
-        (spec.right_ticks, spec.right_axis_min, spec.right_axis_max) = values(right)?;
+        let (shown, other) = if right_values { (right, left) } else { (left, right) };
+        (spec.ticks, spec.axis_min, spec.axis_max) = values(shown)?;
+        (spec.right_ticks, spec.right_axis_min, spec.right_axis_max) = values(other)?;
         spec.prefix = text(names, &left.before, MAX_AFFIX)?;
         spec.suffix = text(names, &left.after, MAX_AFFIX)?;
         spec.right_prefix = text(names, &right.before, MAX_AFFIX)?;
@@ -736,41 +750,34 @@ impl Records {
         read.all(|other| other == tags).then_some(tags)
     }
 
-    /// Whether each group tagged on the right axis, by `tags` one series, is a series `right` holds.
-    fn tagged_right(&self, tags: &HashMap<NodeId, u32>, right: &[usize]) -> bool {
-        let on_right = |id: &NodeId| tags.get(id).and_then(|s| usize::try_from(*s).ok()).is_some_and(|s| right.contains(&s));
+    /// Whether each group tagged on the right axis, by `tags` one series, is of a series whose graph style
+    /// is measured against it.
+    fn tagged_right(&self, tags: &HashMap<NodeId, u32>) -> bool {
+        let on_right = |id: &NodeId| {
+            let series = tags.get(id).and_then(|s| usize::try_from(*s).ok());
+            series.and_then(|s| self.styles.get(s).or(self.style.as_ref())).is_some_and(|s| s.right)
+        };
         self.series.iter().filter(|(.., tagged)| *tagged).all(|(id, ..)| on_right(id))
     }
 }
 
-/// Whether `art` draws the plot `plot`'s left edge and its bottom edge (the document's y runs down)
-/// as straight stroked lines: the value axis and the category axis, drawn on the plot's edges.
-fn draws_axes(art: &Node, plot: Rect) -> bool {
-    let near = |a: Point, b: Point| (a - b).hypot() <= EDGE;
-    let on = |s: &PathSeg, a: Point, b: Point| match s {
-        PathSeg::Line(l) => (near(l.p0, a) && near(l.p1, b)) || (near(l.p0, b) && near(l.p1, a)),
-        _ => false,
-    };
-    let (top_left, bottom_left, bottom_right) = (Point::new(plot.x0, plot.y0), Point::new(plot.x0, plot.y1), Point::new(plot.x1, plot.y1));
-    let (mut left, mut bottom) = (false, false);
+/// Whether `art` draws the edges `needed` of the plot `plot` as straight stroked lines: the value axes and
+/// the category axis, drawn on the plot's edges.
+fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
+    let mut drawn = Edges::default();
     let mut stack = vec![art];
     while let Some(n) = stack.pop() {
         // Only shown objects draw the axes, and a path only with a stroke.
-        if !n.visible || n.opacity <= 0.0 || (left && bottom) {
+        if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
             continue;
         }
         let stroked = n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && it.opacity() > 0.0 && !it.paint().is_none());
-        if let NodeKind::Path { path, .. } = &n.kind
-            && stroked
-        {
-            for s in path.to_bezpath().segments() {
-                left |= on(&s, top_left, bottom_left);
-                bottom |= on(&s, bottom_left, bottom_right);
-            }
+        if stroked {
+            drawn = drawn.with(edges_drawn(n, plot));
         }
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
     }
-    left && bottom
+    drawn.cover(needed)
 }
 
 /// Give the groups among `n`'s children that `tags` holds their series index, and mark the groups in
@@ -1027,7 +1034,7 @@ impl<'a> Reader<'a> {
         let copies = self.design_copies;
         let spec = live.as_ref().and_then(|r| {
             let (mut spec, tags) = r.finish(&mut self.names).zip(r.series_tags())?;
-            r.tagged_right(&tags, &spec.right_series).then_some(())?;
+            r.tagged_right(&tags).then_some(())?;
             let designs = self.designs_used(r, &mut spec)?;
             Some((spec, tags, designs))
         });
@@ -1049,11 +1056,13 @@ impl<'a> Reader<'a> {
             } else {
                 let r = spec.rect;
                 let within = r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE;
-                if !within || !draws_axes(art, r) {
+                let edges = axis_edges(&spec, tags.len());
+                if !within || !draws_axes(art, r, edges) {
                     return false;
                 }
                 if axes_painted {
-                    let Some((paint, width)) = axis_stroke(art, r, &|n| tags.contains_key(&n.id), &as_drawn) else { return false };
+                    let series = |n: &Node| tags.contains_key(&n.id);
+                    let Some((paint, width)) = axis_stroke(art, (r, edges), &series, &as_drawn) else { return false };
                     spec.label_styles.axis_rows = Some(axis_rows(paint, width));
                 }
             }

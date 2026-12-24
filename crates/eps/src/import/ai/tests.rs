@@ -15153,6 +15153,24 @@ fn live_graph() -> String {
     format!("%_Gs\n%_100 200 300 100 Gb\n{LIVE_STYLE}{LIVE_DIALOG}{LIVE_AXES}{LIVE_TABLE}u\n{}U\n%_GS\n", live_art())
 }
 
+/// The axis lines of [`live_art`]: the plot's left and bottom edges.
+const LEFT_EDGE: &str = "100 200 m\n100 100 L\n300 100 L\nS\n";
+
+/// Axis lines on the plot's right and bottom edges.
+const RIGHT_EDGE: &str = "300 200 m\n300 100 L\n100 100 L\nS\n";
+
+/// Axis lines on the plot's left, bottom and right edges.
+const BOTH_EDGES: &str = "100 200 m\n100 100 L\n300 100 L\n300 200 L\nS\n";
+
+/// [`LIVE_DIALOG`] with `useBothAxis` 1.
+const BOTH_DIALOG: &str = "%_10 2 0 1 90 80 0 Gd\n";
+
+/// `text`, a graph with the axis lines [`LEFT_EDGE`], with the axis lines `edges`.
+fn with_edges(text: &str, edges: &str) -> String {
+    assert!(text.contains(LEFT_EDGE), "{text}");
+    text.replace(LEFT_EDGE, edges)
+}
+
 /// The graphs in `doc`'s art, and the series groups tagged in them.
 fn live_graphs(doc: &Document) -> (Vec<Node>, usize) {
     let (mut graphs, mut tagged) = (vec![], 0);
@@ -15310,9 +15328,18 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
         ("a scatter graph with a series for each column", live_graph().replace("%_5 0 0 14", "%_9 0 0 14").replace("%_0 13 0", "%_0 14 0")),
         ("type 11", live_graph().replace("%_5 0 0 14", "%_11 0 0 14")),
         ("legends in wedges", live_graph().replace("%_5 0 0 14", "%_5 0 0 15")),
-        ("the right axis", live_graph().replace("6 44 Gy", "6 45 Gy")),
+        ("the right axis, the left one drawn", live_graph().replace("6 44 Gy", "6 45 Gy")),
+        ("the left axis, the right one drawn", with_edges(&live_graph(), RIGHT_EDGE)),
+        ("the right axis without the bottom one", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), "300 200 m\n300 100 L\n100 105 L\nS\n")),
         ("lines as shapes 0 pt wide", live_graph().replace("%_5 0 0 14 0 1 0 0 6", "%_5 0 0 14 0 1 1 0 0")),
-        ("both axes alike", live_graph().replace(LIVE_DIALOG, "%_10 2 0 1 90 80 0 Gd\n")),
+        ("both axes alike, the right one not drawn", live_graph().replace(LIVE_DIALOG, BOTH_DIALOG)),
+        ("both axes alike, the left one not drawn", with_edges(&live_graph().replace(LIVE_DIALOG, BOTH_DIALOG), RIGHT_EDGE)),
+        ("both axes of 2", with_edges(&live_graph().replace(LIVE_DIALOG, "%_10 2 0 2 90 80 0 Gd\n"), BOTH_EDGES)),
+        (
+            // Its own values are kept with the graph, which holds 100 divisions at most.
+            "a left axis of 101 divisions beside the right one",
+            with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy").replace("%_0 14 0 0 0 2 0 ( units)", "%_1 14 0 101 1 2 0 ( units)"), RIGHT_EDGE),
+        ),
         ("a subscription", live_graph().replace(LIVE_DIALOG, &format!("{LIVE_DIALOG}%_0 0 1 1 1 Gj\n"))),
         ("a customization", live_graph().replace("GC\n", "GC\n%_2 Gt\n%_(Bars) GD\n%_GT\n")),
         ("customizations without their version", live_graph().replace("GC\n", "GC\n%_Gt\n%_GT\n")),
@@ -15835,6 +15862,115 @@ fn a_graphs_series_on_both_axes_have_separate_scales() {
     }
 }
 
+/// A graph with every series on one axis (`whichAxis` 44 left, 45 right) has its value axis on that side, or
+/// with `useBothAxis` (`Gd`'s fourth value) 1 on both, which show the values of the axis with the series. The
+/// values of the other axis are kept as those of the scale that isn't shown, and each axis keeps its own tick
+/// marks and text.
+#[test]
+fn a_graph_with_every_series_on_one_axis_keeps_its_value_axes() {
+    use vectorcraft_doc::ValueAxisSide::{Both, Right};
+    // Set values on the left axis, 0 to 100 in 4, and on the right one, 10 to 20 in 2.
+    let axes = LIVE_AXES
+        .replace("%_0 14 0 0 0 2 0 ( units) GA", "%_1 14 0 100 25 2 0 ( units) GA")
+        .replace("%_4 () Ga\n%_0 14 0 0 0 0 0 () GA", "%_4 (+) Ga\n%_1 15 10 20 5 3 0 (%) GA");
+    let (left, right) = ((4, Some(0.0), Some(100.0)), (2, Some(10.0), Some(20.0)));
+    let on_right = LIVE_STYLE.replace("44 Gy", "45 Gy");
+    let tags_right = |text: &str| text.replace("%_2 1 0 0 Go", "%_2 1 0 4 Go").replace("%_2 2 0 0 Go", "%_2 2 0 4 Go");
+    let set = |style: &str, dialog: &str, edges: &str| {
+        with_edges(&live_graph().replace(LIVE_STYLE, style).replace(LIVE_DIALOG, dialog).replace(LIVE_AXES, &axes), edges)
+    };
+    let right_alone = set(&on_right, LIVE_DIALOG, RIGHT_EDGE);
+    let all: &[usize] = &[0, 1];
+    let one: &[usize] = &[];
+    for (what, text, sides, own, other) in [
+        ("on the right", right_alone.clone(), (Right, false, one), right, left),
+        ("tagged on the right", tags_right(&right_alone), (Right, false, one), right, left),
+        (
+            "set on the right by a customization",
+            set(LIVE_STYLE, LIVE_DIALOG, RIGHT_EDGE).replace(LIVE_TABLE, &format!("{LIVE_TABLE}%_2 Gt\n{on_right}%_1 1 Gx\n%_GX\n%_GT\n")),
+            (Right, false, one),
+            right,
+            left,
+        ),
+        ("on the left, both shown", set(LIVE_STYLE, BOTH_DIALOG, BOTH_EDGES), (Both, false, one), left, right),
+        ("on the right, both shown", tags_right(&set(&on_right, BOTH_DIALOG, BOTH_EDGES)), (Both, true, all), left, right),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), sides, "{what}");
+        assert_eq!((g.ticks, g.axis_min, g.axis_max), own, "{what}");
+        assert_eq!((g.right_ticks, g.right_axis_min, g.right_axis_max), other, "{what}");
+        assert_eq!((g.prefix.as_str(), g.suffix.as_str(), g.tick_length, g.tick_marks), ("$", " units", TickLength::Short, 2), "{what}");
+        let right_look = (g.right_prefix.as_str(), g.right_suffix.as_str(), g.right_tick_length, g.right_tick_marks);
+        assert_eq!(right_look, ("+", "%", TickLength::Full, 3), "{what}");
+    }
+    // A series tagged on the axis it isn't measured against.
+    let left_tagged_right = tags_right(&set(LIVE_STYLE, BOTH_DIALOG, BOTH_EDGES));
+    let r = read(stream7(&layer7("Graph", &left_tagged_right)).as_bytes()).unwrap();
+    assert_eq!((r.warnings.as_slice(), live_graphs(&r.doc)), (&[GRAPH_PLAIN.to_string()][..], (vec![], 0)));
+}
+
+/// The value axis of a scatter graph is on the right or on both sides too. The model has a scatter graph's
+/// series on its left scale, so the right axis' values shown on both sides are that scale's. With a series on
+/// each axis the graph stays plain.
+#[test]
+fn a_scatter_graphs_value_axis_goes_on_either_side() {
+    use vectorcraft_doc::ValueAxisSide::{Both, Right};
+    let scatter = |axis: u8, dialog: &str, edges: &str| {
+        let text = as_scatter(&live_graph(), &SCATTER_STYLE.replace("44 Gy", &format!("{axis} Gy")), [1, 3]);
+        let right_values = "%_4 () Ga\n%_1 14 0 8 2 0 0 () GA";
+        with_edges(&text.replace(LIVE_DIALOG, dialog).replace("%_4 () Ga\n%_0 14 0 0 0 0 0 () GA", right_values), edges)
+    };
+    let (none, right) = ((0, None, None), (4, Some(0.0), Some(8.0)));
+    for (what, text, side, own, other) in [
+        ("on the right", scatter(45, LIVE_DIALOG, RIGHT_EDGE), Right, right, none),
+        ("on the left, both shown", scatter(44, BOTH_DIALOG, BOTH_EDGES), Both, none, right),
+        ("on the right, both shown", scatter(45, BOTH_DIALOG, BOTH_EDGES), Both, right, none),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.kind, g.value_axis, g.separate_scales, g.right_series.len()), (GraphKind::Scatter, side, false, 0), "{what}");
+        assert_eq!((g.ticks, g.axis_min, g.axis_max), own, "{what}");
+        assert_eq!((g.right_ticks, g.right_axis_min, g.right_axis_max), other, "{what}");
+    }
+    let one_on_right = format!("GC\n%_2 Gt\n%_2 Gl\n{}%_2 1 Gx\n%_GX\n%_GT\n", SCATTER_STYLE.replace("44 Gy", "45 Gy"));
+    let mixed = scatter(44, LIVE_DIALOG, BOTH_EDGES).replacen("GC\n", &one_on_right, 1);
+    let r = read(stream7(&layer7("Graph", &mixed)).as_bytes()).unwrap();
+    assert_eq!((r.warnings.as_slice(), live_graphs(&r.doc)), (&[GRAPH_PLAIN.to_string()][..], (vec![], 0)));
+}
+
+/// A painted value axis on the right, or on both sides, gives the graph the stroke its lines are drawn with,
+/// and a graph whose two value axes are drawn with two strokes stays plain.
+#[test]
+fn painted_axis_lines_on_the_right_keep_their_stroke() {
+    let customs = "%_1 Gp\n%_4 Gi\n%_17 0 Gx\n%_GX\n";
+    let cyan = "0.5 0 0 0 K\n2 w";
+    let stroke = Some((Some(Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0))), Some(2.0)));
+    let right = with_edges(&stroked_axes(customs, cyan).replacen("44 Gy", "45 Gy", 1), RIGHT_EDGE);
+    let both = with_edges(&stroked_axes(customs, cyan).replace(LIVE_DIALOG, BOTH_DIALOG), BOTH_EDGES);
+    for (what, text) in [("right", right), ("both", both)] {
+        let rows = one_live_graph(&text).label_styles.axis_rows.clone();
+        assert_eq!(rows.map(|r| (r.paint.stroke, r.paint.stroke_width)), stroke, "{what}");
+    }
+    let two = format!("{LEFT_EDGE}0 0 0 1 K\n300 200 m\n300 100 L\nS\n");
+    let text = with_edges(&stroked_axes(customs, cyan).replace(LIVE_DIALOG, BOTH_DIALOG), &two);
+    let r = read(stream7(&layer7("Graph", &text)).as_bytes()).unwrap();
+    assert_eq!((r.warnings.as_slice(), live_graphs(&r.doc)), (&[GRAPH_PLAIN.to_string()][..], (vec![], 0)));
+}
+
+/// A pie graph has no value axis, and keeps the one its records give for another type.
+#[test]
+fn a_pie_graph_keeps_the_side_of_its_value_axis() {
+    use vectorcraft_doc::ValueAxisSide::{Both, Right};
+    let style = PIE_STYLE.replace("44 Gy", "45 Gy");
+    for (text, side) in [
+        (even_pies(&style), Right),
+        (even_pies(PIE_STYLE).replace(LIVE_DIALOG, BOTH_DIALOG), Both),
+        (even_pies(&style).replace(LIVE_DIALOG, BOTH_DIALOG), Both),
+    ] {
+        let g = one_live_graph(&text);
+        assert_eq!((g.kind, g.value_axis, g.separate_scales, g.right_series.len()), (GraphKind::Pie, side, false, 0), "{text}");
+    }
+}
+
 /// A paint style customization (`1 Gp`) of all series, one, its marks or its legend's leaves the graph
 /// live, its paint operators on `%_` lines painting nothing: the drawn art gives the series' paint.
 #[test]
@@ -15906,7 +16042,7 @@ fn customized_series_and_parts_the_model_cant_keep_stay_plain_art() {
             "lines with marks beside lines without",
             customized(&format!("{}{}", style(0, line), style(1, &line.replace("14 0 1", "14 1 1"))), [west_line(), west_line()]),
         ),
-        ("every series on the right axis", plain_columns(&format!("{right}%_1 1 Gx\n%_GX\n"))),
+        ("every series on the right axis, the left one drawn", plain_columns(&format!("{right}%_1 1 Gx\n%_GX\n"))),
         ("a style for a series past the table", plain_columns(&style(2, line))),
         ("a style for one series without its legend", plain_columns(&format!("%_1 Gl\n{line}%_3 1 Gx\n%_GX\n"))),
         ("a style that is never set", plain_columns("%_1 Gl\n%_2 1 Gx\n%_GX\n")),

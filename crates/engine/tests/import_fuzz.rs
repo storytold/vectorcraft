@@ -9688,6 +9688,69 @@ fn the_fuzzed_graph_with_customizations_is_live() {
     assert_eq!((g.right_series.as_slice(), g.label_styles.axis_rows.is_some()), (&[1][..], true));
 }
 
+/// [`live_graph_text`] with every series on the right axis, `useBothAxis` 1, set values on both value axes, and
+/// both of them drawn.
+fn right_axis_graph_text() -> String {
+    live_graph_text("2", "2")
+        .replace("0 6 44 Gy", "0 6 45 Gy")
+        .replace("%_10 2 0 0 90 80 0 Gd", "%_10 2 0 1 90 80 0 Gd")
+        .replace("%_2 () Ga\n%_0 14 0 0 0", "%_2 () Ga\n%_1 14 0 10 5")
+        .replace("%_4 () Ga\n%_0 14 0 0 0", "%_4 () Ga\n%_1 14 0 8 2")
+        .replace("%_2 1 0 0 Go", "%_2 1 0 4 Go")
+        .replace("110 10 L\nS\n", "110 10 L\n110 90 L\nS\n")
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph with its value axis on the right or on both sides, cut or damaged, or with any numbers for
+    /// `whichAxis`, `useBothAxis`, the axes' values and the tag's axis, never panics, opens as one graph at
+    /// most, whose set values are finite with 100 divisions at most, and keeps its two drawn paths.
+    #[test]
+    fn ai_right_axis_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '1', '4', '5', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'a', 'A', 'd', 'y', 'o', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = right_axis_graph_text();
+        let hostile = [
+            graph.replace("0 6 45 Gy", &format!("0 6 {a} Gy")).replace("%_10 2 0 1 ", &format!("%_10 2 0 {b} ")),
+            graph.replace("%_1 14 0 8 2", &format!("%_1 14 {a} {b} {c}")).replace("%_2 1 0 4 Go", &format!("%_2 1 0 {d} Go")),
+            graph.replace("%_10 2 0 1 ", "%_10 2 0 0 ").replace("%_1 14 0 10 5", &format!("%_1 14 {a} {b} {c}")),
+        ];
+        for (whole, text) in std::iter::once((false, mutate_text(&graph, cut, &edits))).chain(hostile.into_iter().map(|t| (true, t))) {
+            let (mut graphs, mut paths) = (vec![], 0);
+            survive("right axis .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| {
+                    graphs.extend(n.extras().graph.as_deref().cloned());
+                    paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+                });
+                Some(doc)
+            })?;
+            prop_assert!(graphs.len() <= 1, "{} live graphs from a file of one", graphs.len());
+            for g in &graphs {
+                prop_assert!(g.ticks <= 100 && g.right_ticks <= 100, "{} and {} divisions: {text}", g.ticks, g.right_ticks);
+                for v in [g.axis_min, g.axis_max, g.right_axis_min, g.right_axis_max].into_iter().flatten() {
+                    prop_assert!(v.is_finite(), "{v}: {text}");
+                }
+            }
+            prop_assert!(!whole || paths == 2, "{paths} paths: {text}");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with the right axis' values on both sides.
+#[test]
+fn the_fuzzed_graph_on_the_right_axis_is_live() {
+    let data = ai_private(&right_axis_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut graphs = vec![];
+    doc.walk(|n| graphs.extend(n.extras().graph.as_deref().cloned()));
+    assert_eq!(graphs.len(), 1, "{notes:?}");
+    let g = &graphs[0];
+    assert_eq!((g.value_axis, g.separate_scales, g.right_series.as_slice()), (vectorcraft_doc::ValueAxisSide::Both, true, &[0][..]));
+    assert_eq!([(g.ticks, g.axis_max), (g.right_ticks, g.right_axis_max)], [(2, Some(10.0)), (4, Some(8.0))]);
+}
+
 /// The pie and scatter graphs the fuzz test above starts from read whole.
 #[test]
 fn the_fuzzed_pie_and_scatter_graphs_are_live() {

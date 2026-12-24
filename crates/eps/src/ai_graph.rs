@@ -2,8 +2,8 @@
 //! writer ([`crate::ai_editing`]) both write around a graph's group (Adobe Illustrator File Format
 //! Specification, version 7.0, §17 and appendix A): `%_Gs`, the functional records on `%_` lines
 //! (`Gb`, `Gy`, `Gd`, three `Ga` … `GA` axes, `Gz`, `Gc` cells and `GC`, then `Gt` … `GT` with a
-//! customization for each graph design, for each series of another type or on the right axis, and for
-//! the paint of the axis lines), the drawn art in one group
+//! customization for each graph design, for each series of another type or on another axis than the
+//! graph's style gives, and for the paint of the axis lines), the drawn art in one group
 //! with each series' group followed by `%_2 column 0 axis Go`, then `%_GS`. The setup holds each
 //! design's art as a pattern definition.
 //!
@@ -13,11 +13,18 @@
 //! keeps, a table it holds, axis lines painted with one solid line, and drawn art it attaches the graph
 //! to (each series' group a direct member of the graph's, of paths painted with one solid fill and one
 //! plain line, or for a line or scatter graph with the line it draws by default beside marks without
-//! one, and the plot's left and bottom edges drawn as stroked lines or, for a pie graph, the wedges of
-//! its pies), and column and marker designs whose art a definition holds: groups that only group,
-//! guides, and paths of one subpath with one solid fill and one plain line at most. A design comes back
-//! as those guides and paths, in one group, without the names of its objects. Any other graph is
-//! written as its art, with a warning.
+//! one, and the plot's bottom edge and those of its value axes ([`axis_edges`]) drawn as stroked lines
+//! or, for a pie graph, the wedges of its pies), and column and marker designs whose art a definition
+//! holds: groups that only group, guides, and paths of one subpath with one solid fill and one plain line
+//! at most. A design comes back as those guides and paths, in one group, without the names of its objects.
+//! Any other graph is written as its art, with a warning.
+//!
+//! A graph's value axes are given by the axis its series are measured against (`Gy`'s `whichAxis`) and by
+//! `useBothAxis` (`Gd`), which has the axis without series show the other one's values (the
+//! specification's appendix A). What the specification leaves open is VectorCraft's own rule: `useBothAxis`
+//! gives a graph with every series on one axis its value axis on both sides, it shares the values alone and
+//! not the tick marks or the text beside the numbers, and the set values of an axis that isn't shown are
+//! kept with the graph.
 
 mod designs;
 
@@ -136,8 +143,12 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
     let ty = kind_code(g.kind)?;
     settings_kept(g).then_some(())?;
-    let (left_manual, left_min, left_max, left_step) = axis(g.ticks, g.axis_min, g.axis_max)?;
-    let (right_manual, right_min, right_max, right_step) = axis(g.right_ticks, g.right_axis_min, g.right_axis_max)?;
+    let mut values = [axis(g.ticks, g.axis_min, g.axis_max)?, axis(g.right_ticks, g.right_axis_min, g.right_axis_max)?];
+    if g.value_axis == ValueAxisSide::Right {
+        // The graph's one scale is on the right.
+        values.swap(0, 1);
+    }
+    let [(left_manual, left_min, left_max, left_step), (right_manual, right_min, right_max, right_step)] = values;
     // The table as the graph draws it: `cells` leaves out rows and series past the model's limits.
     let rows = g.rows.len();
     let width = g.rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -162,7 +173,9 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     let plot = to_art.transform_rect_bbox(r);
     (plot.is_finite() && plot.width() > 0.0 && plot.height() > 0.0).then_some(())?;
     let series = width.div_ceil(columns_per_series(g.kind));
-    let right = right_axis(g, series)?;
+    let (right, copies_axis) = right_axis(g, series)?;
+    let all_right = right.iter().all(|r| *r);
+    let edges = axis_edges(g, series);
     let step = columns_per_series(g.kind);
     (0..series).all(|s| kind_code(g.series_kind(s)).is_some()).then_some(())?;
     let (tags, paint_left_out) = series_groups(children, g, &right, first_col)?;
@@ -170,7 +183,8 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
         let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
         (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
     } else {
-        draws_axes(n, r).then_some(())?;
+        // Lines on each side of the plot are on its edges after half a turn too, which the records don't give.
+        (g.angle.abs() < 90.0 && draws_axes(n, r, edges)).then_some(())?;
         let placed = n.geometric_bounds()?;
         (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
     }
@@ -184,7 +198,8 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
             // Stroked type may be written as its outlines, which the reader reads as paths.
             let outlined = stroked_type_outlined(n);
             let art = outlined.as_ref().unwrap_or(n);
-            let drawn = |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, r, &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
+            let drawn =
+                |counts: &dyn Fn(&Node) -> bool| axis_stroke(art, (r, edges), &|c| c.extras().series_index.is_some(), counts).as_ref() == Some(&kept);
             (g.kind != GraphKind::Pie && drawn(&|c| c.visible) && (!editing || drawn(&as_drawn))).then_some(())?;
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
@@ -216,9 +231,16 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
             if right { 45 } else { 44 }
         )
     };
-    head.push_str(&style(ty, false));
-    let _ =
-        writeln!(head, "%_10 2 {} 0 {} {} {} Gd", flag(g.first_column_in_front), real(g.column_width), real(g.cluster_width), flag(g.edge_to_edge));
+    head.push_str(&style(ty, all_right));
+    let _ = writeln!(
+        head,
+        "%_10 2 {} {} {} {} {} Gd",
+        flag(g.first_column_in_front),
+        flag(copies_axis),
+        real(g.column_width),
+        real(g.cluster_width),
+        flag(g.edge_to_edge)
+    );
     // Tick marks per division: 0 and 1 both mean one, at the labels, and the reader reads 0 as 1.
     let (category_marks, left_marks, right_marks) = (g.category_tick_marks.max(1), g.tick_marks.max(1), g.right_tick_marks.max(1));
     // A scatter graph's bottom axis is a value axis, which it always draws with short tick marks.
@@ -275,7 +297,7 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     let mut styled = String::new();
     for (s, right) in right.iter().enumerate() {
         let kind = g.series_kind(s);
-        if kind != g.kind || *right {
+        if kind != g.kind || *right != all_right {
             let _ = writeln!(styled, "%_{} Gl\n{}%_2 1 Gx\n%_GX", s * step, style(kind_code(kind)?, *right));
         }
     }
@@ -285,18 +307,55 @@ pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs, editing: 
     Some(Records { head, tags, designs, paint_left_out, axis_line, copies_before })
 }
 
-/// Whether each of the `series` series of graph `g` is measured against the right axis: none with the
-/// value axis on the left, and with it on both sides and separate scales, those the graph has there.
-/// `None` for another value axis, and unless each of the two axes has a series: the records give an
-/// axis for each series, which the reader reads back so only then.
-fn right_axis(g: &GraphSpec, series: usize) -> Option<Vec<bool>> {
-    if g.value_axis == ValueAxisSide::Left && !g.separate_scales && g.right_series.is_empty() {
-        return Some(vec![false; series]);
+/// Whether each of the `series` series of graph `g` is measured against the right axis, and `useBothAxis`:
+/// whether the axis without series shows the other one's values. With one scale, every series is on the
+/// value axis, the left one when it is on both sides. With separate scales, those the graph has on the
+/// right are, and the left axis shows their values when they are all of them.
+///
+/// `None` for a setting the drawn graph doesn't show, which the reader would lose: series on the right
+/// without separate scales, or in a scatter or pie graph, and separate scales without the value axis on both
+/// sides or without a series on the right.
+fn right_axis(g: &GraphSpec, series: usize) -> Option<(Vec<bool>, bool)> {
+    let both = g.value_axis == ValueAxisSide::Both;
+    if !g.separate_scales {
+        return g.right_series.is_empty().then(|| (vec![g.value_axis == ValueAxisSide::Right; series], both));
     }
     let sides: Vec<bool> = (0..series).map(|s| g.right_series.contains(&s)).collect();
-    let both = g.value_axis == ValueAxisSide::Both && g.separate_scales && !matches!(g.kind, GraphKind::Scatter | GraphKind::Pie);
     let distinct = g.right_series.is_sorted_by(|a, b| a < b) && g.right_series.last().is_some_and(|s| *s < series);
-    (both && distinct && sides.contains(&false)).then_some(sides)
+    let all = sides.iter().all(|r| *r);
+    (both && distinct && !matches!(g.kind, GraphKind::Scatter | GraphKind::Pie)).then_some((sides, all))
+}
+
+/// Edges of a graph's plot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Edges {
+    left: bool,
+    right: bool,
+    bottom: bool,
+}
+
+impl Edges {
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self { left: self.left | other.left, right: self.right | other.right, bottom: self.bottom | other.bottom }
+    }
+
+    /// Whether these are all the edges `needed`.
+    pub(crate) fn cover(self, needed: Self) -> bool {
+        self.with(needed) == self
+    }
+}
+
+/// The plot edges the art of graph `g` of `series` series has axis lines on for the reader to keep the graph:
+/// the bottom one, and the left and the right one where the value axis is. A graph with series on each of two
+/// axes needs the left one only.
+pub(crate) fn axis_edges(g: &GraphSpec, series: usize) -> Edges {
+    let mixed = g.separate_scales && g.right_series.len() < series;
+    let right = match g.value_axis {
+        ValueAxisSide::Left => false,
+        ValueAxisSide::Right => true,
+        ValueAxisSide::Both => !mixed,
+    };
+    Edges { left: g.value_axis != ValueAxisSide::Right, right, bottom: true }
 }
 
 /// The rows a graph keeps for axis lines stroked with `paint`, `width` points wide, and not filled.
@@ -316,13 +375,18 @@ fn kept_axis_line(rows: &LabelRows) -> Option<(Paint, f64)> {
 }
 
 /// The one stroke of the axis lines and tick marks `art` draws outside its series' groups (the members
-/// `series` picks): of its unfilled paths of level and upright lines, the plot `plot`'s left and bottom
-/// edges among them. Objects `counts` turns down, as see-through drop shadows may be, are passed
+/// `series` picks): of its unfilled paths of level and upright lines, the edges of `plot` given with it
+/// among them. Objects `counts` turns down, as see-through drop shadows may be, are passed
 /// over. `None` when the strokes differ, one is not solid, plain, undashed and knocking out, or an edge
 /// is missing: a graph keeps one stroke for all of its axis lines.
-pub(crate) fn axis_stroke(art: &Node, plot: Rect, series: &dyn Fn(&Node) -> bool, counts: &dyn Fn(&Node) -> bool) -> Option<(Paint, f64)> {
+pub(crate) fn axis_stroke(
+    art: &Node,
+    (plot, needed): (Rect, Edges),
+    series: &dyn Fn(&Node) -> bool,
+    counts: &dyn Fn(&Node) -> bool,
+) -> Option<(Paint, f64)> {
     let mut stack: Vec<&Node> = art.children().into_iter().flatten().map(|c| &**c).filter(|c| !series(c)).collect();
-    let (mut left, mut bottom) = (false, false);
+    let mut edges = Edges::default();
     let mut stroke = None;
     while let Some(n) = stack.pop() {
         if !counts(n) {
@@ -340,10 +404,9 @@ pub(crate) fn axis_stroke(art: &Node, plot: Rect, series: &dyn Fn(&Node) -> bool
         (drawn_line_style(n) && !line.overprint).then_some(())?;
         let this = (line.paint.clone(), line.width);
         (*stroke.get_or_insert_with(|| this.clone()) == this).then_some(())?;
-        let (l, b) = edges_drawn(n, plot);
-        (left, bottom) = (left | l, bottom | b);
+        edges = edges.with(edges_drawn(n, plot));
     }
-    stroke.filter(|_| left && bottom)
+    stroke.filter(|_| edges.cover(needed))
 }
 
 /// `n` with the outlines of the type in it that has a stroke, of the object or of characters, in place of
@@ -888,40 +951,40 @@ fn wedge(p: &Node, series: usize) -> Result<Option<Wedge>, ()> {
     if on_circle { Ok(Some(Wedge { center, radius, series, ends, through })) } else { Err(()) }
 }
 
-/// Whether `art` draws plot `plot`'s left edge and its bottom edge (the document's y runs down) as
-/// straight lines, each a shown path of one subpath with a plain line ([`plain_paint`]) in a shown
-/// group, as the reader finds the axes.
-fn draws_axes(art: &Node, plot: Rect) -> bool {
-    let (mut left, mut bottom) = (false, false);
+/// Whether `art` draws the edges `needed` of plot `plot` as straight lines, each a shown path of one
+/// subpath with a plain line ([`plain_paint`]) in a shown group, as the reader finds the axes.
+fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
+    let mut drawn = Edges::default();
     let mut stack = vec![art];
     while let Some(n) = stack.pop() {
-        if !n.visible || n.opacity <= 0.0 || (left && bottom) {
+        if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
             continue;
         }
         match &n.kind {
             NodeKind::Group { children, clip: false } => stack.extend(children.iter().map(|c| &**c)),
             NodeKind::Path { .. } if plain_paint(n).is_some_and(|(_, line)| line.is_some()) => {
-                let (l, b) = edges_drawn(n, plot);
-                (left, bottom) = (left | l, bottom | b);
+                drawn = drawn.with(edges_drawn(n, plot));
             }
             _ => {}
         }
     }
-    left && bottom
+    drawn.cover(needed)
 }
 
-/// Whether path `p` has a straight line along plot `plot`'s left edge, and one along its bottom edge.
-fn edges_drawn(p: &Node, plot: Rect) -> (bool, bool) {
-    let NodeKind::Path { path, .. } = &p.kind else { return (false, false) };
+/// The left, right and bottom edges of plot `plot` (the document's y runs down) that path `p` has a
+/// straight line along.
+pub(crate) fn edges_drawn(p: &Node, plot: Rect) -> Edges {
+    let NodeKind::Path { path, .. } = &p.kind else { return Edges::default() };
     let near = |a: Point, b: Point| (a - b).hypot() <= EDGE;
     let on = |s: &PathSeg, a: Point, b: Point| match s {
         PathSeg::Line(l) => (near(l.p0, a) && near(l.p1, b)) || (near(l.p0, b) && near(l.p1, a)),
         _ => false,
     };
-    let (top_left, bottom_left, bottom_right) = (Point::new(plot.x0, plot.y0), Point::new(plot.x0, plot.y1), Point::new(plot.x1, plot.y1));
-    path.to_bezpath()
-        .segments()
-        .fold((false, false), |(left, bottom), s| (left | on(&s, top_left, bottom_left), bottom | on(&s, bottom_left, bottom_right)))
+    let (top_left, top_right) = (Point::new(plot.x0, plot.y0), Point::new(plot.x1, plot.y0));
+    let (bottom_left, bottom_right) = (Point::new(plot.x0, plot.y1), Point::new(plot.x1, plot.y1));
+    path.to_bezpath().segments().fold(Edges::default(), |edges, s| {
+        edges.with(Edges { left: on(&s, top_left, bottom_left), right: on(&s, top_right, bottom_right), bottom: on(&s, bottom_left, bottom_right) })
+    })
 }
 
 /// Graphs built as the graph tools draw them, for the writers' tests.
@@ -983,9 +1046,9 @@ pub(crate) mod sample {
 
     /// Graph `g` drawn as a group: a group of each series' marks (one of the line or scatter type as an
     /// unfilled line, or with filled lines as an outlined band and its markers, a pie graph's as
-    /// [`wedges`], the others' as filled columns), its axes on the plot's left and bottom edges but for
-    /// a pie graph, black or with the stroke the graph keeps for them, and a legend of a swatch for each
-    /// series; its series groups named after the series.
+    /// [`wedges`], the others' as filled columns), its axes but for a pie graph, a line on each edge of the
+    /// plot the value axis is on and one on its bottom edge, black or with the stroke the graph keeps for
+    /// them, and a legend of a swatch for each series; its series groups named after the series.
     pub(crate) fn graph(doc: &mut Document, g: GraphSpec) -> Node {
         let r = g.rect;
         let cells = g.cells();
@@ -996,8 +1059,13 @@ pub(crate) mod sample {
             let kept = g.label_styles.axis_rows.as_ref().map(|r| &r.paint);
             let line = kept.and_then(|p| p.stroke.clone()).unwrap_or(Paint::solid(Color::BLACK));
             let line = Appearance::basic(Paint::None, line, kept.and_then(|p| p.stroke_width).unwrap_or(1.0));
-            let corners = [Point::new(r.x0, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)];
-            let axes = corners.windows(2).map(|e| Arc::new(Node::path(doc.alloc_id(), shapes::line(e[0], e[1]), line.clone()))).collect();
+            let upright = |x: f64| (Point::new(x, r.y0), Point::new(x, r.y1));
+            let edges = [
+                (g.value_axis != ValueAxisSide::Right).then(|| upright(r.x0)),
+                (g.value_axis != ValueAxisSide::Left).then(|| upright(r.x1)),
+                Some((Point::new(r.x0, r.y1), Point::new(r.x1, r.y1))),
+            ];
+            let axes = edges.into_iter().flatten().map(|(a, b)| Arc::new(Node::path(doc.alloc_id(), shapes::line(a, b), line.clone()))).collect();
             members.push(Arc::new(Node::group(doc.alloc_id(), axes)));
         }
         for s in 0..width {
@@ -1452,6 +1520,13 @@ pub(crate) mod sample {
             document(g)
         };
         let right = |g: &mut GraphSpec| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![1]);
+        // Set values, tick marks and text, others on each axis.
+        let set = |g: &mut GraphSpec| {
+            (g.ticks, g.axis_min, g.axis_max, g.tick_length, g.tick_marks) = (4, Some(0.0), Some(20.0), TickLength::Full, 3);
+            (g.right_ticks, g.right_axis_min, g.right_axis_max, g.right_tick_length, g.right_tick_marks) =
+                (5, Some(1.0), Some(6.0), TickLength::None, 2);
+            (g.prefix, g.suffix, g.right_prefix, g.right_suffix) = ("$".into(), " k".into(), "+".into(), "%".into());
+        };
         vec![
             ("a line in a column graph", of(GraphKind::Column, &|g| g.series_kinds = vec![None, Some(GraphKind::Line)])),
             (
@@ -1473,6 +1548,35 @@ pub(crate) mod sample {
                     (g.right_ticks, g.right_axis_min, g.right_axis_max) = (4, Some(0.0), Some(8.0));
                 }),
             ),
+            ("a value axis on the right", of(GraphKind::Column, &|g| g.value_axis = ValueAxisSide::Right)),
+            (
+                "a value axis on the right with values of its own, a line and painted axis lines",
+                of(GraphKind::Column, &|g| {
+                    set(g);
+                    (g.value_axis, g.series_kinds) = (ValueAxisSide::Right, vec![None, Some(GraphKind::Line)]);
+                    g.label_styles.axis_rows = Some(painted_axes());
+                }),
+            ),
+            ("a scatter graph's value axis on the right", of(GraphKind::Scatter, &|g| g.value_axis = ValueAxisSide::Right)),
+            ("a pie graph's value axis on the right", of(GraphKind::Pie, &|g| g.value_axis = ValueAxisSide::Right)),
+            ("a value axis on both sides", of(GraphKind::Area, &|g| g.value_axis = ValueAxisSide::Both)),
+            (
+                "a value axis on both sides with values of its own and painted axis lines",
+                of(GraphKind::Column, &|g| {
+                    set(g);
+                    g.value_axis = ValueAxisSide::Both;
+                    g.label_styles.axis_rows = Some(painted_axes());
+                }),
+            ),
+            ("a scatter graph's value axis on both sides", of(GraphKind::Scatter, &|g| g.value_axis = ValueAxisSide::Both)),
+            (
+                "every series on the right axis",
+                of(GraphKind::Column, &|g| {
+                    set(g);
+                    (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![0, 1]);
+                    g.series_kinds = vec![Some(GraphKind::Line)];
+                }),
+            ),
             ("painted axis lines", of(GraphKind::Column, &|g| g.label_styles.axis_rows = Some(painted_axes()))),
             ("painted axis lines of a scatter graph", of(GraphKind::Scatter, &|g| g.label_styles.axis_rows = Some(painted_axes()))),
         ]
@@ -1489,6 +1593,12 @@ pub(crate) mod sample {
             let mut rows = painted_axes();
             f(&mut rows);
             of(&|g| g.label_styles.axis_rows = Some(rows.clone()))
+        };
+        // Drawn with its value axis on the left alone.
+        let undrawn = |side: ValueAxisSide| {
+            let mut doc = document(spec(GraphKind::Column));
+            edit_graphs(&mut doc, &|g| g.value_axis = side);
+            doc
         };
         // The graph keeps a paint its axis lines aren't drawn with.
         let mut black = document(spec(GraphKind::Column));
@@ -1509,13 +1619,26 @@ pub(crate) mod sample {
         vec![
             ("a shadow's level line beside painted axis lines", shaded),
             ("a series of a type that doesn't combine", of(&|g| g.series_kinds = vec![None, Some(GraphKind::Pie)])),
-            ("every series on the right axis", of(&|g| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![0, 1]))),
+            // The scatter graph draws its one series against the one scale.
+            (
+                "a scatter graph's series on the right of two scales",
+                of(&|g| {
+                    (g.kind, g.value_axis, g.separate_scales, g.right_series) = (GraphKind::Scatter, ValueAxisSide::Both, true, vec![0]);
+                }),
+            ),
+            ("a graph turned by half with its value axis on both sides", of(&|g| (g.value_axis, g.angle) = (ValueAxisSide::Both, 180.0))),
+            ("a value axis on the right that isn't drawn", undrawn(ValueAxisSide::Right)),
+            ("a value axis on both sides, the right one not drawn", undrawn(ValueAxisSide::Both)),
             (
                 "a series the table doesn't have on the right axis",
                 of(&|g| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Both, true, vec![1, 2])),
             ),
             ("separate scales without a series on the right", of(&|g| (g.value_axis, g.separate_scales) = (ValueAxisSide::Both, true))),
-            ("a value axis on the right", of(&|g| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Right, true, vec![1]))),
+            (
+                "separate scales with the value axis on the right",
+                of(&|g| (g.value_axis, g.separate_scales, g.right_series) = (ValueAxisSide::Right, true, vec![1])),
+            ),
+            ("a series on the right of one scale", of(&|g| (g.value_axis, g.right_series) = (ValueAxisSide::Both, vec![1]))),
             ("half opaque axis lines", axes(&|r| r.paint.stroke_opacity = Some(0.5))),
             ("filled axis lines", axes(&|r| r.paint.fill = Some(Paint::solid(Color::BLACK)))),
             ("axis lines painted otherwise than the graph keeps", black),
@@ -1558,7 +1681,6 @@ pub(crate) mod sample {
             ("a marker design the document doesn't have", with(&|g| g.series_markers = vec![Some("Star".into())])),
             ("a column design the document doesn't have", with(&|g| g.series_columns = vec![Some(Default::default())])),
             ("label formatting", with(&|g| g.label_styles.values = Some(Default::default()))),
-            ("a value axis on both sides", with(&|g| g.value_axis = ValueAxisSide::Both)),
             ("a series on a right axis that isn't drawn", with(&|g| g.right_series = vec![1])),
             ("pie settings", with(&|g| g.pie_sort = PieSort::All)),
             ("a pie position on a column graph", with(&|g| g.pie_position = PiePosition::Ratio)),
@@ -1692,7 +1814,7 @@ mod tests {
         }
     }
 
-    /// A series of another type and one on the right axis get a graph style of their own (`Gy`, `2 1 Gx`),
+    /// A series of another type and one beside it on the right axis get a graph style of their own (`Gy`, `2 1 Gx`),
     /// and painted axis lines a paint style (`1 Gp`) for each axis' line and tick marks, all in one list of
     /// customizations. A graph with none of them has no list.
     #[test]
@@ -1719,6 +1841,44 @@ mod tests {
         let mut r = records(&sample::graph(&mut doc, sample::spec(GraphKind::Column)), Affine::IDENTITY).expect("records");
         r.paint_axes(|_| "0 G\n".into());
         assert!(r.head.ends_with("%_GC\n"), "{}", r.head);
+    }
+
+    /// The graph style (`Gy`: `whichAxis` 44 left, 45 right), `useBothAxis` (`Gd`'s fourth value) and the left
+    /// and right axes' values (`GA`) of a graph with its value axis on each side, and the axis its series
+    /// are tagged on, as the version 7 specification's appendix A gives them.
+    #[test]
+    fn a_graphs_value_axes_are_in_its_style_and_dialog_records() {
+        use ValueAxisSide::{Both, Left, Right};
+        let (own, other) = (["1", "0", "20", "5"], ["1", "1", "6", "1"]);
+        for (side, all_right, which, both, left, right, tags) in [
+            (Left, false, "44", "0", own, other, ["%_2 1 0 0 Go", "%_2 2 0 0 Go"]),
+            (Right, false, "45", "0", other, own, ["%_2 1 0 4 Go", "%_2 2 0 4 Go"]),
+            (Both, false, "44", "1", own, other, ["%_2 1 0 0 Go", "%_2 2 0 0 Go"]),
+            (Both, true, "45", "1", own, other, ["%_2 1 0 4 Go", "%_2 2 0 4 Go"]),
+        ] {
+            let what = format!("{side:?} {all_right}");
+            let mut g = sample::spec(GraphKind::Column);
+            (g.value_axis, g.separate_scales) = (side, all_right);
+            g.right_series = if all_right { vec![0, 1] } else { vec![] };
+            (g.ticks, g.axis_min, g.axis_max) = (4, Some(0.0), Some(20.0));
+            (g.right_ticks, g.right_axis_min, g.right_axis_max) = (5, Some(1.0), Some(6.0));
+            let mut doc = vectorcraft_doc::Document::new(400.0, 300.0);
+            let r = records(&sample::graph(&mut doc, g), Affine::IDENTITY).unwrap_or_else(|| panic!("{what}: records"));
+            let lines = |op: &str| -> Vec<Vec<&str>> {
+                r.head.lines().filter_map(|l| l.strip_prefix("%_")?.strip_suffix(op)).map(|l| l.split_whitespace().collect()).collect()
+            };
+            let (styles, dialogs, axes) = (lines(" Gy"), lines(" Gd"), lines(" GA"));
+            assert_eq!((styles.len(), dialogs.len(), axes.len()), (1, 1, 3), "{what}: {}", r.head);
+            assert_eq!((styles[0].len(), styles[0][9]), (10, which), "{what}: whichAxis");
+            assert_eq!((dialogs[0].len(), dialogs[0][3]), (7, both), "{what}: useBothAxis");
+            // `useManualValues`, then after `tickMarkType` the lowest, highest and `betweenValue`.
+            let values = |a: &[&'static str; 4], axis: &[&str]| assert_eq!([axis[0], axis[2], axis[3], axis[4]], *a, "{what}: {}", r.head);
+            values(&left, &axes[1]);
+            values(&right, &axes[2]);
+            assert!(r.head.ends_with("%_GC\n"), "{what}: no style of a series' own: {}", r.head);
+            let tagged: std::collections::BTreeSet<&str> = r.tags.values().map(String::as_str).collect();
+            assert_eq!(tagged.into_iter().collect::<Vec<_>>(), tags, "{what}");
+        }
     }
 
     /// Numbers are written so they read back the same, small and large ones included.

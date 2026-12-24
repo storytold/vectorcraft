@@ -12181,22 +12181,38 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
     }
 }
 
-/// Graphs the graph tools draw with a series of another type, a series on the right axis and painted axis lines, saved as
-/// `.ai` in either form, open again as the same graphs without a warning about graphs. New data then draws as many marks
-/// for each series, and axis lines with the same stroke, as in the document that was saved.
+/// Graphs the graph tools draw with a series of another type, one series or all on the right axis, the value axis on the
+/// right or on both sides, and painted axis lines, saved as `.ai` in either form, open again as the same graphs without a
+/// warning about graphs. New data then draws as many marks for each series, and as many axis lines with the same stroke,
+/// as in the document that was saved.
 #[test]
 fn drawn_graphs_with_customized_series_and_axes_saved_as_ai_open_with_them() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-customized");
     let line = json!({"seriesIndexes": [1], "type": "line"});
     let right = json!({"seriesIndexes": [1], "valueAxis": "right"});
     let both = json!({"valueAxis": "both", "separateScales": true});
+    // The two axes have different numbers of divisions, so the count of tick marks tells which scale is shown.
+    let values = json!({
+        "ticks": 4, "axisMin": 0, "axisMax": 800, "tickMarks": 2, "suffix": " l",
+        "rightTicks": 7, "rightAxisMin": 0, "rightAxisMax": 1400, "rightPrefix": "r ",
+    });
     let cases = [
         ("a line", "column", vec![line.clone()], false),
         ("a filled line", "stackedColumn", vec![line.clone(), json!({"filledLines": true, "lineWidth": 8.0})], false),
         ("a column in an area graph", "area", vec![json!({"seriesIndexes": [0], "type": "column"})], false),
         ("the right axis", "column", vec![right.clone(), both.clone()], false),
-        ("a line on the right axis with painted axis lines", "column", vec![line, right, both], true),
+        ("a line on the right axis with painted axis lines", "column", vec![line, right, both.clone()], true),
         ("painted axis lines", "line", vec![], true),
+        ("the value axis on the right", "column", vec![json!({"valueAxis": "right"})], false),
+        ("the value axis on the right with its values and painted axis lines", "column", vec![json!({"valueAxis": "right"}), values.clone()], true),
+        ("the value axis on both sides", "area", vec![json!({"valueAxis": "both"})], false),
+        (
+            "the value axis on both sides with its values and painted axis lines",
+            "stackedColumn",
+            vec![json!({"valueAxis": "both"}), values.clone()],
+            true,
+        ),
+        ("every series on the right axis", "column", vec![json!({"seriesIndexes": [0, 1], "valueAxis": "right"}), both, values], false),
     ];
     for (i, (what, ty, options, painted)) in cases.into_iter().enumerate() {
         let mut s = Session::new();
@@ -12216,14 +12232,17 @@ fn drawn_graphs_with_customized_series_and_axes_saved_as_ai_open_with_them() {
         }
         let written = spec(&s, id);
         assert_eq!(written.label_styles.axis_rows.is_some(), painted, "{what}");
-        assert!(ty == "line" || written.series_kinds.len() + written.right_series.len() > 0, "{what}: a customized series");
+        let customized = written.series_kinds.len() + written.right_series.len() > 0;
+        assert!(ty == "line" || customized || written.value_axis != vectorcraft_doc::ValueAxisSide::Left, "{what}: a customized series or axis");
         let axes = |g: &GraphSpec| {
             let rows = g.label_styles.axis_rows.clone().map(|r| r.paint);
             rows.map(|p| (p.stroke.and_then(|p| p.color()).map(|c| c.to_hex()), p.stroke_width))
         };
         let series = |g: &GraphSpec| {
             let kinds = [g.series_kind(0), g.series_kind(1)];
-            (g.kind, kinds, g.filled_lines, g.line_width, g.value_axis, g.separate_scales, g.right_series.clone())
+            let scales = [(g.ticks, g.axis_min, g.axis_max, g.tick_marks), (g.right_ticks, g.right_axis_min, g.right_axis_max, g.right_tick_marks)];
+            let text = [&g.prefix, &g.suffix, &g.right_prefix, &g.right_suffix].map(String::clone);
+            (g.kind, kinds, g.filled_lines, g.line_width, g.value_axis, g.separate_scales, g.right_series.clone(), scales, text)
         };
         // Each series' marks and the axis lines after new data.
         let redraw = |s: &mut Session, id: NodeId| {
