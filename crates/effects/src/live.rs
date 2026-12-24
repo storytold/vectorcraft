@@ -238,9 +238,11 @@ fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
     if refused == before || density.tolerance >= Density::PAGE.tolerance {
         return art;
     }
+    let left_by_fine = live::generation_left();
     live::restore_generation(left);
     let coarse = expand(Some(Density::PAGE));
     if live::generation_refusals() != refused {
+        live::restore_generation(left_by_fine);
         return art;
     }
     live::forget_generation_refusals(before);
@@ -622,6 +624,24 @@ mod tests {
             };
             assert_eq!((made(6), live::generation_left()), (6, Some(4)));
             assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
+        });
+    }
+
+    /// When neither cut fits a placement, the budget around them is charged for the finer one, whose
+    /// art is kept.
+    #[test]
+    fn the_finer_cut_kept_for_want_of_room_is_the_one_charged() {
+        live::with_generation_budget(10, || {
+            live::with_placement_work(&mut 4, || {
+                for_page(Affine::scale(4.0), |density| {
+                    let fine = density.unwrap().tolerance < Density::PAGE.tolerance;
+                    assert_eq!(live::charge_generated(2), fine, "only the finer cut finds room for two objects");
+                    assert!(!live::charge_generated(5), "the placement has no room for five more");
+                    Node::group(NodeId(1), vec![])
+                });
+                ((), 0)
+            });
+            assert_eq!(live::generation_left(), Some(8), "charged for the two objects of the finer cut");
         });
     }
 
