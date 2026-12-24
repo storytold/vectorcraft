@@ -11,31 +11,26 @@
 //! and stay untagged, which reads as sRGB. Non-native art comes in from its PDF, whose calibrated
 //! RGB colors are read as sRGB numbers: those are converted to the profile.
 
-use vectorcraft_doc::cmyk::MAX_ICC;
+use vectorcraft_color::cms::icc::MAX_PROFILE;
 use vectorcraft_doc::swatches::walk_with_masks;
 
-use super::document::{find_holder, typed};
-use super::{Arc, Document, HashMap, HashSet, Node, NodeId, NodeKind, Obj};
+use super::document::{find_holder, find_keyed, typed};
+use super::{Arc, Document, HashMap, HashSet, Lexer, Node, NodeId, NodeKind, Obj, V};
 use crate::import::rgb_profile::{self, RgbProfile};
 use vectorcraft_pdf::RgbNumbers;
 
 /// The key of the profile's bytes.
-pub(super) const DATA: &str = "AI12 Document Profile Data";
+const DATA: &str = "AI12 Document Profile Data";
 /// The key of their count.
 const SIZE: &str = "AI12 Document Profile Size";
+/// Most bytes of a profile read: the most that can be used.
+const MAX_ICC: usize = MAX_PROFILE - 1;
 /// Most characters of ASCII85 read: what [`MAX_ICC`] bytes take, five for four.
 const MAX_ENCODED: usize = MAX_ICC / 4 * 5 + 5;
-/// Why data that doesn't decode isn't used.
-const DAMAGED: &str = "its data is damaged or longer than 16 MB";
 
 /// The profile as far as it is read, its data left in the editing data until [`Self::tag`].
 #[derive(Default)]
 pub(super) struct ProfileRead<'a> {
-    /// The ASCII85 lines of the `/Binary` dictionary read last, until the next entry.
-    pub binary: Option<&'a [u8]>,
-    /// Those of the `/Binary` dictionary under [`DATA`] in the `/Document` dictionary being read
-    /// (the first).
-    pub data: Option<&'a [u8]>,
     /// The `/Document` dictionary has [`crate::ai_editing::IMAGES_IN_PROFILE`].
     pub images: bool,
     record: Option<Record<'a>>,
@@ -49,14 +44,18 @@ struct Record<'a> {
     size: Option<Option<f64>>,
 }
 
-impl ProfileRead<'_> {
-    /// Keep the profile of the `/Document` dictionary `o`, unless one before it had one.
-    pub(super) fn document(&mut self, o: &Obj) {
-        let data = self.data.take();
+impl<'a> ProfileRead<'a> {
+    /// Keep the profile of the `/Document` dictionary `o`, read with `lex`, unless one before it had
+    /// one. An entry that is a dictionary goes before one that isn't.
+    pub(super) fn document(&mut self, o: &Obj, lex: &Lexer<'a>) {
         if self.record.is_none()
-            && let Some(holder) = find_holder(o, DATA, 0)
+            && let Some(holder) = find_holder(o, DATA, 0).or_else(|| find_keyed(o, DATA, 0))
         {
             self.images = typed(holder, crate::ai_editing::IMAGES_IN_PROFILE, "Int") == Some(1.0);
+            let data = match holder.get(DATA) {
+                Some([V::Obj(binary)]) => binary.data.as_ref().map(|at| lex.slice(at.start, at.end)),
+                _ => None,
+            };
             self.record = Some(Record { data, size: holder.get(SIZE).map(|_| typed(holder, SIZE, "Int")) });
         }
     }
@@ -66,7 +65,8 @@ impl ProfileRead<'_> {
     pub(super) fn tag(&mut self, doc: &mut Document) -> Option<String> {
         let Record { data, size } = self.record.take()?;
         let mode = doc.color_mode;
-        let tagged = data.and_then(decode).ok_or_else(|| DAMAGED.to_string()).and_then(|icc| {
+        let damaged = || format!("its data is damaged or takes {} MB or more", MAX_PROFILE >> 20);
+        let tagged = data.and_then(decode).ok_or_else(damaged).and_then(|icc| {
             if size.is_some_and(|size| size != Some(icc.len() as f64)) {
                 return Err(format!("its data is {} bytes long, not as long as the file says", icc.len()));
             }
@@ -288,6 +288,39 @@ mod tests {
         assert_eq!((doc.color_profiles.is_empty(), notes), (true, vec![]));
     }
 
+    /// The data of a `/Binary` dictionary that isn't the entry's value isn't the profile's: the entry
+    /// holds none, and a note says so.
+    #[test]
+    fn data_of_another_dictionary_isnt_the_profiles() {
+        let [before, own, after] = program(ColorMode::Rgb, &icc(DISPLAY_P3));
+        let (binary, _) = own.split_once("%_; (").unwrap();
+        let loose = format!("{binary}%_;\r\n");
+        let empty = format!("%_/Binary :\r\n%_; ({DATA}) ,\r\n");
+        let document = format!("{loose}%_/Document :\r\n{empty}%_;\r\n%AI9_BeginDocumentData");
+        for (what, text) in [
+            ("one before the document's", before.replacen("%AI9_BeginDocumentData", &document, 1) + &after),
+            ("one beside the value", format!("{before}{loose}{empty}{after}")),
+            ("one in the value", format!("{before}%_/Dictionary :\r\n{loose}%_; ({DATA}) ,\r\n{after}")),
+        ] {
+            assert_eq!((text.matches(START).count(), text.matches(DATA).count()), (1, 1), "{what}");
+            let (doc, notes) = open(&text);
+            assert!(doc.color_profiles.is_empty(), "{what}: {:?}", doc.color_profiles);
+            assert!(notes.len() == 1 && notes[0].contains("damaged"), "{what}: {notes:?}");
+        }
+    }
+
+    /// A profile's own header may give another size than its file has, as some writers leave it: it is
+    /// used and keeps its bytes, as a profile loaded from such a file does.
+    #[test]
+    fn a_padded_profile_is_kept_as_it_is() {
+        let mut icc = icc(DISPLAY_P3);
+        let [before, _, after] = program(ColorMode::Rgb, &icc);
+        icc.extend([0; 3]);
+        let (doc, notes) = open(&format!("{before}{}{after}", lines(&icc, &icc.len().to_string())));
+        assert_eq!(notes, Vec::<String>::new());
+        assert!(profile_bytes(doc.color_profiles.rgb.as_ref()) == Some(icc));
+    }
+
     /// A profile that is damaged, isn't as long as the file says, isn't one of the document's color
     /// mode or isn't a profile leaves the document untagged, with one note that says why.
     #[test]
@@ -307,6 +340,8 @@ mod tests {
             ("a character that isn't ASCII85", own.replacen(row, &format!("%{{{}", &row[2..]), 1), "damaged"),
             ("a line that isn't a comment", own.replacen(row, &format!("x{row}"), 1), "damaged"),
             ("another dictionary", not_binary, "damaged"),
+            ("a string", format!("%_(profile) /String ({DATA}) ,\r\n%_{len} {END}"), "damaged"),
+            ("a number", format!("%_{len} /Int ({DATA}) ,\r\n%_{len} {END}"), "damaged"),
             ("no bytes", lines(b"", "0"), "invalid ICC profile"),
             ("other bytes", lines(&[7; 200], "200"), "invalid ICC profile"),
             (
@@ -390,11 +425,12 @@ mod tests {
         assert!(icc(&own) == profile_bytes(doc.color_profiles.rgb.as_ref()));
     }
 
-    /// Data that decodes to more than the limit isn't decoded past it, in its short form for zeros too.
+    /// Data of as many bytes as a profile can't have isn't decoded, in its short form for zeros too.
     #[test]
     fn data_past_the_limit_is_refused() {
-        let text = |digits: &str, count: usize| [b"\r\n%", digits.repeat(count).as_bytes(), b"~>"].concat();
-        assert_eq!(decode(&text("z", MAX_ICC / 4)).map(|icc| icc.len()), Some(MAX_ICC));
-        assert_eq!(decode(&text("z", MAX_ICC / 4 + 1)), None);
+        let text = |count: usize, rest: &str| [b"\r\n%", "z".repeat(count).as_bytes(), rest.as_bytes(), b"~>"].concat();
+        // Four digits are three bytes.
+        assert_eq!(decode(&text(MAX_PROFILE / 4 - 1, "!!!!")).map(|icc| icc.len()), Some(MAX_PROFILE - 1));
+        assert_eq!(decode(&text(MAX_PROFILE / 4, "")), None);
     }
 }
