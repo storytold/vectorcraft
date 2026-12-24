@@ -3956,6 +3956,44 @@ fn a_pattern_with_a_brushed_stroke_is_defined_only_when_the_brushs_art_fits_the_
     }
 }
 
+/// A pattern whose tile holds a brushed stroke of as many pieces as may be placed to check it is
+/// written as a definition; one of one more piece is written as its tiles, with the warning.
+#[test]
+fn a_pattern_with_more_brush_pieces_than_are_checked_is_written_as_its_tiles() {
+    let mut doc = Document::new(200.0, 100.0);
+    let art = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), LEAF);
+    let scatter = vectorcraft_brush::Scatter {
+        art,
+        size: (100.0, 100.0),
+        spacing: (100.0, 100.0),
+        scatter: (0.0, 0.0),
+        rotation: (0.0, 0.0),
+        colorization: vectorcraft_brush::Colorization::None,
+        ..Default::default()
+    };
+    let brush = vectorcraft_brush::Brush { name: "Scattered".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+    vectorcraft_brush::store(&mut doc, std::slice::from_ref(&brush));
+    let line = shapes::line((10.0, 20.0).into(), (30.0, 20.0).into());
+    let mut drawn = Node::path(doc.alloc_id(), line.clone(), Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+    drawn.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+    let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &line.to_bezpath(), drawn.appearance.stroke().unwrap()).len() as u64;
+    assert!(pieces > 2, "{pieces} pieces");
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(drawn)]);
+    tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    doc.patterns.push(tile);
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+    let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+    put(&mut doc, n);
+    for (limit, defined) in [(pieces, true), (pieces - 1, false)] {
+        writer::TILE_CHECK_LIMIT.with(|c| c.set(limit));
+        let (written, out) = (program(&doc), export_ai_editing(&doc, &opts()).unwrap());
+        writer::TILE_CHECK_LIMIT.with(|c| c.set(writer::MAX_TILE_CHECKS));
+        assert_eq!(written.contains("%AI3_BeginPattern"), defined, "limit {limit}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PATTERNS), !defined, "limit {limit}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "limit {limit}: {:?}", out.warnings);
+    }
+}
+
 /// An image in a pattern's tile reads back where it was: the tile's images are written about the
 /// canvas point of art space's origin, and the header marks them so the reader takes them that way.
 #[test]

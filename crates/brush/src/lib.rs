@@ -1473,7 +1473,8 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut { usize::MAX }))
+    let mut room = warp::Room { left: &mut { usize::MAX }, cost: None };
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut room))
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1499,7 +1500,24 @@ pub fn type_size(t: &vectorcraft_doc::TextObject) -> usize {
 pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
     let mut used = 0;
     let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
-    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
+    let mut room = warp::Room { left, cost: None };
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
+}
+
+/// [`stroke_pieces_within`] for a caller that looks at no more than `left` objects, however many
+/// anchors and bytes of type they hold. Each piece takes the objects it draws off `left`, those of its
+/// opacity masks' art included and those left out for drawing a brushed stroke ([`draws_brushed`])
+/// excluded. None is made of a brush whose art is left out whole.
+pub fn stroke_pieces_within_objects(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+    let mut known = Known::new();
+    if brush.has_art() && brush.art().into_iter().all(|art| kept_objects(doc, art, &mut known) == 0) {
+        return vec![];
+    }
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    let mut cost = |n: &Node| kept_objects(doc, n, &mut known);
+    let mut room = warp::Room { left, cost: Some(&mut cost) };
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, &mut room)).0
 }
 
 /// Whether any track can draw a pattern brush's start or end tile.
@@ -1538,7 +1556,7 @@ fn stroke_pieces_at(
     stroke: &StrokeLayer,
     plate: Option<&vectorcraft_doc::BrushPlate>,
     (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
-    (budget, room): (&mut BrushSymbolBudget<'_>, &mut usize),
+    (budget, room): (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
 ) -> (Vec<Node>, BlendMode) {
     let brush = with_stroke_settings(brush, stroke);
     let brush = brush.as_ref();
@@ -1863,6 +1881,17 @@ pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bo
     }
     known.insert(key, answer);
     answer
+}
+
+/// How many objects [`leave_out_brushed`] keeps of the piece `n`, counted as
+/// [`Node::count_with_masks`] counts them.
+fn kept_objects(doc: &Document, n: &Node, known: &mut Known) -> usize {
+    if matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if draws_brushed(doc, (false, symbol.as_str()), known)) {
+        return 0;
+    }
+    let own = usize::from(!n.is_ruler_guide());
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    n.children().into_iter().flatten().chain(mask).fold(own, |count, c| count.saturating_add(kept_objects(doc, c, known)))
 }
 
 /// Leave out of brush pieces `nodes` what they draw by name that draws a brushed stroke

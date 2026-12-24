@@ -1270,8 +1270,8 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
 /// or rotation), the art is as wide as what `stroke` recorded at each point gives (half way
-/// without a recording). The copies come off `room` ([`charge`]).
-pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
+/// without a recording). The copies come off `room`.
+pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
     let Some((art, b)) = oriented(&a.art, a.direction, a.flip_along, a.flip_across) else { return vec![] };
     let profile = active_profile(stroke);
     let outlines = profile.filter(|p| !p.is_even()).map(|_| ProfileOutlines::default());
@@ -1313,11 +1313,11 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if *room == 0 {
+            if room.spent() {
                 return out;
             }
             if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &variation) {
-                charge(room, &n, || anchors_of(&n));
+                room.charge(&n, || anchors_of(&n));
                 out.push(n);
             }
         }
@@ -1370,8 +1370,8 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
-/// A scatter brush's copies along `bp`, taken off `room` ([`charge`]).
-pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut usize) -> Vec<Node> {
+/// A scatter brush's copies along `bp`, taken off `room`.
+pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64, room: &mut Room<'_>) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
     let aw = spacing_width(&sc.art, b);
     let ah = b.height().max(1e-3);
@@ -1448,32 +1448,53 @@ fn anchors_of(n: &Node) -> usize {
     total
 }
 
-/// Take the objects of piece `n`, their `anchors` and the size of their type ([`crate::type_size`])
-/// off `room`, what the caller still wants made (`usize::MAX`: all of it).
-fn charge(room: &mut usize, n: &Node, anchors: impl FnOnce() -> usize) {
-    if *room != usize::MAX {
-        let mut size = n.count_with_masks().saturating_add(anchors());
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-            if let NodeKind::Text(t) = &n.kind {
-                size = size.saturating_add(crate::type_size(t));
+/// How much of a stroke's pieces the caller still wants made. None is made once it is spent.
+pub(crate) struct Room<'a> {
+    /// What is left (`usize::MAX`: all of the pieces).
+    pub(crate) left: &'a mut usize,
+    /// What a piece takes off `left`. `None`: its objects, their anchors and the size of
+    /// their type ([`crate::type_size`]).
+    pub(crate) cost: Option<&'a mut dyn FnMut(&Node) -> usize>,
+}
+
+impl Room<'_> {
+    fn spent(&self) -> bool {
+        *self.left == 0
+    }
+
+    /// Take piece `n`, whose paths hold `anchors` anchors, off what is left.
+    fn charge(&mut self, n: &Node, anchors: impl FnOnce() -> usize) {
+        if *self.left == usize::MAX {
+            return;
+        }
+        let size = match &mut self.cost {
+            Some(cost) => cost(n),
+            None => {
+                let mut size = n.count_with_masks().saturating_add(anchors());
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        size = size.saturating_add(crate::type_size(t));
+                    }
+                });
+                size
             }
-        });
-        *room = room.saturating_sub(size);
+        };
+        *self.left = self.left.saturating_sub(size);
     }
 }
 
-/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room` ([`charge`]).
+/// Brush output collected under [`MAX_ANCHORS`] and the caller's `room`.
 ///
 /// A piece is taken whole or not at all, so the art a brush places is never half-drawn; the
 /// total is therefore the budget plus at most one piece.
-struct Budget<'a> {
+struct Budget<'a, 'r> {
     out: Vec<Node>,
     anchors: usize,
-    room: &'a mut usize,
+    room: &'a mut Room<'r>,
 }
 
-impl<'a> Budget<'a> {
-    fn new(room: &'a mut usize) -> Self {
+impl<'a, 'r> Budget<'a, 'r> {
+    fn new(room: &'a mut Room<'r>) -> Self {
         Self { out: vec![], anchors: 0, room }
     }
 
@@ -1484,14 +1505,14 @@ impl<'a> Budget<'a> {
             return;
         }
         let anchors = anchors_of(&n);
-        charge(self.room, &n, || anchors);
+        self.room.charge(&n, || anchors);
         self.anchors = self.anchors.saturating_add(anchors);
         self.out.push(n);
     }
 
     /// Whether the budget is spent, so the caller can stop walking the path.
     fn full(&self) -> bool {
-        self.anchors >= MAX_ANCHORS || *self.room == 0
+        self.anchors >= MAX_ANCHORS || self.room.spent()
     }
 }
 
@@ -1719,7 +1740,7 @@ fn recount(tiles: &mut Vec<(f64, f64)>, avail: f64, add_space: bool, natural: &d
 /// to fill the run, Add Space keeps the lengths and shares out what is left between the tiles
 /// (around a lone tile), and Approximate keeps both and centers the tiles on the run.
 fn varied_side_tiles(
-    out: &mut Budget<'_>,
+    out: &mut Budget<'_, '_>,
     t: &Track,
     pb: &PatternBrush,
     side: &(Node, Rect),
@@ -2013,7 +2034,7 @@ fn masked(n: Node, quad: &[Point], p: Point, towards: Vec2) -> Option<Node> {
 
 /// Place a start or end tile whose length is sized at its midpoint, returning how much path it uses.
 fn place_end_tile(
-    out: &mut Budget<'_>,
+    out: &mut Budget<'_, '_>,
     art: &(Node, Rect),
     (start, end): (f64, f64),
     is_start: bool,
@@ -2104,8 +2125,8 @@ fn pattern_runs(corners: &[(usize, f64)], length: f64, closed: bool) -> Vec<Patt
 /// A pattern brush's tiles along `bp`. With a scale that follows the pen (its pressure, tilt,
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
-/// middle, and each corner tile at the scale at its corner. The tiles come off `room` ([`charge`]).
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut usize) -> Vec<Node> {
+/// middle, and each corner tile at the scale at its corner. The tiles come off `room`.
+pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, room: &mut Room<'_>) -> Vec<Node> {
     // The corner artwork arms point along the tile axes, as left by its flips.
     let arms = Vec2::new(if pb.flip_along { -1.0 } else { 1.0 }, if pb.flip_across { -1.0 } else { 1.0 });
     let arm_angle = arms.y.atan2(arms.x);

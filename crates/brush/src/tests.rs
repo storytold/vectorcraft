@@ -4456,6 +4456,61 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     }
 }
 
+/// Pieces made within a number of objects stop with the piece that uses the last of them, whatever
+/// their anchors. Pieces that use fewer are all made.
+#[test]
+fn pieces_within_a_number_of_objects_stop_there() {
+    let doc = Document::new(1.0, 1.0);
+    let mut bp = BezPath::new();
+    for i in 0..5 {
+        bp.extend(line(0.0, 20.0 * f64::from(i), 100.0, 20.0 * f64::from(i)));
+    }
+    for (name, brush) in [
+        ("art", art_brush(rect_art(10.0, 4.0), ArtScale::Stretch)),
+        ("scatter", scatter_brush(100.0)),
+        ("pattern", scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)),
+    ] {
+        let all = stroke_pieces(&doc, &brush, &bp, &stroke(1.0)).len();
+        assert!(all >= 5, "{name}: {all} pieces");
+        let within = |mut left: usize| {
+            let made = stroke_pieces_within_objects(&doc, &brush, &bp, &stroke(1.0), &mut left);
+            (made.len(), made.iter().map(Node::count_with_masks).sum::<usize>(), left)
+        };
+        assert_eq!(within(0), (0, 0, 0), "{name}");
+        assert_eq!(within(3), (3, 3, 0), "{name}");
+        assert_eq!(within(all + 1), (all, all, 1), "{name}");
+    }
+}
+
+/// What brush pieces leave out for drawing a brushed stroke doesn't count, in an opacity mask's art
+/// either. No piece is made, or counted, of a brush whose art is left out whole.
+#[test]
+fn left_out_art_of_pieces_takes_no_objects() {
+    let mut doc = Document::new(1.0, 1.0);
+    let mut brushed = rect_art(10.0, 4.0);
+    brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Brushed".into(), art: Arc::new(brushed), dynamic: false });
+    let again = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: Affine::IDENTITY });
+    let mut masked = rect_art(10.0, 4.0);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(again.clone(), true)));
+    let group = Node::group(NodeId(0), vec![Arc::new(masked), Arc::new(again.clone())]);
+    let mut known = Known::new();
+    // The group and the path in it.
+    assert_eq!((group.count_with_masks(), kept_objects(&doc, &group, &mut known)), (4, 2));
+    let mut kept = vec![group, again.clone()];
+    leave_out_brushed(&doc, &mut kept, &mut Known::new());
+    assert_eq!(kept.iter().map(Node::count_with_masks).collect::<Vec<_>>(), [2]);
+    assert_eq!(kept_objects(&doc, &again, &mut known), 0);
+
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(scatter) = &mut brush.kind else { panic!("scatter brush") };
+    scatter.art = again;
+    let mut left = 1;
+    let made = stroke_pieces_within_objects(&doc, &brush, &line(0.0, 0.0, 1000.0, 0.0), &stroke(1.0), &mut left);
+    assert_eq!((made.len(), left), (0, 1));
+}
+
 #[test]
 fn art_and_pattern_brushes_use_explicit_profile_sides() {
     let bp = line(0.0, 0.0, 100.0, 0.0);
