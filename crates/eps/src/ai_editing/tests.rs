@@ -13050,8 +13050,11 @@ fn the_pieces_of_a_distorted_image_on_hidden_lines_are_the_parts_they_show() {
         doc.insert(Some(layer), usize::MAX, shape).unwrap();
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(!out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{:?}", out.warnings);
-        let sizes: Vec<usize> =
-            String::from_utf8_lossy(&out.program).lines().filter_map(|l| l.strip_prefix("%_%%BeginData: ")).map(|n| n.trim().parse().unwrap()).collect();
+        let sizes: Vec<usize> = String::from_utf8_lossy(&out.program)
+            .lines()
+            .filter_map(|l| l.strip_prefix("%_%%BeginData: "))
+            .map(|n| n.trim().parse().unwrap())
+            .collect();
         assert!(sizes.len() > 1000, "in a tile {in_tile}: {} images", sizes.len());
         assert_eq!(sizes.iter().filter(|s| **s == SPECKLED_WHOLE).count(), 1, "in a tile {in_tile}");
         assert!(sizes[1..].iter().all(|s| *s < SPECKLED_WHOLE / 4), "in a tile {in_tile}: {:?}", sizes[1..].iter().max());
