@@ -147,7 +147,8 @@ fn the_mask_of_an_inner_glow_holds_the_symbols_that_cast_it() {
 #[test]
 fn the_mask_of_an_inner_glow_leaves_out_the_symbols_its_source_does() {
     let mut d = doc();
-    let mut square = |x: f64| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((x, 0.0)) }));
+    let mut square =
+        |x: f64| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((x, 0.0)) }));
     let squares = vec![square(0.0), square(63.0)];
     // One copy: the squares are at x -23 to -3 and 40 to 60, and y 20 to 40.
     let art = Node::group(d.alloc_id(), squares);
