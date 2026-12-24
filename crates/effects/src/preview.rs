@@ -65,8 +65,8 @@ use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
     expanded_live_group_charged, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
     has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake,
-    needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps,
-    staged_effects, without_clipped_raster,
+    needs_outline, outer_effects, outline_art, paints, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
+    stage_maps, staged_effects, without_clipped_raster,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -390,23 +390,28 @@ impl OwnRaster {
     }
 }
 
+/// The visible raster effects of `item`, a fill or stroke of `n`, as they are drawn: following its
+/// own Transform effects and `n`'s.
+fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<RasterFx> {
+    raster_effects_of(&item_effects_in(&n.appearance.effects, item.effects(), n.id.0), n.id.0)
+}
+
 /// See [`OwnRaster`].
 fn own_raster(n: &Node) -> OwnRaster {
-    let owner = &n.appearance.effects;
     let items = n
         .appearance
         .items
         .iter()
         .enumerate()
         .filter(|(_, i)| paints(i))
-        .map(|(j, i)| (j, i, raster_effects(&item_effects_in(owner, i.effects()))))
+        .map(|(j, i)| (j, i, item_raster(n, i)))
         // A fill or stroke at 0% opacity gives shadows, glows, blurs and pixel filters nothing to
         // work on; a white Rasterize and an SVG filter can still paint.
         .filter(|(_, i, fx)| i.opacity() > 0.0 || !fx.iter().all(needs_paint))
         .filter(|(_, _, fx)| fx.iter().any(reaches))
         .map(|(j, _, fx)| (j, fx))
         .collect();
-    OwnRaster { items, object: raster_effects(owner) }
+    OwnRaster { items, object: raster_effects_of(&n.appearance.effects, n.id.0) }
 }
 
 /// The non-container `n` with only the fill or stroke whose raster effects are being measured.
@@ -527,14 +532,17 @@ fn shown_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     art_members(n).iter().take(if n.clips() { 1 } else { usize::MAX })
 }
 
-/// Whether `n` has a visible effect, its own or on a fill or stroke of its own, whose reach can
-/// depend on the size of the art it runs on: a geometry effect, a Radial Blur or an SVG filter.
+/// Whether `n` has a visible effect, its own, on a fill or stroke of its own or on its type path
+/// ([`type_path_with_effects`]), whose reach can depend on the size of the art it runs on: a geometry
+/// effect, a Radial Blur or an SVG filter.
 fn has_proportional_effect(n: &Node) -> bool {
     let proportional = |fx: &[vectorcraft_doc::Effect]| {
         let by_size = |e: &RasterFx| matches!(e, RasterFx::Pixel(PixelFx::RadialBlur { .. } | PixelFx::Svg(_)));
         has_geometry(fx) || raster_effects(fx).iter().any(by_size)
     };
-    proportional(&n.appearance.effects) || n.appearance.items.iter().any(|i| proportional(i.effects()))
+    proportional(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| proportional(i.effects()))
+        || type_path_with_effects(n).is_some_and(|path| has_proportional_effect(&path))
 }
 
 /// Whether `n` is an Intertwine group with a visible geometry effect of its own.
@@ -548,10 +556,10 @@ fn is_effected_intertwine(n: &Node) -> bool {
 }
 
 /// Whether `n` is an Intertwine group that draws none of its raster effects outside an envelope: one
-/// without Vector Halftone, a color adjustment, a 3D effect or a Transform effect that makes art of
-/// the group, all of which draw the group with its other effects. Crop Marks draw the group itself.
+/// without Vector Halftone, a color adjustment or a 3D effect, all of which draw the group with its
+/// other effects. Crop Marks draw the group itself.
 fn leaves_out_raster(n: &Node) -> bool {
-    let drawn = |n: &Node| has_transform_art(n) || has_halftone(n) || has_adjustment(n) || has_revolve(n) || has_solid(n);
+    let drawn = |n: &Node| has_halftone(n) || has_adjustment(n) || has_revolve(n) || has_solid(n);
     matches!(n.kind, NodeKind::Intertwine { .. }) && !drawn(n)
 }
 
@@ -1236,7 +1244,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
         // A path without paint of its own has only what an effect such as a Rasterize on white paints.
-        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects(&n.appearance.effects)) {
+        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
             return Painted::default();
         }
         let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
@@ -1764,11 +1772,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// [`Self::raster_extent`] of symbol instance `n`, which places `art` ([`Self::raster_art`]).
     /// The renderer grows the box of the art on every side by the farthest reach of the effects in
     /// it. The box of art stretched through 9-slice guides can be larger than the art. Without
-    /// geometry effects on the instance it finds that reach in the symbol's art, scaled and turned
-    /// whole without 9-slice guides or the instance's paint overrides, and it multiplies the reach
-    /// by the instance's art stroke scale when that is above 1. Art that takes the effects of the
-    /// instance's fill or stroke is grown from the box with those effects, and then by the raster
-    /// effects of that fill or stroke again.
+    /// geometry effects on the instance it finds that reach in the symbol's art with the instance's
+    /// paint overrides and the strokes it scales, scaled and turned whole without 9-slice guides. Art
+    /// that takes the effects of the instance's fill or stroke is grown from the box with those
+    /// effects, and then by the raster effects of that fill or stroke again.
     fn symbol_art_extent(&self, n: &Node, art: &Node) -> Option<Rect> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         if self.projects(n) {
@@ -1776,10 +1783,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let rows = has_item_geometry(n) || has_instance_row_raster(n);
         if !rows && geometry_effects(n).is_empty() && n.projection().is_none() {
-            let mut source = self.symbols.measure_art(symbol, |art| Node::clone(art))?;
+            let shown = |art: &Arc<Node>| {
+                vectorcraft_doc::symbol_overrides::art_to_measure(art, &n.extras().symbol_overrides, n.art_stroke_scale()).into_owned()
+            };
+            let mut source = self.symbols.measure_art(symbol, shown)?;
             source.transform(*xf, false);
             let reach = self.member_extent(&source).zip(source.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b));
-            let reach = reach * n.art_stroke_scale().max(1.0);
             return n.visual_bounds_with(self.symbols).map(|b| b.inflate(reach, reach));
         }
         let b = art.visual_bounds_with(self.symbols)?;
@@ -1787,7 +1796,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if rows {
             let reach = if self.symbols.has_effects(symbol) { farthest_side(extent, b) } else { 0.0 };
             let grown = extent.inflate(reach, reach);
-            let rows = n.appearance.items.iter().filter(|i| paints(i)).map(|i| raster_effects(&item_effects_in(&n.appearance.effects, i.effects())));
+            let rows = n.appearance.items.iter().filter(|i| paints(i)).map(|i| item_raster(n, i));
             return Some(rows.map(|fx| self.grown_extent(grown, &fx)).fold(grown, |acc, r| acc.union(r)));
         }
         let reach = farthest_side(extent, b);
@@ -1837,13 +1846,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
             _ if is_live_art(n) => self.live_extent(n),
             _ => self.visual_bounds(n),
         }?;
-        let owner = &n.appearance.effects;
         let rows = n.appearance.items.iter().filter(|i| evaluated.is_none() && paints(i) && i.effects().iter().any(|e| e.visible));
         Some(
-            rows.filter_map(|i| {
-                Some(self.grown_extent(self.visual_bounds(&with_item_alone(n, i))?, &raster_effects(&item_effects_in(owner, i.effects()))))
-            })
-            .fold(b, |acc, r| acc.union(r)),
+            rows.filter_map(|i| Some(self.grown_extent(self.visual_bounds(&with_item_alone(n, i))?, &item_raster(n, i))))
+                .fold(b, |acc, r| acc.union(r)),
         )
     }
 
@@ -1870,7 +1876,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             return Some(b);
         }
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects(&n.appearance.effects)))
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&n.appearance.effects, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
@@ -1912,10 +1918,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let row = apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i));
             union_opt(b, row.bounds().map(|r| r.inflate(reach, reach)))
         })?;
-        let owner = &n.appearance.effects;
         let rows = n.appearance.items.iter().filter(|i| paints(i));
-        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &raster_effects(&item_effects_in(owner, i.effects())))));
-        let reach = farthest_side(self.grown_extent(b, &raster_effects(owner)), b);
+        let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &item_raster(n, i))));
+        let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&n.appearance.effects, n.id.0)), b);
         Some(b.inflate(reach, reach))
     }
 
@@ -1963,7 +1968,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of that
     /// art after its Transform effects.
     fn raster_stage(&self, n: &Node) -> Option<(Node, Vec<Affine>)> {
-        let at = rasterize_stage(&n.appearance.effects)?;
+        let at = rasterize_stage(&n.appearance.effects, n.id.0)?;
         let mut stage = n.clone();
         stage.appearance.effects = staged_effects(&n.appearance.effects, &at);
         if self.projects(&stage) || has_transform_art(&stage) || has_crop_marks(&stage) || has_halftone(&stage) || has_adjustment(&stage) {
@@ -1972,7 +1977,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let (path, _) = leaf_geometry(&stage)?;
         let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
         let g = apply_geometry_with(&stage.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-        let mut maps = stage_maps(&n.appearance.effects, &at, &g)?;
+        let mut maps = stage_maps(&n.appearance.effects, &at, &g, n.id.0)?;
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some((stage, maps))
     }

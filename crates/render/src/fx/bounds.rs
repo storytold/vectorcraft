@@ -5,7 +5,8 @@ use super::{
     effects,
 };
 use crate::view_items::ViewItems;
-use vectorcraft_doc::symbol_overrides::{changed_parts, dynamic_art};
+use vectorcraft_doc::symbol_overrides::{art_to_measure, changed_parts, dynamic_art};
+use vectorcraft_effects::{glyphs_box, past_box};
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
 const OUTPUT_PLACEMENTS: usize = 256;
@@ -142,14 +143,14 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if !has_fx(n) {
         return None;
     }
-    let at = effects::rasterize_stage(&n.appearance.effects)?;
+    let at = effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
     let mut stage = n.clone();
     stage.appearance.effects = effects::staged_effects(&n.appearance.effects, &at);
     if has_object_fx(&stage) {
         return None;
     }
     let g = effected_path(doc, &stage, &node_bezpath(n)?);
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g))?;
+    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g), n.id.0)?;
     Some((stage, maps))
 }
 
@@ -173,10 +174,10 @@ pub(super) fn item_effects(item: &AppearanceItem) -> &[Effect] {
     }
 }
 
-/// The effects of `item`, a fill or stroke of `n`, that its raster effects are drawn from: each
-/// one following `n`'s Transform effects as well ([`effects::item_effects_in`]).
-pub(super) fn item_raster<'a>(n: &Node, item: &'a AppearanceItem) -> std::borrow::Cow<'a, [Effect]> {
-    effects::item_effects_in(&n.appearance.effects, item_effects(item))
+/// The raster effects of `item`, a fill or stroke of `n`, as they are drawn: each one following its
+/// own Transform effects and `n`'s ([`effects::item_effects_in`]).
+pub(super) fn item_raster(n: &Node, item: &AppearanceItem) -> Vec<effects::RasterFx> {
+    effects::raster_effects_of(&effects::item_effects_in(&n.appearance.effects, item_effects(item), n.id.0), n.id.0)
 }
 
 /// Visual bounds including geometry effects, stroke outsets and shadows/glows (symbol instances
@@ -334,7 +335,7 @@ fn ran<'a>(doc: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
 /// strokes and then `n`'s own paint past it.
 fn with_raster_reach(symbols: &SymbolBoxes, n: &Node, r: Rect) -> Rect {
     let r = n.appearance.items.iter().filter(|i| paints(i)).map(|i| spread(symbols, &item_raster(n, i), r)).fold(r, |acc, b| acc.union(b));
-    let o = outset(symbols, &n.appearance.effects, r);
+    let o = outset(symbols, &effects::raster_effects_of(&n.appearance.effects, n.id.0), r);
     r.inflate(o, o)
 }
 
@@ -577,9 +578,9 @@ fn item_dots(item: &AppearanceItem) -> bool {
 
 /// `b` grown by how far raster effects `fx` paint past it, each spreading what the ones before it
 /// paint (Rasterize at the document's raster effects resolution where it takes it).
-fn spread(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> Rect {
+fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> Rect {
     let ppi = doc_raster_ppi(symbols.document());
-    effects::raster_effects(fx).iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
+    fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
 }
 
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
@@ -976,7 +977,7 @@ fn painted_reach_in(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> 
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran), piece)?;
     let undrawn = matches!(n.kind, NodeKind::Intertwine { .. }) && !has_object_fx(n);
-    Some(if undrawn { b } else { spread(symbols, &ran.appearance.effects, b) })
+    Some(if undrawn { b } else { spread(symbols, &effects::raster_effects_of(&ran.appearance.effects, n.id.0), b) })
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
@@ -1075,7 +1076,7 @@ fn push_outline(path: Option<BezPath>, left: &mut usize, out: &mut Vec<BezPath>)
 
 /// How far raster effects `fx` paint beyond `b`, each spreading what the ones before it paint
 /// ([`spread`]).
-fn outset(symbols: &SymbolBoxes, fx: &[Effect], b: Rect) -> f64 {
+fn outset(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -> f64 {
     let s = spread(symbols, fx, b);
     [b.x0 - s.x0, b.y0 - s.y0, s.x1 - b.x1, s.y1 - b.y1].into_iter().fold(0.0, f64::max)
 }
@@ -1674,7 +1675,7 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
 /// around its whole art ([`effects::outer_effects`]), as the copies of a Transform effect that carry
 /// the ones listed before it are measured in `b`.
 pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
-    let o = outset(symbols, effects::outer_effects(n), b);
+    let o = outset(symbols, &effects::raster_effects_of(effects::outer_effects(n), n.id.0), b);
     b.inflate(o, o)
 }
 
@@ -1975,14 +1976,17 @@ fn placed_effect_bounds(symbols: &SymbolBoxes, n: &Node, measure: &dyn Fn(&Node)
     effects::expand_live(Some(symbols.document()), n).iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)))
 }
 
-/// Does `n` have a visible effect, its own or on a fill or stroke of its own, whose reach can depend
-/// on the size of the art it runs on: a geometry effect, a Radial Blur or an SVG filter?
+/// Does `n` have a visible effect, its own, on a fill or stroke of its own or on its type path
+/// ([`type_path_fx`]), whose reach can depend on the size of the art it runs on: a geometry effect, a
+/// Radial Blur or an SVG filter?
 fn has_proportional_effect(n: &Node) -> bool {
     let proportional = |fx: &[Effect]| {
         let by_size = |e: &effects::RasterFx| matches!(e, effects::RasterFx::Pixel(effects::PixelFx::RadialBlur { .. } | effects::PixelFx::Svg(_)));
         effects::has_geometry(fx) || effects::raster_effects(fx).iter().any(by_size)
     };
-    proportional(&n.appearance.effects) || n.appearance.items.iter().any(|i| proportional(item_effects(i)))
+    proportional(&n.appearance.effects)
+        || n.appearance.items.iter().any(|i| proportional(item_effects(i)))
+        || type_path_fx(n).is_some_and(|path| has_proportional_effect(&path))
 }
 
 /// Does an object in live object `n`, or the art of a symbol instance in it, have effects that
@@ -2004,102 +2008,47 @@ fn holds_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
     holds
 }
 
-/// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
-/// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't.
-fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
-    let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    let o = outset.max(t.char_paint_reach());
-    (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
-}
-
-/// How far `outer` reaches past `inner` on its farthest side: 0 when either has no box, and for
-/// differences that only rounding makes.
-fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
-    let (Some(o), Some(i)) = (outer, inner) else { return 0.0 };
-    let past = [i.x0 - o.x0, i.y0 - o.y0, o.x1 - i.x1, o.y1 - i.y1].into_iter().fold(0.0, f64::max);
-    if past > 1e-6 { past } else { 0.0 }
-}
-
-/// How far the glyphs of type `n` and their strokes can paint past its visual bounds, which leave
-/// out the strokes' miter spikes and the glyphs outside a type area or off a type path
-/// ([`glyphs_box`]). Type in perspective is measured by its outlines. 0 for any other kind of
-/// object.
+/// How far the glyphs of type `n` and their strokes can paint past its visual bounds
+/// ([`effects::type_reach_past`]), with type in perspective measured by its [`cull_bounds`].
 fn type_reach_past(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    let NodeKind::Text(t) = &n.kind else { return 0.0 };
-    let drawn = if n.projection().is_some() { cull_bounds(symbols, n) } else { glyphs_box(t, n.appearance.outset()) };
-    past_box(drawn, n.visual_bounds_with(symbols))
+    effects::type_reach_past(symbols, n, cull_bounds)
 }
 
-/// Bounds the character strokes of interpolated type using the largest weight, stroke shape
-/// factor, contour margin and transform stretch among the keys.
-fn blend_type_reach(n: &Node) -> f64 {
-    let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    let mut stroked = false;
-    n.walk_art(&mut |c| {
-        let NodeKind::Text(t) = &c.kind else { return };
-        stretch = stretch.max(vectorcraft_doc::image_quad::max_stretch(t.xf));
-        for r in &t.runs {
-            stroked |= r.style.has_stroke();
-            let mut stroke = r.style.stroke_layer();
-            weight = weight.max(stroke.width);
-            contour = contour.max(stroke.paint.contour_outset());
-            stroke.width = 1.0;
-            stroke.paint = vectorcraft_color::Paint::None;
-            factor = factor.max(stroke.reach());
-        }
-    });
-    // The interpolated scale and shear stretch at most as much as the largest key stretch.
-    // Rotation preserves that stretch, and the glyphs' square margin extends √2 times its radius.
-    if stroked { (weight * factor + contour) * stretch * std::f64::consts::SQRT_2 } else { 0.0 }
-}
-
-/// How far type in `n` can paint past its own geometric bounds when it paints past its visual
-/// bounds ([`type_reach_past`]), else 0. The reach of type in symbol art is cached per symbol,
-/// enlarged to include type changed by the instance's overrides, and stretched as the instance
-/// places it ([`SymbolBoxes::placed_stretch`]). Repeat copies stretch it as they are placed
-/// ([`vectorcraft_doc::RepeatSpec::reach_of_copies`]). Copies, spine-aligned steps and instances
-/// that don't keep the axes can turn it, which takes the corners of its box up to √2 as far. The
-/// copies are laid out but not made.
+/// How far type in `n` can paint past its own geometric bounds ([`effects::placed_type_reach`]),
+/// with type in perspective measured by its [`cull_bounds`].
 fn placed_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    placed_type_reach_in(symbols, n, true)
+    effects::placed_type_reach(symbols, n, cull_bounds)
 }
 
-/// [`placed_type_reach`] when `culls`. Else how far the type in `n` that has no effects of its own
-/// draws past its visual bounds, by the box of its letters, strokes and type path
-/// ([`own_drawn_box`]); type with effects is measured with them.
+/// [`placed_type_reach`] when `culls`, else [`drawn_type_reach`].
 fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
-    let members = |nodes: &[std::sync::Arc<Node>]| nodes.iter().map(|c| placed_type_reach_in(symbols, c, culls)).fold(0.0, f64::max);
+    if culls { placed_type_reach(symbols, n) } else { drawn_type_reach(symbols, n) }
+}
+
+/// How far the type in `n` that has no effects of its own draws past its visual bounds, by the box
+/// of its letters, strokes and type path ([`own_drawn_box`]); type with effects is measured with
+/// them.
+fn drawn_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    let members = |nodes: &[std::sync::Arc<Node>]| nodes.iter().map(|c| drawn_type_reach(symbols, c)).fold(0.0, f64::max);
     match &n.kind {
-        _ if !culls && !n.visible => 0.0,
-        NodeKind::Text(_) if !culls => {
-            if has_object_fx(n) {
-                0.0
-            } else {
-                letters_reach(symbols, n)
-            }
-        }
+        _ if !n.visible => 0.0,
+        NodeKind::Text(_) if has_object_fx(n) => 0.0,
+        NodeKind::Text(_) => letters_reach(symbols, n),
         // A clip hides what the members under its clipping path draw past it.
-        _ if !culls && n.clips() => n.children().and_then(|c| c.first()).map_or(0.0, |c| placed_type_reach_in(symbols, c, culls)),
-        NodeKind::Text(_) => {
-            let past = type_reach_past(symbols, n);
-            // The visual bounds hold the strokes' weight, which the copies of a Repeat stretch as well.
-            if past > 0.0 { past + past_box(n.visual_bounds_with(symbols), n.geometric_bounds_with(symbols)) } else { 0.0 }
-        }
+        _ if n.clips() => n.children().and_then(|c| c.first()).map_or(0.0, |c| drawn_type_reach(symbols, c)),
         NodeKind::SymbolInstance { symbol, xf } => {
             let measure = || {
                 symbols.measure_art(symbol, |art| {
                     // An instance draws its symbol's art even when that art itself is hidden.
-                    if culls || art.visible {
-                        return placed_type_reach_in(symbols, art, culls);
+                    if art.visible {
+                        return drawn_type_reach(symbols, art);
                     }
                     let mut shown = (**art).clone();
                     shown.visible = true;
-                    placed_type_reach_in(symbols, &shown, culls)
+                    drawn_type_reach(symbols, &shown)
                 })
             };
-            let reach = symbols.measured_width(if culls { "type reach" } else { "drawn type reach" }, symbol, measure).unwrap_or(0.0);
+            let reach = symbols.measured_width("drawn type reach", symbol, measure).unwrap_or(0.0);
             let overrides = &n.extras().symbol_overrides;
             let reach = if overrides.is_empty() {
                 reach
@@ -2114,10 +2063,7 @@ fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
                                 part
                             })
                         });
-                        parts
-                            .filter(|part| matches!(part.kind, NodeKind::Text(_)))
-                            .map(|part| placed_type_reach_in(symbols, &part, culls))
-                            .fold(reach, f64::max)
+                        parts.filter(|part| matches!(part.kind, NodeKind::Text(_))).map(|part| drawn_type_reach(symbols, &part)).fold(reach, f64::max)
                     })
                     .unwrap_or(0.0)
             };
@@ -2126,20 +2072,21 @@ fn placed_type_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
             reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 }
         }
         NodeKind::Repeat(r) => {
-            let reach: Vec<f64> = r.repeated().iter().map(|c| placed_type_reach_in(symbols, c, culls)).collect();
+            let reach: Vec<f64> = r.repeated().iter().map(|c| drawn_type_reach(symbols, c)).collect();
             r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
-            let room = blend_type_reach(n);
-            let reach = members(children).max(if culls { room } else { 0.0 });
+            let mut stroked = false;
+            n.walk_art(&mut |c| stroked |= matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke())));
+            let reach = members(children);
             let reach = if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach };
-            if culls || room <= 0.0 {
+            if !stroked {
                 return reach;
             }
             // A step between keys whose characters have strokes can take the weight of one and the
             // joins of another, and draw longer miter spikes than either.
             let steps = effects::measuring_effects(|| effects::expand_live(Some(symbols.document()), n));
-            steps.iter().map(|c| placed_type_reach_in(symbols, c, culls)).fold(reach, f64::max)
+            steps.iter().map(|c| drawn_type_reach(symbols, c)).fold(reach, f64::max)
         }
         _ => n.children().map_or(0.0, |c| members(c)),
     }
@@ -2421,9 +2368,10 @@ fn art_type_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, bent: bool, bake
 /// How far `measure` finds that the effects in the art of symbol instance `n` reach, given that art
 /// as the linear part of the instance's transform places it, as in [`art_effects_reach`], or through
 /// the symbol's 9-slice guides when that reaches farther ([`SymbolBoxes::place_for_reach`]). `symbols`
-/// keeps the reach of art without overrides as `kind` ([`SymbolBoxes::part_reach`]). Past the limit of
-/// [`SymbolBoxes::measure_unkept_reach`], art with overrides takes a reach kept for the paints that they
-/// change ([`SymbolBoxes::overridden_part_reach`]). Past the limit on placed objects the reach is
+/// keeps the reach of art without overrides as `kind`, for each scale of its strokes
+/// ([`SymbolBoxes::part_reach`]). Past the limit of [`SymbolBoxes::measure_unkept_reach`], art with
+/// overrides takes a reach kept for that scale and for the paints that they change
+/// ([`SymbolBoxes::overridden_part_reach`]). Past the limit on placed objects the reach is
 /// estimated from the art as it is stored. 0 for art without effects and any other kind of object.
 fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure: &dyn Fn(&Node) -> f64) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
@@ -2445,8 +2393,10 @@ fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure
         };
         let Some(map) = symbols.slice_map(symbol, linear) else { return whole() };
         match symbols.place_for_reach(&map, art) {
-            // The guides can leave a cell of art smaller than its natural size empty, so the reach
-            // that stands in for others past the limit takes in the art placed without them.
+            // An image has room for the effects on the art placed without the guides, as in
+            // [`art_effects_reach`], and Use Preview Bounds measures that room. The guides can also
+            // leave a cell of art smaller than its natural size empty, where the reach without them
+            // stands in for others past the limit.
             Some(sliced) => reach(sliced).max(whole()),
             None => reach(art.clone()) * std::f64::consts::SQRT_2 * symbols.placed_stretch(symbol, linear).max(1.0),
         }
@@ -2457,18 +2407,11 @@ fn placed_art_reach(symbols: &SymbolBoxes, n: &Node, kind: &'static str, measure
     {
         return reach;
     }
-    let measure = |linear: [f64; 4]| {
-        let shown = |art: &Arc<Node>| {
-            if overrides.is_empty() {
-                return past(art, linear);
-            }
-            let mut art = (**art).clone();
-            vectorcraft_doc::symbol_overrides::apply(&mut art, overrides);
-            past(&art, linear)
-        };
+    let measure = |strokes: f64, linear: [f64; 4]| {
+        let shown = |art: &Arc<Node>| past(&art_to_measure(art, overrides, strokes), linear);
         symbols.measure_art(symbol, shown).unwrap_or(0.0)
     };
-    symbols.overridden_part_reach(kind, symbol, overrides, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
+    symbols.overridden_part_reach(kind, symbol, overrides, n.art_stroke_scale(), [m0, m1, m2, m3], &measure)
 }
 
 /// [`art_effects_reach`] of symbol instance `n`, and when its own effects draw the type in its art as
@@ -2675,10 +2618,13 @@ fn path_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 /// art as the instance places it before its effects run: 0 when the art has no visible effects, and
 /// for any other kind of object. In Outline view it is also how far the members of a clip group or
 /// clipping layer in the art draw past the clip. The reach is the same wherever the art is moved
-/// to, so the art is placed by the linear part of the instance's transform alone, and `symbols`
-/// keeps the reach for each symbol and linear part, up to a limit ([`SymbolBoxes::effects_reach`],
-/// [`SymbolBoxes::outline_reach`]). When `culls`, the art counts with the room culling leaves
-/// ([`cull_bounds`]), else without the room for spikes that its strokes do not have
+/// to, so the art is placed by the linear part of the instance's transform alone, with the strokes in
+/// it scaled as the instance scales them ([`Node::art_stroke_scale`]), and `symbols` keeps the reach
+/// for each symbol, stroke scale and linear part, up to a limit ([`SymbolBoxes::effects_reach`],
+/// [`SymbolBoxes::outline_reach`]). Overrides that change a fill or a stroke can show or uncover
+/// effects, so outside Outline view the art is measured with the instance's overrides on it, and
+/// the reach is kept for the paints that they change. When `culls`, the art counts with the room
+/// culling leaves ([`cull_bounds`]), else without the room for spikes that its strokes do not have
 /// ([`unspiked_bounds`]).
 fn art_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     art_effects_reach_in(symbols, n, culls, false)
@@ -2686,17 +2632,16 @@ fn art_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 
 /// [`art_effects_reach`], measured as Preview draws the art when `baked` is true: in an envelope
 /// with Distort Appearance, which bakes the art's effects into its paths in Outline view too.
-/// The returned reach grows in proportion to any increase in the instance's art stroke scale above 1.
 fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: bool) -> f64 {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
     let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
-    let linear = [m0, m1, m2, m3];
+    let (linear, strokes) = ([m0, m1, m2, m3], n.art_stroke_scale());
     // Outline view draws no effects in a symbol's art, so they reach nowhere there, except in a
     // template layer in the art or in the art of a symbol an instance in it shows, which stays in
     // Preview. Outline view also draws the members of a clip group or clipping layer in that art
     // whole, past the clip that the instance's visual box stops at, with or without effects. Such
     // art is measured in Outline view, where the effects of the groups that hold a template layer
-    // are not drawn, once for each symbol and linear part up to the limit of
+    // are not drawn, once for each symbol, stroke scale and linear part up to the limit of
     // [`SymbolBoxes::outline_reach`], which keeps these reaches apart from the ones measured in
     // Preview, the mode an instance in a template layer is drawn in.
     if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) && !baked {
@@ -2705,34 +2650,36 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         {
             return 0.0;
         }
-        let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear, culls)).unwrap_or(0.0);
-        let reach = match culls {
-            true => symbols.outline_reach(symbol, linear, &measure),
-            false => symbols.part_reach("drawn outline", symbol, linear, &measure),
+        let measure = |strokes: f64, linear: [f64; 4]| {
+            let past = |art: &Arc<Node>| art_reach_past(symbols, art_to_measure(art, &[], strokes).into_owned(), linear, culls);
+            symbols.measure_art(symbol, past).unwrap_or(0.0)
         };
-        return reach * n.art_stroke_scale().max(1.0);
+        return match culls {
+            true => symbols.outline_reach(symbol, strokes, linear, &measure),
+            false => symbols.part_reach("drawn outline", symbol, strokes, linear, &measure),
+        };
     }
     // In Preview too, a layer in the art whose own Preview is off draws the members of its clips whole.
     if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) {
         return 0.0;
     }
-    let measure = |linear: [f64; 4]| {
+    let overrides = &n.extras().symbol_overrides;
+    let measure = |strokes: f64, linear: [f64; 4]| {
         let _preview =
             crate::placed_document::LayerMode::now().filter(|m| m.outline).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
-        symbols.measure_art(symbol, |art| art_reach_past(symbols, art, linear, culls)).unwrap_or(0.0)
+        let past = |art: &Arc<Node>| art_reach_past(symbols, art_to_measure(art, overrides, strokes).into_owned(), linear, culls);
+        symbols.measure_art(symbol, past).unwrap_or(0.0)
     };
-    let reach = match culls {
-        true => symbols.effects_reach(symbol, linear, &measure),
-        false => symbols.part_reach("drawn effects", symbol, linear, &measure),
-    };
-    reach * n.art_stroke_scale().max(1.0)
+    match culls {
+        true => symbols.effects_reach(symbol, overrides, strokes, linear, &measure),
+        false => symbols.overridden_part_reach("drawn effects", symbol, overrides, strokes, linear, &measure),
+    }
 }
 
-/// How far the effects in symbol art `art`, placed by the linear part `[m0, m1, m2, m3]`, paint past
-/// its visual bounds, on its farthest side, measured in the current layer mode, with the room
+/// How far the effects in `placed`, symbol art that the linear part `[m0, m1, m2, m3]` places, paint
+/// past its visual bounds, on its farthest side, measured in the current layer mode, with the room
 /// culling leaves when `culls`.
-fn art_reach_past(symbols: &SymbolBoxes, art: &Arc<Node>, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
-    let mut placed = (**art).clone();
+fn art_reach_past(symbols: &SymbolBoxes, mut placed: Node, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
     placed.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
     let b = if culls { cull_bounds(symbols, &placed) } else { unspiked_bounds(symbols, &placed) };
     past_box(b, placed.visual_bounds_with(symbols))
@@ -4268,7 +4215,7 @@ mod tests {
             assert!((479.999..500.0).contains(&measured), "culls {culls}, {measured}: the effect reaches 480, and 320 without the guides");
             let full = doc.symbol_boxes();
             for i in 0..4096 {
-                full.part_reach("other", "Holder", [1.0, 0.0, 0.0, 1.0 + f64::from(i)], &|_| 0.0);
+                full.part_reach("other", "Holder", 1.0, [1.0, 0.0, 0.0, 1.0 + f64::from(i)], &|_, _| 0.0);
             }
             let estimated = art_type_reach(&full, &placed, culls, true, false);
             assert!(estimated >= measured, "culls {culls}: {estimated} past the limit, {measured} measured");
@@ -4351,6 +4298,60 @@ mod tests {
                 assert!((measured - want).abs() < 0.01, "{name}, culls {culls}: measured {measured}, not {want}");
                 let past_limit = art_type_reach(&full, &outer, culls, true, false);
                 assert!((past_limit - measured).abs() < 0.01, "{name}, culls {culls}: {past_limit} past the limit, {measured} measured");
+            }
+        }
+    }
+
+    /// An instance inside a symbol scales the strokes in its art. The group in that art has a stroke
+    /// and a fill whose shadow reaches 20 pt right of its square. A 64 pt stroke covers the shadow,
+    /// and at an eighth of its weight it leaves 16 pt of it. An 8 pt stroke at twice its weight
+    /// leaves 12 pt. The reach is the same with overrides on the instance, also past the limit on
+    /// measures of nested instances with overrides.
+    #[test]
+    fn a_reach_counts_the_strokes_in_the_art_as_the_instance_scales_them() {
+        use vectorcraft_color::{Color, Paint};
+        let black = || Paint::solid(Color::BLACK);
+        let square = |d: &mut Document| {
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+            Node::path(d.alloc_id(), shape, Appearance::basic(black(), Paint::None, 0.0))
+        };
+        let instance =
+            |d: &mut Document, symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let add_symbol = |d: &mut Document, name: &str, members: Vec<Node>| {
+            let art = Arc::new(Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect()));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art });
+        };
+        let faded = |mut n: Node| {
+            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+            n
+        };
+        for (weight, scale, want) in [(64.0, 0.125, 16.0), (8.0, 2.0, 12.0)] {
+            let mut doc = Document::new(200.0, 200.0);
+            let leaf = square(&mut doc);
+            add_symbol(&mut doc, "Leaf", vec![leaf]);
+            let member = Arc::new(square(&mut doc));
+            let mut group = Node::group(doc.alloc_id(), vec![member]);
+            let stroke = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), weight));
+            group.appearance.items.extend([shadowed_fill(), stroke]);
+            let leaf = instance(&mut doc, "Leaf");
+            add_symbol(&mut doc, "Stroked", vec![group, leaf]);
+            let mut scaled = instance(&mut doc, "Stroked");
+            scaled.scale_art_strokes(scale);
+            add_symbol(&mut doc, "Scaled", vec![scaled.clone()]);
+            add_symbol(&mut doc, "Scaled and changed", vec![faded(scaled)]);
+            let outers = ["Scaled", "Scaled and changed"].map(|name| (name, faded(instance(&mut doc, name))));
+            let full = doc.symbol_boxes();
+            let mut refused = false;
+            full.measure_unkept_reach("Scaled", |_| {
+                refused = (0..20_000).any(|_| full.measure_unkept_reach("Stroked", |_| 0.0).is_none());
+                0.0
+            });
+            assert!(refused, "the boxes measure no more nested instances with overrides");
+            for (name, outer) in &outers {
+                for (boxes, limit) in [(&doc.symbol_boxes(), "within"), (&full, "past")] {
+                    let reach = art_type_reach(boxes, outer, false, true, false);
+                    assert!((reach - want).abs() < 0.01, "{name}, a stroke of {weight} scaled by {scale}, {limit} the limit: {reach}, not {want}");
+                }
             }
         }
     }

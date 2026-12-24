@@ -352,6 +352,20 @@ pub fn scales_art_strokes(inst: &Node) -> bool {
     inst.art_stroke_scale() != 1.0
 }
 
+/// Symbol art `art` with `overrides` on it and its strokes then scaled by `k`, as an instance with
+/// those overrides and that [`Node::art_stroke_scale`] shows it, to measure how far its effects
+/// reach. The art itself without overrides at a scale of 1.
+pub fn art_to_measure<'a>(art: &'a Node, overrides: &[SymbolOverride], k: f64) -> std::borrow::Cow<'a, Node> {
+    let mut shown = std::borrow::Cow::Borrowed(art);
+    if !overrides.is_empty() {
+        apply(shown.to_mut(), overrides);
+    }
+    if k != 1.0 {
+        scale_strokes_in(shown.to_mut(), k);
+    }
+    shown
+}
+
 /// Multiply the stroke weights and dash lengths of `n` and of every object in it by `k`, including
 /// type path paint and opacity mask art. Leave character strokes alone because they already scale
 /// with the instance's transform. The instances in it multiply their own [`Node::art_stroke_scale`] by `k`.
