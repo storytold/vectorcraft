@@ -298,8 +298,8 @@ impl Renderer {
         let call = f.view;
         let split_frame;
         let (f, screen) = match content.kept.and_then(|k| k.frame.map(|frame| (k.window, frame))) {
-            Some((window, (view, px))) => {
-                split_frame = Frame { exact_pans: true, view, visible: window, px, ..*f };
+            Some((window, (view, px, coarser))) => {
+                split_frame = Frame { exact_pans: true, view, visible: window, px, coarser, ..*f };
                 (&split_frame, view.transform_rect_bbox(window))
             }
             None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
@@ -341,7 +341,7 @@ impl Renderer {
         // raster grid (1 to 2400 ppi).
         let ppi = doc_raster_ppi(f.doc);
         let line = 72.0 / ppi;
-        let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
+        let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.own_px()));
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
@@ -419,7 +419,7 @@ impl Renderer {
         };
         // What the content reads (as the raster kept for it found it, else found now), with the
         // channels the effects run on and, under De-Interlace, Color Halftone (its dots are sized
-        // in the grid's pixels) or Rasterize, the resolution.
+        // in the grid's pixels) or Rasterize, the resolution, and what the least stroke width follows.
         let inputs = key.map(|key| {
             let reads = self.pixel_fx.get(&key).filter(|e| e.node.is(content.node)).map_or_else(|| Reads::of(content.node), |e| e.inputs.reads);
             let interlaced = chain
@@ -429,6 +429,7 @@ impl Renderer {
                 std::mem::discriminant(&channels),
                 interlaced.then_some(ppi.to_bits()),
                 plate.map(|p| p.generation),
+                f.coarser.to_bits(),
             ))
         });
         let interacting = f.opts.interacting;
@@ -514,7 +515,7 @@ impl Renderer {
         // The Blur Center lies in the object's bounds; a split stack's later part spreads `reach`
         // evenly, so the centre stays the same.
         let size = content.object.size().to_vec2();
-        let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
+        let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         let ((mut pm, grid), lobe_fallback) =
             with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));
@@ -1319,7 +1320,7 @@ impl Renderer {
         };
         // The image's pixels are the output's.
         let visible = whole_image.unwrap_or(rect);
-        let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
+        let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, coarser: 1.0, opts: &opts, output: view, ..*f };
         let mut off = frame.offscreen_context(w, h);
         let fixed_grid = self.rasterize_band_fixed_grid;
         self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
@@ -1550,7 +1551,7 @@ impl Renderer {
             RASTERIZED.with(|n| n.set(n.get() + 1));
             RASTERIZED_FROM_FRAME.with(|n| n.set(n.get() + 1));
         }
-        let opts = hard_edged(chain, frame.px).then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
+        let opts = hard_edged(chain, frame.own_px()).then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
         let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..*frame };
         let mut off = source.offscreen_context(w, h);
         self.inside_layer(|r| paint(r, &mut off, &source));
@@ -1794,7 +1795,7 @@ impl Renderer {
         let screen = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
         let device_reach = f.view.transform_rect_bbox(reach);
         let size = (ctx.width(), ctx.height());
-        let blur_pixels = blur / f.px;
+        let blur_pixels = blur / f.own_px();
         if !f.mt || device_reach.union(screen) != screen {
             if clipped {
                 self.note_view_sized_clip(f, reach);
