@@ -911,7 +911,7 @@ is VectorCraft's own.
   the surface laid out flat, without lighting, so Shade Artwork does not change the file.
   With Invisible Geometry it writes the mapped surfaces alone, clear around the
   art ([3D assets in mcp.md](mcp.md#3d-assets)). The file holds every surface, so the art on surfaces that the view hides
-  counts toward the limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
+  counts toward the export's limits below too. The file can then leave out art that the canvas draws, with a warning. With Invisible
   Geometry it does not write the faces in place of that art, and an object with nothing left to write is refused.
 - The canvas, picture and page exports, printing and **Object › Expand Appearance** draw the mapped art the same way. Renaming a symbol
   renames it in the maps, copying the object to another document brings the symbols its maps use, and Select All
@@ -919,8 +919,10 @@ is VectorCraft's own.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
   its mapped art. The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
-  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. The limits and the shading of the mapped art are
-  VectorCraft's own.
+  into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
+  counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,
+  bevels and Revolve's side together, and 400,000 path elements for each map there. The limits and the shading of the
+  mapped art are VectorCraft's own.
 
 ## Parameters (`effect.apply`, `effect.setParams`)
 
