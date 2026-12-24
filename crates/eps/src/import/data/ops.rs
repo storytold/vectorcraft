@@ -1099,6 +1099,7 @@ impl Interp<'_> {
             }
         };
         let colorize = self.mask_colorize(&s);
+        self.keep(colorize.as_ref().map_or(0, crate::import::graphics::paint_bytes))?;
         let px_bytes = if colorize.is_some() { 1 } else { 4 };
         self.alloc(ow * oh * px_bytes)?;
         if step > 1 {

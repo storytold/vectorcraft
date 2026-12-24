@@ -8,7 +8,7 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_doc::Document;
 
 use super::graphics::{GState, Out};
-use super::interp::{Interp, max_ops, with_live_limit};
+use super::interp::{Interp, max_ops, with_live_limit, with_ops_limit};
 use super::obj::{Obj, PsError, Res, live_bytes};
 
 /// An interpreter that ran `src`, and how that ended.
@@ -73,8 +73,15 @@ fn fax_rows_and_the_search_for_their_end_are_charged() {
     assert!(count > 8000, "{count} operations");
 }
 
+/// Paints in a gradient of 2,050 stops (about 160 KB), the most a stitched shading gives.
+const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> def \
+    /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] \
+    /Functions [ 1025 { F } repeat ] /Bounds [ 1 1 1024 { 1025 div } for ] >> >> def \
+    << /PatternType 2 /Shading S >> matrix makepattern setpattern";
+
 /// What a program holds counts for its memory however it was made: entries added to a dictionary,
-/// arrays and dictionaries built from operands, and the objects themselves when they are empty.
+/// arrays and dictionaries built from operands, the objects themselves when they are empty, and
+/// the gradient a graphics state object or a saved graphics state paints in.
 #[test]
 fn what_a_program_holds_is_limited() {
     let keep = |n: usize, made: &str| format!("/k {n} array def 0 1 {} {{ k exch {made} put }} for", n - 1);
@@ -88,9 +95,110 @@ fn what_a_program_holds_is_limited() {
         keep(100_000, "1 dict"),
         keep(100_000, "0 string"),
         keep(100_000, "gstate"),
+        format!("{GRADIENT} {}", keep(100, "gstate")),
+        format!("{GRADIENT} 100 {{ gsave }} repeat"),
     ] {
         let (mut it, end) = with_live_limit(4 << 20, || ran(&program));
         assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{program}");
+        it.release();
+    }
+}
+
+/// Each object drawn in a gradient, and each run of its type, holds a copy of the gradient, which
+/// counts for the program's 1 GiB of memory, as an image mask's or a gradient's copies of the name
+/// of its ink do. Type added to the path leaves no copy.
+#[test]
+fn the_paints_of_the_art_drawn_are_counted() {
+    // Is less than 2 MB of the memory left?
+    let nearly_all = |paint: &str, drawing: &str| {
+        let src = format!("{paint} /Helvetica findfont 10 scalefont setfont 0 0 moveto {drawing}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{drawing}");
+        let full = it.alloc((1 << 30) - 2_000_000).is_err();
+        it.release();
+        full
+    };
+    let characters = "ab".repeat(20);
+    let tracked = format!("({characters}) [{}] xshow", "10 20 ".repeat(20));
+    let changed = format!("0 setgray {{ pop pop 0 1 rmoveto S2 setpattern }} ({characters}) kshow");
+    let gradient = format!("{GRADIENT} /S2 << /PatternType 2 /Shading S >> matrix makepattern def");
+    let outlines = "/Ryumin-Light-90ms-RKSJ-H findfont 20 scalefont setfont 20 { <4142> false charpath newpath 0 0 moveto } repeat".to_string();
+    for drawing in ["", &outlines] {
+        assert!(!nearly_all(&gradient, drawing), "{drawing}");
+    }
+    for drawing in
+        ["20 { 0 0 9 9 rectfill } repeat", "20 { 0 0 9 9 rectstroke } repeat", "20 { S shfill } repeat", "20 { (A) show } repeat", &tracked, &changed]
+    {
+        assert!(nearly_all(&gradient, drawing), "{drawing}");
+    }
+    // An ink with a name of 60,000 characters.
+    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
+    let linear = "<< /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
+    let patterns = format!("20 {{ << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern }} repeat");
+    assert!(!nearly_all(ink, ""));
+    for drawing in ["40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat", &patterns] {
+        assert!(nearly_all(ink, drawing), "{drawing}");
+    }
+}
+
+/// Art in a plain color is still drawn when an image left out has used up the memory.
+#[test]
+fn a_plain_color_needs_none_of_the_memory() {
+    let (mut it, end) = ran("");
+    assert_eq!(end, Ok(()));
+    assert!(it.alloc(usize::MAX).is_err());
+    assert_eq!(it.keep(0), Ok(()));
+    assert!(it.keep(1).is_err());
+    it.release();
+}
+
+/// Copying the gradient painted in is charged by its bytes, also when the copy is dropped at once,
+/// so a loop of such copies runs out of the operation budget.
+#[test]
+fn copying_a_gradient_is_charged() {
+    let count = |copies: &str| spent(&format!("{GRADIENT} /Helvetica findfont 10 scalefont setfont {copies} false"), false);
+    let without = count("");
+    for copies in [
+        "100 { gsave grestore } repeat",
+        "100 { gstate pop } repeat",
+        "gstate dup 100 { dup currentgstate pop } repeat pop pop",
+        "gstate 100 { dup setgstate } repeat pop",
+        "100 { 0 0 moveto 9 9 lineto strokepath newpath } repeat",
+        "100 { (A) stringwidth pop pop } repeat",
+    ] {
+        let copying = count(copies) - without;
+        assert!(copying > 60_000, "{copies}: {copying} operations");
+    }
+}
+
+/// A limit that only the last operation goes past ends the program with its error, not as if it
+/// had run to its end.
+#[test]
+fn a_limit_passed_at_the_end_of_the_program_is_an_error() {
+    // What the interpreter holds before the program makes anything.
+    let before = live_bytes();
+    let (mut it, end) = ran("");
+    assert_eq!(end, Ok(()));
+    let empty = live_bytes() - before;
+    it.release();
+    drop(it);
+    for (src, expected) in [("", Ok(())), ("gstate", Err(PsError::Limit("the program uses too much memory")))] {
+        let (mut it, end) = with_live_limit(empty, || ran(src));
+        assert_eq!(end, expected, "{src}");
+        it.release();
+    }
+    // The operations run out in the filters of an image read at a lower resolution, which is then
+    // left out.
+    for filters in ["/RunLengthDecode filter", "/ASCIIHexDecode filter /LZWDecode filter"] {
+        let operands = format!("0 1 20000 {{ pop }} for 10000 10000 8 [1 0 0 1 0 0] currentfile {filters}");
+        let (mut it, end) = ran(&operands);
+        assert_eq!(end, Ok(()), "{filters}");
+        let used = max_ops() + 64 * operands.len() as u64 - it.ops_left();
+        it.release();
+        let src = format!("{operands} image");
+        // Each run of a filter costs 256 operations.
+        let (mut it, end) = with_ops_limit(used + 100 - 64 * src.len() as u64, || ran(&src));
+        assert_eq!(end, Err(PsError::Limit("the program runs too long")), "{filters}");
         it.release();
     }
 }

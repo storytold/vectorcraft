@@ -56,9 +56,25 @@ pub(crate) fn process(space: &Space, c: &[f64]) -> Option<Color> {
     })
 }
 
+/// The bytes a copy of `paint` takes besides [`Paint`] itself: a gradient with its stops, and the
+/// names of swatches.
+pub(crate) fn paint_bytes(paint: &Paint) -> usize {
+    let name = |swatch: &Option<String>| swatch.as_ref().map_or(0, String::len);
+    match paint {
+        Paint::None => 0,
+        Paint::Solid { swatch, .. } => name(swatch),
+        Paint::Gradient(g) => {
+            let stops = g.gradient.stops.as_slice();
+            std::mem::size_of_val(&**g) + std::mem::size_of_val(stops) + name(&g.swatch) + stops.iter().map(|s| name(&s.swatch)).sum::<usize>()
+        }
+        Paint::Pattern { pattern, .. } => pattern.len(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
-    /// What this copy counts for, when it is a graphics state object's ([`GState::to_object`]).
+    /// What this copy counts for, when it is a graphics state object's ([`GState::to_object`]), or
+    /// its paint when `gsave` saved it.
     pub live: Live,
     /// User space → PostScript's default space.
     pub ctm: Affine,
@@ -124,6 +140,7 @@ impl GState {
     pub fn to_object(&self) -> Obj {
         let bytes = std::mem::size_of::<Self>()
             + std::mem::size_of_val(self.comps.as_slice())
+            + paint_bytes(&self.paint)
             + std::mem::size_of_val(self.path.elements())
             + std::mem::size_of_val(self.clips.as_slice())
             + std::mem::size_of_val(self.saved_clips.as_slice());

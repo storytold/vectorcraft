@@ -137,6 +137,7 @@ impl Interp<'_> {
                                 c
                             }
                         };
+                        self.spend_bytes(one.len())?;
                         Paint::Solid { color: full.tinted(t), swatch: Some(one.to_string()), tint: t }
                     }
                     _ => Paint::solid(self.tint_color(alt, tint, comps)?),
@@ -151,6 +152,12 @@ impl Interp<'_> {
             Space::Pattern(_) => Paint::None,
             s => Paint::solid(process(s, comps).unwrap_or(Color::BLACK)),
         })
+    }
+
+    /// Count `bytes` that a paint or a type style takes ([`super::paint_bytes`]) in the art drawn.
+    /// Most take none, and are drawn also when an image left out has used up the memory.
+    pub fn keep(&mut self, bytes: usize) -> Res {
+        if bytes == 0 { Ok(()) } else { self.alloc(bytes) }
     }
 
     /// The alternate colour of inks at `comps`, through the tint transform.
@@ -343,9 +350,12 @@ impl Interp<'_> {
                 let comps = self.eval(&f, &[d0 + (d1 - d0) * (t - 1e-9)], 0)?;
                 let before = stop(self.paint_of(&space, &comps)?, offset);
                 if before.color != stop(paint.clone(), offset).color {
+                    self.keep(super::paint_bytes(&paint))?;
                     stops.push(before);
                 }
             }
+            // Each stop has a copy of its ink's name.
+            self.keep(super::paint_bytes(&paint))?;
             stops.push(stop(paint, offset));
         }
         let (gk, geom) = if radial {

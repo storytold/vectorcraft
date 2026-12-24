@@ -332,7 +332,9 @@ impl<'a> Interp<'a> {
     /// Run the program to its end, its first `showpage` or `quit`.
     pub fn run(&mut self) -> Res {
         loop {
-            let Some(o) = self.lex.next()? else { return Ok(()) };
+            // The end counts as an operation, so a limit that the last one went past, or that an image
+            // left out hid, ends the program with its error.
+            let Some(o) = self.lex.next()? else { return self.tick() };
             let o = self.scanned(o, self.lex.immediate)?;
             // A group begins before its `u` runs (`Some(true)`) and ends after its `U`
             // has (`Some(false)`).
