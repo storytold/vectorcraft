@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
+use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
@@ -16,7 +17,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
 use crate::print::fonts::{FontJob, UsedGlyphs, font_name};
-use crate::ps::{self, clip_op, fill_op, push_nums, push_path};
+use crate::ps::{self, clip_op, fill_op, push_nums, push_path, push_unpainted};
 use crate::{EpsOptions, Level, Overprint};
 
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
@@ -192,11 +193,13 @@ impl Space {
 
 /// The color space a gradient's stops are written in: a process space, or one defined in the
 /// setup (a spot color's Separation space or a DeviceN space of spot and process inks) by name,
-/// with its number of components.
+/// with its number of components. At Level 2 it can be the tints of spot inks of these RGB colors
+/// at 100%, written in RGB as the inks printed over each other ([`overprinted`]).
 #[derive(Clone, Debug, PartialEq)]
 enum GradientSpace {
     Process(Space),
     Inks(String, usize),
+    Overprint(Vec<[f32; 3]>),
 }
 
 impl GradientSpace {
@@ -204,6 +207,7 @@ impl GradientSpace {
         match self {
             GradientSpace::Process(s) => s.n(),
             GradientSpace::Inks(_, n) => *n,
+            GradientSpace::Overprint(inks) => inks.len(),
         }
     }
 
@@ -211,7 +215,7 @@ impl GradientSpace {
     fn paper(&self, c: &[f32]) -> bool {
         match self {
             GradientSpace::Process(space) => space.paper(c),
-            GradientSpace::Inks(..) => c.iter().all(|v| *v <= 0.0),
+            GradientSpace::Inks(..) | GradientSpace::Overprint(_) => c.iter().all(|v| *v <= 0.0),
         }
     }
 }
@@ -227,6 +231,44 @@ type RawStops = Vec<(f32, Vec<f32>)>;
 enum Ink {
     Process(Space, [f32; 4]),
     Spot { space: usize, tint: f32 },
+}
+
+/// A spot colour space defined in the setup.
+struct SpotInk {
+    /// The swatch's name.
+    name: String,
+    /// The colorant the space names ([`Scene::colorant_name`]).
+    colorant: String,
+    /// The ink's CMYK equivalent at 100%.
+    cmyk: [f32; 4],
+    /// The ink's RGB color at 100% when that is its alternate ([`Scene::rgb_alternate`]); `None`
+    /// when its alternate is `cmyk`.
+    rgb: Option<[f32; 3]>,
+}
+
+impl SpotInk {
+    /// The alternate color space and the tint transform of the ink's Separation space.
+    fn alternate(&self) -> String {
+        if let Some(rgb) = self.rgb {
+            // The tint takes light away from white.
+            let [r, g, b] = rgb.map(|v| ps::num(light_taken(v)));
+            return format!("/DeviceRGB {{dup {r} mul 1 exch sub exch dup {g} mul 1 exch sub exch {b} mul 1 exch sub}}");
+        }
+        let [c, m, y, k] = self.cmyk.map(|v| ps::num(f64::from(v)));
+        format!("/DeviceCMYK {{dup {c} mul exch dup {m} mul exch dup {y} mul exch {k} mul}}")
+    }
+}
+
+/// How much of the light of an RGB component an ink of component `v` takes away at 100%.
+fn light_taken(v: f32) -> f64 {
+    1.0 - f64::from(v)
+}
+
+/// The RGB color of `tints` of the spot inks `inks` (their RGB colors at 100%) printed over each
+/// other: each component is the product of the light each ink leaves of it, as the tint transform
+/// of [`Scene::device_n_space`] works it out.
+fn overprinted(inks: &[[f32; 3]], tints: &[f32]) -> [f32; 3] {
+    inks.iter().zip(tints).fold([1.0; 3], |left, (ink, tint)| std::array::from_fn(|j| left[j] * (1.0 - tint * (1.0 - ink[j]))))
 }
 
 /// One drawing of an overprinting colorized image: the name of the color space it is drawn in
@@ -274,9 +316,8 @@ pub(crate) struct Scene<'a> {
     cms: Arc<vectorcraft_color::cms::Cms>,
     body: String,
     setup: String,
-    /// Spot colour spaces defined in the setup (`VCsp<i>`): swatch name, colorant name
-    /// ([`Scene::colorant_name`]) and CMYK equivalent.
-    spots: Vec<(String, String, [f32; 4])>,
+    /// Spot colour spaces defined in the setup (`VCsp<i>`).
+    spots: Vec<SpotInk>,
     /// DeviceN color spaces defined in the setup (`VCdn<i>`), as their definitions.
     device_n: Vec<String>,
     warnings: Vec<String>,
@@ -453,12 +494,7 @@ impl<'a> Scene<'a> {
                 has_image_arrays |= level == Level::Two;
             }
         }
-        let custom = self
-            .spots
-            .iter()
-            .filter(|(n, ..)| n != vectorcraft_color::swatch::REGISTRATION)
-            .map(|(_, colorant, cmyk)| (colorant.clone(), *cmyk))
-            .collect();
+        let custom = self.spots.iter().filter(|s| s.name != vectorcraft_color::swatch::REGISTRATION).map(|s| (s.colorant.clone(), s.cmyk)).collect();
         Page { setup: self.setup, body: self.body, custom, warnings: self.warnings, has_image_arrays, fonts: self.used }
     }
 
@@ -510,32 +546,50 @@ impl<'a> Scene<'a> {
     /// The index of the Separation colour space of spot swatch (or Registration) `name`, defined
     /// in the setup the first time; `None` when `name` is neither.
     fn spot_space(&mut self, name: &str) -> Option<usize> {
-        if let Some(i) = self.spots.iter().position(|(n, ..)| n == name) {
+        if let Some(i) = self.spots.iter().position(|s| s.name == name) {
             return Some(i);
         }
-        let registration = name == vectorcraft_color::swatch::REGISTRATION;
-        let cmyk = if registration {
-            [1.0; 4]
+        let i = self.spots.len();
+        let spot = if name == vectorcraft_color::swatch::REGISTRATION {
+            let _ = writeln!(self.setup, "/VCsp{i} [/Separation /All /DeviceCMYK {{dup dup dup}}] def");
+            SpotInk { name: name.to_string(), colorant: "All".to_string(), cmyk: [1.0; 4], rgb: None }
         } else {
             let doc = self.doc;
             let sw = doc.swatch(name).filter(|s| s.spot)?;
             let color = doc.linked_color(sw.paint.color()?, true);
-            self.cms.to_cmyk(&color, self.cms.settings().intent).map(unit)
-        };
-        let i = self.spots.len();
-        let _ = write!(self.setup, "/VCsp{i} [/Separation ");
-        let colorant = if registration {
-            self.setup.push_str("/All /DeviceCMYK {dup dup dup}");
-            "All".to_string()
-        } else {
+            let cmyk = self.cms.to_cmyk(&color, self.cms.settings().intent).map(unit);
             let colorant = self.colorant_name(name);
-            let [c, m, y, k] = cmyk.map(|v| ps::num(f64::from(v)));
-            let _ = write!(self.setup, "{} cvn /DeviceCMYK {{dup {c} mul exch dup {m} mul exch dup {y} mul exch {k} mul}}", ps::string(&colorant));
-            colorant
+            let rgb = self.rgb_alternate(&color, &colorant);
+            let spot = SpotInk { name: name.to_string(), colorant, cmyk, rgb };
+            let _ = writeln!(self.setup, "/VCsp{i} [/Separation {} cvn {}] def", ps::string(&spot.colorant), spot.alternate());
+            spot
         };
-        self.setup.push_str("] def\n");
-        self.spots.push((name.to_string(), colorant, cmyk));
+        self.spots.push(spot);
         Some(i)
+    }
+
+    /// The RGB alternate of a spot ink of color `c` written as `colorant`: `c` as a plain fill is
+    /// written, so the ink's art has the color of a plain fill. `None` when its alternate is CMYK:
+    /// a plain fill of `c` isn't written in RGB, or the ink has the name of a process ink, on whose
+    /// plate it prints.
+    fn rgb_alternate(&self, c: &Color, colorant: &str) -> Option<[f32; 3]> {
+        if PROCESS_PLATES.contains(&colorant) {
+            return None;
+        }
+        match self.process(c) {
+            Ink::Process(Space::Rgb, [r, g, b, _]) => Some([r, g, b]),
+            _ => None,
+        }
+    }
+
+    /// The RGB alternate of spot swatch `name` ([`Self::rgb_alternate`]), without defining its
+    /// Separation space; `None` when it has a CMYK one or `name` isn't a spot swatch.
+    fn spot_rgb(&self, name: &str) -> Option<[f32; 3]> {
+        if name == vectorcraft_color::swatch::REGISTRATION {
+            return None;
+        }
+        let sw = self.doc.swatch(name).filter(|s| s.spot)?;
+        self.rgb_alternate(&self.doc.linked_color(sw.paint.color()?, true), &self.colorant_name(name))
     }
 
     /// The colorant name spot swatch `name` is written under: its own name, except that `All`
@@ -627,10 +681,12 @@ impl<'a> Scene<'a> {
             return;
         }
         // Off the region, an object is still written when brush art painted along its brushed
-        // strokes, or those of the objects in it, can reach the region.
+        // strokes, or those of the objects in it, can reach the region, or when its type can
+        // paint past its box onto the region.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
+        let reach = || vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
         match n.visual_bounds_with(&self.symbols) {
-            Some(b) if !force && off(b, 0.0) && off(b, vectorcraft_brush::reach_within(n)) => return,
+            Some(b) if !force && off(b, 0.0) && off(b, reach()) => return,
             None if !n.is_container() => return,
             _ => {}
         }
@@ -829,6 +885,9 @@ impl<'a> Scene<'a> {
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
+        }
+        if n.appearance.keeps_outline() {
+            push_unpainted(&mut self.body, bp, rule);
         }
         let bounds = bp.bounding_box();
         for item in n.appearance.items.iter().filter(|i| i.opacity() > 0.0) {
@@ -1311,7 +1370,9 @@ impl<'a> Scene<'a> {
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
     /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
     /// spot ink, and, with a warning, for one whose inks can't be kept or that is mixed by the
-    /// Perceptual method or around the hue wheel; it is then written in process colors.
+    /// Perceptual method or around the hue wheel; it is then written in process colors. At Level 2,
+    /// also with a warning, spot inks that would share an RGB alternate at Level 3 give their tints
+    /// to be written in RGB ([`GradientSpace::Overprint`]), so both levels have the same colors.
     fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
         let doc = self.doc;
         let spot_of = |s: &vectorcraft_color::GradientStop| -> Option<String> {
@@ -1384,7 +1445,10 @@ impl<'a> Scene<'a> {
             GradientSpace::Inks(format!("VCsp{i}"), 1)
         } else if self.o.level != Level::Three {
             self.warn(SPOT_GRADIENTS_L2);
-            return None;
+            if !process.is_empty() {
+                return None;
+            }
+            GradientSpace::Overprint(names.iter().map(|n| self.spot_rgb(n)).collect::<Option<_>>()?)
         } else {
             let Some(space) = self.device_n_space(&process, &names) else {
                 self.warn(SPOT_GRADIENTS_SHARED);
@@ -1407,28 +1471,31 @@ impl<'a> Scene<'a> {
     }
 
     /// A DeviceN color space of process inks `process` (indices into CMYK) and spot inks `names`,
-    /// defined in the setup the first time, each spot ink under the colorant name and with the
-    /// CMYK equivalent its Separation space has. `None` when a spot ink has no Separation space,
-    /// two colorants share a name, a spot ink's colorant has the name of a process ink, `All` or
-    /// `None`, or there are more than [`MAX_DEVICE_N`] colorants.
+    /// defined in the setup the first time, each spot ink under the colorant name its Separation
+    /// space has. The space has one alternate for all of its inks: RGB when each one is a spot ink
+    /// whose Separation space has an RGB alternate, else CMYK, with each spot ink's CMYK
+    /// equivalent. `None` when a spot ink has no Separation space, two colorants share a name, a
+    /// spot ink's colorant has the name of a process ink, `All` or `None`, or there are more than
+    /// [`MAX_DEVICE_N`] colorants.
     fn device_n_space(&mut self, process: &[usize], names: &[String]) -> Option<GradientSpace> {
-        const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
         if process.len() + names.len() > MAX_DEVICE_N {
             return None;
         }
-        let mut colorants: Vec<String> = process.iter().map(|&i| PROCESS[i].to_string()).collect();
+        let mut colorants: Vec<String> = process.iter().map(|&i| PROCESS_PLATES[i].to_string()).collect();
         let mut weights: Vec<[f32; 4]> = process.iter().map(|&i| [0, 1, 2, 3].map(|j| if i == j { 1.0 } else { 0.0 })).collect();
         let spots: Vec<String> = names.iter().map(|n| self.colorant_name(n)).collect();
         for (i, name) in spots.iter().enumerate() {
-            if PROCESS.contains(&name.as_str()) || name == "All" || name == "None" || spots[..i].contains(name) {
+            if PROCESS_PLATES.contains(&name.as_str()) || name == "All" || name == "None" || spots[..i].contains(name) {
                 return None;
             }
         }
+        let mut lights: Vec<[f32; 3]> = vec![];
         for name in names {
             let i = self.spot_space(name)?;
-            let (_, colorant, cmyk) = self.spots.get(i)?;
-            colorants.push(colorant.clone());
-            weights.push(*cmyk);
+            let spot = self.spots.get(i)?;
+            colorants.push(spot.colorant.clone());
+            weights.push(spot.cmyk);
+            lights.extend(spot.rgb);
         }
         let mut def = String::from("[/DeviceN [");
         for (i, c) in colorants.iter().enumerate() {
@@ -1438,17 +1505,29 @@ impl<'a> Scene<'a> {
                 let _ = write!(def, "{} cvn ", ps::string(c));
             }
         }
-        // The tint transform: the components into an array, then each CMYK ink the sum of the
-        // components times their amounts of it.
+        // The tint transform: the components into an array, then each component of the alternate.
         let n = weights.len();
-        let _ = write!(def, "] /DeviceCMYK {{{n} array astore");
-        for j in 0..4 {
-            def.push_str(" 0");
-            for (i, w) in weights.iter().enumerate().filter(|(_, w)| w[j] > 0.0) {
-                let _ = write!(def, " {} index {i} get {} mul add", j + 1, ps::num(f64::from(w[j])));
+        if lights.len() == n {
+            // Each RGB component is the product of the light each ink leaves of it.
+            let _ = write!(def, "] /DeviceRGB {{{n} array astore");
+            for j in 0..3 {
+                def.push_str(" 1");
+                for (i, light) in lights.iter().enumerate().filter(|(_, l)| l[j] < 1.0) {
+                    let _ = write!(def, " {} index {i} get {} mul 1 exch sub mul", j + 1, ps::num(light_taken(light[j])));
+                }
             }
+            def.push_str(" 4 -1 roll pop}]");
+        } else {
+            // Each CMYK ink is the sum of the components times their amounts of it.
+            let _ = write!(def, "] /DeviceCMYK {{{n} array astore");
+            for j in 0..4 {
+                def.push_str(" 0");
+                for (i, w) in weights.iter().enumerate().filter(|(_, w)| w[j] > 0.0) {
+                    let _ = write!(def, " {} index {i} get {} mul add", j + 1, ps::num(f64::from(w[j])));
+                }
+            }
+            def.push_str(" 5 -1 roll pop}]");
         }
-        def.push_str(" 5 -1 roll pop}]");
         let i = match self.device_n.iter().position(|d| *d == def) {
             Some(i) => i,
             None => {
@@ -1789,6 +1868,8 @@ impl<'a> Scene<'a> {
         let name = match space {
             GradientSpace::Process(s) => s.name(),
             GradientSpace::Inks(name, _) => name,
+            // Level 2 only, which has no smooth shadings.
+            GradientSpace::Overprint(_) => return,
         };
         ps::push_shading(&mut self.body, kind, name, coords, space.n(), stops);
     }
@@ -1815,6 +1896,10 @@ impl<'a> Scene<'a> {
                 let _ = write!(self.body, "{name} setcolorspace ");
                 push_nums(&mut self.body, &c.iter().map(|v| f64::from(*v)).collect::<Vec<_>>());
                 self.line("setcolor");
+            }
+            GradientSpace::Overprint(inks) => {
+                let [r, g, b] = overprinted(inks, c);
+                self.set_ink(Ink::Process(Space::Rgb, [r, g, b, 0.0].map(unit)));
             }
         }
     }

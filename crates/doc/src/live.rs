@@ -64,13 +64,14 @@ pub use envelope::{
     envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
 pub use expand::{
-    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
-    expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_bounded, expanded_group_charged,
-    expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged, expanded_repeat_group_drawing, generation_refusals,
-    is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, reserve_placement_work, subtree_has_live,
-    with_generation_budget, with_placement_work,
+    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, charging_unreserved, counts_work,
+    expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
+    expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
+    expanded_repeat_group_drawing, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
+    reserve_copy_work, reserve_placement_work, subtree_has_live, with_generation_budget, with_inner_placement_work, with_placement_work,
+    without_second_charge,
 };
-pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
+pub(crate) use expand::{expanded_clip_group, max_char_reach, max_outset, max_outset_enveloped, max_outset_turned, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{
@@ -418,6 +419,7 @@ mod tests {
         path.close_path();
         let c = Coons::from_top_object(&PathData::from_bezpath(&path), Some([0, 1, 2, 4])).unwrap();
         let [u, v] = c.places();
+        assert!(u.len() > 1 && v.len() > 1, "{u:?} {v:?}");
         assert!(u.first() == Some(&0.0) && u.last() == Some(&1.0) && u.windows(2).all(|w| w[0] < w[1]), "{u:?}");
         assert!(v.first() == Some(&0.0) && v.last() == Some(&1.0) && v.windows(2).all(|w| w[0] < w[1]), "{v:?}");
         for w in u.windows(2) {
@@ -615,6 +617,7 @@ mod tests {
         path.transform(Affine::FLIP_X);
         let c = Coons::from_top_object(&path, Some([1, 2, 3, 4])).unwrap();
         let want = [(-30.0, 0.0), (-100.0, 0.0), (-100.0, 50.0), (0.0, 50.0)].map(Point::from);
+        // test-lint: allow all-unguarded corners gives [Point; 4]
         assert!(c.corners().iter().zip(want).all(|(p, q)| p.distance(q) < 1e-9), "{:?}", c.corners());
         let p = c.eval(0.5, 0.5);
         assert!(p.distance(Point::new(-50.0, 17.5)) < 1e-9, "{p:?}");

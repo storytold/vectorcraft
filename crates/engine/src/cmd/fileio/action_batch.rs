@@ -536,10 +536,10 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => Err(bad(C, "`source` must be `folder` or `datasets`")),
     };
-    let result = match &log {
+    let result = crate::file_access::with_written_contents(|| match &log {
         Some(log) => log.while_playing(s, play),
         None => play(s),
-    }?;
+    })?;
     s.note_journal(RESOLVED_STEPS, Value::Object(captured.into_inner().rows));
     Ok(result)
 }
@@ -868,8 +868,9 @@ fn listed_name(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::ffi
 /// to a folder, fails. So a write
 /// that the names Batch picks do not foresee fails instead of replacing a file that was in the
 /// folder before the batch, such as an artboard file named after an artboard a step renamed. A write
-/// through a link is checked at the file the link leads to as well. An image an SVG links to whose
-/// file holds its bytes already is not written again ([`super::export_names::holds_bytes`]).
+/// through a link is checked at the file the link leads to as well. An image that an SVG, DXF or DWG
+/// file links to is not written again when its file can be read and holds its bytes already
+/// ([`super::export_names::holds_bytes`]).
 #[cfg(not(target_arch = "wasm32"))]
 struct KeptFiles {
     /// The destination folder, with its links followed.
@@ -1189,13 +1190,15 @@ fn play_checking_saves(s: &mut Session, run: &Run<'_>, params: &Value, source: &
 /// of another document wrote, or that any other step of the run wrote. A file counts while the name
 /// it was written at still opens it ([`same_file`]), also after another step wrote it again, so a
 /// name the folder opens as that file matches it. A save may write again the files an earlier save
-/// of its document wrote in its own pass.
+/// of its document wrote in its own pass. It may also write again an image that an SVG, DXF or DWG
+/// file links to when the batch last wrote the same bytes to it and cannot read it back
+/// ([`super::export_names::write_image_again`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn checking_saves<T>(run: &Run<'_>, source: &str, save: std::rc::Rc<std::cell::Cell<Option<u64>>>, check: bool, f: impl FnOnce() -> T) -> T {
     let (saving, written, pass) = (save.clone(), run.written.clone(), source.to_string());
     let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &std::path::Path| {
         let document = saving.get();
-        if !check || document.is_none() {
+        if !check || document.is_none() || crate::file_access::is_writing_again() {
             return Ok(());
         }
         // A save that makes a new file replaces nothing.
@@ -5013,6 +5016,78 @@ mod tests {
         }
     }
 
+    /// Two source files link the same image in a folder that the batch may write but not read:
+    /// the later source's save writes the same image again.
+    #[test]
+    fn batch_saves_link_one_image_in_a_folder_the_batch_may_only_write() {
+        use vectorcraft_testkit::TempDir;
+
+        let src = TempDir::new("write-only-linked-src");
+        let mut s = super::super::tests_svg::image_session();
+        for name in ["a.svg", "b.svg"] {
+            s.execute("file.saveCopy", &json!({"path": src.join(name).to_string_lossy(), "format": "svg", "images": "embed"})).unwrap();
+        }
+        let probe = TempDir::new("write-only-linked-probe");
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": src.join("a.svg").to_string_lossy()})).unwrap();
+        let r = s.execute("document.export", &json!({"path": probe.join("a.svg").to_string_lossy(), "images": "link"})).unwrap();
+        let image = std::path::PathBuf::from(r["linked"][0].as_str().unwrap());
+        let name = image.file_name().unwrap();
+        let steps = TempDir::new("write-only-linked-steps");
+        let step = steps.join("step.svg");
+        let step = step.to_string_lossy();
+        for (tag, options, params) in [
+            ("step", json!({"stopOnError": false}), json!({"format": "svg", "images": "link"})),
+            // The step's options are the ones the Folder destination's save uses.
+            (
+                "folder",
+                json!({"destination": "folder", "overrideSave": false, "stopOnError": false}),
+                json!({"path": step, "format": "svg", "images": "link"}),
+            ),
+        ] {
+            let dest = TempDir::new(&format!("write-only-linked-{tag}"));
+            let roots = crate::file_access::AutomationRoots::new(&[src.as_path()], &[dest.as_path(), steps.as_path()]).unwrap();
+            let commands = json!([{"command": "file.saveAs", "params": params}]);
+            let r = crate::file_access::confine(roots.as_ref(), || batch_into(&src, &dest, options, commands));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            let mut expected = vec!["a.svg".to_string(), "b.svg".to_string(), name.to_string_lossy().into_owned()];
+            expected.sort();
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join(name)).unwrap(), std::fs::read(&image).unwrap(), "{tag}: {r}");
+        }
+    }
+
+    /// The Folder destination exports DXF sources with their images beside them: two drawings with
+    /// the same images are both written to a folder that the batch may write but not read.
+    #[test]
+    fn batch_exports_dxf_sources_with_one_image_into_a_folder_the_batch_may_only_write() {
+        use vectorcraft_testkit::TempDir;
+
+        let linked = super::super::tests_dxfimport::Linked::new("batch-write-only");
+        let plan = std::path::PathBuf::from(linked.drawing());
+        let src = plan.parent().unwrap();
+        std::fs::copy(&plan, src.join("second.dxf")).unwrap();
+        let probe = TempDir::new("write-only-dxf-probe");
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"path": plan.to_string_lossy()})).unwrap();
+        let r = s.execute("document.export", &json!({"path": probe.join("plan.dxf").to_string_lossy(), "format": "dxf"})).unwrap();
+        let images: Vec<_> = r["linked"].as_array().unwrap().iter().map(|p| std::path::PathBuf::from(p.as_str().unwrap())).collect();
+        assert!(!images.is_empty(), "{r}");
+
+        let dest = TempDir::new("write-only-dxf");
+        let roots = crate::file_access::AutomationRoots::new(&[src], &[dest.as_path()]).unwrap();
+        let options = json!({"destination": "folder", "stopOnError": false});
+        let r = crate::file_access::confine(roots.as_ref(), || batch_into(src, &dest, options, json!([{"command": "object.unlockAll"}])));
+        assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r}");
+        let mut expected = file_names(&probe);
+        expected.push("second.dxf".into());
+        expected.sort();
+        assert_eq!(file_names(&dest), expected, "{r}");
+        for image in &images {
+            assert_eq!(std::fs::read(dest.join(image.file_name().unwrap())).unwrap(), std::fs::read(image).unwrap(), "{r}");
+        }
+    }
+
     /// The Folder destination's files count as written: when an artboard renamed by a step gives a
     /// later file's artboard file the name of an earlier file's save, the later save fails.
     #[test]
@@ -5063,6 +5138,7 @@ mod tests {
         );
     }
 
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(windows)]
     #[test]
     fn a_hard_link_is_one_file_while_another_handle_denies_reading_it() {

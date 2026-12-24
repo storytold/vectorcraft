@@ -227,7 +227,7 @@ fn outlined_art_keeps_the_hidden_locked_and_knockout_shape_states() {
     assert_eq!(ch.len(), 2);
     let (sq, ln) = (&ch[0], &ch[1]);
     assert!(!sq.visible && !sq.locked, "the square's art stays hidden: {sq:?}");
-    assert_eq!(sq.children().map(|c| c.len()), Some(2), "a fill copy and the outline");
+    assert_eq!(sq.children().unwrap().len(), 2, "a fill copy and the outline");
     assert!(sq.children().unwrap().iter().all(|c| c.visible && !c.locked), "showing it shows all of it: {sq:?}");
     assert!(ln.visible && ln.locked && ln.knockout_shape, "the line's outline stays locked: {ln:?}");
 }
@@ -683,6 +683,48 @@ fn expand_appearance_skips_hidden_members_of_an_envelope_in_a_blurred_group() {
 
     s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
     assert!(matches!(s.doc().unwrap().doc.node(NodeId(group)).unwrap().kind, NodeKind::Image(_)));
+}
+
+/// Expanding a Transform effect on an envelope with Distort Appearance reports a stroke in it that
+/// cannot be outlined, and leaves the envelope as it was; a hidden one does not stop it and stays a
+/// stroke.
+#[test]
+fn expand_appearance_checks_the_visible_strokes_of_an_envelope_with_a_transform_effect() {
+    let (mut s, envelope) = envelope_with_hidden_complex_stroke();
+    s.execute("effect.apply", &json!({"ids": [envelope], "effect": "distort.transform", "item": null, "params": {"moveH": 10}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap();
+    let mut hidden_strokes = 0;
+    s.doc().unwrap().doc.node(NodeId(envelope)).unwrap().walk(&mut |n| {
+        hidden_strokes += usize::from(!n.visible && n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(_))));
+    });
+    assert_eq!(hidden_strokes, 1, "the hidden stroke stays a stroke");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.edit("Show the complex path", |d, _| {
+        fn show(n: &mut Node) {
+            n.visible = true;
+            n.children_mut().into_iter().flatten().for_each(|c| show(Arc::make_mut(c)));
+        }
+        show(d.node_mut(NodeId(envelope)).unwrap());
+        Ok(())
+    })
+    .unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let error = s.execute("effect.expandAppearance", &json!({"ids": [envelope]})).unwrap_err();
+    assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+    assert_eq!(s.doc().unwrap().doc, doc);
+
+    // In a hidden group the envelope does not draw, though it is visible itself.
+    s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+    let hidden = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "item": null, "params": {"moveH": 10}})).unwrap();
+    s.edit("Hide the inner group", |d, _| {
+        d.node_mut(NodeId(hidden)).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
 }
 
 #[test]

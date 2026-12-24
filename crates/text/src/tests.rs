@@ -31,12 +31,13 @@ mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
 mod ruby;
+mod scale_attributes;
 mod scripts;
 mod shape_plans;
 mod similar;
 mod snap;
 mod svg_glyphs;
-mod sysfonts;
+pub(crate) mod sysfonts;
 mod tsume;
 mod typo;
 mod variable;
@@ -783,6 +784,229 @@ fn fit_source_lines_keeps_the_last_lines_the_source_sets() {
     // Point type and vertical type aren't fitted.
     let mut p = point(text, style(12.0));
     assert!(!fit_source_lines(db(), &mut p, 9));
+}
+
+/// #2769: a source whose lines are each a little shorter than they are here sets a last line more
+/// than a descent past the frame's bottom: the frame grows from its bottom by the least that lays
+/// the source's lines out, and only as many as the source has.
+#[test]
+fn fit_lines_grows_the_frame_until_the_source_s_lines_fit() {
+    let text = "one\ntwo\nthree";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let need = tall.lines[2].baseline + tall.lines[2].descent;
+    // More than a descent short: fit_source_lines leaves it, fit_lines doesn't.
+    let frame = Rect::new(0.0, 0.0, 200.0, tall.lines[1].baseline + tall.lines[1].descent + 1.0);
+    let mut t = area(text, style(12.0), frame, Justify::Left);
+    assert!(!fit_source_lines(db(), &mut t, 3));
+    // A source with no more lines than fit leaves the frame as it is.
+    assert!(!fit_lines(db(), &mut t, 2));
+    assert!(fit_lines(db(), &mut t, 3));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 3);
+    let TextKind::Area { frame: grown } = &t.kind else { panic!("area type") };
+    let grown = grown.bounds().unwrap();
+    assert!(grown.y0 == frame.y0 && grown.y1 > need - 0.5 && grown.y1 < need + 0.5, "{grown:?}, needs {need}");
+    // Fitted, nothing more to do.
+    assert!(!fit_lines(db(), &mut t, 3));
+    // A source that sets two of the three lines keeps the third overset.
+    let mut t = area(text, style(12.0), frame, Justify::Left);
+    assert!(!fit_lines(db(), &mut t, 2));
+    // Point type and vertical type aren't fitted.
+    let mut p = point(text, style(12.0));
+    assert!(!fit_lines(db(), &mut p, 9));
+    let mut v = area(text, style(12.0), frame, Justify::Left);
+    v.vertical = true;
+    assert!(!fit_lines(db(), &mut v, 9));
+}
+
+/// #2769: in a frame of two columns, four lines alike gain their second line in each column at
+/// one height, so no height shows three. A source that sets three keeps its frame, rather than
+/// showing the fourth line it keeps overset; a source that sets four gets them.
+#[test]
+fn fit_lines_never_shows_more_lines_than_the_source() {
+    let text = "one\ntwo\nthree\nfour";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let frame = Rect::new(0.0, 0.0, 200.0, tall.lines[0].baseline + tall.lines[0].descent + 1.0);
+    let columns = |frame: Rect| {
+        let mut t = area(text, style(12.0), frame, Justify::Left);
+        (t.area.columns, t.area.gutter) = (2, 0.0);
+        t
+    };
+    let mut t = columns(frame);
+    assert_eq!(layout(db(), &t).lines.len(), 2);
+    let before = t.kind.clone();
+    assert!(!fit_lines(db(), &mut t, 3));
+    assert_eq!(t.kind, before);
+    assert!(fit_lines(db(), &mut t, 4));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 4);
+}
+
+/// #2769: the frame grows to the last line the source sets and leaves the lines after it overset,
+/// whether the growth by a descent shows none, some or all of the lines that are missing.
+#[test]
+fn fit_lines_goes_past_the_descent_and_leaves_the_source_s_overset_lines() {
+    let text = "one\ntwo\nthree\nfour\nfive";
+    let tall = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left));
+    let bottom = |line: usize| tall.lines[line].baseline + tall.lines[line].descent;
+    let frame = |height: f64| area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, height), Justify::Left);
+    let shown = |t: &TextObject| {
+        let laid = layout(db(), t);
+        (laid.lines.len(), laid.overflow)
+    };
+    // Two of the five lines show, and a descent more shows none: the source's third is the last.
+    let mut t = frame(bottom(1) + 1.0);
+    assert_eq!(shown(&t), (2, true));
+    assert!(fit_lines(db(), &mut t, 3));
+    assert_eq!(shown(&t), (3, true));
+    // A descent more shows the third line but not the source's fourth.
+    let short = bottom(2) - tall.lines[2].descent / 2.0;
+    let mut by_descent = frame(short);
+    assert!(fit_source_lines(db(), &mut by_descent, 4));
+    assert_eq!(shown(&by_descent), (3, true));
+    let mut t = frame(short);
+    assert!(fit_lines(db(), &mut t, 4));
+    assert_eq!(shown(&t), (4, true));
+    // A descent more shows all the source sets: the frame is the one it gives.
+    let mut t = frame(short);
+    assert!(fit_lines(db(), &mut t, 3));
+    assert_eq!(t.kind, by_descent.kind);
+}
+
+/// #2769: a frame of two rows, each too short for a line, shows nothing. It is taller than a line,
+/// so `fit_first_line` leaves it, and `fit_lines` grows it until the source's lines show. A source
+/// that sets no line in it keeps it as it is.
+#[test]
+fn fit_lines_grows_a_frame_of_rows_that_shows_no_line() {
+    let mut t = area("one\ntwo", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    (t.area.rows, t.area.row_gutter) = (2, Some(0.0));
+    let short = t.kind.clone();
+    assert!(layout(db(), &t).lines.is_empty());
+    assert!(!fit_first_line(db(), &mut t));
+    assert!(!fit_source_lines(db(), &mut t, 2));
+    assert!(!fit_lines(db(), &mut t, 0));
+    assert_eq!(t.kind, short);
+    assert!(fit_lines(db(), &mut t, 2));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 2);
+}
+
+/// #2769: a frame that narrows to a point has room for the second line only once it is much taller
+/// than that line needs, its sides steeper. It stays as it is.
+#[test]
+fn fit_lines_does_not_stretch_a_shaped_frame_far_past_its_lines() {
+    let mut boxed = area("i\ni", style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    (boxed.para.left_indent, boxed.para.right_indent) = (90.0, 90.0);
+    let tall = layout(db(), &boxed);
+    let wedge = |height: f64| {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((200.0, 0.0));
+        path.line_to((100.0, height));
+        path.close_path();
+        TextObject { kind: TextKind::Area { frame: PathData::from_bezpath(&path) }, ..boxed.clone() }
+    };
+    // A line needs room as wide as its ascent between the indents, across its whole height: the
+    // frame height at which each of the two lines has it.
+    let need = |line: usize| {
+        let l = &tall.lines[line];
+        (l.baseline + l.descent) * 200.0 / (200.0 - 180.0 - l.ascent)
+    };
+    let short = need(0) * 1.1;
+    let mut t = wedge(short);
+    let laid = layout(db(), &t);
+    assert!(laid.lines.len() == 1 && laid.overflow);
+    assert_eq!(layout(db(), &wedge(need(1) * 1.1)).lines.len(), 2);
+    assert!(need(1) - short > 100.0, "far more than the 14.4 pt a line takes");
+    let before = t.kind.clone();
+    assert!(!fit_lines(db(), &mut t, 2));
+    assert_eq!(t.kind, before);
+}
+
+/// The room the search gives a line is the line's own: a gap between two rows, each holding one
+/// line, adds nothing to it, and space around a paragraph does.
+#[test]
+fn a_line_s_room_leaves_out_the_gap_between_rows() {
+    use crate::layout::line_pitch;
+    let mut t = area("one\ntwo", style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    let together = layout(db(), &t);
+    let pitch = line_pitch(&t, &together);
+    (t.area.rows, t.area.row_gutter) = (2, Some(360.0));
+    let apart = layout(db(), &t);
+    assert_eq!(apart.lines.len(), 2);
+    assert!(apart.lines[1].baseline - apart.lines[0].baseline > 360.0);
+    assert_eq!(line_pitch(&t, &apart), pitch);
+    t.para.space_before = 30.0;
+    assert!(line_pitch(&t, &apart) > pitch + 29.0);
+}
+
+/// The search has room for lines set apart by a paragraph's Auto Leading share: at 500%, lines of
+/// 12 pt type are 60 pt apart, so the third is far past twice the room 120% would give.
+#[test]
+fn fit_lines_reaches_lines_a_large_auto_leading_sets_apart() {
+    let mut t = area("one\ntwo\nthree", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    t.para.justification.auto_leading = 500.0;
+    let laid = layout(db(), &t);
+    assert!(laid.lines.len() == 1 && laid.overflow);
+    assert!(fit_lines(db(), &mut t, 3));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 3);
+    assert!((fitted.lines[2].baseline - fitted.lines[0].baseline - 120.0).abs() < 1e-6);
+}
+
+/// A line takes its height whatever its leading: at 10% Auto Leading, 1 pt set or a Vertical Scale of
+/// 1000%, a frame of rows that shows no line still grows until each row has room for one.
+#[test]
+fn fit_lines_gives_a_line_of_tight_leading_its_height() {
+    let mut auto = area("one", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    (auto.area.rows, auto.area.row_gutter) = (4, Some(0.0));
+    let (mut set, mut tall) = (auto.clone(), auto.clone());
+    auto.para.justification.auto_leading = 10.0;
+    set.runs[0].style.leading = Some(1.0);
+    tall.runs[0].style.v_scale = 1000.0;
+    for mut t in [auto, set, tall] {
+        assert!(layout(db(), &t).lines.is_empty());
+        assert!(fit_lines(db(), &mut t, 1));
+        let fitted = layout(db(), &t);
+        assert!(!fitted.overflow && fitted.lines.len() == 1);
+    }
+}
+
+/// Each character's Auto leading is its own paragraph's share of its size, also where one run holds
+/// several paragraphs and where the last paragraph is empty.
+#[test]
+fn a_line_s_room_takes_each_paragraph_s_own_auto_leading() {
+    use crate::layout::line_pitch;
+    let share = |auto_leading: f64| {
+        let mut p = vectorcraft_doc::ParaStyle::default();
+        p.justification.auto_leading = auto_leading;
+        p
+    };
+    let pitch = |t: &TextObject| line_pitch(t, &layout(db(), t));
+    let frame = Rect::new(0.0, 0.0, 400.0, 400.0);
+    // One run over three paragraphs, the last one at 500%: 60 pt.
+    let mut t = area("one\ntwo\nthree", style(12.0), frame, Justify::Left);
+    t.set_paragraph_styles(vec![share(120.0), share(120.0), share(500.0)]);
+    assert!((pitch(&t) - 60.0).abs() < 1e-6, "{}", pitch(&t));
+    // The same with nothing in the last paragraph.
+    let mut t = area("one\ntwo\n", style(12.0), frame, Justify::Left);
+    t.set_paragraph_styles(vec![share(120.0), share(120.0), share(500.0)]);
+    assert!((pitch(&t) - 60.0).abs() < 1e-6, "{}", pitch(&t));
+    // Large type at 120% beside small type at 500% (30 pt): the large type's, not 500% of it.
+    let mut t = area("one\n", style(40.0), frame, Justify::Left);
+    t.runs.push(TextRun::new("two", style(6.0)));
+    t.set_paragraph_styles(vec![share(120.0), share(500.0)]);
+    assert!(pitch(&t) >= 48.0 && pitch(&t) < 80.0, "{}", pitch(&t));
+}
+
+/// Type that isn't missing lines is laid out once.
+#[test]
+fn fit_lines_lays_out_type_that_shows_its_lines_once() {
+    let text = "one\ntwo";
+    let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    let before = crate::test_fonts::layouts_on_this_thread();
+    assert!(!fit_lines(db(), &mut t, 9));
+    assert_eq!(crate::test_fonts::layouts_on_this_thread() - before, 1);
 }
 
 #[test]
@@ -1605,6 +1829,7 @@ fn tab_leaders_line_up_from_line_to_line_and_stop_short_of_the_stop() {
     assert!(short.len() > long.len() && long.len() > 10, "{short:?} {long:?}");
     // The longer line's dots are the shorter line's last ones, at the same x.
     let tail = &short[short.len() - long.len()..];
+    // test-lint: allow all-unguarded tail is as long as long, which has more than 10 dots
     assert!(tail.iter().zip(&long).all(|(a, b)| (a - b).abs() < 1e-6), "{tail:?} {long:?}");
     assert!(short.last().is_some_and(|&x| x < 120.0));
 }
@@ -2471,8 +2696,10 @@ fn font_size_measures_the_font_height_reference() {
         for (r, h) in [(R::EmBox, 1.0), (R::CapHeight, cap), (R::XHeight, x), (R::IcfBox, HEIGHT_ICF)] {
             let mut t = point("Hx", st(HEIGHT_FAMILY, r));
             t.vertical = vertical_type;
+            assert_eq!(ems(&t).len(), 2, "{r:?} vertical {vertical_type}");
             assert!(ems(&t).iter().all(|e| near(*e, 20.0 / h)), "{r:?} vertical {vertical_type}: {:?}", ems(&t));
             t.runs[0].style.font_family = HEIGHTLESS_FAMILY.into();
+            assert_eq!(ems(&t).len(), 2, "{r:?} without the value, vertical {vertical_type}");
             assert!(ems(&t).iter().all(|e| near(*e, 20.0)), "{r:?} without the value, vertical {vertical_type}: {:?}", ems(&t));
         }
     }
@@ -2970,6 +3197,7 @@ fn thai_loanwords_stay_whole() {
     let word = text.find("โปรแกรม").unwrap();
     assert!(lines.len() > 1, "70 pt wraps the sentence: {lines:?}");
     assert!(lines.iter().any(|ln| ln.contains("โปรแกรม")), "one line holds the word: {lines:?}");
+    // test-lint: allow all-unguarded lines, asserted above, holds the text of each line
     assert!(l.lines.iter().all(|ln| ln.end <= word || ln.end >= word + "โปรแกรม".len()), "{lines:?}");
 }
 

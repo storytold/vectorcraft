@@ -1482,7 +1482,8 @@ fn joint_exports_check_late_pictures_before_writing_the_mesh() {
         if outcome == "accept" {
             assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
             let pixels = image::open(&picture).unwrap().to_rgba8();
-            assert!(pixels.pixels().any(|pixel| pixel[0] > 200 && pixel[2] < 50), "the retained picture remains red");
+            let center = pixels.get_pixel(pixels.width() / 2, pixels.height() / 2);
+            assert!(center[0] > 200 && center[2] < 50 && center[3] == 255, "the retained picture remains red: {center:?}");
         } else {
             assert_eq!(std::fs::read(&picture).unwrap(), b"late picture");
             assert!(!mesh.exists());
@@ -1688,6 +1689,53 @@ fn joint_exports_encode_pictures_on_the_background_lane() {
             }
         }
     }
+}
+
+/// Mesh and picture assets exported while a save is written follow it, and the interface does not wait.
+#[test]
+fn joint_exports_follow_a_save_being_written() {
+    use crate::tests::background::{Gate, threaded};
+    let dir = vectorcraft_testkit::TempDir::new("joint-behind-save");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let (mut app, _, [a, b]) = app(false);
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |path, bytes| {
+        if path.ends_with(".vectorcraft") {
+            writer.wait();
+            return Ok(());
+        }
+        std::fs::write(path, bytes).map_err(|error| error.to_string())
+    }));
+    threaded(&mut app);
+    app.session.prefs.background_export = false;
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap();
+    let list = assets(&mut app);
+    let [mesh, picture] = ["Box", "Flat"].map(|name| list.iter().find(|a| a["name"] == name).unwrap()["id"].clone());
+    assert_eq!(app.run("file.save", json!({"path": "/docs/joint.vectorcraft"})).unwrap()["background"], true);
+    let waited = gate.open_on_wait();
+    app.services.exists = Some(std::sync::Arc::new(|path| std::path::Path::new(path).exists()));
+    let meshes = json!({"folder": folder, "assets": [mesh]});
+    let pictures = json!({"folder": folder, "assets": [picture]});
+    super::asset_export::write_assets(&mut app, Some(meshes), Some(pictures)).unwrap();
+    assert!(!waited.get(), "the interface waited for the save");
+    let written = || ["Box.usda", "Flat.png"].map(|name| dir.join(name).is_file());
+    assert_eq!((written(), app.background.queued_labels().count()), ([false; 2], 1));
+    // The files hold what the assets were at the request, also when one is removed since.
+    app.run("assets.remove", json!({"assets": [picture]})).unwrap();
+    let older = b"older".to_vec();
+    std::fs::write(dir.join("Flat.png"), &older).unwrap();
+    gate.open();
+    crate::background::wait_all(&mut app);
+    assert!(crate::dialogs::confirm::open_replace_files(&app).is_some(), "{}", app.ui.status);
+    crate::tests::picks::answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert_eq!(written(), [true; 2], "{}", app.ui.status);
+    assert_ne!(std::fs::read(dir.join("Flat.png")).unwrap(), older);
 }
 
 /// A CMYK Gray asset, kept unchanged while its rendering inputs vary.
