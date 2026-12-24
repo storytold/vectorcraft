@@ -949,7 +949,7 @@ fn a_click_on_a_letter_raised_over_other_lines_goes_to_it() {
 fn a_click_near_either_end_of_a_tall_turned_letter_goes_to_it() {
     let st = CharStyle { leading: Some(20.0), ..style(20.0) };
     let mut t = area("", st.clone(), Rect::new(0.0, 0.0, 400.0, 200.0), Justify::Left);
-    let turned = CharStyle { h_scale: 1000.0, rotation: -90.0, ..st.clone() };
+    let turned = CharStyle { h_scale: 1200.0, rotation: -90.0, ..st.clone() };
     t.runs = vec![TextRun::new("H\nH\nHH", st.clone()), TextRun::new("H", turned), TextRun::new("\nH", st)];
     let l = layout(db(), &t);
     let ink = l.glyphs.iter().find(|g| g.byte == 6).unwrap().outline.bounding_box();
