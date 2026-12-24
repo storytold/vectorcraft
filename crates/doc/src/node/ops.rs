@@ -1508,8 +1508,7 @@ impl Node {
 
     /// The object's own transparency, as [`Self::shows_transparency_with`] counts it.
     fn own_transparency(&self, colorize: &dyn Fn(&Node) -> bool) -> bool {
-        use vectorcraft_color::Paint;
-        let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
+        let see_through = crate::coverage::paint_shows_below;
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
             || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))
