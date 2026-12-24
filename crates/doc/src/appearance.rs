@@ -612,19 +612,6 @@ impl Appearance {
     pub fn effects_on_art(&self) -> Vec<Effect> {
         self.effects.iter().filter(|e| e.goes_on_art()).cloned().collect()
     }
-
-    /// The effects that a plain group which takes the place of an object with this appearance
-    /// carries so that it draws the same, for an object that is no group or layer: the ones that go
-    /// on its art ([`Self::effects_on_art`]), or all of them with a visible 3D effect on the object or
-    /// on a visible fill or stroke, whose faces a Pathfinder effect combines on any object.
-    pub fn effects_as_group(&self) -> Vec<Effect> {
-        let three_d = |effects: &[Effect]| effects.iter().any(|e| e.visible && e.id.starts_with("threeD."));
-        if three_d(&self.effects) || self.items.iter().any(|i| i.visible() && three_d(i.effects())) {
-            self.effects.clone()
-        } else {
-            self.effects_on_art()
-        }
-    }
 }
 
 /// The contents slot: where a group's or layer's members (type: its characters) paint among the

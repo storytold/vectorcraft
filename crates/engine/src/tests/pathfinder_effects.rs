@@ -493,6 +493,27 @@ fn taking_an_object_apart_does_not_combine_its_art_by_the_objects_effect() {
     }
 }
 
+/// An envelope or a repeat draws flat with a 3D effect, which gives a Pathfinder effect no faces to
+/// combine, so the group that takes its place carries the 3D effect alone. The faces of a blend are
+/// combined, and its group carries both.
+#[test]
+fn taking_an_object_with_a_3d_effect_apart_combines_only_the_faces_of_a_blend() {
+    for (command, make, _) in TAKEN_APART {
+        let mut s = session();
+        let id = make(&mut s);
+        add_effect(&mut s, id, "threeD.extrude", true);
+        add_effect(&mut s, id, "pathfinder.add", true);
+        select(&mut s, &[id]);
+        s.execute(command, &json!({})).unwrap();
+        let mut listed = vec![];
+        s.doc().unwrap().doc.walk(|n| listed.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        let blend = command.starts_with("object.blend.");
+        let kept: &[&str] = if blend { &["threeD.extrude", "pathfinder.add"] } else { &["threeD.extrude"] };
+        assert_eq!(listed, kept, "{command}");
+        assert_eq!(combining(&s), usize::from(blend), "{command}");
+    }
+}
+
 /// A hidden Pathfinder effect stays listed on the group that carries the object's effects.
 #[test]
 fn taking_an_object_apart_keeps_its_hidden_pathfinder_effect_listed() {

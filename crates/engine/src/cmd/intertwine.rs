@@ -251,8 +251,8 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
                     Arc::new(c)
                 })
                 .collect();
+            n.appearance.effects = n.effects_as_group();
             n.kind = NodeKind::Group { children, clip: false };
-            n.appearance.effects = n.appearance.effects_as_group();
         }
     }
     let mut apart = Beside::replacing(d, &lone);
@@ -282,8 +282,9 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
 fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
     let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
-    g.kind = NodeKind::Group { children: vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect(), clip: false };
-    g.appearance.effects = g.appearance.effects_as_group();
+    let children = vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect();
+    g.appearance.effects = g.effects_as_group();
+    g.kind = NodeKind::Group { children, clip: false };
     super::live::fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())

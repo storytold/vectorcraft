@@ -980,8 +980,9 @@ fn verified_placed_file(
 
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
-/// else), keeping the object's id, place, name, transparency and the effects that leave it drawn as
-/// it was ([`vectorcraft_doc::Appearance::effects_as_group`]): Break Link and Object › Expand.
+/// else), keeping the object's id, place, name, transparency and effects, but for the visible
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
+/// Object › Expand.
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -1002,7 +1003,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: a.clip.is_some() }), m);
     let mut out = n.clone();
     out.kind = art.kind;
-    out.appearance.effects = n.appearance.effects_as_group();
+    out.appearance.effects = n.effects_as_group();
     if d.node(id).is_none() {
         *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
         return Ok(());

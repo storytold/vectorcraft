@@ -103,6 +103,25 @@ impl Node {
         Some(group)
     }
 
+    /// The effects that a plain group carries when it takes the place of this object, which is no
+    /// group or layer: the ones that go on its art ([`Appearance::effects_on_art`]). A visible 3D
+    /// effect that builds faces from the object gives a Pathfinder effect something to combine, and
+    /// then the group carries all of them. That is one on a path, a compound path or type, or on a
+    /// visible fill or stroke of it, and one on a symbol instance or a blend itself. Other objects,
+    /// envelopes and repeats among them, have no faces.
+    pub fn effects_as_group(&self) -> Vec<crate::Effect> {
+        let three_d = |effects: &[crate::Effect]| effects.iter().any(|e| e.visible && e.id.starts_with("threeD."));
+        let on_object = three_d(&self.appearance.effects);
+        let faces = match self.kind {
+            NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
+                on_object || self.appearance.items.iter().any(|i| i.visible() && three_d(i.effects()))
+            }
+            NodeKind::SymbolInstance { .. } | NodeKind::Blend { .. } => on_object,
+            _ => false,
+        };
+        if faces { self.appearance.effects.clone() } else { self.appearance.effects_on_art() }
+    }
+
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
         Self::new(id, NodeKind::Group { children, clip: false })
     }

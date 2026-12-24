@@ -462,7 +462,7 @@ impl Scratch {
                 let mut left = sc.symbol_nodes_left;
                 let masks_fit = sc.draw_mask_art(&mut art, &mut left, false, output, &|art| {
                     place(art);
-                    art.appearance.effects.extend(placed.appearance.effects.iter().cloned());
+                    art.appearance.effects.extend(placed.effects_as_group());
                 });
                 sc.symbol_nodes_left = left;
                 if !masks_fit {
@@ -1726,7 +1726,7 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
 
 /// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
 /// mask and effects, without the visible Pathfinder effects, which do nothing on `from` and would
-/// combine its art ([`vectorcraft_doc::Appearance::effects_as_group`]).
+/// combine its art ([`Node::effects_as_group`]).
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
@@ -1735,7 +1735,7 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
-    to.appearance.effects = from.appearance.effects_as_group();
+    to.appearance.effects = from.effects_as_group();
     to
 }
 
@@ -3437,7 +3437,8 @@ mod tests {
     /// A repeat in a placed file has a copy of an opacity mask with 50 squares on each page. A page
     /// counts its own copy, also where the placement leaves the file's coordinates as they are and
     /// where the repeat is in the art of a symbol. An effect on the placement changes the art of the
-    /// repeat before its copies are told apart, so every copy's mask shows its art.
+    /// repeat before its copies are told apart, so every copy's mask shows its art. A Pathfinder effect
+    /// on the repeat, which does nothing there, leaves the copies apart.
     #[test]
     fn the_masks_of_a_repeat_count_by_the_copies_the_page_shows() {
         use crate::tests_links::{Folder, place, session, write};
@@ -3445,7 +3446,7 @@ mod tests {
         use vectorcraft_doc::{OpacityMask, RepeatKind, RepeatSpec, Symbol};
 
         let dir = Folder::new("flatten-placed-repeat-masks");
-        for (case, what) in ["at the file's place", "in a symbol", "under an effect"].into_iter().enumerate() {
+        for (case, what) in ["at the file's place", "in a symbol", "under an effect", "with a Pathfinder effect"].into_iter().enumerate() {
             let mut source = Document::new(100.0, 100.0);
             let rect = Rect::new(-20.0, -5.0, -8.0, 5.0);
             let squares = (0..50).map(|_| Arc::new(black_square(&mut source, rect))).collect();
@@ -3463,6 +3464,8 @@ mod tests {
             if what == "in a symbol" {
                 source.symbols.push(Symbol { name: "Row".into(), art: Arc::new(art), dynamic: false });
                 art = instance(&mut source, "Row");
+            } else if what == "with a Pathfinder effect" {
+                art.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
             }
             effects::place_from_file(&mut art, Affine::translate((50.0, 50.0)), 1.0);
             source.insert(Some(source.layers[0].id), 0, art).unwrap();

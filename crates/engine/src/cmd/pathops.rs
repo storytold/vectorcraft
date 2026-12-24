@@ -2733,7 +2733,7 @@ pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>
 /// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
 /// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
 /// Pathfinder effects, which do nothing on `l` and would combine the parts
-/// ([`Appearance::effects_as_group`]). `None` without parts.
+/// ([`Node::effects_as_group`]). `None` without parts.
 pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
     let root = match parts.len() {
         0 => return None,
@@ -2745,7 +2745,7 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
     let group = matches!(root.kind, NodeKind::Group { .. });
-    root.appearance.effects = if group { l.appearance.effects_as_group() } else { l.appearance.effects.clone() };
+    root.appearance.effects = if group { l.effects_as_group() } else { l.appearance.effects.clone() };
     Some(root)
 }
 

@@ -324,7 +324,7 @@ fn members_as_art(
             let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
                 let mut expanded = crate::live::expanded_live_group(Some(doc), n);
                 // A distorted Repeater's boundary effects run before its own effects.
-                expanded.appearance.effects.extend(n.appearance.effects_as_group());
+                expanded.appearance.effects.extend(n.effects_as_group());
                 expanded
             });
             let made = art.count_with_masks();

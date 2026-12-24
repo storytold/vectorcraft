@@ -401,7 +401,7 @@ impl Document {
     /// Every placed document (those in the art they show too) replaced by a plain group of that
     /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. The
     /// group carries the placed document's appearance, without the visible Pathfinder effects, which
-    /// would combine the art ([`crate::Appearance::effects_as_group`]). Only the subtrees holding one
+    /// would combine the art ([`Node::effects_as_group`]). Only the subtrees holding one
     /// are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
@@ -416,7 +416,7 @@ impl Document {
             if matches!(n.kind, NodeKind::PlacedDocument(_)) {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
-                g.appearance.effects = n.appearance.effects_as_group();
+                g.appearance.effects = n.effects_as_group();
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
