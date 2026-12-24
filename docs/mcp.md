@@ -3188,7 +3188,7 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
 swatches, brushes, symbols, variables and data sets, and the text values of data sets) are read as Windows-1252 unless
-`document.open` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
+`document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
 unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
 
@@ -13926,8 +13926,8 @@ its strokes' effects (drop shadow offsets and blur, offsets, radii…; `effect.l
 relative Roughen, Tweak and Zig Zag sizes stay percentages), in groups and layers too. With it off, nothing painted
 changes size, and type keeps its character strokes' weight. With Scale Corners off, live corner radii keep their
 size. The journal entry of a scaling command records the `strokes` and `corners` it used, so actions replay alike.
-`object.transformAgain` applies the last transform's matrix with the `copy`, `strokes`, `corners`, `patterns` and
-`typeAreas` values that transform used, and a true or false value given in its own params takes precedence. After a
+`object.transformAgain` applies the last transform's matrix with the `copy`, `strokes`, `objects`, `corners`,
+`patterns` and `typeAreas` values that transform used, and a true or false value given in its own params takes precedence. After a
 drag of art without a pattern, `patterns` follows the preference `transformPatternTiles`. After a Direct Selection or
 Group Selection drag that moved direct-selected anchors (`path.moveAnchors`), it moves the selected anchors and the
 objects selected whole by the same distance. Its journal entry records the `strokes`, `corners` and `patterns` it
