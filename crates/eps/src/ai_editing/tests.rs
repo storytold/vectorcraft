@@ -11190,6 +11190,34 @@ fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
     }
 }
 
+/// The masked pieces inside a warped image keep their opacity masks in the clipping group around them,
+/// as deep as a clipping path may be, and one group deeper, where they are written without it.
+#[test]
+fn the_masked_pieces_of_a_deep_warped_image_keep_their_masks() {
+    // GUARDS: with the clipping group one level deeper, the masks are past the limit and are left out.
+    for (around, members) in [(27, 9), (28, 8)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, true);
+            // The two pieces of each cell away from the image's edges: only those may be joined.
+            let pieces = std::mem::take(warped.children_mut().unwrap());
+            let inside = pieces.into_iter().enumerate().filter(|(i, _)| [10, 11, 12, 13, 18, 19, 20, 21].contains(i));
+            warped.children_mut().unwrap().extend(inside.map(|(_, p)| p));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut group = &back.layers[0];
+        while let Some([only]) = group.children().map(Vec::as_slice) {
+            group = only;
+        }
+        let parts = group.children().unwrap();
+        assert_eq!(parts.len(), members, "inside {around} groups");
+        let masked = parts.iter().filter(|c| matches!(c.kind, NodeKind::Image(_)) && c.extras().mask.is_some()).count();
+        assert_eq!(masked, 8, "inside {around} groups");
+    }
+}
+
 /// Where the clipping group around the pieces of an opaque warped image would put their clipping
 /// paths too deep for the document that reads them, the pieces are written without it.
 #[test]

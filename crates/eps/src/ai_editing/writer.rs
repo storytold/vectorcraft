@@ -852,7 +852,8 @@ impl<'a> Writer<'a> {
     /// drawn once however many pieces meet there. A piece that can't be drawn so
     /// ([`vectorcraft_render::joined_warp_pieces`]) is a member of its own, inside its image's own
     /// frame, as are all of them in art cut to a clipping object and in a group so deep that the
-    /// clipping group would put their clipping paths past [`vectorcraft_doc::MAX_DEPTH`].
+    /// clipping group would put their clipping paths past [`vectorcraft_doc::MAX_DEPTH`]. The one
+    /// path of a masked piece's opacity mask is as deep as a clipping path.
     fn warp_pieces(&mut self, children: &[Arc<Node>]) {
         if self.clip.is_some() || self.depth + 3 > vectorcraft_doc::MAX_DEPTH {
             return children.iter().for_each(|c| self.wide_piece(c));
@@ -897,7 +898,9 @@ impl<'a> Writer<'a> {
         }
         let outer = std::mem::replace(&mut self.widened, copies);
         self.state(false, false);
+        self.depth += 1;
         self.clip_group(&children, Xy::PLAIN);
+        self.depth -= 1;
         self.widened = outer;
     }
 
