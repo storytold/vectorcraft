@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -206,17 +207,44 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
 
 /// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
 /// effects included ([`super::export_art_bounds`]), and with `hidden` the hidden art the file keeps,
-/// measured as if it were shown. Type is measured in the document's own composite fonts, as the
-/// writer draws it. `None` when there is no such art.
+/// measured as if it were shown. Each object is measured without the hidden objects in it too: a
+/// hidden member of a Pathfinder effect would cut the result when shown. Type is measured in the
+/// document's own composite fonts, as the writer draws it. `None` when there is no such art.
 pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom::Rect> {
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let mut page = super::export_art_bounds(doc, "svg");
     let is_hidden = |n: &Node| !n.visible;
-    if hidden && doc.any_node(is_hidden) {
-        let mut shown = doc.clone();
-        shown.edit_nodes_where(is_hidden, |n| n.visible = true);
-        return super::export_art_bounds(&shown, "svg");
+    if !hidden || !doc.any_node(is_hidden) {
+        return page;
     }
-    super::export_art_bounds(doc, "svg")
+    let mut shown = doc.clone();
+    while show_outermost(&mut shown.layers) {
+        page = craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"));
+    }
+    // The hidden objects left are in the art of symbols, patterns and opacity masks.
+    if shown.any_node(is_hidden) {
+        shown.edit_nodes_where(is_hidden, |n| n.visible = true);
+        page = craft_geom::union_opt(page, super::export_art_bounds(&shown, "svg"));
+    }
+    page
+}
+
+/// Shows the hidden objects of `art` and in it that no hidden object holds. Whether there were any.
+fn show_outermost(art: &mut [Arc<Node>]) -> bool {
+    let mut any = false;
+    for n in art {
+        if !n.visible {
+            Arc::make_mut(n).visible = true;
+            any = true;
+            continue;
+        }
+        let mut hides = false;
+        n.walk(&mut |c| hides |= !c.visible);
+        if hides && let Some(children) = Arc::make_mut(n).children_mut() {
+            any |= show_outermost(children);
+        }
+    }
+    any
 }
 
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
