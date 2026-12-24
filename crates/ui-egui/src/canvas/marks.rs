@@ -379,12 +379,12 @@ fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl Fn
 /// The art that the auto slices of `doc` cover, brush art and effects included
 /// ([`crate::SliceReach`]), measured again when `doc` or `inputs` changed. During an `interaction`
 /// they reach as far past the art by its stroke widths ([`shown_art_bounds`]) as when last measured
-/// for the document `uid`. They are measured again when nothing was, or when they did not hold that art.
+/// for the document `uid`. They are measured again when nothing was, when `inputs` changed, or when
+/// they did not hold that art.
 fn slice_reach(kept: &mut Option<crate::SliceReach>, uid: u64, doc: &Arc<Document>, inputs: [u64; 4], interaction: bool) -> Option<Rect> {
-    let last = kept.as_ref().filter(|k| k.uid == uid);
+    let last = kept.as_ref().filter(|k| k.uid == uid && k.inputs == inputs);
     if let Some(k) = last
         && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(doc))
-        && k.inputs == inputs
     {
         return k.reach;
     }

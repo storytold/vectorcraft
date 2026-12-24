@@ -775,6 +775,24 @@ fn the_reach_of_the_slices_is_measured_during_a_drag_when_it_does_not_hold_the_a
     assert_eq!(dragged, vectorcraft_render::encode::slice_reach(&doc));
 }
 
+/// A placed file read during an interaction changes what the slices reach, so the next step measures
+/// it, and the steps after that move the new reach with the art.
+#[test]
+fn the_reach_of_the_slices_is_measured_during_a_drag_when_its_inputs_change() {
+    let mut app = app();
+    app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let art = shown_art_bounds(&doc);
+    let planted = Rect::new(-500.0, -500.0, 500.0, 500.0);
+    let mut kept = Some(crate::SliceReach { uid: 7, doc: std::sync::Weak::new(), inputs: [0; 4], art, reach: Some(planted) });
+    assert_eq!(slice_reach(&mut kept, 7, &doc, [0; 4], true), Some(planted), "the same inputs");
+    let read = [0, 0, 0, 1];
+    let measured = vectorcraft_render::encode::slice_reach(&doc);
+    assert_eq!(slice_reach(&mut kept, 7, &doc, read, true), measured, "a file read since");
+    let kept = kept.unwrap();
+    assert_eq!((kept.inputs, kept.reach), (read, measured));
+}
+
 /// The first member of a Shaper group is its source art, which draws nothing, so the bounds of the art
 /// shown leave it out.
 #[test]

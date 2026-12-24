@@ -19739,6 +19739,7 @@ says when CSS can't describe the art exactly (`unsupported`: other shapes, image
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule with such a picture is
 positioned (`position: true`) and sized (`dimensions`) by the picture, effects and brush art included; its `left` and
 `top` start at the artboard that holds the center of the object's art, effects included, measured without brush art.
+When no artboard holds it, they start at the first artboard, and in a document without artboards at the document's origin.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). A left-out
