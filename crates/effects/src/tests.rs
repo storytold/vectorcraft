@@ -470,6 +470,17 @@ fn warped_images_stay_within_the_object_budget() {
         assert_eq!((made, left), (Some((true, 0)), 0), "distorted: {distorted}");
         assert_eq!(warp_test_images(&art), (201, k()), "distorted: {distorted}");
     }
+    // Measuring the bent image takes nothing from the limit, which refuses the art when the pieces do
+    // not fit: the effects after the Warp are placed by those bounds.
+    let mut art = Node::group(NodeId(1), vec![warp_test_image(2)]);
+    let warped = warp(&mut art, 1);
+    let bent = warped.bounds(&art);
+    for room in [cost - 1, cost] {
+        let mut left = room;
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || (warped.bounds(&art), 0));
+        assert_eq!(made, (room == cost).then_some((bent, 0)), "room for {room} objects");
+        assert!(room < cost || left == cost, "{left} of {room} objects left");
+    }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
     // second of them kept, with an image after them, and its image sits in a group of its own:
