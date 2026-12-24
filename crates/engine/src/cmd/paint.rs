@@ -2420,7 +2420,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                     NodeKind::Text(t) => {
                         for r in &mut t.runs {
                             r.style.fill = black.clone();
+                            r.style.fill_opacity = 1.0;
                             r.style.stroke = Paint::None;
+                            r.style.stroke_opacity = 1.0;
                         }
                     }
                     _ => {
@@ -2437,7 +2439,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             // stays.
             let labels = super::graph::capture_label_styles(d, &ids, &|st| {
                 st.fill = black.clone();
+                st.fill_opacity = 1.0;
                 st.stroke = Paint::None;
+                st.stroke_opacity = 1.0;
             });
             let lines = super::graph::capture_line_fill_stroke_rows(d, &ids);
             Ok(super::appearance::count_changed(d, &before, &ids) + parts_changed + usize::from(kept || labels || lines))

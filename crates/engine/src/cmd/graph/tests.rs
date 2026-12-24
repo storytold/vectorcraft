@@ -10004,6 +10004,43 @@ fn swap_and_default_fill_and_stroke_on_a_label_are_kept_for_its_kind() {
     assert_eq!((st.fill.color().map(|c| c.to_hex()).as_deref(), st.stroke.is_none()), (Some("#000000"), true));
 }
 
+/// Default Fill and Stroke clears character opacity on the label and in its kept style; Undo restores both.
+#[test]
+fn default_paint_resets_character_opacity_and_undo_restores_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let v = text_id(&s, id, "Axes", "4");
+    let mut translucent = label_run_style(&s, id, "Axes", "4");
+    translucent.fill = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    translucent.fill_opacity = 0.3;
+    translucent.stroke = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    translucent.stroke_width = 2.0;
+    translucent.stroke_opacity = 0.4;
+    s.edit("translucent character paints", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(v).unwrap().kind else { panic!("not type") };
+        t.runs[0].style = translucent.clone();
+        d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(translucent.clone());
+        Ok(())
+    })
+    .unwrap();
+    let opacity = |st: &CharStyle| (st.fill_opacity, st.stroke_opacity);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("paint.default", &json!({"ids": [v.0]})).unwrap();
+    let st = label_run_style(&s, id, "Axes", "4");
+    assert_eq!(opacity(&st), (1.0, 1.0));
+    assert_eq!(st.fill.color().map(|c| c.to_hex()).as_deref(), Some("#000000"));
+    assert!(st.stroke.is_none());
+    assert_eq!(opacity(&spec(&s, id).label_styles.values.unwrap()), (1.0, 1.0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "4"), translucent);
+    assert_eq!(spec(&s, id).label_styles.values, Some(translucent));
+    s.execute("edit.redo", &json!({})).unwrap();
+    label_looks(&mut s, id);
+    assert_eq!(opacity(&label_run_style(&s, id, "Axes", "0")), (1.0, 1.0));
+}
+
 /// On a pie with Legends in Wedges, a recolor of the whole graph leaves the legend labels to the graph's black or white.
 #[test]
 fn a_recolor_leaves_wedge_legend_labels_their_contrast() {
