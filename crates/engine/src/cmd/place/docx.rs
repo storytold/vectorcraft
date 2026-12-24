@@ -38,19 +38,22 @@
 //!   too): their text is placed after the main text, box after box in the order of their anchors,
 //!   each from a new paragraph and without blank paragraphs at its end. A text box inside another
 //!   comes right after it. This order is VectorCraft's own.
+//! - Footnotes and endnotes ([`notes`]): their text is placed after the main text and its text
+//!   boxes, and their automatic marks are text, at the reference and in the note.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, and field instructions, with the
-//! pictures and text boxes anchored in them, hidden shapes, the shapes themselves, charts, objects
-//! without a preview picture, symbol characters (`w:sym`), note and comment references, headers,
-//! footers, notes and comments are left out. A package with more than [`MAX_FILES`] files, an XML
-//! part that unpacks to more than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`]
-//! deep, and a document with more than [`MAX_BOXES`] text boxes, or whose main text and text boxes
-//! together have more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
-//! [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are refused; a document
-//! whose numbering part can't be read is placed without its lists, with a warning. So is one whose
-//! package lacks the numbering, styles or theme part that a relationship names, without what that
-//! part holds. Tables, content controls and other containers nested more than [`MAX_DEPTH`] deep are
-//! skipped, and so are fields nested deeper.
+//! pictures and text boxes anchored in them and the notes referred to only in them, hidden shapes,
+//! the shapes themselves, charts, objects without a preview picture, symbol characters (`w:sym`),
+//! headers, footers, comments and their references are left out. A package with more than
+//! [`MAX_FILES`] files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements
+//! more than [`MAX_NESTING`] deep, and a document with more than [`MAX_BOXES`] text boxes, or whose
+//! main text, text boxes and notes together have more than [`MAX_PARAGRAPHS`] paragraphs,
+//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers and note
+//! marks included) are refused; a document whose numbering part or notes parts can't be read, or
+//! whose notes parts unpack to more than [`MAX_PART`] bytes with the main part, is placed without
+//! them, with a warning. So is one whose package lacks the numbering, styles or theme part that a
+//! relationship names, without what that part holds. Tables, content controls and other containers
+//! nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
@@ -63,6 +66,7 @@ use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
 
 mod lists;
+mod notes;
 mod pictures;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
@@ -150,7 +154,8 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
         return Err(bad(cmd, "not a Word document: its main part is not a WordprocessingML document"));
     }
     let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
-    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, ..Reader::default() };
+    let notes = notes::read(&zip, &main, &doc, MAX_PART, cmd);
+    let mut r = Reader { pictures: pictures::Drawings::new(&zip, &main, limits, cmd)?, notes: notes::Notes::new(&notes), ..Reader::default() };
     // What is left out because the package lacks a part that a relationship names.
     let mut missing = vec![];
     let mut named = |kind: &str, default: &str, what: &str| -> Result<String> {
@@ -173,10 +178,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
         Ok(Some(doc)) => r.numbering(&doc),
         Ok(None) => {}
-        Err(e) => {
-            let why = if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() };
-            unread = Some(format!("the Word document's {lists} were left out: {why}"));
-        }
+        Err(e) => unread = Some(format!("the Word document's {lists} were left out: {}", reason(e))),
     }
     let styles = named("styles", "styles.xml", "styles")?;
     if let Some(xml) = part(&zip, &styles, cmd)? {
@@ -185,12 +187,19 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     if let Some(body) = child(&doc, "body") {
         r.block(body, 0);
         r.text_boxes();
+        r.place_notes(cmd);
     }
     // Pictures aren't read after Cancel.
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
-    let warnings = missing.into_iter().chain(unread).chain(r.lists.warnings()).chain(boxes).chain(r.pictures.warnings()).collect();
+    let changed = r.lists.warnings().into_iter().chain(boxes).chain(r.notes.warnings()).chain(r.pictures.warnings());
+    let warnings = missing.into_iter().chain(unread).chain(changed).collect();
     Ok((r.finish(cmd)?, warnings))
+}
+
+/// Why a part can't be read.
+fn reason(e: EngineError) -> String {
+    if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() }
 }
 
 /// The error for a package (or a part of it) the ZIP reader can't read.
@@ -483,7 +492,7 @@ struct Style {
     para: ParaProps,
 }
 
-/// Where a story (the main text or a text box) starts in what a [`Reader`] has read.
+/// Where a story (the main text, a text box or a note) starts in what a [`Reader`] has read.
 #[derive(Clone, Copy, Default)]
 struct StoryStart {
     /// The bytes of text and the ended paragraphs before it.
@@ -516,6 +525,7 @@ struct Reader<'a> {
     styles: HashMap<String, Style>,
     lists: lists::Lists,
     pictures: pictures::Drawings<'a>,
+    notes: notes::Notes<'a>,
     default_run: RunProps,
     default_para: ParaProps,
     /// The default paragraph style's id.
@@ -989,6 +999,11 @@ impl<'a> Reader<'a> {
                     }
                     _ => {}
                 },
+                Some("footnoteReference" | "endnoteReference" | "footnoteRef" | "endnoteRef") if !self.skipped(&chars) => {
+                    for ch in self.notes.number(c).unwrap_or_default().chars() {
+                        self.put(ch, chars);
+                    }
+                }
                 // A hidden picture's file isn't read.
                 Some("drawing" | "pict" | "object") | None if !self.skipped(&chars) => {
                     let found = self.pictures.read(c);
@@ -1004,8 +1019,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Ends the main text and reads the text boxes anchored in it, each followed by the ones
-    /// anchored in its own text.
+    /// Ends the main text or a note and reads the text boxes anchored in it, each followed by the
+    /// ones anchored in its own text.
     fn text_boxes(&mut self) {
         if self.boxes.is_empty() {
             return;
@@ -1022,7 +1037,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Ends the story being read, the main text or a text box: its open fields end with it, the
+    /// Ends the story being read, the main text, a text box or a note: its open fields end with it, the
     /// blank paragraphs at its end are dropped, and the next story starts a paragraph. Does the
     /// story have text or a picture?
     fn end_story(&mut self) -> bool {

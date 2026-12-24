@@ -1,0 +1,330 @@
+//! The footnotes and endnotes of a Word document (ECMA-376 Part 1 §17.11): what the notes parts
+//! hold, the marks that refer to the notes, and the notes' place after the document's text.
+//!
+//! - The main part's relationships name the footnotes part (`w:footnotes`) and the endnotes part
+//!   (`w:endnotes`), else `footnotes.xml` and `endnotes.xml` next to it. A part is opened only when
+//!   the main part refers to its notes, and a part that can't be read is left out with a warning.
+//! - `w:footnoteReference` and `w:endnoteReference` refer to a note by its `w:id`. Their marks count
+//!   1, 2, 3 and i, ii, iii through the document, and `w:footnoteRef` and `w:endnoteRef` in the note
+//!   show the same mark. A reference with `w:customMarkFollows` isn't counted: its mark is the text
+//!   after it. One that is a symbol character (`w:sym`) is left out, as every such character is.
+//! - The separators (`w:type`) are not notes.
+//!
+//! The rest is VectorCraft's own. The footnotes, then the endnotes, go after the main text and its
+//! text boxes, in the order of the first references to them, each from a new paragraph and followed
+//! by the text boxes anchored in it. A note is placed once: another reference to it repeats its mark.
+//! Of two notes with one id, the first is read. A reference to no note, and one in a note, which
+//! §17.11 doesn't allow, is left out. The number formats and restarts of
+//! `w:footnotePr` and `w:endnotePr` are not read.
+
+use std::collections::HashMap;
+
+use vectorcraft_doc::text::NumberStyle;
+
+use super::{Archive, El, Reader, attr, font_name, local, parse, part, reason, relationship};
+
+/// The names and the numbering of footnotes or endnotes.
+struct Kind {
+    /// The root element of their part, its relationship and its default name, and what warnings call
+    /// them.
+    notes: &'static str,
+    note: &'static str,
+    /// Refers to a note in the text.
+    reference: &'static str,
+    /// Shows a note's mark in the note.
+    mark: &'static str,
+    number: NumberStyle,
+}
+
+const KINDS: [Kind; 2] = [
+    Kind { notes: "footnotes", note: "footnote", reference: "footnoteReference", mark: "footnoteRef", number: NumberStyle::Arabic },
+    Kind { notes: "endnotes", note: "endnote", reference: "endnoteReference", mark: "endnoteRef", number: NumberStyle::LowerRoman },
+];
+
+/// A notes part.
+pub(super) struct Part {
+    name: String,
+    doc: El,
+}
+
+/// The notes parts, in the order of [`KINDS`]. None: the main part refers to none of its notes.
+/// An error is why the part can't be read.
+pub(super) type Parts = [Option<Result<Part, String>>; KINDS.len()];
+
+/// The notes parts that the main part `main`, parsed as `doc`, refers to. Together with the main part
+/// they can unpack to `most` bytes.
+pub(super) fn read(zip: &Archive, main: &str, doc: &El, most: usize, cmd: &str) -> Parts {
+    let mut left = most.saturating_sub(zip.size(main).unwrap_or_default());
+    KINDS.map(|kind| {
+        doc.descendants().any(|n| local(n) == Some(kind.reference)).then(|| {
+            let folder = main.rfind('/').and_then(|i| main.get(..=i)).unwrap_or_default();
+            let name = relationship(zip, main, kind.notes, cmd).map_err(reason)?.unwrap_or_else(|| format!("{folder}{}.xml", kind.notes));
+            // The name is kept as short as a font's.
+            let shown = font_name(&name);
+            let Some(size) = zip.size(&name) else { return Err(format!("its package has no `{shown}`")) };
+            if size > left {
+                return Err(format!("with the parts before it, `{shown}` unpacks to more than {} MB", most >> 20));
+            }
+            left -= size;
+            let xml = part(zip, &name, cmd).map_err(reason)?.unwrap_or_default();
+            let doc = parse(&xml, &name, cmd).map_err(reason)?;
+            if local(&doc) != Some(kind.notes) {
+                return Err(format!("`{shown}` doesn't hold {}", kind.notes));
+            }
+            Ok(Part { name, doc })
+        })
+    })
+}
+
+/// A note of a notes part.
+struct Note<'a> {
+    text: &'a El,
+    /// The text refers to it.
+    referred: bool,
+    /// Its automatic mark, once a reference shows it.
+    number: Option<String>,
+}
+
+/// The footnotes or the endnotes.
+#[derive(Default)]
+struct List<'a> {
+    /// The name of their part.
+    part: &'a str,
+    /// Why the part can't be read.
+    unread: Option<&'a str>,
+    notes: HashMap<i64, Note<'a>>,
+    /// The ids of the notes the text refers to, in the order of the first references.
+    order: Vec<i64>,
+    /// How many notes have an automatic mark.
+    count: u32,
+    /// A reference to no note, or in a note, has been left out.
+    unfound: bool,
+    /// A note with text or a picture has been placed.
+    placed: bool,
+}
+
+/// The notes of a document.
+#[derive(Default)]
+pub(super) struct Notes<'a> {
+    /// In the order of [`KINDS`].
+    lists: [List<'a>; KINDS.len()],
+    /// The note being read: the number of its kind in [`KINDS`], and its automatic mark.
+    reading: Option<(usize, Option<String>)>,
+}
+
+impl<'a> Notes<'a> {
+    pub(super) fn new(parts: &'a Parts) -> Self {
+        let mut notes = Self::default();
+        for ((list, part), kind) in notes.lists.iter_mut().zip(parts).zip(&KINDS) {
+            match part {
+                Some(Ok(part)) => {
+                    list.part = &part.name;
+                    for n in part.doc.elements().filter(|n| local(n) == Some(kind.note) && matches!(attr(n, "type"), None | Some("normal"))) {
+                        if let Some(id) = id(n) {
+                            list.notes.entry(id).or_insert(Note { text: n, referred: false, number: None });
+                        }
+                    }
+                }
+                Some(Err(why)) => list.unread = Some(why),
+                None => {}
+            }
+        }
+        notes
+    }
+
+    /// The automatic mark that the element `n` shows: a reference to a note, or the mark in the note
+    /// being read.
+    pub(super) fn number(&mut self, n: &El) -> Option<String> {
+        let name = local(n)?;
+        if let Some((kind, number)) = &self.reading
+            && KINDS.get(*kind).is_some_and(|k| k.mark == name)
+        {
+            return number.clone();
+        }
+        let (list, kind) = self.lists.iter_mut().zip(&KINDS).find(|(_, k)| k.reference == name)?;
+        let found = id(n).filter(|_| self.reading.is_none()).and_then(|id| list.notes.get_mut(&id).map(|note| (id, note)));
+        let Some((id, note)) = found else {
+            list.unfound = true;
+            return None;
+        };
+        if !std::mem::replace(&mut note.referred, true) {
+            list.order.push(id);
+        }
+        if attr(n, "customMarkFollows").is_some_and(|v| !matches!(v, "false" | "0" | "off")) {
+            return None;
+        }
+        let number = note.number.get_or_insert_with(|| {
+            list.count += 1;
+            kind.number.format(list.count)
+        });
+        Some(number.clone())
+    }
+
+    /// What has been moved or left out.
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let mut warnings = vec![];
+        for (list, kind) in self.lists.iter().zip(&KINDS) {
+            let notes = kind.notes;
+            if list.placed {
+                let numbered = if list.count > 0 { format!(", numbered from {}", kind.number.format(1)) } else { String::new() };
+                warnings.push(format!("the Word document's {notes} were placed after its text{numbered}"));
+            }
+            match list.unread {
+                Some(why) if list.unfound => warnings.push(format!("the Word document's {notes} were left out: {why}")),
+                None if list.unfound => {
+                    warnings.push(format!("references to {notes} that the Word document doesn't hold, or that are in a note, were left out"));
+                }
+                _ => {}
+            }
+        }
+        warnings
+    }
+}
+
+/// The id of a note, or of the note that a reference refers to.
+fn id(n: &El) -> Option<i64> {
+    attr(n, "id")?.trim().parse().ok()
+}
+
+impl<'a> Reader<'a> {
+    /// Ends the text read and reads the notes it refers to, each followed by the text boxes anchored
+    /// in it.
+    pub(super) fn place_notes(&mut self, cmd: &str) {
+        if self.notes.lists.iter().all(|list| list.order.is_empty()) {
+            return;
+        }
+        self.end_story();
+        for kind in 0..KINDS.len() {
+            let Some(list) = self.notes.lists.get(kind) else { return };
+            let notes: Vec<(&'a El, Option<String>)> =
+                list.order.iter().filter_map(|id| list.notes.get(id)).map(|note| (note.text, note.number.clone())).collect();
+            if notes.is_empty() {
+                continue;
+            }
+            self.pictures.enter(list.part, cmd);
+            let start = self.len;
+            for (text, number) in notes {
+                if self.full {
+                    return;
+                }
+                self.notes.reading = Some((kind, number));
+                self.block(text, 0);
+                self.end_story();
+                self.text_boxes();
+            }
+            self.notes.reading = None;
+            // What is kept of a story is counted in `len`.
+            let placed = self.len > start;
+            if let Some(list) = self.notes.lists.get_mut(kind) {
+                list.placed = placed;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MAX_FILES, MAX_PARAGRAPHS, MAX_PART, W, import, import_within, pictures};
+    use super::*;
+    use crate::cmd::fileio::zip;
+    use crate::tests_links::png;
+
+    /// The paragraphs of the footnotes and of the endnotes count together with the main text's
+    /// towards the most a document has.
+    #[test]
+    fn the_notes_and_the_main_text_share_the_most_paragraphs() {
+        let places = |foot: usize, end: usize| {
+            let main = format!(
+                r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:t>Text</w:t><w:footnoteReference w:id="1"/><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#,
+                W[0]
+            );
+            let part = |kind: &Kind, paragraphs: usize| {
+                let blank = "<w:p/>".repeat(paragraphs - 1);
+                format!(
+                    r#"<w:{0} xmlns:w="{1}"><w:{2} w:id="1">{blank}<w:p><w:r><w:t>Note</w:t></w:r></w:p></w:{2}></w:{0}>"#,
+                    kind.notes, W[0], kind.note
+                )
+            };
+            let [foot, end] = [part(&KINDS[0], foot), part(&KINDS[1], end)];
+            let files = [("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)];
+            import(&zip::store(&files).unwrap(), "test").map(|(story, _)| story.paras.len())
+        };
+        let half = MAX_PARAGRAPHS / 2;
+        assert_eq!(places(half, half - 1).unwrap(), MAX_PARAGRAPHS);
+        let refused = places(half, half).map_err(|e| e.to_string());
+        assert!(refused.as_ref().is_err_and(|e| e.contains("too much text")), "{refused:?}");
+    }
+
+    /// The pictures of a note count together with the main text's towards the most placed.
+    #[test]
+    fn the_notes_and_the_main_text_share_the_most_pictures() {
+        let ns = |kind: &str| format!("http://schemas.openxmlformats.org/drawingml/2006/{kind}");
+        let names = format!(
+            r#"xmlns:w="{}" xmlns:wp="{}" xmlns:a="{}" xmlns:pic="{}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#,
+            W[0],
+            ns("wordprocessingDrawing"),
+            ns("main"),
+            ns("picture")
+        );
+        let picture = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="a"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+        let main = format!(r#"<w:document {names}><w:body><w:p><w:r>{picture}<w:footnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#);
+        let foot = format!(r#"<w:footnotes {names}><w:footnote w:id="1"><w:p><w:r>{picture}</w:r></w:p></w:footnote></w:footnotes>"#);
+        let rels = r#"<Relationships><Relationship Id="a" Type="image" Target="a.png"/></Relationships>"#;
+        let image = png(4, 4, [9, 9, 9]);
+        let files = [
+            ("word/document.xml", main.as_bytes()),
+            ("word/_rels/document.xml.rels", rels.as_bytes()),
+            ("word/footnotes.xml", foot.as_bytes()),
+            ("word/_rels/footnotes.xml.rels", rels.as_bytes()),
+            ("word/a.png", image.as_slice()),
+        ];
+        let zip = zip::store(&files).unwrap();
+        let shown = |pictures: usize| {
+            let (story, warnings) = import_within(&zip, pictures::Limits { pictures, ..pictures::Limits::default() }, "test").unwrap();
+            (story.pictures.art.len(), story.pictures.shown.len(), warnings.iter().any(|w| w.contains("past the limits")))
+        };
+        assert_eq!(shown(2), (1, 2, false), "the image is read once for both parts");
+        assert_eq!(shown(1), (1, 1, true));
+    }
+
+    /// The main part and the notes parts share the bytes they can unpack to, the footnotes before the
+    /// endnotes.
+    #[test]
+    fn the_notes_parts_and_the_main_part_share_their_bytes() {
+        let main = format!(
+            r#"<w:document xmlns:w="{}"><w:body><w:p><w:r><w:footnoteReference w:id="1"/><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#,
+            W[0]
+        );
+        let [foot, end] = KINDS.map(|k| format!(r#"<w:{0} xmlns:w="{1}"><w:{2} w:id="1"><w:p/></w:{2}></w:{0}>"#, k.notes, W[0], k.note));
+        let zip = zip::store(&[("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)]).unwrap();
+        let zip = Archive::open(&zip, MAX_FILES).unwrap();
+        let doc = parse(&main, "word/document.xml", "test").unwrap();
+        let held = |most: usize| read(&zip, "word/document.xml", &doc, most, "test").map(|part| part.unwrap().is_ok());
+        let all = main.len() + foot.len() + end.len();
+        assert_eq!(held(MAX_PART), [true, true]);
+        assert_eq!(held(all), [true, true]);
+        assert_eq!(held(all - 1), [true, false]);
+        assert_eq!(held(main.len() + foot.len() - 1), [false, true]);
+        assert_eq!(held(main.len()), [false, false]);
+    }
+
+    /// However often the text and the notes refer to a note, it is read once.
+    #[test]
+    fn a_note_is_listed_once_however_often_it_is_referred_to() {
+        let element = |xml: &str| parse(&xml.replacen(' ', &format!(r#" xmlns:w="{}" "#, W[0]), 1), "part", "test").unwrap();
+        let doc = element(r#"<w:footnotes w:x=""><w:footnote w:id="1"/><w:footnote w:id="1"/><w:footnote w:id="2"/></w:footnotes>"#);
+        let parts = [Some(Ok(Part { name: "word/footnotes.xml".into(), doc })), None];
+        let mut notes = Notes::new(&parts);
+        let [second, first] = [2, 1].map(|id| element(&format!(r#"<w:footnoteReference w:id="{id}"/>"#)));
+        for _ in 0..1000 {
+            assert_eq!(notes.number(&second).as_deref(), Some("1"));
+            assert_eq!(notes.number(&first).as_deref(), Some("2"));
+        }
+        let [list, _] = &notes.lists;
+        assert_eq!((list.order.as_slice(), list.count, list.notes.len()), (&[2, 1][..], 2, 2));
+        notes.reading = Some((0, Some("1".into())));
+        assert_eq!(notes.number(&first), None);
+        let [list, _] = &notes.lists;
+        assert_eq!((list.order.len(), list.count, list.unfound), (2, 2, true));
+    }
+}

@@ -155,7 +155,7 @@ impl Space {
     }
 }
 
-/// A relationship of the main part.
+/// A relationship of the part being read.
 struct Target {
     /// The part it names. None: a file outside the package.
     part: Option<String>,
@@ -167,7 +167,7 @@ struct Target {
 #[derive(Default)]
 pub(super) struct Drawings<'a> {
     package: Option<&'a Archive<'a>>,
-    /// The main part's relationships by id.
+    /// The relationships of the part being read by id.
     targets: HashMap<String, Target>,
     /// The number of the art of each part read, or why it has none.
     parts: HashMap<String, std::result::Result<usize, LeftOut>>,
@@ -190,17 +190,13 @@ pub(super) struct Drawings<'a> {
 impl<'a> Drawings<'a> {
     /// The pictures of the part `main` of the package `zip`, within `limits`.
     pub(super) fn new(zip: &'a Archive<'a>, main: &str, limits: Limits, cmd: &str) -> Result<Self> {
-        let (folder, rels) = rels_part(main);
-        let mut targets = HashMap::new();
-        if let Some(xml) = part(zip, &rels, cmd)? {
-            for n in parse(&xml, &rels, cmd)?.elements().filter(|n| n.local() == "Relationship") {
-                if let (Some(id), Some(target)) = (n.attr("Id"), n.attr("Target")) {
-                    let part = (n.attr("TargetMode") != Some("External")).then(|| resolve(folder, target));
-                    targets.entry(id.to_string()).or_insert(Target { part, art: None });
-                }
-            }
-        }
-        Ok(Self { package: Some(zip), targets, limits, ..Self::default() })
+        Ok(Self { package: Some(zip), targets: targets(zip, main, cmd)?, limits, ..Self::default() })
+    }
+
+    /// Reads the drawings of the part `source` from here on. When its relationships can't be read, its
+    /// pictures are left out.
+    pub(super) fn enter(&mut self, source: &str, cmd: &str) {
+        self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
     }
 
     /// What the drawing `n` (`w:drawing`, `w:pict`, `w:object` or `mc:AlternateContent`) holds. The
@@ -684,6 +680,21 @@ fn unturned(orientation: u8, w: f64, h: f64) -> Affine {
         8 => [0.0, 1.0, -1.0, 0.0, h, 0.0],
         _ => return Affine::IDENTITY,
     })
+}
+
+/// The relationships of the part `source` by id.
+fn targets(zip: &Archive, source: &str, cmd: &str) -> Result<HashMap<String, Target>> {
+    let (folder, rels) = rels_part(source);
+    let mut targets = HashMap::new();
+    if let Some(xml) = part(zip, &rels, cmd)? {
+        for n in parse(&xml, &rels, cmd)?.elements().filter(|n| n.local() == "Relationship") {
+            if let (Some(id), Some(target)) = (n.attr("Id"), n.attr("Target")) {
+                let part = (n.attr("TargetMode") != Some("External")).then(|| resolve(folder, target));
+                targets.entry(id.to_string()).or_insert(Target { part, art: None });
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// `n`'s first child element named `name`, prefix included.

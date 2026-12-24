@@ -8,27 +8,27 @@ use vectorcraft_doc::{ImageObject, Node, NodeKind, TextObject};
 use super::links::png;
 use crate::*;
 
-const RED: [u8; 3] = [220, 30, 30];
-const BLUE: [u8; 3] = [30, 60, 220];
+pub(super) const RED: [u8; 3] = [220, 30, 30];
+pub(super) const BLUE: [u8; 3] = [30, 60, 220];
 /// An inline graphic's character.
-const ART: char = '\u{FFFC}';
+pub(super) const ART: char = '\u{FFFC}';
 /// The warning about a document's text boxes.
-const BOXES: &str = "the Word document's text boxes were placed after its text";
+pub(super) const BOXES: &str = "the Word document's text boxes were placed after its text";
 
 /// The Transitional and Strict forms of the start of each namespace name.
-const TRANSITIONAL: [&str; 3] = [
+pub(super) const TRANSITIONAL: [&str; 3] = [
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "http://schemas.openxmlformats.org/drawingml/2006/",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 ];
-const STRICT: [&str; 3] = [
+pub(super) const STRICT: [&str; 3] = [
     "http://purl.oclc.org/ooxml/wordprocessingml/main",
     "http://purl.oclc.org/ooxml/drawingml/",
     "http://purl.oclc.org/ooxml/officeDocument/relationships",
 ];
 
 /// The main part of a Word document with `body` inside `w:body`.
-fn main_part(body: &str) -> String {
+pub(super) fn main_part(body: &str) -> String {
     let [w, d, r] = TRANSITIONAL;
     format!(
         r#"<w:document xmlns:w="{w}" xmlns:wp="{d}wordprocessingDrawing" xmlns:a="{d}main" xmlns:pic="{d}picture" xmlns:r="{r}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wpc="http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
@@ -37,7 +37,7 @@ fn main_part(body: &str) -> String {
 
 /// A Word document's package: the main part `main`, its picture relationships (`id`, `target`; a
 /// target with `:` is outside the package) and the parts `media`.
-fn package(main: &str, rels: &[(&str, &str)], media: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn package(main: &str, rels: &[(&str, &str)], media: &[(&str, &[u8])]) -> Vec<u8> {
     let rels: String = rels
         .iter()
         .map(|(id, target)| {
@@ -93,7 +93,7 @@ fn text_box(inside: &str) -> String {
 }
 
 /// A drawing of a DrawingML text box holding the paragraphs `inside`.
-fn boxed(inside: &str) -> String {
+pub(super) fn boxed(inside: &str) -> String {
     frame("anchor", &text_box(inside), (40, 40))
 }
 
@@ -103,30 +103,30 @@ fn vml_boxed(style: &str, inside: &str) -> String {
 }
 
 /// The picture of the relationship `id` inline in the text, `size` points.
-fn inline(id: &str, size: (u32, u32)) -> String {
+pub(super) fn inline(id: &str, size: (u32, u32)) -> String {
     frame("inline", &pic(id, size, "", ""), size)
 }
 
-fn run(inside: &str) -> String {
+pub(super) fn run(inside: &str) -> String {
     format!("<w:r>{inside}</w:r>")
 }
 
-fn words(text: &str) -> String {
+pub(super) fn words(text: &str) -> String {
     run(&format!(r#"<w:t xml:space="preserve">{text}</w:t>"#))
 }
 
-fn paragraph(runs: &str) -> String {
+pub(super) fn paragraph(runs: &str) -> String {
     format!("<w:p>{runs}</w:p>")
 }
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     s
 }
 
 /// The type `docx` places in `s`, and the command's warnings.
-fn place(s: &mut Session, docx: &[u8]) -> (TextObject, Vec<String>) {
+pub(super) fn place(s: &mut Session, docx: &[u8]) -> (TextObject, Vec<String>) {
     let r = s.execute("file.place", &json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(docx)})).unwrap();
     assert_eq!(r["format"], "docx");
     let warnings = r["warnings"].as_array().map_or(vec![], |w| w.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -157,13 +157,13 @@ fn drawn(t: &TextObject) -> Vec<(Rect, f64)> {
 }
 
 /// The art of the symbol `name`.
-fn symbol(s: &Session, name: &str) -> Node {
+pub(super) fn symbol(s: &Session, name: &str) -> Node {
     let doc = &s.doc().unwrap().doc;
     (*doc.symbols.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no symbol {name}")).art).clone()
 }
 
 /// The images in `node`.
-fn images(node: &Node) -> Vec<ImageObject> {
+pub(super) fn images(node: &Node) -> Vec<ImageObject> {
     let mut found = vec![];
     node.walk(&mut |n| {
         if let NodeKind::Image(im) = &n.kind {

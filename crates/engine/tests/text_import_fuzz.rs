@@ -68,6 +68,8 @@ proptest! {
         body in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..120), 3 => prop::collection::vec(arb_docx_paragraph(), 0..12)],
         styles in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 3 => prop::collection::vec(arb_docx_style(), 0..6)],
         numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
+        footnotes in arb_docx_notes("footnote"),
+        endnotes in arb_docx_notes("endnote"),
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -79,6 +81,8 @@ proptest! {
         let document = format!("<w:document {w} {DOCX_PICTURE_NS}><w:body>{}</w:body></w:document>", body.concat());
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
         let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
+        let footnotes = format!("<w:footnotes {w} {DOCX_PICTURE_NS}>{footnotes}</w:footnotes>");
+        let endnotes = format!("<w:endnotes {w} {DOCX_PICTURE_NS}>{endnotes}</w:endnotes>");
         let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
         let wmf = vectorcraft_metafile::export(&vectorcraft_doc::Document::new(20.0, 10.0), page, vectorcraft_metafile::Kind::Wmf).unwrap().bytes;
         let bmp = bmp();
@@ -90,6 +94,9 @@ proptest! {
             ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
             ("word/numbering.xml", numbering.as_bytes()),
+            ("word/footnotes.xml", footnotes.as_bytes()),
+            ("word/_rels/footnotes.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
+            ("word/endnotes.xml", endnotes.as_bytes()),
             ("word/media/image1.bmp", bmp.as_slice()),
             ("word/media/image2.wmf", wmf.as_slice()),
             ("word/media/image4.wmz", wmz.as_slice()),
@@ -503,11 +510,44 @@ fn arb_docx_paragraph() -> impl Strategy<Value = String> {
 /// A well-formed paragraph: properties and runs of empty elements and text.
 fn arb_docx_para() -> impl Strategy<Value = String> {
     let leaves = || prop::collection::vec(arb_docx_leaf(), 0..4);
-    let inside = prop_oneof![4 => arb_docx_leaf().prop_map(|t| format!("<w:t>{t}</w:t>")), 1 => arb_docx_picture(), 1 => arb_docx_group()];
+    let inside = prop_oneof![
+        4 => arb_docx_leaf().prop_map(|t| format!("<w:t>{t}</w:t>")),
+        1 => arb_docx_picture(),
+        1 => arb_docx_group(),
+        2 => arb_docx_note_mark(),
+    ];
     (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
         let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
         format!("<w:p><w:pPr>{}</w:pPr>{runs}</w:p>", ppr.concat())
     })
+}
+
+/// A reference to a footnote or an endnote that there may be, with or without a mark of its own, or
+/// a note's mark.
+fn arb_docx_note_mark() -> impl Strategy<Value = String> {
+    let kind = || prop::sample::select(vec!["footnote", "endnote"]);
+    let custom = prop::sample::select(vec!["", " w:customMarkFollows=\"1\"", " w:customMarkFollows=\"0\""]);
+    prop_oneof![
+        3 => (kind(), arb_docx_note_id(), custom).prop_map(|(kind, id, custom)| format!("<w:{kind}Reference{custom} w:id=\"{id}\"/>")),
+        1 => kind().prop_map(|kind| format!("<w:{kind}Ref/>")),
+    ]
+}
+
+/// The id of a note, in or out of range.
+fn arb_docx_note_id() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(vec!["1", "2", "3", "0", "-1", "99999999999999999999", "x"])
+}
+
+/// The inside of a notes part of `kind`: notes and separators, whose ids can be the same, or pieces
+/// that are not well-formed.
+fn arb_docx_notes(kind: &'static str) -> impl Strategy<Value = String> {
+    let separator = prop::sample::select(vec!["", "", "", " w:type=\"normal\"", " w:type=\"separator\""]);
+    let note = (arb_docx_note_id(), separator, prop::collection::vec(arb_docx_paragraph(), 0..3))
+        .prop_map(move |(id, separator, inside)| format!("<w:{kind}{separator} w:id=\"{id}\">{}</w:{kind}>", inside.concat()));
+    prop_oneof![
+        1 => prop::collection::vec(arb_docx_token(), 0..20).prop_map(|v| v.concat()),
+        6 => prop::collection::vec(note, 0..4).prop_map(|v| v.concat()),
+    ]
 }
 
 /// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
