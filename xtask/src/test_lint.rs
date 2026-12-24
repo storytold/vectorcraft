@@ -98,6 +98,8 @@
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
 //! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
 //!   by that name finds the default one ([`default_swatch`]);
+//! * `default-brush`: a test that takes a brush of the default library by its position, so a change
+//!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -169,6 +171,8 @@
 //!   with a rectangle of numbers ([`fitted_bounds`]).
 //! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
 //!   ([`cache_key`]).
+//! - `unlisted-param`: a parameter given to a command whose params text does not list it, which not
+//!   every command refuses ([`command_params`]).
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
@@ -185,6 +189,8 @@
 //!   ([`tag_count`]).
 //! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
 //!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
+//!   slow test fails ([`timed_gate`]).
 //! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
 //!   `Document` or `Node` breaks ([`fixed_bytes`]).
 //! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
@@ -192,6 +198,10 @@
 //!   hold, so a failure shows a borrow panic or hangs ([`message_borrow`]).
 //! - `dropped-frame`: an egui frame whose output a test throws away, which panics when the frame changed
 //!   a texture ([`dropped_frame`]).
+//! - `held-wait`: a test waits for all of the background work while its own gate still holds a part of
+//!   it ([`held_wait`]).
+//! - `written-id`: an object looked up by an id the test wrote out, in a document that can give the id
+//!   to another object ([`written_id`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -222,7 +232,9 @@ use std::process::{Command, Stdio};
 
 mod cache_key;
 mod clock_step;
+mod command_params;
 mod deep_stack;
+mod default_brush;
 mod default_swatch;
 mod document_date;
 mod dropped_frame;
@@ -234,6 +246,7 @@ mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod held_wait;
 mod link_time;
 mod memo;
 mod message_borrow;
@@ -250,8 +263,10 @@ mod set_compare;
 mod shared_process;
 mod shared_state;
 mod tag_count;
+mod timed_gate;
 mod unbounded_wait;
 mod value_skip;
+mod written_id;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -317,6 +332,7 @@ pub enum Rule {
     NeverRun,
     ExactPixel,
     DefaultSwatch,
+    DefaultBrush,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -335,6 +351,7 @@ pub enum Rule {
     ValueSkip,
     FittedBounds,
     CacheKey,
+    UnlistedParam,
     SessionFonts,
     SetCompare,
     SilentFontSkip,
@@ -343,14 +360,17 @@ pub enum Rule {
     FontVersion,
     TagCount,
     UnboundedWait,
+    TimedGate,
     FixedBytes,
     DroppedParse,
     MessageBorrow,
     DroppedFrame,
+    HeldWait,
+    WrittenId,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 48] = [
+    pub const ALL: [Rule; 53] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -369,6 +389,7 @@ impl Rule {
         Rule::NeverRun,
         Rule::ExactPixel,
         Rule::DefaultSwatch,
+        Rule::DefaultBrush,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -387,6 +408,7 @@ impl Rule {
         Rule::ValueSkip,
         Rule::FittedBounds,
         Rule::CacheKey,
+        Rule::UnlistedParam,
         Rule::SessionFonts,
         Rule::SetCompare,
         Rule::SilentFontSkip,
@@ -395,10 +417,13 @@ impl Rule {
         Rule::FontVersion,
         Rule::TagCount,
         Rule::UnboundedWait,
+        Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
         Rule::MessageBorrow,
         Rule::DroppedFrame,
+        Rule::HeldWait,
+        Rule::WrittenId,
     ];
 
     pub fn id(self) -> &'static str {
@@ -421,6 +446,7 @@ impl Rule {
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
             Rule::DefaultSwatch => "default-swatch",
+            Rule::DefaultBrush => "default-brush",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -439,6 +465,7 @@ impl Rule {
             Rule::ValueSkip => "value-skip",
             Rule::FittedBounds => "fitted-bounds",
             Rule::CacheKey => "cache-key",
+            Rule::UnlistedParam => "unlisted-param",
             Rule::SessionFonts => "session-fonts",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
@@ -447,10 +474,13 @@ impl Rule {
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
             Rule::UnboundedWait => "unbounded-wait",
+            Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
             Rule::DroppedFrame => "dropped-frame",
+            Rule::HeldWait => "held-wait",
+            Rule::WrittenId => "written-id",
         }
     }
 
@@ -477,6 +507,9 @@ impl Rule {
             }
             Rule::DefaultSwatch => {
                 "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
+            }
+            Rule::DefaultBrush => {
+                "look the brush up by its name (`vectorcraft_brush::find(&d, \"3 pt. Round\")`) or by its kind: another brush can take its position"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -526,6 +559,9 @@ impl Rule {
             Rule::CacheKey => {
                 "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
             }
+            Rule::UnlistedParam => {
+                "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
+            }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
@@ -546,6 +582,7 @@ impl Rule {
             Rule::UnboundedWait => {
                 "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
             }
+            Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
             Rule::DroppedParse => {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
@@ -555,6 +592,12 @@ impl Rule {
             }
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
+            }
+            Rule::HeldWait => {
+                "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
+            }
+            Rule::WrittenId => {
+                "give the object an id other than 1, and call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document, so that no other object gets its id"
             }
         }
     }
@@ -607,14 +650,16 @@ impl Hit {
 }
 
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
-/// `cfg` predicates each file's module inherits from the `mod` declarations above it, and by
-/// module the titles of the collapsible sections with whether each starts open.
+/// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
+/// titles of the collapsible sections with whether each starts open, and the parameters each command
+/// lists.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
+    pub params: HashMap<String, BTreeSet<String>>,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -669,7 +714,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let sources = read_all(root, &files)?;
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources) };
+        let params = command_params::listed(&sources);
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections: section_name::titles(&sources), params };
         let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -705,7 +751,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
     }
     let beside = read_all(root, &helper_files)?;
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside) };
+    // A test of any crate can run a command, so the commands are read wherever the change is.
+    let commands: Vec<String> = files.iter().filter(|p| command_params::declares(p)).cloned().collect();
+    let params = command_params::listed(&read_all(root, &commands)?);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections: section_name::titles(&beside), params };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off or moves from report-only to failing.
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
@@ -2907,6 +2956,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_time::hits(&file));
     hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
+    hits.extend(default_brush::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));
@@ -2916,6 +2966,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(value_skip::hits(&file));
     hits.extend(fitted_bounds::hits(&file));
     hits.extend(cache_key::hits(&file));
+    hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
@@ -2924,10 +2975,13 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
     hits.extend(unbounded_wait::hits(&file));
+    hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
+    hits.extend(held_wait::hits(&file));
+    hits.extend(written_id::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
