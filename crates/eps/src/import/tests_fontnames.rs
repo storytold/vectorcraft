@@ -106,6 +106,40 @@ fn faces_shown(fonts: &[&str]) -> Vec<(String, String)> {
     faces
 }
 
+/// A font the file only names has a `FontInfo` with the installed font's underline, which programs
+/// read to draw one: what followed was left out (#14528).
+#[test]
+fn fonts_only_named_say_where_their_underline_is() {
+    use super::tests::{check, read};
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Underlined Sans", "Bold", "Version 1.000", "UnderlinedSans-Bold")).unwrap();
+    assert_eq!(FontDb::global().add_font(font), 1);
+    let info = |cond: &str| check(&format!("/UnderlinedSans-Bold findfont /FontInfo get {cond}"));
+    // The font's `post` table: a line 50 units thick whose top is 50 under the baseline, of 1000 an
+    // em. PostScript gives its middle, where a stroke draws it.
+    info("dup /UnderlineThickness get 50 sub abs 0.01 lt exch /UnderlinePosition get 75 add abs 0.01 lt and");
+    info("dup /FamilyName get (Underlined Sans) eq exch /FullName get (Underlined Sans Bold) eq and");
+    info("/Weight get (Bold) eq");
+    // Also in a font that isn't installed, and after `scalefont`.
+    check("/NowhereSans-Bold findfont 12 scalefont /FontInfo get dup /UnderlinePosition get 0 lt exch /FamilyName get (Nowhere Sans) eq and");
+
+    let r = read(
+        "/Helvetica findfont 30 scalefont setfont currentfont /FontInfo get /UnderlineThickness get pop \
+         0 0 1 setrgbcolor 10 20 80 60 rectfill",
+    );
+    assert_eq!(super::tests::all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count(), 1);
+}
+
+/// The names a `FontInfo` copies count against the memory limit: with most of it used up, a few fonts
+/// of a long name reach it.
+#[test]
+fn font_infos_of_long_names_use_up_the_memory_budget() {
+    let r = super::tests::read(
+        "0 0 10 10 rectfill 250 { 4194304 string pop } repeat /n 1000000 string cvn def \
+         3 { n findfont pop n undefinefont } repeat",
+    );
+    assert!(r.warnings.iter().any(|w| w.contains("uses too much memory")), "{:?}", r.warnings);
+}
+
 /// Type a PostScript program sets is drawn in the installed face of exactly the font's PostScript
 /// name, as type from a text document is: not another family spelled alike but for case and
 /// punctuation, nor a face whose name differs only in case and loads first.
@@ -201,4 +235,64 @@ fn shown_type_in_another_font_of_the_same_family_and_style_is_named_in_a_warning
     assert_eq!(kept, [("Keptshow Sans".to_string(), Some("KeptshowSans-Bold".to_string()))]);
     let note = format!("{}: KeptshowSans-Bold (Keptshow Sans Bold)", vectorcraft_text::OTHER_FACES_NOTE);
     assert!(r.warnings.contains(&note), "{:?}", r.warnings);
+}
+
+/// A font the file only names lists the glyphs type in it can show in its `CharStrings`: prologs
+/// look a glyph up there before they set any type, as MATLAB's does to find the fonts that take a
+/// Latin encoding, and everything after that was left out (#14324). The Symbol font and a font
+/// without the glyph don't list it, and a re-encoded copy keeps the list.
+#[test]
+fn fonts_only_named_list_the_glyphs_they_have() {
+    use super::tests::{check, program_warnings, read};
+    let roman = "/isroman {findfont /CharStrings get /Agrave known} def";
+    let r = read(&format!(
+        "{roman} 10 10 80 20 rectfill /SourceSans3-Regular isroman pop /SourceSans3-Regular findfont 12 scalefont setfont 10 60 moveto (Figure 1) show"
+    ));
+    let mut shown = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            shown.push(t.plain_text());
+        }
+    });
+    assert_eq!(shown, ["Figure 1"]);
+    assert!(program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
+
+    let few = vectorcraft_text::test_fonts::limited_font("Listed Few", "ListedFew-Regular", "A€").unwrap();
+    assert_eq!(FontDb::global().add_font(few), 1);
+    check(&format!("{roman} /SourceSans3-Regular isroman /Symbol isroman not and /ZapfDingbats isroman not and /ListedFew-Regular isroman not and"));
+    let has = |font: &str, glyph: &str| check(&format!("/{font} findfont /CharStrings get /{glyph} known"));
+    for (font, glyph) in [("ListedFew-Regular", "Euro"), ("ListedFew-Regular", ".notdef"), ("ListedFew-Regular", "A")] {
+        has(font, glyph);
+    }
+    // No glyph a name can't set type in.
+    check("/SourceSans3-Regular findfont /CharStrings get /nosuchglyph known not");
+    check(&format!(
+        "{roman} /SourceSans3-Regular findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall currentdict end \
+         /Copy exch definefont pop /Copy isroman"
+    ));
+    // A program that changes one font's list changes no other font's.
+    check(&format!(
+        "{roman} /SourceSans3-Regular findfont /CharStrings get /Agrave undef /SourceSans3-Regular isroman not /ABCDEF+SourceSans3-Regular isroman and"
+    ));
+}
+
+/// `glyphshow` sets the character a glyph's name says, in a font the file only names and, by the
+/// font's own glyph of that name, in one it carries.
+#[test]
+fn glyphshow_sets_the_character_its_name_says() {
+    let shown = |program: &str| {
+        let r = super::tests::read(program);
+        let mut shown = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                shown.push(t.plain_text());
+            }
+        });
+        shown
+    };
+    let set = "findfont 12 scalefont setfont 10 60 moveto";
+    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
+    let (h, _) = super::tests_composite::glyph('H');
+    let carried = super::tests_type42::font(&[h]);
+    assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);
 }

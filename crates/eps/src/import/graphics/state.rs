@@ -1,7 +1,7 @@
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point, Rc,
-    Rect, Shared, StrokeLayer, TOO_MUCH,
+    Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer,
+    FillRule, Hash, HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
+    Point, Rc, Rect, Shared, Spare, StrokeLayer, TOO_MUCH,
 };
 
 /// A colour space.
@@ -86,6 +86,9 @@ pub(crate) struct GState {
     /// The colour is a shading pattern whose shading is a mesh: a fill paints it (the shading
     /// and pattern space → the document).
     pub mesh: Option<(DictRef, Affine)>,
+    /// The colour is a shading pattern whose shading is a gradient (`paint`): the shading, and
+    /// pattern space → the document.
+    pub shading: Option<(DictRef, Affine)>,
 }
 
 impl Default for GState {
@@ -111,7 +114,34 @@ impl Default for GState {
             font: None,
             null: false,
             mesh: None,
+            shading: None,
         }
+    }
+}
+
+/// A clip to a path with an open subpath, which the next clip can repeat ([`Out::repeats_clip`]).
+pub(super) struct LastClip {
+    path: BezPath,
+    rule: FillRule,
+    /// How many objects were drawn before it.
+    drawn: usize,
+    /// How many graphics states were saved when it was made.
+    saves: usize,
+    /// How many clips were in force with it, and the innermost one.
+    depth: usize,
+    clip: Option<Arc<Clip>>,
+}
+
+impl LastClip {
+    /// Are the saved graphics states, `saves` of them, and the clips in force, `clips`, still the
+    /// ones there were right after this one was made?
+    fn in_force(&self, saves: usize, clips: &[Arc<Clip>]) -> bool {
+        self.saves == saves
+            && self.depth == clips.len()
+            && match (&self.clip, clips.last()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
     }
 }
 
@@ -135,6 +165,10 @@ pub(crate) struct Out {
     elements: usize,
     /// The path the last object was filled with: a stroke of the same path right after joins it.
     pub(super) merge: Option<BezPath>,
+    /// The last clip, when it can be the first of a repeated pair: see [`Self::repeats_clip`].
+    pub(super) last_clip: Option<LastClip>,
+    /// The last clip, once another one repeated it.
+    pub(super) repeated: Option<LastClip>,
     /// Process colours painted, by model (the document opens in CMYK when most are).
     pub cmyk: usize,
     pub rgb: usize,
@@ -145,6 +179,8 @@ pub(crate) struct Out {
     /// Rectangles painted with a shading (`shfill`): a clipping group of one is the clip path
     /// filled with it.
     pub shadings: HashSet<NodeId>,
+    /// What is left of [`CURVE_BUDGET`].
+    pub(super) curve_budget: Spare,
     /// Tiling patterns made into pattern swatches: the pattern's `PaintProc` (a pattern made
     /// again with `makepattern` shares it) and cell, the colour an uncoloured one painted in, and
     /// the swatch's name. Each list holds the patterns of one [`tiling_hash`]; a pattern whose
@@ -197,11 +233,14 @@ impl Out {
             too_deep: 0,
             elements: 0,
             merge: None,
+            last_clip: None,
+            repeated: None,
             cmyk: 0,
             rgb: 0,
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
+            curve_budget: CURVE_BUDGET,
             tilings: HashMap::new(),
             apart: 0,
             file_glyphs: Default::default(),
@@ -308,6 +347,55 @@ impl Out {
         }
         let n = Node::path(NodeId(0), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Appearance::default() });
         self.push(n, clips);
+    }
+
+    /// Does a clip to `path` repeat the one just made, a path with an open subpath, with nothing
+    /// drawn between? The writer holds an open path that is not painted this way
+    /// ([`crate::ps::push_unpainted`]): it is one when the graphics state is restored
+    /// ([`Self::unpainted`]) with nothing drawn in the clips. `saves` and `clips`: how many graphics
+    /// states are saved and the clips in force, among which the last clip must still be.
+    pub(super) fn repeats_clip(&mut self, path: &BezPath, rule: FillRule, saves: usize, clips: &[Arc<Clip>]) -> bool {
+        let drawn = self.drawn.len();
+        self.repeated = None;
+        if let Some(last) = self.last_clip.take()
+            && last.drawn == drawn
+            && last.rule == rule
+            && last.path == *path
+            && last.in_force(saves, clips)
+        {
+            self.repeated = Some(last);
+            return true;
+        }
+        if PathData::from_bezpath(path).subpaths.iter().any(|sp| !sp.closed) {
+            self.last_clip = Some(LastClip { path: path.clone(), rule, drawn, saves, depth: 0, clip: None });
+        }
+        false
+    }
+
+    /// The clip last asked about was made: `clips` are the ones now in force.
+    pub(super) fn clipped(&mut self, clips: &[Arc<Clip>]) {
+        if let Some(last) = &mut self.last_clip {
+            (last.depth, last.clip) = (clips.len(), clips.last().cloned());
+        }
+    }
+
+    /// The unpainted path that `grestore` ends, if the clips it leaves held one: a clip repeated in
+    /// the graphics state it leaves, with nothing drawn since. `saves` and `clips`: as before the
+    /// `grestore`. One of a state saved later leaves the clips in force.
+    pub(super) fn unpainted(&mut self, saves: usize, clips: &[Arc<Clip>]) -> Option<Node> {
+        self.last_clip = None;
+        let last = self.repeated.take()?;
+        if last.drawn != self.drawn.len() {
+            return None;
+        }
+        if saves > last.saves {
+            self.repeated = Some(last);
+            return None;
+        }
+        last.in_force(saves, clips).then(|| {
+            let kind = NodeKind::Path { path: PathData::from_bezpath(&last.path), rule: last.rule, live: None, clipping: false, guide: false };
+            Node::new(NodeId(0), kind)
+        })
     }
 
     /// A new clip of `path` inside `clips`; `None` for a rectangle around the whole page, which
