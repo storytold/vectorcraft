@@ -2458,6 +2458,30 @@ mod tests {
         assert_eq!(art.first().and_then(Node::geometric_bounds), Some(Rect::new(10.0, 10.0, 90.0, 50.0)));
     }
 
+    /// A placed document that clips does so by its frame; in a blend that clips, by its art, also
+    /// where it is the hidden clipping path of a nested clip group.
+    #[test]
+    fn a_placed_document_in_a_live_clipping_path_clips_by_its_art() {
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0));
+        let art = Node::group(NodeId(50), vec![Arc::new(Node::path(NodeId(51), square, crate::Appearance::default_art()))]);
+        let p = placed("live-clip-art");
+        prime(&p, Arc::new(b"live-clip-art".to_vec()), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let node = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(p)));
+        let hidden = Node { visible: false, ..node.clone() };
+        let nested = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(hidden)], clip: true });
+        let bounds = |n: &Node| {
+            let shapes = n.clip_shapes(None);
+            assert_eq!(shapes.len(), 1);
+            craft_geom::Shape::bounding_box(&shapes[0].0)
+        };
+
+        assert_eq!(bounds(&node), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame");
+        for key in [node, nested] {
+            let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            assert_eq!(bounds(&clip), Rect::new(30.0, 20.0, 50.0, 30.0), "the square in the file, placed at twice its size");
+        }
+    }
+
     /// Letting go of a cached read changes [`reads_revision`] as keeping one does: the art the
     /// placed document shows changes either way.
     #[test]
