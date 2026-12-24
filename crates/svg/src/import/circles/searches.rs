@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use usvg::roxmltree;
 
-use super::{BREAKABLE, FILTER, Measure, Reader, SERVERS, Shows, XNode, circles, is_part, spans, svg_name, urls};
+use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, is_part, spans, svg_name, urls};
 
 /// How many elements looked at in a search count as one element read: usvg only looks for one
 /// attribute of each.
@@ -63,46 +63,48 @@ struct Names {
 /// A value of the property that names elements, by index.
 struct Value {
     names: Vec<usize>,
-    /// The value around it, which counts too when `inherit` may stand for it.
-    around: Option<usize>,
+    /// The values around it, which count too when `inherit` may stand for them: one for each element
+    /// that holds the one with the value, a `<use>` that shows it included.
+    around: Vec<usize>,
     /// The elements gone through for the one that is the largest.
     looks: u64,
+    /// How many elements the one that names the most of them names.
+    most: u64,
 }
 
 impl Names {
     fn new<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>, prop: usize) -> Names {
         let mut values: Vec<Value> = vec![];
-        // The value of each element looked at, those around the elements included.
-        let mut found: HashMap<roxmltree::NodeId, Option<usize>> = HashMap::new();
-        let mut of = Vec::with_capacity(held.elements.len());
-        for n in &held.elements {
-            // The elements out to one whose value is found, or doesn't come from around it.
-            let (mut way, mut next, mut value) = (vec![], Some(*n), None);
-            while let Some(e) = next {
-                if let Some(found) = found.get(&e.id()) {
-                    value = *found;
-                    break;
-                }
-                let own = reader.own(e)[prop];
-                way.push((e, own));
-                next = e.parent_element().filter(|_| own.inherits);
+        let holders = reversed(&held.to);
+        // What each element gives those it holds, for `inherit`: its value, or a paint around it.
+        let mut given: Vec<Option<usize>> = vec![None; held.elements.len()];
+        let mut of = given.clone();
+        // Each after those that hold it.
+        for at in held.order.iter().copied() {
+            let Some(own) = held.elements.get(at).map(|n| reader.own(*n)[prop]) else { continue };
+            let ids = own.value.map(|value| urls(prop, value)).unwrap_or_default();
+            let names: Vec<usize> = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at(*n)).collect();
+            let passes = prop < PAINTS && own.value.is_none() && !own.inherits;
+            let mut around: Vec<usize> = vec![];
+            if own.inherits || passes {
+                around.extend(holders.get(at).into_iter().flatten().filter_map(|holder| given.get(*holder).copied().flatten()));
+                around.sort_unstable();
+                around.dedup();
             }
-            for (e, own) in way.into_iter().rev() {
-                let ids = own.value.map(|value| urls(prop, value)).unwrap_or_default();
-                let named = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at(*n));
-                let names: Vec<usize> = named.collect();
-                if !own.inherits {
-                    value = None;
+            let value = match around[..] {
+                [] if names.is_empty() => None,
+                [one] if names.is_empty() => Some(one),
+                _ => {
+                    let looks = names.iter().filter_map(|to| held.sizes.get(*to)).fold(0, |sum: u64, n| sum.saturating_add(*n));
+                    let of_all = |by: fn(&Value) -> u64, own: u64| around.iter().filter_map(|at| values.get(*at)).map(by).fold(own, u64::max);
+                    let (looks, most) = (of_all(|value| value.looks, looks), of_all(|value| value.most, names.len() as u64));
+                    values.push(Value { names, around, looks, most });
+                    Some(values.len() - 1)
                 }
-                if !names.is_empty() {
-                    let own = names.iter().filter_map(|to| held.sizes.get(*to)).fold(0, |sum: u64, n| sum.saturating_add(*n));
-                    let around = value.and_then(|at| values.get(at)).map_or(0, |value| value.looks);
-                    values.push(Value { names, around: value, looks: own.max(around) });
-                    value = Some(values.len() - 1);
-                }
-                found.insert(e.id(), value);
+            };
+            if let (Some(given), Some(of)) = (given.get_mut(at), of.get_mut(at)) {
+                (*given, *of) = (value, value.filter(|_| !passes));
             }
-            of.push(value);
         }
         Names { of, values }
     }
@@ -113,7 +115,7 @@ impl Names {
         // The values follow the elements.
         let first = held.to.len();
         let elements = held.to.iter().zip(&self.of).map(|(to, value)| to.iter().copied().chain(value.map(|value| first + value)).collect());
-        let values = self.values.iter().map(|value| value.names.iter().copied().chain(value.around.map(|value| first + value)).collect());
+        let values = self.values.iter().map(|value| value.names.iter().copied().chain(value.around.iter().map(|value| first + value)).collect());
         let to: Vec<Vec<usize>> = elements.chain(values).collect();
         let mut group_of = vec![usize::MAX; to.len()];
         for (group, all) in circles(&to, &reversed(&to)).iter().enumerate() {
@@ -126,7 +128,7 @@ impl Names {
         let links = self.of.iter().zip(&held.times).enumerate().filter_map(|(at, (value, times))| Some((at, (*value)?, times)));
         let back = links.filter(|(at, value, _)| group_of.get(*at) == group_of.get(first + value));
         back.fold(0u64, |sum, (_, value, times)| {
-            let names = self.values.get(value).map_or(1, |value| value.names.len()) as u64;
+            let names = self.values.get(value).map_or(1, |value| value.most);
             sum.saturating_add(times.saturating_mul(names))
         })
     }
