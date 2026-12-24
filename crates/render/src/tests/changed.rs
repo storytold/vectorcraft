@@ -596,6 +596,148 @@ fn moving_an_anchor_of_a_stroked_path_changes_as_far_as_its_joints_reach() {
     assert!(a.width() < 50.0, "{a:?}");
 }
 
+/// A document with a path through `start` and then 1,100 anchors on the line `run`, stroked black
+/// by `stroke`, and its id: a path with enough anchors to be measured only round those that moved.
+fn path_with_a_run(
+    start: &[(f64, f64)],
+    run: [(f64, f64); 2],
+    closed: bool,
+    stroke: impl FnOnce(&mut vectorcraft_doc::StrokeLayer),
+) -> (Document, NodeId) {
+    let [from, to] = run.map(Point::from);
+    let along = (0..1_100).map(|i| from.lerp(to, f64::from(i) / 1_099.0));
+    let anchors = start.iter().map(|&p| Point::from(p)).chain(along).map(Anchor::corner).collect();
+    let (mut d, id) = long_path(SubPath::new(anchors, closed), FillRule::NonZero, 2.0);
+    let look = &mut d.node_mut(id).unwrap().appearance;
+    look.fill_mut().unwrap().paint = Paint::None;
+    stroke(look.stroke_mut().unwrap());
+    (d, id)
+}
+
+/// Miter joins with a limit of 100.
+fn long_miters(st: &mut vectorcraft_doc::StrokeLayer) {
+    (st.join, st.miter_limit) = (vectorcraft_doc::LineJoin::Miter, 100.0);
+}
+
+/// A large miter limit that no corner uses adds nothing to what a moved anchor of a long path
+/// changes, whether the stroke is drawn at its own weight or widened to half an output pixel.
+#[test]
+fn moving_an_anchor_with_blunt_corners_changes_no_more_than_its_miters_paint() {
+    let top: Vec<_> = (1..9).map(|i| (f64::from(i) * 10.0, 20.0)).collect();
+    // Up to the anchor after the next one: the line there follows a slight turn.
+    let near = Rect::new(38.0, 18.0, 72.0, 26.0);
+    for weight in [2.0, 0.01] {
+        let (old, id) = path_with_a_run(&top, [(90.0, 20.0), (90.0, 70.0)], false, |st| {
+            long_miters(st);
+            st.width = weight;
+        });
+        // From (50, 20), between anchors at x 40 and 60.
+        let new = move_anchor(&old, id, 4, Vec2::new(0.0, 3.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        assert!(near.contains_rect(a), "{weight} pt wide: {a:?}");
+        if weight == 2.0 {
+            let a = area(redraw(&old, &new));
+            assert!(near.contains_rect(a), "{weight} pt wide: {a:?}");
+        }
+    }
+}
+
+/// The corner beside a moved anchor changes as far as its miter reaches, also when the two are apart
+/// by segments without length, and nothing past it does.
+#[test]
+fn moving_an_anchor_beside_a_sharp_corner_changes_its_whole_miter() {
+    for repeats in [1, 4, 100] {
+        // The corner at (60, 60) points right, and its miter ends 20 points from it.
+        let mut start = vec![(20.0, 75.0), (20.0, 60.0)];
+        start.extend(std::iter::repeat_n((60.0, 60.0), repeats));
+        let (old, id) = path_with_a_run(&start, [(20.0, 56.0), (20.0, 10.0)], false, long_miters);
+        let a = area(redraw(&old, &move_anchor(&old, id, 1, Vec2::new(0.0, 1.0))));
+        assert!(a.x1 > 79.5, "{repeats} anchors at the corner: {a:?}");
+        if repeats <= 4 {
+            assert!(a.x0 > 15.0 && a.x1 < 85.0 && a.y0 > 50.0, "{repeats} anchors at the corner: {a:?}");
+        }
+    }
+}
+
+/// A corner that turns sharp when the anchor beside it moves changes its new miter, and one that
+/// turns blunt its old one.
+#[test]
+fn a_miter_that_comes_or_goes_with_a_moved_anchor_changes() {
+    let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (20.0, 40.0)];
+    let (blunt, id) = path_with_a_run(&start, [(20.0, 38.0), (20.0, 10.0)], false, long_miters);
+    let sharp = move_anchor(&blunt, id, 3, Vec2::new(0.0, 16.0));
+    for (what, old, new) in [("comes", &blunt, &sharp), ("goes", &sharp, &blunt)] {
+        let a = area(redraw(old, new));
+        assert!(a.x1 > 79.5 && a.x1 < 85.0, "the miter {what}: {a:?}");
+    }
+}
+
+/// A line after a turn too slight for a join changes along its whole length, and after a turn with a
+/// join only where the join is.
+#[test]
+fn moving_an_anchor_changes_the_line_after_a_slight_turn() {
+    let start = [(10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (100.0, 20.0)];
+    for (weight, whole_line) in [(1.0, true), (4.0, false)] {
+        let (old, id) = path_with_a_run(&start, [(100.0, 25.0), (100.0, 70.0)], false, |st| st.width = weight);
+        // The turn at (30, 20) has a sine of 0.37. A quarter pixel of tolerance leaves out the join up
+        // to a sine of 0.5 at a weight of 1 and of 0.125 at a weight of 4.
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 4.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        assert_eq!(a.x1 >= 100.0, whole_line, "{weight} pt wide: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// A thin stroke's curves are drawn as lines, which can meet at a sharper corner than the curves do:
+/// a moved anchor beside such a corner changes all that the miter limit lets the corner reach, and
+/// beside a corner between lines no more than its miter.
+#[test]
+fn moving_an_anchor_beside_a_thin_curves_corner_leaves_room_for_its_miter() {
+    let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (20.0, 50.0)];
+    for curved in [true, false] {
+        let (mut old, id) = path_with_a_run(&start, [(20.0, 48.0), (20.0, 10.0)], false, |st| {
+            long_miters(st);
+            st.width = 0.75;
+        });
+        if curved && let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+            path.subpaths[0].anchors[2].h_out = Point::new(55.0, 57.0);
+        }
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        // Half the weight times the limit is 37.5.
+        assert_eq!(a.x1 > 97.0, curved, "curved {curved}: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// An object smaller than a quarter pixel changes whole when an anchor of it moves, which can decide
+/// whether it is drawn at all.
+#[test]
+fn moving_an_anchor_of_an_object_too_small_to_see_changes_all_of_it() {
+    let top: Vec<_> = (1..9).map(|i| (f64::from(i) * 10.0, 20.0)).collect();
+    let (old, id) = path_with_a_run(&top, [(90.0, 20.0), (90.0, 70.0)], false, long_miters);
+    let new = move_anchor(&old, id, 1, Vec2::new(0.0, 3.0));
+    let far = Point::new(90.0, 69.0);
+    for (px, whole) in [(1.0, false), (1_000.0, true)] {
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), px));
+        assert_eq!(a.contains(far), whole, "at {px} points per pixel: {a:?}");
+    }
+}
+
+/// A stroke aligned inside a closed path reaches its whole weight in from a moved anchor.
+#[test]
+fn moving_an_anchor_of_a_stroke_aligned_inside_changes_its_whole_weight() {
+    let top: Vec<_> = (1..10).map(|i| (f64::from(i) * 10.0, 10.0)).collect();
+    let mut start = vec![(10.0, 70.0)];
+    start.extend(top);
+    let (old, id) = path_with_a_run(&start, [(100.0, 10.0), (100.0, 70.0)], true, |st| {
+        (st.join, st.align, st.width) = (vectorcraft_doc::LineJoin::Round, vectorcraft_doc::StrokeAlign::Inside, 12.0);
+    });
+    // From (50, 10) to (50, 13): the inner edge of the stroke is then at y 25 there.
+    let a = area(redraw(&old, &move_anchor(&old, id, 5, Vec2::new(0.0, 3.0))));
+    assert!(a.y1 > 24.5 && a.y1 < 30.0, "{a:?}");
+}
+
 /// A compound path with a hole changes only round the moved anchor of the member it moved in.
 #[test]
 fn moving_an_anchor_of_a_compound_path_changes_only_round_its_segments() {
