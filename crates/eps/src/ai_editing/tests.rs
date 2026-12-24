@@ -10201,7 +10201,7 @@ fn type_keeps_an_art_brush_on_strokes_of_its_own() {
     checks();
     let back = crate::ai_alone(&out.program).unwrap().0;
     assert_eq!(checks(), compared);
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len(), "no look is left beside the type");
     for (got, want) in got.iter().zip(want) {
