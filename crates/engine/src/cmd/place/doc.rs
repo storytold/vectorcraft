@@ -167,7 +167,7 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
-    let anchors = boxes::anchor_places(&text);
+    let anchors = boxes::anchor_places(&text, boxes::Owner::MainText, &fib);
     let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, cmd)?;
     let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, cmd)?;
     let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, cmd)?;

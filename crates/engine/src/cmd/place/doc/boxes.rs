@@ -78,11 +78,14 @@ pub(super) fn show(boxes: &mut [Start], at: usize) -> bool {
     any
 }
 
-/// The shape anchors (U+0008) of `text`, one story of the document: each one's character position,
-/// and its place in `text`.
-pub(super) fn anchor_places(text: &[Char]) -> Vec<(u32, Option<usize>)> {
+/// The shape anchors (U+0008) of `text`, the story of `owner`: each one's character position, and
+/// its place in `text`. Empty when `owner` has no text boxes, as nothing asks for them then.
+pub(super) fn anchor_places(text: &[Char], owner: Owner, fib: &Fib) -> Vec<(u32, Option<usize>)> {
     let mut cp = 0u32;
     let mut places = vec![];
+    if fib.stories.get(STORY + owner as usize).is_none_or(|len| *len == 0) {
+        return places;
+    }
     for (at, ch) in text.iter().enumerate() {
         if ch.0 == '\u{8}' {
             places.push((cp, Some(at)));

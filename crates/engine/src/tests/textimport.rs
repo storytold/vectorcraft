@@ -1950,7 +1950,11 @@ fn text_boxes_of_doc_headers_place_after_them_in_the_order_of_their_anchors() {
     let damaged = Word97 { header_box_cps: vec![1, 3, 6, 9, 12, 15, 16], ..doc() };
     let left_out = "the Word document's text boxes in headers and footers were left out";
     let warnings = json!([pictures, shown, HEADERS_PLACED, HEADERS_UNUSED, left_out]);
-    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main\nM\no\nOh".into(), warnings)));
+    assert_eq!(place_doc(&mut s, &damaged), Ok(("Main\nM\no\nOh".into(), warnings.clone())));
+    // So does damage in the text of B4, which is anchored in the header that is not used.
+    let mut unused = doc();
+    *unused.pieces.last_mut().unwrap() = ("M\r\rB3\rB1\rB2\rB\u{FFFF}\rB5\r\r", false);
+    assert_eq!(place_doc(&mut s, &unused), Ok(("Main\nM\no\nOh".into(), warnings)));
     // Damaged headers and footers take their text boxes with them.
     let no_headers = Word97 { header_cps: vec![], ..doc() };
     let warnings = json!([shown, "the Word document's headers and footers were left out"]);
