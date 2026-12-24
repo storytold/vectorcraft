@@ -185,6 +185,8 @@
 //!   ([`tag_count`]).
 //! - `unbounded-wait`: a loop that waits for another thread with no time limit, so the test hangs when
 //!   what it waits for does not happen ([`unbounded_wait`]).
+//! - `timed-gate`: a fake that holds a thread for the test and fails when a time limit runs out, so a
+//!   slow test fails ([`timed_gate`]).
 //! - `fixed-bytes`: an upper bound in fixed bytes on the memory a document keeps, which a new field of
 //!   `Document` or `Node` breaks ([`fixed_bytes`]).
 //! - `dropped-parse`: a list of parsed values that leaves out what it cannot read ([`dropped_parse`]).
@@ -252,6 +254,7 @@ mod set_compare;
 mod shared_process;
 mod shared_state;
 mod tag_count;
+mod timed_gate;
 mod unbounded_wait;
 mod value_skip;
 mod written_id;
@@ -346,6 +349,7 @@ pub enum Rule {
     FontVersion,
     TagCount,
     UnboundedWait,
+    TimedGate,
     FixedBytes,
     DroppedParse,
     MessageBorrow,
@@ -354,7 +358,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 49] = [
+    pub const ALL: [Rule; 50] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -399,6 +403,7 @@ impl Rule {
         Rule::FontVersion,
         Rule::TagCount,
         Rule::UnboundedWait,
+        Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
         Rule::MessageBorrow,
@@ -452,6 +457,7 @@ impl Rule {
             Rule::FontVersion => "font-version",
             Rule::TagCount => "tag-count",
             Rule::UnboundedWait => "unbounded-wait",
+            Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
             Rule::MessageBorrow => "message-borrow",
@@ -552,6 +558,7 @@ impl Rule {
             Rule::UnboundedWait => {
                 "wait with `vectorcraft_testkit::wait_until(what, || …)`, which fails with `what` when the wait takes too long, or panic in the loop once a deadline has passed"
             }
+            Rule::TimedGate => "wait with `recv()`: the time runs while the test works, and a test that fails drops its sender, which ends the wait",
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
             Rule::DroppedParse => {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
@@ -2933,6 +2940,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(font_version::hits(&file));
     hits.extend(tag_count::hits(&file));
     hits.extend(unbounded_wait::hits(&file));
+    hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
     hits.extend(message_borrow::hits(&file));

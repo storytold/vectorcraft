@@ -182,7 +182,8 @@ impl Store for Fake {
         let gate = self.gate.lock().unwrap().take();
         if let Some((tell, wait)) = gate {
             tell.send(()).expect("the test waits");
-            wait.recv_timeout(WAIT).expect("the test goes on");
+            // Without a limit, which would run while the test works. A test that fails drops its gate.
+            wait.recv().expect("the test goes on");
         }
         let mut failures = self.failures.lock().unwrap();
         if let Some(at) = failures.iter().position(|(failing, _)| *failing == family) {
