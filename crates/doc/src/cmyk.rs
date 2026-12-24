@@ -2084,6 +2084,7 @@ mod tests {
         assert!(u64::from(width * rows) * u64::from(samples) > 256 << 20);
         let px = extra_samples_tiff_rgba(&tall_gray_tiff(width, rows, samples), |_| [0.0; 3]).expect("reads");
         assert_eq!((px.width(), px.height()), (width, rows));
+        // test-lint: allow all-unguarded the image has the width and height asserted above
         assert!(px.pixels().all(|p| p.0 == [255, 255, 255, 128]), "white at an alpha of 128");
     }
 
@@ -2975,6 +2976,7 @@ mod tests {
         assert!(b.is_cmyk());
         let back = b.cmyk().unwrap();
         assert_eq!((back.width, back.height), (16, 16));
+        assert_eq!(back.data.len(), 16 * 16 * 4);
         for p in back.data.as_chunks::<4>().0 {
             assert!(p.iter().zip(flat).all(|(a, b)| a.abs_diff(b) <= 2), "{p:?}");
         }

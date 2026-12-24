@@ -141,7 +141,10 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     }
     let bp = node_bezpath(n)?;
     let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(&stage) };
-    let geometry = |fx: &[Effect]| craft_geom::PathData::from_bezpath(&apply(fx, &bp, &ctx));
+    let geometry = |fx: &[Effect]| {
+        let (g, carry) = apply_carrying(fx, &bp, &ctx);
+        (craft_geom::PathData::from_bezpath(&g), carry)
+    };
     let maps = effects::stage_maps(&n.appearance.effects, &at, &geometry, n.id.0)?;
     Some((stage, maps))
 }
@@ -240,6 +243,7 @@ pub(super) fn visual_path_bounds(
 ) -> Option<Rect> {
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
     let (g, carry) = effected_path_carrying(symbols.document(), n, bp);
+    let ctx = ctx.after(&carry);
     // The raster effects reach as far as they are drawn: following only the Transform effects
     // that moved the art ([`effects::Carry::hide_skipped`]).
     let mut ran = std::borrow::Cow::Borrowed(n);
@@ -305,6 +309,7 @@ fn ran<'a>(doc: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
     let Some(bp) = node_bezpath(n) else { return out };
     let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(n) };
     let (g, carry) = apply_carrying(&n.appearance.effects, &bp, &ctx);
+    let ctx = ctx.after(&carry);
     if carry.skipped() {
         carry.hide_skipped(&mut out.to_mut().appearance.effects);
     }
@@ -461,10 +466,10 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
     {
         return None;
     }
-    let g = effected_path(doc, n, &node_bezpath(n)?);
+    let (g, carry) = effected_path_carrying(doc, n, &node_bezpath(n)?);
     let fx = item_effects(item);
     if effects::has_geometry(fx) {
-        let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.item(item));
+        let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
         let o = if let AppearanceItem::Stroke(s) = item { s.reach() } else { 0.0 };
         return drawn_box(&ig, item_dots(item)).map(|b| b.inflate(o, o));
     }
@@ -576,7 +581,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             }
         }
         _ if has_fx(n) => {
-            let g = effected_path(symbols.document(), n, &node_bezpath(n)?);
+            let (g, carry) = effected_path_carrying(symbols.document(), n, &node_bezpath(n)?);
             // The path as the fills and strokes without geometry effects of their own paint it
             // (as every fill and stroke would when none paints).
             let mut plain = n.appearance.clone();
@@ -584,7 +589,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             let on_path = !n.appearance.items.iter().any(paints) || plain.items.iter().any(paints);
             let dots = plain.painted_strokes().any(dotted);
             let mut r = on_path.then(|| drawn_box(&g, dots)).flatten().map(|b| plain.stroked_bounds(b, || g.clone()));
-            let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
+            let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) }.after(&carry);
             for item in n.appearance.items.iter().filter(|i| paints(i) && effects::has_geometry(item_effects(i))) {
                 let ig = apply(item_effects(item), &g, &ctx.item(item));
                 let o = if let AppearanceItem::Stroke(s) = item { s.reach() } else { 0.0 };
@@ -707,14 +712,39 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
 /// Mask to: a path's or compound path's geometry with its object-level geometry effects applied,
 /// the outline of the art [`Renderer::fx_art`] makes for an object with object effects, and with
-/// Crop Marks the object's own. Where Transform effects place the image of the object's Rasterize
-/// effect ([`rasterize_stage`]), it is the outline of the art in the places of the image. For other
-/// objects it is [`effects::clip_outline`]. The symbols of instances are found in `symbols`.
-pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
-    let doc = symbols.document();
+/// Crop Marks the object's own. After a Rasterize effect on white without Create Clipping Mask it is
+/// the box of the image, and where Transform effects place the image of the object's Rasterize effect
+/// ([`rasterize_stage`]), the box or the outline of the art in the places of the image
+/// ([`image_outline`]). For other objects it is [`effects::clip_outline`]. The symbols of instances
+/// are found in `symbols`.
+pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
     if let Some(art) = effects::crop_marks_art(n) {
         return drawn_outline(symbols, art.children()?.first()?);
     }
+    drawn_image_outline(symbols, n).or_else(|| art_outline(symbols, n))
+}
+
+/// The outline of the image that the raster effects around `n`'s art draw it as ([`image_outline`]);
+/// `None` when they clip to [`art_outline`]. Copies that each carry the raster effects before their
+/// Transform effect are the art, and only the raster effects after them count
+/// ([`effects::outer_effects`]). Vector Halftone's dots take the raster effects in their art.
+fn drawn_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    if !n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE) || effects::addons::halftone::has_halftone(n) {
+        return None;
+    }
+    let doc = symbols.document();
+    let outer = effects::outer_effects(n);
+    let copies = outer.len() < n.appearance.effects.len();
+    if copies && effects::placed_image_group(n).is_none() && rasterize_stage(doc, n).is_none() {
+        return effects::white_image_outline(outer, drawn_bounds(symbols, n), doc_raster_ppi(doc), n.id.0);
+    }
+    image_outline(symbols, n)
+}
+
+/// The outline of the art of `n` as [`drawn_outline`] gives it when no Rasterize effect draws `n` as
+/// an image on white. Where Transform effects place an image of `n`, it is the art in those places.
+fn art_outline(symbols: &SymbolBoxes, n: &Node) -> Option<Outline> {
+    let doc = symbols.document();
     if let Some((outline, maps)) = drawn_places(symbols, n) {
         return Some(effects::placed_outline(&outline?, &maps));
     }
@@ -730,18 +760,18 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
     }
 }
 
-/// The [`drawn_outline`] of the art in the image of `n`'s Rasterize effect, with its fill rule, and
+/// The [`art_outline`] of the art in the image of `n`'s Rasterize effect, with its fill rule, and
 /// the places that Transform effects put it in ([`rasterize_stage`]), those of the images around it
 /// included. `None` when no Transform effect places an image of `n`.
 fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec<Affine>)> {
     if let Some(group) = effects::placed_image_group(n) {
         let image = group.children()?.first()?;
-        return drawn_places(symbols, image).or_else(|| Some((drawn_outline(symbols, image), vec![Affine::IDENTITY])));
+        return drawn_places(symbols, image).or_else(|| Some((art_outline(symbols, image), vec![Affine::IDENTITY])));
     }
     let (stage, maps) = rasterize_stage(symbols.document(), n)?;
     Some(match drawn_places(symbols, &stage) {
         Some((outline, inner)) => (outline, effects::nested_places(&maps, &inner)),
-        None => (drawn_outline(symbols, &stage), maps),
+        None => (art_outline(symbols, &stage), maps),
     })
 }
 
@@ -749,7 +779,7 @@ fn drawn_places(symbols: &SymbolBoxes, n: &Node) -> Option<(Option<Outline>, Vec
 /// a group, layer or intertwine (a Shaper group's without its source art) and the evaluated art of a
 /// blend, envelope, repeat, Pathfinder result or object with object effects. A gradient mesh adds its
 /// mesh lines and a symbol instance its bounds, as the selection highlight shows them; any other
-/// object, a clip group included, adds [`drawn_outline`]. A path whose Rasterize image is placed
+/// object, a clip group included, adds [`art_outline`]. A path whose Rasterize image is placed
 /// ([`rasterize_stage`]) adds the contours of its art in every place. Each outline's points and each
 /// evaluated object are taken from `left`; `None` when they do not fit in it.
 pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, left: &mut usize, out: &mut Vec<BezPath>) -> Option<()> {
@@ -801,7 +831,7 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
         NodeKind::SymbolInstance { .. } => {
             push_outline(n.geometric_bounds_with(symbols).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()), left, out)
         }
-        _ => push_outline(drawn_outline(symbols, n).map(|(path, _)| path), left, out),
+        _ => push_outline(art_outline(symbols, n).map(|(path, _)| path), left, out),
     }
 }
 
@@ -1336,6 +1366,8 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
         }
     }
     let mut art = art.clone();
+    // The Transform effects left keep the reference points they have with the raster effects.
+    effects::pin_transforms(&mut art);
     art.appearance.effects.retain(|e| effects::is_geometry(&e.id));
     let art = effects::evaluate_container(Some(symbols.document()), &art).unwrap_or(art);
     pieces(symbols, &art)
