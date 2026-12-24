@@ -11876,6 +11876,153 @@ fn masked_pieces_of_a_warped_image_are_written_as_the_parts_they_show() {
     assert!((st.bad_pixels as f64) < 0.005 * st.pixels as f64, "{} of {} pixels differ", st.bad_pixels, st.pixels);
 }
 
+/// The pieces of an opaque warped image are written reaching past their triangles into each other:
+/// the page doesn't show through between them in what is read back, drawn at a pixel a point.
+#[test]
+fn the_pieces_of_an_opaque_warped_image_read_back_without_seams() {
+    // GUARDS: a black image whose cells meet inside pixels read back with gray lines between them.
+    for masked in [false, true] {
+        let doc = photo_doc(|d| {
+            let black = image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 0]));
+            let photo = image_node(d, ImageBlob::png(png_of(black.into())), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.5, 10.5]), None);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 16, false, masked)
+        });
+        let drawn = vectorcraft_testkit::raster::render_artboard(&read_back(&doc));
+        let mut light = vec![];
+        for y in 13..80 {
+            for x in 23..140 {
+                let [r, ..] = drawn.over_white(x, y);
+                if r > 24 && light.len() < 8 {
+                    light.push((x, y, r));
+                }
+            }
+        }
+        assert_eq!(light, vec![], "masked {masked}");
+    }
+}
+
+/// The pieces of an opaque warped image that follow each other are written in one clipping group cut
+/// by the image's outline. A piece whose clipping path was reshaped is written between two of them,
+/// and the pieces of an image whose pixels are small beside their reach are written each on its own.
+#[test]
+fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
+    // GUARDS: each piece written on its own added its share of a pixel on the image's outer edge, and
+    // the pieces after a hidden one, in a locked image, read back in a hidden and locked group.
+    for (scale, reshaped, members) in [(2.0, true, vec![14, 2, 19]), (0.2, false, vec![2; 32])] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let im = ImageObject { xf: Affine::new([scale, 0.0, 0.0, scale, 20.0, 10.0]), ..(**im).clone() };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 4, false, false);
+            warped.locked = true;
+            if reshaped {
+                let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+                piece.visible = false;
+                let path = Arc::make_mut(&mut piece.children_mut().unwrap()[0]).path_data_mut().unwrap();
+                let mut corners: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
+                corners.push(corners[2].midpoint(corners[0]));
+                *path = PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            }
+            warped
+        });
+        let back = read_back(&doc);
+        let group = &back.layers[0].children().unwrap()[0];
+        let parts: Vec<usize> = group.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
+        assert_eq!(parts, members, "scale {scale}");
+        let clips: Vec<bool> = group.children().unwrap().iter().map(|c| c.clips()).collect();
+        assert_eq!(clips, vec![true; members.len()], "scale {scale}");
+        let hidden: Vec<usize> = group.children().unwrap().iter().enumerate().filter(|(_, c)| !c.visible).map(|(i, _)| i).collect();
+        assert_eq!(hidden, if reshaped { vec![1] } else { vec![] }, "scale {scale}");
+        assert!(group.locked && group.children().unwrap().iter().all(|c| !c.locked), "scale {scale}");
+    }
+}
+
+/// The masked pieces inside a warped image keep their opacity masks in the clipping group around them,
+/// as deep as a clipping path may be, and one group deeper, where they are written without it.
+#[test]
+fn the_masked_pieces_of_a_deep_warped_image_keep_their_masks() {
+    // GUARDS: with the clipping group one level deeper, the masks are past the limit and are left out.
+    for (around, members) in [(27, 9), (28, 8)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, true);
+            // The two pieces of each cell away from the image's edges: only those may be joined.
+            let pieces = std::mem::take(warped.children_mut().unwrap());
+            let inside = pieces.into_iter().enumerate().filter(|(i, _)| [10, 11, 12, 13, 18, 19, 20, 21].contains(i));
+            warped.children_mut().unwrap().extend(inside.map(|(_, p)| p));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut group = &back.layers[0];
+        while let Some([only]) = group.children().map(Vec::as_slice) {
+            group = only;
+        }
+        let parts = group.children().unwrap();
+        assert_eq!(parts.len(), members, "inside {around} groups");
+        let masked = parts.iter().filter(|c| matches!(c.kind, NodeKind::Image(_)) && c.extras().mask.is_some()).count();
+        assert_eq!(masked, 8, "inside {around} groups");
+    }
+}
+
+/// Where the clipping group around the pieces of an opaque warped image would put their clipping
+/// paths too deep for the document that reads them, the pieces are written without it.
+#[test]
+fn the_pieces_of_a_deep_warped_image_keep_their_clipping_paths() {
+    // GUARDS: with one more group around them, the pieces read back without their clipping paths.
+    // Inside 28 groups on a layer, the clipping paths of the pieces are as deep as they may be.
+    for (around, members) in [(27, 33), (28, 32)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut group = &back.layers[0];
+        while let Some([only]) = group.children().map(Vec::as_slice) {
+            group = only;
+        }
+        let parts = group.children().unwrap();
+        assert_eq!(parts.len(), members, "inside {around} groups");
+        let pieces = parts.iter().filter(|c| c.clips() && c.children().is_some_and(|c| c.len() == 2)).count();
+        assert_eq!(pieces, 32, "inside {around} groups");
+    }
+}
+
+/// The pieces of an opaque warped image, written wider than they are stored, keep their visibility
+/// variables, and a piece's clipping path keeps its own. Pieces that share the id of their group, as
+/// the art of a live object does, are not taken for the object bound by that id.
+#[test]
+fn widened_pieces_of_a_warped_image_keep_their_visibility_variables() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for (masked, own_ids) in [(false, true), (true, true), (false, false), (true, false)] {
+        let case = format!("masked {masked}, own ids {own_ids}");
+        let mut doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let pieces = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 2, false, masked);
+            if own_ids { d.reid(&pieces) } else { pieces }
+        });
+        let group = doc.layers[0].children().unwrap()[0].clone();
+        let pieces = group.children().unwrap();
+        assert!(vectorcraft_effects::widened_warp_piece(&pieces[1], 0.5).is_some(), "{case}");
+        let mut bound = vec![pieces[1].id];
+        if own_ids && !masked {
+            bound.push(pieces[2].children().unwrap()[0].id);
+        }
+        doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+        for id in &bound {
+            doc.variables.bind(*id, "show");
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().all(|w| w != writer::BINDINGS), "{case}: {:?}", out.warnings);
+        assert_eq!(String::from_utf8_lossy(&out.program).matches("%_; (docRef) ,").count(), bound.len(), "{case}");
+        assert_eq!(read_back(&doc).variables.objects_of("show").len(), bound.len(), "{case}");
+    }
+}
+
 /// The masked pieces of a warped image whose pixels are half transparent read back drawing as they
 /// did, except where neighboring pieces overlap: there the image's alpha draws twice.
 #[test]

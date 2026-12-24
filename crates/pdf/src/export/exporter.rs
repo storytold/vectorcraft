@@ -58,6 +58,7 @@ impl<'a> Exporter<'a> {
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             mounted_origin: craft_geom::Vec2::ZERO,
+            placed_xf: Affine::IDENTITY,
             knockout: doc.page_knockout,
             lab_spots: vec![],
             rgb_spots: vec![],

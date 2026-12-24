@@ -11,6 +11,7 @@ use super::{
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
+use crate::scene::page_pieces;
 
 #[cfg(test)]
 thread_local! {
@@ -326,7 +327,7 @@ impl<'a> Writer<'a> {
         if clip {
             self.clip_group(children, locked);
         } else {
-            for c in children {
+            for c in page_pieces(children, Affine::IDENTITY).iter() {
                 self.node(c, locked);
             }
         }

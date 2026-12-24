@@ -173,6 +173,7 @@ fn write(
         body: String::new(),
         defs: String::new(),
         classes: Vec::new(),
+        class_text: 0,
         class_ids: HashMap::new(),
         user_class_prefixes: HashSet::new(),
         used_ids: HashSet::new(),
@@ -200,6 +201,10 @@ fn write(
         linked: Vec::new(),
         observe_image,
         instance_xf: Affine::IDENTITY,
+        outer_xf: Affine::IDENTITY,
+        placed_patterns: 0,
+        placed_symbols: 0,
+        warp_patterns: HashMap::new(),
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
         symbols: HashMap::new(),
@@ -207,6 +212,8 @@ fn write(
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
+        symbol_text: 0,
+        symbol_objects: 0,
         inline_graphic: false,
         fonts: Vec::new(),
         face_names: HashMap::new(),
@@ -406,6 +413,8 @@ struct Writer<'a> {
     defs: String,
     /// Unique CSS declaration blocks, in first-use order (used for deterministic output).
     classes: Vec<String>,
+    /// The bytes in `classes`.
+    class_text: usize,
     /// 1-based class/entity number by declaration; avoids a linear scan for each style.
     class_ids: HashMap<String, usize>,
     user_class_prefixes: HashSet<String>,
@@ -456,6 +465,16 @@ struct Writer<'a> {
     /// The transform of the symbol instances written out as their own art around the object
     /// being written (document space; identity outside them, in symbol defs and in pattern tiles).
     instance_xf: Affine,
+    /// How the user space being written in is placed on the page: the transforms of the pattern
+    /// tiles, groups and text elements around it (in a symbol def, the size and turn it is written
+    /// for).
+    outer_xf: Affine,
+    /// How many pattern defs were written for a placement of their own ([`Writer::pattern_def`]).
+    placed_patterns: u32,
+    /// How many symbol defs were written for a size or turn of their own ([`Writer::symbol_use`]).
+    placed_symbols: u32,
+    /// Whether the art of each pattern looked at so far can hold the pieces of a bent image.
+    warp_patterns: HashMap<String, bool>,
     /// The full instance placement, including inline graphics, relative to the current definition.
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
@@ -473,6 +492,11 @@ struct Writer<'a> {
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
+    /// The text that copies of symbol art have added to the file
+    /// ([`Writer::start_symbol_copy`]).
+    symbol_text: usize,
+    /// The objects in those copies, which count as a byte each toward the same limit.
+    symbol_objects: usize,
     /// An inline graphic in type is being written: its symbol's 9-slice guides do not apply, as
     /// on the canvas.
     inline_graphic: bool,

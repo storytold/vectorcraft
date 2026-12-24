@@ -440,6 +440,7 @@ impl Writer<'_> {
         }
         let i = self.classes.len() + 1;
         self.class_ids.insert(decl.clone(), i);
+        self.class_text += decl.len();
         self.classes.push(decl);
         i
     }

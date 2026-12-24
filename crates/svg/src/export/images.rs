@@ -63,6 +63,9 @@ pub(super) struct ImageLog {
     numbers: HashMap<Arc<Picture>, usize>,
     /// The tags of the image objects written, so that one drawn again isn't encoded again.
     placed: HashMap<PlacedKey, ImageTag>,
+    /// The bytes of the different images the writer made ([`Writer::image_tag`]), in the file or in
+    /// files next to it.
+    pub(super) made: usize,
 }
 
 /// What a slot holds the place of.
@@ -185,6 +188,9 @@ impl Writer<'_> {
         let number = match self.images.numbers.get(&picture) {
             Some(number) => *number,
             None => {
+                if !linked {
+                    self.images.made += picture.href.len();
+                }
                 let number = self.images.pictures.len();
                 self.images.pictures.push(picture.clone());
                 self.images.numbers.insert(picture, number);

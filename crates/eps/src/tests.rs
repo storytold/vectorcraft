@@ -2194,6 +2194,45 @@ fn an_envelopes_image_pieces_draw_one_copy_of_its_samples() {
     }
 }
 
+/// The pieces of a warped image reach far enough past their triangles that a viewer that draws the
+/// file at a pixel a point shows no page between them, in EPS files and in legacy `.ai` files.
+#[test]
+fn a_warped_images_pieces_read_back_without_seams() {
+    let black = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 255]));
+    let mut d = image_doc(&black, 2.0);
+    let mut photo = (*d.layers[0].children().unwrap()[0]).clone();
+    let NodeKind::Image(im) = &mut photo.kind else { panic!("not an image") };
+    // Cells of 8 pt that meet in the middle of pixels.
+    im.xf = Affine::translate((20.5, 10.5)) * Affine::scale(2.0);
+    let im = im.clone();
+    *d.node_mut(photo.id).unwrap() = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 16, false, false);
+    // A legacy file's page is the box of its art: white art over the artboard keeps the image where
+    // it is on the page.
+    let page = shapes::rectangle(d.artboards[0].rect);
+    let page = path(&mut d, page, Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0);
+    d.insert(d.default_layer(), 0, page).unwrap();
+    let eps = export(&d, &opts(&d), None, None).unwrap().bytes;
+    let legacy = export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes;
+    for (what, bytes) in [("EPS", eps), ("legacy .ai", legacy)] {
+        let drawn = vectorcraft_testkit::raster::render_artboard(&import_with(&bytes, false).unwrap().document);
+        assert_eq!((drawn.width, drawn.height), (200, 200), "{what}");
+        for (x, y) in [(19, 74), (150, 74), (84, 9), (84, 140)] {
+            let beside = drawn.over_white(x, y);
+            assert!(beside[0] > 240, "{what}: {beside:?} beside the image at ({x}, {y})");
+        }
+        let mut light = vec![];
+        for y in 13..136 {
+            for x in 23..146 {
+                let [r, ..] = drawn.over_white(x, y);
+                if r > 24 && light.len() < 8 {
+                    light.push((x, y, r));
+                }
+            }
+        }
+        assert_eq!(light, vec![], "{what}");
+    }
+}
+
 /// An image changed by Perspective Distort is written as the pieces of its mesh, placed so that
 /// its pixel rectangle's corners land on its corners: read back, each corner of the quad is a
 /// corner of one of the pieces' images.
