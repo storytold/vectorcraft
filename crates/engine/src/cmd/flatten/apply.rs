@@ -5725,21 +5725,36 @@ mod tests {
             let raster = plan.flat[0].raster.as_ref().expect("a balance of 0 rasterizes the object");
             image::load_from_memory_with_format(&raster.blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8()
         };
-        // The largest difference between two rasters in a channel. Rasters of different sizes differ.
+        // The share of the pixels two rasters both have that clearly differ, over black. The strokes of
+        // the faces in a symbol are outlined in one raster and live in another, so pixels on the edges
+        // can differ a little.
         let difference = |a: &image::RgbaImage, b: &image::RgbaImage| {
-            if a.dimensions() != b.dimensions() { u8::MAX } else { a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(u8::MAX) }
+            let over_black = |p: &image::Rgba<u8>| {
+                let [r, g, b, alpha] = p.0.map(i32::from);
+                [r * alpha / 255, g * alpha / 255, b * alpha / 255, alpha]
+            };
+            let (width, height) = (a.width().min(b.width()), a.height().min(b.height()));
+            let differs = |x, y| over_black(a.get_pixel(x, y)).into_iter().zip(over_black(b.get_pixel(x, y))).any(|(a, b)| (a - b).abs() > 40);
+            let differing = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| differs(x, y)).count();
+            differing as f64 / f64::from(width * height)
         };
+        let same_size = |a: &image::RgbaImage, b: &image::RgbaImage| a.width().abs_diff(b.width()) <= 1 && a.height().abs_diff(b.height()) <= 1;
         for symbol in [false, true] {
             let faces = raster(false, false, (symbol, false));
 
-            let under_effect = difference(&raster(true, true, (symbol, false)), &faces);
-            assert!(under_effect <= 8, "in a symbol {symbol}: {under_effect} from the shaded faces");
+            let under_effect = raster(true, true, (symbol, false));
+            assert!(same_size(&under_effect, &faces), "in a symbol {symbol}: {:?}, not {:?}", under_effect.dimensions(), faces.dimensions());
+            let share = difference(&under_effect, &faces);
+            assert!(share < 0.02, "in a symbol {symbol}: {share} of the pixels are not those of the shaded faces");
 
-            let alone = difference(&raster(true, false, (symbol, false)), &faces);
-            assert!(alone > 100, "in a symbol {symbol}: only {alone} from the shaded faces");
+            // The white corners of the image around the faces alone are about a quarter of it.
+            let share = difference(&raster(true, false, (symbol, false)), &faces);
+            assert!(share > 0.1, "in a symbol {symbol}: only {share} of the pixels are not those of the shaded faces");
         }
-        let painted = difference(&raster(true, true, (true, true)), &raster(true, false, (true, true)));
-        assert!(painted <= 8, "in a painted group: {painted} from the image");
+        let (under_effect, image) = (raster(true, true, (true, true)), raster(true, false, (true, true)));
+        assert!(same_size(&under_effect, &image), "in a painted group: {:?}, not {:?}", under_effect.dimensions(), image.dimensions());
+        let share = difference(&under_effect, &image);
+        assert!(share < 0.02, "in a painted group: {share} of the pixels are not those of the image");
     }
 
     /// Baked together, the objects under a layer's effects have their shaded faces, the others their

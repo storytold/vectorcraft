@@ -1986,16 +1986,18 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
 }
 
 /// The keys of `doc`'s images that have see-through pixels (an alpha channel that isn't opaque
-/// everywhere), those of the visible images in its art that hold their own pixels included. The color
-/// glyphs of outlined type are left out.
+/// everywhere), those of the visible images in its art that hold their own pixels included. The root of
+/// a symbol's art and of an enabled opacity mask is drawn when it is hidden too, and a disabled mask is
+/// not drawn. The color glyphs of outlined type are left out.
 pub(crate) fn see_through_images(doc: &Document) -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = doc.images.iter().filter(|(_, b)| see_through(b)).map(|(k, _)| k.clone()).collect();
     let mut checked = BTreeSet::new();
     // The images that are pieces of outlined type, the inline graphics in it left out. A group is
     // visited before the objects in it.
     let mut glyphs: HashSet<*const Node> = HashSet::new();
-    let shown = |n: &Node, _: Option<&vectorcraft_doc::OpacityMask>, _: bool| n.visible;
-    doc.visit_stored_where(shown, |n| {
+    let drawn =
+        |n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool| mask.map_or(n.visible || symbol_root, |mask| !mask.disabled);
+    doc.visit_stored_where(drawn, |n| {
         if n.extras().type_outlines {
             let mut pieces = vec![n];
             while let Some(piece) = pieces.pop() {
@@ -5014,7 +5016,8 @@ mod tests {
     }
 
     /// The images with see-through pixels of their own count wherever the document stores them, by
-    /// their keys. Opaque and hidden ones and the color glyphs of outlined type do not.
+    /// their keys. Opaque and hidden ones and the color glyphs of outlined type do not. A hidden root
+    /// of a symbol's art or of an opacity mask counts, but not in a disabled mask.
     #[test]
     fn see_through_images_counts_images_that_hold_their_own_pixels() {
         let image = |id, key: &str, alpha: u8| {
@@ -5026,22 +5029,38 @@ mod tests {
             Node::new(NodeId(id), NodeKind::Image(Box::new(image)))
         };
         let mut d = Document::new(10.0, 10.0);
-        let mut masked = image(20, "masked", 255);
-        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(image(21, "mask", 0), true)));
+        let hidden_image = |id, key: &str| {
+            let mut hidden = image(id, key, 0);
+            hidden.visible = false;
+            hidden
+        };
+        let masked = |id, art: Node, disabled: bool| {
+            let mut masked = image(id, "masked", 255);
+            let mask = vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(art, true) };
+            masked.extras_mut().mask = Some(Box::new(mask));
+            masked
+        };
         let layer = d.layers[0].id;
-        let mut hidden = image(26, "hidden", 0);
-        hidden.visible = false;
         let mut inline = Node::group(NodeId(29), vec![Arc::new(image(30, "inline", 0))]);
         inline.extras_mut().inline_art = true;
         let mut outlines = Node::group(NodeId(27), vec![Arc::new(image(28, "glyph", 0)), Arc::new(inline)]);
         outlines.extras_mut().type_outlines = true;
-        for n in [image(22, "root", 128), masked, hidden, outlines] {
+        let masks = [
+            masked(20, image(21, "mask", 0), false),
+            masked(31, hidden_image(32, "hidden mask root"), false),
+            masked(33, image(34, "disabled mask", 0), true),
+        ];
+        for n in [image(22, "root", 128), hidden_image(26, "hidden"), outlines].into_iter().chain(masks) {
             d.insert(Some(layer), 0, n).unwrap();
         }
-        d.symbols.push(vectorcraft_doc::Symbol { name: "Art".into(), art: Arc::new(image(23, "symbol", 0)), dynamic: false });
+        let in_group = Node::group(NodeId(36), vec![Arc::new(hidden_image(37, "hidden in a symbol"))]);
+        for (name, art) in [("Art", image(23, "symbol", 0)), ("Hidden", hidden_image(35, "hidden symbol root")), ("Group", in_group)] {
+            d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
         d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(image(24, "tile", 0)), Arc::new(image(25, "opaque", 255))]));
 
-        assert_eq!(see_through_images(&d), BTreeSet::from(["inline", "mask", "root", "symbol", "tile"].map(String::from)));
+        let counted = ["hidden mask root", "hidden symbol root", "inline", "mask", "root", "symbol", "tile"];
+        assert_eq!(see_through_images(&d), BTreeSet::from(counted.map(String::from)));
     }
 
     /// The effects of a layer that leave images as they are give a 3D object its shaded faces, but
