@@ -177,12 +177,13 @@ impl Source<'_> {
     /// the entry's index: `None` for the last one.
     fn taken(&self, mut at: usize) -> Option<(usize, Option<usize>)> {
         let m = self.m;
-        // `3`, `1_0` and `3usize`
+        // `3`, `1_0`, `3usize` and `0x1`
         let number = |(from, to): Span| {
-            let index = m[from..to].trim_ascii();
-            let digits = index.iter().take_while(|&&c| c.is_ascii_digit() || c == b'_').filter(|&&c| c != b'_');
-            let digits: String = digits.map(|&c| char::from(c)).collect();
-            digits.parse::<usize>().ok().filter(|_| index.iter().all(|&c| is_ident(c)))
+            let digits: String = m[from..to].trim_ascii().iter().filter(|&&c| c != b'_').map(|&c| char::from(c)).collect();
+            let digits = digits.strip_suffix("usize").unwrap_or(&digits);
+            let radix = [("0x", 16), ("0o", 8), ("0b", 2)].into_iter().find_map(|(prefix, radix)| Some((digits.strip_prefix(prefix)?, radix)));
+            let (digits, radix) = radix.unwrap_or((digits, 10));
+            usize::from_str_radix(digits, radix).ok()
         };
         let mut skipped = 0usize;
         loop {
@@ -283,8 +284,9 @@ impl Source<'_> {
     fn in_assertion(&self, at: usize) -> bool {
         let mut asserts = macro_calls(self.m, 0, self.m.len()).into_iter().filter(|a| is_assert_macro(&a.name));
         asserts.any(|a| {
-            // Which arguments of another macro (`assert_matches!`) are its message is not known.
-            let checked = Some(guard_arg_count(&a.name)).filter(|&count| count > 0).unwrap_or(a.args.len());
+            // Which arguments of another macro (`assert_matches!`) are its message is not known: the
+            // first one is not.
+            let checked = guard_arg_count(&a.name).max(1);
             a.args.iter().take(checked).any(|&(from, to)| from <= at && at < to)
         })
     }
@@ -537,7 +539,16 @@ mod tests {
             assert_eq!(in_test(body), 1, "{body}");
         }
         assert_eq!(in_test("let lib = vectorcraft_brush::defaults();\nlet a = lib[0].clone();\nlet b = lib[1].clone();"), 2, "each entry");
-        for message in ["assert!(ready, \"brush: {}\", lib[0].name);", "assert_eq!(n, 14, \"brush: {}\", lib[0].name);"] {
+        for index in ["0x1", "0b1", "0o1", "0x0_1usize"] {
+            let body = format!("let lib = vectorcraft_brush::defaults();\nassert_eq!(lib[0].name, \"3 pt. Round\");\nlet b = &lib[{index}];");
+            assert_eq!(in_test(&body), 1, "the assertion is about another entry: {index}");
+            assert_eq!(in_test(&body.replace("lib[0]", "lib[1]")), 0, "{index}");
+        }
+        for message in [
+            "assert!(ready, \"brush: {}\", lib[0].name);",
+            "assert_eq!(n, 14, \"brush: {}\", lib[0].name);",
+            "assert_brush!(ready, \"brush: {}\", lib[0].name);",
+        ] {
             let body = format!("let lib = vectorcraft_brush::defaults();\n{message}\nlet b = &lib[0];");
             assert_eq!(in_test(&body), 2, "a name in a message is not checked: {message}");
         }
