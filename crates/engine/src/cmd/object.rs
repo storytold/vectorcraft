@@ -46,6 +46,7 @@ pub(super) use compound::{as_clipping_path, copy_transparency, is_clipping_path_
 #[cfg(test)]
 pub(crate) use length::lengths_measured;
 pub(super) use length::paths_length;
+pub(super) use optical_center::brush_pieces_can_draw;
 pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
     keep_compound_aligned_drawn, keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned,

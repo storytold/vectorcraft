@@ -1250,7 +1250,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             return Some(b);
         }
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects(&n.appearance.effects)))
+        // The copies of a group or layer that carry its raster effects are measured with them.
+        let own = if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) { outer_effects(n) } else { &n.appearance.effects };
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects(own)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box

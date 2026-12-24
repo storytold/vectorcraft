@@ -226,10 +226,11 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// carries the raster effects listed before that effect ([`crate::evaluate_container`]), as those of
 /// a path split ([`copied_raster_at`]): the index of the last visible Transform effect that makes
 /// copies, when a visible raster effect that follows a Transform effect is listed before it and
-/// every other visible effect before it is a geometry effect or such a raster effect. `None`
-/// otherwise, and for a compound shape, a Shaper group, a group or layer with a Pathfinder effect, a
-/// linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints
-/// what it returns, a perspective, or a fill or stroke that paints with geometry effects of its own.
+/// every other visible effect before it is a geometry effect, a Pathfinder effect or such a raster
+/// effect. A compound shape's operation and Pathfinder effects combine the members before every
+/// other effect, wherever they are listed. `None` otherwise, and for a Shaper group, a linked
+/// opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints what it
+/// returns, a perspective, or a fill or stroke that paints with geometry effects of its own.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -244,10 +245,8 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     })?;
     let before = effects.get(..t)?;
     let carried = before.iter().any(|e| e.visible && crate::raster::follows(&e.id))
-        && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::raster::follows(&e.id));
-    let excluded = n.is_compound_shape()
-        || n.extras().shaper.is_some()
-        || crate::has_pathfinder(n)
+        && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::is_pathfinder(&e.id) || crate::raster::follows(&e.id));
+    let excluded = n.extras().shaper.is_some()
         || n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || crate::has_solid(n)
         || crate::has_revolve(n)

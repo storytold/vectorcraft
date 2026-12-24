@@ -661,7 +661,9 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran))?;
-    Some(spread(symbols, &ran.appearance.effects, b))
+    // The copies of a group or layer that carry its raster effects are measured with them in `b`.
+    let own = if is_container(n) { effects::outer_effects(n) } else { &ran.appearance.effects };
+    Some(spread(symbols, own, b))
 }
 
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
@@ -1284,6 +1286,18 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
 pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     let o = outset(symbols, effects::outer_effects(n), b);
     b.inflate(o, o)
+}
+
+/// `b`, the [`cull_bounds`] of `art`, grown to hold the art that the brushed strokes in it draw
+/// ([`drawn_bounds`]), which can reach past the strokes' own weight: the region that raster effects
+/// around `art` are made from.
+pub(super) fn with_brush_art(symbols: &SymbolBoxes, art: &Node, b: Rect) -> Rect {
+    use std::ops::ControlFlow;
+    let brushed = art.try_walk(&mut |n| if crate::brush_fx::pad(symbols, n) > 0.0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+    if brushed.is_continue() {
+        return b;
+    }
+    drawn_bounds(symbols, art).map_or(b, |drawn| b.union(drawn))
 }
 
 /// `n`'s own box, type's grown to hold its glyphs ([`glyphs_box`]), a blend's to hold its

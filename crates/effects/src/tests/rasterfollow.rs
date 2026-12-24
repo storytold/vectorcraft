@@ -1366,6 +1366,111 @@ fn a_groups_copies_past_the_budget_each_keep_their_shadow() {
     assert_eq!(shadows_in(&art).len(), paths);
 }
 
+/// Two red 50 pt squares, the second 25 pt right of the first: 75 by 50 pt together.
+fn overlapping(id: u64) -> Vec<Node> {
+    vec![square(id, vec![]), path_node(id + 1, shapes::rectangle(Rect::new(25.0, 0.0, 75.0, 50.0)), vec![])]
+}
+
+/// The bounds of each member of `art`, in order.
+fn copy_bounds(art: &Node) -> Vec<Rect> {
+    art.children().into_iter().flatten().filter_map(|c| c.geometric_bounds()).collect()
+}
+
+/// Each edge of `got` within 0.05 pt of `want`'s: a Pathfinder operation refits its results to
+/// within 0.01 pt.
+fn rects_close(got: &[Rect], want: &[Rect]) -> bool {
+    let near = |p: f64, q: f64| (p - q).abs() < 0.05;
+    got.len() == want.len() && got.iter().zip(want).all(|(p, q)| near(p.x0, q.x0) && near(p.y0, q.y0) && near(p.x1, q.x1) && near(p.y1, q.y1))
+}
+
+/// Each copy that the Transform effect of a compound shape, or of a group or layer with a
+/// Pathfinder effect, makes is the united shape of its members, once, with the shadow listed before
+/// the Transform effect: drawn and baked. The Pathfinder effect combines the members first wherever
+/// it is listed, and neither it nor the compound shape is left on the art.
+#[test]
+fn each_copy_of_combined_members_carries_the_shadow_listed_before_the_transform() {
+    let add = || fx("pathfinder.add", json!({}));
+    let moved = || transform(json!({"moveH": 100, "copies": 2}));
+    let cast = || shadow(10.0, 0.0, 4.0);
+    let mut compound = group(200, overlapping(201), vec![cast(), moved()]);
+    compound.extras_mut().compound_shape = true;
+    compound.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).items;
+    let cases = [
+        // The area, and the art its own fill paints.
+        ("compound shape", compound, 2),
+        ("group, listed first", group(200, overlapping(201), vec![add(), cast(), moved()]), 1),
+        ("group, listed between", group(200, overlapping(201), vec![cast(), add(), moved()]), 1),
+        ("group, listed last", group(200, overlapping(201), vec![cast(), moved(), add()]), 1),
+        ("layer", layer(200, overlapping(201), vec![add(), cast(), moved()]), 1),
+    ];
+    for (what, n, paths) in cases {
+        assert!(crate::outer_effects(&n).iter().all(|e| e.id != "stylize.dropShadow"), "{what}");
+        let art = crate::evaluate_container(None, &n).unwrap();
+        assert!(!crate::has_pathfinder(&art), "{what}: {:?}", art.appearance.effects);
+        assert!(raster_effects(&art.appearance.effects).is_empty(), "{what}: {:?}", art.appearance.effects);
+        assert!(close_all(&copy_shadows(&art), &[(10.0, 0.0, 4.0); 3]), "{what}: {:?}", copy_shadows(&art));
+        assert_eq!(shadows_in(&art).len(), 3, "{what}: the members draw none");
+        let want = [200.0, 100.0, 0.0].map(|x| Rect::new(x, 0.0, x + 75.0, 50.0));
+        assert!(rects_close(&copy_bounds(&art), &want), "{what}: {:?}", copy_bounds(&art));
+        let made: Vec<usize> = art.children().into_iter().flatten().map(|c| paths_in(c)).collect();
+        assert_eq!(made, [paths; 3], "{what}: each copy is one united shape");
+        let b = baked(n);
+        assert!(near(&shadows_in(&b), &[(10.0, 0.0); 3]), "{what} baked: {:?}", shadows_in(&b));
+    }
+}
+
+/// Trap keeps the members it adds traps over: each copy holds them all, under one shadow. The
+/// pieces that Divide makes of a clipping layer's members make copies that each clip, and the
+/// layer's art clips nothing.
+#[test]
+fn copies_of_trapped_and_clipped_pathfinder_results_keep_every_piece() {
+    let effects = |id: &str| vec![fx(id, json!({})), shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
+    let trapped = group(210, overlapping(211), effects("pathfinder.trap"));
+    let pieces = crate::pathfinder_children(None, &trapped, None).unwrap().len();
+    assert!(pieces >= 2, "{pieces}");
+    let art = crate::evaluate_container(None, &trapped).unwrap();
+    let made: Vec<usize> = art.children().into_iter().flatten().map(|c| paths_in(c)).collect();
+    assert_eq!(made, [pieces; 2]);
+    assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{:?}", shadows_in(&art));
+
+    let mut l = layer(220, overlapping(221), effects("pathfinder.divide"));
+    if let NodeKind::Layer { clip, .. } = &mut l.kind {
+        *clip = true;
+    }
+    let art = crate::evaluate_container(None, &l).unwrap();
+    assert!(!art.clips());
+    let clips: Vec<bool> = art.children().into_iter().flatten().map(|c| c.clips()).collect();
+    assert_eq!(clips, [true, true]);
+    assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{:?}", shadows_in(&art));
+}
+
+/// Members past what a Pathfinder effect takes in stay as they are, and their copies stop at the
+/// effect budget: each copy made has its shadow.
+#[test]
+fn copies_of_members_past_the_pathfinder_budget_each_keep_their_shadow() {
+    let effects = vec![fx("pathfinder.add", json!({})), shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 50, "copies": 1000}))];
+    let g = group(230, vec![path_node(231, wavy(crate::group::PATHFINDER_MAX_SEGMENTS), vec![])], effects);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let paths = paths_in(&art);
+    assert!(paths > 1 && paths < 1001, "{paths}");
+    assert_eq!(shadows_in(&art).len(), paths);
+}
+
+/// A gradient without a placement on a compound shape's own fill fits each copy that carries the
+/// shape's shadow, and stored placement keeps the box it has on the original.
+#[test]
+fn a_compound_shapes_gradient_fits_each_copy_that_carries_its_shadow() {
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut n = group(240, overlapping(241), vec![shadow(10.0, 0.0, 0.0)]);
+    n.extras_mut().compound_shape = true;
+    n.appearance.items = Appearance::basic(gradient, Paint::None, 0.0).items;
+    let doc = Document::new(400.0, 100.0);
+    let alone = crate::pinned_container_appearance(&doc, &n).unwrap();
+    n.appearance.effects.push(transform(json!({"moveH": 100, "copies": 2})));
+    let copied = crate::pinned_container_appearance(&doc, &n).unwrap();
+    assert_eq!(copied.items, alone.items);
+}
+
 /// A layer's ruler guides stay once above the copies of its Transform effect, and carry no shadow.
 #[test]
 fn a_layers_guides_stay_once_above_copies_that_carry_its_shadow() {

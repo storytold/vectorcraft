@@ -8588,9 +8588,21 @@ already walks Image Trace. Short agent entry points:
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
-  that row is hidden. Hidden rows stay hidden. A shape too complex to evaluate
-  is refused with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound
-  shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
+  that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a
+  visible Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
+  the replacement holds one group per copy, with its effects, its painted paths, its brush art, and hidden paths
+  for its hidden fills and hidden strokes without a brush. Hidden brushed strokes are removed, and so are rows
+  without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
+  budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
+  none is visible before the Transform effect, when a visible Rasterize or SVG filter is listed before it, or on a
+  shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
+  perspective, or a painted row with geometry effects of its own. A brushed stroke that draws brush art on such copies
+  is refused before any edit: hide or delete the Transform effect first. When no brushed stroke draws brush art, for
+  want of a paint, a width, an opacity above 0 or painted art in its brush, no copies are made and the brushed strokes
+  are removed: a shape with a fill or a stroke without a brush, as above, stays editable, and one without either leaves
+  an empty group. The editable shape keeps all its effects when its copies carry a raster effect. Otherwise it keeps its geometry and Pathfinder effects,
+  Transform included, and the group that replaces it takes the others, such as Drop Shadow. A shape too complex to evaluate is refused
+  with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
   on other paint rows and the supported object-level effects do not trigger this refusal.
   Visible painted brush rows must all be above or all below the other painting rows. The generated
