@@ -3188,7 +3188,7 @@ an EPS as its page, a `.ai` file from its PDF content (a `.ai` saved without PDF
 
 Names in the editing data that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
 swatches, brushes, symbols, variables and data sets, and the text values of data sets) are read as Windows-1252 unless
-`document.open` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
+`document.open` or `file.place` takes `legacyNameEncoding`: `macintosh`, `windows-949` (also `euc-kr`), `shift_jis`, `gbk` or `big5`. An
 unknown label is refused. The `warnings` of the result name the first three such names as read and count the rest.
 `vectorcraft-cli convert --legacy-name-encoding ENC` passes it on.
 
@@ -4310,7 +4310,7 @@ The transform, Align, Object Properties and Live Shape Properties commands refus
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects`, `typeAreas` and `drawn` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
+`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside`, `drawBehind` and `keepBoxAngle` in `object.transform`; `keepBoxAngle` in `object.shear`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
 `object.distributeSpacing` and `object.pushTogether`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
 `invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. A null is read as a
@@ -7242,6 +7242,9 @@ that a group's masks draw count toward that group's 65,536 objects.
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
 then composite against the art below it). SVG has no non-isolated groups, so there such groups stay isolated.
+SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
+blend mode of its own) when something in it blends. SVG export marks the groups that the canvas doesn't isolate
+(`data-vc-blend-through`), and import opens those as they were.
 
 `transparency.viewOpacityMask {on?, id?}` is Alt-clicking the mask thumbnail: the canvas shows only the mask of `id`
 (default: the mask being edited, else the first selected masked object) as greyscale coverage (white = opaque) and the
@@ -8213,8 +8216,7 @@ on the guide's layer, selected as one (an angled artboard guide off its artboard
 which has no line to make a path of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
 gets its bounding box turned by the transform as any object's box is, starting from 0° for the guide as it stood.
 After a rotation the box lies along the line at the angle turned, so the Rotate field shows that angle and
-`object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the box angle,
-unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
+`object.rotate` with `absolute` sets it; a shear leaves the box angle unchanged, as it does for any object's box. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
 repeats both values. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`, `object.transform`,
 `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the `guideBox`
 and `guideLines` values used in their journal entries, whatever is selected. A saved step without `guideLines`,
@@ -13926,8 +13928,8 @@ its strokes' effects (drop shadow offsets and blur, offsets, radii…; `effect.l
 relative Roughen, Tweak and Zig Zag sizes stay percentages), in groups and layers too. With it off, nothing painted
 changes size, and type keeps its character strokes' weight. With Scale Corners off, live corner radii keep their
 size. The journal entry of a scaling command records the `strokes` and `corners` it used, so actions replay alike.
-`object.transformAgain` applies the last transform's matrix with the `copy`, `strokes`, `corners`, `patterns` and
-`typeAreas` values that transform used, and a true or false value given in its own params takes precedence. After a
+`object.transformAgain` applies the last transform's matrix with the `copy`, `strokes`, `objects`, `corners`,
+`patterns` and `typeAreas` values that transform used, and a true or false value given in its own params takes precedence. After a
 drag of art without a pattern, `patterns` follows the preference `transformPatternTiles`. After a Direct Selection or
 Group Selection drag that moved direct-selected anchors (`path.moveAnchors`), it moves the selected anchors and the
 objects selected whole by the same distance. Its journal entry records the `strokes`, `corners` and `patterns` it
@@ -19818,7 +19820,7 @@ only by its number opens as a black spot color. An object whose winding flag is 
 any other with even-odd. Hidden and locked layers, groups and objects open hidden and locked; when layers of one name
 merge and only some of them are hidden or locked, their art is hidden or locked object by object. Hidden guidelines go
 on a hidden layer named Hidden guides, and the other guides go on the top shown layer. A uniform
-transparency (version 13 and later) becomes the object's opacity, and its merge mode the object's blend mode.
+transparency (version 7 and later) becomes the object's opacity, and its merge mode the object's blend mode.
 VectorCraft reads the stored value as the transparency in percent, 0 opaque and 100 clear, and a set winding flag as
 the nonzero rule; both are VectorCraft's own readings. Text, bitmaps, blends, contours, brush strokes, other objects the
 reader doesn't read yet, fountain, pattern, texture and PostScript fills, and outline arrowheads are left out, and

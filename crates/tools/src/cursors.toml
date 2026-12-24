@@ -457,14 +457,14 @@ look = "The Rotate arc drawn for the top-right corner (direction 1). VectorCraft
 [[cursor]]
 id = "Hand"
 group = "Navigation"
-shown_when = ["The Hand tool, or Space held with any tool (not with Cmd/Ctrl): ready to pan."]
+shown_when = ["The Hand tool, or Space held with any tool (not with Cmd/Ctrl): ready to pan, and while a drag pans."]
 hotspot = "The middle of the hand."
 look = "An open hand. HandGrab is the same hand closed."
 
 [[cursor]]
 id = "HandGrab"
 group = "Navigation"
-shown_when = ["While panning: a Hand tool drag, a Space drag, or a middle-button drag with any tool."]
+shown_when = ["While a middle-button drag pans, with any tool."]
 hotspot = "The middle of the hand, as for Hand."
 look = "The Hand, closed (grabbing)."
 

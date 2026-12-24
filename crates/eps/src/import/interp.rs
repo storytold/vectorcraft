@@ -5,7 +5,7 @@
 //! recursing program ends with [`PsError::Limit`] instead of hanging.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::Affine;
@@ -103,8 +103,6 @@ const MAX_READONLY: usize = 1 << 16;
 /// saved paths. The strings, arrays and dictionaries a program holds at one time have a limit of
 /// their own, as large ([`max_live`]).
 const MAX_MEMORY: usize = 1 << 30;
-/// About how many bytes a name takes besides its text.
-const NAME_BYTES: usize = 32;
 
 /// The entries of shading, function, pattern, form and image dictionaries that hold an array of
 /// numbers (see [`Interp::spend_numbers`]).
@@ -116,9 +114,8 @@ pub(crate) struct Interp<'a> {
     /// The bytes of the strings, arrays and dictionaries alive on this thread when this started
     /// ([`super::obj::live_bytes`]).
     live_before: usize,
-    /// The bytes of the names the scanner made that the program can keep ([`Interp::count_name`]). A
-    /// name isn't counted where it is held, so these stay counted when it is dropped.
-    names_scanned: super::obj::Live,
+    /// The names the scanner made that the program can keep ([`Interp::count_name`]).
+    names_scanned: super::obj::Names,
     /// The program's own file, one object whatever number of times `currentfile` gives it.
     pub own_file: Rc<RefCell<Stream>>,
     pub lex: Lexer<'a>,
@@ -167,6 +164,9 @@ pub(crate) struct Interp<'a> {
     /// The Type 1 fonts read from the encrypted part of their programs, by the `CharStrings`
     /// dictionary given to their font dictionaries (see `type1`).
     pub type1: Vec<(DictRef, Rc<super::type1::Font>)>,
+    /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
+    /// set in and the names they can have (see `text`).
+    pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
     /// The CIDFonts a FontSet's Compact Font Format data defined, by their dictionaries: the
     /// data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
@@ -298,7 +298,7 @@ impl<'a> Interp<'a> {
         Self {
             made,
             live_before,
-            names_scanned: super::obj::Live::default(),
+            names_scanned: super::obj::Names::default(),
             own_file: Rc::new(RefCell::new(Stream::Current)),
             lex: Lexer::new(src),
             running: vec![],
@@ -324,6 +324,7 @@ impl<'a> Interp<'a> {
             type42: vec![],
             cmaps: vec![],
             type1: vec![],
+            char_strings: HashMap::new(),
             cff: vec![],
             cid_subrs: vec![],
             cmap_font: 0,
@@ -566,10 +567,20 @@ impl<'a> Interp<'a> {
     /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
     /// [`Self::alloc`].
     fn tick(&mut self) -> Res {
-        if super::obj::live_bytes().saturating_sub(self.live_before) > max_live() {
-            return Err(PsError::Limit("the program uses too much memory"));
+        if self.holds_too_much() {
+            // Names the program dropped can still count. A program near the limit can sweep them
+            // over and over, so the work is charged.
+            self.spend((self.names_scanned.len() / 4) as u64)?;
+            self.names_scanned.sweep();
+            if self.holds_too_much() {
+                return Err(PsError::Limit("the program uses too much memory"));
+            }
         }
         self.spend(1)
+    }
+
+    fn holds_too_much(&self) -> bool {
+        super::obj::live_bytes().saturating_sub(self.live_before) > max_live()
     }
 
     /// Charge for work on `n` bytes or objects in one operator: one operation per 256, as `search`
@@ -752,8 +763,8 @@ impl<'a> Interp<'a> {
     /// Count a name the scanner made and the program can keep: one text can run again and again, and
     /// each run makes its names anew. They don't count by [`Self::alloc`], which refuses every byte
     /// once an image left out has used up the memory, while the program goes on.
-    pub fn count_name(&mut self, name: &str) -> Res {
-        self.names_scanned.grow(name.len().saturating_add(NAME_BYTES));
+    pub fn count_name(&mut self, name: &Rc<str>) -> Res {
+        self.names_scanned.add(name);
         self.spend_bytes(name.len())
     }
 

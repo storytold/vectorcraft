@@ -216,12 +216,17 @@ fn a_plain_color_needs_none_of_the_memory() {
 }
 
 /// Copying the gradient painted in is charged by its bytes, also when the copy is dropped at once,
-/// so a loop of such copies runs out of the operation budget.
+/// so a loop of such copies runs out of the operation budget. So is each run of type that a string
+/// is split into, and the name of the ink an image mask is painted in.
 #[test]
 fn copying_a_gradient_is_charged() {
     let count = |copies: &str| spent(&format!("{GRADIENT} /Helvetica findfont 10 scalefont setfont {copies} false"), false);
     let without = count("");
+    // Each character moves by another amount than the one before it, so it is a run of its own.
+    let split = format!("0 0 moveto 2 {{ ({}) [{}] xshow }} repeat", "ab".repeat(25), "10 20 ".repeat(25));
     for copies in [
+        "100 { 0 0 9 9 rectfill } repeat",
+        &split,
         "100 { gsave grestore } repeat",
         "100 { gstate pop } repeat",
         "gstate dup 100 { dup currentgstate pop } repeat pop pop",
@@ -231,6 +236,34 @@ fn copying_a_gradient_is_charged() {
     ] {
         let copying = count(copies) - without;
         assert!(copying > 60_000, "{copies}: {copying} operations");
+    }
+    // An ink with a name of 60,000 characters.
+    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
+    let masks = |n: usize| spent(&format!("{ink} {n} {{ 1 1 true [1 0 0 1 0 0] {{ <80> }} imagemask }} repeat false"), false);
+    // Only the masks differ: 200 of them against 100.
+    let copying = masks(200) - masks(100);
+    assert!(copying > 100 * 60_000 / 256, "{copying} operations");
+}
+
+/// A name a program drops stops counting, so a text of one long name can run any number of times,
+/// also when the program keeps more than half of its memory. A name that is read again and is still
+/// there counts once.
+#[test]
+fn dropped_names_stop_counting() {
+    let text = |first: u8| format!("/s 60001 string def 0 1 60000 {{ s exch 65 put }} for s 0 {first} put");
+    let (literal, executable) = (text(b'/'), text(b'A'));
+    for src in [
+        format!("{literal} 1000 {{ s cvx exec pop }} repeat"),
+        format!("{literal} /k 44 array def 0 1 43 {{ k exch s cvx exec put }} for 1000 {{ s cvx exec pop }} repeat"),
+        format!("{executable} 1000 {{ s token pop pop pop }} repeat"),
+        format!("{executable} /e s token pop exch pop def 1000 {{ (//e) token pop pop pop }} repeat"),
+    ] {
+        let before = live_bytes();
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&src));
+        assert_eq!(end, Ok(()), "{src}");
+        it.release();
+        drop(it);
+        assert_eq!(live_bytes(), before, "{src}");
     }
 }
 
