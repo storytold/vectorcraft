@@ -12,9 +12,12 @@
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke.
 //!   An Outline Stroke body that exceeds the union limit retries with its lobes, with a
 //!   fallback report for commands that bake the outline;
+//! - [`enlarged_for_writer`]: a stroke shown larger than its own space, outlined at about the size
+//!   it is shown at;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
 
 mod dash;
+mod enlarged;
 mod expand;
 mod gradient;
 mod outline;
@@ -35,6 +38,7 @@ pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::MIN_ENTRY as MIN_DASH_ENTRY;
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
+pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
@@ -59,6 +63,10 @@ static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// The stroke trimming setting for the current operation on this thread, if captured.
     static SCOPED_TRIM: Cell<Option<bool>> = const { Cell::new(None) };
+
+    /// How far the inner side of a turn of a constant-width stroke runs backward before its lobe is
+    /// trimmed on this thread.
+    static LOBE_CUTOFF: Cell<f64> = const { Cell::new(OUTLINE_TOL) };
 
     /// Whether the current fallback scope saw an outline that had to keep its lobes.
     static LOBE_FALLBACK: Cell<Option<bool>> = const { Cell::new(None) };
@@ -191,6 +199,22 @@ pub fn with_trim_inner_lobes<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
 
     let _restore = Restore(SCOPED_TRIM.with(|trim| trim.replace(Some(on))));
+    f()
+}
+
+/// Run `f`, which outlines strokes of constant width enlarged by `scale`, trimming the inner lobes
+/// that the strokes lose at their own size. The previous cutoff returns afterwards.
+fn with_enlarged_lobe_cutoff<R>(scale: f64, f: impl FnOnce() -> R) -> R {
+    /// Restores the previous cutoff when the operation returns or unwinds.
+    struct Restore(f64);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOBE_CUTOFF.set(self.0);
+        }
+    }
+
+    let _restore = Restore(LOBE_CUTOFF.replace(OUTLINE_TOL * scale));
     f()
 }
 
@@ -676,6 +700,8 @@ fn point_dots(line: &BezPath) -> Vec<Dot> {
 mod tests;
 #[cfg(test)]
 mod tests_arrows;
+#[cfg(test)]
+mod tests_enlarged;
 #[cfg(test)]
 mod tests_fit;
 #[cfg(test)]
