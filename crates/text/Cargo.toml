@@ -12,7 +12,7 @@ workspace = true
 # The shared font catalog (the installed fonts, and the outline, bidi and caret helpers used here),
 # with the platform's font service (CoreText, DirectWrite, fontconfig) listing the system's fonts.
 # PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.
-craft = { workspace = true, features = ["font-catalog-system"] }
+craft = { workspace = true, features = ["font-catalog-system", "font-instructions"] }
 craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
@@ -57,6 +57,10 @@ craft-fonts-build = { workspace = true }
 # Memory-maps the files of the font folder installed beside the program (`font_folder.rs`) through
 # its safe `SourceCache`; MIT OR Apache-2.0, already in the build through craft's font catalog.
 fontique = { version = "0.11.1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+# Opens a Type 1 font without waiting on a FIFO put in its place (`fontdb/type1.rs`).
+rustix = { workspace = true, features = ["std", "fs"] }
 
 [build-dependencies]
 # Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).
