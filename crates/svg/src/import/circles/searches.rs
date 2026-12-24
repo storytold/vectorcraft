@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use usvg::roxmltree;
 
-use super::{BREAKABLE, FILTER, Measure, Reader, SERVERS, Shows, XNode, circles, is_part, spans, svg_name, tref_id, urls};
+use super::{BREAKABLE, FILTER, Measure, PAINTS, Reader, SERVERS, Shows, XNode, circles, is_part, spans, svg_name, tref_id, urls};
 
 /// How many elements looked at in a search count as one element read: usvg only looks for one
 /// attribute of each.
@@ -54,7 +54,7 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
         }
         // Only a search that goes past the resources themselves can find a link that leads back.
         if resources.iter().any(|at| named.get(*at).is_some_and(|n| *n > 0)) {
-            looks = looks.saturating_mul(names.leading_back(held).saturating_add(1));
+            looks = looks.saturating_mul(names.leading_back(held, &resources).saturating_add(1));
         }
         all = all.saturating_add(looks);
     }
@@ -103,57 +103,60 @@ struct Names {
 /// A value of the property that names elements, by index.
 struct Value {
     names: Vec<usize>,
-    /// The value around it, which counts too when `inherit` may stand for it.
-    around: Option<usize>,
+    /// The values around it, which count too when `inherit` may stand for them: one for each element
+    /// that holds the one with the value, a `<use>` that shows it included.
+    around: Vec<usize>,
     /// The elements gone through for the one that is the largest.
     looks: u64,
+    /// How many elements the one that names the most of them names.
+    most: u64,
 }
 
 impl Names {
     fn new<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>, prop: usize) -> Names {
         let mut values: Vec<Value> = vec![];
-        // The value of each element looked at, those around the elements included.
-        let mut found: HashMap<roxmltree::NodeId, Option<usize>> = HashMap::new();
-        let mut of = Vec::with_capacity(held.elements.len());
-        for n in &held.elements {
-            // The elements out to one whose value is found, or doesn't come from around it.
-            let (mut way, mut next, mut value) = (vec![], Some(*n), None);
-            while let Some(e) = next {
-                if let Some(found) = found.get(&e.id()) {
-                    value = *found;
-                    break;
-                }
-                let own = reader.own(e)[prop];
-                way.push((e, own));
-                next = e.parent_element().filter(|_| own.inherits);
+        let holders = reversed(&held.to);
+        // What each element gives those it holds, for `inherit`: its value, or a paint around it.
+        let mut given: Vec<Option<usize>> = vec![None; held.elements.len()];
+        let mut of = given.clone();
+        // Each after those that hold it.
+        for at in held.order.iter().copied() {
+            let Some(own) = held.elements.get(at).map(|n| reader.own(*n)[prop]) else { continue };
+            let ids = own.value.map(|value| urls(prop, value)).unwrap_or_default();
+            let names: Vec<usize> = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at(*n)).collect();
+            let passes = prop < PAINTS && own.value.is_none() && !own.inherits;
+            let mut around: Vec<usize> = vec![];
+            if own.inherits || passes {
+                around.extend(holders.get(at).into_iter().flatten().filter_map(|holder| given.get(*holder).copied().flatten()));
+                around.sort_unstable();
+                around.dedup();
             }
-            for (e, own) in way.into_iter().rev() {
-                let ids = own.value.map(|value| urls(prop, value)).unwrap_or_default();
-                let named = ids.into_iter().filter_map(|id| reader.ids.get(id)).filter_map(|n| held.at(*n));
-                let names: Vec<usize> = named.collect();
-                if !own.inherits {
-                    value = None;
+            let value = match around[..] {
+                [] if names.is_empty() => None,
+                [one] if names.is_empty() => Some(one),
+                _ => {
+                    let looks = names.iter().filter_map(|to| held.sizes.get(*to)).fold(0, |sum: u64, n| sum.saturating_add(*n));
+                    let of_all = |by: fn(&Value) -> u64, own: u64| around.iter().filter_map(|at| values.get(*at)).map(by).fold(own, u64::max);
+                    let (looks, most) = (of_all(|value| value.looks, looks), of_all(|value| value.most, names.len() as u64));
+                    values.push(Value { names, around, looks, most });
+                    Some(values.len() - 1)
                 }
-                if !names.is_empty() {
-                    let own = names.iter().filter_map(|to| held.sizes.get(*to)).fold(0, |sum: u64, n| sum.saturating_add(*n));
-                    let around = value.and_then(|at| values.get(at)).map_or(0, |value| value.looks);
-                    values.push(Value { names, around: value, looks: own.max(around) });
-                    value = Some(values.len() - 1);
-                }
-                found.insert(e.id(), value);
+            };
+            if let (Some(given), Some(of)) = (given.get_mut(at), of.get_mut(at)) {
+                (*given, *of) = (value, value.filter(|_| !passes));
             }
-            of.push(value);
         }
         Names { of, values }
     }
 
     /// At most how many links lead back to where they are from: those between elements that lead to
-    /// each other.
-    fn leading_back(&self, held: &Held) -> u64 {
+    /// each other. usvg finds only those in one of the `resources`, or in an element something names:
+    /// the other copies of an element, such as those drawn, don't count.
+    fn leading_back(&self, held: &Held, resources: &[usize]) -> u64 {
         // The values follow the elements.
         let first = held.to.len();
         let elements = held.to.iter().zip(&self.of).map(|(to, value)| to.iter().copied().chain(value.map(|value| first + value)).collect());
-        let values = self.values.iter().map(|value| value.names.iter().copied().chain(value.around.map(|value| first + value)).collect());
+        let values = self.values.iter().map(|value| value.names.iter().copied().chain(value.around.iter().map(|value| first + value)).collect());
         let to: Vec<Vec<usize>> = elements.chain(values).collect();
         let mut group_of = vec![usize::MAX; to.len()];
         for (group, all) in circles(&to, &reversed(&to)).iter().enumerate() {
@@ -163,10 +166,17 @@ impl Names {
                 }
             }
         }
-        let links = self.of.iter().zip(&held.times).enumerate().filter_map(|(at, (value, times))| Some((at, (*value)?, times)));
+        let mut searched = vec![false; held.to.len()];
+        for at in resources.iter().chain(self.values.iter().flat_map(|value| &value.names)) {
+            if let Some(searched) = searched.get_mut(*at) {
+                *searched = true;
+            }
+        }
+        let times = held.times_in(&searched);
+        let links = self.of.iter().zip(&times).enumerate().filter_map(|(at, (value, times))| Some((at, (*value)?, times)));
         let back = links.filter(|(at, value, _)| group_of.get(*at) == group_of.get(first + value));
         back.fold(0u64, |sum, (_, value, times)| {
-            let names = self.values.get(value).map_or(1, |value| value.names.len()) as u64;
+            let names = self.values.get(value).map_or(1, |value| value.most);
             sum.saturating_add(times.saturating_mul(names))
         })
     }
@@ -259,9 +269,33 @@ impl<'a, 'i> Held<'a, 'i> {
         Held { elements, index, to, order, sizes, times }
     }
 
+    /// How many times usvg makes each element as one of those `inside`, or in one of them.
+    fn times_in(&self, inside: &[bool]) -> Vec<u64> {
+        let mut all = vec![0u64; self.elements.len()];
+        for at in &self.order {
+            if inside.get(*at) == Some(&true)
+                && let (Some(n), Some(times)) = (all.get_mut(*at), self.times.get(*at))
+            {
+                *n = *times;
+            }
+            let n = all.get(*at).copied().unwrap_or(0);
+            for to in self.to.get(*at).into_iter().flatten() {
+                if let Some(sum) = all.get_mut(*to) {
+                    *sum = sum.saturating_add(n);
+                }
+            }
+        }
+        all
+    }
+
     /// The index of `n`, of the one outside a text when there are two.
     fn at(&self, n: XNode) -> Option<usize> {
         [false, true].into_iter().find_map(|in_text| self.index.get(&(n.id(), in_text))).copied()
+    }
+
+    /// Is `n` one of the elements?
+    pub(super) fn holds(&self, n: XNode) -> bool {
+        self.at(n).is_some()
     }
 
     /// The largest product of the factors `by`, one for each element, along elements that hold one

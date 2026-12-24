@@ -46,7 +46,7 @@ const PASSED: [&str; 15] = [
 ];
 
 /// The attributes and properties usvg reads of an element itself.
-const OWN: [&str; 53] = [
+const OWN: [&str; 75] = [
     "transform",
     "gradientTransform",
     "patternTransform",
@@ -98,6 +98,28 @@ const OWN: [&str; 53] = [
     "scale",
     "seed",
     "surfaceScale",
+    "diffuseConstant",
+    "specularConstant",
+    "specularExponent",
+    "azimuth",
+    "elevation",
+    "z",
+    "pointsAtX",
+    "pointsAtY",
+    "pointsAtZ",
+    "limitingConeAngle",
+    "slope",
+    "intercept",
+    "amplitude",
+    "exponent",
+    "k1",
+    "k2",
+    "k3",
+    "k4",
+    "divisor",
+    "bias",
+    "targetX",
+    "targetY",
     "requiredFeatures",
     "systemLanguage",
 ];
@@ -254,12 +276,12 @@ impl Given {
     /// What `n` gives itself, and what those of `rules` that match it give.
     fn of(n: XNode, rules: &[&simplecss::Rule]) -> Given {
         let mut given = Given::default();
-        let is_image = svg_name(n) == Some("image");
+        let is_image = matches!(svg_name(n), Some("image" | "feImage"));
         for a in n.attributes().filter(|a| read_ns(a.namespace())) {
             match a.name() {
                 "style" => simplecss::DeclarationTokenizer::from(a.value()).for_each(|d| given.add(d.name, d.value)),
-                // The links of images are counted with the images.
-                "href" if is_image => {}
+                // The links of images are counted with the images, but not those to elements.
+                "href" if is_image && !a.value().starts_with('#') => {}
                 name if DATA.contains(&name) => {}
                 name => given.add(name, a.value()),
             }
