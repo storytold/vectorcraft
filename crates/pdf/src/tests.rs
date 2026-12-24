@@ -317,9 +317,15 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
 #[test]
 fn an_instance_whose_character_strokes_reach_the_page_is_written() {
     // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
-    // past the glyphs. The type's box ends 6 pt left of the page.
+    // past the glyphs. Their joins are round, as a miter could draw farther. The type's box ends
+    // 6 pt left of the page.
     let mut d = doc(200.0, 100.0);
-    let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let style = vectorcraft_doc::CharStyle {
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
     let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
     let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;

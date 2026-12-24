@@ -41,8 +41,6 @@ const HIDDEN_GLYPH_FONT: &str = "AdobeInvisFont";
 /// The hidden characters that font shows: each whitespace character and the glyph it shows as.
 const HIDDEN_GLYPHS: [(&str, &str); 7] =
     [(" ", "1"), ("\r", "6"), ("\t", "0"), ("\u{2029}", "5"), ("\u{3}", "5"), ("\u{3000}", "1"), ("\u{ad}", "3")];
-/// Most characters a line of ASCII85 holds.
-const LINE: usize = 100;
 
 /// A value of the text document.
 enum V {
@@ -401,8 +399,9 @@ fn plain(n: &Node) -> bool {
 /// shapes are the ones the wrap objects above it give it now, and each of those objects is written
 /// as itself and read back with the same outline and options ([`wrap_source_held`]), in layers
 /// and groups written as they are ([`plain_containers`]). `styled`: the objects written with an
-/// art style. Empty when the shapes of the document's area type would hold more anchors than the
-/// reader copies into them ([`crate::import::MAX_WRAP_WORK`]).
+/// art style. Empty when the shapes of the document's area type, or those of the type found here as
+/// the reader counts them, would hold more anchors than the reader copies into them
+/// ([`crate::import::MAX_WRAP_WORK`]).
 pub(in crate::ai_editing) fn wraps_held(doc: &Document, styled: &HashMap<NodeId, Arc<Node>>) -> HashSet<NodeId> {
     let mut held = HashSet::new();
     if vectorcraft_doc::text::wrap_work(doc) > crate::import::MAX_WRAP_WORK {
@@ -413,6 +412,9 @@ pub(in crate::ai_editing) fn wraps_held(doc: &Document, styled: &HashMap<NodeId,
         plain_containers(layer, true, styled, &mut plain_in);
     }
     let mut checked: HashMap<NodeId, bool> = HashMap::new();
+    // What the reader counts for the type in `held` ([`vectorcraft_doc::text::wrap_work`]): a group
+    // counts one more for each subpath, also where the writer makes a path one ([`super::one_in_group`]).
+    let mut work = 0usize;
     vectorcraft_doc::text::wrap_sources(doc, |n, sources, shapes| {
         let NodeKind::Text(t) = &n.kind else { return };
         if t.wrap.is_empty() || shapes != t.wrap || !plain_in.contains(&n.id) {
@@ -421,8 +423,17 @@ pub(in crate::ai_editing) fn wraps_held(doc: &Document, styled: &HashMap<NodeId,
         let ok = sources.iter().all(|s| *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && wrap_source_held(s, styled)));
         if ok {
             held.insert(n.id);
+            for (s, shape) in sources.iter().zip(&shapes) {
+                let subpaths = &shape.path.subpaths;
+                let grouped = matches!(s.kind, NodeKind::Group { .. }) || super::one_in_group(s);
+                let anchors: usize = subpaths.iter().map(|sp| sp.anchors.len()).sum();
+                work = work.saturating_add(anchors + 1 + if grouped { subpaths.len() } else { 0 });
+            }
         }
     });
+    if work > crate::import::MAX_WRAP_WORK {
+        held.clear();
+    }
     held
 }
 
@@ -479,7 +490,10 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
         [] => true,
         [AppearanceItem::Fill(f)] => solid(&f.paint),
         [AppearanceItem::Stroke(s)] => solid(&s.paint) && crate::ai_ops::plain_stroke(s),
-        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => solid(&f.paint) && solid(&s.paint) && crate::ai_ops::plain_stroke(s),
+        // A fill and a stroke of their own transparency are two objects.
+        items @ [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => {
+            !items.iter().any(|i| super::translucent(i)) && solid(&f.paint) && solid(&s.paint) && crate::ai_ops::plain_stroke(s)
+        }
         _ => false,
     };
     let whole = |p: &PathData| p.subpaths.iter().all(|sp| sp.anchors.len() >= 2);
@@ -1672,21 +1686,9 @@ impl TextDoc {
             let _ = write!(Bytes(&mut bytes), "/{k} ");
             v.write(&mut bytes);
         }
-        let packed: String = ps::ascii85(&bytes).chars().filter(|c| !c.is_whitespace()).collect();
         let mut s = String::from("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n");
-        // Each line starts with `%`, no line's data starts with `_` (a `%_` line is content), and the
-        // end marker `~>` stays on one line (earlier versions of the reader look for it before they join the lines).
-        let mut col = 0;
-        s.push('%');
-        for ch in packed.chars() {
-            if col >= LINE && ch != '_' && !(ch == '>' && s.ends_with('~')) {
-                s.push_str("\n%");
-                col = 0;
-            }
-            s.push(ch);
-            col += 1;
-        }
-        s.push_str("\n;\n%AI11_EndTextDocument\n");
+        ps::push_ascii85_comments(&mut s, &bytes);
+        s.push_str(";\n%AI11_EndTextDocument\n");
         s
     }
 
