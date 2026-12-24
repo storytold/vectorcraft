@@ -7141,7 +7141,15 @@ rules for these objects:
 - `getProperty(ns, path, XMPConst.XMPDATE)` gives an `XMPProperty` whose `value` is an `XMPDateTime`, and throws when the
   property is not a date. `setProperty(ns, path, value, 0, XMPConst.XMPDATE)` stores an `XMPDateTime`, a `Date` or the text of a
   date, and throws for anything else; the value type can also be the fourth argument. A member that takes a value also
-  takes an `XMPDateTime` as its text. The other value types throw `… is not available yet`.
+  takes an `XMPDateTime` as its text.
+- `getProperty(ns, path, type)` and `setProperty(ns, path, value, 0, type)` also take `XMPConst.STRING`, `INTEGER`,
+  `NUMBER` and `BOOLEAN`, whose values are `"string"`, `"integer"`, `"number"` and `"boolean"`. The `value` of the
+  `XMPProperty` is then a string, a number or a boolean, and `setProperty` stores the text in the
+  [form XMP uses](https://developer.adobe.com/xmp/docs/xmp-namespaces/xmp-data-types/): decimal digits without an exponent, and
+  `True` or `False`. `INTEGER` takes a whole number from -9007199254740991 to 9007199254740991 and `NUMBER` a finite one, each as
+  a number or as text of at most 1,024 characters. A `NUMBER` text with more digits than a script's number holds gives
+  the nearest number, and one too close to 0, such as `1e-400`, throws. `BOOLEAN` takes a boolean, or `True` or `False` in any case. `STRING`
+  converts as leaving the type out does. Any other value throws, and so does reading an array or a structure with a type.
 - `iterator(options, schemaNS, propName)` walks a copy of the metadata, so later changes do not affect it. `next()` gives an
   `XMPProperty` for each property, then for its qualifiers, its items or fields, and `null` at the end. The properties
   are grouped by namespace, and each `path` starts with a prefix and can be given to `getProperty` with the
