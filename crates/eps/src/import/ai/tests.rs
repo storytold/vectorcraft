@@ -1205,9 +1205,31 @@ fn a_pattern_it_cant_read_is_an_error_only_where_it_fills() {
         .unwrap();
         assert_unread(&r, "pattern fills");
     }
-    // Type in a pattern isn't read either.
-    let typed = "%AI3_BeginPattern: (Words)\n(Words) 0 0 8 8\n%_/AI11Text :\n%_0 /StoryIndex ,\n%_;\nE\n%AI3_EndPattern\n";
-    assert!(read_ok(&format!("{typed}{}", layer(""))).doc.patterns.is_empty());
+    // Nor is type in a pattern of a file without a template box, which places it.
+    assert!(read_ok(&format!("{}{}", typed_pattern("%_0 /StoryIndex ,\n"), layer(""))).doc.patterns.is_empty());
+}
+
+/// The definition of the pattern Words, whose art is a text object with the settings `settings`.
+fn typed_pattern(settings: &str) -> String {
+    format!("%AI3_BeginPattern: (Words)\n(Words) 0 0 8 8\n%_/AI11Text :\n{settings}%_;\nE\n%AI3_EndPattern\n")
+}
+
+/// Type in a pattern's tile is kept as an empty text slot named after its story. A tile with type of no
+/// story, or in a later frame of a threaded one, isn't read.
+#[test]
+fn type_in_a_pattern_is_kept_as_a_slot_for_its_story() {
+    let read = |settings: &str| {
+        let body = format!("{}{}", typed_pattern(settings), layer(""));
+        read(stream_with_header("%AI3_TemplateBox: 100 50 100 50\n", &body).as_bytes()).unwrap()
+    };
+    let r = read("%_3 /StoryIndex ,\n");
+    let words = r.doc.pattern("Words").expect("the pattern");
+    let [slot] = words.art.as_slice() else { panic!("{:?}", words.art) };
+    assert_eq!(slot_of(slot.name.as_deref()), Some(Some(3)));
+    assert!(slot.children().is_some_and(|c| c.is_empty()), "{slot:?}");
+    for settings in ["", "%_3 /StoryIndex ,\n%_1 /FrameIndex ,\n"] {
+        assert!(read(settings).doc.patterns.is_empty(), "{settings:?}");
+    }
 }
 
 /// A pattern whose definition paints with a pattern it doesn't have isn't kept, on `%_` lines or
@@ -1308,6 +1330,38 @@ fn a_definitions_hidden_art_past_its_tile_is_cut_at_the_edge() {
         let members = if grouped { cut[0].children().unwrap().as_slice() } else { cut };
         assert_eq!(members.len(), 2);
         assert!(members[0].visible && !members[1].visible);
+    }
+}
+
+/// Art in one group clipped to its tile stays as it is, unless the clipping path has a stroke or the
+/// group an effect, which draw past the tile: then the tile clips the group.
+#[test]
+fn art_clipped_to_its_tile_is_cut_again_only_where_it_paints_past_the_tile() {
+    let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = |width| vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+    for (stroked, shadowed, cut) in [(false, false, false), (true, false, true), (false, true, true)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let kind = NodeKind::Path {
+            path: craft_geom::shapes::rectangle(tile),
+            rule: craft_geom::FillRule::NonZero,
+            live: None,
+            clipping: true,
+            guide: false,
+        };
+        let mut clip = Node::new(doc.alloc_id(), kind);
+        if stroked {
+            clip.appearance = black(10.0).into();
+        }
+        let line = Node::path(doc.alloc_id(), craft_geom::shapes::line(Point::new(-9.0, 5.0), Point::new(40.0, 5.0)), black(1.0));
+        let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(line)], clip: true });
+        if shadowed {
+            let params = serde_json::json!({ "x": 7.0, "y": 7.0, "blur": 5.0 });
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        let group = Arc::new(group);
+        let (art, _) = cut_to_tile(&mut doc, vec![group.clone()], tile);
+        let [one] = art.as_slice() else { panic!("{art:?}") };
+        assert_eq!(!Arc::ptr_eq(one, &group), cut, "stroked {stroked}, shadowed {shadowed}");
     }
 }
 
@@ -2650,6 +2704,102 @@ fn a_text_s_slot_holds_the_paint_of_its_frame() {
     assert_eq!(a[3].appearance.items, first.appearance.items, "the next object");
     let x = |n: &Node| n.geometric_bounds().unwrap().x0;
     assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
+}
+
+/// The slots of text objects in an opacity mask, whose art is on `%_` lines, hold the paint of their
+/// frames as those on the layers do, and the art after them goes on from it. So do those in the mask
+/// of an object in the mask.
+#[test]
+fn a_text_s_slot_in_an_opacity_mask_holds_the_paint_of_its_frame() {
+    let mask = |art: &str| {
+        let start = "/ArtDictionary :\n/Mask :\nX=\n";
+        format!("{start}{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+    };
+    let mask_art = |n: &Node| -> Vec<Arc<Node>> { n.extras().mask.as_ref().unwrap().art.children().unwrap().clone() };
+    let inner = mask(&format!("{}{}f\n", framed_text(1, 0.0, RED, "f"), rect_path(40.0, 0.0, 50.0, 10.0)));
+    let outer = mask(&format!("{}{}f\n{inner}", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0)));
+    let body = format!("0 0 1 0 0 0 1 Xa\n{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&outer));
+    let a = art(&read_ok(&layer(&body)).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let outer = mask_art(&a[0]);
+    assert_eq!(outer.len(), 2, "{outer:#?}");
+    let inner = mask_art(&outer[1]);
+    assert_eq!(inner.len(), 2, "{inner:#?}");
+    for in_mask in [outer, inner] {
+        let frames = frame_paints(&in_mask);
+        let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+        assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(in_mask[1].appearance.items, frame.appearance.items, "the next object");
+    }
+}
+
+/// In an opacity mask the drawn look of a text object is on `%_` lines as the object is. Where the
+/// look stays, it draws the frame, so the object's slot doesn't hold the frame's paint as well.
+#[test]
+fn a_text_s_slot_after_its_look_in_an_opacity_mask_does_not_paint_its_frame_again() {
+    let look = format!("u\n{RED}{}f\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let object = framed_text(0, 0.0, RED, "f");
+    for (style, painted) in [("", true), ("6 () XW\n", false), ("1 () XW\n", false), ("1 (Unlisted) XW\n", false)] {
+        let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{look}{object}{style}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+        let a = art(&read_ok(&layer(&format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 80.0, 80.0), on_hidden_lines(&mask)))).doc);
+        let in_mask = a[0].extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(in_mask.len(), 2, "{style:?}: {in_mask:#?}");
+        let frames = frame_paints(&in_mask);
+        assert_eq!(frames.iter().map(Option::is_some).collect::<Vec<_>>(), [painted], "{style:?}: {frames:#?}");
+    }
+}
+
+/// The opacity mask of an object among an envelope's contents holds the paint of its text frames too,
+/// and so does the copy of a clipping path's mask on the path that keeps its fill.
+#[test]
+fn copied_and_enveloped_opacity_masks_hold_the_paint_of_their_text_frames() {
+    let mask_art = format!("{}{}f\n", framed_text(0, 0.0, RED, "f"), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+    // A disabled mask, which leaves the envelope as its drawn art shows it.
+    let content = format!("{}{}", envelope_content(), mask.replace("1 /Bool (Clipping) ,\n", "1 /Bool (Clipping) ,\n1 /Bool (Disabled) ,\n"));
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
+    let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &content, 2, &envelope_content());
+    // With the mask in effect the envelope can't be compared before the type is made.
+    let shaped = envelope_of(&mesh, ENVELOPE_KEYS, &format!("{}{mask}", envelope_content()), 2, &envelope_content());
+    let shaped = read_ok(&layer(&shaped)).doc;
+    assert!(!art(&shaped).iter().any(|n| matches!(n.kind, NodeKind::Envelope { .. })), "{:#?}", art(&shaped));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let clips = format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n", on_hidden_lines(&mask));
+    // The clipping path's mask is on it and on its fill.
+    for (body, masks) in [(envelope, 1), (clips, 2)] {
+        let doc = read_ok(&layer(&body)).doc;
+        let mut found = vec![];
+        doc.walk(|n| found.extend(n.extras().mask.as_deref().map(|m| frame_paints(m.art.children().unwrap()))));
+        assert_eq!(found.len(), masks, "{found:#?}");
+        for frames in found {
+            let [Some(frame)] = frames.as_slice() else { panic!("{frames:#?}") };
+            assert_eq!(fill(frame).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        }
+    }
+}
+
+/// Type in an opacity mask that comes in without its art style is noted in each copy the reader makes
+/// of the mask: the one on the path that keeps a clipping path's fill, and those of a multi-layer mask.
+#[test]
+fn copied_opacity_masks_note_the_type_that_lost_its_style() {
+    let look = "u\n/AI11Text :\n1 /FreeUndo ,\n;\nU\n";
+    let mask_art = format!("{look}{}1 (Unlisted) XW\n{RED}{}f\n", slot_object(0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\nX=\n{mask_art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n"));
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let filled = layer(&format!("0 Ae\nq\n*u\n{RED}{a}h\nW\nf\n{mask}0 0 1 0 0 0 1 Xa\n{b}h\nW\nf\n*U\n{RED}{a}f\nQ\n"));
+    let layers = layer(&format!("0 Ae\nMb\n{a}h\nW\nn\n{mask}Md\n{RED}{b}f\n")) + &layer(&format!("{RED}{b}f\nMB"));
+    for (what, body) in [("a clipping path's fill", filled), ("a multi-layer mask", layers)] {
+        let r = read_ok(&body);
+        let mut slots = vec![];
+        for l in &r.doc.layers {
+            vectorcraft_doc::swatches::walk_with_masks(l, &mut |n| slots.extend(slot_of(n.name.as_deref()).map(|_| n.id)));
+        }
+        assert_eq!(slots.len(), 2, "{what}: {:#?}", r.doc.layers);
+        assert_ne!(slots[0], slots[1], "{what}");
+        for slot in slots {
+            assert!(r.type_left_plain.iter().any(|t| t.slot == slot && t.beside.is_empty()), "{what}: {slot:?}");
+        }
+    }
 }
 
 #[test]

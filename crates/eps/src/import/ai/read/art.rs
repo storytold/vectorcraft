@@ -91,16 +91,22 @@ impl<'a> Reader<'a> {
     }
 
     /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
-    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), or one in another
-    /// object's dictionary (an envelope's type), unless that is in the art of text that was never
-    /// updated, which takes the text's place.
+    /// dictionary. Not one on `%_` lines (the look before it can draw the frame), unless the opacity
+    /// mask or the pattern's definition it is in is on them, where every object is
+    /// ([`Self::style_marker`] leaves out the paint of a frame that a look there draws). Nor one in another object's dictionary (an envelope's type),
+    /// unless that is in the art of text that was never updated, which takes the text's place, or in
+    /// an opacity mask's art.
     fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
         let [around @ .., text, art] = self.frames.as_mut_slice() else { return None };
         let is = |f: &Frame, ty: &str| matches!(&f.kind, Kind::Obj(o) if o.ty == ty);
+        // The art of the innermost opacity mask is art wherever its object is: only the dictionaries in it count.
+        let mask = around.iter().rposition(|f| matches!(f.kind, Kind::Mask));
+        let around = around.get(mask.unwrap_or(0)..).unwrap_or_default();
+        let hidden = text.hidden && self.pattern.is_none() && !around.first().is_some_and(|f| mask.is_some() && f.hidden);
         // A dictionary's art is one frame in it.
         let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
         let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
-        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
+        let own = is(text, "AI11Text") && is(art, "Art") && !hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
         own.then_some((text, art))
     }
 
@@ -140,9 +146,6 @@ impl<'a> Reader<'a> {
     /// for it, named after its story.
     pub(super) fn text_slot(&mut self, o: &Obj, start: usize) -> Result<(), String> {
         let painted = self.painted_frame.take();
-        if self.pattern.is_some() {
-            self.unreadable("type in a pattern", false);
-        }
         // `1 /FreeUndo`: type in a drawn look. Its story is one of another text document
         // (`/AI11UndoFreeTextDocument`), which counts its stories on its own, so its slot has none.
         // In the look of a text object that has an appearance, the object itself follows the look,
@@ -158,6 +161,13 @@ impl<'a> Reader<'a> {
         // is left out.
         if self.symbol.is_some() && (story.is_none() || frame > 0 || self.canvas_origin().is_none() || self.space() != Affine::IDENTITY) {
             self.left_out_of_symbol();
+        }
+        // So is type in a pattern's tile and in the opacity masks there (`take_tile_type`), in the
+        // pattern's space. A tile with type of an unknown story, a threaded frame after the first or
+        // type that a look draws, or without a template box, isn't read. Type in a brush's art isn't
+        // filled, so such art isn't read either.
+        if self.pattern.is_some() && (self.in_brush_art || story.is_none() || frame > 0 || self.canvas_origin().is_none()) {
+            self.unreadable("type in a pattern", false);
         }
         let gs = self.gs.clone();
         let mut n = self.new_node(NodeKind::Group { children: vec![], clip: false }, &gs);

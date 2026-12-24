@@ -454,9 +454,9 @@ impl Writer<'_> {
             self.gs.replace(Xy::OPAQUE),
             (self.clip.take(), std::mem::take(&mut self.shown)),
             (self.block_start, self.block_end),
-            // The art is the brush's own: not on `%_` lines, in a drawn look or in a symbol that
-            // first uses the brush.
-            (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol)),
+            // The art is the brush's own: not on `%_` lines, in a drawn look, in a symbol or in a
+            // pattern's tile that first uses the brush.
+            (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol), self.tile_level.take()),
             // The layers' objects written with art styles, by id: none of them is the brush's art,
             // which may hold objects with the same ids.
             std::mem::take(&mut self.styled),
@@ -494,7 +494,7 @@ impl Writer<'_> {
             self.gs,
             (self.clip, self.shown),
             (self.block_start, self.block_end),
-            (self.hidden, self.in_look, self.in_symbol),
+            (self.hidden, self.in_look, self.in_symbol, self.tile_level),
             self.styled,
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);

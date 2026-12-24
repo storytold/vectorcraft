@@ -703,7 +703,7 @@ impl Writer<'_> {
     /// on `%_` lines, `E`, `%AI3_EndPattern`.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the object limit ([`Self::take_objects`]).
-    fn define_pattern(&mut self, name: &str) -> bool {
+    pub(super) fn define_pattern(&mut self, name: &str) -> bool {
         if !self.pattern_writable(name) {
             return false;
         }
@@ -735,7 +735,11 @@ impl Writer<'_> {
             // The tile's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.pattern_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
             (in_symbol, self.root_entries.take(), self.instance_entries.take(), self.block_start),
+            // Type in the tile isn't that of an envelope whose contents first use the pattern, nor is it
+            // the object painted with it.
+            (self.tile_level.replace(self.hidden + 1), self.contents_level.take(), std::mem::take(&mut self.typed), self.outlined),
         );
+        let texts = self.texts.written();
         // `Bg` places a gradient in a pattern's tile as on the canvas, mirrored top to bottom: its
         // placement is worked out in the tile's space turned y up.
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (Affine::FLIP_Y, self.tile_grad_space, Affine::FLIP_Y, usize::MAX);
@@ -766,6 +770,7 @@ impl Writer<'_> {
             self.block_end,
             (self.styled, self.mask_level),
             (self.in_symbol, self.root_entries, self.instance_entries, self.block_start),
+            (self.tile_level, self.contents_level, self.typed, self.outlined),
         ) = saved;
         let art = std::mem::replace(&mut self.body, art);
         self.defining.pop();
@@ -773,9 +778,12 @@ impl Writer<'_> {
             self.give_back(before, &art);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            // The art of a tile defines no symbols, whose stories would stay.
+            self.texts.take_back(texts);
             return false;
         }
         self.keep_since(before);
+        self.texts.keep(texts);
         let tile = Affine::FLIP_Y.transform_rect_bbox(def.tile);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.

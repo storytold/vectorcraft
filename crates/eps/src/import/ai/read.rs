@@ -168,6 +168,7 @@ mod types;
 
 pub(crate) use art::join_and;
 use art::{included_document, preview_png};
+pub(crate) use containers::with_parts;
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,
@@ -195,6 +196,7 @@ pub(super) use types::{blend_mode, blend_name};
 #[path = "legacy_text.rs"]
 mod legacy_text;
 
+pub(crate) use directives::cut_to_tile;
 // The `.ai` writer defines symbols as this reader keeps them.
 pub(crate) use directives::symbol_art_member;
 pub(crate) use types::MAX_SYMBOLS;
@@ -225,7 +227,8 @@ pub struct Structure {
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
     /// ([`super::frames::object_frame`]), by their slot's id: in art space (y up), and in the symbol's
-    /// space (y down) for a text object of a symbol's art. `None` for one that can't be read.
+    /// space (y down) for a text object of a symbol's art or in the pattern's (y up) for one of a
+    /// pattern's. `None` for one that can't be read.
     pub slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// The clipping groups whose type clips them, by the group's id: the text slot of that type,
     /// the group's last object ([`Reader::end_container`]). Once the slot holds its type, the type
@@ -701,6 +704,9 @@ struct Reader<'a> {
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
     defs_only: bool,
+    /// Whether a pattern was left out because its tile holds type, which only the import of a file's
+    /// layers makes ([`Self::defs_only`]).
+    typed_tile_left_out: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The text objects whose style has dashes aligned to corners, no more than there were checks
@@ -738,8 +744,8 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
-    /// [`Structure::type_left_plain`].
-    type_left_plain: Vec<TypeLeftPlain>,
+    /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
+    type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
     type_beside: usize,
     /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
@@ -1044,6 +1050,7 @@ impl<'a> Reader<'a> {
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
+            typed_tile_left_out: false,
             warped_type: Vec::new(),
             dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
@@ -1053,7 +1060,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
-            type_left_plain: Vec::new(),
+            type_left_plain: HashMap::new(),
             type_beside: types::MAX_NODES,
             kept_type: HashSet::new(),
             pen_samples: HashSet::new(),

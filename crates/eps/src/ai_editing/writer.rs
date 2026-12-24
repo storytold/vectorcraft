@@ -1,5 +1,6 @@
 //! The program's art and swatches (see [`super`] for the form).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -69,7 +70,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint or an opacity mask, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and pattern tiles and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in the pattern tiles and symbols of a large canvas, in patterns that an envelope distorts and in art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted type in a symbol's definition, a pattern's tile or an envelope's contents or with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint or an opacity mask, and type with fills, strokes or effects of the object's own that is in perspective, a thread, a graph, an envelope, an opacity mask, a symbol, a pattern's tile or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -285,8 +286,16 @@ pub(super) struct Writer<'a> {
     /// art being written is in.
     hidden: u32,
     /// The `hidden` and `nest` values at which the objects of the opacity mask's art being written
-    /// are written: objects there may be written with their art styles.
+    /// are written: objects there may be written with their art styles, and type in it or in its
+    /// groups as type ([`Self::text`]).
     mask_level: Option<(u32, u32)>,
+    /// The `hidden` value at which the art of the pattern's tile being written is written: type there
+    /// and in the opacity masks of its objects is written as type ([`Self::text`]).
+    tile_level: Option<u32>,
+    /// The patterns that an envelope of the document distorts with its contents
+    /// ([`distorted_patterns`]). The reader checks a live envelope against its drawn art before it
+    /// makes the type of the tiles, so type in these tiles is written as its outlines.
+    pub(super) distorted_patterns: HashSet<String>,
     /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
     /// objects to keep their type, and only the direct member can keep a text-variable binding.
     contents_level: Option<EnvelopeContents>,
@@ -320,6 +329,13 @@ pub(super) struct Writer<'a> {
     /// The document symbols are defined from: on a large canvas, the document at its own size
     /// (symbols' art is in its own space, which the canvas's scale doesn't change).
     pub(super) symbol_doc: &'a Document,
+    /// The art of a symbol of the document holds type ([`Self::define_mask_symbols`]).
+    typed_symbols: bool,
+    /// What the art of each symbol that is an inline graphic places ([`Self::define_placed_symbols`]).
+    inline_symbols: HashMap<&'a str, symbols::PlacedSymbols<'a>>,
+    /// What the document's brushes and placed documents draw, once worked out
+    /// ([`Self::resource_symbols`]).
+    resource_symbols: Option<Arc<symbols::ResourceSymbols<'a>>>,
     /// A symbol's art is being written ([`Self::define_symbol`]).
     in_symbol: bool,
     /// The document → the space an instance's `RTransformMatrix` takes its symbol's art to: art
@@ -462,6 +478,8 @@ impl<'a> Writer<'a> {
             payloads: vec![],
             hidden: 0,
             mask_level: None,
+            tile_level: None,
+            distorted_patterns: HashSet::new(),
             contents_level: None,
             outlined: 0,
             placed: false,
@@ -492,6 +510,9 @@ impl<'a> Writer<'a> {
             symbol_nodes: 0,
             symbols_live: true,
             symbol_doc: doc,
+            typed_symbols: doc.symbols.iter().any(|s| holds_text(&s.art)),
+            inline_symbols: HashMap::new(),
+            resource_symbols: None,
             in_symbol: false,
             instance_space: to_art,
             symbol_defs: vec![],
@@ -1308,6 +1329,95 @@ impl<'a> Writer<'a> {
         art
     }
 
+    /// Writes the definitions of the symbols that mask art `art` asks for ([`symbols::asked_symbols`]),
+    /// when it, a symbol or a brush has type. They outlive a mask that is left out, so they are written
+    /// before its type's stories, which go with it ([`Self::mask`]).
+    fn define_mask_symbols(&mut self, art: &Node) {
+        if self.typed_symbols || holds_text(art) || self.resource_symbols().typed {
+            self.define_asked_symbols(art);
+        }
+    }
+
+    /// Writes the definitions of the symbols that `art`, a mask's or an envelope, asks for
+    /// ([`symbols::asked_symbols`]), before the marks of what may be left out.
+    fn define_asked_symbols(&mut self, art: &Node) {
+        // The art of a pattern's tile, and of a large canvas's layers, holds no live instances. A
+        // symbol's definition has written those of the symbols in its art already.
+        if self.in_symbol || !self.symbols_live || !self.defining.is_empty() {
+            return;
+        }
+        self.define_placed_symbols(art);
+    }
+
+    /// Writes the definitions of the patterns that may have type in their tiles and that the art of the
+    /// layers and symbols is painted with, before that art. A pattern's definition stays whatever becomes
+    /// of the art that uses it, so its stories come before those of a mask, an envelope or a symbol that
+    /// may be left out and take its own out again ([`texts::TextDoc::take_back`]). A symbol instance, a
+    /// placed document and a stroke with a brush in a tile count as type: their art isn't looked into, as
+    /// many tiles can place one symbol.
+    pub(super) fn typed_patterns(&mut self) {
+        let doc = self.doc;
+        let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).map(|a| &**a).collect();
+        let painted = painted_patterns(doc, art, true);
+        for def in doc.patterns.iter().filter(|def| painted.contains(&def.name)) {
+            let mut typed = false;
+            for art in &def.art {
+                vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                    typed |= matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+                        || n.appearance.painted_strokes().any(|s| s.brush.is_some());
+                });
+            }
+            if typed {
+                self.define_pattern(&def.name);
+            }
+        }
+    }
+
+    /// Writes the definitions of every symbol that `art` places, those that its brushes, inline graphics
+    /// and placed documents place included, before art that may be left out around them.
+    fn define_placed_symbols(&mut self, art: &Node) {
+        let resources = self.resource_symbols();
+        let mut inline = std::mem::take(&mut self.inline_symbols);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &resources, &mut inline);
+        self.inline_symbols = inline;
+        for symbol in asked {
+            self.define_symbol(symbol);
+        }
+    }
+
+    /// What the document's brushes and placed documents draw, worked out once. Empty for a document
+    /// without symbols.
+    fn resource_symbols(&mut self) -> Arc<symbols::ResourceSymbols<'a>> {
+        if let Some(known) = &self.resource_symbols {
+            return known.clone();
+        }
+        let doc = self.symbol_doc;
+        let names: HashSet<&'a str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
+        let mut found = symbols::ResourceSymbols::default();
+        // A brush's art is looked through without its own strokes' brushes, which it isn't drawn with.
+        let no_brushes = symbols::ResourceSymbols { doc: Some(self.doc), names: names.clone(), ..Default::default() };
+        if !names.is_empty() {
+            let library = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(self.doc));
+            let mut known = vectorcraft_brush::Known::new();
+            let mut drawn = |symbol: &str| names.get(symbol).copied().filter(|s| !vectorcraft_brush::draws_brushed(doc, (false, *s), &mut known));
+            for brush in &library {
+                let mut placed = symbols::PlacedSymbols::default();
+                for art in brush.art() {
+                    found.typed |= holds_text(art);
+                    let own = symbols::PlacedSymbols::of(art, &no_brushes);
+                    placed.asked.extend(own.asked.into_iter().filter_map(&mut drawn));
+                    placed.drawn.extend(own.drawn.into_iter().filter_map(&mut drawn));
+                }
+                if !placed.asked.is_empty() || !placed.drawn.is_empty() {
+                    found.brushes.entry(brush.name.clone()).or_insert(placed);
+                }
+            }
+            self.brushes = Some(library);
+        }
+        (found.doc, found.names) = (Some(self.doc), names);
+        self.resource_symbols.insert(Arc::new(found)).clone()
+    }
+
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
     /// lines (from the state a dictionary's art starts in: unlocked, shown, opaque), `X+`, `(Art) ,`,
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
@@ -1315,10 +1425,12 @@ impl<'a> Writer<'a> {
     /// nothing, when some of the art is left out for the object limit ([`Self::take_objects`]): a
     /// mask without all its art would change what it shows.
     fn mask(&mut self, m: &OpacityMask) -> bool {
+        self.define_mask_symbols(&m.art);
         let outer = std::mem::take(&mut self.body);
         let (state, gs, clip) = (self.state, self.gs, self.clip.take());
         let shown_by = std::mem::take(&mut self.shown);
         let (charges, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
+        let texts = self.texts.written();
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
@@ -1355,10 +1467,11 @@ impl<'a> Writer<'a> {
         let lines = std::mem::replace(&mut self.body, outer);
         self.shown = shown_by;
         if self.left_out_since(charges) {
-            // The art isn't written, nor are the variable bindings of its objects.
+            // The art isn't written, nor are the variable bindings of its objects or its type's stories.
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.texts.take_back(texts);
             (self.state, self.gs, self.clip, self.block_end) = (state, gs, clip, usize::MAX);
             return false;
         }
@@ -1877,8 +1990,11 @@ impl<'a> Writer<'a> {
     // ---------- type ----------
 
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers or in an envelope's contents, outside opacity
-    /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
+    /// text document can hold it, on the layers, in the opacity masks of their objects, in a
+    /// pattern's tile or the masks there, in a symbol's definition or in an envelope's contents,
+    /// outside envelopes and opacity masks in symbols' art, opacity masks in envelopes' art, the
+    /// tiles of a large canvas's patterns and of patterns that an envelope distorts, and art cut to a
+    /// clipping object; else its outlines
     /// ([`Self::outlined_text`]). A frame of threaded area type names the story of its thread,
     /// which its first frame holds. In a drawn look, type is its outlines: the type itself follows
     /// the look ([`Self::styled_object`]).
@@ -1894,13 +2010,28 @@ impl<'a> Writer<'a> {
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
+        // The reader fills the type of the masks on the layers' objects, each text object a story of
+        // its own. It leaves out a symbol whose masks hold type, and compares an envelope with its
+        // drawn art before the type in the masks of its contents is made: with outlines there, the
+        // envelope is written as its art ([`Self::envelope`]).
+        let in_mask = self.mask_level.is_some_and(|(hidden, _)| hidden == self.hidden)
+            && !self.in_symbol
+            && self.defining.is_empty()
+            && self.contents_level.is_none();
+        // It also fills the type of a pattern's tile, that of the masks there included, in the tile's
+        // own space, which a large canvas's scale leaves as it is.
+        let in_tile = self.tile_level.is_some_and(|tile| tile == self.hidden || self.mask_level.is_some_and(|(hidden, _)| hidden == self.hidden))
+            && !self.in_symbol
+            && self.texts.canvas_scale == 1.0
+            && !self.defining.last().is_some_and(|pattern| self.distorted_patterns.contains(pattern));
+        let apart = in_mask || in_tile;
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
-        if (self.hidden > 0 && contents.is_none())
+        if (self.hidden > 0 && contents.is_none() && !(apart && thread.is_none()))
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
-            || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))
+            || (thread.is_none() && !texts::holds(n, t, !in_tile && self.wraps_held.contains(&n.id)))
         {
             self.outlined += 1;
             return self.outlined_text(n, xy);
@@ -1914,8 +2045,8 @@ impl<'a> Writer<'a> {
         }
         // The art styles that hold the swatch links of its colors and its patterns, those of a whole
         // thread with the first of its frames written. A pattern's style places it in the document,
-        // which a symbol's definition and an envelope's contents aren't drawn in: patterned type there is
-        // written as its outlines, as is type with a pattern that no style holds.
+        // which a symbol's definition, a pattern's tile and an envelope's contents aren't drawn in:
+        // patterned type there is written as its outlines, as is type with a pattern that no style holds.
         let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
             let members: Vec<&vectorcraft_doc::TextObject> = match thread {
                 Some(thread) => thread
@@ -1927,7 +2058,7 @@ impl<'a> Writer<'a> {
                     .collect(),
                 None => vec![t],
             };
-            let in_document = !self.in_symbol && contents.is_none();
+            let in_document = !self.in_symbol && !in_tile && contents.is_none();
             let held = (in_document || !members.iter().any(|t| texts::patterned(t))) && {
                 self.link_type_paints(&members);
                 self.texts.patterns_held(&members)
@@ -1937,14 +2068,18 @@ impl<'a> Writer<'a> {
             }
             held
         });
-        let placed = if !held {
+        // Type whose attributes the text document can't all hold (a painted frame, say) would change
+        // what its mask shows or its tile draws.
+        let placed = if !held || (apart && self.texts.loses(t)) {
             None
         } else if let Some(thread) = thread {
             // A thread is checked for what it loses, in every frame, when its story is written.
             let placed = self.texts.thread(doc, thread, n.id, self.canvas, &|id| !cut_to_clipping_object(doc, id), &self.wraps_held);
             placed.map(|p| (p, self.texts.take_lost()))
         } else {
-            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.loses(t)))
+            // The canvas's space turned y up about art space's origin is a pattern's space as written.
+            let canvas = if in_tile { Affine::translate(self.canvas_origin) } else { self.canvas };
+            self.texts.add(t, canvas).map(|story| ((story, 0), self.texts.loses(t)))
         };
         let Some(((story, frame), lost)) = placed else {
             // The text document can't hold it: the outlines count their own objects.
@@ -2235,6 +2370,84 @@ impl<'a> Writer<'a> {
             })
             .collect()
     }
+}
+
+/// The patterns that the contents of an envelope in `doc` are painted with, those of what they place
+/// included ([`walk_placed`]), where the envelope distorts pattern fills. Those of inline graphics and
+/// painted frames in type aren't: such type is written as outlines, and an envelope of it isn't live.
+pub(super) fn distorted_patterns(doc: &Document) -> HashSet<String> {
+    let mut contents: Vec<&Node> = vec![];
+    for art in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            if let NodeKind::Envelope { content, options, .. } = &n.kind
+                && options.patterns()
+            {
+                contents.extend(content.iter().map(|c| &**c));
+            }
+        });
+    }
+    painted_patterns(doc, contents, false)
+}
+
+/// The patterns that the objects of `art` are painted with ([`walk_placed`]).
+fn painted_patterns(doc: &Document, art: Vec<&Node>, in_type: bool) -> HashSet<String> {
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    let mut patterns = HashSet::new();
+    walk_placed(doc, art, in_type, &mut |n| {
+        patterns.extend(node_paints(n).chain(override_paints(n)).filter_map(|p| match p {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    patterns
+}
+
+/// Visit the objects of `art`, those in opacity masks included, then once each those of the symbols
+/// placed there, of the brushes that strokes there name and of the documents placed there. With
+/// `in_type`, those of the inline graphics in type and of the brushes on its frames and paths too.
+fn walk_placed(doc: &Document, art: Vec<&Node>, in_type: bool, f: &mut dyn FnMut(&Node)) {
+    let brushes = vectorcraft_brush::library(doc);
+    let (mut placed, mut brushed, mut files) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut art: Vec<Cow<'_, Node>> = art.into_iter().map(Cow::Borrowed).collect();
+    while let Some(root) = art.pop() {
+        vectorcraft_doc::swatches::walk_with_masks(&root, &mut |n| {
+            f(n);
+            let mut place = |symbol: &str| {
+                if placed.insert(symbol.to_string()) {
+                    art.extend(doc.symbols.iter().filter(|s| s.name == symbol).map(|s| Cow::Borrowed(&*s.art)));
+                }
+            };
+            let mut frame = None;
+            match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => place(symbol),
+                NodeKind::Text(t) if in_type => {
+                    t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| place(&i.symbol));
+                    frame = t.type_path_paint.as_deref();
+                }
+                NodeKind::PlacedDocument(p) if files.insert(p.key.clone()) => {
+                    art.extend(p.art_in(n, Some(doc)).into_iter().map(Cow::Owned));
+                }
+                _ => {}
+            }
+            for item in n.appearance.items.iter().chain(frame.into_iter().flat_map(|a| &a.items)) {
+                if let AppearanceItem::Stroke(s) = item
+                    && s.visible
+                    && let Some(b) = s.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name))
+                    && brushed.insert(b.name.as_str())
+                {
+                    art.extend(b.art().into_iter().map(Cow::Borrowed));
+                }
+            }
+        });
+    }
+}
+
+/// Is `art`, an object in it or one in its opacity masks type, or a placed document, whose art may hold
+/// type?
+fn holds_text(art: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= matches!(n.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)));
+    found
 }
 
 /// `n`'s geometric bounds, when they are finite.

@@ -10,7 +10,7 @@ use super::types::{
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
-use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
+use vectorcraft_doc::{Document, NodeId, Symbol, SymbolRegistration};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
@@ -408,9 +408,10 @@ impl<'a> Reader<'a> {
     }
 
     /// A pattern's definition (`section`: what follows `%AI3_BeginPattern`), read by a reader of its
-    /// own into a pattern swatch, its art in the pattern's space (y down). A definition it can't
-    /// read whole (an operator it doesn't know, type, a pattern it doesn't have, unbalanced groups,
-    /// no tile) isn't kept: art
+    /// own into a pattern swatch, its art in the pattern's space (y down). Type in its art is kept as
+    /// empty text slots, which the import fills from the file's text document. A definition it can't
+    /// read whole (an operator it doesn't know, type it can't place, a pattern it doesn't have,
+    /// unbalanced groups, no tile) isn't kept: art
     /// filled with it can't be read.
     fn define_pattern(&mut self, section: &[u8]) {
         if self.pattern_tiles.len() >= MAX_PATTERNS || self.subreader_depth >= MAX_SUBREADERS {
@@ -553,10 +554,17 @@ impl<'a> Reader<'a> {
     /// defined in the version 7 form.
     fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
         // Both open rasters and images dropped earlier leave the tile incomplete.
-        let whole = whole && sub.raster.is_none() && !sub.images_incomplete;
+        // Type that lost its art style's drawing, and warped type, which is checked against its look on
+        // the layers only, would draw otherwise.
+        let whole = whole && sub.raster.is_none() && !sub.images_incomplete && sub.type_left_plain.is_empty() && sub.warped_type.is_empty();
         let Some(head) = sub.pattern.take() else { return };
         let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
-        let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
+        // Only the import of a file's layers fills the text slots of a tile's type, as of a symbol's
+        // ([`Self::define_symbol`]).
+        let unfilled = |n: &Node| self.defs_only && (holds_text_slot(n, 0) || masks_with_text_slot(n, 0));
+        let read = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty());
+        self.typed_tile_left_out |= read.as_ref().is_some_and(|(_, frame)| frame.children.iter().any(unfilled));
+        let Some((tile, frame)) = read.filter(|(_, frame)| !frame.children.iter().any(unfilled)) else {
             // A later definition owns the name even when its artwork cannot be kept.
             self.pattern_tiles.remove(&head.name);
             self.v7_patterns.remove(&head.name);
@@ -565,8 +573,9 @@ impl<'a> Reader<'a> {
             self.pattern_looks.remove(shown);
             return;
         };
-        let art: Vec<Arc<Node>> = frame
-            .children
+        let mut read: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
+        drop_commented_copies(&mut read, &sub.hidden_ids);
+        let art: Vec<Arc<Node>> = read
             .iter()
             .map(|n| {
                 let mut kept = self.doc.reid(n);
@@ -574,19 +583,18 @@ impl<'a> Reader<'a> {
                 Arc::new(kept)
             })
             .collect();
-        // The objects of the art linked to graphic styles, by their ids in the document.
-        if !sub.style_links.is_empty() {
+        // The objects of the art linked to graphic styles, and what the import fills its text slots
+        // with, by their ids in the document.
+        let typed = !(sub.slot_names.is_empty() && sub.slot_frames.is_empty() && sub.painted_frames.is_empty() && sub.type_clips.is_empty());
+        if typed || !sub.style_links.is_empty() {
             let mut ids = HashMap::new();
-            for (read, kept) in frame.children.iter().zip(&art) {
+            for (read, kept) in read.iter().zip(&art) {
                 pair_ids(read, kept, &mut ids, 0);
             }
-            for (id, style) in &sub.style_links {
-                if let Some(new) = ids.get(id)
-                    && self.style_links.len() < MAX_NODES
-                {
-                    self.style_links.push((*new, style.clone()));
-                }
-            }
+            self.painted_frames.extend(sub.painted_frames.drain().filter_map(|(id, frame)| Some((*ids.get(&id)?, frame))));
+            self.ungrouped_looks.extend(sub.ungrouped_looks.drain().filter_map(|(id, look)| Some((*ids.get(&id)?, look))));
+            self.type_clips.extend(sub.type_clips.drain().filter_map(|(group, slot)| Some((*ids.get(&group)?, *ids.get(&slot)?))));
+            self.remap_slots_and_styles(&ids, &mut sub);
         }
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
@@ -617,47 +625,19 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The art `art` of a pattern's definition as its tile `tile` (in the same space) shows it: a
-    /// definition's box masks its art, where the tiles of a [`PatternDef`] draw what reaches past
-    /// them over their neighbors. Art whose paint, strokes and effects included, stays within the
-    /// tile is left as it is; other art goes in one group clipped to the tile. When that group
-    /// would exceed the depth or object limit, the art stays intact without the tile clip, with a
-    /// warning. Hidden art counts as if shown, and guides are left out of the measurement. The
-    /// document has no brushes yet, so a brushed stroke counts as reaching as far as brush art can.
+    /// [`cut_to_tile`] within the object limit: past it, the art stays intact without the tile clip,
+    /// with a warning.
     fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
-        let measure = Measure { preview: true, glyphs: false };
-        let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
-        let room = tile.inflate(tolerance, tolerance);
-        let fits = {
-            let symbols = self.doc.symbol_boxes().with_brush_art();
-            art.iter()
-                .filter(|n| !n.is_guide())
-                .filter_map(|n| {
-                    let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
-                    shown.visible = true;
-                    show_members(&mut shown);
-                    Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&shown)))
-                })
-                .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
-        };
-        if fits {
-            return art;
-        }
-        let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
-        if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
-            self.warn("a pattern's tile could not clip its art without nesting objects too deeply");
-            return art;
-        }
-        if self.nodes > MAX_NODES - 2 {
+        if self.nodes > MAX_NODES - 2 && !within_tile(&self.doc, &art, tile) {
             self.warn("a pattern's tile could not clip its art within the object limit");
             return art;
         }
-        let path = craft_geom::shapes::rectangle(tile);
-        let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
-        let clip = Arc::new(Node::new(self.doc.alloc_id(), clip));
-        let children = std::iter::once(clip).chain(art).collect();
-        self.nodes += 2;
-        vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true }))]
+        let (art, cut) = cut_to_tile(&mut self.doc, art, tile);
+        match cut {
+            Ok(added) => self.nodes += added,
+            Err(note) => self.warn(note),
+        }
+        art
     }
 
     /// A symbol's definition (`section`: what follows `%AI14_BeginSymbol`), read by a reader of its
@@ -760,7 +740,11 @@ impl<'a> Reader<'a> {
         let read_art = art;
         let mut art = self.doc.reid(&read_art);
         self.reid_masks(&mut art, 0);
-        self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
+        if !(sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty()) {
+            let mut ids = HashMap::new();
+            pair_ids(&read_art, &art, &mut ids, 0);
+            self.remap_slots_and_styles(&ids, &mut sub);
+        }
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
@@ -806,14 +790,9 @@ impl<'a> Reader<'a> {
         self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
     }
 
-    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
-    /// document.
-    fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
-        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
-            return;
-        }
-        let mut ids = HashMap::new();
-        pair_ids(read_art, art, &mut ids, 0);
+    /// Keeps the text slot names and frames and the graphic style links of the definition `sub` read
+    /// under their ids in the document (`ids`, [`pair_ids`]).
+    fn remap_slots_and_styles(&mut self, ids: &HashMap<NodeId, NodeId>, sub: &mut Reader<'_>) {
         self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
         self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
         let room = MAX_NODES.saturating_sub(self.style_links.len());
@@ -1219,8 +1198,51 @@ fn paints_pattern(n: &Node, depth: usize) -> bool {
         || n.children().into_iter().flatten().any(|c| paints_pattern(c, depth + 1))
 }
 
+/// Does the paint of a pattern's art `art`, strokes and effects included, stay within its tile
+/// `tile`? Hidden art counts as if shown, and guides are left out. A brushed stroke counts as reaching
+/// as far as brush art can, as `doc` may not have its brushes yet.
+fn within_tile(doc: &Document, art: &[Arc<Node>], tile: Rect) -> bool {
+    let measure = Measure { preview: true, glyphs: false };
+    let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
+    let room = tile.inflate(tolerance, tolerance);
+    let symbols = doc.symbol_boxes().with_brush_art();
+    art.iter()
+        .filter(|n| !n.is_guide())
+        .filter_map(|n| {
+            let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
+            shown.visible = true;
+            show_members(&mut shown);
+            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&shown)))
+        })
+        .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
+}
+
+/// The art `art` of a pattern's definition as its tile `tile` (in the same space) shows it: a
+/// definition's box masks its art, where the tiles of a [`PatternDef`] draw what reaches past them
+/// over their neighbors. Art within the tile ([`within_tile`]) or already in one group clipped to it,
+/// which paints nothing of its own past it, is left as it is; other art goes in one group clipped to
+/// the tile, which would be too deep for some art: that stays intact without the tile clip. With it,
+/// how many objects were added, or the warning.
+pub(crate) fn cut_to_tile(doc: &mut Document, art: Vec<Arc<Node>>, tile: Rect) -> (Vec<Arc<Node>>, Result<usize, &'static str>) {
+    let path = craft_geom::shapes::rectangle(tile);
+    let bare = |n: &Node| n.appearance.items.is_empty() && n.appearance.effects.is_empty();
+    let clips = |n: &Node| matches!(&n.kind, NodeKind::Path { path: p, clipping: true, .. } if *p == path) && bare(n);
+    let cut = matches!(art.as_slice(), [one] if one.clips() && bare(one) && one.children().and_then(|c| c.first()).is_some_and(|c| clips(c)));
+    if cut || within_tile(doc, &art, tile) {
+        return (art, Ok(0));
+    }
+    let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
+    if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
+        return (art, Err("a pattern's tile could not clip its art without nesting objects too deeply"));
+    }
+    let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+    let clip = Arc::new(Node::new(doc.alloc_id(), clip));
+    let children = std::iter::once(clip).chain(art).collect();
+    (vec![Arc::new(Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true }))], Ok(2))
+}
+
 /// Whether `n` or an object in it is a text object's slot ([`super::document::slot_of`]).
-fn holds_text_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn holds_text_slot(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -1229,7 +1251,7 @@ fn holds_text_slot(n: &Node, depth: usize) -> bool {
 
 /// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import
 /// fills the slots of a symbol's art, not of its masks.
-fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
+pub(super) fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -1239,7 +1261,7 @@ fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
 
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
 /// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
-fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
+pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
     ids.insert(old.id, new.id);
     if depth > MAX_DEPTH {
         return;
