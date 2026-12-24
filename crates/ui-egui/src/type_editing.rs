@@ -213,13 +213,18 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
         let same = |key: &str| key.contains(' ') && CommandRef::parse_key(key).is_some_and(|command| command.key_text() == id);
         overrides.iter().find(|(key, _)| same(key)).map(|(_, texts)| texts)
     };
+    // A set can name the app command's own scope (`Application: Alt+K`); the Type tool's command has another.
+    let without_app = |binding: Binding| match &binding.scope {
+        Some(scope) if scope.is_app() => Binding::new(binding.trigger),
+        _ => binding,
+    };
     let platform = crate::keymap::platform();
     let own = own_keys(overrides);
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
             let mut keys: Vec<Binding> = match overrides.get(id).or_else(|| respelled(id)) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).collect(),
+                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).map(without_app).collect(),
                 None => defs.iter().find(|def| def.command.key_text() == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
             };
             keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
