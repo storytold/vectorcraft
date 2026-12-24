@@ -13,7 +13,8 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, CacheKey, Color, Colors, Families, FillLayer, FillRule, FunctionBudget,
     FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId, NodeKind, OpacityMask, Paint,
     PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine, TextOverprint, TilingPattern,
-    Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
+    Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, gray_backdrop, is_rectangle, luminance, mask_spec,
+    shading_gradient,
 };
 use crate::import_fonts::program_facts;
 use crate::import_text::in_reading_order;
@@ -72,6 +73,7 @@ impl<'p> Builder<'p> {
             page: Rect::ZERO,
             page_boxes: vec![],
             view: Rect::ZERO,
+            seen: Rect::ZERO,
             clips: vec![],
             shared_pages: false,
             fits_art: false,
@@ -162,14 +164,15 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// The next page draws on `artboard`; `ai_boxes`: its boxes there when it is a page of a `.ai`.
-    /// Gives the area the interpreter is to draw. The art of a `.ai` past the artboard opens
-    /// (#646), so its area is wider: the interpreter leaves out a clip that covers all it draws,
-    /// and one just larger than the artboard still cuts that art (#14127).
-    pub(super) fn place_page(&mut self, artboard: Rect, ai_boxes: Option<[Rect; 4]>) -> Rect {
+    /// The next page draws on `artboard` and shows in its crop box `shown`; `ai_boxes`: its boxes
+    /// there when it is a page of a `.ai`. Gives the area the interpreter is to draw. The art of a
+    /// `.ai` past the artboard opens (#646), so its area is wider: the interpreter leaves out a clip
+    /// that covers all it draws, and one just larger than the artboard still cuts that art (#14127).
+    pub(super) fn place_page(&mut self, artboard: Rect, shown: Rect, ai_boxes: Option<[Rect; 4]>) -> Rect {
         self.page = artboard;
         self.clips.clear();
         self.view = if ai_boxes.is_some() { artboard.inflate(AI_VIEW, AI_VIEW) } else { artboard };
+        self.seen = self.view.union(shown);
         self.page_boxes = ai_boxes.map(Vec::from).unwrap_or_default();
         self.view
     }
@@ -1167,9 +1170,19 @@ impl<'p> Builder<'p> {
         let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
         self.white_images = saved;
         let spec = match art {
-            Some(art) => {
-                let [r, g, b, _] = m.background_color().to_rgba().components();
-                let backdrop = luminance(&Color::rgb(r, g, b));
+            Some(mut art) => {
+                let color = crate::import_color::backdrop_color(&m.background_color());
+                let backdrop = luminance(&color);
+                if m.mask_type() == MaskType::Luminosity && gray_backdrop(&art, &color, self.seen) {
+                    // Blending in the mask's art doesn't reach its backdrop.
+                    if Node::children_blend(&art, &mut |n| n.blends_through()) {
+                        let mut g = Node::group(self.id(), art);
+                        g.isolate = true;
+                        art = vec![Arc::new(g)];
+                    }
+                    let fill = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(color)))], ..Default::default() };
+                    art.insert(0, Arc::new(Node::path(self.id(), PathData::from_bezpath(&self.seen.to_path(0.1)), fill)));
+                }
                 let inverted = m.transfer_function().is_some_and(|tf| {
                     let mut ends = [0, 255];
                     tf.apply_to(&mut ends);
@@ -1229,10 +1242,12 @@ impl<'p> Builder<'p> {
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
+        self.seen = seen;
         self.white_images = white;
         let art = art?;
         let sig = paints(&art);
