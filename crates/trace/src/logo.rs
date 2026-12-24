@@ -18,6 +18,7 @@ mod outline;
 mod palette;
 mod pipeline;
 mod restore;
+mod sharp;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -31,3 +32,4 @@ pub(crate) use outline::{Stats, Style, fit_open, fit_outline};
 pub(crate) use palette::parse_hex;
 pub(crate) use pipeline::trace_logo;
 pub(crate) use restore::RestoreParams;
+pub(crate) use sharp::Sharp;

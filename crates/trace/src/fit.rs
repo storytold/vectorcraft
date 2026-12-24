@@ -7,8 +7,8 @@ use kurbo::ParamCurveArea;
 
 use crate::contour::Loop;
 use crate::logo::{
-    Cubic, Stats, Style, all_within, fit_cubics, fit_open, fit_outline, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_pinned,
-    tangent, wide_pinned_kernel,
+    Cubic, Sharp, Stats, Style, all_within, fit_cubics, fit_open, fit_outline, resample_closed, resample_open, sample_cubics, smooth_closed,
+    smooth_pinned, tangent, wide_pinned_kernel,
 };
 use crate::subpixel::{self, Crack};
 
@@ -275,7 +275,13 @@ pub(crate) fn fit_piece(pts: &[Point], style: &Style, fixed_ends: bool) -> Vec<C
         let sigma = style.sigma / step;
         if style.contour && !(wide_pinned_kernel(p.len(), sigma) && evenly_spaced_line(&p)) { smooth_pinned(&p, sigma) } else { p }
     });
-    if !all_within(&sample_cubics(&segs, 0.25), followed.as_deref().unwrap_or(pts), style.max_dev.max(1.5)) {
+    let strays = |segs: &[Cubic]| !all_within(&sample_cubics(segs, 0.25), followed.as_deref().unwrap_or(pts), style.max_dev.max(1.5));
+    let mut stray = strays(&segs);
+    if stray && style.sharp.is_some() {
+        segs = fit_open(pts, &Style { sharp: None, ..*style }, &mut Stats::default());
+        stray = strays(&segs);
+    }
+    if stray {
         let mut keep = vec![false; n];
         rdp(pts, 0, n - 1, style.tol, &mut keep);
         keep[0] = true;
@@ -323,6 +329,15 @@ const CONTOUR_TOL: f64 = 0.5;
 /// (see [`loosen`]).
 const LOOSE_SIGMA: f64 = 8.0;
 
+/// How far either side of a sharp corner its sides are looked at: in corner windows, and in pixels
+/// at least.
+const SHARP_WINS: f64 = 1.35;
+const SHARP_REACH: f64 = 9.45;
+
+/// The least turn of a sharp corner, as a share of [`Style::corner_deg`] and in degrees.
+const SHARP_TURN: f64 = 0.6;
+const SHARP_LEAST: f64 = 30.0;
+
 /// The bounding box of `pts`: `(x0, x1, y0, y1)`.
 fn extent(pts: &[Point]) -> (f64, f64, f64, f64) {
     pts.iter().fold((f64::MAX, f64::MIN, f64::MAX, f64::MIN), |b, p| (b.0.min(p.x), b.1.max(p.x), b.2.min(p.y), b.3.max(p.y)))
@@ -335,7 +350,8 @@ fn extent(pts: &[Point]) -> (f64, f64, f64, f64) {
 /// eighth of its length), and fitted to at least a
 /// sixteenth of that. A turn is a corner only when it holds over one and a half times that length
 /// along the edge, and only a bend between straight stretches that long is restored to a sharp
-/// corner, so that the jags of a rough or textured edge are not corners. Where that smoothing is
+/// corner, so that the jags of a rough or textured edge are not corners. A gentler turn is a corner
+/// too where the edge is clean and turns at one place (see [`Sharp`]). Where that smoothing is
 /// no more than `style` already gives, `style` is left as it is.
 fn loosen(style: &mut Style, piece: &subpixel::Piece, side: usize) {
     if !style.loose.is_finite() || style.loose <= 0.0 {
@@ -357,6 +373,10 @@ fn loosen(style: &mut Style, piece: &subpixel::Piece, side: usize) {
     style.contour = true;
     style.tol = style.tol.max(sigma / 16.0);
     style.corner_win = style.corner_win.max(sigma * 1.5);
+    // Over so long a stretch a round end turns as much as a corner does, so `corner_deg` is large. A
+    // corner of a gentler turn is found by its sharpness.
+    let reach = (style.corner_win * SHARP_WINS).max(SHARP_REACH);
+    style.sharp = Some(Sharp { reach, turn: (style.corner_deg * SHARP_TURN).max(SHARP_LEAST) });
     // A sharp corner lies up to about half the smoothing off the smoothed edge it is checked against.
     style.max_dev = style.max_dev.max(sigma * 1.25);
     if let Some(r) = style.restore.as_mut() {
@@ -460,6 +480,9 @@ mod junction_return_tests;
 
 #[cfg(test)]
 mod rough_edge_tests;
+
+#[cfg(test)]
+mod sharp_corner_tests;
 
 #[cfg(test)]
 mod component_survival_tests {
