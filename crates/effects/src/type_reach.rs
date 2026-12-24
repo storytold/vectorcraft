@@ -84,9 +84,7 @@ fn glyphs_box_in(symbols: &SymbolBoxes, t: &TextObject, outset: f64, how: Measur
     // The type in a graphic reaches past the art's bounds, and the strokes of that art past the room
     // those bounds take, so the two add up.
     let drawn = |i: &ReachingInline| (t.xf * i.xf).transform_rect_bbox(i.bounds.inflate(i.past, i.past)).inflate(strokes, strokes);
-    reaching_inlines(symbols, &symbols.document().inline_bounds(), t, how)
-        .iter()
-        .fold(glyphs, |acc, i| craft_geom::union_opt(acc, Some(drawn(i))))
+    reaching_inlines(symbols, &symbols.document().inline_bounds(), t, how).iter().fold(glyphs, |acc, i| craft_geom::union_opt(acc, Some(drawn(i))))
 }
 
 /// An inline graphic whose symbol's art holds type that paints past the art's visual bounds. The

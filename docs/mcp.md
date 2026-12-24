@@ -18085,7 +18085,8 @@ selected objects in their layers (every export takes it), and `useArtboards: tru
 artboard holding the art over it. Type whose bounds are off the artboard is still
 written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. Art inside a clipping path,
 type included, is left out when the path encloses no area, and with `useArtboards: true` also when the bounds of its
-outline are off the artboard; other clipped art over the artboard is written whole. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
+outline are off the artboard. There is no warning for that; other clipped art over the artboard is written whole, with
+one. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
 "mm"` and `scale: 1`, `colors: 256` (all version 2000 holds), `preserve: "editability"` with `alterPaths: false` (every
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
@@ -18877,7 +18878,8 @@ effects images rendered at the document's raster effects resolution. The header'
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
 white and gradients and patterns as one colour. Art inside a clipping path is left out of both formats when the path
-encloses no area or the bounds of its outline are off the page. What a format leaves out comes back in `warnings`. A gradient fill or
+encloses no area or the bounds of its outline are off the page, without a
+warning for it. What else a format leaves out comes back in `warnings`. A gradient fill or
 stroke that EMF writes as an image keeps its opacity. Other transparent fills and strokes are written opaque, in both
 formats, with a warning; objects, fills and strokes at 0% opacity, and gradients whose every stop (every point, for a
 freeform gradient that has points) is at 0% opacity, draw nothing and are left out without one, whatever their blending
@@ -18998,9 +19000,8 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with
   a warning.
 - Type is written as outlines. Clipping masks, gradients, patterns, transparency and blending are written as WMF writes
-  them (clipped art whole, or left out where WMF leaves it out, and gradients and patterns as one color), with a
-  warning for what is not kept. Art at 0% opacity is left out,
-  as in WMF.
+  them (clipped art whole, and gradients and patterns as one color), each with its warning. Art inside a clipping path
+  that WMF leaves out is left out without a warning, and so is art at 0% opacity.
 
 `document.open` reads a written picture back with the reader above.
 
@@ -20116,8 +20117,8 @@ with the swatch's look, and Registration; Lab colors are written as RGB. Strokes
 dashes, and dash and gap lengths are rounded to whole stroke widths, the unit the file stores them in. Type is written
 as its glyph outlines, gradients and patterns as one color, and strokes the file can't hold (aligned inside or
 outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, except that the
-art inside a clipping path is left out when the path encloses no area or the bounds of its outline are off the page.
-Art that crosses the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
+art inside a clipping path is left out, without a warning, when the path encloses no area or the bounds of its outline
+are off the page. Art that crosses the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
 4,096 characters, and a name longer than 256 characters opens again shortened, as the CMX import reads it. Placed
 images, transparency, blend modes and raster effects are left out, and so is art at 0% opacity, which draws nothing.
 A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when
