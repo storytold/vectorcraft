@@ -409,14 +409,20 @@ fn expand_rasterize_then_transform_matches_canvas() {
     }
     // A Transform effect that scales the image to nothing leaves nothing in PDF export, as the
     // canvas draws nothing.
-    let mut s = session();
-    let r = red_rectangle(&mut s);
-    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
-    s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
-    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleH": 0}, "ids": [r.0]})).unwrap();
-    let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
-    let n = &flat.layers[0].children().unwrap()[0];
-    assert!(matches!(&n.kind, vectorcraft_doc::NodeKind::Group { children, .. } if children.is_empty()), "{:?}", n.kind);
+    // So does one with a blur or another Rasterize after it.
+    for last in [None, Some("blur.gaussian"), Some("rasterize")] {
+        let mut s = session();
+        let r = red_rectangle(&mut s);
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"scaleH": 0}, "ids": [r.0]})).unwrap();
+        if let Some(last) = last {
+            s.execute("effect.apply", &json!({"effect": last, "params": {}, "ids": [r.0]})).unwrap();
+        }
+        let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+        let n = &flat.layers[0].children().unwrap()[0];
+        assert!(matches!(&n.kind, vectorcraft_doc::NodeKind::Group { children, .. } if children.is_empty()), "{last:?}: {:?}", n.kind);
+    }
 }
 
 /// With copies, the Transform effect after Rasterize places the one image on the original and on

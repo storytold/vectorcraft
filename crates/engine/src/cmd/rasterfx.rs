@@ -1206,15 +1206,16 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
         // What changes the art of the group, such as a blur, changes all its images together.
         let mut v = n.clone();
         strip_raster(&mut v, false);
+        if effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(out, n)).is_none() {
+            return Some(without_art(v));
+        }
         return staged_image(out, n, v, report);
     }
     if let Some((_, maps)) = effects::stroke::without_lobe_fallback(|| vectorcraft_render::rasterize_stage(out, n)) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         if !maps.iter().any(|m| places(*m)) {
-            v.appearance = Default::default();
-            v.kind = NodeKind::Group { children: vec![], clip: false };
-            return Some(v);
+            return Some(without_art(v));
         }
         return staged_image(out, n, v, report);
     }
@@ -1228,6 +1229,13 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
         changed = true;
     }
     changed.then_some(m)
+}
+
+/// `n` as an empty group, which draws nothing.
+fn without_art(mut n: Node) -> Node {
+    n.appearance = Default::default();
+    n.kind = NodeKind::Group { children: vec![], clip: false };
+    n
 }
 
 /// `v`, `n` without its raster effects, with the image of `n`, or the group of images its
