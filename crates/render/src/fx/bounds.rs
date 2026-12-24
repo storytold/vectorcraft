@@ -1347,7 +1347,7 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
     let b = match &n.kind {
         NodeKind::Text(_) if drawn => return effects::measuring_effects(|| own_drawn_box(symbols, n)),
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1462,7 +1462,7 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }?;
     Some(match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1490,7 +1490,7 @@ fn own_drawn_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
                 let art = effects::outline_art(Some(symbols.document()), n, None)?;
                 Some(art.children()?.iter().filter(|c| c.visible).fold(None, |acc, c| craft_geom::union_opt(acc, piece(c))))
             };
-            let letters = effects::measuring_effects(measure).unwrap_or_else(|| glyphs_box(t, n.appearance.outset()));
+            let letters = effects::measuring_effects(measure).unwrap_or_else(|| glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| painted_reach(symbols, &p));
             craft_geom::union_opt(n.visual_bounds_with(symbols), craft_geom::union_opt(letters, path))
         }

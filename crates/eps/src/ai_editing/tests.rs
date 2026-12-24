@@ -1573,6 +1573,31 @@ fn inline_graphics_in_type_are_written_as_their_art() {
     assert!(at(&blue) < at(&red), "the stroke above the characters is over the inline graphic");
 }
 
+/// The type draws the symbol at twice its natural size, which is twice its size in symbol space:
+/// the art is four times as large, and its 3 pt stroke is 6 pt wide.
+#[test]
+fn strokes_in_inline_graphics_scale_with_the_type_alone() {
+    let mut doc = Document::new(300.0, 300.0);
+    let layer = doc.layers[0].id;
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    let mark = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::basic(Paint::None, blue.clone(), 3.0));
+    doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+    doc.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Mark": [40.0, 40.0] }));
+    // The art and its stroke are 23 pt high in symbol space and 46 pt at the natural size.
+    let style = vectorcraft_doc::CharStyle { size: 92.0, ..vectorcraft_doc::CharStyle::default() };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 200.0), "", style.clone());
+    t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), style)];
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+    doc.insert(Some(layer), usize::MAX, text).unwrap();
+    let back = read_back(&doc);
+    let mut all = vec![];
+    paths(back.layers[0].children().unwrap(), &mut all);
+    let strokes: Vec<_> = all.iter().filter_map(|p| Some((p, p.appearance.stroke().filter(|s| paint(&s.paint) == paint(&blue))?))).collect();
+    let [(square, stroke)] = strokes[..] else { panic!("the inline graphic is written once: {strokes:?}") };
+    assert!((square.geometric_bounds().unwrap().height() - 80.0).abs() < 0.01);
+    assert!((stroke.width - 6.0).abs() < 0.01, "{}", stroke.width);
+}
+
 /// A scaled instance of a symbol with 9-slice guides is written as the canvas draws it: the corner
 /// keeps its size while the rest stretches.
 #[test]

@@ -1,0 +1,1 @@
+A blend, envelope or repeat that clips takes from the live object limit only for the art that shapes its region. Live art in its hidden members, live art that a nested clip group clips, the opacity masks of what an envelope bends and the pixels of a distorted image in a blend or repeat are left out. The copies that the object itself makes count whole.
