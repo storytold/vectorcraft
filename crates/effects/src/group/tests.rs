@@ -2990,7 +2990,8 @@ fn the_effects_in_the_live_objects_of_an_instance_in_perspective_run_before_its_
 
 /// An instance whose linked opacity mask holds an image keeps its own effect after that of the group
 /// around it also in the symbol of an instance in perspective, whose other art that effect reaches: the
-/// 100 pt square and the one beside it are halved, and the second is then offset by 10 pt.
+/// 100 pt square and the one beside it are halved, and the second is then offset by 10 pt, which is
+/// 20 pt on its plane before the group halves it.
 #[test]
 fn an_instance_with_a_mask_in_the_symbol_of_one_in_perspective_takes_part_with_its_effect_last() {
     let masked = masked_by(with_effect(instance_of(7, "s"), offset_10()), image_node(4), true);
@@ -3005,9 +3006,52 @@ fn an_instance_with_a_mask_in_the_symbol_of_one_in_perspective_takes_part_with_i
     let flat = widths(instance_of(6, "outer"));
     assert_eq!(flat.iter().map(|w| w.round()).collect::<Vec<_>>(), [50.0, 70.0]);
     let got = widths(on_plane(instance_of(6, "outer")));
-    let [square, _] = got[..] else { panic!("two shapes, not {got:?}") };
-    let want = (200.0 / 1.2 - 100.0 / 1.1) / 2.0;
-    assert!((square - want).abs() < 1e-3, "{square}, not {want}");
+    let [square, offset] = got[..] else { panic!("two shapes, not {got:?}") };
+    for (what, got, want) in [("square", square, (200.0 / 1.2 - 100.0 / 1.1) / 2.0), ("offset", offset, (220.0 / 1.22 - 80.0 / 1.08) / 2.0)] {
+        assert!((got - want).abs() < 1e-3, "{what}: {got}, not {want}");
+    }
+}
+
+/// A Transform effect on a group moves an instance in perspective, and each copy of it, with its plane:
+/// the projected square keeps its shape 50 pt further right.
+#[test]
+fn the_transform_effect_of_a_group_moves_an_instance_in_perspective_with_its_plane() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    for (copies, moves) in [(0, vec![50.0]), (1, vec![0.0, 50.0])] {
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 50, "copies": copies}));
+        let art = drawn_group(&doc, vec![on_plane(instance_of(7, "s"))], moved);
+        let mut left = vec![];
+        art.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                left.push(c.clone());
+            }
+        });
+        let mut boxes: Vec<Rect> = left.iter().flat_map(|n| leaf_boxes(&doc, n)).collect();
+        boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        assert_eq!(boxes.len(), moves.len(), "{copies} copies");
+        for (b, dx) in boxes.iter().zip(moves) {
+            let sides = [100.0, 200.0].map(|x| x / (1.0 + x / 1000.0) + dx);
+            assert!((b.x0 - sides[0]).abs() < 1e-3 && (b.x1 - sides[1]).abs() < 1e-3, "{copies} copies: {b:?}, not {sides:?}");
+        }
+    }
+}
+
+/// A Transform effect with Scale Strokes & Effects on the fill of an instance in perspective moves the
+/// art on its plane, in a group and in a repeat with an effect: the 100 pt square is moved by 50 pt to
+/// 150 and 250, projected, and then moved by the effect around it.
+#[test]
+fn the_transform_effect_of_the_fill_of_an_instance_in_perspective_runs_before_its_projection() {
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())]))]);
+    let mut instance = on_plane(instance_of(7, "s"));
+    let mut fill = FillLayer::new(Paint::None);
+    fill.effects = vec![effect("distort.transform", serde_json::json!({"moveH": 50, "strokes": true}))];
+    instance.appearance.items.push(AppearanceItem::Fill(fill));
+    let sides = [150.0, 250.0].map(|x| x / (1.0 + x / 1000.0) + 50.0);
+    for (around, n) in [("group", Node::group(NodeId(10), vec![Arc::new(instance.clone())])), ("repeat", one_cell(instance))] {
+        let boxes = leaf_boxes(&doc, &with_effect(n, effect("distort.transform", serde_json::json!({"moveH": 50}))));
+        let [b] = boxes[..] else { panic!("{around}: one shape, not {boxes:?}") };
+        assert!((b.x0 - sides[0]).abs() < 1e-3 && (b.x1 - sides[1]).abs() < 1e-3, "{around}: {b:?}, not {sides:?}");
+    }
 }
 
 /// An instance with an effect in the art of its own symbol adds nothing in a group with an effect and in

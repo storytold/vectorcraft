@@ -287,6 +287,12 @@ fn placed_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, node
     let mut art = instance_art(doc, n, hook, nodes)?;
     crate::reshape::add_instance_row_effects(doc, n, &mut art);
     crate::reshape::outline_nested_text(doc, &mut art, false);
+    let before = art.count_with_masks() as u64;
+    crate::reshape::transform_items_on_plane(&mut art, n, doc);
+    nodes.charge_count((art.count_with_masks() as u64).saturating_sub(before));
+    if nodes.spent() {
+        return None;
+    }
     crate::reshape::project_onto_plane(&mut art, n, doc);
     Some(art)
 }
@@ -505,6 +511,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
                 return None;
             }
             let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
+            crate::reshape::transform_items_on_plane(&mut art, n, doc);
             if let Some(copied) = copied {
                 nodes.charge_count((art.count_with_masks() as u64).saturating_sub(copied));
             }

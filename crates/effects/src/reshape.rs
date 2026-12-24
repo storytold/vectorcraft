@@ -3239,6 +3239,15 @@ fn as_art_opts(
     Some(with_attributes(dressed(art, n), n))
 }
 
+/// Make what the Transform effects of fills and strokes reach in `art`, the flat art of symbol instance
+/// `n`, into objects of its own ([`transform_items`]) when `n` is in perspective, so those effects run
+/// before [`project_onto_plane`].
+pub(crate) fn transform_items_on_plane(art: &mut Node, n: &Node, doc: Option<&Document>) {
+    if n.projection().is_some() {
+        transform_items(art, doc);
+    }
+}
+
 /// Project `art`, the flat art made of type or symbol instance `n`, onto the plane `n` is on in
 /// perspective, the symbol instances in it included. The raster effects in the art keep their
 /// distances, as those of `n` do. Does nothing for an object that is not in perspective.
@@ -7404,8 +7413,9 @@ fn is_placed(n: &Node) -> bool {
 }
 
 /// The walk of [`transform_placed`]: the map and its copies go to each image and symbol instance in
-/// document order, each copy taking its nodes, the art of its masks counted, from `room` (what the
-/// art can still grow by), and the group that holds them one more, until one does not fit. As with a
+/// document order, an instance in perspective with its plane ([`Node::transform_projection`]). Each
+/// copy takes its nodes, the art of its masks counted, from `room` (what the art can still grow by),
+/// and the group that holds them one more, until one does not fit. As with a
 /// path, the copies stop before one reaches past [`crate::distort::within_reach`], and the art of
 /// the masks of the object and its copies is without the subpaths that have no anchors
 /// ([`without_empty_subpaths`]). An object that `room` holds no copy of stays as it is.
@@ -7438,6 +7448,10 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
                 NodeKind::Image(im) => im.xf = xf * im.xf,
                 NodeKind::SymbolInstance { xf: at, .. } => *at = xf * *at,
                 _ => {}
+            }
+            // The plane of an instance in perspective moves with it, as under Object › Transform.
+            if xf != Affine::IDENTITY {
+                one.transform_projection(xf);
             }
             // A distorted image's corners move with it.
             if let Some(q) = one.extras_if_any().and_then(|e| e.image_quad.as_mut()) {
