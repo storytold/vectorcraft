@@ -3428,7 +3428,8 @@ mod tests {
         vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
         let mut d = Document::new(300.0, 300.0);
         let layer = d.layers[0].id;
-        // Drawn from 50 to 250, with a 40 pt stroke from 30 to 70 on the left under the fill.
+        // Drawn from 50 to 250, with a 40 pt stroke from 30 to 70 on the left under the fill. A 20 pt
+        // stroke would start at 40.
         let mut square = (*filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None)).clone();
         square.id = d.alloc_id();
         square.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(red), Paint::solid(green), 20.0).into();
@@ -3442,7 +3443,7 @@ mod tests {
         d.insert(Some(layer), usize::MAX, square).unwrap();
         let (selection, paint) = (Selection::default(), paint());
         let sample = |x| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 150.0)).unwrap().to_rgb();
-        for (x, want) in [(60.0, [1.0, 0.5, 0.5]), (40.0, [0.5, 1.0, 0.5])] {
+        for (x, want) in [(60.0, [1.0, 0.5, 0.5]), (35.0, [0.5, 1.0, 0.5])] {
             let got = sample(x);
             assert!(got.iter().zip(want).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "at {x} over paper: {got:?}");
         }
@@ -3484,11 +3485,11 @@ mod tests {
         let mut d = Document::new(300.0, 300.0);
         let layer = d.layers[0].id;
         // Drawn from 50 to 250: the green stroke from 30 to 70 on the left, and the red one, 4 pt
-        // wide, 8 pt outside the edge.
+        // wide, 8 pt inside the edge. The clip region starts at the edge.
         let square = filled_rect(Rect::new(100.0, 100.0, 200.0, 200.0), Paint::None);
         let mut clipping = Node::new(NodeId(0), NodeKind::Compound { children: vec![square], rule: Default::default() });
         let mut upper = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red), 2.0));
-        upper.effects_mut().push(effect("path.offsetPath", json!({"offset": 4})));
+        upper.effects_mut().push(effect("path.offsetPath", json!({"offset": -4})));
         clipping.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(green), 20.0)), upper];
         clipping.appearance.effects.push(effect("distort.transform", json!({"scaleH": 200, "scaleV": 200, "strokes": true})));
         clipping.set_clipping_path(true);
@@ -3499,7 +3500,7 @@ mod tests {
         d.insert(Some(layer), usize::MAX, group).unwrap();
         let (selection, paint) = (Selection::default(), paint());
         let sample = |x| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 150.0)).unwrap().to_rgb();
-        assert_eq!((sample(42.0), sample(60.0)), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert_eq!((sample(58.0), sample(64.0)), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
     }
 
     #[test]
