@@ -496,12 +496,6 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// The bytes counted so far against [`MAX_MEMORY`].
-    #[cfg(test)]
-    pub(crate) fn allocated(&self) -> usize {
-        self.allocated
-    }
-
     /// Stop counting `bytes` the program no longer holds: buffers an operator made for itself and
     /// freed before it returned. Never for what the program's own procedures allocated.
     pub(crate) fn unalloc(&mut self, bytes: usize) {
