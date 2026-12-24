@@ -802,6 +802,22 @@ fn transparency_winding_and_flags_open_on_the_art() {
     assert!(n.locked && n.visible);
 }
 
+/// A uniform transparency of a drawing of versions 7 to 12, whose record has a layout of its own,
+/// opens as the object's opacity and blend mode, without a warning.
+#[test]
+fn transparency_of_drawings_before_version_13_opens_on_the_art() {
+    for version in [700, 1200] {
+        let v = V(version);
+        let args = vec![(30, v.rect(10.0, 10.0, 0.0)), synth::transparency_of(v, 40.0, 29, 0)];
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![synth::object(v, 1, &args, None)])]);
+        let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![page])).unwrap();
+        assert!(warnings.is_empty(), "{version}: {warnings:?}");
+        let art = doc.layers[0].children().unwrap();
+        let [n] = art.as_slice() else { panic!("{version}: {art:?}") };
+        assert!((n.opacity - 0.6).abs() < 1e-6 && n.blend == vectorcraft_color::BlendMode::Overlay, "{version}: {} {:?}", n.opacity, n.blend);
+    }
+}
+
 /// A drawing whose open left things out is not written over unasked: the file stays as it was
 /// until the write says `acknowledgeLoss`.
 #[test]
