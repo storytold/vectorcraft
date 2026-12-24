@@ -5234,9 +5234,14 @@ impl Lerp {
             && profile_weight(&self.a.appearance, &self.b.appearance, self.closure, false, &self.profiles) == 0;
     }
 
-    /// Draw the strokes of a step's `appearance` at color position `t`, whose shape has the
-    /// geometric box `step`, with their edges between the keys' ([`Self::with_stroke_edges`]).
-    fn place_stroke_edges(&self, appearance: &mut Appearance, t: f64, step: Rect) {
+    /// Draw the strokes of the `appearance` that `step` gets at color position `t` with their edges
+    /// between the keys', when the pair takes that option ([`Self::with_stroke_edges`]) and `step`
+    /// has a geometric box.
+    fn place_stroke_edges(&self, appearance: &mut Appearance, t: f64, step: &Node) {
+        if !self.stroke_edges || self.rings.is_some() {
+            return;
+        }
+        let Some(step) = step.flat_geometric_bounds() else { return };
         let (a, b) = (&self.a.appearance, &self.b.appearance);
         let reaches = |x: &StrokeLayer, y: &StrokeLayer| {
             let (p, q) = (stroke_reaches(x), stroke_reaches(y));
@@ -5516,12 +5521,7 @@ impl Lerp {
         if n.contents_label().is_some() {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
         }
-        if self.stroke_edges
-            && self.rings.is_none()
-            && let Some(step) = n.flat_geometric_bounds()
-        {
-            self.place_stroke_edges(&mut appearance, tc, step);
-        }
+        self.place_stroke_edges(&mut appearance, tc, &n);
         n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
