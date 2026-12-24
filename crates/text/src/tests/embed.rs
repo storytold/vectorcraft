@@ -127,3 +127,20 @@ impl skrifa::outline::OutlinePen for Commands {
     }
     fn close(&mut self) {}
 }
+
+/// Thai marks are placed by the face's GSUB and GPOS features, which subsets leave out: a face
+/// asked for Thai characters goes whole. The bundled Source Sans 3 stands in as a subsettable face
+/// with GPOS (the choice depends on the characters asked for, not on the face covering them), so
+/// the test needs no Thai font and runs everywhere.
+#[test]
+fn a_face_embedded_for_thai_goes_whole_with_its_layout_features() {
+    let face = FontDb::global().face("Source Sans 3", "Regular").unwrap();
+    assert_eq!(face.embedding(), Embedding::Subset);
+    let has_gpos = |data: &[u8]| skrifa::FontRef::new(data).unwrap().table_data(Tag::new(b"GPOS")).is_some();
+    assert!(has_gpos(face.data()), "the fixture has mark positioning");
+    let e = face.embed(&['ก', '\u{0e49}']).unwrap();
+    assert!(!e.subset, "Thai is embedded whole");
+    assert!(has_gpos(&e.data), "mark positioning kept");
+    let latin = face.embed(&['H']).unwrap();
+    assert!(latin.subset && !has_gpos(&latin.data), "without Thai it is still a subset");
+}
