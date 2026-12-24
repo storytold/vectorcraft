@@ -41,7 +41,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLa
 
 use super::{MAX_NEST, Writer, Xy, clip_path, hide, texts};
 use crate::import::{
-    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, holds_blend, holds_type, laid_cost, nested_steps,
+    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, holds_blend, holds_type, laid_cost, nested_cost,
     texts_in, type_as_read, wrapped_around,
 };
 
@@ -196,12 +196,14 @@ impl Writer<'_> {
             return None;
         }
         // Each step holds a copy of the blends in the key it is nearer to, moved and scaled. The
-        // copies are counted against the budget before they are made, and their steps, once per
-        // orientation, before any is laid out. Every copy is to come back with as many steps.
+        // copies are counted against the budget before they are made, and their steps, by what is in
+        // them as the reader counts them, once per orientation, before any is laid out. Every copy is
+        // to come back with as many steps.
         if nested {
             let cost = laid_cost(keys, objects, 0, self.blend_budget)?;
             let laid = blend_expand(given, spec);
-            if cost.saturating_add(nested_steps(&laid).saturating_mul(2)) > self.blend_budget {
+            let inner = nested_cost(&laid, self.blend_budget.saturating_sub(cost))?;
+            if cost.saturating_add(inner.saturating_mul(2)) > self.blend_budget {
                 return None;
             }
             let by = growth(given);
@@ -617,4 +619,39 @@ fn plain_key(k: &Node) -> bool {
         plain &= kind && fills <= 1 && strokes <= 1 && order && quiet && n.appearance.effects.is_empty() && n.extras().mask.is_none();
     });
     plain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::blend_work;
+
+    /// The steps of the blends in each step count by what is in them, as the reader counts them, before
+    /// any is laid out: a blend with three steps between two blends, each with four steps between two
+    /// groups of 40 squares, takes 319 objects, 12 for each inner blend by itself, 99 for the two
+    /// layouts of the outer one's five objects and 98 for the inner steps in each layout. With room for
+    /// one fewer it isn't written live, takes nothing, and only the inner blends by themselves have
+    /// been laid out, six objects twice each.
+    #[test]
+    fn heavy_steps_of_nested_blends_count_before_they_are_laid_out() {
+        let mut doc = Document::new(400.0, 200.0);
+        let steps = |n: u32| Box::new(BlendSpec { spacing: BlendSpacing::Steps(n), ..BlendSpec::default() });
+        let keys = [0.0, 200.0].map(|left| {
+            let groups = [left, left + 60.0].map(|x| {
+                let path = craft_geom::shapes::rectangle(kurbo::Rect::new(x, 40.0, x + 20.0, 60.0));
+                let squares = (0..40).map(|_| Arc::new(Node::path(doc.alloc_id(), path.clone(), Default::default()))).collect();
+                Arc::new(Node::group(doc.alloc_id(), squares))
+            });
+            Arc::new(Node::new(doc.alloc_id(), NodeKind::Blend { children: groups.to_vec(), spec: steps(4) }))
+        });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: steps(3) });
+        for (room, live, left, laid) in [(319, true, 0, 2 * 2 * 6 + 2 * (5 + 5 * 4)), (318, false, 318, 2 * 2 * 6)] {
+            let mut w = Writer::new(&doc, kurbo::Affine::FLIP_Y, (0.0, 0.0));
+            w.unbaked_blends.insert(blend.id);
+            w.blend_budget = room;
+            let before = blend_work().0;
+            assert_eq!(w.live_blend(&blend).is_some(), live, "room for {room}");
+            assert_eq!((w.blend_budget, blend_work().0 - before), (left, laid), "room for {room}");
+        }
+    }
 }

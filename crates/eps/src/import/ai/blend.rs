@@ -166,8 +166,8 @@ fn record_ids(words: &[u32]) -> Option<Vec<String>> {
 /// more isn't made live (each blend is laid out twice, once per orientation, and checked against
 /// its drawn steps, so a file of huge blends mustn't stall the import). In a blend of type, or one
 /// whose key objects hold blends, an object counts as more than one by the type, members and anchors
-/// in it ([`blend_cost`]), and the steps of the blends in each of its steps count too
-/// ([`nested_steps`]) before any of them is laid out. What it lays out is taken from it.
+/// in it ([`blend_cost`]), and the steps of the blends in each of its steps count the same way
+/// ([`nested_cost`]) before any of them is laid out. What it lays out is taken from it.
 ///
 /// The text objects hold their type: a blend read before its type is waits for it ([`TypedBlend`]).
 pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Roles, budget: &mut usize) -> Option<NodeKind> {
@@ -248,17 +248,20 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     let typed = drawn.iter().any(|d| !d.texts.is_empty());
     let nested = keys.iter().any(|k| holds_blend(k));
     let mut fits: Vec<(f64, BlendSpec, Vec<Node>)> = Vec::with_capacity(2);
-    for orientation in [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath] {
+    for (orientation, layouts) in [(BlendOrientation::AlignToPage, 2), (BlendOrientation::AlignToPath, 1)] {
         let spec = BlendSpec { orientation, ..spec.clone() };
         let mut laid = blend_expand(&keys, &spec);
         laid.iter_mut().for_each(measure_type_in);
         count_laid(laid.len());
-        // Every step holds the blends of the key it copies: their steps are counted before any of
-        // them is laid out, and compared with the drawn ones.
+        // Every step holds the blends of the key it copies: their steps are counted, by what is in
+        // them, before any of them is laid out, and compared with the drawn ones. A blend with room
+        // for those of one layout alone takes nothing for them.
         if nested {
-            let inner = nested_steps(&laid);
-            *budget = budget.checked_sub(inner)?;
-            count_laid(inner);
+            let inner = nested_cost(&laid, *budget)?;
+            if inner.saturating_mul(layouts) > *budget {
+                return None;
+            }
+            *budget -= inner;
             laid.iter_mut().for_each(draw_blends);
         }
         if let Some(off) = how_far(&laid, &drawn, false) {
@@ -564,18 +567,69 @@ pub(crate) fn holds_blend(n: &Node) -> bool {
     any_node(n, &|n| matches!(n.kind, NodeKind::Blend { .. }))
 }
 
-/// How many steps the blends in the steps `laid` of a blend lay out in all, counted without laying
-/// one out. A blend in a step of one of them counts as the most it makes at any size
-/// ([`blend_steps_made`]).
-pub(crate) fn nested_steps(laid: &[Node]) -> usize {
-    laid.iter().map(blend_steps_made).fold(0, usize::saturating_add)
+/// How many objects the steps of the blends in the steps `laid` of a blend count as, once, by what is
+/// in them ([`InnerSteps`], in units of [`OBJECT_WORK`]), without laying one out. `None` when it is
+/// more than `budget`. The objects of `laid` are counted already, but a blend that holds others goes
+/// through theirs too, so its objects count again for each level of blends in it. That is counted
+/// first: past the budget, no step is.
+pub(crate) fn nested_cost(laid: &[Node], budget: usize) -> Option<usize> {
+    let within = |work: usize| Some(work.div_ceil(OBJECT_WORK)).filter(|cost| *cost <= budget);
+    let again = laid.iter().map(|n| object_work(n).saturating_mul(blend_levels(n).saturating_sub(1))).fold(0, usize::saturating_add);
+    within(again)?;
+    within(laid.iter().map(|n| InnerSteps::of(n).work).fold(again, usize::saturating_add))
+}
+
+/// How many blends deep `n` is: 0 without one.
+fn blend_levels(n: &Node) -> usize {
+    let inside = n.children().into_iter().flatten().map(|c| blend_levels(c)).max().unwrap_or(0);
+    inside.saturating_add(usize::from(matches!(n.kind, NodeKind::Blend { .. })))
+}
+
+/// The steps that the blends in an object lay out, at any depth.
+struct InnerSteps {
+    /// How many blends deep the object is ([`blend_levels`]).
+    levels: usize,
+    /// How many steps they are. A blend in a step makes the most it can at any size
+    /// ([`blend_steps_made`]).
+    made: usize,
+    /// The work of the heaviest one, at least [`OBJECT_WORK`]: what it draws ([`step_work`]), once
+    /// more for each level of blends in the key objects it is made of.
+    step: usize,
+    /// The work of all of them: each step between two key objects as the heaviest there, and each
+    /// step of a blend in a step as the heaviest of the blends in the key objects.
+    work: usize,
+}
+
+impl InnerSteps {
+    fn of(n: &Node) -> Self {
+        let none = Self { levels: 0, made: 0, step: OBJECT_WORK, work: 0 };
+        let inside = n.children().into_iter().flatten().map(|c| Self::of(c)).fold(none, |a, b| Self {
+            levels: a.levels.max(b.levels),
+            made: a.made.saturating_add(b.made),
+            step: a.step.max(b.step),
+            work: a.work.saturating_add(b.work),
+        });
+        let NodeKind::Blend { children: keys, spec } = &n.kind else { return inside };
+        let levels = inside.levels.saturating_add(1);
+        let made = blend_steps_made(n);
+        let (mut step, mut work, mut copied) = (inside.step, inside.work, made.saturating_sub(inside.made));
+        for ((a, b), steps) in keys.iter().zip(keys.iter().skip(1)).zip(blend_steps(keys, spec)) {
+            let each = step_work(a, b).saturating_mul(levels).max(OBJECT_WORK);
+            step = step.max(each);
+            work = work.saturating_add(each.saturating_mul(steps));
+            copied = copied.saturating_sub(steps);
+        }
+        Self { levels, made, step, work: work.saturating_add(copied.saturating_mul(inside.step)) }
+    }
 }
 
 /// Make each blend in `n`, at any depth, the group of its steps, as a file draws it: without fills or
 /// strokes of its own, which a step between a blend and a painted object can have.
 fn draw_blends(n: &mut Node) {
     if let NodeKind::Blend { children, spec } = &n.kind {
-        *n = expanded_group_with_children(n, blend_expand(children, spec));
+        let laid = blend_expand(children, spec);
+        count_laid(laid.len().saturating_sub(children.len()));
+        *n = expanded_group_with_children(n, laid);
     }
     for c in n.children_mut().into_iter().flatten().filter(|c| holds_blend(c)) {
         draw_blends(Arc::make_mut(c));
@@ -1419,14 +1473,19 @@ mod tests {
         assert_eq!(budget, 10, "a spacing that lays out nine steps where three are drawn takes nothing");
     }
 
-    /// [`two_keys`] with a blend in place of each key, of two 20 pt squares 60 pt apart with four
-    /// steps, no spine, and the steps between them drawn as groups of the inner blends' steps.
-    fn two_blend_keys() -> (Node, Node, Roles) {
+    /// A 20 pt square at `x`, or a group of as many as `members` there.
+    fn square_or_group(id: u64, x: f64, members: Option<u64>) -> Arc<Node> {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
+        let square = |id: u64| Arc::new(Node::path(NodeId(id), path.clone(), Default::default()));
+        members.map_or_else(|| square(id), |n| Arc::new(Node::group(NodeId(id), (1..=n).map(|i| square(id * 1_000 + i)).collect())))
+    }
+
+    /// [`two_keys`] with a blend in place of each key, of two squares or groups of squares
+    /// ([`square_or_group`]) 60 pt apart with four steps, no spine, and the steps between them drawn
+    /// as groups of the inner blends' steps.
+    fn two_blend_keys(members: Option<u64>) -> (Node, Node, Roles) {
         let inner = |id: u64, x: f64| {
-            let keys = [(0, x), (1, x + 60.0)].map(|(i, x)| {
-                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 20.0, 60.0));
-                Arc::new(Node::path(NodeId(id * 100 + i), path, Default::default()))
-            });
+            let keys = [(0, x), (1, x + 60.0)].map(|(i, x)| square_or_group(id * 100 + i, x, members));
             let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..BlendSpec::default() };
             Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }))
         };
@@ -1442,15 +1501,15 @@ mod tests {
 
     /// The steps of the blends in each step of a blend count against the budget before any is laid
     /// out: five objects with four steps in each, in two layouts, take 50. With less, the blend isn't
-    /// made live, and only what was counted has been laid out: nothing with room for fewer than the
-    /// ten objects, the five of one layout with room for fewer than 20 more, and both layouts of five
-    /// and one of the inner steps with room for one step too few.
+    /// made live: with room for fewer than the ten objects nothing is laid out, and with room for fewer
+    /// than the 40 inner steps of both layouts only the five objects of the first are, and no inner
+    /// step is taken from the budget.
     #[test]
     fn the_steps_of_nested_blends_count_before_they_are_laid_out() {
-        let (edit, drawn, roles) = two_blend_keys();
+        let (edit, drawn, roles) = two_blend_keys(None);
         assert_eq!(drawn.children().unwrap().iter().map(|c| c.children().map(Vec::len)).collect::<Vec<_>>(), [Some(6); 5]);
         let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
-        for (room, live, left, laid) in [(50, true, 0, 50), (49, false, 19, 30), (29, false, 19, 5), (9, false, 9, 0)] {
+        for (room, live, left, laid) in [(50, true, 0, 50), (49, false, 39, 5), (29, false, 19, 5), (9, false, 9, 0)] {
             let (mut budget, before) = (room, blend_work().0);
             let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
             assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
@@ -1458,12 +1517,95 @@ mod tests {
         }
     }
 
+    /// A step of a blend in a step counts by what is in it, before it is laid out: between two groups
+    /// of 40 squares it takes 4,900 (100 for the group and 120 for each square, in thousandths of an
+    /// object). The five objects of two layouts, each a blend of two such groups, take 99, and the 20
+    /// inner steps of each layout 98. With room for one object too few for both layouts, or for one, no
+    /// inner step is laid out or taken from the budget.
+    #[test]
+    fn the_steps_of_nested_blends_count_by_what_is_in_them() {
+        let (edit, drawn, roles) = two_blend_keys(Some(40));
+        let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        for (room, live, left, laid) in [(295, true, 0, 50), (294, false, 195, 5), (196, false, 97, 5), (98, false, 98, 0)] {
+            let (mut budget, before) = (room, blend_work().0);
+            let made = live_blend(&edit, &drawn, &record, &roles, &mut budget);
+            assert_eq!(matches!(made, Some(NodeKind::Blend { .. })), live, "room for {room}");
+            assert_eq!((budget, blend_work().0 - before), (left, laid), "room for {room}");
+        }
+    }
+
+    /// The steps of the blends in an object count as at least as much as they hold when they are
+    /// drawn: of squares and of groups, heavy ones beside light ones, blends in groups, and blends of
+    /// blends, whose steps are blends themselves. Light steps in the steps of a heavy blend count as
+    /// light: of a blend with five steps between two groups of 40 squares and a blend with 100 steps
+    /// between two squares, the 700 inner steps count as one object each, the five as 5.24 (100 for the
+    /// group, 4,800 for its squares and 340 for its blend, in thousandths) for each of the two levels,
+    /// and the 10.58 objects of the blend once more.
+    #[test]
+    fn nested_steps_count_as_all_that_is_drawn() {
+        let blend = |id: u64, keys: Vec<Arc<Node>>, steps: u32| {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(spec) }))
+        };
+        let pair = |id: u64, x: f64, members: Option<u64>, steps: u32| {
+            blend(id, vec![square_or_group(id * 10 + 1, x, members), square_or_group(id * 10 + 2, x + 60.0, members)], steps)
+        };
+        let cases = [
+            ("squares", pair(1, 0.0, None, 4)),
+            ("groups", pair(1, 0.0, Some(40), 4)),
+            ("a group beside a square", blend(1, vec![square_or_group(11, 0.0, Some(40)), square_or_group(12, 60.0, None)], 4)),
+            ("blends in a group", Arc::new(Node::group(NodeId(1), vec![pair(2, 0.0, Some(40), 3), pair(3, 200.0, None, 5)]))),
+            ("a blend of blends", blend(1, vec![pair(2, 0.0, Some(40), 3), pair(3, 200.0, Some(40), 3)], 2)),
+        ];
+        for (what, n) in cases {
+            let counted = nested_cost(std::slice::from_ref(&*n), usize::MAX).unwrap();
+            let mut drawn = (*n).clone();
+            draw_blends(&mut drawn);
+            let work = object_work(&drawn).saturating_sub(object_work(&n));
+            assert!(work > 0 && work <= counted * OBJECT_WORK, "{what}: {work} of {counted} objects");
+        }
+        let mixed = [(1, 0.0), (2, 200.0)].map(|(id, x)| {
+            let mut group = square_or_group(id, x, Some(40));
+            Arc::make_mut(&mut group).children_mut().unwrap().push(pair(id * 10, x, None, 100));
+            group
+        });
+        let n = blend(3, mixed.to_vec(), 5);
+        assert_eq!(blend_steps_made(&n), 2 * 100 + 5 * (1 + 100));
+        let work = 700 * OBJECT_WORK + 5 * 2 * 5_240 + 10_580;
+        let count = |budget: usize| nested_cost(std::slice::from_ref(&*n), budget);
+        assert_eq!(count(763), Some(work.div_ceil(OBJECT_WORK)));
+        assert_eq!(count(762), None);
+    }
+
+    /// The objects of blends inside one another count again for each blend around them, also where
+    /// no blend lays out a step: ten levels of a blend and a square at a distance past them.
+    #[test]
+    fn blends_deep_in_others_count_for_each_level() {
+        let around = |inner: Arc<Node>, level: u64| {
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(1e6), ..BlendSpec::default() };
+            let keys = vec![inner, square_or_group(level * 10, 60.0, None)];
+            Arc::new(Node::new(NodeId(level), NodeKind::Blend { children: keys, spec: Box::new(spec) }))
+        };
+        let deep = |levels: u64| (1..=levels).fold(square_or_group(1_000, 0.0, None), around);
+        let square = MEMBER_WORK + 4 * ANCHOR_WORK;
+        for levels in [1, 2, 10] {
+            let n = deep(levels as u64);
+            assert_eq!(blend_steps_made(&n), 0, "{levels} levels");
+            let objects = levels * (MEMBER_WORK + square) + square;
+            assert_eq!(object_work(&n), objects, "{levels} levels");
+            let again = (objects * (levels - 1)).div_ceil(OBJECT_WORK);
+            assert_eq!(nested_cost(std::slice::from_ref(&*n), again), Some(again), "{levels} levels");
+        }
+        // Ten levels hold 2,320 thousandths of an object, counted nine times more.
+        assert_eq!(nested_cost(std::slice::from_ref(&*deep(10)), 20), None);
+    }
+
     /// The key objects of a blend that each step copies count too, before a copy is made: a blend of
     /// 50 squares counts as 6.1 objects (100 for itself and 120 for each square, in thousandths), in
     /// each of the five objects of two layouts.
     #[test]
     fn the_keys_of_nested_blends_count_before_they_are_copied() {
-        let (mut edit, drawn, roles) = two_blend_keys();
+        let (mut edit, drawn, roles) = two_blend_keys(None);
         for key in edit.children_mut().unwrap() {
             let NodeKind::Blend { children, .. } = &mut Arc::make_mut(key).kind else { panic!("a blend") };
             let square = children[0].clone();
