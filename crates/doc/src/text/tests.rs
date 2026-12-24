@@ -943,7 +943,13 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
     // A member over the whole ring leaves the hole in the overlap.
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::EvenOdd), clip_member(104, Rect::new(-5.0, -5.0, 45.0, 45.0))]);
     assert_wraps_by_part(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), 1200.0, "a hole inside");
-    assert_eq!(wrap_outline(&clip).subpaths.len(), 2);
+    let outline = wrap_outline(&clip);
+    assert_eq!(outline.subpaths.len(), 2);
+    // The hole of the ring fills up the overlap, so the overlap's own hole is in the same place.
+    let hole = craft_geom::shapes::rectangle(ring[1]);
+    let (even_odd, union) = (craft_geom::FillRule::EvenOdd, craft_pathops::BoolOp::Union);
+    let filled = craft_pathops::area(&craft_pathops::boolean(&outline, even_odd, &hole, even_odd, union), even_odd);
+    assert!((filled - 1600.0).abs() < 1e-2, "a hole inside: {filled} filled with the hole of the ring");
     // Contours that run the same way leave no hole under the non-zero rule, in a single member too.
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
     assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
