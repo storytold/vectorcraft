@@ -262,8 +262,9 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
 }
 
 /// The most geometry effects listed after a container's copies that [`copied_container_art`] tries
-/// one after another when they pass the effect budget together; it leaves out those after them.
-const MAX_LATER_TRIALS: usize = 64;
+/// one after another when they pass the effect budget together; it leaves out those after them. Each
+/// trial runs all those kept so far on every copy.
+const MAX_LATER_TRIALS: usize = 8;
 
 /// `piece`, the art that the effects of `n` (a group or layer whose own effects split at `t`,
 /// [`copied_container_raster_at`]) before the Transform effect at `t` make of it, with the raster
