@@ -826,12 +826,22 @@ fn clip_member(id: u64, r: Rect) -> crate::Node {
     crate::Node::path(crate::NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default())
 }
 
-/// The outline text wraps around for `n` has the box `r`, within the tolerance of a boolean.
+/// The outline text wraps around for `n` is the rectangle `r`, within the tolerance of a boolean.
 #[track_caller]
 fn assert_wraps_by(n: &crate::Node, r: Rect, case: &str) {
-    let b = wrap_outline(n).bounds().unwrap_or_else(|| panic!("{case}: no outline"));
+    assert_wraps_by_part(n, r, r.area(), case);
+}
+
+/// The outline text wraps around for `n` has the box `r` and fills `area` of it, within the
+/// tolerance of a boolean.
+#[track_caller]
+fn assert_wraps_by_part(n: &crate::Node, r: Rect, area: f64, case: &str) {
+    let outline = wrap_outline(n);
+    let b = outline.bounds().unwrap_or_else(|| panic!("{case}: no outline"));
     let off = (b.x0 - r.x0).abs().max((b.y0 - r.y0).abs()).max((b.x1 - r.x1).abs()).max((b.y1 - r.y1).abs());
     assert!(off < 1e-3, "{case}: {b:?}, not {r:?}");
+    let filled = craft_pathops::area(&outline, craft_geom::FillRule::EvenOdd);
+    assert!((filled - area).abs() < 1e-2, "{case}: {filled} of {r:?} filled, not {area}");
 }
 
 /// Text wraps around a clip group whose clipping path clips to where its members overlap by that
@@ -921,7 +931,7 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
         vec![Arc::new(clip_member(102, Rect::new(0.0, 0.0, 10.0, 10.0))), Arc::new(clip_member(103, Rect::new(30.0, 0.0, 40.0, 10.0)))],
     );
     let clip = clipped_by_overlap(110, vec![pair, clip_member(104, Rect::new(5.0, 0.0, 35.0, 10.0))]);
-    assert_wraps_by(&clip, Rect::new(5.0, 0.0, 35.0, 10.0), "a group");
+    assert_wraps_by_part(&clip, Rect::new(5.0, 0.0, 35.0, 10.0), 100.0, "a group");
     assert_eq!(wrap_outline(&clip).subpaths.len(), 2);
 
     let ring = [Rect::new(0.0, 0.0, 40.0, 40.0), Rect::new(10.0, 10.0, 30.0, 30.0)];
@@ -930,6 +940,10 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
     // The band of the ring at the left of the hole.
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::EvenOdd), clip_member(104, Rect::new(5.0, 12.0, 28.0, 28.0))]);
     assert_wraps_by(&clip, Rect::new(5.0, 12.0, 10.0, 28.0), "a hole");
+    // A member over the whole ring leaves the hole in the overlap.
+    let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::EvenOdd), clip_member(104, Rect::new(-5.0, -5.0, 45.0, 45.0))]);
+    assert_wraps_by_part(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), 1200.0, "a hole inside");
+    assert_eq!(wrap_outline(&clip).subpaths.len(), 2);
     // Contours that run the same way leave no hole under the non-zero rule, in a single member too.
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
     assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
