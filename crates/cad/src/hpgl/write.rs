@@ -833,7 +833,7 @@ impl<'a> Walk<'a> {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => n.visual_bounds()?,
             NodeKind::Text(_) if plots_nothing(self.doc, &self.brushes, n) => return None,
             NodeKind::Text(t) if n.projection().is_none() => {
-                let characters = vectorcraft_effects::glyphs_box(t, n.appearance.outset());
+                let characters = vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset());
                 let frame = n.type_path_shape().and_then(|frame| self.painted_box(&frame, true));
                 characters.into_iter().chain(frame).reduce(|a, b| a.union(b))?
             }
