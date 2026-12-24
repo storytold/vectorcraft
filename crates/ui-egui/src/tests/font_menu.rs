@@ -7,7 +7,9 @@ use vectorcraft_engine::Session;
 use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
-use crate::font_menu::{PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text};
+use crate::font_menu::{
+    PickerHold, apply_family, apply_preview, end_previews, family_picker, family_sets, hold, picker_settings, sample_text, selected_text,
+};
 
 /// The owner every test preview is made by.
 fn owner() -> egui::Id {
@@ -267,6 +269,25 @@ fn a_face_without_hinting_instructions_draws_its_sample() {
     assert!(dark_hinting, "the dark theme hints text");
     assert!(fixture_has_glyph, "the sample's face maps U+05D1");
     assert!(nonempty_glyph, "the sample is one rasterized glyph for U+05D1");
+}
+
+/// The text samples are drawn from is the selected type's, in a group too, and never a whole long story.
+#[test]
+fn the_selected_text_reads_into_a_group_and_stops_after_a_sample() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Grouped"})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "tracking": 40})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert_eq!(selected_text(&app).as_deref(), Some("Grouped"));
+
+    let long = "é".repeat(10_000);
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": long})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let sample = selected_text(&app).unwrap();
+    assert!(!sample.is_empty() && sample.len() < long.len() && long.starts_with(&sample));
 }
 
 #[test]

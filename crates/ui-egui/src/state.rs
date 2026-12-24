@@ -376,6 +376,8 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("character", "Character", "type"),
     ("paragraph", "Paragraph", "pilcrow"),
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
+    #[cfg(not(target_arch = "wasm32"))]
+    (crate::panels::FONTS_ID, "Fonts", "type"),
     ("charStyles", "Character Styles", "type"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
@@ -1295,6 +1297,9 @@ pub struct UiState {
     /// The Glyphs panel's category, zoom and recent glyphs.
     #[serde(default)]
     pub glyphs_panel: craft::font_manager::glyphs::GlyphsPanelSettings,
+    /// The Fonts panel's sample text, preset and size, and whether its note about downloads was closed.
+    #[serde(default)]
+    pub fonts_panel: craft::font_manager::FontsPanelSettings,
     /// The family and style the Glyphs panel shows when it does not follow the selection. Not saved.
     #[serde(skip)]
     pub glyphs_font: Option<(String, String)>,
@@ -1963,6 +1968,7 @@ impl Default for UiState {
             image_trace_advanced: true,
             image_trace_preview: true,
             glyphs_panel: Default::default(),
+            fonts_panel: Default::default(),
             glyphs_font: None,
             glyphs_marked: None,
             font_filters: Default::default(),

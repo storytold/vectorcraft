@@ -298,6 +298,8 @@ impl VectorcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            fonts_panel: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             similar_fonts: Default::default(),
             autosave: Default::default(),
             recovery: Default::default(),
@@ -844,6 +846,8 @@ impl VectorcraftApp {
         // same way. One that installs below is followed in the frame it asks for.
         self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::fonts::tick(self);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
