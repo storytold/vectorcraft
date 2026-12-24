@@ -17389,10 +17389,12 @@ are separated by tabs and each row is a paragraph. A paragraph in a list, or in 
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
 where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
-otherwise; every other marker, such as `1)` or `2.1`, and one followed by a space or by nothing, places as text at the
-start of the paragraph, without `list`, and so do all markers inside a table, where a list doesn't indent its row. A
-marker placed as text keeps the formatting its list level gives the number; a list draws its marker in the formatting of
-the paragraph's first character. A tab after a marker placed as text is a space in a table and in a right-aligned or right-to-left paragraph.
+otherwise, and when the number is from 1 to 999,999,999; every other marker, such as `1)`, `2.1` or `0.`, and one
+followed by a space or by nothing, places as text at the start of the paragraph, without `list`, and so do all markers
+inside a table, where a list doesn't indent its row. An empty paragraph outside a table shows no marker, but its number
+is counted, so the next marker is one further on. A marker placed as text keeps the formatting its list level gives the
+number; a list draws its marker in the formatting of the paragraph's first character. A tab after a marker placed as
+text is a space in a table and in a right-aligned or right-to-left paragraph.
 The marker of a paragraph that starts with a line break is on the first line with text. A right-aligned marker followed
 by a tab, as a third level's often is, ends where the document starts the first line. With a hanging indent it starts at
 least 18 pt before the text, which is at the start indent; without one the text is at the next tab stop. A marker too
