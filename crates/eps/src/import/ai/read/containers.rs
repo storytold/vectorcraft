@@ -1246,6 +1246,12 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                // Its key objects are its own now, not copies on `%_` lines that a look around it
+                // leaves out; the blend is such a copy where its drawn steps are.
+                forget_hidden(&blend, &mut self.hidden_ids);
+                if self.hidden_ids.contains(&steps.id) {
+                    self.hidden_ids.insert(blend.id);
+                }
                 self.drawn_steps.remember(&blend, steps.kind);
                 f.children.push(blend);
             }
@@ -1436,13 +1442,7 @@ impl<'a> Reader<'a> {
             return;
         }
         // The contents are the envelope's own now, not a copy on `%_` lines.
-        fn forget(n: &Node, hidden: &mut HashSet<NodeId>) {
-            hidden.remove(&n.id);
-            for c in n.children().into_iter().flatten() {
-                forget(c, hidden);
-            }
-        }
-        forget(&envelope, &mut self.hidden_ids);
+        forget_hidden(&envelope, &mut self.hidden_ids);
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)
         {
@@ -1512,6 +1512,14 @@ impl Reader<'_> {
         if differs {
             self.warn(FRAME_TRANSPARENCY);
         }
+    }
+}
+
+/// `n` and all it holds leave `hidden`, the nodes read from `%_` lines ([`Reader::hidden_ids`]).
+fn forget_hidden(n: &Node, hidden: &mut HashSet<NodeId>) {
+    hidden.remove(&n.id);
+    for c in n.children().into_iter().flatten() {
+        forget_hidden(c, hidden);
     }
 }
 
