@@ -4403,6 +4403,41 @@ fn an_instance_in_a_clipping_path_is_no_leaf() {
     }
 }
 
+/// A placed document in the clipping path of a clip group takes part in a compound shape or a
+/// Pathfinder operation as its frame, alone and in a blend, while one among the clipped art takes
+/// part as its art, which is smaller here.
+#[test]
+fn a_placed_document_in_a_clipping_path_is_a_leaf_of_its_frame() {
+    let placed = |id: u64, y: f64| {
+        let p = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/small.vectorcraft"),
+            key: "leaf-frame-small-art".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: craft_geom::Affine::translate((0.0, y)),
+            placement: Default::default(),
+        };
+        let art = Node::group(NodeId(0), vec![sq(1, 5.0, Color::BLACK)]);
+        vectorcraft_doc::placed_document::prime(&p, Default::default(), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p))))
+    };
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![placed(2, 0.0), placed(3, 100.0)], spec: Default::default() });
+    let doc = Document::new(100.0, 100.0);
+    let hook = |n: &Node| crate::outline_object(Some(&doc), n);
+    for (what, clip) in
+        [("alone", placed(2, 0.0)), ("in a group", Arc::new(Node::group(NodeId(4), vec![placed(2, 0.0)]))), ("in a blend", Arc::new(blend))]
+    {
+        let mut group = Node::group(NodeId(6), vec![clip, placed(7, 0.0)]);
+        group.set_clips(true);
+        let widths: Vec<f64> = member_leaves(Some(&doc), &group, Some(&hook)).iter().filter_map(|l| Some(l.geometric_bounds()?.width())).collect();
+        let (clipped, region) = widths.split_last().unwrap();
+        assert!((clipped - 10.0).abs() < 1e-6, "{what}: the clipped art {widths:?}");
+        assert!(!region.is_empty() && region.iter().all(|w| (w - 40.0).abs() < 1e-6), "{what}: the frames {widths:?}");
+    }
+}
+
 /// Art of a symbol in perspective that holds a graph takes the unlinked masks of the graph's copies
 /// of its designs through the projection.
 #[test]

@@ -59,6 +59,11 @@ pub(crate) fn clear_item_effects(item: &mut AppearanceItem, seed: u64) {
 
 /// Does anything in `n`'s subtree need baking?
 pub fn needs_bake(n: &Node) -> bool {
+    needs_own_bake(n) || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
+}
+
+/// Does `n` itself need baking, whatever its members need?
+fn needs_own_bake(n: &Node) -> bool {
     crate::has_revolve(n)
         || crate::has_solid(n)
         || has_adjustment(n)
@@ -72,7 +77,6 @@ pub fn needs_bake(n: &Node) -> bool {
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
         || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
 fn geometry(n: &Node) -> Option<(PathData, FillRule)> {
@@ -788,8 +792,20 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return None;
     }
     // A distorted Repeater is charged once, whichever of its effects is baked first below.
-    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
+    let unwritten_repeater = is_distorted_repeater(n) && UNWRITTEN.with(|c| c.get());
+    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !unwritten_repeater {
         return charged_to_repeaters(|| bake_object(d, n));
+    }
+    // A clipping path clips by the frames of its placed documents, not by their art. An object that
+    // only holds members to bake stays as it is, so that a live object is evaluated after them. A
+    // blend is evaluated first, since its steps lie between placed documents, not between a baked
+    // frame and a placed document. A distorted Repeater that the export leaves out stays live.
+    if baking_clipping_path()
+        && !unwritten_repeater
+        && (needs_own_bake(n) || matches!(n.kind, NodeKind::Blend { .. }))
+        && let Some(framed) = n.with_placed_frames(Some(&crate::clip::glyph_runs))
+    {
+        return Some(bake_object(d, &framed).unwrap_or(framed));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = n.separate_type_path()

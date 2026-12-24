@@ -1848,6 +1848,9 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
             }
             return;
         }
+        // In a clipping path a placed document clips by its frame and an instance adds nothing.
+        // Neither shows its art there.
+        NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } if clipping => return,
         NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } => {
             let sc = scratch.get_or_insert_with(|| Scratch::new(doc.clone(), FlattenOptions::default()));
             Some(sc.prepared_art(n, preserve_strokes))
@@ -4702,6 +4705,56 @@ mod tests {
             });
             let near = |r: &Rect| [r.x0 - want.x0, r.y0 - want.y0, r.x1 - want.x1, r.y1 - want.y1].iter().all(|d| d.abs() < 0.01);
             assert!(got.iter().all(near), "nested {nested}: coverage and plain art {got:?}, clipped to {want:?}");
+        }
+    }
+
+    /// Raster coverage and plain art keep the region of a clipping path that holds a placed document
+    /// and a symbol instance, both with see-through art: the placed document clips by its frame,
+    /// not by its smaller art, and the instance adds nothing. The clipped placed document becomes
+    /// its art.
+    #[test]
+    fn flatten_coverage_clips_by_the_frame_of_a_placed_document() {
+        use craft_geom::shapes::rectangle;
+        use vectorcraft_doc::{Appearance, PlacedDocument};
+
+        let square = |id: u64, r: Rect| Node { opacity: 0.5, ..Node::path(NodeId(id), rectangle(r), Appearance::default_art()) };
+        let placed = |id: u64| {
+            let p = PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new("/art/small.vectorcraft"),
+                key: "flatten-clip-frame-small-art".into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::translate((50.0, 0.0)),
+                placement: Default::default(),
+            };
+            let art = Node::group(NodeId(0), vec![Arc::new(square(1, Rect::new(5.0, 5.0, 15.0, 15.0)))]);
+            vectorcraft_doc::placed_document::prime(&p, Default::default(), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+            Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p))))
+        };
+        let mut doc = Document::new(300.0, 300.0);
+        doc.symbols.push(Symbol { name: "Far".into(), art: Arc::new(square(20, Rect::new(200.0, 200.0, 250.0, 250.0))), dynamic: false });
+        let instance = Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
+        let clip = Node::group(NodeId(901), vec![Arc::new(square(902, Rect::new(0.0, 0.0, 10.0, 10.0))), placed(903), Arc::new(instance)]);
+        let mut masked = Node::group(NodeId(900), vec![Arc::new(clip), placed(905)]);
+        masked.set_clips(true);
+
+        let region = |n: &Node| craft_geom::Shape::bounding_box(&effects::clip_outline(n).unwrap().0);
+        let want = Rect::new(0.0, 0.0, 90.0, 20.0);
+        assert_eq!(region(&masked), want, "the canvas");
+        let mut covered = masked.clone();
+        expand_see_through(&doc, &mut None, &mut covered);
+        let plain = Scratch::new(doc.clone(), Default::default()).plain(&masked);
+        // The square of the clipped placed document has a 1 pt stroke. Coverage keeps it as a stroke,
+        // which geometric bounds leave out, and plain art has its outline.
+        let drawn = Rect::new(55.0, 5.0, 65.0, 15.0);
+        for (what, art, bounds) in [("coverage", covered, drawn), ("plain art", plain, drawn.inflate(0.5, 0.5))] {
+            let got = region(&art);
+            let near = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+            assert!(near, "{what}: {got:?}, clipped to {want:?}");
+            let shown = art.children().unwrap()[1].geometric_bounds();
+            assert_eq!(shown, Some(bounds), "{what}: the clipped placed document shows its art");
         }
     }
 

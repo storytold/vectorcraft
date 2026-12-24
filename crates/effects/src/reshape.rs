@@ -1646,7 +1646,9 @@ fn visible_live_geometry_effects(n: &Node) -> bool {
 /// Check `n` itself and recurse through visible members of groups and layers. Use [`as_art_opts`]
 /// to replace live objects that have visible geometry effects of their own with their reshaped
 /// art. Give symbol instances and type as their art through `outline` and charge symbol art to
-/// `nodes`. Symbol instances in a clipping path, which add nothing to its region, stay.
+/// `nodes`. Symbol instances in a clipping path, which add nothing to its region, stay, and a placed
+/// document with geometry effects there becomes the path of its frame with those effects, which then
+/// apply once, as a path's do.
 /// The result keeps the live object's knockout setting, except that a blend's Knockout On becomes
 /// Off if its steps show no knockout. Before building another replacement, charge `frame` for the
 /// replacement's node count, including masks. If `source_charged` is true, count only growth over
@@ -1676,6 +1678,12 @@ fn live_effects_as_drawn(
         INLINES_DROPPED.set(true);
     }
     if has_live_geometry_effects(n) {
+        if nodes.1.get()
+            && let Some(framed) = n.placed_frame()
+        {
+            *n = framed;
+            return true;
+        }
         if crate::has_solid(n) || crate::has_revolve(n) {
             INLINES_DROPPED.set(true);
             return true;
@@ -7530,6 +7538,57 @@ mod inline_frame_tests {
             let width = craft_geom::Shape::bounding_box(&region).width();
             assert!(width < 0.5 * wide.geometric_bounds().unwrap().width(), "enveloped: {enveloped}, moved: {moved}, {width} pt wide");
         }
+    }
+
+    /// A Transform effect on a placed document in a clipping path in an inline graphic moves its frame
+    /// once, as it moves a path of that shape.
+    #[test]
+    fn the_effect_of_a_placed_document_in_an_inline_clipping_path_applies_once() {
+        let region = |placed: bool| {
+            let (mut doc, n) = type_with_envelope(|doc| {
+                let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+                let square = |doc: &mut Document| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(bounds), Appearance::default_art()));
+                let mut member = Arc::unwrap_or_clone(square(doc));
+                if placed {
+                    member.kind = NodeKind::PlacedDocument(Box::new(vectorcraft_doc::PlacedDocument {
+                        link: vectorcraft_doc::LinkInfo::new("/art/inline-clip.vectorcraft"),
+                        key: "inline-clip".into(),
+                        bounding: false,
+                        page_box: Default::default(),
+                        width: 10.0,
+                        height: 10.0,
+                        xf: Affine::IDENTITY,
+                        placement: Default::default(),
+                    }));
+                }
+                member.appearance = Appearance::default().into();
+                let params = serde_json::json!({"moveH": 20.0});
+                member.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+                let clip = vec![square(doc), Arc::new(member)];
+                let clip = Arc::new(Node::group(doc.alloc_id(), clip));
+                let members = vec![clip, square(doc)];
+                let mut group = Node::group(doc.alloc_id(), members);
+                group.set_clips(true);
+                group
+            });
+            let symbol = doc.symbols.iter_mut().find(|s| s.name == "Envelope").unwrap();
+            symbol.art = symbol.art.children().unwrap()[0].clone();
+            let art = outline_art(Some(&doc), &n, None).unwrap();
+            let mut regions = vec![];
+            art.walk(&mut |c| {
+                if c.clips() {
+                    let (region, _) = crate::clip_outline(&c.children().unwrap()[0]).unwrap();
+                    regions.push(craft_geom::Shape::bounding_box(&region));
+                }
+            });
+            let [region] = regions[..] else { panic!("one clip group, not {}", regions.len()) };
+            region
+        };
+        let (got, want) = (region(true), region(false));
+        // The region is that of a square and of one the effect moved away from it.
+        assert!(want.width() > 1.5 * want.height(), "the effect moves a path: {want:?}");
+        let near = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6);
+        assert!(near, "the placed document gives {got:?}, a path of its frame {want:?}");
     }
 
     /// Instances in a group that is a clipping path stay when the unresolved instances around them

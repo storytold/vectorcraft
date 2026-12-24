@@ -49,7 +49,8 @@ pub struct Hooks<'a> {
     pub outline_clip: Outliner<'a>,
     /// Outline the node at its drawing depth when evaluating print artwork.
     pub outline_at_depth: Option<DepthOutliner<'a>>,
-    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
+    /// The art being evaluated supplies clipping geometry, where symbol instances add nothing and
+    /// a placed document gives its frame instead of its art.
     pub clipping: bool,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
     /// when it has none to bake).
@@ -126,8 +127,8 @@ impl Hooks<'_> {
 
     /// The hooks for art that is part of a clipping path evaluated apart from its container, when
     /// `clipping` is set: type gives only its glyph outlines, clip groups only their region, strokes
-    /// and pattern fills stay paint, and symbol instances stay. The linked opacity masks that bend
-    /// with that art are evaluated as painted art.
+    /// and pattern fills stay paint, symbol instances stay, and placed documents give their frames. The
+    /// linked opacity masks that bend with that art are evaluated as painted art.
     pub fn in_clipping_path(self, clipping: bool) -> Self {
         if clipping { self.with_clipping(|_| true).keeping_paint() } else { self }
     }
@@ -877,6 +878,14 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             }
             art
         }
+        // A clipping path clips by the frame, whether or not the file can be read. The frame has
+        // the object's effects, as a path in the same place has its own.
+        NodeKind::PlacedDocument(p) if hooks.clipping => {
+            if !reserve(1) {
+                return vec![];
+            }
+            vec![Node::path(n.id, p.frame(), Appearance { effects: n.appearance.effects.clone(), ..Default::default() })]
+        }
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
@@ -1169,6 +1178,29 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         }
     }
     out
+}
+
+/// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
+/// mode in a compound shape, and the placed documents among its art as their frames
+/// ([`Node::with_placed_frames`]), with `region_only` those that add to the region alone. Live art
+/// without placed documents stays live. Past the limits of [`expanded_clip_group`] it is empty.
+pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner, region_only: bool) -> Node {
+    let _generating = Generating::enter();
+    let Some(mut art) = expanded_clip_group(n, Hooks { outline: text, clipping: true, ..Default::default() }) else {
+        return Node::group(n.id, vec![]);
+    };
+    if let Some(framed) = art.placed_frames_pass(text, region_only) {
+        art = framed;
+    }
+    // The effects of a distorted Repeater's boundary run before its own. A Pathfinder effect acts on
+    // the members of a group or layer and leaves a live object as it is, so the group drops it.
+    art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.id.starts_with("pathfinder.")).cloned());
+    art.set_clipping_path(n.is_clipping_path());
+    let mode = n.extras().shape_mode;
+    if mode != Default::default() {
+        art.extras_mut().shape_mode = mode;
+    }
+    art
 }
 
 /// The art [`Hooks::live_member`] gives for `n`, a member of the art being evaluated. The objects

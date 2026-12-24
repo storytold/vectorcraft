@@ -72,7 +72,8 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are). While an export bakes a clipping
 /// path, the art gives the region the canvas clips to: type as its glyphs alone, strokes and pattern
-/// fills left as paint, and symbol instances, which add nothing to it, as they are.
+/// fills left as paint, placed documents as their frames, and symbol instances, which add nothing to
+/// it, as they are.
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();

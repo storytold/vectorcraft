@@ -974,8 +974,12 @@ impl Scratch {
     /// The art placed document `n` (`p`) shows as plain art in one group with `n`'s transparency,
     /// its resources named as [`Document::with_placed_art`] names them in `doc`. A color linked to
     /// a swatch that `doc` defines differently keeps its look, unlinked.
-    /// `None` when there is no art to show, or during planning when `n` has its own paint.
+    /// `None` when there is no art to show, or during planning when `n` has its own paint. In a
+    /// clipping path, it is the frame `n` clips by.
     fn placed_art(&mut self, n: &Node, p: &PlacedDocument, output: Option<OutlineOutput<'_>>) -> Option<Node> {
+        if self.clipping {
+            return n.placed_frame();
+        }
         let decorated = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         if decorated && !self.preparing {
             return None;
@@ -2713,13 +2717,18 @@ mod tests {
         let id = super::super::NodeId(placed["ids"][0].as_u64().unwrap());
         let d = s.doc().unwrap().doc.with_placed_art().into_owned();
         let n = d.node(id).unwrap().clone();
-        // Placements outside the clipping path reuse the tiles that one in it prepares.
+        // A placement in a clipping path gives its frame and prepares no tiles, and one outside the
+        // clipping path then prepares them.
         let mut sc = Scratch::new(d.clone(), Default::default());
+        let mounted = serde_json::to_value(&sc.doc.patterns).unwrap();
         sc.clipping = true;
+        assert_eq!(sc.plain(&n), n.placed_frame().unwrap());
+        assert_eq!(serde_json::to_value(&sc.doc.patterns).unwrap(), mounted, "a frame needs no tiles");
+        assert!(sc.clipping);
+        sc.clipping = false;
         sc.plain(&n);
         let tile = sc.doc.patterns.iter().find(|p| p.name.ends_with("/Tile")).unwrap();
         assert!(!tile.art.is_empty() && !tile.art.iter().any(|n| holds_instance(n)), "the tile holds the art of its symbol");
-        assert!(sc.clipping);
         let mut sc = Scratch::new(d, Default::default());
         let first = sc.plain(&n);
         assert!(sc.outline_error.is_none(), "an unused tile's stroke error does not belong to the placement");

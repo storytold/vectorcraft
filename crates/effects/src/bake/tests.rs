@@ -1834,6 +1834,158 @@ fn an_instance_in_a_clipping_path_adds_nothing_to_the_exported_region() {
     }
 }
 
+/// A placed document whose read file is a 40 by 20 pt artboard showing only a 10 by 5 pt box, with
+/// its frame's top left corner at (`x`, 0). The read file is cached under `key`, which each test
+/// chooses for itself.
+fn placed_with_small_art(key: &str, id: u64, x: f64) -> Node {
+    let p = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/small.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf: craft_geom::Affine::translate((x, 0.0)),
+        placement: Default::default(),
+    };
+    let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0)), Appearance::default_art());
+    let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 40.0, 20.0));
+    vectorcraft_doc::placed_document::prime(&p, Default::default(), read);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The region a clip group clips to is the same in an export as on the canvas when its clipping path
+/// is a group of a square and a placed document: the placed document's frame counts, not its
+/// smaller art. So it is with a Transform effect of the placed document's own, with one of the
+/// group, which also holds a blend of placed documents, with a live Pathfinder, with none of these,
+/// and with a Transform effect of the clip group.
+#[test]
+fn a_placed_document_in_a_clipping_path_exports_the_region_of_its_frame() {
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    let transform = || fx("distort.transform", json!({"moveH": 100.0}));
+    for (case, want) in [
+        ("plain", Rect::new(0.0, 0.0, 90.0, 20.0)),
+        ("own effect", Rect::new(0.0, 0.0, 190.0, 20.0)),
+        ("group effect", Rect::new(100.0, 0.0, 190.0, 20.0)),
+        ("blend in a group with an effect", Rect::new(100.0, 0.0, 290.0, 20.0)),
+        ("Pathfinder", Rect::new(0.0, 0.0, 90.0, 20.0)),
+    ] {
+        let mut member = placed_with_small_art("clip-frame-export", 701, 50.0);
+        if case == "own effect" {
+            member.appearance.effects.push(transform());
+        } else if case.starts_with("blend") {
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art("clip-frame-export", 702, 150.0))];
+            member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
+        }
+        let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(member), Arc::new(square)]);
+        if case.contains("group") {
+            region.appearance.effects.push(transform());
+        } else if case == "Pathfinder" {
+            region.appearance.effects.push(fx("pathfinder.add", json!({})));
+        }
+        assert!(near_rect(region_box(&region), want), "{case}, canvas: {:?}", region_box(&region));
+        for moved in [false, true] {
+            let mut group = clipping_to(region.clone());
+            let mut want = want;
+            if moved {
+                group.appearance.effects.push(transform());
+                want = want + Vec2::new(100.0, 0.0);
+            }
+            let mut d = doc_with(group);
+            add_symbol(&mut d, "Drawn", moved_square(800));
+            let out = bake_document(&d).unwrap_or(d);
+            let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+            let clip = &art.children().unwrap()[0];
+            assert!(near_rect(region_box(clip), want), "{case}, moved {moved}: {:?}", region_box(clip));
+        }
+    }
+}
+
+/// A compound shape in a clipping path cuts out the frames of the placed documents in a member whose
+/// shape mode is Subtract, alone and in a blend, on the canvas and in an export.
+#[test]
+fn a_compound_shape_that_clips_subtracts_the_frames_of_placed_documents() {
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    for blend in [false, true] {
+        let mut member = placed_with_small_art("clip-frame-subtract", 701, 50.0);
+        if blend {
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art("clip-frame-subtract", 702, 150.0))];
+            member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
+        }
+        member.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(square), Arc::new(member)]);
+        region.extras_mut().compound_shape = true;
+        let want = Rect::new(0.0, 0.0, 50.0, 20.0);
+        assert!(near_rect(region_box(&region), want), "blend {blend}, canvas: {:?}", region_box(&region));
+        let out = bake_document(&doc_with(clipping_to(region))).unwrap();
+        let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+        let clip = &art.children().unwrap()[0];
+        assert!(near_rect(region_box(clip), want), "blend {blend}, exported: {:?}", region_box(clip));
+    }
+}
+
+/// Area type beside a placed document in a clipping envelope with an effect clips by its glyphs in an
+/// export, as on the canvas: the paint of its frame is not part of the region.
+#[test]
+fn painted_area_type_beside_a_clipping_placed_document_clips_by_its_glyphs() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 20.0, ..Default::default() };
+    let mut area = TextObject::point(Point::new(0.0, 40.0), "II", style);
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 30.0, 300.0, 200.0)) };
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let placed = placed_with_small_art("clip-frame-beside-type", 701, 0.0);
+    let content = vec![Arc::new(placed), Arc::new(Node::new(NodeId(702), NodeKind::Text(Box::new(area))))];
+    let mut envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content,
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 100.0})));
+    let region = |clip: &Node| crate::clip_outline(clip).unwrap().0;
+    let want = region(&envelope);
+    let out = bake_document(&doc_with(clipping_to(envelope))).unwrap();
+    let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+    let got = region(&art.children().unwrap()[0]);
+    let (g, w) = (got.bounding_box(), want.bounding_box());
+    assert!([(g.x0, w.x0), (g.y0, w.y0), (g.x1, w.x1), (g.y1, w.y1)].iter().all(|(a, b)| (a - b).abs() < 0.05), "exported {g:?}, canvas {w:?}");
+    assert!((got.area().abs() - want.area().abs()).abs() < 5.0, "exported {}, canvas {}", got.area(), want.area());
+}
+
+/// A Transform effect on a placed document in a repeat moves its frame in the exported region, as it
+/// moves a path of that shape, also when the repeat has a Transform effect of its own.
+#[test]
+fn the_effects_of_a_placed_document_in_a_clipping_repeat_reach_its_frame() {
+    let transform = |x: f64| fx("distort.transform", json!({"moveH": x}));
+    let region = |mut source: Node, own: bool| {
+        source.appearance.effects.push(transform(100.0));
+        let mut repeat = grid(source);
+        if own {
+            repeat.appearance.effects.push(transform(30.0));
+        }
+        let mut d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(repeat)])));
+        add_symbol(&mut d, "Drawn", moved_square(810));
+        let out = bake_document(&d).unwrap();
+        let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+        crate::clip_outline(&art.children().unwrap()[0]).unwrap().0.bounding_box()
+    };
+    for own in [false, true] {
+        let frame = Node::path(NodeId(701), shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 20.0)), Appearance::default());
+        let (got, want) = (region(placed_with_small_art("clip-frame-repeat", 701, 50.0), own), region(frame, own));
+        assert!(near_rect(got, want), "own effect {own}: {got:?}, a path of the frame gives {want:?}");
+    }
+}
+
 /// An instance in the opacity mask of an object in a clipping path becomes the art it draws, as an
 /// instance in any other mask does.
 #[test]
@@ -1999,6 +2151,29 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
         assert_eq!(live, [false, true], "{effect:?}");
         drop(budget);
     }
+}
+
+/// The distorted Repeaters of placed documents in a clipping path share the objects that a bake lets
+/// them generate too: with room for one of them, the second stays live.
+#[test]
+fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
+    let repeater = |id: u64| {
+        let mut n = distorted_repeater(id);
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+        spec.source[0] = Arc::new(placed_with_small_art("clip-frame-allowance", id + 1, 0.0));
+        n
+    };
+    let d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(repeater(900)), Arc::new(repeater(910))])));
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(with_clipping_path(true, || bake_object(&mut d.clone(), &repeater(900))).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(cost > 0, "the frames of the copies are charged");
+    REPEATER_LEFT.with(|c| c.set(Some(cost)));
+    let out = bake(&d, None).unwrap();
+    let live = [900, 910].map(|id| matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_)));
+    assert_eq!(live, [false, true]);
+    drop(budget);
 }
 
 /// `n` in an envelope, with or without Distort Pattern Fills.

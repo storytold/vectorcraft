@@ -11835,9 +11835,9 @@ hidden one takes nothing when all the other art there is hidden too. The symbol 
 file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
 the objects that effects such as Transform make in the masks, those that a later effect takes away again and the copies
 inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
-of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound shape, or in
-a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an effect that
-changes shapes). Nor does the mask of an object that a clipping path around it hides by its bounding box, as for an
+of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat, compound path or compound
+shape, or in a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an
+effect that changes shapes). Nor does the mask of an object that a clipping path around it hides by its bounding box, as for an
 outline failure. In EPS, PDF and print output that flattens transparency, only the masks of objects in the
 exported area count. Where the placed file or a group around it has an effect that does more than change colors or
 move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
