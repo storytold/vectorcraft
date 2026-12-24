@@ -405,6 +405,7 @@ fn art_brush_points_of_tall_art_stay_within_the_room_at_the_corner() {
     let art = Node::path(NodeId(0), bar, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(art, ArtScale::Stretch), &bent_line(90.0, 100.0, 100.0), &stroke(1.0));
     let room = vectorcraft_doc::brush_room::room(1.0, 2f64.sqrt());
+    assert!(!out.is_empty());
     assert!(reach_outside(&out, 90.0) <= room + 1e-6, "{} for a room of {room}", reach_outside(&out, 90.0));
 }
 
