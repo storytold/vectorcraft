@@ -502,8 +502,8 @@ something for you to do.
 - **Not installed**: **Install** adds the font.
 - **Installing**, **Updating** or **Removing** with the font's name: the job runs. **Cancel** stops an install or an
   update that has not started to store the font, and the store stays as it was, also while the installed font is kept
-  up to date: the next change is installed again. A job that already stores the font, or waits because another app
-  uses the store, goes on to its end. A removal can't be canceled. After a change of the family name or the
+  up to date: the next change is installed again. It also stops one that waits because another app uses the store. A
+  job that already stores the font goes on to its end. A removal can't be canceled. After a change of the family name or the
   style, a job goes on with the font it started with. The status bar then says what it did, and the window shows the
   cause when it fails. A job that **Cancel** stopped shows neither. An update that **Keep installed font up to date** makes
   shows neither this status nor **Cancel**.
@@ -524,13 +524,14 @@ More about installed fonts:
 - **Keep installed font up to date**, in the **More font actions** menu, installs the font again one second after the
   last change of the settings or the drawing. It is off when a drawing opens and is not saved. Updates need worker threads, and run while Create
   Font is open and shows the drawing. They wait while a dialog previews a change. A newer change cancels an update
-  that has not started to store the font. Turning the setting off does too. An update that already stores the font, or
-  waits because another app uses the store, can still replace the font after that, but no later change is
+  that has not started to store the font, also one that waits because another app uses the store. Turning the setting
+  off does too. An update that already stores the font can still replace the font after that, but no later change is
   installed. The setting belongs to one family name and style: after a change of either it is
   off. An update replaces only a build that Create Font installed for this drawing since the drawing was opened, or
   that matched the drawing when the two were compared. When another drawing or app has replaced or removed the font
-  since, the setting turns off and the store stays as it is. For a font that differs from the drawing and that Create
-  Font has not installed for it, the status asks you to click **Update** first.
+  since, also while the update waited for the store, the setting turns off and the store stays as it is. For a font
+  that differs from the drawing and that Create Font has not installed for it, the status asks you to click **Update**
+  first.
 - **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
   uses it. When type in open documents is set in it, also by its full or PostScript name, a question names up to ten
   of those documents first.

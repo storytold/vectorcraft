@@ -5,7 +5,7 @@
 //! ends in a comparison of the drawing with the installed font.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::IconId;
@@ -18,7 +18,7 @@ use craft::ui::menu::MenuItem;
 use craft::ui::primitives::IconSpec;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::font_export::{Style, glyph_artboards};
-use vectorcraft_engine::font_install::{Build, Compared, Installed, Over, OwnFonts, format_of, lists_are_behind};
+use vectorcraft_engine::font_install::{Build, Cancel, Compared, Installed, Over, OwnFonts, format_of, lists_are_behind};
 
 use super::{Message, Studio};
 use crate::VectorcraftApp;
@@ -197,13 +197,24 @@ struct Known {
     installed: bool,
 }
 
+/// The identity of a job, which goes away with the drawing's window. A job that nobody asked for is canceled then.
+#[derive(Debug)]
+struct Ticket(Option<Cancel>);
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.0 {
+            cancel.cancel();
+        }
+    }
+}
+
 /// A job that has not reported.
 #[derive(Clone, Debug)]
 struct Running {
-    /// The identity of the job, which goes away with the drawing's window.
-    ticket: Arc<()>,
-    /// True once the job is canceled.
-    canceled: Arc<AtomicBool>,
+    ticket: Arc<Ticket>,
+    /// Stops the job until the store begins to write the font.
+    cancel: Cancel,
     /// The job follows an edit, and a newer edit cancels it.
     automatic: bool,
     /// What the status line says while the job runs, unless the job is automatic.
@@ -288,7 +299,7 @@ impl Install {
     /// A font that the user asked to install is still installed.
     pub(super) fn cancel_update(&mut self) {
         if let Some(running) = self.running.as_ref().filter(|running| running.automatic) {
-            running.canceled.store(true, Ordering::Release);
+            running.cancel.cancel();
             self.changed = true;
         }
     }
@@ -342,10 +353,7 @@ impl Install {
 
     fn state(&self, installed: bool) -> State {
         match &self.running {
-            Some(running) if !running.automatic => {
-                let canceling = running.canceled.load(Ordering::Acquire);
-                State::Working(if canceling { Work::Canceling } else { running.work })
-            }
+            Some(running) if !running.automatic => State::Working(if running.cancel.is_cancelled() { Work::Canceling } else { running.work }),
             _ if self.failed.as_ref().is_some_and(|failed| failed.error == NOT_THIS_DRAWING) => State::NotThisDrawing,
             _ if self.failed.is_some() => State::Failed,
             _ if !installed => {
@@ -571,7 +579,7 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
     if let Some((asked, caller)) = asked {
         if asked == Asked::Cancel {
             if let Some(running) = studio.install.running.as_ref().filter(|running| !running.automatic && running.work != Work::Removing) {
-                running.canceled.store(true, Ordering::Release);
+                running.cancel.cancel();
                 studio.install.starts = true;
                 // Cancel loses the focus while it waits for the job.
                 let focused = ctx.memory(|memory| memory.focused());
@@ -724,14 +732,15 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     // Type in the drawing keeps the fonts next to its file until the build is done, also when the drawing closes.
     let document_fonts = state.document_fonts();
     let updated = studio.install.installed(&fonts, &studio.family, studio.features.style);
-    let (ticket, canceled) = (Arc::new(()), Arc::new(AtomicBool::new(false)));
+    let cancel = Cancel::new();
+    let ticket = Arc::new(Ticket(automatic.then(|| cancel.clone())));
     let font = studio.font();
     let last = studio.install.last.get(&font).cloned();
     let family = font.0.clone();
     let report = Report {
         uid,
         ticket: Arc::downgrade(&ticket),
-        stop: canceled.clone(),
+        cancel: cancel.clone(),
         job,
         automatic,
         font,
@@ -748,7 +757,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     studio.install.rescanned = false;
     studio.install.due = None;
     studio.install.starts = !automatic;
-    studio.install.running = Some(Running { ticket, canceled, automatic, work, family });
+    studio.install.running = Some(Running { ticket, cancel, automatic, work, family });
     studio.install.changed = false;
     let colors = vectorcraft_color::cms::active();
     let mut settings = studio.font_settings();
@@ -781,11 +790,10 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
                     }
                     return Ok(Done::Compared { same, behind, checksums });
                 }
-                let canceled = || report.canceled();
                 // With the generation of its own write: a command can write the store right after it.
                 let (installed, generation) = match (automatic, &last) {
-                    (false, _) => fonts.put(caller, &build, &canceled, Over::Anything),
-                    (true, Some(last)) => fonts.put(caller, &build, &canceled, Over::Installed(last)),
+                    (false, _) => fonts.put(caller, &build, &report.cancel, Over::Anything),
+                    (true, Some(last)) => fonts.put(caller, &build, &report.cancel, Over::Installed(last)),
                     (true, None) => (Ok(Installed::Gone), fonts.generation()),
                 };
                 let in_store = match &installed {
@@ -858,9 +866,9 @@ impl Failure {
 struct Report {
     uid: u64,
     /// The identity of the job. It is gone once the drawing is closed.
-    ticket: Weak<()>,
-    /// [`Running::canceled`], which holds after the drawing is closed too.
-    stop: Arc<AtomicBool>,
+    ticket: Weak<Ticket>,
+    /// [`Running::cancel`], which holds after the drawing is closed too.
+    cancel: Cancel,
     job: Job,
     automatic: bool,
     /// The family name and style of the job.
@@ -875,11 +883,6 @@ struct Report {
 }
 
 impl Report {
-    fn canceled(&self) -> bool {
-        // A closed drawing cancels only a job that nobody asked for.
-        self.stop.load(Ordering::Acquire) || self.automatic && self.ticket.strong_count() == 0
-    }
-
     /// Takes up the changed fonts, and shows what the job did in its drawing's window, or in the status bar when the
     /// window is closed or shows another drawing or font. `stored` is the fingerprint of the build when the store has it.
     fn finish(self, app: &mut VectorcraftApp, result: Result<Done, Failure>, stored: Option<String>) {
@@ -895,7 +898,7 @@ impl Report {
             app.session.take_back_journaled(journaled, "text.rescanFonts");
         }
         let after = revision(app);
-        let canceled = self.canceled();
+        let canceled = self.cancel.is_cancelled();
         let gone = matches!(result, Ok(Done::Installed { installed: Installed::Gone, .. }));
         let message = match &result {
             // Stopped by the person before the cause mattered.
@@ -1045,11 +1048,9 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::mpsc::{Sender, channel};
-    use std::thread::JoinHandle;
 
     use vectorcraft_engine::font_export::Style;
-    use vectorcraft_engine::font_install::{Build, Installed, OwnFonts};
+    use vectorcraft_engine::font_install::{Build, Cancel, Installed, OwnFonts};
 
     use super::super::tests::{font_action, settle_preview as settle, studio_with_a_clean_glyph};
     use super::{Asked, Caller, Failed, MAX_NAMED, Studio};
@@ -1104,7 +1105,7 @@ mod tests {
 
     /// Whether the installed font is the one the window has now.
     fn up_to_date(panel: &Panel, fonts: &OwnFonts) -> bool {
-        fonts.install(Caller::User, &build(panel), &|| false) == Ok(Installed::Unchanged)
+        fonts.install(Caller::User, &build(panel), &Cancel::new()) == Ok(Installed::Unchanged)
     }
 
     /// Lets the update that follows an edit start, without waiting for it.
@@ -1117,28 +1118,6 @@ mod tests {
 
     fn updating(panel: &Panel) -> bool {
         panel.app().ui.font_studio.as_ref().is_some_and(|studio| studio.install.running.is_some())
-    }
-
-    /// Takes the store's turn until the sender sends: a job that starts now waits before it writes.
-    fn hold(fonts: &Arc<OwnFonts>, build: Build) -> (Sender<()>, JoinHandle<()>) {
-        let (release, released) = channel::<()>();
-        let (started, start) = channel();
-        let fonts = fonts.clone();
-        let thread = std::thread::spawn(move || {
-            let held = fonts.install(Caller::User, &build, &|| {
-                started.send(()).unwrap();
-                released.recv().unwrap();
-                true
-            });
-            assert_eq!(held, Ok(Installed::Canceled));
-        });
-        start.recv().unwrap();
-        (release, thread)
-    }
-
-    fn let_go((release, thread): (Sender<()>, JoinHandle<()>)) {
-        release.send(()).unwrap();
-        thread.join().unwrap();
     }
 
     /// The buttons that install, update, stop, remove and try again, in the order shown.
@@ -1199,7 +1178,7 @@ mod tests {
     #[test]
     fn the_installed_font_is_compared_with_the_drawing() {
         let (mut panel, fonts, _dir) = window();
-        assert_eq!(fonts.install(Caller::User, &build(&panel), &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &build(&panel), &Cancel::new()), Ok(Installed::Changed));
         settle(&mut panel);
         assert!(panel.shows(UP_TO_DATE));
 
@@ -1264,12 +1243,12 @@ mod tests {
             panel.frame();
             panel.take_said().into_iter().filter(|said| said.ends_with(" Proof…") || said == "Canceling…").collect::<Vec<_>>()
         };
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         assert_eq!(jobs(&mut panel), ["Installing Proof…"]);
         press(&mut panel, "Cancel");
         assert_eq!(jobs(&mut panel), ["Canceling…"]);
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         assert!(jobs(&mut panel).is_empty());
 
@@ -1290,25 +1269,25 @@ mod tests {
         assert!(panel.shows("Installed"));
         // An edit during the first update leaves the font uncompared, and the second update is another job.
         for baseline in [720, 730] {
-            let held = hold(&fonts, build(&panel));
+            let held = fonts.take_turn();
             press(&mut panel, "Update");
             edit(&mut panel, |studio| studio.baseline = Some(baseline));
             assert_eq!(jobs(&mut panel), ["Updating Proof…"], "before the baseline of {baseline}");
-            let_go(held);
+            drop(held);
             crate::background::wait_lookups(&mut panel.app());
             panel.frame();
             assert!(panel.shows("Installed"));
         }
 
         // The window opens again while a job runs, which is the status that it finds.
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Update");
         assert_eq!(jobs(&mut panel), ["Updating Proof…"]);
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.install.window_closed();
         }
         assert!(jobs(&mut panel).is_empty() && panel.shows("Updating Proof…"));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         panel.frame();
         click(&mut panel, "Remove");
@@ -1320,12 +1299,12 @@ mod tests {
     #[test]
     fn the_status_names_the_font_of_the_job() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         edit(&mut panel, |studio| studio.family = "Other".into());
         assert!(panel.shows("Installing Proof…") && !panel.shows("Installing Other…"));
         panel.take_said();
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         panel.frame();
         assert!(fonts.installed("Proof", Style::Regular) && !fonts.installed("Other", Style::Regular));
@@ -1334,7 +1313,7 @@ mod tests {
         assert!(!panel.take_said().iter().any(|said| said == "Not installed"), "the job did not fail");
 
         // A canceled job that fails leaves the status bar alone, and the state that follows is said.
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         press(&mut panel, "Cancel");
@@ -1343,7 +1322,7 @@ mod tests {
         panel.frame();
         assert_eq!(panel.app().ui.status, "The font was installed.");
         assert!(panel.take_said().iter().any(|said| said == "Not installed"));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
     }
 
@@ -1354,7 +1333,7 @@ mod tests {
         let (mut panel, fonts, _dir) = window();
         click(&mut panel, "Install");
         edit(&mut panel, |studio| studio.family = "Other".into());
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         edit(&mut panel, |studio| (studio.family, studio.baseline) = ("Proof".into(), Some(700)));
@@ -1363,7 +1342,7 @@ mod tests {
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().error, "The font store is busy.\n(Other)");
         assert!(failed(&panel).is_none(), "Try Again would install the font that the settings name now");
         panel.take_said();
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         settle(&mut panel);
         assert!(panel.shows(CHANGED));
@@ -1389,14 +1368,14 @@ mod tests {
     #[test]
     fn cancel_stops_an_install() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         panel.click("Install");
         panel.frame();
         assert!(panel.shows("Installing Proof…") && !panel.shows("Export TTF"));
         assert_eq!(offered(&panel), ["Cancel"]);
         press(&mut panel, "Cancel");
         assert!(panel.shows("Canceling…") && !panel.enabled("Cancel"));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         panel.frame();
         assert_eq!(fonts.generation(), 0);
@@ -1413,11 +1392,11 @@ mod tests {
         edit(&mut panel, |studio| studio.baseline = Some(700));
         settle(&mut panel);
         let installed = fonts.generation();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Update");
         assert!(panel.shows("Updating Proof…"));
         press(&mut panel, "Cancel");
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         settle(&mut panel);
         assert_eq!(fonts.generation(), installed);
@@ -1436,18 +1415,14 @@ mod tests {
         assert_eq!(offered(&panel), ["Try Again"]);
         let installed = fonts.generation();
 
-        // The store's turn is taken by a build of the drawing without the setting that breaks it.
-        let mut whole = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
-        whole.sequence.clear();
-        let whole = whole.build_font(&panel.app().session.active().unwrap().doc).unwrap();
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             studio.sequence.clear();
             studio.baseline = Some(700);
         }
-        let held = hold(&fonts, whole);
+        let held = fonts.take_turn();
         press(&mut panel, "Try Again");
         press(&mut panel, "Cancel");
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         settle(&mut panel);
         assert_eq!(fonts.generation(), installed, "the canceled install stays canceled");
@@ -1463,14 +1438,14 @@ mod tests {
         let (mut panel, fonts, _dir) = window();
         panel.ctx().options_mut(|options| options.input_options.max_double_click_delay = 10.);
         let at = panel.rect("Install").center();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         panel.click_at(at);
         panel.frame();
         assert!(panel.rect("Cancel").contains(at));
         panel.click_at(at);
         panel.frame();
         assert!(panel.shows("Installing Proof…"), "the second click cancels nothing");
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         assert!(fonts.installed("Proof", Style::Regular));
     }
@@ -1501,13 +1476,13 @@ mod tests {
     #[test]
     fn the_focus_stays_in_the_footer() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         panel.focus("Install");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         panel.frame();
         panel.frame();
         assert!(panel.focused("Cancel"));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         panel.frame();
         panel.frame();
@@ -1520,7 +1495,7 @@ mod tests {
     #[test]
     fn cancel_gives_the_focus_to_the_next_button() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         panel.focus("Install");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
         panel.frame();
@@ -1529,7 +1504,7 @@ mod tests {
         panel.frame();
         panel.frame();
         assert!(panel.shows("Canceling…"));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         panel.frame();
         panel.frame();
@@ -1541,12 +1516,12 @@ mod tests {
     #[test]
     fn a_canceled_install_stays_canceled_when_the_drawing_closes() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         press(&mut panel, "Cancel");
         assert!(panel.app().session.close_document(0));
         panel.frame();
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         assert_eq!(fonts.generation(), 0);
     }
@@ -1612,7 +1587,7 @@ mod tests {
         let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
         other.baseline = Some(600);
         let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
-        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         settle(&mut panel);
         assert!(panel.shows(CHANGED));
         assert_eq!(offered(&panel), ["Update"]);
@@ -1725,7 +1700,7 @@ mod tests {
         super::Report {
             uid: studio.uid.unwrap(),
             ticket: Arc::downgrade(&running.ticket),
-            stop: running.canceled.clone(),
+            cancel: running.cancel.clone(),
             job,
             automatic: job != super::Job::Install,
             font: studio.font(),
@@ -1740,14 +1715,14 @@ mod tests {
     #[test]
     fn a_comparison_of_a_replaced_font_is_not_shown() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         let mut report = report(&panel, &fonts, super::Job::Compare);
         // As when the store changed since the comparison started.
         report.generation = fonts.generation() + 1;
         report.finish(&mut panel.app(), Ok(super::Done::Compared { same: true, behind: false, checksums: vec![] }), None);
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().install.fresh, super::Fresh::Unknown);
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
     }
 
@@ -1755,7 +1730,7 @@ mod tests {
     #[test]
     fn an_install_that_another_job_replaced_is_compared_again() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         let generation = fonts.generation() + 1;
@@ -1763,7 +1738,7 @@ mod tests {
         let done = super::Done::Installed { installed: Installed::Changed, generation, lists_behind: false, copies_behind: false, checksums };
         report.finish(&mut panel.app(), Ok(done), None);
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().install.fresh, super::Fresh::Unknown);
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
     }
 
@@ -1783,8 +1758,8 @@ mod tests {
         let finish = |panel: &Panel, done: super::Done| {
             let take_fresh = || std::mem::take(&mut panel.app().ui.font_studio.as_mut().unwrap().install.fresh);
             take_fresh();
-            let (ticket, canceled) = (Arc::new(()), Arc::new(super::AtomicBool::new(false)));
-            let running = super::Running { ticket, canceled, automatic: true, work: super::Work::Updating, family: "Proof".into() };
+            let (ticket, cancel) = (Arc::new(super::Ticket(None)), Cancel::new());
+            let running = super::Running { ticket, cancel, automatic: true, work: super::Work::Updating, family: "Proof".into() };
             panel.app().ui.font_studio.as_mut().unwrap().install.running = Some(running);
             let report = report(panel, &fonts, super::Job::Compare);
             report.finish(&mut panel.app(), Ok(done), None);
@@ -1802,7 +1777,7 @@ mod tests {
         assert_eq!(finish(&panel, installed(Some(read.clone()))), super::Fresh::Same);
         assert_eq!(finish(&panel, installed(None)), super::Fresh::Unknown, "the job found another build after its own");
 
-        assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         assert_eq!(finish(&panel, compared(read.clone())), super::Fresh::Unknown);
         assert_eq!(finish(&panel, installed(Some(read))), super::Fresh::Unknown);
         settle(&mut panel);
@@ -1813,13 +1788,13 @@ mod tests {
     #[test]
     fn a_failure_of_the_drawing_before_an_edit_is_not_shown() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         edit(&mut panel, |studio| studio.baseline = Some(700));
         report.finish(&mut panel.app(), Err(super::Failure { error: "Close all paths on this artboard.\nA".into(), drawing: true }), None);
         assert!(failed(&panel).is_none());
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
     }
 
@@ -1835,7 +1810,7 @@ mod tests {
         fail(&mut panel, None);
         panel.frame();
         assert_eq!(offered(&panel), ["Try Again"]);
-        assert_eq!(fonts.install(Caller::User, &build(&panel), &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &build(&panel), &Cancel::new()), Ok(Installed::Changed));
         settle(&mut panel);
         assert!(failed(&panel).is_none() && panel.shows(UP_TO_DATE));
 
@@ -1878,7 +1853,7 @@ mod tests {
     #[test]
     fn a_failure_finds_the_glyph_in_the_drawing_as_it_is_now() {
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         if let Some(state) = panel.app().session.active_mut() {
@@ -1891,7 +1866,7 @@ mod tests {
         let error = "Close all paths on this artboard.\nA".to_owned();
         report.finish(&mut panel.app(), Err(super::Failure { error, drawing: true }), None);
         assert_eq!(failed(&panel).unwrap().glyph, Some(('A', 1)));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
     }
 
@@ -1945,12 +1920,12 @@ mod tests {
         settle(&mut panel);
         let installed = fonts.generation();
 
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         edit(&mut panel, |studio| studio.baseline = Some(700));
         wait_for_the_update(&mut panel);
         assert!(updating(&panel));
         edit(&mut panel, |studio| studio.baseline = Some(650));
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         assert_eq!(fonts.generation(), installed, "the older build is not written");
         settle(&mut panel);
@@ -1966,25 +1941,25 @@ mod tests {
         settle(&mut panel);
         let installed = fonts.generation();
 
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         edit(&mut panel, |studio| studio.baseline = Some(700));
         wait_for_the_update(&mut panel);
         assert!(updating(&panel));
         assert!(panel.app().session.close_document(0));
         panel.frame();
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         assert_eq!(fonts.generation(), installed);
         assert!(fonts.installed("Proof", Style::Regular), "the installed font stays");
 
         let (mut panel, fonts, _dir) = window();
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         panel.click("Install");
         panel.frame();
         assert_eq!(offered(&panel), ["Cancel"], "one install at a time");
         assert!(panel.app().session.close_document(0));
         panel.frame();
-        let_go(held);
+        drop(held);
         // As before the app quits.
         crate::background::wait_before_quit(&mut panel.app());
         assert!(fonts.installed("Proof", Style::Regular));
@@ -2019,10 +1994,10 @@ mod tests {
         settle(&mut panel);
         edit(&mut panel, |studio| studio.baseline = Some(600));
         let other = build(&panel);
-        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         edit(&mut panel, |studio| studio.baseline = Some(700));
         settle(&mut panel);
-        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Unchanged), "the other build is still installed");
+        assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Unchanged), "the other build is still installed");
         assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
         assert!(panel.shows(super::NOT_THIS_DRAWING));
 
@@ -2031,7 +2006,7 @@ mod tests {
         // The setting alone does not take the other font over, and Update does.
         font_action(&mut panel, KEEP);
         settle(&mut panel);
-        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Unchanged), "the other build is still installed");
+        assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Unchanged), "the other build is still installed");
         assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
         click(&mut panel, "Update");
         font_action(&mut panel, KEEP);
@@ -2045,13 +2020,13 @@ mod tests {
     fn the_updates_of_a_font_installed_elsewhere_start_after_update() {
         let (mut panel, fonts, _dir) = window();
         let other = build(&panel);
-        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         edit(&mut panel, |studio| studio.baseline = Some(700));
         font_action(&mut panel, KEEP);
         panel.frame();
         assert!(panel.shows(super::NOT_THIS_DRAWING));
         settle(&mut panel);
-        assert_eq!(fonts.install(Caller::User, &other, &|| false), Ok(Installed::Unchanged), "the other build is still installed");
+        assert_eq!(fonts.install(Caller::User, &other, &Cancel::new()), Ok(Installed::Unchanged), "the other build is still installed");
         assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
 
         assert_eq!(offered(&panel), ["Update"]);
@@ -2067,7 +2042,7 @@ mod tests {
     #[test]
     fn the_updates_of_a_matching_font_need_no_click_on_update() {
         let (mut panel, fonts, _dir) = window();
-        assert_eq!(fonts.install(Caller::User, &build(&panel), &|| false), Ok(Installed::Changed));
+        assert_eq!(fonts.install(Caller::User, &build(&panel), &Cancel::new()), Ok(Installed::Changed));
         // The comparison waits for the last of these edits, which takes the first one back.
         edit(&mut panel, |studio| studio.baseline = Some(700));
         edit(&mut panel, |studio| studio.baseline = None);
@@ -2093,7 +2068,7 @@ mod tests {
         let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
         other.baseline = Some(600);
         let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
-        assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &Cancel::new()), Ok(Installed::Changed));
         panel.app().run("text.rescanFonts", serde_json::json!({})).unwrap();
         settle(&mut panel);
         assert!(panel.shows(CHANGED));
@@ -2120,12 +2095,12 @@ mod tests {
         click(&mut panel, "Install");
         let mut app = panel.app();
         let uid = app.session.active().unwrap().uid;
-        let ticket = Arc::new(());
+        let ticket = Arc::new(super::Ticket(None));
         let scans = || vectorcraft_text::FontDb::global().catalog().completed_scans();
         let report = super::Report {
             uid,
             ticket: Arc::downgrade(&ticket),
-            stop: Arc::default(),
+            cancel: Cancel::new(),
             job: super::Job::Install,
             automatic: false,
             font: ("Proof".into(), Style::Regular),
@@ -2150,11 +2125,11 @@ mod tests {
         let uid = app.session.active().unwrap().uid;
         let font = ("Proof".to_owned(), Style::Regular);
         let old = app.ui.font_studio.as_ref().unwrap().install.last[&font].clone();
-        let (ticket, stop) = (Arc::new(()), Arc::new(super::AtomicBool::new(false)));
+        let (ticket, cancel) = (Arc::new(super::Ticket(None)), Cancel::new());
         let report = |automatic, last: Option<&String>| super::Report {
             uid,
             ticket: Arc::downgrade(&ticket),
-            stop: stop.clone(),
+            cancel: cancel.clone(),
             job: super::Job::Install,
             automatic,
             font: font.clone(),
@@ -2166,8 +2141,8 @@ mod tests {
         let done = |installed| Ok(super::Done::Installed { installed, generation: 1, lists_behind: false, copies_behind: false, checksums: None });
         let keep = |family: &str| Some(super::Keep { caller: Caller::User, family: family.into(), style: Style::Regular });
         let running = |automatic| {
-            let (ticket, canceled, family) = (ticket.clone(), stop.clone(), font.0.clone());
-            Some(super::Running { ticket, canceled, automatic, work: super::Work::Updating, family })
+            let (ticket, cancel, family) = (ticket.clone(), cancel.clone(), font.0.clone());
+            Some(super::Running { ticket, cancel, automatic, work: super::Work::Updating, family })
         };
         let error = |install: &super::Install| install.failed.as_ref().map(|failed| failed.error.clone());
 
@@ -2179,7 +2154,7 @@ mod tests {
         assert_eq!(app.ui.font_studio.as_ref().unwrap().install.last[&font], "written");
 
         // A canceled update that found another build turns the updates off and says so.
-        stop.store(true, super::Ordering::Release);
+        cancel.cancel();
         let install = &mut app.ui.font_studio.as_mut().unwrap().install;
         (install.keep, install.running, install.failed) = (keep("Proof"), running(true), None);
         report(true, Some(&old)).finish(&mut app, done(Installed::Gone), None);
@@ -2194,10 +2169,10 @@ mod tests {
         assert!(install.keep.is_some() && install.failed.is_none());
 
         // The updates were turned on while an Update ran that then failed: no update follows to replace the reason.
-        stop.store(false, super::Ordering::Release);
         install.last.clear();
         (install.keep, install.running) = (keep("Proof"), running(false));
-        report(false, None).finish(&mut app, Err(super::Failure::other("The store is busy.".into())), None);
+        let failed = super::Report { cancel: Cancel::new(), ..report(false, None) };
+        failed.finish(&mut app, Err(super::Failure::other("The store is busy.".into())), None);
         let install = &app.ui.font_studio.as_ref().unwrap().install;
         assert!(install.keep.is_none());
         assert_eq!(error(install).as_deref(), Some("The store is busy."));
@@ -2212,7 +2187,7 @@ mod tests {
         settle(&mut panel);
         let installed = fonts.generation();
 
-        let held = hold(&fonts, build(&panel));
+        let held = fonts.take_turn();
         edit(&mut panel, |studio| studio.baseline = Some(700));
         wait_for_the_update(&mut panel);
         assert!(updating(&panel));
@@ -2226,10 +2201,9 @@ mod tests {
             }
         }
         assert!(!open(&panel));
-        let canceled =
-            panel.app().ui.font_studio.as_ref().unwrap().install.running.as_ref().map(|running| running.canceled.load(super::Ordering::Acquire));
+        let canceled = panel.app().ui.font_studio.as_ref().unwrap().install.running.as_ref().map(|running| running.cancel.is_cancelled());
         assert_eq!(canceled, Some(true), "no later frame is needed");
-        let_go(held);
+        drop(held);
         crate::background::wait_lookups(&mut panel.app());
         assert_eq!(fonts.generation(), installed);
     }
