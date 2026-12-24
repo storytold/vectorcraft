@@ -1639,16 +1639,26 @@ mod tests {
     /// the pieces still meet. The overlap of a thin, sheared piece reaches across several cells.
     #[test]
     fn moved_warp_pieces_keep_their_corners_where_the_map_takes_them() {
-        let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / 400.0);
         let next = |p: Point| Point::new(p.x + p.x * p.x / 900.0, p.y + p.x * p.x / 300.0);
-        for xf in [Affine::IDENTITY, Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0])] {
+        // A Warp effect cuts 10 cells along each side, and an envelope 4 to 16. With 40, the overlap
+        // makes a piece about as large as one of 39 cells. With 100, some pieces also have the center
+        // of a cell of 97 or 103 cells, and with 128 that of a cell of 131.
+        let counts = [4_usize, 10, 11, 16, 40, 100];
+        // On the page the image is as large as its pixels, thin and sheared, and so large that the
+        // overlap of a piece is half a point. The last two are cut into equilateral pieces, not bent.
+        for (xf, bent, counts) in [
+            (Affine::IDENTITY, 400.0, &counts[..]),
+            (Affine::new([1.0, 0.0, -0.5, 0.001, 0.0, 0.0]), 400.0, &counts[..]),
+            (Affine::scale(20.0), 400.0, &counts[..]),
+            (Affine::new([20.0, 0.0, -10.0, 10.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[128][..]),
+            (Affine::new([60.0, 0.0, -30.0, 30.0 * 3.0_f64.sqrt(), 0.0, 0.0]), f64::INFINITY, &[100][..]),
+        ] {
+            let bend = |p: Point| Point::new(p.x, p.y + p.x * p.x / bent);
             let im = crate::ImageObject { key: "pic".into(), width: 400, height: 400, xf, link: None, placement: Default::default(), pixels: None };
             let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
-            // The pieces as they were cut, and scaled out of proportion since.
-            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5)] {
-                // A Warp effect cuts 10 cells along each side, and an envelope 4 to 16. With 40, the
-                // overlap makes a piece about as large as one of 39 cells.
-                for cells in [4_usize, 10, 11, 16, 40] {
+            // The pieces as they were cut, and scaled out of proportion and in proportion since.
+            for since in [Affine::IDENTITY, Affine::scale_non_uniform(3.0, 0.5), Affine::scale(0.1)] {
+                for &cells in counts {
                     let mut g = mesh_warp_image(&n, &im, &bend, cells, false, false);
                     g.transform(since, true);
                     let pieces = g.children().unwrap();
