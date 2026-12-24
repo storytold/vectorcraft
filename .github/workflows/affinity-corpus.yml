@@ -21,6 +21,7 @@ on:
       - "crates/engine/tests/support/affinity_docs.rs"
       - "xtask/affinity-corpus.sha256"
       - "xtask/src/affinity_corpus.rs"
+      - "xtask/src/main.rs"
       - "xtask/src/sha256.rs"
       - ".github/workflows/affinity-corpus.yml"
   workflow_dispatch:
