@@ -3692,6 +3692,31 @@ fn review6_baked_frame_preserves_lock() {
     }
 }
 
+/// A pattern fill or stroke that needs more tiles than a fill places is written as the shape filled
+/// with its art's color, with a warning, instead of as an empty clipping group.
+#[test]
+fn a_pattern_of_too_many_tiles_is_written_as_one_color() {
+    let tiled = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(1e-3) };
+    for (fill, stroke) in [(tiled.clone(), Paint::None), (Paint::None, tiled)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]));
+        let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, stroke);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        // Not [`write`]: the canvas draws the pattern, not the color that stands in for it.
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{:?}", out.warnings);
+        let back = crate::import(&out.bytes).unwrap().document;
+        let mut fills = vec![];
+        back.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { clipping: false, .. } | NodeKind::Compound { .. }) {
+                fills.extend(n.appearance.fill().and_then(|f| f.paint.color()));
+            }
+        });
+        assert!(!fills.is_empty() && fills.iter().all(|c| *c == Color::rgb(1.0, 0.0, 0.0)), "{fills:?}");
+    }
+}
+
 /// The symbols and pattern tiles that a placed document's art uses are in that document, and the file
 /// holds them as their art.
 #[test]

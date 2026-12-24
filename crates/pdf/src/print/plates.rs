@@ -384,6 +384,11 @@ impl<'a> Separator<'a> {
             _ => None,
         };
         for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
+            // An overprinting row without a paint on a plate is one cleared below
+            // ([`vectorcraft_doc::PatternDef::stand_in_paint`]).
+            if it.paint().is_none() {
+                *it.overprint_mut() = false;
+            }
             // Symbol overrides and live blends can change the brush's source ink before it draws.
             if let AppearanceItem::Stroke(st) = it
                 && st.overprint
@@ -1480,6 +1485,29 @@ mod mask_tests {
             });
         }
         assert_eq!(preserved, [blob]);
+    }
+
+    /// Every plate takes a dense pattern's color from the same row of its art: a row that overprints
+    /// without the plate's ink still counts there, and one that never had a paint doesn't.
+    #[test]
+    fn plates_take_the_stand_in_paint_of_a_pattern_from_one_row() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let square = |id: u64, paint: Paint, overprint: bool| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), shape, Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(n)
+        };
+        let ink = |c: f32, m: f32| Paint::solid(Color::cmyk(c, m, 0.0, 0.0));
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.patterns
+            .push(PatternDef::new("Tile", vec![square(901, Paint::None, true), square(902, ink(1.0, 0.0), true), square(903, ink(0.0, 1.0), false)]));
+        let separator = Separator::new(&d, &PrintSettings::default(), false);
+        let stand_in = |plate: &str| separator.plate(plate).pattern("Tile").unwrap().stand_in_paint(true);
+        assert!(matches!(stand_in("Cyan"), Some((Paint::Solid { .. }, true))), "{:?}", stand_in("Cyan"));
+        assert_eq!(stand_in("Magenta"), Some((Paint::None, true)));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use super::{
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
+use crate::scene::PATTERN_TILES;
 use vectorcraft_doc::PatternDef;
 
 #[cfg(test)]
@@ -640,7 +641,9 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// A fill as an object of its own: patterns as their tiles clipped to the path.
+    /// A fill as an object of its own: patterns as their tiles clipped to the path. One that isn't
+    /// found fills the path gray, and one that needs more tiles than a fill places fills it with one
+    /// paint of its art.
     fn fill_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer) {
         if direct_fill(&f.paint) {
             return self.path_object(path, rule, Some(f), None);
@@ -676,6 +679,15 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
+        let offsets = if invertible(*xf) { def.offsets_covering(xf.inverse().transform_rect_bbox(area)) } else { vec![] };
+        if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+            let (paint, overprint) = def.stand_in_paint(false).unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+            if !paint.is_none() {
+                self.warn(PATTERN_TILES);
+                self.path_object(path, rule, Some(&FillLayer { paint, overprint: f.overprint || overprint, ..f.clone() }), None);
+            }
+            return;
+        }
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;
@@ -689,20 +701,17 @@ impl<'a> Writer<'a> {
             self.line("*U");
         }
         let locked = self.locked;
-        self.tiles(def, *xf, area, locked);
+        self.tiles(def, *xf, &offsets, locked);
         self.lock(locked);
         self.line("Q");
     }
 
-    /// Write the tiles of `def`, placed by `paint_xf`, that reach `area`. Each is written in the
-    /// space its art is stored in, as the canvas draws it: its strokes, dashes, brush art and
-    /// symbols take the pattern's scale with it.
-    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, area: Rect, locked: bool) {
-        if !invertible(paint_xf) {
-            return;
-        }
+    /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).
+    /// Each is written in the space its art is stored in, as the canvas draws it: its strokes,
+    /// dashes, brush art and symbols take the pattern's scale with it.
+    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], locked: bool) {
         let to_art = self.to_art;
-        for o in def.offsets_covering(paint_xf.inverse().transform_rect_bbox(area)) {
+        for &o in offsets {
             self.to_art = to_art * paint_xf * def.instance_xf(o);
             for n in &def.art {
                 self.node(n, locked);

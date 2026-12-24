@@ -11,7 +11,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
-use vectorcraft_color::{BlendMode, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::stroke;
@@ -41,6 +41,7 @@ const FLAT_GRADIENTS: &str = "gradients are written as one colour, the average o
 const FLAT_CONTOUR_GRADIENTS: &str = "contour gradients in metafile output are converted to one colour, the average of their stops";
 const FLAT_PATTERNS: &str = "pattern fills are written as one colour";
 const TOO_MANY_TILES: &str = "pattern fills past 250,000 tiles in all are written as one colour";
+const DENSE_PATTERNS: &str = "pattern fills with more tiles than a fill places are written as one color";
 const TOO_MANY_GRADIENT_PIXELS: &str = "gradients past 64,000,000 pixels in all are written as one color";
 const TEXT_OUTLINES: &str = "type is written as outlines: it can't be searched, selected or read aloud as text";
 const PATTERN_TILES: &str = "pattern fills are written as their tiles, one shape each";
@@ -531,6 +532,17 @@ impl<'a> Scene<'a> {
                     self.tiles_left = 0;
                     self.warn(TOO_MANY_TILES);
                     self.flat_fill(bp, rule, paint, opacity);
+                    return;
+                }
+                // One fill past the limit takes nothing from what the others have left.
+                if offsets.is_empty()
+                    && let Some(def) = doc.pattern(pattern).filter(|def| def.exceeds_tile_limit(*xf, area))
+                {
+                    let paint = def.stand_in_paint(false).map_or_else(|| Paint::solid(Color::gray(0.5)), |(p, _)| p);
+                    if !paint.is_none() {
+                        self.warn(DENSE_PATTERNS);
+                        self.flat_fill(bp, rule, &paint, opacity);
+                    }
                     return;
                 }
                 self.tiles_left -= count;

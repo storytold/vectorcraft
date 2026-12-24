@@ -55,6 +55,9 @@ const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
 const MAX_DEVICE_N: usize = 32;
 const MISSING_PATTERN: &str = "missing patterns are written as mid-grey";
+pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color";
+const PATTERN_OFF_PLATE: &str =
+    "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
@@ -941,7 +944,13 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => self.field_image(g, bounds, area),
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
-                Some(def) => self.tiles(def, *xf, area),
+                Some(def) => {
+                    let offsets = if invertible(*xf) { def.offsets_covering(xf.inverse().transform_rect_bbox(area)) } else { vec![] };
+                    if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
+                        self.dense_pattern(def, bounds, area);
+                    }
+                    self.tiles(def, *xf, &offsets);
+                }
                 None => {
                     self.warn(MISSING_PATTERN);
                     self.set_ink(Ink::Process(Space::Gray, [0.5, 0.0, 0.0, 0.0]));
@@ -957,15 +966,13 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Draw the tiles of `def`, placed by `paint_xf`, that reach `area` (inside the current clip).
-    /// Each is drawn in the space its art is stored in, under the tile's placement, as the canvas
-    /// draws it: its strokes, dashes, brush art and symbols take the pattern's scale with it.
-    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, area: Rect) {
-        if !invertible(paint_xf) {
-            return;
-        }
+    /// Draw the tiles of `def`, placed by `paint_xf`, at `offsets`
+    /// ([`PatternDef::offsets_covering`]), inside the current clip. Each is drawn in the space its
+    /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
+    /// brush art and symbols take the pattern's scale with it.
+    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
         let (region, placed) = (self.region, self.placed);
-        for o in def.offsets_covering(paint_xf.inverse().transform_rect_bbox(area)) {
+        for &o in offsets {
             if self.size() >= self.max_body {
                 self.warn(TOO_LARGE);
                 break;
@@ -988,6 +995,26 @@ impl<'a> Scene<'a> {
             }
         }
         (self.region, self.placed) = (region, placed);
+    }
+
+    /// Fill `area` with one paint for pattern `def`, which needs more tiles than a fill places.
+    fn dense_pattern(&mut self, def: &PatternDef, bounds: Rect, area: Rect) {
+        match def.stand_in_paint(self.plate) {
+            Some((Paint::None, _)) => {}
+            // Gray on a plate is the plate's own ink, which the art may not use.
+            None if self.plate => self.warn(PATTERN_OFF_PLATE),
+            found => {
+                self.warn(PATTERN_TILES);
+                let (p, overprint) = found.unwrap_or_else(|| (Paint::solid(Color::gray(0.5)), false));
+                // Overprinting paper white puts no ink on the plate.
+                if self.plate && (overprint || self.keep_below) && vectorcraft_doc::overprint::is_white(&p) {
+                    return;
+                }
+                let on = self.overprint_on(self.overprints(overprint, &p));
+                self.paint_area(&p, bounds, area);
+                self.overprint_off(on);
+            }
+        }
     }
 
     /// Fill rectangle `r` (a little larger, so its edges fall outside any clip it fills).

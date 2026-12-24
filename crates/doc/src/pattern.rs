@@ -424,6 +424,26 @@ impl PatternDef {
         self.art.iter().map(bare).collect()
     }
 
+    /// Whether [`Self::instances_in`] gives no instances for the same arguments because the walk over
+    /// `region` would visit more tile positions than a fill places. `false` for a pattern without
+    /// art, a placement that can't be inverted and a region that isn't finite, which draw nothing.
+    pub fn exceeds_tile_limit(&self, paint_xf: Affine, region: Rect) -> bool {
+        let inverse = paint_xf.inverse();
+        !self.art.is_empty() && inverse.is_finite() && region.is_finite() && self.covering_ranges(inverse.transform_rect_bbox(region)).is_none()
+    }
+
+    /// One paint for a fill whose tiles aren't placed ([`Self::exceeds_tile_limit`]), and whether it
+    /// overprints: the first solid fill or stroke its art shows, or the first visible stop of a
+    /// gradient. `Paint::None` for art that paints nothing, and `None` for art whose color isn't
+    /// looked up (images, symbols, type, brushed strokes and other patterns). In a document
+    /// separated for one plate (`plate`), an overprinting item without a paint is one that puts no
+    /// ink on that plate, and is the first there too, so that every plate takes the same item.
+    pub fn stand_in_paint(&self, plate: bool) -> Option<(Paint, bool)> {
+        let mut other = false;
+        let first = self.art.iter().find_map(|a| first_paint(a, plate, &mut other));
+        first.or_else(|| (!other).then_some((Paint::None, false)))
+    }
+
     /// Place tiles for an envelope, reserving their artwork before cloning them in a bounded expansion.
     pub fn instances_in_for_warp(&self, paint_xf: Affine, region: Rect) -> Option<Vec<Node>> {
         self.place_tiles(paint_xf, region, false.into(), true)
@@ -450,6 +470,47 @@ impl PatternDef {
             }
         }
         Some(out)
+    }
+}
+
+/// The first color `n` shows and whether it overprints, for [`PatternDef::stand_in_paint`]; `other`
+/// is set where it shows art that has none to give.
+fn first_paint(n: &Node, plate: bool, other: &mut bool) -> Option<(Paint, bool)> {
+    if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return None;
+    }
+    // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
+    let image = matches!(n.kind, NodeKind::Image(_));
+    let shows = |i: &&AppearanceItem| {
+        i.visible()
+            && i.opacity() > 0.0
+            && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+            && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
+    };
+    for i in n.appearance.items.iter().filter(shows) {
+        match i.paint() {
+            Paint::None if plate && i.overprint() => return Some((Paint::None, true)),
+            Paint::None => {}
+            _ if matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) => *other = true,
+            p @ Paint::Solid { .. } => return Some((p.clone(), i.overprint())),
+            Paint::Gradient(g) => {
+                if let Some(s) = g.gradient.stops.iter().find(|s| s.opacity > 0.0) {
+                    // A spot ink mixed with process inks is written as the mix looks.
+                    let (swatch, tint) = if s.plates.is_some() { (None, 1.0) } else { (s.swatch.clone(), s.tint) };
+                    return Some((Paint::Solid { color: s.color, swatch, tint }, i.overprint()));
+                }
+            }
+            Paint::Pattern { .. } => *other = true,
+        }
+    }
+    match &n.kind {
+        // A compound path's members are drawn with its own paints.
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => None,
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().find_map(|c| first_paint(c, plate, other)),
+        _ => {
+            *other = true;
+            None
+        }
     }
 }
 
@@ -5250,6 +5311,92 @@ mod tests {
         assert!(def.offsets_covering(Rect::new(1e18, 0.0, 1e18, 1e12)).is_empty());
         let tiny = Affine::scale(1e-20);
         assert!(def.instances_in(tiny, Rect::new(0.0, 0.0, 100.0, 100.0)).is_empty());
+    }
+
+    /// Only a fill that needs too many tiles exceeds the limit: one that draws nothing for another
+    /// reason (no art, a collapsed placement, a region that isn't finite) doesn't.
+    #[test]
+    fn a_fill_of_too_many_tiles_exceeds_the_tile_limit() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert!(!def.exceeds_tile_limit(Affine::IDENTITY, region));
+        // A tile of 0.01 pt: a hundred million positions.
+        assert!(def.exceeds_tile_limit(Affine::scale(1e-3), region));
+        assert!(def.exceeds_tile_limit(Affine::scale(1e-20), region));
+        assert!(!def.exceeds_tile_limit(Affine::scale(0.0), region));
+        assert!(!def.exceeds_tile_limit(Affine::IDENTITY, Rect::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 10.0)));
+        assert!(!PatternDef::new("empty", vec![]).exceeds_tile_limit(Affine::scale(1e-3), region));
+    }
+
+    /// The paint that stands in for a pattern is the first one its art shows; art that paints
+    /// nothing gives no paint, and art without a color of its own gives none to use.
+    #[test]
+    fn the_stand_in_paint_is_the_first_the_art_shows() {
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let square = |fill: Paint, stroke: Paint| {
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, stroke, 1.0))
+        };
+        let of = |art: Vec<Node>, plate: bool| PatternDef::new("p", art.into_iter().map(Arc::new).collect()).stand_in_paint(plate);
+        let stand_in = |art: Vec<Node>| of(art, false).map(|(p, _)| p);
+        let hidden = Node { visible: false, ..square(red.clone(), Paint::None) };
+        let clear = Node { opacity: 0.0, ..square(red.clone(), Paint::None) };
+        let frame = square(Paint::None, Paint::None);
+        let lines = Node::group(NodeId(2), vec![Arc::new(square(Paint::None, blue.clone()))]);
+        assert_eq!(stand_in(vec![frame.clone(), hidden.clone(), clear.clone(), lines, square(red.clone(), Paint::None)]), Some(blue));
+        assert_eq!(stand_in(vec![frame.clone(), hidden, clear]), Some(Paint::None));
+        let mut brushed = square(Paint::None, red.clone());
+        for i in &mut brushed.appearance.items {
+            if let AppearanceItem::Stroke(s) = i {
+                s.brush = Some("Leaves".into());
+            }
+        }
+        assert_eq!(stand_in(vec![brushed]), None, "the brush draws its own art");
+        // On a plate, an overprinting item left without a paint is the first one with no ink there.
+        let mut cleared = frame.clone();
+        cleared.appearance.items.iter_mut().for_each(|i| *i.overprint_mut() = true);
+        let mut over = square(red.clone(), Paint::None);
+        over.appearance.items.iter_mut().for_each(|i| *i.overprint_mut() = true);
+        assert_eq!(of(vec![cleared.clone(), over.clone()], true), Some((Paint::None, true)));
+        assert_eq!(of(vec![cleared, over], false), Some((red.clone(), true)));
+        let symbol = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+        assert_eq!(stand_in(vec![frame, symbol]), None);
+        // A photo's own fill row doesn't draw until an effect gives it a shape.
+        let im = crate::ImageObject {
+            key: "photo".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut photo = Node::new(NodeId(4), NodeKind::Image(Box::new(im)));
+        photo.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+        assert_eq!(stand_in(vec![photo.clone()]), None);
+        let shape = crate::Effect { id: "convertToShape.rectangle".into(), params: Default::default(), visible: true };
+        photo.appearance.fill_mut().unwrap().effects.push(shape);
+        assert_eq!(stand_in(vec![photo]), Some(red));
+    }
+
+    /// A gradient's stand-in paint is its first visible stop, with the stop's swatch unless the stop
+    /// mixes that ink with process inks.
+    #[test]
+    fn the_stand_in_paint_of_a_gradient_is_its_first_visible_stop() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+        let clear = GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::BLACK) };
+        let gold = GradientStop { swatch: Some("Gold".into()), tint: 0.2, ..GradientStop::new(0.5, Color::WHITE) };
+        let mixed = GradientStop { plates: Some([1.0, 0.0, 0.0, 0.0]), ..gold.clone() };
+        let stand_in = |stops: Vec<GradientStop>| {
+            let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(ramp, Paint::None, 0.0));
+            PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false).map(|(p, _)| p)
+        };
+        let last = GradientStop::new(1.0, Color::BLACK);
+        let linked = Paint::Solid { color: Color::WHITE, swatch: Some("Gold".into()), tint: 0.2 };
+        assert_eq!(stand_in(vec![clear.clone(), gold, last.clone()]), Some(linked));
+        assert_eq!(stand_in(vec![clear.clone(), mixed, last]), Some(Paint::solid(Color::WHITE)));
+        let faded = GradientStop { offset: 1.0, ..clear.clone() };
+        assert_eq!(stand_in(vec![clear, faded]), Some(Paint::None));
     }
 
     #[test]
