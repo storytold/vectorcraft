@@ -1845,15 +1845,15 @@ fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData
 
 /// Does path, compound path or group `object` with `appearance`'s effects draw every outline of its
 /// drawn look `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other), and
-/// does `look` show and paint every outline that `object` paints (a hidden `object`'s look is hidden
-/// with it, and need only paint them)? `false` for anything else: a look holding other than paths,
-/// outlines too detailed to compare.
+/// does `look` show and paint every outline that `object` paints, and no others (a hidden `object`'s
+/// look is hidden with it, and need only paint them)? `false` for anything else: a look holding other
+/// than paths, outlines too detailed to compare.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bool {
     /// An outline of the object, flattened.
     struct Live {
         lines: Vec<kurbo::Line>,
         bounds: kurbo::Rect,
-        /// Must the look show it, and does it?
+        /// Must the look show it, as the object paints it, and does it?
         needed: bool,
         shown: bool,
     }
@@ -1975,7 +1975,8 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
     // compared first, then the points, all from one budget for the object.
     let boxed = |a: kurbo::Rect, b: kurbo::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= OUTLINE_TOLERANCE);
     let mut budget = MAX_OUTLINE_PAIRS;
-    // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's.
+    // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's:
+    // one the object paints where the look draws it, so that no art of the look is lost.
     for (t, draws) in &theirs {
         let Some(t) = segments(t, &mut lines_left) else { return false };
         let Some(r) = bounds(&t) else { return false };
@@ -1985,7 +1986,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
             budget = left;
             if boxed(r, o.bounds) && near(&t, &o.lines, &mut budget) && near(&o.lines, &t, &mut budget) {
                 o.shown |= *draws;
-                drawn = true;
+                drawn |= o.needed || !*draws;
             }
         }
         if !drawn {

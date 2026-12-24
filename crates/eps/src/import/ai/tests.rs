@@ -10702,6 +10702,9 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
     let members = format!("u\n{RED}{}f\n{BLUE}{}f\nU\n", flat(first), flat(second));
     let shown = |amount: f64| [format!("{RED}{}f\n", puckered(first, center, amount)), format!("{BLUE}{}f\n", puckered(second, center, amount))];
     let group = object(&shown(40.0).concat(), &members);
+    // The same group with a second square that paints nothing, in its look too.
+    let unpainted = format!("u\n{RED}{}f\n{}n\nU\n", flat(first), flat(second));
+    let unpainted_too = object(&format!("{}{}n\n", shown(40.0)[0], puckered(second, center, 40.0)), &unpainted);
     // A path hidden with its look.
     let hidden_path = format!("1 Xw\n{}0 Xw\n", path(-50.0));
     for (what, r, amount, children) in [
@@ -10713,6 +10716,7 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
         ("a large path", read(&styles(35.0, BLUE_FILL), &big), 35.0, 0),
         ("a compound path", read(&styles(-30.0, BLUE_FILL), &ring), -30.0, 2),
         ("a group", read(&styles(40.0, None), &group), 40.0, 2),
+        ("a group with a member without paint", read(&styles(40.0, None), &unpainted_too), 40.0, 2),
     ] {
         assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{what}: {:?}", r.warnings);
         let a = art(&r.doc);
@@ -10724,7 +10728,8 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
 
     // A look of another amount, a gradient (which stays where it is placed), and a group whose look
     // leaves out a member or has one that moved about its own center, keep the drawn look. So does
-    // one whose look has the outline only hidden, in a hidden group or painted with nothing.
+    // one whose look has the outline only hidden, in a hidden group or painted with nothing, and one
+    // whose look paints an outline that the object, or a member of the group, doesn't.
     let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
     let shaded = members.replace(BLUE, "Bb\n1 (G) 5 5 0 10 1 0 0 1 0 0 Bg\n").replacen("f\nU\n", "f\n0 BB\nU\n", 1);
     let own_center = format!("{RED}{}f\n{}", puckered(first, [5.0, 5.0], 40.0), shown(40.0)[1]);
@@ -10739,6 +10744,8 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
         ("an outline in a hidden group", read(&styles(-50.0, BLUE_FILL), &object(&format!("1 Xw\nu\n0 Xw\n{BLUE}{outline}f\nU\n0 Xw\n"), &rect))),
         ("an outline without paint", read(&styles(-50.0, BLUE_FILL), &object(&format!("{outline}n\n"), &rect))),
         ("a hidden member", read(&styles(40.0, None), &object(&format!("{}1 Xw\n{}0 Xw\n", shown(40.0)[0], shown(40.0)[1]), &members))),
+        ("an outline only the look paints", read(&styles(-50.0, None), &path(-50.0))),
+        ("a member only the look paints", read(&styles(40.0, None), &object(&shown(40.0).concat(), &unpainted))),
     ] {
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "{what}: {a:#?}");
