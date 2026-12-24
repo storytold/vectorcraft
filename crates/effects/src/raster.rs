@@ -17,6 +17,9 @@ use crate::util::{flag, num, text};
 /// Effect › Rasterize's id.
 pub const RASTERIZE: &str = "rasterize";
 
+/// The largest Gaussian Blur radius drawn, in points; a larger stored radius is drawn as this one.
+pub const GAUSSIAN_BLUR_MAX_RADIUS: f64 = 1000.0;
+
 /// A painted effect, in document units. `blur` is Illustrator's blur distance; the renderer uses
 /// a Gaussian with σ = blur / 2 (so the visible spread is about 1.5 × blur).
 #[derive(Clone, Debug, PartialEq)]
@@ -506,7 +509,9 @@ pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
                     center: text(&p, "source", "edge").eq_ignore_ascii_case("center"),
                 },
                 "stylize.feather" => RasterFx::Feather { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0) },
-                "blur.gaussian" => RasterFx::GaussianBlur { radius: num(&p, "radius", 5.0).clamp(0.0, 1000.0), linear: flag(&p, "linear", false) },
+                "blur.gaussian" => {
+                    RasterFx::GaussianBlur { radius: num(&p, "radius", 5.0).clamp(0.0, GAUSSIAN_BLUR_MAX_RADIUS), linear: flag(&p, "linear", false) }
+                }
                 RASTERIZE => RasterFx::Rasterize(Rasterize::parse(&p)),
                 id => RasterFx::Pixel(pixel::parse(id, &p)?),
             })

@@ -379,7 +379,7 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::effect_params::{GLASS, RADIAL_BLUR, ROUGH_PASTELS, SCRIBBLE, TEXTURIZER};
+    use super::super::effect_params::{GAUSSIAN_BLUR, GLASS, RADIAL_BLUR, ROUGH_PASTELS, SCRIBBLE, TEXTURIZER};
     use super::super::tests_warp::{json_fields, set};
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
@@ -497,6 +497,103 @@ mod tests {
             assert!(!still_open(&panel, dialog), "{effect}");
             assert_eq!(live(&panel, id, effect), stored, "{effect}: OK without an edit keeps the stored numbers");
             assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "{effect}: OK without an edit adds no undo step");
+        }
+    }
+
+    /// Gaussian Blur's Radius and Radial Blur's Amount have a slider beside their number field. A drag to an end gives
+    /// that end, so the radius never becomes 0, and the live preview follows. A field refuses a number that the effect
+    /// draws as another one, and the Radius field takes a radius past the slider. OK stores the number, and the dialog
+    /// shows it again.
+    #[test]
+    fn blur_dialogs_have_a_slider_beside_their_field() {
+        // The text typed last, the number it stores and the slider's value at it.
+        let radius = ("Radius", "radius", 0.1, 250.0, 5.0, ("600 pt", 600.0, 250.0), (1000.0, 1001.0));
+        let amount = ("Amount", "amount", 1.0, 100.0, 10.0, ("12.5", 12.5, 12.5), (100.0, 101.0));
+        for (effect, row) in [(GAUSSIAN_BLUR, radius), (RADIAL_BLUR, amount)] {
+            let (label, key, low, high, default, (text, typed, thumb), (most, past)) = row;
+            let (mut panel, dialog, id) = open(effect);
+            let near = |value: Option<f64>, want: f64| value.is_some_and(|v| (v - want).abs() < 1e-6);
+            let slider = |panel: &Panel| panel.numeric_role(label, Role::SLIDER).and_then(|n| n.value);
+            assert!(panel.shows_role(label, Role::SLIDER), "{effect}: {label} has a slider");
+            assert_eq!(panel.numeric_role(label, Role::SLIDER).map(|n| n.range), Some(low..=high), "{effect}");
+            assert!(near(slider(&panel), default), "{effect}: the slider opens at {:?}", slider(&panel));
+
+            for (by, end) in [(400.0, high), (-400.0, low)] {
+                panel.drag_hold_role(label, Role::SLIDER, egui::vec2(by, 0.0));
+                panel.release();
+                let field = json_fields(&panel.app(), dialog)[key].as_f64();
+                assert!(near(field, end), "{effect}: {label} dragged to {end} gives {field:?}");
+                let drawn = live(&panel, id, effect)[key].as_f64();
+                assert!(near(drawn, end), "{effect}: {label} dragged to {end} previews {drawn:?}");
+            }
+
+            let ctx = panel.app().ui_ctx.clone().unwrap();
+            let refused = |panel: &Panel, value: f64| {
+                let app = panel.app();
+                app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, key, json!(value))).is_err()
+            };
+            assert!(refused(&panel, past), "{effect}: {label} refuses {past}");
+            assert!(refused(&panel, -1.0), "{effect}: {label} refuses -1");
+            set(&panel.app(), dialog, key, json!(most));
+            assert_eq!(json_fields(&panel.app(), dialog)[key].as_f64(), Some(most), "{effect}: {label} takes {most}");
+            panel.frame();
+
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.key(Key::Tab, Modifiers::NONE);
+            assert!(near(json_fields(&panel.app(), dialog)[key].as_f64(), typed), "{effect}: {text} typed in {label}");
+            assert!(near(slider(&panel), thumb), "{effect}: the slider at {text} is {:?}", slider(&panel));
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            assert!(!still_open(&panel, dialog), "{effect}");
+            assert!(near(live(&panel, id, effect)[key].as_f64(), typed), "{effect}: OK stores {label}");
+
+            panel.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            panel.frame();
+            let dialog = panel.app().effect_dialogs.effect.as_ref().unwrap().id;
+            assert!(near(json_fields(&panel.app(), dialog)[key].as_f64(), typed), "{effect}: {label} reopens");
+            assert!(near(slider(&panel), thumb), "{effect}: {label}'s slider reopens at {:?}", slider(&panel));
+        }
+    }
+
+    /// Near the left end of Gaussian Blur's slider, a drag reaches the radii below a point.
+    #[test]
+    fn gaussian_blurs_slider_reaches_radii_below_a_point() {
+        let (mut panel, dialog, _) = open(GAUSSIAN_BLUR);
+        let rail = panel.rect_role("Radius", Role::SLIDER);
+        panel.drag_hold_between(rail.center(), egui::pos2(rail.left() + rail.width() * 0.15, rail.center().y));
+        panel.release();
+        let radius = json_fields(&panel.app(), dialog)["radius"].as_f64().unwrap();
+        assert!(radius > 0.1 && radius < 1.0, "{radius}");
+    }
+
+    /// A blur saved with a number past what its field takes keeps it when OK is clicked without an edit.
+    #[test]
+    fn blur_dialogs_keep_a_stored_number_past_their_field() {
+        for (effect, key, stored) in [(GAUSSIAN_BLUR, "radius", 5000.0), (RADIAL_BLUR, "amount", 250.0)] {
+            let (mut panel, dialog, id) = open(effect);
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            assert!(!still_open(&panel, dialog), "{effect}");
+            {
+                let mut app = panel.app();
+                let state = app.session.doc_mut().unwrap();
+                let doc = std::sync::Arc::make_mut(&mut state.doc);
+                doc.node_mut(id).unwrap().appearance.effects[0].params[key] = json!(stored);
+            }
+            let undo = panel.app().session.active().unwrap().history.undo.len();
+            panel.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            panel.frame();
+            let dialog = panel.app().effect_dialogs.effect.as_ref().unwrap().id;
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            assert!(!still_open(&panel, dialog), "{effect}");
+            assert_eq!(live(&panel, id, effect)[key].as_f64(), Some(stored), "{effect}: the stored {key} stays");
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "{effect}: no undo step");
         }
     }
 

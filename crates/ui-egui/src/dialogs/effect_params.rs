@@ -81,6 +81,10 @@ pub(super) const PUCKER_BLOAT: &str = "distort.puckerBloat";
 pub(super) const TWEAK: &str = "distort.tweak";
 /// Drop Shadow (Effect › Stylize › Drop Shadow…).
 pub(super) const DROP_SHADOW: &str = "stylize.dropShadow";
+/// The Gaussian Blur effect (Effect › Blur › Gaussian Blur…).
+pub(super) const GAUSSIAN_BLUR: &str = "blur.gaussian";
+/// The radii of Gaussian Blur's slider, in points.
+const GAUSSIAN_BLUR_TRACK: RangeInclusive<f64> = 0.1..=250.0;
 /// The Radial Blur effect (Effect › Blur › Radial Blur…).
 pub(super) const RADIAL_BLUR: &str = "blur.radial";
 /// Film Grain (Effect › Artistic › Film Grain…).
@@ -214,7 +218,11 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
             let n = n.as_f64()?;
-            if vectorcraft_effects::is_length(id, key, relative) {
+            if (id, key) == (GAUSSIAN_BLUR, "radius") {
+                blur_radius_row(key, label, n).length(cx.lengths)
+            } else if let (RADIAL_BLUR, "amount", Some(track)) = (id, key, vectorcraft_effects::number_range(id, key)) {
+                Param::new(key, label, ParamKind::range(*track.start(), *track.end(), n, SliderScale::Linear)).decimals(2).arrow_step(1.0)
+            } else if vectorcraft_effects::is_length(id, key, relative) {
                 Param::number(key, label, n, 1.0, 2).length(cx.lengths)
             } else if let Some(range) = vectorcraft_effects::raster_px_range(id, key) {
                 Param::number(key, label, n, 1.0, 0).bounds(Some(*range.start()), Some(*range.end())).unit(UnitKind::Pixels)
@@ -240,6 +248,13 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
         _ => return None,
     })
+}
+
+/// Gaussian Blur's Radius row, in points: a slider over [`GAUSSIAN_BLUR_TRACK`] on a logarithmic scale, whose low end
+/// moves by less than a point, and a number field that takes every radius the effect draws.
+fn blur_radius_row(key: &str, label: String, default: f64) -> Param {
+    let (low, high) = GAUSSIAN_BLUR_TRACK.into_inner();
+    Param::new(key, label, ParamKind::range(low, high, default, SliderScale::Log)).numeric_range(0.0..=vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS)
 }
 
 /// The Scaling or Relief row of a texture surface: a slider over `track`, the range the effect draws, and a number field
