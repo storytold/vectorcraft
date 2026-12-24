@@ -436,17 +436,9 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         let count = cores.iter().filter(|c| dist2(c.color, *color) < one2).count();
         count as f64 >= least && palette.iter().all(|q| dist2(*q, *color) >= apart2)
     });
-    let mut found: Vec<Rgb> = Vec::new();
-    for (i, &(color, ground)) in groups.iter().enumerate() {
-        // A thinner part of another stroke is of that stroke's color.
-        let part_of = |o: Rgb| along(color, ground, o).0 < 1.0 && off_blend2(color, ground, o) < off2;
+    groups.retain(|&(color, _)| {
         let of = |c: &&Core| dist2(c.color, color) < one2;
         let count = cores.iter().filter(of).count();
-        let clear = 2 * cores.iter().filter(of).filter(|c| c.clear).count() > count;
-        let thinned = !clear && groups.iter().enumerate().any(|(j, (o, _))| j != i && part_of(*o));
-        if thinned || found.iter().any(|q| dist2(*q, color) < apart2) {
-            continue;
-        }
         // A known color that rings past itself along an edge is no color of its own.
         if noise >= 1.0 {
             let looked_at = cores.iter().filter(of).step_by(count / RINGS + 1);
@@ -456,7 +448,7 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
                 (rings + usize::from(palette.iter().any(|q| off_ring2(c.color, *q, &around) < BLEND_OFF.powi(2))), all + 1)
             });
             if 2 * rings > all {
-                continue;
+                return false;
             }
         }
         // The corner of a gradient is narrow as well, but most of its color lies in wide areas, and too
@@ -468,7 +460,17 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
             let (cx, cy) = cell(c.x, c.y);
             !(cx.saturating_sub(1)..cx + 2).any(|x| (cy.saturating_sub(1)..cy + 2).any(|y| cells.contains(&(x, y))))
         };
-        if shaded.len() <= count || cores.iter().filter(of).filter(away).count() as f64 >= least {
+        shaded.len() <= count || cores.iter().filter(of).filter(away).count() as f64 >= least
+    });
+    let mut found: Vec<Rgb> = Vec::new();
+    for (i, &(color, ground)) in groups.iter().enumerate() {
+        // A thinner part of another stroke is of that stroke's color.
+        let part_of = |o: Rgb| along(color, ground, o).0 < 1.0 && off_blend2(color, ground, o) < off2;
+        let of = |c: &&Core| dist2(c.color, color) < one2;
+        let count = cores.iter().filter(of).count();
+        let clear = 2 * cores.iter().filter(of).filter(|c| c.clear).count() > count;
+        let thinned = !clear && groups.iter().enumerate().any(|(j, (o, _))| j != i && part_of(*o));
+        if !thinned && found.iter().all(|q| dist2(*q, color) >= apart2) {
             found.push(color);
         }
     }
@@ -711,6 +713,19 @@ mod tests {
         assert_eq!(thin_colours(&shape(0, 0), 60, 40, &[INK], 8), vec![TEAL]);
         let strokes = image(|x, y| if (x % 12 < 2 && x > 6) || (x < 46 && y < 38 && x >= 22 && y >= 10) { TEAL } else { [255; 3] });
         assert_eq!(thin_colours(&strokes, 60, 40, &[INK], 8), vec![TEAL]);
+    }
+
+    /// A stroke whose color lies between white and the color of a gradient's corner is no thinner part of
+    /// that corner, which adds no color itself.
+    #[test]
+    fn the_corner_of_a_gradient_takes_no_color_from_a_stroke() {
+        const LIGHT: [u8; 3] = [150, 220, 220];
+        let art = image(|x, y| match x {
+            4..44 if y.abs_diff(20) < 13 && x + 3 * y.abs_diff(20) < 44 => [20, 140 + 3 * y as u8, 130 + 3 * y as u8],
+            54 | 55 if (4..36).contains(&y) => LIGHT,
+            _ => [255; 3],
+        });
+        assert_eq!(thin_colours(&art, 60, 40, &[INK], 8), vec![LIGHT]);
     }
 
     /// Strokes keep their color when a gradient some way off them passes through it.

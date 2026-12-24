@@ -435,7 +435,7 @@ thread_local! {
 }
 
 /// Adds the colours too small to be found at first to `palette`, thin strokes' up to `most` colours in
-/// all, and returns whether there were any, and how many (the last ones) are thin strokes'.
+/// all, and returns whether there were any but those, and how many (the last ones) are thin strokes'.
 fn add_small_colours(pix: &[Px], w: usize, h: usize, residual: &[f32], palette: &mut Vec<[u8; 3]>, most: usize) -> (bool, usize) {
     // Some show up as pixels nothing explains.
     let extra = unexplained_colours(pix, w, h, residual, palette);
@@ -450,7 +450,7 @@ fn add_small_colours(pix: &[Px], w: usize, h: usize, residual: &[f32], palette: 
     let thin = if room > 0 { thin_colours(pix, w, h, palette, room) } else { Vec::new() };
     let strokes = thin.len();
     palette.extend(thin);
-    (any || strokes > 0, strokes)
+    (any, strokes)
 }
 
 /// Trace a flat-colour logo.
@@ -487,12 +487,17 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
     let mut soften = true;
     let (mut planes, mut switched) = if params.logo_colors.is_empty() && palette.len() < MAX_COLOURS {
         let (any, strokes) = add_small_colours(&pix, w, h, &residual, &mut palette, params.colors as usize);
-        if any {
+        if any || strokes > 0 {
+            let (known, thin) = palette.split_at(palette.len() - strokes);
             // (A stroke a pixel wide is lost in the blur, so its color alone does not call for it.)
-            soften = strokes == 0 || is_aliased(&planes, &switched, w, h);
+            if any && strokes > 0 {
+                let (planes, _, switched) = unmix(&pix, w, h, &classes_for(known, own_white));
+                soften = is_aliased(&planes, &switched, w, h);
+            } else if strokes > 0 {
+                soften = is_aliased(&planes, &switched, w, h);
+            }
             classes = classes_for(&palette, own_white);
             let (mut planes, _, switched) = unmix(&pix, w, h, &classes);
-            let (known, thin) = palette.split_at(palette.len() - strokes);
             let beside = beside_strokes(&pix, w, h, known, thin);
             unmix_flat_areas(&mut planes, &pix, (w, h), &classes, known.len()..palette.len(), beside.as_deref());
             (planes, switched)

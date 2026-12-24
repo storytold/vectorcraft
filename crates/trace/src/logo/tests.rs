@@ -897,6 +897,31 @@ fn thin_colors_stay_within_the_colors_setting() {
     }
 }
 
+/// Without any blended pixels, a disc is as smooth beside small squares and a line a pixel wide, whose
+/// colors are both found after the solid ones, as it is alone.
+#[test]
+fn a_hard_edged_disc_stays_smooth_beside_small_colors_and_thin_lines() {
+    let disc = |small: bool, line: bool| {
+        let img = Raster::from_fn(300, 300, |x, y| {
+            let d = (f64::from(x) + 0.5 - 40.0).hypot(f64::from(y) + 0.5 - 50.0);
+            let c = match (x, y) {
+                _ if d <= 28.0 => RED,
+                (80..110, 20..25) if small && x % 10 < 5 => BLUE,
+                (75..115, 85) if line => GREEN,
+                _ => [255; 3],
+            };
+            [c[0], c[1], c[2], 255]
+        });
+        let res = trace(&img, &TraceParams { ignore_white: true, ..logo_params() });
+        let red = res.paths.iter().find(|p| near(p.color, RED, 12)).unwrap();
+        (red.path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>(), res.palette)
+    };
+    let (alone, _) = disc(false, false);
+    let (beside, palette) = disc(true, true);
+    assert!(palette.iter().any(|p| near(*p, BLUE, 12)), "{palette:?}");
+    assert_eq!(beside, alone);
+}
+
 #[test]
 fn a_hard_edged_source_still_gets_smooth_circles() {
     // No anti-aliasing at all: every pixel is exactly one colour.
