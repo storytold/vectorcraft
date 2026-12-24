@@ -8714,13 +8714,20 @@ fn a_copied_area_type_object_is_framed_where_its_own_art_path_is() {
 /// its baseline 7 points below the frame's top.
 fn area_document(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> String {
     let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(x0, y0, x1, y1));
-    let ((x, y), n) = (canvas(x0, y1 - 7.0), text.len() + 1);
+    let story = story(&format!("{text}\r"), &[0], "/0 0", "/1 8.0");
+    laid_out_in_a_line(&document_of(&[frame], &[story]), 0, canvas(x0, y1 - 7.0), text.len() + 1)
+}
+
+/// The text document `doc` with the story of frame `frame` laid out in one line of `n` characters,
+/// which starts at `(x, y)` on the canvas.
+fn laid_out_in_a_line(doc: &str, frame: usize, (x, y): (f64, f64), n: usize) -> String {
+    let story = format!("/1 << /0 [ << /0 {frame} >> ]");
+    assert_eq!(doc.matches(&story).count(), 1, "one story of frame {frame}");
     let line = format!(
         "/2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ {x} {y} ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
          << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 {n} >> >> ] >> ] >> ] >> ] >> ] >> ]"
     );
-    let story = story(&format!("{text}\r"), &[0], "/0 0", "/1 8.0");
-    document_of(&[frame], &[story.replace("/1 << /0 [ << /0 0 >> ]", &format!("/1 << /0 [ << /0 0 >> ] {line}"))])
+    doc.replace(&story, &format!("{story} {line}"))
 }
 
 /// The text object of frame `frame` of story `story`, its frame `[x0, y0, x1, y1]` drawn by the
@@ -11194,11 +11201,13 @@ fn a_painted_text_frame_in_a_symbol_keeps_its_paint() {
     // GUARDS: a symbol came in with the type of a text object whose frame is painted, but without the
     // frame's paint and with no note, alone and beside styled type whose look has copies of it.
     let styled = format!("{}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", copies_look(), on_comment_lines(&text_object(0)));
+    // Only type that the file lays out in lines gets a taller frame.
+    let doc = laid_out_in_a_line(&symbol_text_document(false), 1, (10.0, 27.0), "Area type".len() + 1);
     // The second frame is too short for its type, which gets a taller one: the paint is on a path beside it.
     for (at, paths) in [([10.0, 20.0, 50.0, 40.0], 0), ([10.0, 20.0, 50.0, 23.0], 1)] {
         for (beside, texts) in [("", 1), (styled.as_str(), 2)] {
             let body = framed_object(1, 0, at, RED_FILL, "f") + beside;
-            let (art, notes) = tag_art(&symbol_text_document(false), &rim_style(""), &body);
+            let (art, notes) = tag_art(&doc, &rim_style(""), &body);
             let art = art.unwrap_or_else(|| panic!("{at:?}: the symbol was left out: {notes:?}"));
             let (mut words, mut frames, mut paths_found) = (vec![], vec![], 0);
             art.walk(&mut |n| match &n.kind {
