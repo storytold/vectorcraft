@@ -9,6 +9,8 @@ use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::open_fills::with_closed_parts;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
@@ -553,7 +555,9 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// whole. With `objects`, `left_out` can pick more than layers: an instance whose own effect uses
 /// its art, or whose art a compound shape or an effect around it is made from, is then measured on
 /// a copy of its symbol ([`with_used_symbols`]) with only picked layers taken out, and stays an
-/// instance when its symbol has 9-slice guides.
+/// instance when its symbol has 9-slice guides. The open subpaths that Document Setup leaves
+/// unfilled in a path with closed ones too, which a plot draws, are then measured as well
+/// ([`with_open_parts`]).
 fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
     let brushes = vectorcraft_brush::BrushLookup::default();
     let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
@@ -654,22 +658,74 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
             let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
             let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
             let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
-            without_nodes(src, &brushes, &s.art, picked, *c, &mut Vec::new()).map(|art| (*i, art))
+            without_nodes(src, &brushes, &s.art, picked, MemberUse::Nothing, *c, &mut Vec::new()).map(|art| (*i, art))
         })
         .collect();
-    if layers.is_none() && symbols.is_empty() {
-        return vectorcraft_render::encode::art_bounds_as_held(src);
-    }
-    let mut d = remapped_doc.unwrap_or_else(|| doc.clone());
+    let mut d = remapped_doc.map_or(Cow::Borrowed(doc), Cow::Owned);
     if let Some(layers) = layers {
-        d.layers = layers;
+        d.to_mut().layers = layers;
     }
     for (i, art) in symbols {
-        if let Some(s) = d.symbols.get_mut(i) {
+        if let Some(s) = d.to_mut().symbols.get_mut(i) {
             s.art = art;
         }
     }
-    vectorcraft_render::encode::art_bounds_as_held(&d)
+    let with_open = objects.then(|| with_open_parts(&d, &brushes, &entries)).flatten();
+    vectorcraft_render::encode::art_bounds_as_held(with_open.as_ref().unwrap_or(&d))
+}
+
+/// `doc`, a document as it is drawn, with the open subpaths of its paths with closed ones too filled
+/// where Document Setup › Don't Fill Open Paths took a fill that showed a color from them
+/// and no stroke draws them ([`vectorcraft_cad::hpgl::write::plots_open_parts`]), in the layers and
+/// in symbol art; `None` when there are none. Each path in the art of the symbols of `entries` (their
+/// places and the changes the instances make to their art) is judged with those changes
+/// ([`as_drawn`]).
+fn with_open_parts(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, entries: &[(usize, Option<&[&SymbolOverride]>)]) -> Option<Document> {
+    fn painted(
+        doc: &Document,
+        brushes: &vectorcraft_brush::BrushLookup,
+        n: &Arc<Node>,
+        changed: Option<&[&SymbolOverride]>,
+        at: &mut Vec<u32>,
+    ) -> Option<Arc<Node>> {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return vectorcraft_cad::hpgl::write::plots_open_parts(doc, brushes, &as_drawn(n, changed, at)).then(|| {
+                let mut m = (**n).clone();
+                m.appearance.paint_open_parts(Paint::solid(Color::BLACK));
+                Arc::new(m)
+            });
+        }
+        let mut i = 0;
+        with_children(n, &mut |c| {
+            at.push(i);
+            i += 1;
+            let new = painted(doc, brushes, c, changed, at);
+            at.pop();
+            new
+        })
+    }
+    if !doc.hides_open_fills() {
+        return None;
+    }
+    let changes: HashMap<usize, &[&SymbolOverride]> = entries.iter().filter_map(|(i, c)| Some((*i, (*c)?))).collect();
+    let layers: Vec<_> = doc.layers.iter().map(|l| painted(doc, brushes, l, None, &mut Vec::new())).collect();
+    let arts: Vec<_> =
+        doc.symbols.iter().enumerate().map(|(i, s)| painted(doc, brushes, &s.art, changes.get(&i).copied(), &mut Vec::new())).collect();
+    if layers.iter().chain(&arts).all(Option::is_none) {
+        return None;
+    }
+    let mut d = doc.clone();
+    for (l, new) in d.layers.iter_mut().zip(layers) {
+        if let Some(n) = new {
+            *l = n;
+        }
+    }
+    for (s, new) in d.symbols.iter_mut().zip(arts) {
+        if let Some(n) = new {
+            s.art = n;
+        }
+    }
+    Some(d)
 }
 
 /// The shortest run of NUL characters that no symbol name of `doc` holds: a symbol's name followed
@@ -703,6 +759,9 @@ fn sliced_art(doc: &Document) -> HashSet<&str> {
 enum MemberUse {
     /// Nothing.
     Nothing,
+    /// The closed subpaths of its [`Self::Shapes`], which a fill paints that Document Setup › Don't
+    /// Fill Open Paths keeps to them.
+    ClosedShapes,
     /// The shapes of its paths, type and live objects, which a fill or stroke paints. An image or a
     /// symbol instance adds none.
     Shapes,
@@ -720,19 +779,34 @@ impl MemberUse {
     /// adjustments take nothing. A compound shape without paint of its own draws only for the
     /// paint or effect of what is around it.
     fn inside(self, doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Self {
+        use vectorcraft_cad::hpgl::write::{paints, paints_only_closed};
         use vectorcraft_render::effects;
         let combined = n.appearance.effects.iter().any(|e| e.visible && effects::is_pathfinder(&e.id));
         let own = if combined || effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n) {
             Self::SymbolArt
         } else if effects::has_geometry(&n.appearance.effects) || effects::has_crop_marks(n) {
             Self::Boxes
-        } else if vectorcraft_cad::hpgl::write::paints(doc, brushes, n) || has_painting_rows(n) {
+        } else if has_painting_rows(n) {
             Self::Shapes
-        } else {
+        } else if !paints(doc, brushes, n) {
             Self::Nothing
+        } else if paints_only_closed(doc, brushes, n) {
+            Self::ClosedShapes
+        } else {
+            Self::Shapes
         };
         let used = self.max(own);
         if n.is_compound_shape() && used != Self::Nothing { Self::SymbolArt } else { used }
+    }
+
+    /// Whether a member `n` that draws nothing itself adds nothing to what `self` draws, whatever
+    /// its subpaths.
+    fn leaves_out(self, n: &Node) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::ClosedShapes | Self::Shapes => matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. }),
+            Self::Boxes | Self::SymbolArt => matches!(n.kind, NodeKind::Layer { .. }),
+        }
     }
 }
 
@@ -920,7 +994,7 @@ fn placed_instances(
                 hidden.visible = false;
                 Arc::new(hidden)
             } else {
-                without_nodes(doc, brushes, &art, picked, None, &mut Vec::new()).unwrap_or(art)
+                without_nodes(doc, brushes, &art, picked, MemberUse::Nothing, None, &mut Vec::new()).unwrap_or(art)
             };
             let mut g = (**n).clone();
             g.kind = NodeKind::Group { children: vec![art], clip: false };
@@ -994,7 +1068,9 @@ fn with_children(n: &Node, change: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node
 /// Whether `n` is hidden, picked by `left_out`, an instance of one of the `empty` symbols, or a
 /// layer or a group holding only such objects (its clipping path among them when it clips). A
 /// Shaper group, or a layer, group or instance whose own effect or fill or stroke draws with its
-/// members ([`has_effects`]), is none of these unless it is hidden or picked. In the art of a dynamic
+/// members ([`has_effects`]), is none of these unless it is hidden or picked, or is a layer or group
+/// that draws only with their closed subpaths ([`MemberUse::ClosedShapes`]) and holds nothing else
+/// that draws and no such subpath ([`is_bare`]). In the art of a dynamic
 /// symbol (`changed`, the changes an instance makes to it; `n` is at place `at`), each object is judged
 /// with those changes ([`as_drawn`]).
 fn all_left_out(
@@ -1007,8 +1083,15 @@ fn all_left_out(
     at: &mut Vec<u32>,
 ) -> bool {
     let m = as_drawn(n, changed, at);
+    let bare = || {
+        let shows_none = |c: &Node| matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if empty.contains(symbol.as_str()));
+        let picked = &|c: &Node| left_out(c) || (shows_none(c) && !has_effects(doc, brushes, c));
+        let root = Arc::new(n.clone());
+        is_bare(&without_nodes(doc, brushes, &root, picked, MemberUse::Nothing, changed, &mut at.clone()).unwrap_or(root))
+    };
     !n.visible
         || left_out(&m)
+        || uses_closed_only(doc, brushes, &m) && bare()
         || !has_effects(doc, brushes, &m)
             && n.extras().shaper.is_none()
             && match &n.kind {
@@ -1106,26 +1189,54 @@ fn has_effects(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Nod
     n.appearance.effects.iter().any(|e| e.visible) || has_painting_rows(n) || vectorcraft_cad::hpgl::write::paints(doc, brushes, n)
 }
 
+/// Whether `n`, a layer or group, draws with its members only by fills that paint their closed
+/// subpaths ([`MemberUse::ClosedShapes`]), and has no visible effect.
+fn uses_closed_only(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+        && !n.appearance.effects.iter().any(|e| e.visible)
+        && n.extras().shaper.is_none()
+        && MemberUse::Nothing.inside(doc, brushes, n) == MemberUse::ClosedShapes
+}
+
+/// Whether `n` is hidden, a path without subpaths, or a layer, group or compound path that holds only
+/// such objects.
+fn is_bare(n: &Node) -> bool {
+    !n.visible
+        || match &n.kind {
+            NodeKind::Path { path, .. } => path.subpaths.is_empty(),
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
+                children.iter().all(|c| is_bare(c))
+            }
+            _ => false,
+        }
+}
+
 /// `n` without the objects that `left_out` picks in it, when it is a layer or a group, and in the
 /// layers and groups in it at any depth; `None` when it picks none of them. A clipping layer or
 /// group keeps its clipping path, its first object, with all but the sublayers `left_out` picks in
 /// it, and a Shaper group and a layer or group with an effect or a fill or stroke that draws with
-/// its members ([`has_effects`]) keep all they hold. In the art of a dynamic symbol (`changed`, the
-/// changes an instance makes to it, as for [`all_left_out`]; `n` is at place `at`), each object is
-/// judged with those changes ([`as_drawn`]), and an object taken out leaves an empty group in its
-/// place.
+/// its members ([`has_effects`]) keep all they hold. When that fill, or one around `n` (`around`),
+/// draws only with their closed subpaths ([`uses_closed_only`]), the picked sublayers, images and
+/// symbol instances are taken out, and a picked path or compound path keeps its closed subpaths
+/// ([`with_closed_parts`]). In the art of a dynamic symbol (`changed`, the changes an instance makes
+/// to it, as for [`all_left_out`]; `n` is at place `at`), each object is judged with those changes
+/// ([`as_drawn`]), and an object taken out leaves an empty group in its place.
 fn without_nodes(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
     n: &Arc<Node>,
     left_out: &dyn Fn(&Node) -> bool,
+    around: MemberUse,
     changed: Option<&[&SymbolOverride]>,
     at: &mut Vec<u32>,
 ) -> Option<Arc<Node>> {
     let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
-    if has_effects(doc, brushes, &as_drawn(n, changed, at)) || n.extras().shaper.is_some() {
+    let drawn = as_drawn(n, changed, at);
+    let closed = around.inside(doc, brushes, &drawn) == MemberUse::ClosedShapes && !drawn.appearance.effects.iter().any(|e| e.visible);
+    if n.extras().shaper.is_some() || (!closed && (around != MemberUse::Nothing || has_effects(doc, brushes, &drawn))) {
         return None;
     }
+    let around = if closed { MemberUse::ClosedShapes } else { MemberUse::Nothing };
     let mut taken = false;
     let kept: Vec<Arc<Node>> = children
         .iter()
@@ -1136,12 +1247,14 @@ fn without_nodes(
             let out = if clipping {
                 // An object that paints nothing still shapes the region.
                 let sublayers = |n: &Node| n.is_layer() && left_out(n);
-                Some(without_nodes(doc, brushes, c, &sublayers, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
-            } else if left_out(&as_drawn(c, changed, at)) {
+                Some(without_nodes(doc, brushes, c, &sublayers, around, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+            } else if !left_out(&as_drawn(c, changed, at)) {
+                Some(without_nodes(doc, brushes, c, left_out, around, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
+            } else if closed && !around.leaves_out(c) {
+                Some(with_closed_parts(c).inspect(|_| taken = true).map_or_else(|| c.clone(), Arc::new))
+            } else {
                 taken = true;
                 changed.map(|_| Arc::new(Node::group(c.id, Vec::new())))
-            } else {
-                Some(without_nodes(doc, brushes, c, left_out, changed, at).inspect(|_| taken = true).unwrap_or_else(|| c.clone()))
             };
             at.pop();
             out
@@ -1240,7 +1353,8 @@ pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> D
 /// ([`Node::clip_shapes`]), and an object that paints nothing does. What the layers and groups
 /// around `nodes` draw with (`around`) stays: only picked sublayers, images and symbol instances
 /// are hidden in one that paints its members' shapes, and only picked sublayers in one that takes
-/// more of them.
+/// more of them. A picked path or compound path in one that paints only its members' closed subpaths
+/// keeps those alone ([`with_closed_parts`]).
 fn hidden_nodes(
     doc: &Document,
     brushes: &vectorcraft_brush::BrushLookup,
@@ -1248,19 +1362,16 @@ fn hidden_nodes(
     left_out: &dyn Fn(&Node) -> bool,
     around: MemberUse,
 ) -> Option<Vec<Arc<Node>>> {
-    let unused = |n: &Node| match around {
-        MemberUse::Nothing => true,
-        MemberUse::Shapes => matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. }),
-        MemberUse::Boxes | MemberUse::SymbolArt => matches!(n.kind, NodeKind::Layer { .. }),
-    };
     let mut out: Option<Vec<Arc<Node>>> = None;
     for (i, l) in nodes.iter().enumerate() {
-        let new = if unused(l) && left_out(l) {
+        let new = if around.leaves_out(l) && left_out(l) {
             l.visible.then(|| {
                 let mut n = (**l).clone();
                 n.visible = false;
                 Arc::new(n)
             })
+        } else if around == MemberUse::ClosedShapes && matches!(l.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            left_out(l).then(|| with_closed_parts(l).map(Arc::new)).flatten()
         } else {
             let (NodeKind::Layer { children, .. } | NodeKind::Group { children, clip: false }) = &l.kind else { continue };
             let around = around.inside(doc, brushes, l);

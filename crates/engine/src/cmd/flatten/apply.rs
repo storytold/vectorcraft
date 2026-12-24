@@ -3582,7 +3582,7 @@ pub(super) fn apply_with_repeat_placement(
         for path in f.outlines {
             let mut n = shape_node(d, path, None);
             // The mark belongs only in a document made for output.
-            let open = if d.hides_open_fills() { OpenFill::Outline } else { OpenFill::Kept };
+            let open = if d.hides_open_fills() { OpenFill::Outline { colored: true } } else { OpenFill::Kept };
             n.appearance.items = vec![AppearanceItem::Fill(FillLayer { open, ..FillLayer::new(Paint::None) })];
             children.push(Arc::new(n));
         }

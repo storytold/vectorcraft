@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use craft_geom::PathData;
 use vectorcraft_color::Paint;
 
+use crate::coverage::draws_color;
 use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeKind};
 
 /// The geometry effect that keeps the closed subpaths of the art a fill paints. It exists only in
@@ -52,10 +53,12 @@ pub enum OpenFill {
     /// The row for a fill that an open path does not have, in a symbol's art or a blend.
     Unfilled,
     /// A fill that painted an open path with a stroke. The path is [`Self::Outline`] once a symbol
-    /// instance or a blend takes that stroke away.
-    Stroked,
+    /// instance or a blend takes that stroke away. `colored`: whether the fill showed a color
+    /// ([`draws_color`]), which a gradient with every stop at 0% opacity does not.
+    Stroked { colored: bool },
     /// A fill that painted an open path with no stroke: a vector file still holds the path.
-    Outline,
+    /// `colored`: as for [`Self::Stroked`].
+    Outline { colored: bool },
     /// The top fill, in a symbol's art, of a group that holds open paths or of a path with open and
     /// closed subpaths: a fill an instance gives it paints the closed subpaths.
     Members,
@@ -64,16 +67,25 @@ pub enum OpenFill {
 impl OpenFill {
     /// Does the path draw without this fill?
     fn is_withheld(self) -> bool {
-        matches!(self, OpenFill::Withheld | OpenFill::Unfilled | OpenFill::Stroked | OpenFill::Outline)
+        matches!(self, OpenFill::Withheld | OpenFill::Unfilled) || self.taken().is_some()
     }
 
-    /// The mark on the row of an open path's fill that a file can hold unpainted. `took`: whether
-    /// the fill painted; `stroked`: whether a stroke paints the path.
-    fn held(took: bool, stroked: bool) -> OpenFill {
-        match (took, stroked) {
-            (false, _) => OpenFill::Unfilled,
-            (true, true) => OpenFill::Stroked,
-            (true, false) => OpenFill::Outline,
+    /// The mark on the row of an open path's fill that a file can hold unpainted. `taken`: whether
+    /// the fill showed a color, `None` when it did not paint; `stroked`: whether a stroke paints the
+    /// path.
+    fn held(taken: Option<bool>, stroked: bool) -> OpenFill {
+        match (taken, stroked) {
+            (None, _) => OpenFill::Unfilled,
+            (Some(colored), true) => OpenFill::Stroked { colored },
+            (Some(colored), false) => OpenFill::Outline { colored },
+        }
+    }
+
+    /// For the mark of a fill that painted an open path, whether the fill showed a color.
+    fn taken(self) -> Option<bool> {
+        match self {
+            OpenFill::Stroked { colored } | OpenFill::Outline { colored } => Some(colored),
+            _ => None,
         }
     }
 }
@@ -82,7 +94,35 @@ impl Appearance {
     /// Does an unpainted path with this appearance still go in a vector file: does it only paint
     /// nothing because Don't Fill Open Paths took its fill ([`OpenFill::Outline`])?
     pub fn keeps_outline(&self) -> bool {
-        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.open == OpenFill::Outline))
+        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if matches!(f.open, OpenFill::Outline { .. })))
+    }
+
+    /// Did Don't Fill Open Paths take a fill that showed a color from the open path with this
+    /// appearance, whether or not a stroke still paints it?
+    pub fn lost_colored_fill(&self) -> bool {
+        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.open.taken() == Some(true)))
+    }
+
+    /// Mark an open path that lost its fill as one that no stroke paints ([`Self::keeps_outline`]),
+    /// for a format that does not draw the strokes the path has.
+    pub fn hold_outline(&mut self) {
+        settle_marks(self, false);
+    }
+
+    /// [`Self::lost_colored_fill`] for the open subpaths of a path with closed ones too.
+    pub fn lost_open_parts(&self) -> bool {
+        let row = |f: &FillLayer| f.open.taken() == Some(true) && f.effects.iter().any(|e| e.id == OPEN_PARTS);
+        self.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if row(f)))
+    }
+
+    /// Give the row that stands for the open subpaths of a path with closed ones too `paint`, for
+    /// measuring a file that draws them: the other fills can leave them out. The row keeps the paint
+    /// when an instance gives the path another fill.
+    pub fn paint_open_parts(&mut self, paint: Paint) {
+        let row = self.items.iter_mut().find_map(|i| if let AppearanceItem::Fill(f) = i { f.open.is_withheld().then_some(f) } else { None });
+        if let Some(f) = row {
+            f.paint = paint;
+        }
     }
 }
 
@@ -115,6 +155,32 @@ pub fn parts(id: &str, path: &PathData) -> Option<PathData> {
         _ => return None,
     };
     Some(PathData { subpaths: path.subpaths.iter().filter(|sp| sp.closed == closed).cloned().collect() })
+}
+
+/// `n`, a path or compound path, with only its closed subpaths, which are all that a fill with
+/// [`CLOSED_PARTS`] on the group or layer around it paints of it. `None` when it has no open subpath
+/// and for other objects. The members of a compound path stay in their places, without subpaths
+/// when they have only open ones.
+pub fn with_closed_parts(n: &Node) -> Option<Node> {
+    if count_parts(n).0 == 0 {
+        return None;
+    }
+    let mut out = n.clone();
+    match &mut out.kind {
+        NodeKind::Path { path, live, .. } => {
+            path.subpaths.retain(|sp| sp.closed);
+            *live = None;
+        }
+        NodeKind::Compound { children, .. } => {
+            for c in children {
+                if let Some(closed) = with_closed_parts(c) {
+                    *c = Arc::new(closed);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(out)
 }
 
 /// Is `id` one of the effects of this module?
@@ -158,12 +224,17 @@ pub(crate) fn settle_step(appearance: &mut Appearance, n: &Node) {
 /// An instance gave an object of its symbol's art another stroke: an open path that a stroke paints
 /// now is no unpainted path ([`OpenFill::Outline`]), and one that lost its stroke is.
 pub(crate) fn settle_stroke(ap: &mut Appearance) {
-    let (from, to) = if ap.items.iter().any(paints_stroke) { (OpenFill::Outline, OpenFill::Stroked) } else { (OpenFill::Stroked, OpenFill::Outline) };
+    let stroked = ap.items.iter().any(paints_stroke);
+    settle_marks(ap, stroked);
+}
+
+/// Mark the fills taken from an open path for whether a stroke paints it (`stroked`).
+fn settle_marks(ap: &mut Appearance, stroked: bool) {
     for i in &mut ap.items {
         if let AppearanceItem::Fill(f) = i
-            && f.open == from
+            && let taken @ Some(_) = f.open.taken()
         {
-            f.open = to;
+            f.open = OpenFill::held(taken, stroked);
         }
     }
 }
@@ -179,7 +250,7 @@ pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint) {
         && f.open.is_withheld()
     {
         if f.open != OpenFill::Withheld {
-            f.open = OpenFill::held(!p.is_none(), stroked);
+            f.open = OpenFill::held(shows_color(p), stroked);
         }
         return;
     }
@@ -199,11 +270,11 @@ pub(crate) fn set_instance_fill(n: &mut Node, p: &Paint) {
         }
     }
     // The row for the open subpaths of the path, if it has one.
-    let took = ap.items.iter().any(paints_fill);
+    let taken = painting_fill(ap);
     let row = ap.items.iter_mut().find_map(|i| if let AppearanceItem::Fill(f) = i { f.open.is_withheld().then_some(f) } else { None });
     if let Some(f) = row {
-        f.open = OpenFill::held(took, stroked);
-        if took && !f.effects.iter().any(|e| e.id == OPEN_PARTS) {
+        f.open = OpenFill::held(taken, stroked);
+        if taken.is_some() && !f.effects.iter().any(|e| e.id == OPEN_PARTS) {
             f.effects.insert(0, part_effect(OPEN_PARTS));
         }
     }
@@ -215,6 +286,18 @@ fn paints_fill(i: &AppearanceItem) -> bool {
 
 fn paints_stroke(i: &AppearanceItem) -> bool {
     matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.opacity > 0.0 && s.width > 0.0)
+}
+
+/// Whether a fill with paint `p` shows a color; `None` when `p` is no paint.
+fn shows_color(p: &Paint) -> Option<bool> {
+    (!p.is_none()).then(|| draws_color(p))
+}
+
+/// Whether a fill of `ap` that paints shows a color; `None` when none paints. The row of the open
+/// subpaths, which has a paint while they are measured ([`Appearance::paint_open_parts`]), is none.
+fn painting_fill(ap: &Appearance) -> Option<bool> {
+    let own = |i: &&AppearanceItem| paints_fill(i) && !matches!(i, AppearanceItem::Fill(f) if f.open.is_withheld());
+    ap.items.iter().filter(own).filter_map(|i| shows_color(i.paint())).max()
 }
 
 /// Take the fills of an open path's appearance: one row without paint stands for them, or with
@@ -229,12 +312,12 @@ fn withhold(ap: &mut Appearance, keep_rows: bool, held: bool) {
         if !held || matches!(f.open, OpenFill::Withheld | OpenFill::PieceKey) || !f.visible || f.opacity <= 0.0 {
             return OpenFill::Withheld;
         }
-        OpenFill::held(!f.paint.is_none() || matches!(f.open, OpenFill::Stroked | OpenFill::Outline), stroked)
+        OpenFill::held(shows_color(&f.paint).max(f.open.taken()), stroked)
     };
     let mut marks: Vec<OpenFill> = ap.items.iter().map(mark).collect();
     if !keep_rows {
-        let took = marks.iter().any(|m| matches!(m, OpenFill::Stroked | OpenFill::Outline));
-        let all = if held { OpenFill::held(took, stroked) } else { OpenFill::Withheld };
+        let taken = marks.iter().filter_map(|m| m.taken()).max();
+        let all = if held { OpenFill::held(taken, stroked) } else { OpenFill::Withheld };
         let first = ap.items.iter().position(AppearanceItem::is_fill);
         for i in (0..marks.len()).rev() {
             if Some(i) == first {
@@ -527,13 +610,14 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
         await_fill(&mut ap);
     }
     // The row that holds the open subpaths. An instance can take the stroke away, or give the path a
-    // fill ([`set_instance_fill`]).
+    // fill ([`set_instance_fill`]), and an HP-GL plot does not draw a stroke that shows no color.
     let stroked = ap.items.iter().any(paints_stroke);
-    if held && (at.symbol || !stroked) {
+    let colored = ap.items.iter().any(|i| paints_stroke(i) && draws_color(i.paint()));
+    if held && (at.symbol || !colored) {
         if paints {
             own.insert(0, part_effect(OPEN_PARTS));
         }
-        let open = FillLayer { open: OpenFill::held(paints, stroked), effects: own, ..FillLayer::new(Paint::None) };
+        let open = FillLayer { open: OpenFill::held(painting_fill(&ap), stroked), effects: own, ..FillLayer::new(Paint::None) };
         ap.insert_item(0, AppearanceItem::Fill(open));
     }
     Some(ap)
@@ -652,10 +736,10 @@ mod tests {
     fn only_open_paths_draw_without_their_fills_and_only_with_the_setting() {
         let mut d = doc(vec![path(10, &[false], stroked()), path(11, &[true], stroked()), path(12, &[false], filled())]);
         let drawn = d.with_open_fills_hidden();
-        assert_eq!(fills(&drawn, 10), (0, vec![OpenFill::Stroked]));
+        assert_eq!(fills(&drawn, 10), (0, vec![OpenFill::Stroked { colored: true }]));
         assert_eq!(fills(&drawn, 11).0, 1);
         // Nothing else paints it, so a file has to hold it unpainted.
-        assert_eq!(fills(&drawn, 12), (0, vec![OpenFill::Outline]));
+        assert_eq!(fills(&drawn, 12), (0, vec![OpenFill::Outline { colored: true }]));
         assert!(drawn.node(NodeId(12)).unwrap().appearance.keeps_outline());
         assert_eq!(d.node(NodeId(10)).unwrap().appearance.stroke_paint(), drawn.node(NodeId(10)).unwrap().appearance.stroke_paint());
         assert_eq!(fills(&d, 10).0, 1, "the object keeps its fill");
@@ -739,11 +823,46 @@ mod tests {
             n.appearance.items.iter().filter_map(mark).collect::<Vec<_>>()
         };
         assert_eq!(marks(&d.piece_with_open_fills_hidden(&art)), [OpenFill::Withheld]);
-        assert_eq!(marks(&d.with_open_fills_hidden_in(&art)), [OpenFill::Outline]);
+        assert_eq!(marks(&d.with_open_fills_hidden_in(&art)), [OpenFill::Outline { colored: true }]);
         // Of open and closed subpaths, the fill of the closed one alone.
         let mixed = path(11, &[false, true], filled());
         assert_eq!(marks(&d.piece_with_open_fills_hidden(&mixed)), [OpenFill::Kept]);
-        assert_eq!(marks(&d.with_open_fills_hidden_in(&mixed)), [OpenFill::Outline, OpenFill::Kept]);
+        assert_eq!(marks(&d.with_open_fills_hidden_in(&mixed)), [OpenFill::Outline { colored: true }, OpenFill::Kept]);
+    }
+
+    /// The marks tell a fill that showed a color from a gradient with every stop at 0% opacity, also
+    /// after an instance gives the path another fill.
+    #[test]
+    fn a_mark_says_whether_the_fill_taken_showed_a_color() {
+        let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+        g.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+        let clear = Paint::Gradient(Box::new(g));
+        let d = doc(vec![]);
+        for closed in [&[false][..], &[false, true]] {
+            for (fill, stroke, colored) in [(&clear, Paint::None, false), (&red(), clear.clone(), true)] {
+                let n = path(10, closed, Appearance::basic(fill.clone(), stroke.clone(), 1.0));
+                let drawn = d.with_open_fills_hidden_in(&n);
+                assert_eq!(drawn.appearance.lost_colored_fill(), colored, "{closed:?}");
+                assert_eq!(drawn.appearance.keeps_outline(), stroke.is_none(), "{closed:?}");
+            }
+        }
+        let mut n = d.with_open_fills_hidden_in(&path(10, &[false], filled())).into_owned();
+        for (fill, colored) in [(&clear, false), (&red(), true)] {
+            set_instance_fill(&mut n, fill);
+            assert_eq!(n.appearance.lost_colored_fill(), colored);
+        }
+    }
+
+    #[test]
+    fn only_the_open_subpaths_are_taken_out_of_a_path_or_compound_path() {
+        let mixed = path(10, &[false, true], filled());
+        assert_eq!(with_closed_parts(&mixed).unwrap().path_data().unwrap().subpaths, [triangle(20.0, true)]);
+        assert!(with_closed_parts(&path(10, &[true], filled())).is_none());
+        let children = vec![Arc::new(path(11, &[false], filled())), Arc::new(path(12, &[true], filled()))];
+        let compound = Node::new(NodeId(13), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        let closed = with_closed_parts(&compound).unwrap();
+        let left: Vec<usize> = closed.children().unwrap().iter().map(|c| c.path_data().unwrap().subpaths.len()).collect();
+        assert_eq!(left, [0, 1], "the members keep their places");
     }
 
     #[test]

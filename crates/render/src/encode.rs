@@ -745,16 +745,18 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
 /// in it and in the groups and layers in it that don't clip, or `None` when it holds none of them
 /// or is anything else. A Shaper group keeps all its members, and so does a group or layer with a
 /// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
-/// own visible fills or strokes.
+/// own visible fills or strokes, other than the one by which Document Setup › Don't Fill Open Paths
+/// leaves open subpaths out of a fill ([`vectorcraft_doc::open_fills::CLOSED_PARTS`]).
 fn without_undrawn(n: &Node) -> Option<Node> {
     use crate::effects;
+    use vectorcraft_doc::open_fills::is_part_effect;
     let keeps_all = n.extras().shaper.is_some()
         || effects::has_geometry(&n.appearance.effects)
         || effects::has_pathfinder(n)
         || effects::has_crop_marks(n)
         || effects::has_revolve(n)
         || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible && !is_part_effect(&e.id)));
     if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
         return None;
     }

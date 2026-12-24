@@ -522,6 +522,28 @@ fn art_bounds_leave_out_the_hidden_members_of_a_group_with_effects() {
     assert!(b.x0 >= 0.0 && (28.0..50.0).contains(&b.x1), "the square and its shadow, not the hidden square or the guide: {b:?}");
 }
 
+/// The fill of a group that holds an open path carries the effect that leaves the open subpaths out
+/// while Document Setup's Don't Fill Open Paths is on. It draws nothing for a hidden member.
+#[test]
+fn art_bounds_leave_out_the_hidden_members_of_a_group_that_fills_only_closed_paths() {
+    let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), black());
+    let open = craft_geom::SubPath::polyline(&[Point::new(10.0, 30.0), Point::new(20.0, 30.0), Point::new(20.0, 40.0)], false);
+    let open = Node::path(d.alloc_id(), craft_geom::PathData::new(vec![open]), black());
+    let mut hidden = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 10.0, 220.0, 20.0)), black());
+    hidden.visible = false;
+    let mut group = Node::group(d.alloc_id(), [square, open, hidden].map(std::sync::Arc::new).to_vec());
+    group.appearance = black().into();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    for on in [false, true] {
+        d.setup.dont_fill_open_paths = on;
+        let b = art_bounds(&d.with_open_fills_hidden()).unwrap();
+        assert!(b.x1 < 200.0 && b.y1 >= 40.0, "setting: {on}, {b:?}");
+    }
+}
+
 #[test]
 fn art_bounds_hold_a_groups_geometry_effect_measured_with_its_hidden_members() {
     // The Transform effect halves the group's width about the center of all its members, the

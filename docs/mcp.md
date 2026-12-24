@@ -2871,7 +2871,8 @@ A gradient whose every stop is at 0% opacity paints nothing. In a freeform gradi
 the points decides instead, whatever its stops are: one point above 0% opacity makes it paint, and with every point at 0%
 opacity it paints nothing. A stroke with a scatter, art or pattern brush paints under any gradient. A layer or group whose
 own fill or stroke paints is measured with the paths and type in it that paint nothing, because that fill or stroke draws
-along them. One with a geometry, Pathfinder, 3D, Crop
+along them. While [Don't Fill Open Paths](#dont-fill-open-paths) is on, a fill of a layer or group without other visible
+effects takes only the closed subpaths of those paths into the page, in symbol art too. One with a geometry, Pathfinder, 3D, Crop
 Marks or Vector Halftone effect is measured with all it holds except non-printing sublayers and sublayers at 0% opacity,
 so the page can be larger than the plot. A Pathfinder, 3D or Vector Halftone effect, and a compound shape that paints,
 also take in the whole art of the symbol instances they hold. An instance with a geometry, Pathfinder, 3D, Crop Marks
@@ -2882,7 +2883,8 @@ plug-in that paints its pieces counts as one that paints, a clear gradient inclu
 An image or a mesh with a Crop Marks effect, or with a Vector Halftone effect that makes dots, is measured.
 Such objects in the art of a symbol are left out of its instances too, and an instance whose symbol holds nothing
 else is left out unless the instance has a fill, a stroke or an effect of its own that draws. A group in the art of a
-symbol whose own fill or stroke paints, or that has an effect, is measured with all it holds. In the art of a dynamic
+symbol whose own fill or stroke paints, or that has an effect, is measured with all it holds, except as Don't Fill Open
+Paths changes it above. In the art of a dynamic
 symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
 that goes through 9-slice guides is placed through them first, and
 such objects are then left out of the placed art. In the cases above where the whole art of a symbol is taken in, a
@@ -14528,7 +14530,8 @@ fills: closing the path or turning the setting off shows them again. These rules
 - An open path left with nothing to paint stays in the files that can hold it. SVG, PDF, EPS, `.ai` and CMX files have it
   as a path with no fill and no stroke. PDF and EPS have no unpainted objects, so those files hold the path as two clips
   to it with nothing drawn in them: VectorCraft reads them back as the path, and other apps may not. DXF, DWG and HP-GL
-  files draw it as thin black lines. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
+  files draw it as thin black lines; an HP-GL plot does so only when the fill it lost showed a color, and also when its
+  only strokes are gradients with every stop at 0% opacity. EMF, WMF and PICT files leave it out, with a warning. Pixel formats and paper show
   nothing for it. `object.flattenTransparency` takes the fill away for good, and the path is then one with no fill and no
   stroke of its own, which PDF and EPS files leave out.
 - A native file, and the VectorCraft document that an SVG, PDF, EPS or `.ai` file can carry, keep the fills and the

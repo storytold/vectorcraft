@@ -551,6 +551,90 @@ fn an_open_path_left_unfilled_plots_and_counts_as_drawn() {
     }
 }
 
+/// With the fills of open paths taken away, an open path that had only a gradient with every stop at
+/// 0% opacity plots nothing. One that had a red fill plots its line in black, also under a stroke
+/// of such a gradient, with a geometry effect, beside a closed subpath (which stays red) and in a
+/// symbol's art.
+#[test]
+fn an_open_path_left_unfilled_plots_by_the_color_its_fill_showed() {
+    let (red, clear) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::Gradient(Box::new(clear_gradient())));
+    for (fill, stroke, plots) in [(&clear, &Paint::None, false), (&clear, &clear, false), (&red, &clear, true), (&red, &Paint::None, true)] {
+        let cases = [false, true].into_iter().flat_map(|m| [(m, false, false), (m, true, false), (m, false, true), (m, true, true)]);
+        for (mixed, effect, symbol) in cases {
+            let mut art = Vec::new();
+            let mut d = doc_with(|d| {
+                let line = craft_geom::SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 40.0)], false);
+                let mut path = PathData::new(vec![line]);
+                if mixed {
+                    path.subpaths.extend(rect(70.0, 10.0, 90.0, 30.0).subpaths);
+                }
+                let mut n = Node::path(d.alloc_id(), path, Appearance::basic(fill.clone(), stroke.clone(), 1.0));
+                if effect {
+                    let params = serde_json::json!({"scaleH": 50, "scaleV": 100});
+                    n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+                }
+                if !symbol {
+                    return vec![n];
+                }
+                art.push(Arc::new(n));
+                vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY })]
+            });
+            if symbol {
+                let art = Arc::new(Node::group(d.alloc_id(), art));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art });
+            }
+            d.setup.dont_fill_open_paths = true;
+            let case = format!("{fill:?}, {stroke:?}, mixed: {mixed}, effect: {effect}, symbol: {symbol}");
+            let mut pens = plot(&d, &opts(&d)).pens;
+            pens.sort();
+            let expected: &[[u8; 3]] = match (plots, mixed) {
+                (false, _) => &[],
+                (true, false) => &[[0, 0, 0]],
+                (true, true) => &[[0, 0, 0], [255, 0, 0]],
+            };
+            assert_eq!(pens, expected, "{case}");
+            if !effect {
+                let drawn = d.with_open_fills_hidden();
+                let held = if symbol { &drawn.symbols[0].art } else { &drawn.layers[0] };
+                assert_eq!(plots_nothing(&drawn, &Default::default(), &held.children().unwrap()[0]), !plots, "{case}");
+            }
+        }
+    }
+}
+
+/// An open path that a colored stroke draws plots in that color alone once its fill is taken away,
+/// also when the stroke's own geometry effect makes it a piece of its own, apart from a stroke of a
+/// gradient with every stop at 0% opacity, and in a symbol's art beside a closed subpath.
+#[test]
+fn an_open_path_left_unfilled_plots_once_when_its_stroke_draws() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let cases = [None, Some(false), Some(true)].into_iter().flat_map(|e| [(false, e), (true, e)]);
+    for (mixed, effect) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let line = craft_geom::SubPath::polyline(&[Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 40.0)], false);
+        let mut path = PathData::new(vec![line]);
+        if mixed {
+            path.subpaths.extend(rect(70.0, 10.0, 90.0, 30.0).subpaths);
+        }
+        let mut n = Node::path(d.alloc_id(), path, Appearance::basic(red.clone(), blue.clone(), 1.0));
+        if let Some(strokes) = effect {
+            let params = serde_json::json!({"moveH": 5, "strokes": strokes});
+            let stroke = n.appearance.stroke_mut().unwrap();
+            let mut under = stroke.clone();
+            under.paint = Paint::Gradient(Box::new(clear_gradient()));
+            stroke.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            n.appearance.insert_item(1, AppearanceItem::Stroke(under));
+        }
+        let in_layer = doc_with(|_| vec![n.clone()]);
+        let in_symbol = symbol_doc(Node::group(d.alloc_id(), vec![Arc::new(n)]), |_| {});
+        for mut d in [in_layer, in_symbol] {
+            d.setup.dont_fill_open_paths = true;
+            let pens = plot(&d, &opts(&d)).pens;
+            assert!(pens.contains(&[0, 0, 255]) && !pens.contains(&[0; 3]), "mixed: {mixed}, effect: {effect:?}, {pens:?}");
+        }
+    }
+}
+
 /// A fill or stroke whose gradient has only stops at 0% opacity plots as one without a paint: it
 /// draws no line, gives no color and closes no open path.
 #[test]
