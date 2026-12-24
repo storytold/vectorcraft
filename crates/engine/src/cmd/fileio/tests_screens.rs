@@ -337,6 +337,22 @@ fn a_zip_is_written_into_the_folder() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A JPEG XL row that would be one pixel wide is refused before the folder is made or the PNG row
+/// before it is written.
+#[test]
+fn a_jpeg_xl_row_too_small_to_write_leaves_no_files() {
+    let mut s = session(1);
+    let dir = std::env::temp_dir().join(format!("vc-screens-jxl-{}", std::process::id()));
+    let folder = dir.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let mut run = |width: u32| {
+        s.execute("document.exportForScreens", &json!({"folder": folder, "formats": [{"format": "png"}, {"format": "jxl", "width": width}]}))
+    };
+    let e = run(1).unwrap_err().to_string();
+    assert!(e.contains("too small for JPEG XL") && !dir.exists(), "{e}");
+    assert_eq!(run(10).unwrap()["files"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The reply of a prepared export's [`super::ScreenExport::write`] and the files it gave the
 /// writer, by path.
 fn write_prepared(export: super::ScreenExport) -> (Value, BTreeMap<String, Vec<u8>>) {

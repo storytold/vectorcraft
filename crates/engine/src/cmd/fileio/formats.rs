@@ -88,7 +88,7 @@ const WIDTH: FormatOption = FormatOption {
     name: "width",
     ty: "number",
     default: "null",
-    description: "the width of each file in pixels: each artboard, rect or art bounds gets its own scale (0.01–64 pixels per point, stored in the file except in GIF, WebP and Targa); wins over height, ppi and scale",
+    description: "the width of each file in pixels: each artboard, rect or art bounds gets its own scale (0.01–64 pixels per point, stored in the file except in GIF, WebP, JPEG XL and Targa); wins over height, ppi and scale",
 };
 
 const HEIGHT: FormatOption = FormatOption {
@@ -119,7 +119,7 @@ const PPI: FormatOption = FormatOption {
     name: "ppi",
     ty: "number",
     default: "null",
-    description: "resolution in pixels per inch (72 = one pixel per point; 150, 300…), stored in the file except in GIF, WebP and Targa; wins over scale; without either, uses the document's raster effects resolution",
+    description: "resolution in pixels per inch (72 = one pixel per point; 150, 300…), stored in the file except in GIF, WebP, JPEG XL and Targa; wins over scale; without either, uses the document's raster effects resolution",
 };
 
 const BACKGROUND: FormatOption = FormatOption {
@@ -567,8 +567,17 @@ pub const FORMATS: &[Format] = &[
     reader("heif", "HEIC/HEIF", &["heic", "heif"], "image/heic", true),
     // AV1-coded AVIF still images, decoded to PNG; an image sequence opens as its still image.
     reader("avif", "AVIF", &["avif"], "image/avif", true),
-    // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG. Exports don't write it.
-    reader("jxl", "JPEG XL", &["jxl"], "image/jxl", true),
+    // jxl-oxide reads a JPEG XL file's first frame, which is stored as PNG; exports write lossless files.
+    Format {
+        id: "jxl",
+        label: "JPEG XL",
+        extensions: &["jxl"],
+        mime: "image/jxl",
+        read: true,
+        write: true,
+        raster: true,
+        options: &[ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, RECT, PPI, SCALE, WIDTH, HEIGHT, BACKGROUND, ANTI_ALIAS],
+    },
     // `.cdr` drawings of versions 1 to 27 (`WL` files, RIFF files from version 3, and the ZIP packages of 14 on), read by
     // `craft-cdr`; a `.cdt` template opens as a new untitled document. Exports don't write
     // them.

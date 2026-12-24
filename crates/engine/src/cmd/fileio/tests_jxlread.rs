@@ -331,3 +331,30 @@ fn damaged_files_are_refused_without_a_panic() {
     let cut = &good[..good.len() - 3];
     assert!(s.execute("file.place", &json!({"name": "cut.jxl", "dataBase64": b64(cut)})).is_err());
 }
+
+/// A JPEG XL export holds the pixels and the transparency the PNG export does, in an image of more
+/// than one coded group, and an export too small for the encoder is refused with the reason.
+#[test]
+fn exported_jxl_images_hold_the_exported_pixels() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 20, "y": 20, "width": 240, "height": 150})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 60})).unwrap();
+    let mut file = |format: &str, options: serde_json::Value| {
+        let mut p = options;
+        p["format"] = json!(format);
+        let r = s.execute("document.serialize", &p).map_err(|e| e.to_string())?;
+        Ok::<_, String>(vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap())
+    };
+    let png = image::load_from_memory(&file("png", json!({"scale": 2})).unwrap()).unwrap().to_rgba8();
+    let bytes = file("jxl", json!({"scale": 2})).unwrap();
+    assert!(is_jxl(&bytes));
+    let read = image::load_from_memory(&super::load::raster_image(&bytes).unwrap().blob.bytes).unwrap().to_rgba8();
+    assert!(png.pixels().any(|p| p[3] == 0) && png.pixels().any(|p| (1..255).contains(&p[3])), "clear and partly clear pixels");
+    assert!(read == png, "{:?} and {:?}: other pixels", read.dimensions(), png.dimensions());
+    for rect in [[0, 0, 50, 1], [0, 0, 1, 50]] {
+        let e = file("jxl", json!({"rect": rect})).unwrap_err();
+        assert!(e.contains("too small for JPEG XL"), "{rect:?}: {e}");
+    }
+    assert!(is_jxl(&file("jxl", json!({"rect": [0, 0, 2, 2]})).unwrap()), "the smallest image");
+}

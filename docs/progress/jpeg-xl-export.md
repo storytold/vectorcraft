@@ -1,0 +1,1 @@
+Export As, Export for Screens, Export Selection and the export commands write JPEG XL (`.jxl`) files: lossless, 8 bits a channel in sRGB, with the transparency. The file stores no resolution, and an export less than 2 pixels wide or high is refused with a message that says so. Lossy JPEG XL is not written. Headline numbers unchanged.

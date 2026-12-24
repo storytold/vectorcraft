@@ -1,7 +1,7 @@
 //! Raster export: render a document region with [`RasterExportOptions`] (resolution, background,
 //! anti-aliasing) and encode it as PNG ([`png`]: resolution in `pHYs`, Adam7 interlacing), JPEG
-//! ([`jpeg`]: RGB, CMYK or grey, progressive, resolution and colour profile), lossless or lossy WebP, or
-//! a palette image ([`quantize`]) as PNG-8 or [`gif`], [`tiff`] (RGB, CMYK or grey, LZW, either byte
+//! ([`jpeg`]: RGB, CMYK or grey, progressive, resolution and colour profile), lossless or lossy WebP,
+//! lossless JPEG XL, or a palette image ([`quantize`]) as PNG-8 or [`gif`], [`tiff`] (RGB, CMYK or grey, LZW, either byte
 //! order, the profile), [`bmp`] (1–32 bits, RLE) or [`tga`]; [`web`] adds what Save for Web optimises
 //! further (web snap, colour table edits, lossy GIF, comments); [`psd`] writes layered bitmaps.
 
@@ -32,6 +32,8 @@ pub enum RasterFormat {
     Png,
     Jpeg,
     WebP,
+    /// Lossless JPEG XL.
+    Jxl,
     /// Indexed PNG: a palette of up to 256 colours.
     Png8,
     Gif,
@@ -161,6 +163,7 @@ impl RasterExportOptions {
                 self.encode_jpeg(&px, img.width, img.height)
             }
             RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc, self.xmp.as_deref()),
+            RasterFormat::Jxl => jxl(img),
             RasterFormat::Png8 | RasterFormat::Gif => {
                 let ix = quantize::quantize(&img.to_straight(), img.width, img.height, &self.palette);
                 match format {
@@ -269,6 +272,18 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool, x
         return Err("WebP encoding failed: the image is too large for lossy WebP: lower the resolution or choose Lossless".into());
     }
     Ok(file)
+}
+
+/// JPEG XL: lossless, 8 bits a channel with straight alpha. A file without a colour profile is sRGB,
+/// which the pixels are.
+fn jxl(img: &Rendered) -> Result<Vec<u8>, String> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    if img.width.min(img.height) < 2 {
+        return Err(format!("JPEG XL encoding failed: {} × {} pixels is too small", img.width, img.height));
+    }
+    Image::from_raw(img.width, img.height, ChannelLayout::Rgba, SampleType::U8, img.to_straight())
+        .and_then(|src| encode(&src, Format::Jxl, &EncodeOptions::default()))
+        .map_err(|e| format!("JPEG XL encoding failed: {e}"))
 }
 
 /// The largest first-partition size a VP8 key frame's 19-bit size field holds (RFC 6386 §9.1).
