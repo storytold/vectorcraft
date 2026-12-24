@@ -1798,8 +1798,9 @@ pub(in crate::ai_editing) fn stub_objects(t: &TextObject) -> usize {
 
 /// The text object stub of story `story`, frame `frame`: `/AI11Text :`, `/FreeUndo`, `/FrameIndex`,
 /// `/StoryIndex`, for area type and type on a path the frame's path (`/Art :`, `X=`, the path in
-/// art space through `to_art`, `X+`, `; /ConfiningPath ,`), `/TextAntialiasing`, `;`.
-pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t: &TextObject, to_art: Affine) {
+/// art space through `to_art`, `X+`, `; /ConfiningPath ,`), with `antialiasing`
+/// `/TextAntialiasing`, `;`.
+pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t: &TextObject, to_art: Affine, antialiasing: bool) {
     let _ = writeln!(s, "/AI11Text :\n0 /FreeUndo ,\n{frame} /FrameIndex ,\n{story} /StoryIndex ,");
     let area = matches!(t.kind, TextKind::Area { .. });
     if let Some(path) = shape(t) {
@@ -1810,7 +1811,7 @@ pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t:
         }
         s.push_str("X+\n; /ConfiningPath ,\n");
     }
-    s.push_str("2 /TextAntialiasing ,\n;\n");
+    s.push_str(if antialiasing { "2 /TextAntialiasing ,\n;\n" } else { ";\n" });
 }
 
 #[cfg(test)]

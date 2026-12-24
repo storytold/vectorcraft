@@ -176,14 +176,18 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
-/// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
-pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+/// The id `<use>` `u` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
     let link = u
         .attributes()
         .find(|a| a.name() == "href" && a.namespace().is_none())
         .or_else(|| u.attributes().find(|a| a.name() == "href" && a.namespace() == Some(XLINK_NS)))?;
-    let id = svgtypes::IRI::from_str(link.value()).ok()?.0;
-    ids.get(id).copied()
+    Some(svgtypes::IRI::from_str(link.value()).ok()?.0)
+}
+
+/// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
+pub(super) fn link_target<'a, 'i>(u: XNode<'a, 'i>, ids: &HashMap<&'a str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    ids.get(shown_id(u)?).copied()
 }
 
 #[cfg(test)]

@@ -131,7 +131,7 @@ fn dialog_path(app: &VectorcraftApp) -> Option<String> {
 }
 
 /// Run `run`, which opens a save panel, and answer the panel with `path` and the file type with
-/// extension `ext` (the Linux portal reports it; Windows and macOS answer `None`).
+/// extension `ext` (macOS and the Linux portal report it; Windows answers `None`).
 fn save_via<R, E>(
     app: &mut VectorcraftApp,
     picker: &Picker,
@@ -285,7 +285,11 @@ fn the_file_type_picked_in_the_save_dialog_decides_the_format() {
         ("file.save", "/art/poster.foo", Some("ai"), "/art/poster.foo.ai"),
         ("file.save", "/art/poster.ai", Some("vectorcraft"), "/art/poster.ai"),
         ("file.save", "/art/poster", Some("svg"), "/art/poster.svg"),
-        // A dialog that doesn't say, as on Windows and macOS: the default format's extension.
+        ("file.save", "/art/poster", Some("svgz"), "/art/poster.svgz"),
+        // SVG and SVG Compressed are two formats: an extension typed for one stays with the other picked.
+        ("file.save", "/art/poster.svg", Some("svgz"), "/art/poster.svg"),
+        ("file.saveCopy", "/art/poster.svgz", Some("svg"), "/art/poster.svgz"),
+        // A dialog that doesn't say, as on Windows: the default format's extension.
         ("file.save", "/art/poster", None, "/art/poster.vectorcraft"),
         ("file.save", "/art/Untitled-1.VECTORCRAFT", Some("ai"), "/art/Untitled-1.ai"),
         ("file.save", "/art/Untitled-1.VectorCraft", Some("svg"), "/art/Untitled-1.svg"),
@@ -384,6 +388,26 @@ fn a_document_in_another_format_saves_as_the_type_picked() {
     assert_eq!(saved_from(&mut app, &picker, &w, "file.saveCopy", ("/art/copy", Some("svg"))), "/art/copy.svg");
     answer_top(&mut app, &[], false);
     assert_eq!(saved_from(&mut app, &picker, &w, "file.saveAsTemplate", ("/art/card", Some("ait"))), "/art/card.ait");
+}
+
+/// An open `.svg` saved with SVG Compressed picked, and an open `.svgz` saved with SVG picked, get the picked type's
+/// extension and are written in that format (only a `.svgz` file starts with the gzip mark), by Save As and Save a Copy.
+#[test]
+fn svg_and_svg_compressed_save_as_each_other() {
+    for (cmd, opened, picked) in
+        [("file.saveAs", "svg", "svgz"), ("file.saveAs", "svgz", "svg"), ("file.saveCopy", "svg", "svgz"), ("file.saveCopy", "svgz", "svg")]
+    {
+        let what = format!("{cmd}: {opened} to {picked}");
+        let (mut app, picker, dir) = on_disk(&format!("svg-{}-{opened}", &cmd[5..]));
+        app.run("file.saveAs", json!({"path": in_dir(&dir, &format!("art.{opened}")), "svg": {}})).unwrap();
+        save_with(&mut app, &picker, cmd, json!({}), (&in_dir(&dir, &format!("poster.{opened}")), Some(picked)));
+        answer_top(&mut app, &[], true);
+        let written = std::fs::read(dir.join(format!("poster.{picked}"))).unwrap_or_default();
+        assert!(!written.is_empty(), "{what}");
+        assert_eq!(written.starts_with(&[0x1f, 0x8b]), picked == "svgz", "{what}");
+        assert!(!dir.join(format!("poster.{opened}")).exists(), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// `card` typed in the save panel becomes `card.vectorcraft`, a file the panel did not ask about:

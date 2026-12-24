@@ -26,6 +26,7 @@ mod bounds;
 mod commands;
 mod compound;
 mod contact;
+mod directions;
 mod length;
 mod optical_center;
 mod pixelgrid;

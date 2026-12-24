@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
 use crate::units::Measure;
-use crate::{ConfinedFolder, Prefs};
+use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
 
 /// What kind of value a preference holds.
@@ -350,6 +350,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
+    p!("snapMovedTangent", "Smart Guides", "Geometric Guides", "Snap Moved Objects Tangent to Paths", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
     p!("snapActiveArtboardOnly", "Smart Guides", "Snapping Scope", "Snap Only to the Active Artboard", bool),
     p!("snapIsolatedGroupOnly", "Smart Guides", "Snapping Scope", "Snap Only Inside the Isolated Group", bool),
@@ -593,6 +594,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Artboard Options › Global: the canvas darkens the area outside the artboards while the Artboard tool is active.
     p!("fadeRegionOutsideArtboard", "General", "Artboard Options", "Fade Region Outside Artboard", bool),
     p!("artboardUpdateWhileDragging", "General", "Artboard Options", "Update While Dragging", bool),
+    p!(
+        "convertToArtboardsOffset",
+        "General",
+        "Artboard Options",
+        "Convert to Artboards Offset",
+        len(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.0, CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1, General)
+    ),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {

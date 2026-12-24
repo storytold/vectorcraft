@@ -1310,6 +1310,30 @@ fn artboard_switch_orientation_records_whether_locked_art_goes_along() {
     assert!(t.execute("artboard.switchOrientation", &json!({"strokes": "yes"})).is_err());
 }
 
+/// `artboard.convertToArtboards` records the offset it used, so a replay makes the same artboards whatever the
+/// preference is then. A step saved without one plays back at the object's bounds.
+#[test]
+fn convert_to_artboards_records_its_offset() {
+    let drawn = |offset: f64| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 200, "created": null})).unwrap();
+        s.prefs.convert_to_artboards_offset = offset;
+        s.execute("shape.rectangle", &json!({"x": 1000, "y": 0, "width": 100, "height": 50})).unwrap();
+        s
+    };
+    let mut s = drawn(12.0);
+    s.execute("artboard.convertToArtboards", &json!({})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["offset"], json!(12.0));
+    let r = replayed(&s);
+    assert_eq!(r.prefs.convert_to_artboards_offset, 0.0);
+    assert_eq!(documents(&r), documents(&s));
+
+    let mut older = drawn(12.0);
+    older.set_replaying(true);
+    older.execute("artboard.convertToArtboards", &json!({})).unwrap();
+    assert_eq!(older.doc().unwrap().doc.artboards[1].rect, craft_geom::Rect::new(1000.0, 0.0, 1100.0, 50.0));
+}
+
 /// Every open document of `s`, as JSON.
 fn documents(s: &Session) -> Vec<serde_json::Value> {
     s.documents().iter().map(|d| serde_json::to_value(&*d.doc).unwrap()).collect()

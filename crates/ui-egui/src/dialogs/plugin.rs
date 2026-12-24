@@ -39,6 +39,7 @@
 //! starts over for every new question and whenever the window loses the focus.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,13 +47,15 @@ use craft::menu::Node;
 use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldOk, HoldsOk, Prompt, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog};
+use craft::ui::patterns::presets::{NamedPresetEvent, PresetRow};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
 use egui::Ui;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::Color;
 use vectorcraft_engine::cmd::plugin::InstallApproval;
-use vectorcraft_plugins::{Budget, ContextMenu, ContextWhen, Kind, Manifest, Plugin, permissions, registry};
+use vectorcraft_plugins::{Budget, ContextMenu, ContextWhen, Kind, Manifest, ParamSpec, Plugin, permissions, registry};
 
 use super::form;
 use super::plugin_files::FileRows;
@@ -410,6 +413,121 @@ pub fn effect_menu() -> Option<Node> {
 pub(crate) struct PluginDialog {
     id: DialogId,
     kind: Opened,
+    presets: PresetTarget,
+}
+
+/// Settings by hosted dialog and preset name.
+pub type SavedPresets = BTreeMap<String, BTreeMap<String, Map<String, Value>>>;
+
+/// The dialog's own parameter schema and its key in VectorCraft's preferences.
+struct PresetTarget {
+    key: String,
+    manifest: Manifest,
+}
+
+impl PresetTarget {
+    /// `values` as the manifest takes them, without the file parameters: a preset holds no chosen file and leaves the
+    /// dialog's file rows as they are.
+    fn resolved(&self, values: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        let mut values = values.clone();
+        values.retain(|key, _| !self.is_file(key));
+        let mut resolved = self.manifest.resolve_params(&Value::Object(values)).map_err(|error| error.to_string())?;
+        resolved.retain(|key, _| !self.is_file(key));
+        Ok(resolved)
+    }
+
+    fn is_file(&self, key: &str) -> bool {
+        self.manifest.file_params().any(|file| file == key)
+    }
+
+    /// The color parameters that `values` holds as display sRGB hex, as the dialog has them. [`Self::resolved`] gives a
+    /// color in the RGB space active then, so a preset is saved and shown with these instead.
+    fn hex_colors<'a>(&'a self, values: &'a Map<String, Value>) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let colors = self.manifest.params.iter().filter(|(_, param)| matches!(param.spec, ParamSpec::Color { .. }));
+        colors.filter_map(|(name, _)| Some((name.as_str(), values.get(name)?.as_str()?)))
+    }
+
+    fn show(&self, saved: &SavedPresets, params: &[Param], dialog: &mut HostedParamDialog) {
+        // Without a parameter that is not a file, a preset would hold nothing.
+        // The hosted control exposes its picker under "preset", also a valid legacy parameter name.
+        if self.manifest.params.iter().all(|(key, _)| self.is_file(key)) || params.iter().any(|param| param.key == "preset") {
+            return;
+        }
+        let mut rows = Vec::new();
+        let mut values = Vec::new();
+        for (name, value) in saved.get(&self.key).into_iter().flatten() {
+            let row = PresetRow::item(name.clone(), name.clone(), 0);
+            match self.resolved(value) {
+                Ok(resolved) => {
+                    rows.push(row);
+                    let mut fields = form::fields_of(params, &resolved);
+                    for (param, hex) in self.hex_colors(value) {
+                        if let Some(Color::Rgb { r, g, b }) = Color::from_hex(hex) {
+                            fields.set(param, FieldValue::Color([r, g, b]));
+                        }
+                    }
+                    values.push((name.clone(), fields));
+                }
+                Err(error) => rows.push(row.dimmed(true).tooltip(error)),
+            };
+        }
+        dialog.set_presets(rows, values, Vec::new());
+    }
+
+    /// Carries out `event`. A dialog keeps its entry when its last preset goes: saving the settings without the entry
+    /// would also delete the presets another window added to it.
+    fn edit(&self, saved: &mut SavedPresets, event: NamedPresetEvent<String>, values: &Map<String, Value>) -> Result<(), String> {
+        if let Some(presets) = saved.get_mut(&self.key) {
+            return self.edit_presets(presets, event, values);
+        }
+        let mut presets = BTreeMap::new();
+        self.edit_presets(&mut presets, event, values)?;
+        if !presets.is_empty() {
+            saved.insert(self.key.clone(), presets);
+        }
+        Ok(())
+    }
+
+    fn edit_presets(
+        &self,
+        presets: &mut BTreeMap<String, Map<String, Value>>,
+        event: NamedPresetEvent<String>,
+        values: &Map<String, Value>,
+    ) -> Result<(), String> {
+        let check_name = |name: &str, except: Option<&str>| {
+            if name.is_empty() {
+                return Err("a preset needs a name".to_string());
+            }
+            let folded = name.to_lowercase();
+            if presets.keys().any(|existing| Some(existing.as_str()) != except && existing.to_lowercase() == folded) {
+                return Err(format!("a preset named `{name}` exists"));
+            }
+            Ok(())
+        };
+        match event {
+            NamedPresetEvent::Create { name, .. } => {
+                let name = name.trim();
+                check_name(name, None)?;
+                let mut saved = self.resolved(values)?;
+                for (param, hex) in self.hex_colors(values) {
+                    saved.insert(param.to_owned(), json!(hex));
+                }
+                presets.insert(name.to_owned(), saved);
+            }
+            NamedPresetEvent::Rename { key, text, .. } => {
+                let name = text.trim();
+                check_name(name, Some(&key))?;
+                if let Some(values) = presets.remove(&key) {
+                    presets.insert(name.to_owned(), values);
+                }
+            }
+            NamedPresetEvent::Delete(name) => {
+                presets.remove(&name);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// What a [`PluginDialog`] is for. `params` is every row the plug-in declares, hidden ones too: the
@@ -652,7 +770,7 @@ fn open_hosted(
     m: Manifest,
     values: Map<String, Value>,
     look: Look,
-) -> Result<(DialogId, Arc<[Param]>), String> {
+) -> Result<(DialogId, Arc<[Param]>, PresetTarget), String> {
     let (Some(ctx), Some(dialogs)) = (app.ui_ctx.clone(), app.dialogs()) else { return Err("no window".into()) };
     close_open(app);
     let all: Arc<[Param]> = form::plugin_params(&m, &values).into();
@@ -661,10 +779,13 @@ fn open_hosted(
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     // A refused run leaves the dialog open, with the files chosen in it.
     let held = look.command.is_some() || with_files;
-    let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, canvas)).instance(instance.to_string());
+    let scope = if look.command.is_some() { "command" } else { key };
+    let presets = PresetTarget { key: format!("{scope}/{instance}"), manifest: m.clone() };
+    let mut dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, canvas)).instance(instance.to_string());
+    presets.show(&app.ui.plugin_presets, &all, &mut dialog);
     let dialog = if held { dialog.held_ok() } else { dialog };
     let id = dialogs.with(|host| host.open(dialog));
-    Ok((id, all))
+    Ok((id, all, presets))
 }
 
 /// Closes the open plug-in dialog, if any, rolling back its preview.
@@ -940,7 +1061,7 @@ fn open_filter(
         ok: None,
     };
     let instance = command.as_deref().unwrap_or(plugin.id()).to_string();
-    let (id, params) = open_hosted(app, KIND, &instance, m, values, look)?;
+    let (id, params, presets) = open_hosted(app, KIND, &instance, m, values, look)?;
     let kind = Opened::Filter {
         plugin: plugin.id().to_string(),
         command,
@@ -955,7 +1076,7 @@ fn open_filter(
         doc,
         files,
     };
-    app.plugin_dialog = Some(PluginDialog { id, kind });
+    app.plugin_dialog = Some(PluginDialog { id, kind, presets });
     Ok(())
 }
 
@@ -1061,8 +1182,9 @@ fn open_generate(app: &mut VectorcraftApp, plugin: &Plugin, edit: Option<EditTar
         ok: None,
     };
     let rows = vectorcraft_plugins::generate::resolve_over(plugin, values, &Value::Null).map_err(|error| error.to_string())?;
-    let (id, params) = open_hosted(app, GENERATE_KIND, plugin.id(), m.clone(), rows, look)?;
-    app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Generate { plugin: plugin.id().to_string(), serial: plugin.serial(), edit, params } });
+    let (id, params, presets) = open_hosted(app, GENERATE_KIND, plugin.id(), m.clone(), rows, look)?;
+    let kind = Opened::Generate { plugin: plugin.id().to_string(), serial: plugin.serial(), edit, params };
+    app.plugin_dialog = Some(PluginDialog { id, kind, presets });
     Ok(())
 }
 
@@ -1085,9 +1207,9 @@ pub(crate) fn open_tool(app: &mut VectorcraftApp, tool: &str) -> Result<Value, S
         ok: None,
     };
     let values = app.session.tool_options_of(tool).get(PARAMS).and_then(Value::as_object).cloned().unwrap_or_else(|| m.defaults());
-    let (id, params) = open_hosted(app, TOOL_KIND, plugin.id(), m.clone(), values, look)?;
+    let (id, params, presets) = open_hosted(app, TOOL_KIND, plugin.id(), m.clone(), values, look)?;
     let kind = Opened::Tool { plugin: plugin.id().to_string(), serial: plugin.serial(), tool: tool.to_string(), params };
-    app.plugin_dialog = Some(PluginDialog { id, kind });
+    app.plugin_dialog = Some(PluginDialog { id, kind, presets });
     Ok(json!({ "dialog": TOOL_KIND }))
 }
 
@@ -1153,10 +1275,11 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
     };
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     match open_hosted(app, EXPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
-        Ok((id, params)) => {
+        Ok((id, params, presets)) => {
             app.plugin_dialog = Some(PluginDialog {
                 id,
                 kind: Opened::Export { plugin: plugin.id().to_string(), export, export_as_scope: app.export_as_scope, document, params },
+                presets,
             })
         }
         Err(e) => app.status(e),
@@ -1188,8 +1311,8 @@ fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, byte
         ok: Some(tl!("Open")),
     };
     match open_hosted(app, IMPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
-        Ok((id, params)) => {
-            app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, bytes, params } })
+        Ok((id, params, presets)) => {
+            app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, bytes, params }, presets })
         }
         Err(e) => app.status(e),
     }
@@ -1319,11 +1442,23 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let params = Arc::clone(open.kind.params());
     let live = dialogs.with(|host| {
         let d = host.get_mut_by_id::<HostedParamDialog>(id)?;
-        Some((d.take_help_link(), d.is_previewing(), form::json_of(&params, d.fields()), d.take_actions()))
+        Some((d.take_help_link(), d.is_previewing(), form::json_of(&params, d.fields()), d.take_preset_events(), d.take_actions()))
     });
-    if let Some((help, on, values, actions)) = live {
+    if let Some((help, on, values, events, actions)) = live {
         if let Some(link) = help {
             form::open_help(app, &link);
+        }
+        let refresh_presets = !events.is_empty();
+        let mut created = None;
+        for event in events {
+            let name = match &event {
+                NamedPresetEvent::Create { name, .. } => Some(name.trim().to_owned()),
+                _ => None,
+            };
+            match open.presets.edit(&mut app.ui.plugin_presets, event, &values) {
+                Ok(()) => created = name.or(created),
+                Err(error) => app.status(error),
+            }
         }
         // A command's dialog closes once its command is gone, or once another document is the
         // active one, whose edit in progress it leaves alone.
@@ -1335,6 +1470,17 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             dialogs.with(|host| host.cancel_by_id(ctx, id));
             open.kind.roll_back(app);
             return;
+        }
+        if refresh_presets {
+            dialogs.with(|host| {
+                if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
+                    open.presets.show(&app.ui.plugin_presets, &params, dialog);
+                }
+                // A saved color has 8 bits a channel, so the dialog takes the new preset's values to show its name.
+                if let Some(name) = created {
+                    let _ = host.set_json_field(ctx, id, "preset", json!(name));
+                }
+            });
         }
         if let Opened::Filter { files: Some(files), .. } = &mut open.kind {
             files.follow(app, id, &values);
@@ -1577,5 +1723,54 @@ fn approve(app: &mut VectorcraftApp) {
     match r {
         Ok(r) => crate::io::report_installed(app, &r),
         Err(e) => app.status(e),
+    }
+}
+
+#[cfg(test)]
+mod parameter_presets_tests {
+    use super::*;
+
+    #[test]
+    fn saved_parameters_are_resolved_against_the_current_schema() {
+        let manifest = Manifest::parse(
+            br#"{"id":"test.preset","name":"Preset","kind":"filter","params":{
+                "amount":{"type":"number","min":0,"max":10,"default":1},
+                "mode":{"type":"choice","options":["current"],"default":"current"}
+            }}"#,
+        )
+        .unwrap();
+        let target = PresetTarget { key: "plugin/test.preset".to_owned(), manifest };
+        let values = json!({"amount": 20, "removed": true}).as_object().unwrap().clone();
+        assert_eq!(Value::Object(target.resolved(&values).unwrap()), json!({"amount": 10.0, "mode": "current"}));
+        let values = json!({"mode": "removed"}).as_object().unwrap().clone();
+        assert!(target.resolved(&values).is_err());
+    }
+
+    /// The settings of two windows merge key by key, so a dialog's entry that is missing from one window's settings
+    /// takes the presets of the other window with it.
+    #[test]
+    fn deleting_the_last_preset_keeps_the_dialogs_entry_in_the_settings() {
+        let manifest = Manifest::parse(
+            br#"{"id":"test.preset","name":"Preset","kind":"filter","params":{"amount":{"type":"number","min":0,"max":10,"default":1}}}"#,
+        );
+        let target = PresetTarget { key: "plugin/test.preset".to_owned(), manifest: manifest.unwrap() };
+        let raw = json!({"ui": {"plugin_presets": {"plugin/test.preset": {"Fine": {"amount": 3}}}}});
+        let mut settings: crate::settings::AppSettings = serde_json::from_value(raw).unwrap();
+        target.edit(&mut settings.ui.plugin_presets, NamedPresetEvent::Delete("Fine".to_owned()), &Map::new()).unwrap();
+        assert_eq!(serde_json::to_value(settings).unwrap()["ui"]["plugin_presets"], json!({"plugin/test.preset": {}}));
+        // An edit that saves nothing adds no entry.
+        let mut none = SavedPresets::new();
+        target.edit(&mut none, NamedPresetEvent::Delete("Fine".to_owned()), &Map::new()).unwrap();
+        assert_eq!(none, SavedPresets::new());
+    }
+
+    #[test]
+    fn saved_parameters_survive_a_settings_reload_by_scope() {
+        let raw = json!({"ui": {"plugin_presets": {
+            "plugin/test.preset": {"Fine": {"amount": 3}},
+            "command/plugin.test.preset.run": {"Fine": {"amount": 8}}
+        }}});
+        let settings: crate::settings::AppSettings = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(settings).unwrap()["ui"]["plugin_presets"], raw["ui"]["plugin_presets"]);
     }
 }

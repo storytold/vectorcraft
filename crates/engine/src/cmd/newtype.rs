@@ -1,0 +1,141 @@
+//! The character settings chosen with no type selected, which the Type tools give the type they
+//! make next (`text.newTypeStyle`): with no type selected, the font, spacing, scale and OpenType
+//! settings chosen apply to new type
+//! ([Line and character spacing](https://helpx.adobe.com/illustrator/using/line-character-spacing.html),
+//! [Formatting type](https://web.archive.org/web/20250805212800/https://helpx.adobe.com/illustrator/using/formatting-type.html)).
+//!
+//! A document keeps them while it is open ([`crate::DocState::new_type_attrs`]) as the attributes
+//! that differ from what new type has without them. They are no part of the document: not saved, no
+//! undo step, and the revision stays. A canceled preview or undo scope puts them back.
+
+use std::sync::Arc;
+
+use craft_geom::Point;
+use serde_json::{Map, Value, json};
+use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+
+use super::textedit::CharChange;
+use super::textstyles::{char_attrs, with_stored_char_attrs};
+use super::{CommandSpec, Result, Session, bad, cmd, given, has_doc, switch_or};
+
+pub(crate) const ID: &str = "text.newTypeStyle";
+
+/// The keys of `text.setRangeStyle` that new type takes no setting from: the characters it styles,
+/// the paints (new type takes [Normal Character Style]'s, #7975) and what belongs to one character.
+const NOT_FOR_NEW_TYPE: [&str; 12] =
+    ["id", "start", "end", "story", "keepLineGap", "fill", "stroke", "keepModel", "strokeWidth", "strokeOptions", "kerningBefore", "glyphAlternate"];
+
+/// The attributes of a face, kept together: a style name or an axis setting means nothing in
+/// another family.
+const FACE: [&str; 4] = ["font_family", "font_style", "font_version", "fontAxes"];
+
+pub(super) fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        "text.newTypeStyle",
+        "Character Settings for New Type",
+        [],
+        None,
+        "{reset?: bool = false (first go back to [Normal Character Style]), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings that differ from [Normal Character Style], as text.create and charStyle.new take them), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
+        has_doc,
+        set
+    )]
+}
+
+/// The character style new type has in the active document when no setting is chosen for it.
+fn plain(s: &Session) -> Result<CharStyle> {
+    let mut style = super::create::new_type_style(s, &json!({}), ID)?;
+    if !super::create::normal_sets_char_align(s) {
+        style.char_align = super::create::default_char_align(s);
+    }
+    Ok(style)
+}
+
+/// `text.newTypeStyle`.
+fn set(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(key) = NOT_FOR_NEW_TYPE.iter().find(|k| given(p, k).is_some()) {
+        return Err(bad(ID, format!("`{key}` is not a character setting for new type")));
+    }
+    // `text.setRangeStyle` passes over keys it does not know, so the keys are checked here.
+    let range = crate::find_command("text.setRangeStyle").map_or("", |c| c.params);
+    let mut keys = p.as_object().into_iter().flat_map(Map::keys);
+    if let Some(key) = keys.find(|k| *k != "reset" && !super::params::takes_key(range, k)) {
+        return Err(bad(ID, format!("unknown parameter `{key}`; the command takes `reset` and the character settings of text.setRangeStyle")));
+    }
+    let reset = switch_or(p, "reset", false, ID)?;
+    let st = s.doc()?;
+    let mut change = CharChange::parse(p, ID, &st.doc.setup)?;
+    let chosen = in_setup(st, &st.new_type_attrs);
+    if change.is_empty() && !reset {
+        return Ok(json!({ "attrs": *chosen }));
+    }
+    let plain = plain(s)?;
+    let mut style = if reset { plain.clone() } else { with_stored_char_attrs(&plain, &chosen, ID)? };
+    // New type is made at its own size: its points are the document's.
+    change.localize(&TextObject::point(Point::ZERO, "", style.clone()), ID)?;
+    change.apply(&mut style);
+    let attrs = differing(&style, &plain);
+    let mut out = json!({ "attrs": attrs });
+    let typing = !s.previewing && super::typing_in_progress(s);
+    if typing || attrs != *chosen {
+        // Not a change to the document, so its revision stays, as with Ignore All.
+        let st = s.doc_mut()?;
+        st.new_type_attrs = Arc::new(attrs);
+        // The journal holds a choice made while typing goes on as a step of its own, so it stays when
+        // the typing is canceled. A preview's settings go back.
+        if let Some(it) = st.interaction.as_mut().filter(|_| typing) {
+            it.new_type_attrs.clone_from(&st.new_type_attrs);
+        }
+    }
+    if change.sets_font() {
+        let run = TextRun { text: String::new(), style, inline: None };
+        if let Some(w) = super::fonts::set_font_warning(super::fonts::run_fonts(&run).into_iter().collect()) {
+            out["warning"] = json!(w);
+        }
+    }
+    Ok(out)
+}
+
+/// The settings `attrs` of `st` with their superscript, subscript and small caps in the proportions
+/// Document Setup has now, which can have changed, or been undone, since they were chosen.
+pub(crate) fn in_setup(st: &crate::DocState, attrs: &Arc<Map<String, Value>>) -> Arc<Map<String, Value>> {
+    let mut attrs = attrs.clone();
+    if ["position", "small_caps"].iter().any(|k| attrs.contains_key(*k)) {
+        super::docsetup::restamp_attrs(&st.doc.setup, Arc::make_mut(&mut attrs));
+    }
+    attrs
+}
+
+/// Whether `text.newTypeStyle` run with `p` only reads the settings chosen, which the journal does
+/// not record.
+pub(crate) fn only_reads(p: &Value) -> bool {
+    p.as_object().is_none_or(|p| p.values().all(Value::is_null))
+}
+
+/// The steps of the journal entry `(id, p)`, a batch, that run `text.newTypeStyle`.
+pub(crate) fn choosing_steps(id: &str, p: &Value) -> Vec<usize> {
+    let steps = p.get("commands").and_then(Value::as_array).filter(|_| id == "command.batch");
+    let steps = steps.into_iter().flatten().enumerate();
+    steps.filter(|(_, step)| step.get("command").is_some_and(|c| c == ID)).map(|(i, _)| i).collect()
+}
+
+/// The attributes of `style` that differ from `plain`'s, with the whole face when any of it does.
+fn differing(style: &CharStyle, plain: &CharStyle) -> Map<String, Value> {
+    let (attrs, plain) = (char_attrs(style), char_attrs(plain));
+    let differs = |k: &str| attrs.get(k) != plain.get(k);
+    let face = FACE.iter().any(|k| differs(k));
+    attrs.iter().filter(|(k, _)| differs(k) || (face && FACE.contains(&k.as_str()))).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+impl Session {
+    /// The character style the Type tools give new type in the active document with the settings
+    /// `attrs` ([`crate::DocState::new_type_attrs`], or [`crate::Interaction::new_type_attrs`] for
+    /// those from before a preview), its fill included. `None` without a document.
+    pub fn new_type_char_style(&self, attrs: &Arc<Map<String, Value>>) -> Option<CharStyle> {
+        let st = self.active()?;
+        let plain = plain(self).ok()?;
+        if attrs.is_empty() {
+            return Some(plain);
+        }
+        Some(with_stored_char_attrs(&plain, &in_setup(st, attrs), ID).unwrap_or(plain))
+    }
+}

@@ -28,12 +28,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    File, Hit, Rule, blank, calls_at, closure_body_end, contains, enclosing_open, find_all, in_stringify, inner_binding, is_assignment, is_ident,
-    item_at, let_binding, let_pattern_end, macro_calls, mask_parts, matching, norm, skip_ws, split_args, statement_end, statement_start,
+    File, Hit, Rule, TestFn, blank, calls_at, closure_body_end, contains, enclosing_open, find_all, in_stringify, inner_binding, is_assignment,
+    is_ident, item_at, let_binding, let_pattern_end, macro_calls, mask_parts, matching, norm, skip_ws, split_args, statement_end, statement_start,
     top_level_at, words,
 };
 
-type Span = (usize, usize);
+pub(super) type Span = (usize, usize);
 
 /// How many locals and calls one operand is followed through.
 const FUEL: usize = 8;
@@ -62,17 +62,17 @@ impl Origin {
 /// A function or closure: its parameter list (inside the brackets) and its body. The body of a
 /// function or of a closure with a block is inside the braces.
 #[derive(Clone, Copy)]
-struct Code {
-    params: Span,
-    body: Span,
+pub(super) struct Code {
+    pub(super) params: Span,
+    pub(super) body: Span,
 }
 
-struct Source<'a> {
-    m: &'a [u8],
+pub(super) struct Source<'a> {
+    pub(super) m: &'a [u8],
     /// The file with its comments blanked and its literals kept.
-    text: Vec<u8>,
+    pub(super) text: Vec<u8>,
     /// The functions by name, each with the span in which that name alone can call it.
-    functions: HashMap<String, Vec<(Code, Span)>>,
+    pub(super) functions: HashMap<String, Vec<(Code, Span)>>,
     /// Every name in a `use`: a call by it can run a function of another file.
     imported: HashSet<String>,
 }
@@ -81,29 +81,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     if !contains(file.src, b"\"file.new\"") {
         return vec![];
     }
-    // Without the closures and functions of a test that it never runs.
-    let m = &file.exec;
-    let Ok(src) = std::str::from_utf8(file.src) else { return vec![] };
-    let mut functions: HashMap<String, Vec<(Code, Span)>> = HashMap::new();
-    for f in words(m, b"fn", 0, m.len()) {
-        let Some((name, _, open, close)) = item_at(m, f) else { continue };
-        let params = (f..open).find(|&p| m[p] == b'(').and_then(|list| Some((list + 1, matching(m, list)?)));
-        let Some(params) = params else { continue };
-        let scope = match enclosing_open(m, f) {
-            None => (0, m.len()),
-            Some(block) => {
-                let head = &m[statement_start(m, 0, block)..block];
-                let method = [&b"impl"[..], b"trait"].iter().any(|word| !words(head, word, 0, head.len()).is_empty());
-                if method { (0, 0) } else { (block, matching(m, block).unwrap_or(m.len())) }
-            }
-        };
-        let code = Code { params, body: (open + 1, close) };
-        functions.entry(String::from_utf8_lossy(name).into_owned()).or_default().push((code, scope));
-    }
-    let imports = words(m, b"use", 0, m.len()).into_iter().map(|at| &m[at + "use".len()..statement_end(m, at)]);
-    let names = imports.flat_map(|import| import.split(|&c| !is_ident(c)));
-    let imported = names.map(|name| String::from_utf8_lossy(name).into_owned()).collect();
-    let source = Source { m, text: mask_parts(src, true, false), functions, imported };
+    let Some(source) = Source::new(file) else { return vec![] };
     let mut hits: Vec<Hit> = vec![];
     for t in &file.tests {
         let test = Code { params: (t.open, t.open), body: (t.open + 1, t.close) };
@@ -121,12 +99,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let note = format!("compares two whole documents whose creation dates come from the clock (made on {made})");
             let mut hit = file.hit(at, Rule::DocumentDate, &t.name, note);
             // The function that makes a document or compares the two can be what changed.
-            hit.gates.extend(file.lines.of(t.attr)..=file.lines.of(t.close));
-            for (Code { params, body }, _) in source.functions.values().flatten() {
-                if a.iter().chain(&b).chain(&helpers).any(|p| (body.0..body.1).contains(p)) {
-                    hit.gates.extend(file.lines.of(params.0)..=file.lines.of(body.1));
-                }
-            }
+            hit.gates = source.gates(file, t, a.iter().chain(&b).chain(&helpers));
             // One line can hold two comparisons (`assert!(a == b && c == d)`).
             match hits.iter_mut().find(|other| other.line == hit.line) {
                 Some(other) => other.gates.extend(hit.gates),
@@ -140,7 +113,33 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 /// A comparison: its place, its two sides, and its places in the functions it is made through.
 type Comparison = (usize, Origin, Origin, Vec<usize>);
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    /// `file` without the closures and functions of a test that it never runs.
+    pub(super) fn new(file: &'a File) -> Option<Source<'a>> {
+        let m = &file.exec[..];
+        let src = std::str::from_utf8(file.src).ok()?;
+        let mut functions: HashMap<String, Vec<(Code, Span)>> = HashMap::new();
+        for f in words(m, b"fn", 0, m.len()) {
+            let Some((name, _, open, close)) = item_at(m, f) else { continue };
+            let params = (f..open).find(|&p| m[p] == b'(').and_then(|list| Some((list + 1, matching(m, list)?)));
+            let Some(params) = params else { continue };
+            let scope = match enclosing_open(m, f) {
+                None => (0, m.len()),
+                Some(block) => {
+                    let head = &m[statement_start(m, 0, block)..block];
+                    let method = [&b"impl"[..], b"trait"].iter().any(|word| !words(head, word, 0, head.len()).is_empty());
+                    if method { (0, 0) } else { (block, matching(m, block).unwrap_or(m.len())) }
+                }
+            };
+            let code = Code { params, body: (open + 1, close) };
+            functions.entry(String::from_utf8_lossy(name).into_owned()).or_default().push((code, scope));
+        }
+        let imports = words(m, b"use", 0, m.len()).into_iter().map(|at| &m[at + "use".len()..statement_end(m, at)]);
+        let names = imports.flat_map(|import| import.split(|&c| !is_ident(c)));
+        let imported = names.map(|name| String::from_utf8_lossy(name).into_owned()).collect();
+        Some(Source { m, text: mask_parts(src, true, false), functions, imported })
+    }
+
     /// Whether the date in `code` can come from somewhere else than `file.new`, the session can hold
     /// a document that `file.new` did not make, or some builds leave out a part of `code`.
     fn unclear(&self, code: Code) -> bool {
@@ -171,37 +170,9 @@ impl Source<'_> {
         let m = self.m;
         let (from, to) = code.body;
         let mut out = vec![];
-        let mut pair = |at: usize, a: Span, b: Span| {
+        for (at, a, b) in self.compared(code, "==") {
             if let (Some(a), Some(b)) = (self.document(code, a, at, FUEL), self.document(code, b, at, FUEL)) {
                 out.push((at, a, b, vec![]));
-            }
-        };
-        for call in macro_calls(m, from, to) {
-            if self.in_closure(code, call.at) || in_stringify(m, from, to, call.at) {
-                continue;
-            }
-            match call.name.as_str() {
-                "assert_eq" | "debug_assert_eq" | "prop_assert_eq" => {
-                    if let [a, b, ..] = call.args[..] {
-                        pair(call.at, a, b);
-                    }
-                }
-                "assert" | "debug_assert" | "prop_assert" => {
-                    let Some(&(start, end)) = call.args.first() else { continue };
-                    let Ok(condition) = std::str::from_utf8(&m[start..end]) else { continue };
-                    if !top_level_at(condition, "||").is_empty() {
-                        continue;
-                    }
-                    // Every part of the conjunction has to hold.
-                    let mut part = start;
-                    for stop in top_level_at(condition, "&&").into_iter().map(|p| start + p).chain([end]) {
-                        if let [equals] = top_level_at(&condition[part - start..stop - start], "==")[..] {
-                            pair(call.at, (part, part + equals), (part + equals + 2, stop));
-                        }
-                        part = stop + 2;
-                    }
-                }
-                _ => {}
             }
         }
         let Some(helpers) = helpers.checked_sub(1) else { return out };
@@ -236,8 +207,53 @@ impl Source<'_> {
         out
     }
 
+    /// The lines of `t` and of the functions that hold `places`.
+    pub(super) fn gates<'p>(&self, file: &File, t: &TestFn, places: impl Iterator<Item = &'p usize>) -> Vec<usize> {
+        let places: Vec<usize> = places.copied().collect();
+        let holds = |body: Span| places.iter().any(|p| (body.0..body.1).contains(p));
+        let functions = self.functions.values().flatten().filter(|(code, _)| holds(code.body)).map(|(code, _)| (code.params.0, code.body.1));
+        functions.chain([(t.attr, t.close)]).flat_map(|(from, to)| file.lines.of(from)..=file.lines.of(to)).collect()
+    }
+
+    /// The two sides of each assertion of `code` that they are equal (`operator` is `==`) or that
+    /// they differ (`!=`), outside its closures.
+    pub(super) fn compared(&self, code: Code, operator: &str) -> Vec<(usize, Span, Span)> {
+        let m = self.m;
+        let (from, to) = code.body;
+        let mut out = vec![];
+        for call in macro_calls(m, from, to) {
+            if self.in_closure(code, call.at) || in_stringify(m, from, to, call.at) {
+                continue;
+            }
+            match (call.name.as_str(), operator) {
+                ("assert_eq" | "debug_assert_eq" | "prop_assert_eq", "==") | ("assert_ne" | "debug_assert_ne" | "prop_assert_ne", "!=") => {
+                    if let [a, b, ..] = call.args[..] {
+                        out.push((call.at, a, b));
+                    }
+                }
+                ("assert" | "debug_assert" | "prop_assert", _) => {
+                    let Some(&(start, end)) = call.args.first() else { continue };
+                    let Ok(condition) = std::str::from_utf8(&m[start..end]) else { continue };
+                    if !top_level_at(condition, "||").is_empty() {
+                        continue;
+                    }
+                    // Every part of the conjunction has to hold.
+                    let mut part = start;
+                    for stop in top_level_at(condition, "&&").into_iter().map(|p| start + p).chain([end]) {
+                        if let [equals] = top_level_at(&condition[part - start..stop - start], operator)[..] {
+                            out.push((call.at, (part, part + equals), (part + equals + 2, stop)));
+                        }
+                        part = stop + 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// Whether `at` is in a closure or an `async` block of `code`, which may not run.
-    fn in_closure(&self, code: Code, at: usize) -> bool {
+    pub(super) fn in_closure(&self, code: Code, at: usize) -> bool {
         let m = self.m;
         let mut block = enclosing_open(m, at).filter(|&open| open > code.body.0);
         while let Some(open) = block {
@@ -256,14 +272,14 @@ impl Source<'_> {
     }
 
     /// The function that `name` calls at `at`, when the file has one of that name.
-    fn only(&self, name: &str, at: usize) -> Option<Code> {
+    pub(super) fn only(&self, name: &str, at: usize) -> Option<Code> {
         let [(code, scope)] = self.functions.get(name)?[..] else { return None };
         (scope.0 <= at && at < scope.1 && !self.imported.contains(name)).then_some(code)
     }
 
     /// The functions and methods of the file with the names that `test` calls, itself or through
     /// another one.
-    fn reached(&self, test: Code) -> Vec<Code> {
+    pub(super) fn reached(&self, test: Code) -> Vec<Code> {
         let (mut seen, mut found, mut next) = (HashSet::new(), vec![], vec![test]);
         while let Some(code) = next.pop() {
             for (_, name, _) in calls_at(self.m, code.body.0, code.body.1) {
@@ -279,7 +295,7 @@ impl Source<'_> {
     }
 
     /// `span` without the references, dereferences, brackets and copies around the value.
-    fn bare(&self, (mut from, mut to): Span) -> Span {
+    pub(super) fn bare(&self, (mut from, mut to): Span) -> Span {
         let m = self.m;
         loop {
             from = skip_ws(m, from).min(to);
@@ -301,7 +317,7 @@ impl Source<'_> {
 
     /// The `let` of `name` in scope at `at`, unless another binding or an assignment can change
     /// what it holds.
-    fn local(&self, code: Code, name: &str, at: usize) -> Option<usize> {
+    pub(super) fn local(&self, code: Code, name: &str, at: usize) -> Option<usize> {
         let (from, to) = code.body;
         let body = &self.m[from..to];
         let bound = let_binding(body, name.as_bytes(), at.checked_sub(from)?)?;
@@ -309,7 +325,7 @@ impl Source<'_> {
     }
 
     /// Whether a `let`, a pattern or a parameter of `code` gives `name` a meaning at `at`.
-    fn bound(&self, code: Code, name: &str, at: usize) -> bool {
+    pub(super) fn bound(&self, code: Code, name: &str, at: usize) -> bool {
         let (from, to) = code.body;
         let body = &self.m[from..to];
         let inside =
@@ -318,7 +334,7 @@ impl Source<'_> {
     }
 
     /// Whether `code` assigns the local `name`, or the session or document of any local.
-    fn assigned(&self, code: Code, name: &str) -> bool {
+    pub(super) fn assigned(&self, code: Code, name: &str) -> bool {
         let m = self.m;
         let (from, to) = code.body;
         (from..to).filter(|&eq| is_assignment(m, eq)).any(|eq| {
@@ -330,7 +346,7 @@ impl Source<'_> {
     }
 
     /// The index of `name` in the parameters of `code`, when it still is that parameter at `at`.
-    fn parameter(&self, code: Code, name: &str, at: usize) -> Option<usize> {
+    pub(super) fn parameter(&self, code: Code, name: &str, at: usize) -> Option<usize> {
         let (from, to) = code.body;
         let body = &self.m[from..to];
         let at = at.checked_sub(from)?;
@@ -345,7 +361,7 @@ impl Source<'_> {
 
     /// What the `let` at `at` gives `name`: the span of the value, and the place of `name` in the
     /// tuple that the value is.
-    fn value(&self, at: usize, name: &str) -> Option<(Span, Option<usize>)> {
+    pub(super) fn value(&self, at: usize, name: &str) -> Option<(Span, Option<usize>)> {
         let m = self.m;
         let start = skip_ws(m, at + "let".len());
         let equals = let_pattern_end(m, start);
@@ -492,7 +508,7 @@ impl Source<'_> {
     }
 
     /// The name of the free function or closure whose call is all of `span`.
-    fn called(&self, (from, to): Span) -> Option<String> {
+    pub(super) fn called(&self, (from, to): Span) -> Option<String> {
         let m = self.m;
         let name = m[from..to].iter().take_while(|&&c| is_ident(c)).count();
         let open = skip_ws(m, from + name);
@@ -502,6 +518,12 @@ impl Source<'_> {
 
     /// The closure or function that `name` calls at `at` in `code`, when its text says enough.
     fn callable(&self, code: Code, name: &str, at: usize) -> Option<Code> {
+        self.callee(code, name, at).filter(|&found| !self.unclear(found))
+    }
+
+    /// The closure or function of the file that `name` calls at `at` in `code`, unless it returns
+    /// early.
+    pub(super) fn callee(&self, code: Code, name: &str, at: usize) -> Option<Code> {
         let m = self.m;
         let found = match self.local(code, name, at) {
             Some(_) if self.assigned(code, name) => return None,
@@ -509,19 +531,22 @@ impl Source<'_> {
                 let ((from, to), None) = self.value(bound, name)? else { return None };
                 let from = if m[from..to].starts_with(b"move ") { skip_ws(m, from + 4) } else { from };
                 let end = (m.get(from) == Some(&b'|')).then(|| (from + 1..to).find(|&p| m[p] == b'|')).flatten()?;
-                let start = skip_ws(m, end + 1);
+                let mut start = skip_ws(m, end + 1);
+                if m[start..].starts_with(b"->") {
+                    // A closure with a return type has a block.
+                    start += m[start..to].iter().position(|&c| c == b'{')?;
+                }
                 let block = m[start] == b'{' && matching(m, start).is_some_and(|close| close + 1 == to);
                 Code { params: (from + 1, end), body: if block { (start + 1, to - 1) } else { (start, to) } }
             }
             None if self.bound(code, name, at) => return None,
             None => self.only(name, at)?,
         };
-        let returns = !words(m, b"return", found.body.0, found.body.1).is_empty();
-        (!returns && !self.unclear(found)).then_some(found)
+        words(m, b"return", found.body.0, found.body.1).is_empty().then_some(found)
     }
 
     /// The value at the end of a body.
-    fn tail(&self, code: Code) -> Option<Span> {
+    pub(super) fn tail(&self, code: Code) -> Option<Span> {
         let (from, to) = code.body;
         let mut rest = self.m[from..to].to_vec();
         let mut at = 0;

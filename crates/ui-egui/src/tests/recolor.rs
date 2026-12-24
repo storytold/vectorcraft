@@ -689,6 +689,25 @@ fn a_rows_spot_swatch_rewritten_with_another_color_shows_no_tint() {
     assert!(has(&r, "C"), "the CMYK sliders");
 }
 
+/// A spot swatch of the color group with a color finer than its color key: a row that leaves it as
+/// it is gives the group its key, which leaves the swatch its color, so art linked to it shows Tint.
+#[test]
+fn a_spot_swatch_finer_than_its_key_shows_tint_in_a_group_that_keeps_it() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0.0, "m": 0.700_04, "y": 0.0, "k": 0.200_03}, "spot": true})).unwrap();
+    app.run("swatch.new", json!({"name": "Other", "color": "cmyk 70 0 0 20", "spot": true})).unwrap();
+    app.run("swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink", "Other"]})).unwrap();
+    art(&mut app, &["cmyk 0 70 0 20", "cmyk 70 0 0 20"]);
+    let mut r = assign(app, json!({"group": "Inks"}));
+    let mut rows = field(&r, "rows");
+    let cyan = row_of(&rows, "cmyk 70 0 0 20");
+    rows[cyan]["to"] = json!("cmyk 0 70 0 20");
+    rows[cyan]["swatch"] = json!({"name": "Ink", "library": "document"});
+    put(&mut r, "rows", rows);
+    put(&mut r, "__sel", json!([cyan]));
+    assert!(has(&r, "Tint"), "Ink keeps its color: Tint");
+}
+
 /// With Limit to Library on the document's swatches, a row whose new color is a spot swatch of the
 /// color group being edited shows Tint while OK leaves the swatch its color, and not once another
 /// row gives the swatch a new color: `recolor.apply` then links the row's art to nothing.

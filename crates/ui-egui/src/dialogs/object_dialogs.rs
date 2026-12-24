@@ -1,6 +1,7 @@
 //! The object dialogs' shared record, their per-frame pump and the menu routing for them.
 
 use super::path_ops::PathOp;
+use super::preview::LivePreview;
 use super::simplify_slider::StripKind;
 use super::{
     blend_options, dimension, flare_options, graph_data, graph_design, graph_type, indexed_color, live_paint_gaps, object_mosaic, option_form,
@@ -18,6 +19,8 @@ pub(crate) struct ObjectDialogs {
     pub each: Option<transform_each::Open>,
     /// The open Step and Repeat dialog's preview record.
     pub step: Option<step_repeat::Open>,
+    /// The open Rearrange All Artboards dialog's live preview.
+    pub rearrange: LivePreview,
     /// The open Average, Average & Join, Offset Path and Simplify dialogs' preview records.
     pub path: Vec<path_ops::Open>,
     /// The open Split Into Grid dialog's record.

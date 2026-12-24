@@ -11,16 +11,19 @@
 //! Under Global, Fade Region Outside Artboard and Update While Dragging set the application
 //! preferences `fadeRegionOutsideArtboard` and `artboardUpdateWhileDragging` for every document
 //! (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf, Artboard options).
+//! Convert to Artboards Offset below them, VectorCraft's own setting, is the preference `convertToArtboardsOffset`: how
+//! much Convert to Artboards grows or shrinks the artboards it makes.
 //! Sizing choices also go to the other selected artboards; fitting changes only the active
 //! artboard around stationary artwork.
 //!
-//! The marks and the Global checkboxes are also in the Properties panel while the Artboard tool is in use
+//! The marks and the Global settings are also in the Properties panel while the Artboard tool is in use
 //! ([`properties_marks`], [`properties_globals`]), drawn by the same rows.
 //!
 //! The dialog lives on the window's dialog host. OK files the value as a held answer; [`pump`] runs
 //! the artboard command and answers it, so a refused command keeps the dialog open with the reason.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use craft::behavior::Mixed;
 use craft::color_ui::ui::{ChosenColor, ColorChoice, NamedColor};
@@ -46,6 +49,7 @@ use vectorcraft_color::Color;
 use vectorcraft_doc::{Artboard, ColorMode, LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::newdoc::DocSettings;
+use vectorcraft_engine::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, Prefs};
 
 use crate::VectorcraftApp;
 use crate::panels::artboards::{self, FILLS, fill_colors_for_mode};
@@ -65,6 +69,9 @@ const FADE: &str = "fadeRegionOutsideArtboard";
 /// The preference and field of Update While Dragging: the area outside the artboards stays darker
 /// while the Artboard tool moves or resizes an artboard.
 const UPDATE_WHILE_DRAGGING: &str = "artboardUpdateWhileDragging";
+/// The preference and field of Convert to Artboards Offset, in points: how much Convert to Artboards moves each edge of
+/// an artboard out from the object's bounds, or in when it is negative.
+const CONVERT_OFFSET: &str = "convertToArtboardsOffset";
 /// The field of the Video Ruler Pixel Aspect Ratio, as `artboard.setProps` takes it.
 const PIXEL_ASPECT: &str = "videoRulerPixelAspectRatio";
 
@@ -99,6 +106,10 @@ pub struct ArtboardOptionsValue {
     pixel_aspect: f64,
     fade: bool,
     update_while_dragging: bool,
+    /// The Convert to Artboards Offset, in points.
+    convert_offset: f64,
+    /// The preferences of the settings under Global that were set in the form, to another value or to the same one.
+    edited_globals: BTreeSet<&'static str>,
     /// The reference point, an index into the nine points row by row.
     reference: usize,
     /// The column and row of the reference point of the last Width or Height change, which the other
@@ -140,6 +151,24 @@ impl ArtboardOptionsValue {
             "showCenterMark": self.show_center_mark, "showCrossHairs": self.show_cross_hairs,
             "showVideoSafeAreas": self.show_video_safe_areas, PIXEL_ASPECT: self.pixel_aspect,
         })
+    }
+
+    /// Takes the settings under Global that were not set in the form from the preferences.
+    fn seed_globals(&mut self, prefs: &Prefs) {
+        if !self.edited_globals.contains(FADE) {
+            self.fade = prefs.fade_region_outside_artboard;
+        }
+        if !self.edited_globals.contains(UPDATE_WHILE_DRAGGING) {
+            self.update_while_dragging = prefs.artboard_update_while_dragging;
+        }
+        if !self.edited_globals.contains(CONVERT_OFFSET) {
+            self.convert_offset = prefs.convert_to_artboards_offset;
+        }
+    }
+
+    /// The settings under Global: each one's preference and value.
+    fn globals(&self) -> [(&'static str, Value); 3] {
+        [(FADE, json!(self.fade)), (UPDATE_WHILE_DRAGGING, json!(self.update_while_dragging)), (CONVERT_OFFSET, json!(self.convert_offset))]
     }
 
     /// What the marks' rows show in the dialog.
@@ -362,10 +391,22 @@ impl StackDialog for ArtboardOptionsDialog {
     fn json_fields(&self) -> Option<Value> {
         let v = &self.value;
         let mut fields = v.params();
-        for (key, on) in [(FADE, v.fade), (UPDATE_WHILE_DRAGGING, v.update_while_dragging), ("new", v.new)] {
-            fields[key] = json!(on);
+        for (key, value) in v.globals().into_iter().chain([("new", json!(v.new))]) {
+            fields[key] = value;
         }
         Some(fields)
+    }
+
+    /// Puts the whole value back when a field is refused, so no setting under Global counts as set in the form.
+    fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
+        let before = self.value.clone();
+        for (field, value) in fields {
+            if let Err(reason) = self.set_json_field(ctx, field, value.clone()) {
+                self.value = before;
+                return Err(reason);
+            }
+        }
+        Ok(())
     }
 
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -396,8 +437,22 @@ impl StackDialog for ArtboardOptionsDialog {
                 }
                 v.pixel_aspect = n;
             }
-            FADE => v.fade = on()?,
-            UPDATE_WHILE_DRAGGING => v.update_while_dragging = on()?,
+            FADE => {
+                v.fade = on()?;
+                v.edited_globals.insert(FADE);
+            }
+            UPDATE_WHILE_DRAGGING => {
+                v.update_while_dragging = on()?;
+                v.edited_globals.insert(UPDATE_WHILE_DRAGGING);
+            }
+            CONVERT_OFFSET => {
+                let (n, (least, most)) = (number()?, CONVERT_TO_ARTBOARDS_OFFSET_RANGE);
+                if !(least..=most).contains(&n) {
+                    return Err(rejects());
+                }
+                v.convert_offset = n;
+                v.edited_globals.insert(CONVERT_OFFSET);
+            }
             _ => return Err(FieldRefusal::Unknown.message(field)),
         }
         Ok(())
@@ -458,27 +513,38 @@ fn reference_of(anchor: Anchor9) -> usize {
 
 /// A length row: the value in the unit shown; `Some` with the typed length when it was edited.
 fn length_row(ui: &mut Ui, label: impl Into<Label>, salt: &str, value: f64, lengths: LengthUnits) -> Option<f64> {
+    length_row_in(ui, label, salt, value, lengths, None)
+}
+
+/// A [`length_row`] whose value stays in `range`, in points, when it has one. A length typed and not yet entered is
+/// dropped when `lengths` changes, so it is never read in another unit.
+fn length_row_in(
+    ui: &mut Ui,
+    label: impl Into<Label>,
+    salt: &str,
+    value: f64,
+    lengths: LengthUnits,
+    range: Option<std::ops::RangeInclusive<f64>>,
+) -> Option<f64> {
     let label = label.into();
     let mut typed = None;
     Field::new(label.clone()).id_salt(salt).show(ui, |ui, _| {
-        typed = NumberField::length(label.clone(), Bind::given(Some(value)), lengths)
-            .id_salt(salt)
-            .sizing(Sizing::Content)
-            .show(ui)
-            .edit
-            .events
-            .committed()
-            .copied()
-            .flatten();
+        let units = (lengths.shown, lengths.bare, lengths.pixels_per_inch.to_bits());
+        let mut field =
+            NumberField::length(label.clone(), Bind::given(Some(value)), lengths).id_salt(salt).sizing(Sizing::Content).edit_target(units);
+        if let Some(range) = range.clone() {
+            field = field.range(range);
+        }
+        typed = field.show(ui).edit.events.committed().copied().flatten();
     });
     typed
 }
 
-/// A check box row.
-fn check(ui: &mut Ui, label: impl Into<Label>, salt: &str, on: &mut bool) {
-    if let Some(now) = Checkbox::new(Bind::given(*on)).label(label).id_salt(salt).show(ui).value().copied() {
-        *on = now;
-    }
+/// A check box row → whether it was clicked.
+fn check(ui: &mut Ui, label: impl Into<Label>, salt: &str, on: &mut bool) -> bool {
+    let now = Checkbox::new(Bind::given(*on)).label(label).id_salt(salt).show(ui).value().copied();
+    *on = now.unwrap_or(*on);
+    now.is_some()
 }
 
 /// The colors a [`color_row`] lists: the named entries, the custom color, and the color each swatch
@@ -518,7 +584,7 @@ fn color_row(
 }
 
 /// The form: Name, Width and Height, the reference point with X and Y, Background Color, Guide Label,
-/// the marks, the Video Ruler Pixel Aspect Ratio and, under Global, the two preferences. The reference
+/// the marks, the Video Ruler Pixel Aspect Ratio and, under Global, the three preferences. The reference
 /// point is the one the Transform panel shares (#1876); X and Y are where it lies on the rulers, counted
 /// from the ruler origin (#1212), and a new Width or Height keeps it where it was.
 ///
@@ -547,7 +613,7 @@ fn body(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsValue, s: &
         });
         Stack::new().fill_width().show(ui, |ui, _| {
             Text::new(tl!("Global")).show(ui);
-            global_rows(ui, v);
+            global_rows(ui, v, s.lengths);
         });
     });
 }
@@ -605,10 +671,19 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
     }
 }
 
-/// The Global checkboxes.
-fn global_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue) {
-    check(ui, tl!("Fade Region Outside Artboard"), FADE, &mut v.fade);
-    check(ui, tl!("Update While Dragging"), UPDATE_WHILE_DRAGGING, &mut v.update_while_dragging);
+/// The Global checkboxes and the Convert to Artboards Offset, shown in `lengths`.
+fn global_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, lengths: LengthUnits) {
+    if check(ui, tl!("Fade Region Outside Artboard"), FADE, &mut v.fade) {
+        v.edited_globals.insert(FADE);
+    }
+    if check(ui, tl!("Update While Dragging"), UPDATE_WHILE_DRAGGING, &mut v.update_while_dragging) {
+        v.edited_globals.insert(UPDATE_WHILE_DRAGGING);
+    }
+    let (least, most) = CONVERT_TO_ARTBOARDS_OFFSET_RANGE;
+    if let Some(offset) = length_row_in(ui, tl!("Convert to Artboards Offset:"), CONVERT_OFFSET, v.convert_offset, lengths, Some(least..=most)) {
+        v.convert_offset = offset;
+        v.edited_globals.insert(CONVERT_OFFSET);
+    }
 }
 
 /// The marks and the Video Ruler Pixel Aspect Ratio showing `shown` → the changes made in them (a ratio can be entered
@@ -705,19 +780,16 @@ fn guide_label_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptions
     }
 }
 
-/// `fields` with the Global checkboxes' values added.
-fn global_fields(app: &VectorcraftApp) -> [(&'static str, bool); 2] {
-    let prefs = &app.session.prefs;
-    [(FADE, prefs.fade_region_outside_artboard), (UPDATE_WHILE_DRAGGING, prefs.artboard_update_while_dragging)]
-}
-
-/// The Global checkboxes' preferences that the form changed.
+/// The preferences under Global that were set in the form and are not at the form's value, with that value. One left
+/// alone in the form keeps the value it got elsewhere since the form opened.
 fn global_changes(app: &VectorcraftApp, v: &ArtboardOptionsValue) -> serde_json::Map<String, Value> {
-    let shown = [(FADE, v.fade), (UPDATE_WHILE_DRAGGING, v.update_while_dragging)];
-    global_fields(app).into_iter().zip(shown).filter(|((_, now), (_, on))| now != on).map(|(_, (key, on))| (key.to_string(), json!(on))).collect()
+    let mut now = ArtboardOptionsValue::default();
+    now.seed_globals(&app.session.prefs);
+    let changed = v.globals().into_iter().zip(now.globals()).filter(|(set, now)| v.edited_globals.contains(set.0) && set != now);
+    changed.map(|((key, value), _)| (key.to_string(), value)).collect()
 }
 
-/// OK sets the Global checkboxes' preferences that the form changed ([`global_changes`]), in one
+/// OK sets the preferences under Global that the form changed ([`global_changes`]), in one
 /// `prefs.set`, and leaves the preferences alone when none changed.
 fn set_globals(app: &mut VectorcraftApp, values: serde_json::Map<String, Value>) -> Result<(), String> {
     if values.is_empty() {
@@ -742,8 +814,8 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let st = app.session.active().ok_or("no document")?;
     let target = Target { document: st.uid, reverts: st.reverts, artboard };
     let artwork = vectorcraft_render::encode::art_bounds(&st.doc);
-    let [(_, fade), (_, update_while_dragging)] = global_fields(app);
-    (value.fade, value.update_while_dragging, value.reference) = (fade, update_while_dragging, app.ui.transform_panel.reference_point);
+    value.seed_globals(&app.session.prefs);
+    value.reference = app.ui.transform_panel.reference_point;
     let fills = fill_colors_for_mode(st.doc.color_mode);
     let color_context = super::color_context::ColorContext::new(&st.doc);
     value.seed_customs(&fills, &color_context.profiles);
@@ -816,12 +888,14 @@ pub(crate) fn properties_marks(app: &mut VectorcraftApp, ui: &mut Ui, index: usi
     }
 }
 
-/// The dialog's Global checkboxes in the Properties panel. Each sets its application preference at once; an error goes
+/// The dialog's Global settings in the Properties panel. Each sets its application preference at once; an error goes
 /// to the status bar.
 pub(crate) fn properties_globals(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let [(_, fade), (_, update_while_dragging)] = global_fields(app);
-    let mut v = ArtboardOptionsValue { fade, update_while_dragging, ..Default::default() };
-    global_rows(ui, &mut v);
+    let mut v = ArtboardOptionsValue::default();
+    v.seed_globals(&app.session.prefs);
+    let lengths = crate::canvas::rulers::general_lengths(app);
+    // A group of its own keeps the long offset label out of the label column of the panel's other sections.
+    FieldGroup::new(tl!("Global")).show(ui, |ui, _| global_rows(ui, &mut v, lengths));
     let changes = global_changes(app, &v);
     if let Err(e) = set_globals(app, changes) {
         app.status(e);
@@ -850,11 +924,20 @@ pub fn open_new(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// Runs once per frame after the shell pass: runs the artboard command of a filed OK and answers it
 /// (a refusal keeps the dialog open with its reason), and gives the Transform panel the reference
-/// point picked in the dialog. Refreshes the background choices when the owning document changes color mode.
+/// point picked in the dialog. Refreshes the background choices when the owning document changes color mode, and the
+/// settings under Global that were not set in the form when their preferences change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(host) = app.dialogs() else { return };
     let Some((target, color_context, held, reference)) = host.with(|h| {
         let d = h.get_mut::<ArtboardOptionsDialog>()?;
+        // A filed OK, or a refusal whose reason shows until the form changes, keeps the values it was filed with.
+        if d.held.state().is_none() {
+            let shown = d.value.globals();
+            d.value.seed_globals(&app.session.prefs);
+            if d.value.globals() != shown {
+                ctx.request_repaint();
+            }
+        }
         if let Some(st) = app.session.documents().iter().find(|st| st.uid == d.target.document) {
             let mode = st.doc.color_mode;
             let cmyk = mode == ColorMode::Cmyk;
@@ -894,7 +977,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// selected artboard; a typed Width or Height that differs also goes to the others (when this
 /// one is among them), each resized about the reference point the form's last Width or Height change
 /// used (its column and row), all in one undo step. Fitting applies only to this artboard and never
-/// moves its artwork. The Global checkboxes' preferences are set only after the artboard command
+/// moves its artwork. The preferences under Global are set only after the artboard command
 /// succeeds, so an error leaves them as they were.
 fn confirm(
     app: &mut VectorcraftApp,
@@ -1565,19 +1648,87 @@ mod tests {
     #[test]
     fn globals_set_the_preferences_and_an_error_leaves_them() {
         let mut app = app();
-        let prefs = |app: &VectorcraftApp| (app.session.prefs.fade_region_outside_artboard, app.session.prefs.artboard_update_while_dragging);
-        assert_eq!(prefs(&app), (true, true));
+        let prefs = |app: &VectorcraftApp| {
+            let prefs = &app.session.prefs;
+            (prefs.fade_region_outside_artboard, prefs.artboard_update_while_dragging, prefs.convert_to_artboards_offset)
+        };
+        assert_eq!(prefs(&app), (true, true, 0.0));
         open(&mut app).unwrap();
-        set(&app, &[(FADE, json!(false)), (GUIDE_LABEL, json!("purple"))]).unwrap();
+        set(&app, &[(FADE, json!(false)), (CONVERT_OFFSET, json!(-4.5)), (GUIDE_LABEL, json!("purple"))]).unwrap();
         assert!(ok(&mut app).is_err() && is_open(&app));
-        assert_eq!(prefs(&app), (true, true), "a refused artboard command leaves the preferences");
+        assert_eq!(prefs(&app), (true, true, 0.0), "a refused artboard command leaves the preferences");
         set(&app, &[(GUIDE_LABEL, Value::Null)]).unwrap();
         ok(&mut app).unwrap();
-        assert_eq!(prefs(&app), (false, true));
+        assert_eq!(prefs(&app), (false, true, -4.5));
         open_new(&mut app).unwrap();
         set(&app, &[(UPDATE_WHILE_DRAGGING, json!(false))]).unwrap();
         ok(&mut app).unwrap();
-        assert_eq!(prefs(&app), (false, false));
+        assert_eq!(prefs(&app), (false, false, -4.5));
+    }
+
+    /// The dialog shows, and OK keeps, a preference under Global that was changed elsewhere while the dialog was open.
+    /// One set in the form wins, also when it is set to the value it opened with, but not one from a refused set of
+    /// fields.
+    #[test]
+    fn globals_left_alone_keep_a_change_made_while_the_dialog_is_open() {
+        let mut app = app();
+        open(&mut app).unwrap();
+        assert!(set(&app, &[(CONVERT_OFFSET, json!(5)), ("width", json!("wide"))]).is_err());
+        app.run("prefs.set", json!({"values": {FADE: false, UPDATE_WHILE_DRAGGING: false, CONVERT_OFFSET: 9}})).unwrap();
+        set(&app, &[(FADE, json!(true))]).unwrap();
+        pump(&mut app, &crate::testing::ui_context());
+        let shown = app.dialogs().unwrap().with(|h| h.get_mut::<ArtboardOptionsDialog>().unwrap().json_fields().unwrap());
+        assert_eq!((&shown[FADE], &shown[UPDATE_WHILE_DRAGGING], &shown[CONVERT_OFFSET]), (&json!(true), &json!(false), &json!(9.0)));
+        ok(&mut app).unwrap();
+        let prefs = &app.session.prefs;
+        assert_eq!((prefs.fade_region_outside_artboard, prefs.artboard_update_while_dragging, prefs.convert_to_artboards_offset), (true, false, 9.0));
+    }
+
+    /// While a refused OK shows its reason, the form keeps the values it was refused for, and the next OK still keeps a
+    /// preference changed elsewhere meanwhile.
+    #[test]
+    fn a_refused_ok_keeps_the_globals_shown() {
+        let mut app = app();
+        open(&mut app).unwrap();
+        set(&app, &[(GUIDE_LABEL, json!("purple"))]).unwrap();
+        assert!(ok(&mut app).is_err());
+        app.run("prefs.set", json!({"key": CONVERT_OFFSET, "value": 9})).unwrap();
+        pump(&mut app, &crate::testing::ui_context());
+        let shown = app.dialogs().unwrap().with(|h| h.get_mut::<ArtboardOptionsDialog>().unwrap().json_fields().unwrap());
+        assert_eq!(shown[CONVERT_OFFSET], json!(0.0));
+        set(&app, &[(GUIDE_LABEL, Value::Null)]).unwrap();
+        ok(&mut app).unwrap();
+        assert_eq!(app.session.prefs.convert_to_artboards_offset, 9.0);
+    }
+
+    /// The Convert to Artboards Offset is the last row under Global and opens with the preference in the General unit. A
+    /// length typed there sets the preference on OK and is dropped on Cancel; a field value out of range is refused.
+    #[test]
+    fn the_convert_to_artboards_offset_is_typed_in_the_general_unit() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        const OFFSET: &str = "Convert to Artboards Offset:";
+        for (button, points) in [("Cancel", 36.0), ("OK", -72.0)] {
+            let mut app = app();
+            app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+            app.run("prefs.set", json!({"key": CONVERT_OFFSET, "value": 36})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1100.0, 1100.0));
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            assert!(set(&panel.app(), &[(CONVERT_OFFSET, json!(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1 + 1.0))]).is_err(), "out of range");
+            assert!(panel.value_role(OFFSET, Role::SPIN_BUTTON).unwrap().starts_with(&crate::tests::regional_text("0.5")));
+            assert!(panel.rect_role(OFFSET, Role::SPIN_BUTTON).top() >= panel.rect("Update While Dragging").bottom());
+            panel.click_role(OFFSET, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("-1");
+            panel.click(button);
+            panel.frame();
+            assert!(!is_open(&panel.app()));
+            assert!((panel.app().session.prefs.convert_to_artboards_offset - points).abs() < 1e-6, "{button}");
+        }
     }
 
     /// The video options reach the artboard in one undo step; a ratio out of range is refused; the

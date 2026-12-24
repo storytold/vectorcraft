@@ -708,8 +708,8 @@ impl Targets {
     /// [`Self::for_move`]'s targets for a selection moved by one of its anchors (#7411) or by a
     /// point of a path's stroke or outline (#8568): the path segments of the art but `exclude` too,
     /// which that point lands on ([`Self::snap_onto_path`]), as a dragged anchor does with Direct
-    /// Selection. With Smart Guides › Snap Moved Objects by Nearest Point, also for a selection
-    /// grabbed inside its art ([`Self::snap_moved_art`]).
+    /// Selection. With Smart Guides › Snap Moved Objects by Nearest Point or Snap Moved Objects Tangent
+    /// to Paths, also for a selection grabbed inside its art ([`Self::snap_moved_art`]).
     pub fn for_move_by_anchor(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         Self::moving(cx, exclude, Gather::Segments)
     }
@@ -1029,7 +1029,7 @@ impl Targets {
     }
 
     /// An alignment line from `a` to `b`, unless Alignment Guides are off.
-    fn line(&self, a: Point, b: Point) -> Option<Overlay> {
+    pub(super) fn line(&self, a: Point, b: Point) -> Option<Overlay> {
         self.style.lines.then_some(Overlay::Line { a, b, color: self.style.color, dashed: false })
     }
 
@@ -1198,7 +1198,7 @@ impl Targets {
             let n = visited.node;
             let (budget, segment_budget, corner_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
             let boxes = gather != Gather::AngleEdges && *corner_budget != 0;
-            // Behind the last anchors gathered, only the corners and sides of turned boxes are left.
+            // Behind the last anchors gathered, only the corners of boxes and the sides of turned ones are left.
             let anchors_left = *budget != 0;
             let nothing_left = !anchors_left && (!boxes || matches!(n.kind, NodeKind::Path { .. }));
             if nothing_left || n.is_container() || !n.visible || above.contains(&n.id) {
@@ -1206,10 +1206,10 @@ impl Targets {
             }
             let Some(b) = leaf_bounds(n, &symbols).filter(|b| art.keeps(*b)) else { return };
             let all_corners = boxes.then(|| box_corners(n, &symbols)).flatten();
-            let corners = all_corners.filter(|c| turned(*c));
-            if !anchors_left && corners.is_none() {
+            if !anchors_left && all_corners.is_none() {
                 return;
             }
+            let corners = all_corners.filter(|c| turned(*c));
             if let Some(v) = visible {
                 let reach = with_corners(b, corners);
                 if reach.intersect(v).area() <= 0.0 && !v.contains(reach.center()) {
@@ -1892,6 +1892,27 @@ impl Targets {
         Some((s, ov))
     }
 
+    /// Does `q`, where a point within `tol` of a path landed ([`Self::snap_onto_path`],
+    /// [`Self::snap_held_onto_path`]), sit where paths or the ruler guides of `rulers` cross, or on the
+    /// middle of a segment, rather than somewhere along a path?
+    pub(crate) fn is_crossing_or_midpoint(&self, q: Point, tol: f64, rulers: Option<&Targets>) -> bool {
+        self.midpoint(q, 1e-3 * tol).is_some() || self.is_crossing_with(q, tol, rulers.unwrap_or(self))
+    }
+
+    /// Does `q`, where a point within `tol` of these targets landed, sit where two of them cross? Of the
+    /// ruler guides alone ([`Self::rulers`]), where two ruler guides cross.
+    pub(crate) fn is_crossing(&self, q: Point, tol: f64) -> bool {
+        self.is_crossing_with(q, tol, self)
+    }
+
+    /// [`Self::is_crossing`] with the ruler guides from `rulers`. The lines right at `q` come first, as
+    /// only so many are paired. At a high zoom those pieces of guides are so short that
+    /// [`PathSeg::intersect_line`] takes them for parallel, so the longer ones within `tol` come next.
+    fn is_crossing_with(&self, q: Point, tol: f64, rulers: &Targets) -> bool {
+        let near = 1e-3 * tol;
+        [near, tol].into_iter().any(|reach| self.crossing_with(q, reach, rulers).is_some_and(|c| c.distance(q) <= near))
+    }
+
     /// The middle of a target segment ([`halfway`]) nearest `p`, within `tol`. Of the path segments a
     /// point lands on, only the one nearest `p` counts, so the middle of another path does not pull
     /// `p` off the path it is on. The middles of [`Self::sides`] all count.
@@ -1975,6 +1996,8 @@ impl Targets {
             for b in near.iter().skip(i + 1) {
                 let hits: Vec<Point> = match (a, b) {
                     (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
+                    // A copy in place runs along the curve and crosses it nowhere.
+                    _ if a == b || *a == b.reverse() => vec![],
                     _ => meeting(a, b, p).into_iter().collect(),
                 };
                 for q in hits {

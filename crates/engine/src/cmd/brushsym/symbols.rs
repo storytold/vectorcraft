@@ -1141,9 +1141,15 @@ pub(super) fn jitter(i: usize, q: Point) -> (f64, f64, f64) {
     (f(0), f(1), f(2))
 }
 
+/// The name that makes a group a symbol set ([`is_symbol_set`]).
+pub(crate) const SYMBOL_SET: &str = "Symbol Set";
+
+/// The Symbol Set Density the Symbol Sprayer gives a new set when none is given.
+pub(crate) const DEFAULT_SPRAY_DENSITY: f64 = 5.0;
+
 /// Whether `n` is a symbol set: the group the Symbol Sprayer sprays instances into.
 pub fn is_symbol_set(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.name.as_deref() == Some("Symbol Set")
+    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.name.as_deref() == Some(SYMBOL_SET)
 }
 
 pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1152,7 +1158,7 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let name = resolve_symbol(&st.doc, p, C)?;
     let radius = number_or(p, "radius", 40.0, C)?.clamp(1.0, 2000.0);
-    let density = number_or(p, "density", 5.0, C)?.clamp(1.0, 10.0);
+    let density = number_or(p, "density", DEFAULT_SPRAY_DENSITY, C)?.clamp(1.0, 10.0);
     let scale = number_or(p, "scale", 1.0, C)?.clamp(0.01, 100.0);
     let alt = switch_or(p, "alt", false, C)?;
     let modes = spray_modes(p, C)?;
@@ -1283,7 +1289,7 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
             None => {
                 let gid = d.alloc_id();
                 let mut g = Node::group(gid, nodes.into_iter().map(Arc::new).collect());
-                g.name = Some("Symbol Set".into());
+                g.name = Some(SYMBOL_SET.into());
                 d.insert(parent, usize::MAX, g)?;
                 gid
             }

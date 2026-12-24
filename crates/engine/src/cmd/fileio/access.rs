@@ -536,8 +536,21 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
-/// to the caller for confirmation; an approved existing destination may be replaced.
-pub(crate) fn write_export_file(path: &str, bytes: &[u8], check: Option<&super::ReplaceCheck>) -> Result<bool> {
+/// to the caller for confirmation; an approved existing destination may be replaced, unless it has
+/// come to lead to the file of `lossy` (a [`super::lossy_source`] and the command) since the command
+/// checked its files.
+pub(crate) fn write_export_file(
+    path: &str,
+    bytes: &[u8],
+    check: Option<&super::ReplaceCheck>,
+    lossy: Option<(&(String, Vec<String>), &str)>,
+) -> Result<bool> {
+    let write_file = |path: &str, bytes: &[u8]| {
+        if let Some((source, cmd)) = lossy {
+            super::check_files_not_lossy_overwrite(source, [path], cmd)?;
+        }
+        write_file(path, bytes)
+    };
     let Some(check) = check else {
         write_file(path, bytes)?;
         return Ok(true);

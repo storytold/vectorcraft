@@ -212,7 +212,8 @@ pub fn check_returned_effect(e: &Effect, row: bool) -> Result<(), String> {
 /// `name`; a Free Distort's four `corners`; Curves' `points` as pairs from 0 to 255; a Transform's whole
 /// `copies` and `reference`; a Warp's `version`; a `color` the effect can draw; a
 /// shadow's or glow's blend `mode`; a Levels or Curves `channel`; a Radial
-/// Blur's center; and the type of each parameter without a default.
+/// Blur's center; the `_scaled` sizes of Mosaic Tiles and Patchwork; and the type of each parameter
+/// without a default.
 fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), String> {
     let number = |key: &str| given.get(key).is_some_and(|v| !v.is_number());
     let switch = |key: &str| given.get(key).is_some_and(|v| !v.is_boolean());
@@ -268,6 +269,9 @@ fn check_returned_values(id: &str, given: &Map<String, Value>) -> Result<(), Str
                 return Err(format!("`{key}` must be a number from 0 to 1"));
             }
         }
+    }
+    if given.get("_scaled").is_some_and(|v| crate::pixel::valid_scaled(id, v) == Some(false)) {
+        return Err("`_scaled` must be an object of the effect's sizes as numbers".into());
     }
     let numbers: &[&str] = match id {
         "stylize.scribble" => &["variation"],
@@ -340,7 +344,8 @@ pub(crate) fn check_returned_effects() {
 /// the effect doesn't have (Outline Stroke's weight following its stroke) stays absent. A Pathfinder
 /// effect without a `precision` gets the precision it evaluates with, scaled. Values are scaled
 /// as stored, out of range or not, so a scale and its inverse restore them; evaluation applies
-/// each effect's range.
+/// each effect's range. For Mosaic Tiles and Patchwork, `_scaled` stores how far past their ranges
+/// this takes the sizes they draw, and evaluation goes as far.
 pub fn scale_effect(e: &mut Effect, s: f64) {
     let Some(info) = catalog_index().get(e.id.as_str()) else { return };
     let merged = merged_params(&e.id, &e.params);
@@ -358,9 +363,10 @@ pub fn scale_effect(e: &mut Effect, s: f64) {
             if !e.params.is_object() {
                 e.params = Value::Object(Map::new());
             }
-            e.params[k] = json!(v * s);
+            e.params[k] = json!(crate::pixel::scale_length(&e.id, k, v, s));
         }
     }
+    crate::pixel::keep_scaled(&e.id, &merged, &mut e.params, s);
 }
 
 /// Is `id` a raster (painted) effect?

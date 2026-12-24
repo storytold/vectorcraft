@@ -496,8 +496,9 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]).
 /// A command that journals `trimInnerStrokeLobes` holds the setting in force at insertion too, an
 /// Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then,
-/// and an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
-/// the Shapes When Releasing a Repeater sets it then. The step keeps these values for playback.
+/// an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
+/// the Shapes When Releasing a Repeater sets it then, and a Convert to Artboards step holds `offset` as
+/// General › Artboards › Convert to Artboards Offset sets it then. The step keeps these values for playback.
 /// A View menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
@@ -537,6 +538,11 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
         && let Some(fields) = params.as_object_mut()
     {
         fields.entry("selectShapesOnly").or_insert_with(|| json!(app.session.prefs.repeater_release_selects_shapes));
+    }
+    if command == "artboard.convertToArtboards"
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("offset").or_insert_with(|| json!(app.session.prefs.convert_to_artboards_offset));
     }
     insert(app, p, ActionStep::new(command, params))
 }

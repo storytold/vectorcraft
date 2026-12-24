@@ -220,7 +220,7 @@ fn write_package(
 ) -> Result<Value, String> {
     let web = downloads(app);
     let prepared = task.clone();
-    let (check, allowed, create) = (asking.check(), asking.allowed().to_vec(), app.services.write_new.clone());
+    let (rules, create) = (asking.rules(), app.services.write_new.clone());
     let work = move |write: Writer| {
         let mut work = prepared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(package) = work.package.take() {
@@ -234,7 +234,14 @@ fn write_package(
         if let Some(destinations) = &work.destinations {
             destinations.check_remaining(work.batch.written()).map_err(|error| error.to_string())?;
         }
-        work.batch.commit(check.as_ref(), &allowed, create.as_ref(), write)
+        // A file the question allowed is checked again right before it is written over.
+        let check = work.destinations.as_ref().map(vectorcraft_engine::cmd::package::PackageDestinations::checking);
+        work.batch.commit(&rules, create.as_ref(), &mut |path, bytes| {
+            if let Some(check) = &check {
+                check(std::path::Path::new(path)).map_err(|error| error.to_string())?;
+            }
+            write(path, bytes)
+        })
     };
     background::run(app, enabled, label.clone(), None, work, move |app, r| {
         let replaces = r.as_ref().map(io::ReplaceAsk::replaces).unwrap_or_default();

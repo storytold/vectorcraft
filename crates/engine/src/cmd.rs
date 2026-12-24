@@ -70,6 +70,7 @@ pub(crate) mod menucmds;
 pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
+pub(crate) mod newtype;
 mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
@@ -424,6 +425,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(connector::specs());
         v.extend(typemenu::specs());
         v.extend(textedit::specs());
+        v.extend(newtype::specs());
         v.extend(inline::specs());
         v.extend(textstyles::specs());
         v.extend(fonts::specs());

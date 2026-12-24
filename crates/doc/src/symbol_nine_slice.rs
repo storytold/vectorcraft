@@ -374,6 +374,14 @@ impl NineSliceMap {
         self.cell_local(i, j) * self.natural
     }
 
+    /// The affine maps of the cells that art with geometric box `art` in symbol space reaches:
+    /// those of the cells that may draw part of it.
+    pub fn cells_reached(&self, art: Rect) -> Vec<Affine> {
+        let b = self.natural.transform_rect_bbox(art);
+        let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
+        (rows[0]..=rows[1]).flat_map(|j| (cols[0]..=cols[1]).map(move |i| (i, j))).map(|(i, j)| self.cell_xf(i, j)).collect()
+    }
+
     /// The affine map of the cell that symbol-space point `p` lies in.
     pub fn cell_at(&self, p: Point) -> Affine {
         let q = self.natural * p;

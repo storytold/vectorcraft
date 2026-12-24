@@ -492,14 +492,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
-        "type.bold"
-        | "type.italic"
-        | "type.underline"
-        | "type.superscript"
-        | "type.subscript"
-        | "type.lineComposer"
-        | "type.hyphenate"
-        | "type.highlightFontSize" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        // Also with no type selected, for new type.
+        "type.bold" | "type.italic" | "type.underline" | "type.highlightFontSize" => {
+            document_shown() && crate::panels::character::char_style(app).is_some()
+        }
+        // Superscript's default shortcut is Zoom In's with no type selected: the Character panel sets the position of
+        // new type.
+        "type.superscript" | "type.subscript" | "type.lineComposer" | "type.hyphenate" => {
+            document_shown() && crate::panels::character::text_style(app).is_some()
+        }
         id if crate::panels::paragraph::ALIGN_COMMANDS.iter().any(|c| c.0 == id) => {
             document_shown() && crate::panels::character::text_style(app).is_some()
         }
@@ -583,9 +584,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.newBrush" => document_shown(),
         "ui.brushOptions" => document_shown() && crate::dialogs::brush_options::available(app),
         "ui.brushObjectOptions" => document_shown() && crate::dialogs::brush_options::object_available(app),
-        "ui.hyphenation" | "ui.justification" | "ui.tateChuYokoSettings" | "ui.warichuSettings" => {
-            document_shown() && crate::panels::character::text_style(app).is_some()
-        }
+        "ui.hyphenation" | "ui.justification" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        "ui.tateChuYokoSettings" | "ui.warichuSettings" => document_shown() && crate::panels::character::char_style(app).is_some(),
         "ui.colorBalanceDialog" | "ui.saturateDialog" | "ui.indexedColorDialog" => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty())
         }

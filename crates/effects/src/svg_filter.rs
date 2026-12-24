@@ -1870,17 +1870,45 @@ fn drawn_box(data: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, us
 /// The pixels of `data` (premultiplied RGBA8, `w` × `h`) drawn onto a `cw` × `ch` canvas through
 /// `to_canvas` (the raster's pixels → the canvas's), cut to the box of the canvas pixels that aren't
 /// transparent (the whole canvas when all are): a PNG of them, the box's corner on the canvas, and
-/// its size.
+/// its size. A canvas pixel is the average of the raster's pixels under it: sampled at its middle
+/// only, an edge would move by up to half a canvas pixel.
 fn on_canvas(data: &[u8], w: usize, h: usize, cw: u32, ch: u32, to_canvas: Affine) -> Option<(Vec<u8>, usize, usize, usize, usize)> {
     let size = tiny_skia::IntSize::from_wh(u32::try_from(w).ok()?, u32::try_from(h).ok()?)?;
     let raster = tiny_skia::Pixmap::from_vec(data.to_vec(), size)?;
-    let mut canvas = tiny_skia::Pixmap::new(cw, ch)?;
+    // Samples along each side of a canvas pixel, about as far apart as the raster's pixels: its
+    // sides are as long as each other there (`turned_canvas`).
+    let [a, b, ..] = to_canvas.inverse().as_coeffs();
+    let room = (SAMPLE_ROOM * (w as f64 * h as f64) / (f64::from(cw) * f64::from(ch))).sqrt().floor();
+    let m = a.hypot(b).round().min(room).max(1.0) as u32;
+    let mut fine = tiny_skia::Pixmap::new(cw.checked_mul(m)?, ch.checked_mul(m)?)?;
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-    let [a, b, c, d, e, f] = to_canvas.as_coeffs().map(|v| v as f32);
-    canvas.draw_pixmap(0, 0, raster.as_ref(), &paint, tiny_skia::Transform::from_row(a, b, c, d, e, f), None);
+    let [a, b, c, d, e, f] = (Affine::scale(f64::from(m)) * to_canvas).as_coeffs().map(|v| v as f32);
+    fine.draw_pixmap(0, 0, raster.as_ref(), &paint, tiny_skia::Transform::from_row(a, b, c, d, e, f), None);
     let (cw, ch) = (cw as usize, ch as usize);
-    let (x0, y0, x1, y1) = drawn_box(canvas.data(), cw, ch).unwrap_or((0, 0, cw, ch));
-    Some((png_of(canvas.data(), cw, x0, y0, x1, y1)?, x0, y0, x1 - x0, y1 - y0))
+    let canvas = if m == 1 { fine.take() } else { averaged(fine.data(), cw, m as usize) };
+    let (x0, y0, x1, y1) = drawn_box(&canvas, cw, ch).unwrap_or((0, 0, cw, ch));
+    Some((png_of(&canvas, cw, x0, y0, x1, y1)?, x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The most pixels the samples of a canvas take ([`on_canvas`]), as a multiple of the raster's.
+const SAMPLE_ROOM: f64 = 8.0;
+
+/// The pixels of `fine` (premultiplied RGBA8) averaged in blocks of `m` × `m`, `cw` to a row.
+fn averaged(fine: &[u8], cw: usize, m: usize) -> Vec<u8> {
+    let count = (m * m) as u64;
+    let mut out = Vec::with_capacity(fine.len() / (m * m).max(1));
+    for rows in fine.chunks_exact(cw * m * m * 4) {
+        let mut sums = vec![[0u64; 4]; cw];
+        for row in rows.chunks_exact(cw * m * 4) {
+            for (sum, block) in sums.iter_mut().zip(row.chunks_exact(m * 4)) {
+                for px in block.as_chunks::<4>().0 {
+                    sum.iter_mut().zip(px).for_each(|(s, c)| *s += u64::from(*c));
+                }
+            }
+        }
+        out.extend(sums.as_flattened().iter().map(|s| ((s + count / 2) / count) as u8));
+    }
+    out
 }
 
 /// The pixels of `data` (premultiplied RGBA8, `w` wide) in columns x0..x1 and rows y0..y1, as a PNG.

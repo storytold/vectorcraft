@@ -291,12 +291,14 @@ fn member<'a>(d: &'a Data, enumeration: &str, members: &[&str], what: &str) -> s
     if members.contains(&m) { Ok(m) } else { Err(bad()) }
 }
 
-/// A `Compatibility` value: the versions from 17 on are the file VectorCraft writes; older ones are
-/// not available.
-fn compatibility(class: &str, d: &Data) -> std::result::Result<(), HostError> {
+/// A `Compatibility` value as the `aiVersion` it is written with: the versions from 17 on are the
+/// file VectorCraft writes (`None`), and 14 is `.ai` version 14, which only `.ai` files have; the
+/// others are not available.
+fn compatibility(class: &str, d: &Data) -> std::result::Result<Option<&'static str>, HostError> {
     let all = ENUMS.iter().find(|(n, _)| *n == "Compatibility").map_or(&[][..], |(_, m)| *m);
     match member(d, "Compatibility", all, &format!("{class}.compatibility"))? {
-        "ILLUSTRATOR17" | "ILLUSTRATOR19" => Ok(()),
+        "ILLUSTRATOR17" | "ILLUSTRATOR19" => Ok(None),
+        "ILLUSTRATOR14" if class == "IllustratorSaveOptions" => Ok(Some("14")),
         _ => Err(not_available(class, "compatibility")),
     }
 }
@@ -330,8 +332,8 @@ fn ai_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Resu
         "pdfCompatible" => p.insert("pdfCompatible".into(), json!(boolean(d, &what)?)),
         "embedICCProfile" => p.insert("embedProfiles".into(), json!(boolean(d, &what)?)),
         "compatibility" => {
-            compatibility("IllustratorSaveOptions", d)?;
-            None
+            // Named also for the default: a save without it repeats the version last saved.
+            p.insert("aiVersion".into(), json!(compatibility("IllustratorSaveOptions", d)?.unwrap_or("pdf")))
         }
         "artboardRange" | "saveMultipleArtboards" => return artboards_map("IllustratorSaveOptions", name, d, p),
         _ => return Ok(false),
@@ -445,7 +447,9 @@ fn eps_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
             let keep = member(d, "PDFOverprint", &["DISCARDPDFOVERPRINT", "PRESERVEPDFOVERPRINT"], &what)? == "PRESERVEPDFOVERPRINT";
             p.insert("overprints".into(), json!(if keep { "preserve" } else { "discard" }));
         }
-        "compatibility" => compatibility("EPSSaveOptions", d)?,
+        "compatibility" => {
+            compatibility("EPSSaveOptions", d)?;
+        }
         "artboardRange" | "saveMultipleArtboards" => return artboards_map("EPSSaveOptions", name, d, p),
         _ => return Ok(false),
     }

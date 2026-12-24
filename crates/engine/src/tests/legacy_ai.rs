@@ -93,6 +93,85 @@ fn the_default_stays_pdf_compatible_and_other_versions_are_refused() {
     assert_eq!(v["options"]["aiVersion"]["value"], "pdf", "{v}");
 }
 
+/// The file a save without a path answers.
+fn base64(r: &Value) -> Vec<u8> {
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// The editing copy for other apps that the `.ai` file `bytes` carries, read on its own, and its
+/// program.
+fn editing_copy(bytes: &[u8]) -> (vectorcraft_doc::Document, String) {
+    let data = vectorcraft_pdf::illustrator_data(bytes, None).expect("an editing copy");
+    let program = vectorcraft_eps::decode_ai_private(data.as_slice()).unwrap();
+    (vectorcraft_eps::ai_alone(&data).unwrap().0, String::from_utf8_lossy(&program).into_owned())
+}
+
+/// `aiVersion: "14"` (or the number) saves one PDF-compatible file of every artboard, whose editing
+/// copy has the version 14 form and holds the layers; the document it carries opens unchanged, and
+/// a save that names no version writes that one again.
+#[test]
+fn version_14_is_a_pdf_with_the_older_editing_copy() {
+    let dir = Folder::new("ai14");
+    let mut s = three_boards();
+    let before = layer_names(&s.doc().unwrap().doc);
+    let path = dir.file("Poster.ai");
+    let r = s.execute("file.saveAs", &json!({"path": path, "format": "ai", "aiVersion": 14})).unwrap();
+    assert!(r["files"].is_null(), "{r}");
+    assert!(warnings(&r).iter().any(|w| w.contains("artboard names")), "{r}");
+    let is_14 = |bytes: &[u8]| {
+        assert!(bytes.starts_with(b"%PDF"));
+        let (copy, program) = editing_copy(bytes);
+        assert_eq!((copy.artboards.len(), layer_names(&copy)), (3, before.clone()));
+        program.contains("(CropAreaArray)") && !program.contains("(ArtboardArray)")
+    };
+    assert!(is_14(&std::fs::read(&path).unwrap()));
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 30, "height": 30})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    assert!(is_14(&std::fs::read(&path).unwrap()));
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"path": path})).unwrap();
+    let names: Vec<&str> = opened.doc().unwrap().doc.artboards.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["A", "B", "C"]);
+    // Without PDF content the copy is there too; the default keeps the newest form.
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "14", "pdfCompatible": false})).unwrap();
+    assert!(is_14(&base64(&r)));
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "pdf"})).unwrap();
+    assert!(!is_14(&base64(&r)));
+}
+
+/// Version 14 is the form of the editing copy: options that leave the copy out are refused, and so
+/// are templates and versions that aren't written.
+#[test]
+fn version_14_needs_the_editing_copy() {
+    let mut s = three_boards();
+    for (p, why) in [
+        (json!({"editingData": false}), "editingData can't be false"),
+        (json!({"useArtboards": false}), "needs the artboards"),
+        (json!({"range": "2"}), "needs every artboard"),
+    ] {
+        let mut params = json!({"format": "ai", "aiVersion": "14"});
+        params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        let e = s.execute("document.export", &params).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+    }
+    let e = s.execute("file.saveAsTemplate", &json!({"format": "ait", "aiVersion": "14"})).unwrap_err().to_string();
+    assert!(e.contains("aiVersion 14 writes .ai files"), "{e}");
+    let e = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "13"})).unwrap_err().to_string();
+    assert!(e.contains("\"14\"") && e.contains("\"7\""), "{e}");
+}
+
+/// Artboards that version 14 can't hold are refused with the save's options, before its job starts.
+#[test]
+fn version_14_artboards_are_checked_before_the_save_starts() {
+    use crate::cmd::fileio::{SaveMode, save_plan};
+    let mut s = three_boards();
+    let params = json!({"path": "/tmp/boards.ai", "format": "ai", "options": {"aiVersion": "14"}});
+    save_plan(&s, SaveMode::Copy, &params).unwrap().validate(&s).unwrap();
+    s.execute("artboard.new", &json!({"x": 16_000, "y": 0, "width": 1000, "height": 100})).unwrap();
+    let e = save_plan(&s, SaveMode::Copy, &params).unwrap().validate(&s).unwrap_err().to_string();
+    assert!(e.contains("16,381 pt"), "{e}");
+}
+
 #[test]
 fn errors_name_the_legacy_ai_not_the_pdf_compatible_one() {
     let mut s = three_boards();

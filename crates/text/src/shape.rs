@@ -852,9 +852,11 @@ pub(crate) fn shape_runs(
 /// cluster takes the space in its advance, as manual kerning takes the space after a character,
 /// and left to right (and in vertical type) its glyphs are drawn that much later on the line
 /// (#5111). Right to left, the line starts at its right: the space the advance gains is already on
-/// that side.
+/// that side. A line break and a soft hyphen draw nothing at a line's start and take no space.
 fn space_before(text: &str, byte: usize, st: &CharStyle, spacing_em: f64) -> f64 {
-    if st.kerning_before == 0.0 || !crate::edit::starts_line(text, byte) || text.get(byte..).is_some_and(|rest| rest.starts_with(['\n', '\u{2028}']))
+    if st.kerning_before == 0.0
+        || !crate::edit::starts_line(text, byte)
+        || text.get(byte..).is_some_and(|rest| rest.starts_with(['\n', '\u{2028}', SOFT_HYPHEN]))
     {
         return 0.0;
     }

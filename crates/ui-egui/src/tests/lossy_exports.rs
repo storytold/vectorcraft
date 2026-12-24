@@ -1,0 +1,436 @@
+//! Exports whose files would replace the file the document was opened from, when opening it left
+//! things out: the question about replacing files says what is lost, and only its OK writes.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vectorcraft_engine::Session;
+use vectorcraft_testkit::TempDir;
+
+use super::picks::{answer_replace, poll, scripted};
+use crate::dialogs::confirm::{open_replace_files, open_replace_note};
+use crate::io::export::stage_joint_assets;
+use crate::io::export_files;
+use crate::io::save::ReplaceAsk;
+use crate::{Services, VectorcraftApp};
+
+/// The Asset Export panel's export of picture and 3D assets at once.
+const JOINT: &str = "joint";
+
+/// An app that writes real files, on the background thread when `background`, with a document of
+/// two artboards: a star, collected as a picture asset, and an extruded box, collected as a 3D
+/// asset.
+fn app(background: bool) -> VectorcraftApp {
+    let write = |p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string());
+    let services = Services {
+        write: Some(Box::new(write)),
+        write_new: Some(crate::testing::new_file_writer()),
+        write_shared: background.then(|| Arc::new(write) as crate::background::SharedWriteFn),
+        exists: Some(Arc::new(|p: &str| Path::new(p).exists())),
+        ..Services::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.session.prefs.background_export = background;
+    let mut run = |id: &str, p: Value| app.run(id, p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 100, "artboards": 2}));
+    run("paint.setStroke", json!({"none": true}));
+    let star = run("shape.star", json!({"cx": 50, "cy": 50, "radius1": 30, "radius2": 15}))["id"].clone();
+    run("assets.add", json!({"ids": [star], "name": "Star"}));
+    let solid = run("shape.rectangle", json!({"x": 120, "y": 20, "width": 40, "height": 30}))["id"].clone();
+    run("select.set", json!({"ids": [solid]}));
+    run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}}));
+    run("layer.setProps", json!({"id": solid, "name": "Box"}));
+    run("assets.add3D", json!({"ids": [solid]}));
+    app
+}
+
+/// Runs the export `id` to its end: its files are written, or it asks.
+fn export(app: &mut VectorcraftApp, id: &str, p: &Value) {
+    let r = match id {
+        JOINT => stage_joint_assets(app, p.clone(), p.clone()).and_then(|staged| {
+            let asking = ReplaceAsk::new(app, "");
+            staged.write(app, asking)
+        }),
+        "assets.export" | "assets.export3D" => export_files(app, id, p.clone()).map(drop),
+        _ => app.run(id, p.clone()).map(drop),
+    };
+    r.unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    crate::background::wait_all(app);
+}
+
+/// As if opening the document from `source` had left out its hidden layers.
+fn opened_with_losses(app: &mut VectorcraftApp, source: &Path) {
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(source.to_string_lossy().into_owned());
+    st.import_losses = vec!["hidden layers".into()];
+}
+
+/// The files under `dir`, sorted.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { found.extend(files_under(&path)) } else { found.push(path) }
+    }
+    found.sort();
+    found
+}
+
+/// Whether the question about replacing files is open and names `file` alone.
+fn asks_about(app: &VectorcraftApp, file: &Path) -> bool {
+    open_replace_files(app).is_some_and(|files| files.iter().map(Path::new).eq([file]))
+}
+
+/// Whether the open question says that replacing `file` loses the hidden layers.
+fn names_the_loss(app: &VectorcraftApp, file: &Path) -> bool {
+    let note = open_replace_note(app).expect("the question is open");
+    let name = file.file_name().unwrap().to_string_lossy();
+    note.contains("hidden layers") && note.contains(&format!("“{name}”"))
+}
+
+#[test]
+fn replacing_a_file_opened_with_losses_asks_with_what_is_lost() {
+    let rows = json!([{"format": "png", "scale": "1x", "suffix": ""}]);
+    let cases = [
+        ("file.exportForScreens", json!({"formats": rows}), None),
+        ("file.exportForScreens", json!({"formats": rows, "zip": true}), None),
+        ("assets.export", json!({"formats": rows}), None),
+        ("assets.export3D", json!({}), None),
+        (JOINT, json!({}), None),
+        ("css.exportFile", json!({"scope": "all", "rasterize": true}), Some("a.css")),
+        ("file.saveForWeb", json!({"format": "png24", "output": "html"}), Some("page.html")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+    ];
+    for background in [false, true] {
+        for (id, p, file) in &cases {
+            let case = format!("{id} {p}, in the background: {background}");
+            let dir = TempDir::new("lossy-exports-ui");
+            let out = dir.join("out");
+            std::fs::create_dir(&out).unwrap();
+            let mut p = p.clone();
+            match file {
+                Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+                None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+            }
+            let mut app = app(background);
+            export(&mut app, id, &p);
+            let files = files_under(&out);
+            let source = files.last().unwrap_or_else(|| panic!("{case}: {}", app.ui.status)).clone();
+
+            // Only `source` is there. Replacing it asks; what it asks says nothing of a loss while
+            // the document was opened from another file.
+            let there = |bytes: &[u8]| {
+                std::fs::remove_dir_all(&out).unwrap();
+                std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+                std::fs::write(&source, bytes).unwrap();
+            };
+            there(b"other art");
+            opened_with_losses(&mut app, &dir.join("elsewhere.eps"));
+            export(&mut app, id, &p);
+            assert!(asks_about(&app, &source), "{case}: {:?}", open_replace_files(&app));
+            assert!(!names_the_loss(&app, &source), "{case}");
+            answer_replace(&mut app, false);
+
+            there(b"the original");
+            opened_with_losses(&mut app, &source);
+            for proceed in [false, true] {
+                export(&mut app, id, &p);
+                assert!(asks_about(&app, &source), "{case}: {:?}", open_replace_files(&app));
+                assert!(names_the_loss(&app, &source), "{case}: {:?}", open_replace_note(&app));
+                assert_eq!(files_under(&out), [source.as_path()], "{case}: nothing is written while it asks");
+                answer_replace(&mut app, proceed);
+                crate::background::wait_all(&mut app);
+                let kept = std::fs::read(&source).unwrap() == b"the original";
+                assert_eq!(kept, !proceed, "{case}, OK: {proceed}: {}", app.ui.status);
+                assert!(open_replace_files(&app).is_none(), "{case}: asked once");
+            }
+            assert_eq!(files_under(&out), files, "{case}: OK writes every file");
+        }
+    }
+}
+
+/// OK of a question about another file doesn't allow the loss: when the path has come to lead to
+/// the source file by then, the export asks again and says what is lost.
+#[test]
+fn a_file_that_became_the_source_while_asked_about_asks_again() {
+    let cases = [
+        ("file.exportForScreens", json!({"formats": [{"format": "svg"}]}), None),
+        (JOINT, json!({}), None),
+        ("css.exportFile", json!({"scope": "all", "rasterize": true}), Some("a.css")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+    ];
+    for (id, mut p, file) in cases {
+        let dir = TempDir::new("lossy-exports-late");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match file {
+            Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+            None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+        }
+        let mut app = app(false);
+        export(&mut app, id, &p);
+        let there = files_under(&out).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        export(&mut app, id, &p);
+        assert!(!names_the_loss(&app, &there), "{id}");
+        std::fs::remove_file(&there).unwrap();
+        std::fs::hard_link(&source, &there).unwrap();
+        answer_replace(&mut app, true);
+        assert!(names_the_loss(&app, &there), "{id}: {:?}", open_replace_note(&app));
+        assert_eq!(std::fs::read(&there).unwrap(), b"the original", "{id}");
+        answer_replace(&mut app, true);
+        assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_files(&app));
+        assert_ne!(std::fs::read(&there).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// A file per artboard that comes to lead to the source file while the ones before it are written is
+/// asked about when its turn comes: Cancel keeps it, and OK writes the files that are left.
+#[test]
+fn an_artboard_file_that_became_the_source_while_writing_asks_first() {
+    for background in [false, true] {
+        let dir = TempDir::new("lossy-exports-artboards");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
+        let mut app = app(background);
+        export(&mut app, "file.exportAs", &p);
+        let files = files_under(&out);
+        let [first, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+
+        // Writing the first file makes the second a link to the source.
+        let (at, link, original) = (first.clone(), second.clone(), source.clone());
+        let write = move |p: &str, b: &[u8]| {
+            std::fs::write(p, b).map_err(|e| e.to_string())?;
+            if Path::new(p) == at && !link.exists() { std::fs::hard_link(&original, &link).map_err(|e| e.to_string()) } else { Ok(()) }
+        };
+        app.services.write_shared = background.then(|| Arc::new(write.clone()) as crate::background::SharedWriteFn);
+        app.services.write = Some(Box::new(write));
+        for proceed in [false, true] {
+            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            app.status("");
+            export(&mut app, "file.exportAs", &p);
+            assert!(asks_about(&app, second) && names_the_loss(&app, second), "{:?}", open_replace_note(&app));
+            assert!(open_replace_note(&app).is_some_and(|note| note.contains("already been exported")), "{:?}", open_replace_note(&app));
+            assert!(first.exists());
+            assert_eq!(std::fs::read(second).unwrap(), b"the original", "nothing is written over it while it asks");
+            assert_eq!(app.ui.status, "", "it waits for the answer");
+            std::fs::write(first, b"edited since").unwrap();
+            answer_replace(&mut app, proceed);
+            crate::background::wait_all(&mut app);
+            assert!(open_replace_files(&app).is_none(), "asked once: {:?}", open_replace_files(&app));
+            let kept = std::fs::read(second).unwrap() == b"the original";
+            assert_eq!(kept, !proceed, "in the background: {background}, OK: {proceed}: {}", app.ui.status);
+            assert_eq!(std::fs::read(first).unwrap(), b"edited since", "a file that was written is not written again");
+            assert_eq!(app.ui.status == "Exported 2 files", proceed, "{}", app.ui.status);
+        }
+    }
+}
+
+/// A file that fails to write after the OK of that question is reported as any failed export is.
+#[test]
+fn a_failed_write_after_the_question_is_reported() {
+    let dir = TempDir::new("lossy-exports-failed");
+    let p = json!({"format": "png", "useArtboards": true, "path": dir.join("Art.png").to_string_lossy()});
+    let mut app = app(false);
+    export(&mut app, "file.exportAs", &p);
+    let files = files_under(&dir);
+    let [_, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+    files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+    let source = dir.join("source.eps");
+    std::fs::write(&source, b"the original").unwrap();
+    opened_with_losses(&mut app, &source);
+    let (link, original) = (second.clone(), source.clone());
+    app.services.write = Some(Box::new(move |p, b| {
+        if Path::new(p) == link {
+            return Err("the disk is full".into());
+        }
+        std::fs::hard_link(&original, &link).and_then(|()| std::fs::write(p, b)).map_err(|e| e.to_string())
+    }));
+    export(&mut app, "file.exportAs", &p);
+    assert!(names_the_loss(&app, second), "{:?}", open_replace_note(&app));
+    answer_replace(&mut app, true);
+    let (_, detail) = crate::dialogs::confirm::open_message(&app).expect("the failure is shown");
+    assert!(detail.contains("the disk is full"), "{detail}");
+}
+
+/// The file an export was asked to write comes to lead to the source while the export waits for the
+/// one before it: the question that says what is lost is the only one.
+#[test]
+fn a_file_that_became_the_source_while_the_export_waited_asks_once() {
+    let dir = TempDir::new("lossy-exports-waiting");
+    let mut app = app(true);
+    let (source, busy, target) = (dir.join("source.eps"), dir.join("Busy.png"), dir.join("Art.png"));
+    std::fs::write(&source, b"the original").unwrap();
+    opened_with_losses(&mut app, &source);
+    let (resume, waiting) = std::sync::mpsc::channel::<()>();
+    let (first, waiting) = (busy.clone(), std::sync::Mutex::new(waiting));
+    app.services.write_shared = Some(Arc::new(move |p, b| {
+        if Path::new(p) == first {
+            waiting.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    for path in [&busy, &target] {
+        app.run("file.exportAs", json!({"format": "png", "path": path.to_string_lossy()})).unwrap();
+    }
+    std::fs::hard_link(&source, &target).unwrap();
+    resume.send(()).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(asks_about(&app, &target) && names_the_loss(&app, &target), "{:?}", open_replace_note(&app));
+    assert_eq!(std::fs::read(&target).unwrap(), b"the original");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(crate::dialogs::confirm::open_question(&app).is_none() && open_replace_files(&app).is_none(), "{}", app.ui.status);
+    assert_ne!(std::fs::read(&target).unwrap(), b"the original", "{}", app.ui.status);
+}
+
+/// Cancel while the first artboard's file is written ends the export: it doesn't write the second,
+/// or ask about it when it leads to the source file by then.
+#[test]
+fn a_canceled_artboard_export_stops_before_the_next_file() {
+    for linked in [false, true] {
+        let dir = TempDir::new("lossy-exports-canceled");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
+        let mut app = app(true);
+        export(&mut app, "file.exportAs", &p);
+        let files = files_under(&out);
+        let [_, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+
+        let (writing, started) = std::sync::mpsc::channel();
+        let (resume, canceled) = std::sync::mpsc::channel::<()>();
+        let (link, original, canceled) = (second.clone(), source.clone(), std::sync::Mutex::new(canceled));
+        app.services.write_shared = Some(Arc::new(move |p, b| {
+            std::fs::write(p, b).map_err(|e| e.to_string())?;
+            if linked {
+                std::fs::hard_link(&original, &link).map_err(|e| e.to_string())?;
+            }
+            // Closed once the test has let the first file go on.
+            let _ = writing.send(());
+            let _ = canceled.lock().unwrap().recv();
+            Ok(())
+        }));
+        app.run("file.exportAs", p).unwrap();
+        started.recv().expect("the first file is written");
+        assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1);
+        drop(resume);
+        crate::background::wait_all(&mut app);
+        assert!(open_replace_files(&app).is_none(), "{:?}", open_replace_files(&app));
+        assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+        let left = std::fs::read(second).ok();
+        assert_eq!(left, linked.then(|| b"the original".to_vec()), "the second file is not written");
+    }
+}
+
+/// A request that acknowledges the loss is asked only about the other files that are there, and the
+/// OK of that question writes the source file too.
+#[test]
+fn an_acknowledged_loss_stays_acknowledged_through_the_question() {
+    for (id, mut p, file) in [
+        ("file.exportForScreens", json!({"formats": [{"format": "svg"}]}), None),
+        ("css.exportFile", json!({"scope": "all", "rasterize": true}), Some("a.css")),
+        ("file.exportAs", json!({"format": "png", "useArtboards": true}), Some("Art.png")),
+    ] {
+        let dir = TempDir::new("lossy-exports-acknowledged");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match file {
+            Some(file) => p["path"] = json!(out.join(file).to_string_lossy()),
+            None => p["folder"] = json!(out.to_string_lossy().replace('\\', "/")),
+        }
+        let mut app = app(false);
+        export(&mut app, id, &p);
+        let source = files_under(&out).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        p["acknowledgeLoss"] = json!(true);
+        export(&mut app, id, &p);
+        assert!(!names_the_loss(&app, &source), "{id}");
+        answer_replace(&mut app, true);
+        assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_note(&app));
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// A host that can't say which files are there asks about the source file.
+#[test]
+fn a_host_without_a_file_check_asks_about_the_source() {
+    for (id, p) in [
+        ("css.exportFile", json!({"path": "a.css", "scope": "all"})),
+        ("file.exportAs", json!({"path": "Art.png", "format": "png", "useArtboards": true})),
+    ] {
+        let dir = TempDir::new("lossy-exports-unchecked");
+        let mut p = p;
+        p["path"] = json!(dir.join(p["path"].as_str().unwrap()).to_string_lossy());
+        let mut app = app(false);
+        export(&mut app, id, &p);
+        let source = files_under(&dir).pop().unwrap_or_else(|| panic!("{id}: {}", app.ui.status));
+        std::fs::write(&source, b"the original").unwrap();
+        app.services.exists = None;
+        app.services.write_new = None;
+        // An export elsewhere needs nothing of the host but its writer.
+        opened_with_losses(&mut app, &dir.join("elsewhere.eps"));
+        export(&mut app, id, &p);
+        assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_files(&app));
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        export(&mut app, id, &p);
+        assert!(asks_about(&app, &source) && names_the_loss(&app, &source), "{id}: {:?}", open_replace_note(&app));
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}");
+        answer_replace(&mut app, true);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// The save panel asks whether to replace the picked file without saying what that loses, so the
+/// question comes after it.
+#[test]
+fn a_file_picked_in_the_save_panel_asks_with_what_is_lost() {
+    for (id, p, name) in [("css.exportFile", json!({"scope": "all"}), "a.css"), ("file.saveForWeb", json!({"format": "png24"}), "a.png")] {
+        let dir = TempDir::new("lossy-exports-picked");
+        let source = dir.join(name);
+        std::fs::write(&source, b"the original").unwrap();
+        let mut app = app(false);
+        let picker = scripted(&mut app);
+        app.services.write = Some(Box::new(|p, b| std::fs::write(p, b).map_err(|e| e.to_string())));
+        app.services.exists = Some(Arc::new(|p: &str| Path::new(p).exists()));
+        let pick = |app: &mut VectorcraftApp| {
+            if id == "file.saveForWeb" {
+                crate::dialogs::save_for_web::save(app, p.clone()).unwrap();
+            } else {
+                app.run(id, p.clone()).unwrap();
+            }
+            picker.answer_saved(&source.to_string_lossy(), None);
+            let ctx = app.ui_ctx.clone().unwrap();
+            poll(app, &ctx);
+        };
+        opened_with_losses(&mut app, &source);
+        for proceed in [false, true] {
+            pick(&mut app);
+            assert!(asks_about(&app, &source) && names_the_loss(&app, &source), "{id}: {:?}", open_replace_note(&app));
+            assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}: nothing is written while it asks");
+            answer_replace(&mut app, proceed);
+            assert_eq!(std::fs::read(&source).unwrap() == b"the original", !proceed, "{id}, OK: {proceed}: {}", app.ui.status);
+        }
+        // The panel's answer is enough for a file that isn't the one opened.
+        opened_with_losses(&mut app, &dir.join("elsewhere.eps"));
+        std::fs::write(&source, b"other art").unwrap();
+        pick(&mut app);
+        assert!(open_replace_files(&app).is_none(), "{id}");
+        assert_ne!(std::fs::read(&source).unwrap(), b"other art", "{id}: {}", app.ui.status);
+    }
+}

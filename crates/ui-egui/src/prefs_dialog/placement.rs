@@ -87,7 +87,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "repeaterResizeChangesCount",
                 ],
             ),
-            section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
+            section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "convertToArtboardsOffset", "moveLockedWithArtboard"]),
             section(
                 "Display",
                 &[
@@ -244,6 +244,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "snapMovedNearest",
                     "snappingTolerance",
                     "snapTangent",
+                    "snapMovedTangent",
                     "snapPerpendicular",
                     "snapToSlices",
                     "snapActiveArtboardOnly",
@@ -345,6 +346,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("snapMovedNearest", "snapping anchor edge"),
     ("snappingTolerance", "snap"),
     ("snapTangent", "snap"),
+    ("snapMovedTangent", "snapping touch circle curve"),
     ("snapPerpendicular", "snap"),
     ("forceSnapToGrid", "snap"),
     ("snapActiveArtboardOnly", "snap snapping"),

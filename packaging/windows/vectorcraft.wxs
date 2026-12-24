@@ -15,11 +15,7 @@
          A version that no longer installs one of them has to delete it (see OLDDESKTOPSHORTCUT). -->
     <InstallExecuteSequence>
       <RemoveShortcuts Condition="NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="RestoreShortcutNames" After="CreateShortcuts" Condition="ALLUSERS = 1 AND NOT REMOVE = &quot;ALL&quot;" />
     </InstallExecuteSequence>
-    <!-- Windows Installer names an all-users shortcut "vectorcraft" when it replaces an existing one. -->
-    <SetProperty Id="RestoreShortcutNames" Value="&quot;[SystemFolder]cmd.exe&quot; /d /c for %i in (&quot;[ProgramMenuFolder]VectorCraft.lnk&quot; &quot;[DesktopFolder]VectorCraft.lnk&quot;) do if exist %i ren %i VectorCraft.lnk" Before="RestoreShortcutNames" Sequence="execute" />
-    <CustomAction Id="RestoreShortcutNames" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- The Installed apps icon only. Windows Installer keeps it in a folder named after the

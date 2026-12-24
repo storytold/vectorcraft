@@ -463,11 +463,16 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
+        // One mesh where the patches join up into the grid they say they make; else each patch is
+        // a mesh of its own, in a group, up to a number of them.
+        let one = m.one_mesh();
+        if one.is_err() && m.patches.len() > crate::import::ai::mesh::MAX_SEPARATE {
+            self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
+            return Ok(());
+        }
         self.mixed_inks |= m.mixes_inks();
         let gs = self.gs.clone();
-        // One mesh where the patches join up into the grid they say they make; else each patch is
-        // a mesh of its own, in a group.
-        match m.one_mesh() {
+        match one {
             Ok(one) => {
                 let mut node = self.new_node(NodeKind::Mesh(one), &gs);
                 node.opacity = gs.opacity;

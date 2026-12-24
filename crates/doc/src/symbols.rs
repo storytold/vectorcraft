@@ -507,6 +507,14 @@ pub fn symbols_read() -> usize {
     SYMBOLS_READ.with(Cell::get)
 }
 
+/// How many art boxes symbol boxes have measured on this thread (the `symbol-read-count`
+/// feature, dev-dependencies only).
+#[cfg(any(test, feature = "symbol-read-count"))]
+#[doc(hidden)]
+pub fn art_boxes_measured() -> usize {
+    ART_BOXES_MEASURED.with(Cell::get)
+}
+
 impl<'a> SymbolBoxes<'a> {
     /// The document whose symbols these are.
     pub fn document(&self) -> &'a Document {
@@ -613,7 +621,7 @@ impl<'a> SymbolBoxes<'a> {
     pub(crate) fn art(&self, name: &str) -> Option<ArtBox> {
         let cached = self.measured.borrow().get(name).copied();
         let b = cached.unwrap_or_else(|| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "symbol-read-count"))]
             ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
             let b =
                 self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();

@@ -767,6 +767,20 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     assert_eq!(p + moved, q);
 }
 
+/// The crossing of two ruler guides is told from a point beside it at any zoom, also where Snapping
+/// Tolerance is a hundredth of a point.
+#[test]
+fn a_point_where_two_ruler_guides_cross_is_known_at_any_zoom() {
+    let (d, s, p) = (guides_doc(), Selection::default(), paint());
+    let t = Targets::rulers(&cx(&d, &s, &p));
+    for tol in [4.0, 0.01] {
+        let at = Point::new(300.0, 400.0);
+        assert!(t.is_crossing(at, tol) && t.is_crossing_or_midpoint(at, tol, Some(&t)), "within {tol}");
+        let beside = at + Vec2::new(0.1 * tol, 0.0);
+        assert!(!t.is_crossing(beside, tol) && !t.is_crossing_or_midpoint(beside, tol, Some(&t)), "within {tol}");
+    }
+}
+
 #[test]
 fn constrained_snap_crosses_angled_ruler_guides_within_their_span() {
     let (s, paint) = (Selection::default(), paint());

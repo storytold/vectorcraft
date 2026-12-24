@@ -13,12 +13,16 @@
 //! `indices` and `at` as one undo step
 //! (https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/organize-manage-artboards/rearrange-artboards.html).
 //!
+//! Rearrange All Artboards also has a Preview check box (VectorCraft's own), off when the dialog opens:
+//! while it is on, the artboards on the canvas follow the settings, OK keeps them as the one undo step
+//! and Cancel puts them back (#14245). Rearrange for the selected artboards never has it.
+//!
 //! Fields: `layout` (`gridByRow` | `gridByColumn` | `row` | `column`), `order` (`leftToRight` |
-//! `rightToLeft`), `columns` (the rows of a grid by column), `spacing` (pt), `moveArtwork` and, for
-//! Rearrange, `indices`.
+//! `rightToLeft`), `columns` (the rows of a grid by column), `spacing` (pt), `moveArtwork`, with the
+//! Preview check box `preview` and, for Rearrange, `indices`.
 
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Sampler as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
@@ -34,6 +38,7 @@ use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::newdoc::{ArtboardLayout, rearrange_grid};
 use vectorcraft_tools::Overlay;
 
+use super::host::preview_canvas;
 use super::layer_options::check;
 use crate::VectorcraftApp;
 use crate::page_glyphs::LayoutGlyph;
@@ -41,6 +46,9 @@ use crate::state::RearrangePlacement;
 
 /// The command Rearrange All Artboards runs; the key of its dialog.
 pub(crate) const CMD: &str = "artboard.rearrange";
+
+/// The undo step a kept preview records, named as [`CMD`] names its own.
+const STEP: &str = "Rearrange Artboards";
 
 /// The status bar's message while a Rearrange waits for its click.
 pub(crate) const PLACE_HINT: &str = "Click on the canvas to place the artboards (Esc cancels)";
@@ -147,8 +155,12 @@ pub(crate) fn open_selected(app: &mut VectorcraftApp, indices: &[usize]) {
     }
 }
 
-/// Opens the dialog for `indices` (Rearrange), or for every artboard (Rearrange All Artboards).
+/// Opens the dialog for `indices` (Rearrange), or for every artboard (Rearrange All Artboards). The preview of a
+/// dialog this one replaces is rolled back first.
 fn open_with(app: &mut VectorcraftApp, indices: Option<Vec<usize>>) -> Result<Value, String> {
+    std::mem::take(&mut app.object_dialogs.rearrange).cancel(app);
+    let preview = indices.is_none().then_some(false);
+    let canvas = preview.and_then(|_| preview_canvas(app));
     let st = app.session.active().ok_or("no document")?;
     let artboards = indices.as_ref().map_or(st.doc.artboards.len(), Vec::len);
     let selected = indices
@@ -161,7 +173,8 @@ fn open_with(app: &mut VectorcraftApp, indices: Option<Vec<usize>>) -> Result<Va
     let lengths = LengthUnits::new(UnitKind::Points, length_kind(app.session.general_unit()), 72.0);
     let lengths = crate::fields::bare_points(lengths, app.session.prefs.numbers_without_units_are_points);
     let dialogs = app.dialogs().ok_or("no window")?;
-    dialogs.with(|host| host.open(RearrangeArtboardsDialog { id: dialog_id(CMD), open: true, values, document, selected, artboards, lengths }));
+    let dialog = RearrangeArtboardsDialog { id: dialog_id(CMD), open: true, values, document, selected, artboards, lengths, preview, canvas };
+    dialogs.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
 
@@ -187,6 +200,10 @@ pub(crate) struct RearrangeArtboardsDialog {
     artboards: usize,
     /// The lengths Spacing keeps and shows.
     lengths: LengthUnits,
+    /// Whether the Preview check box is on. None, for the selected artboards, shows no box.
+    preview: Option<bool>,
+    /// The canvas the dialog previews on: the wheel still moves its view under the modal layer.
+    canvas: Option<egui::Id>,
 }
 
 pub(crate) struct RearrangeAnswer {
@@ -263,10 +280,17 @@ impl StackDialog for RearrangeArtboardsDialog {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<RearrangeAnswer>> {
-        let (artboards, lengths) = (self.artboards, self.lengths);
+        let (artboards, lengths, canvas) = (self.artboards, self.lengths, self.canvas);
         let selected = self.selected.is_some();
         let title = if selected { tl!("Rearrange") } else { tl!("Rearrange All Artboards") };
-        let shown = FormDialog::new(title, Bind::bound(&mut self.values)).opened(Bind::bound(&mut self.open)).show(ui, |ui, _, v| {
+        let mut form = FormDialog::new(title, Bind::bound(&mut self.values)).opened(Bind::bound(&mut self.open));
+        if let Some(on) = &mut self.preview {
+            form = form.preview(Some(Bind::bound(on)));
+        }
+        let shown = form.show(ui, |ui, cx, v| {
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
+            }
             // The labels share one column, so the controls start at one x.
             FieldGroup::new(title).show(ui, |ui, _| body(ui, v, artboards, selected, lengths));
             true
@@ -288,6 +312,9 @@ impl StackDialog for RearrangeArtboardsDialog {
             json!({"layout": v.layout.id(), "order": v.order(), "columns": v.columns, "spacing": v.spacing, "moveArtwork": v.move_artwork});
         if let Some(selected) = &self.selected {
             fields["indices"] = json!(selected.iter().map(|(index, _)| index).collect::<Vec<_>>());
+        }
+        if let Some(on) = self.preview {
+            fields["preview"] = json!(on);
         }
         Some(fields)
     }
@@ -318,25 +345,51 @@ impl StackDialog for RearrangeArtboardsDialog {
             }
             "spacing" => v.spacing = value.as_f64().filter(|s| s.is_finite()).ok_or_else(rejects)?,
             "moveArtwork" => v.move_artwork = value.as_bool().ok_or_else(rejects)?,
+            "preview" if self.preview.is_some() => self.preview = Some(value.as_bool().ok_or_else(rejects)?),
             _ => return Err(FieldRefusal::Unknown.message(field)),
         }
         Ok(())
     }
 }
 
-/// Runs `artboard.rearrange` for the settings OK confirmed, and remembers the spacing of a successful
-/// one. Rearrange for the selected artboards runs nothing yet: it waits for its click on the canvas
-/// ([`place`]).
+/// Previews the open dialog's settings on its document while its Preview box is on, and rolls the preview
+/// back once the box is off or the dialog is gone without OK. OK runs `artboard.rearrange` for its
+/// settings, or keeps the preview of them, and a successful one's spacing is remembered. Rearrange for the
+/// selected artboards runs nothing yet: it waits for its click on the canvas ([`place`]).
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    let Some(DialogResult::Ok(RearrangeAnswer { values, document, selected })) = dialogs.with(|host| host.take::<RearrangeArtboardsDialog>()) else {
+    let mut preview = std::mem::take(&mut app.object_dialogs.rearrange);
+    let (result, open) = dialogs.with(|host| {
+        let result = host.take::<RearrangeArtboardsDialog>();
+        (result, host.get::<RearrangeArtboardsDialog>().map(|d| (d.document, d.preview == Some(true), d.values.params())))
+    });
+    let Some(DialogResult::Ok(RearrangeAnswer { values, document, selected })) = result else {
+        let Some((document, on, params)) = open else {
+            preview.cancel(app);
+            return;
+        };
+        // Switching or reverting the drawing rolled the preview back: a new one starts when the opening drawing,
+        // not reverted since, is in front again.
+        if app.session.active().is_some_and(|st| (st.uid, st.reverts) == document) {
+            // `run` reports a refused preview in the status bar itself.
+            let _ = preview.run(app, on, STEP, CMD, &params);
+            // A command from outside the dialog stays a step of its own under the preview.
+            preview.keep_outside_edits(app);
+            app.object_dialogs.rearrange = preview;
+        }
         return;
     };
     let applied = match app.session.active() {
         Some(st) if st.uid == document.0 && st.reverts != document.1 => Err(tl!("Reopen Rearrange Artboards after reverting the drawing").to_owned()),
         Some(st) if (st.uid, st.reverts) == document => match selected {
             Some(selected) => wait_for_click(app, &selected, values.params()),
-            None => app.run(CMD, values.params()).map(drop),
+            None if preview.owns(app) && !app.session.dialog_preview_suspended() => preview.commit(app, CMD, values.params()).map(drop),
+            // Without a preview, or with one a tool's gesture suspends, the command runs as it does from anywhere
+            // else, beside the tool's edit too.
+            None => {
+                preview.cancel(app);
+                app.run(CMD, values.params()).map(drop)
+            }
         },
         _ => Err(tl!("Rearrange Artboards can only change the document where it was opened.").to_owned()),
     };
@@ -782,5 +835,326 @@ mod tests {
             assert!(panel.app().any_dialog_open(), "leaving {name} keeps the dialog open");
             assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores its value");
         }
+    }
+
+    /// Three artboards of 100 x 50 with a square on the second one.
+    fn app_with_art() -> VectorcraftApp {
+        let mut app = app(3);
+        let second = origins(&app)[1];
+        app.run("shape.rectangle", json!({"x": second.0 + 10.0, "y": second.1 + 10.0, "width": 20, "height": 20})).unwrap();
+        app
+    }
+
+    fn document(app: &VectorcraftApp) -> vectorcraft_doc::Document {
+        vectorcraft_doc::Document::clone(&app.session.active().unwrap().doc)
+    }
+
+    fn undo_steps(app: &VectorcraftApp) -> usize {
+        app.session.active().unwrap().history.undo.len()
+    }
+
+    /// One frame's pump.
+    fn frame(app: &mut VectorcraftApp) {
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::dialogs::host::pump(app, &ctx);
+    }
+
+    /// #14245: the artboards and their art follow the settings while Preview is on, without an undo step. Turning
+    /// Preview off and Cancel both put the document back.
+    #[test]
+    fn a_preview_follows_the_settings_until_it_is_turned_off_or_canceled() {
+        for cancel in [false, true] {
+            let mut app = app_with_art();
+            let (before, undo) = (document(&app), undo_steps(&app));
+            open_from_menu(&mut app);
+            assert_eq!(fields(&app)["preview"], json!(false), "Preview starts off");
+            set(&app, &[("layout", json!("row")), ("spacing", json!(10))]).unwrap();
+            frame(&mut app);
+            assert_eq!(document(&app), before, "nothing moves with Preview off");
+
+            set(&app, &[("preview", json!(true))]).unwrap();
+            frame(&mut app);
+            assert_eq!(origins(&app), [(0.0, 0.0), (110.0, 0.0), (220.0, 0.0)]);
+            assert_ne!(document(&app).layers, before.layers, "the art moves with its artboard");
+            set(&app, &[("layout", json!("column")), ("moveArtwork", json!(false))]).unwrap();
+            frame(&mut app);
+            assert_eq!(origins(&app), [(0.0, 0.0), (0.0, 60.0), (0.0, 120.0)], "each preview starts from the document itself");
+            assert_eq!(document(&app).layers, before.layers, "the art stays without Move Artwork with Artboard");
+            assert_eq!(undo_steps(&app), undo);
+
+            if cancel {
+                let (ctx, id) = (app.ui_ctx.clone().unwrap(), open_id(&app));
+                assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id)));
+            } else {
+                set(&app, &[("preview", json!(false))]).unwrap();
+            }
+            frame(&mut app);
+            assert_eq!(app.any_dialog_open(), !cancel);
+            assert!(!app.session.in_interaction());
+            assert_eq!(document(&app), before);
+            assert_eq!(undo_steps(&app), undo);
+        }
+    }
+
+    /// OK keeps the preview as one undo step, with the result and the name the command alone gives, and the step takes
+    /// the values set since the last frame.
+    #[test]
+    fn ok_keeps_the_preview_as_one_undo_step() {
+        let mut app = app_with_art();
+        let (before, undo) = (document(&app), undo_steps(&app));
+        let mut plain = app_with_art();
+        plain.run(CMD, json!({"layout": "row", "spacing": 37})).unwrap();
+        let want = document(&plain);
+        let label = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.last().unwrap().label.clone();
+        open_from_menu(&mut app);
+        set(&app, &[("preview", json!(true)), ("layout", json!("row"))]).unwrap();
+        frame(&mut app);
+        assert!(app.session.in_interaction(), "the preview runs");
+        set(&app, &[("spacing", json!(37))]).unwrap();
+        ok(&mut app);
+
+        assert!(!app.any_dialog_open());
+        assert!(!app.session.in_interaction());
+        assert_eq!((document(&app).artboards, document(&app).layers), (want.artboards, want.layers));
+        assert_eq!(undo_steps(&app), undo + 1);
+        assert_eq!(label(&app), label(&plain), "named as the command names its step");
+        assert_eq!(app.ui.rearrange_artboards_spacing.as_f64(), Some(37.0), "the spacing is remembered");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(document(&app).artboards, before.artboards);
+        assert_eq!(document(&app).layers, before.layers);
+    }
+
+    /// OK on a preview that leaves every artboard where it is records no undo step.
+    #[test]
+    fn ok_on_a_preview_that_moves_nothing_records_no_step() {
+        let mut app = app_with_art();
+        app.run(CMD, json!({"layout": "row", "spacing": 10})).unwrap();
+        let (before, undo) = (document(&app), undo_steps(&app));
+        open_from_menu(&mut app);
+        set(&app, &[("layout", json!("row")), ("spacing", json!(10)), ("preview", json!(true))]).unwrap();
+        frame(&mut app);
+        ok(&mut app);
+        assert_eq!(document(&app), before);
+        assert_eq!(undo_steps(&app), undo);
+        assert!(!app.session.in_interaction());
+    }
+
+    /// A tool's edit in progress gets no preview, and OK rearranges the artboards beside it as the command does, with
+    /// Preview on or off.
+    #[test]
+    fn ok_rearranges_beside_a_tools_edit_in_progress() {
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+
+        for preview in [false, true] {
+            let mut app = app_with_art();
+            let view = ViewInfo::default();
+            app.session.select_tool("rectangle", view).unwrap();
+            for (kind, at) in [(PointerKind::Down, 300.0), (PointerKind::Drag, 340.0)] {
+                app.session.pointer(&PointerEvent::new(kind, at, at), view).unwrap();
+            }
+            assert!(app.session.in_interaction(), "the drag is in progress");
+            let undo = undo_steps(&app);
+
+            open_from_menu(&mut app);
+            set(&app, &[("layout", json!("row")), ("spacing", json!(10))]).unwrap();
+            if preview {
+                let before = document(&app);
+                set(&app, &[("preview", json!(true))]).unwrap();
+                frame(&mut app);
+                assert_eq!(document(&app), before, "the drag keeps the canvas");
+            }
+            ok(&mut app);
+            assert_eq!(origins(&app), [(0.0, 0.0), (110.0, 0.0), (220.0, 0.0)], "preview {preview}");
+            assert_eq!(undo_steps(&app), undo + 1, "preview {preview}");
+            assert!(app.session.in_interaction(), "the drag goes on");
+        }
+    }
+
+    /// OK while a held press suspends the preview still rearranges the artboards, as one undo step.
+    #[test]
+    fn ok_rearranges_while_a_held_press_suspends_the_preview() {
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+
+        let mut app = app_with_art();
+        let view = ViewInfo::default();
+        app.session.select_tool("rectangle", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), view).unwrap();
+        assert!(!app.session.in_interaction(), "the press alone edits nothing");
+        let (before, undo) = (document(&app), undo_steps(&app));
+        open_from_menu(&mut app);
+        set(&app, &[("preview", json!(true)), ("layout", json!("column"))]).unwrap();
+        frame(&mut app);
+        let previewed = origins(&app);
+        assert_ne!(document(&app).artboards, before.artboards);
+        assert!(app.session.dialog_preview_suspended());
+
+        ok(&mut app);
+        assert!(!app.any_dialog_open());
+        assert!(!app.session.in_interaction(), "no preview is left on the canvas");
+        assert_eq!(origins(&app), previewed);
+        assert_eq!(undo_steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(document(&app).artboards, before.artboards);
+    }
+
+    /// An edit made outside the dialog while Preview is on is a step of its own, which OK and Cancel both keep.
+    #[test]
+    fn an_outside_edit_survives_ok_and_cancel() {
+        for confirm in [false, true] {
+            let mut app = app_with_art();
+            let (before, undo) = (origins(&app), undo_steps(&app));
+            open_from_menu(&mut app);
+            set(&app, &[("preview", json!(true)), ("layout", json!("column"))]).unwrap();
+            frame(&mut app);
+            let previewed = origins(&app);
+            app.run("artboard.setProps", json!({"index": 0, "name": "Cover"})).unwrap();
+            frame(&mut app);
+            assert_eq!(origins(&app), previewed, "the preview goes on");
+            if confirm {
+                ok(&mut app);
+            } else {
+                let (ctx, id) = (app.ui_ctx.clone().unwrap(), open_id(&app));
+                assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id)));
+                frame(&mut app);
+            }
+            assert_eq!(document(&app).artboards[0].name, "Cover", "confirm {confirm}");
+            assert_eq!(origins(&app), if confirm { previewed } else { before }, "confirm {confirm}");
+            assert_eq!(undo_steps(&app), undo + 1 + usize::from(confirm), "confirm {confirm}");
+        }
+    }
+
+    /// The preview runs the command again only when a setting changes.
+    #[test]
+    fn the_preview_runs_once_for_the_same_settings() {
+        let mut app = app_with_art();
+        open_from_menu(&mut app);
+        set(&app, &[("preview", json!(true)), ("layout", json!("row"))]).unwrap();
+        frame(&mut app);
+        let revision = |app: &VectorcraftApp| app.session.active().unwrap().revision;
+        let first = revision(&app);
+        frame(&mut app);
+        assert_eq!(revision(&app), first, "the same settings run nothing");
+        set(&app, &[("spacing", json!(5))]).unwrap();
+        frame(&mut app);
+        assert_ne!(revision(&app), first, "a new spacing previews again");
+    }
+
+    /// With the default preferences, Rearrange All Artboards has a Preview check box that starts off. Rearrange for the
+    /// selected artboards has no Preview field or check box.
+    #[test]
+    fn preview_shows_only_for_all_artboards_and_starts_off() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        for selected in [false, true] {
+            let mut app = app_with_art();
+            app.select_tool("artboard");
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            if selected {
+                open_selected(&mut panel.app(), &[0, 2]);
+            } else {
+                open_from_menu(&mut panel.app());
+            }
+            panel.frame();
+            panel.frame();
+            let started = (!selected).then_some(json!(false));
+            assert_eq!(panel.shows_role("Preview", Role::CHECK_BOX), !selected, "selected artboards {selected}");
+            assert_eq!(fields(&panel.app()).get("preview"), started.as_ref(), "selected artboards {selected}");
+            assert_eq!(set(&panel.app(), &[("preview", json!(true))]).is_ok(), !selected, "selected artboards {selected}");
+            assert!(set(&panel.app(), &[("preview", json!("yes"))]).is_err(), "selected artboards {selected}");
+        }
+    }
+
+    /// The Preview check box itself starts and ends the preview, and the dialog's Cancel button puts the artboards back.
+    #[test]
+    fn the_preview_check_box_and_cancel_button_work_on_the_canvas_document() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let app = app_with_art();
+        let before = document(&app);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open_from_menu(&mut panel.app());
+        set(&panel.app(), &[("layout", json!("column"))]).unwrap();
+        panel.frame();
+        panel.click_role("Preview", Role::CHECK_BOX);
+        assert_ne!(document(&panel.app()).artboards, before.artboards, "ticked, the artboards move");
+        panel.click_role("Preview", Role::CHECK_BOX);
+        assert_eq!(document(&panel.app()), before, "unticked, they are back");
+        panel.click_role("Preview", Role::CHECK_BOX);
+        assert_ne!(document(&panel.app()).artboards, before.artboards);
+        panel.click("Cancel");
+        assert!(!panel.app().any_dialog_open());
+        assert_eq!(document(&panel.app()), before);
+    }
+
+    /// Another document in front ends the preview and is left alone; back on the opening document it runs again.
+    #[test]
+    fn a_preview_pauses_while_another_document_is_in_front() {
+        let mut app = app_with_art();
+        app.run("file.new", json!({"width": 100, "height": 50, "artboards": 3})).unwrap();
+        let other = document(&app);
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        let before = document(&app);
+        open_from_menu(&mut app);
+        set(&app, &[("preview", json!(true)), ("layout", json!("column"))]).unwrap();
+        frame(&mut app);
+        let previewed = origins(&app);
+        assert_ne!(document(&app).artboards, before.artboards);
+
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        frame(&mut app);
+        assert_eq!(document(&app), other);
+        assert!(!app.session.in_interaction());
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        assert_eq!(document(&app), before, "the switch rolled the preview back");
+        frame(&mut app);
+        assert_eq!(origins(&app), previewed);
+    }
+
+    /// Revert ends the preview, and neither the dialog's settings nor its OK change the reloaded document.
+    #[test]
+    fn a_preview_ends_when_its_document_is_reverted() {
+        let mut app = app_with_art();
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        let dir = vectorcraft_testkit::TempDir::new("rearrange-artboards-preview-revert");
+        app.run("file.saveAs", json!({"path": dir.join("artboards.vectorcraft")})).unwrap();
+        let saved = origins(&app);
+        app.run("artboard.setProps", json!({"index": 0, "name": "Changed"})).unwrap();
+        open_from_menu(&mut app);
+        set(&app, &[("preview", json!(true)), ("layout", json!("column"))]).unwrap();
+        frame(&mut app);
+        assert_ne!(origins(&app), saved);
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        frame(&mut app);
+        assert_eq!(origins(&app), saved);
+        assert!(!app.session.in_interaction());
+        let undo = undo_steps(&app);
+        ok(&mut app);
+        assert_eq!(origins(&app), saved);
+        assert_eq!(undo_steps(&app), undo);
+    }
+
+    /// Opening the dialog again over a preview rolls that preview back first.
+    #[test]
+    fn a_dialog_opened_again_starts_from_the_document_without_the_preview() {
+        let mut app = app_with_art();
+        let (before, undo) = (document(&app), undo_steps(&app));
+        open_from_menu(&mut app);
+        set(&app, &[("preview", json!(true)), ("layout", json!("column"))]).unwrap();
+        frame(&mut app);
+        assert_ne!(document(&app).artboards, before.artboards);
+        open_from_menu(&mut app);
+        frame(&mut app);
+        assert_eq!(fields(&app)["preview"], json!(false));
+        assert_eq!(document(&app), before);
+        assert_eq!(undo_steps(&app), undo);
+        assert!(!app.session.in_interaction());
     }
 }

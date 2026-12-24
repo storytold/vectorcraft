@@ -1,10 +1,11 @@
 //! Retype on a placed image (`type.retype` with an image selected). The image is traced in black
 //! and white by Image Trace's own steps ([`vectorcraft_trace`]: a threshold, regions with small
-//! specks merged away, and outlines fitted as curves). Its ink parts are grouped into letters, and
+//! specks merged away, and outlines fitted as curves). The ink is the dark pixels, or the light ones
+//! on a dark background ([`light_ink`]). Its parts are grouped into letters, and
 //! each letter becomes a shape for Retype's matcher, with a tolerance, as an outlined glyph does. A
 //! letter matches only a glyph of a font the app has; no model is used and nothing is learned.
-//! Setting an image's text as new type above it, the trace settings, the grouping rules and the
-//! default tolerance are VectorCraft's own.
+//! Setting an image's text as new type above it, the trace settings, the choice of ink, the grouping
+//! rules and the default tolerance are VectorCraft's own.
 
 use kurbo::{Affine, BezPath, Rect, Shape};
 use serde_json::Value;
@@ -20,7 +21,7 @@ use super::Piece;
 /// traced outline is rarely exactly a glyph's.
 pub(super) const DEFAULT_TOLERANCE: f64 = 0.03;
 
-/// Pixels darker than this are ink when `threshold` is left out (Image Trace's default).
+/// Pixels darker than this are dark when `threshold` is left out (Image Trace's default).
 pub(super) const DEFAULT_THRESHOLD: u8 = 128;
 
 /// Specks of ink smaller than this many pixels are merged into the paper: noise, not letters.
@@ -57,6 +58,171 @@ pub(super) fn validate(d: &Document, n: &Node, img: &ImageObject) -> Result<()> 
     Ok(())
 }
 
+/// Pixel `p`'s gray, as Black and White compares it with the threshold.
+fn luma([r, g, b, _]: [u8; 4]) -> u32 {
+    (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000
+}
+
+/// Which opaque pixels of an image are its lettering's ink.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Ink {
+    threshold: u8,
+    /// The ink is the pixels that are not darker than `threshold`, not the darker ones.
+    light: bool,
+}
+
+impl Ink {
+    /// The pixels darker than `threshold`.
+    pub(super) fn dark(threshold: u8) -> Self {
+        Self { threshold, light: false }
+    }
+
+    /// The pixels as light as `threshold` or lighter.
+    pub(super) fn light(threshold: u8) -> Self {
+        Self { threshold, light: true }
+    }
+
+    /// Whether an opaque pixel of gray `luma` is ink.
+    fn holds(self, luma: u32) -> bool {
+        (luma < u32::from(self.threshold)) != self.light
+    }
+
+    /// Whether ink of gray `luma` is far enough from the threshold to be no edge pixel: past half
+    /// way from it to black, or to white for light ink.
+    fn is_solid(self, luma: u32) -> bool {
+        let t = u32::from(self.threshold);
+        if self.light { 255u32.saturating_sub(luma) < (256 - t) / 2 } else { luma < t / 2 }
+    }
+}
+
+/// What light lettering stands on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Backdrop {
+    /// Dark pixels.
+    Dark,
+    /// Transparent pixels, in an image with no dark ones.
+    Clear,
+}
+
+/// The backdrop of the lettering of `raster` when that is light at `threshold`: dark when most of the
+/// image, most of its border and nine tenths of the border's opaque pixels are dark (heavy dark
+/// letters cropped to their edges leave more of the border light), and clear when no opaque pixel is
+/// dark and at least a tenth of the image is transparent (the rounded corners of a light card are
+/// less). `None` for any other image: one with no light pixel has no light lettering, and at
+/// threshold 0 no pixel is ink.
+pub(super) fn light_ink(raster: &tr::Raster, threshold: u8) -> Result<Option<Backdrop>> {
+    const DARK: usize = 0;
+    const LIGHT: usize = 1;
+    const CLEAR: usize = 2;
+    let (w, h) = (raster.width as usize, raster.height as usize);
+    if threshold == 0 || w == 0 {
+        return Ok(None);
+    }
+    // How many pixels are dark, light and transparent, in all and along the border.
+    let (mut all, mut border) = ([0u64; 3], [0u64; 3]);
+    for (y, row) in raster.rgba.chunks_exact(w * 4).enumerate() {
+        vectorcraft_doc::cancel::check()?;
+        for (x, &p) in row.as_chunks::<4>().0.iter().enumerate() {
+            let tone = if p[3] < 128 {
+                CLEAR
+            } else if luma(p) < u32::from(threshold) {
+                DARK
+            } else {
+                LIGHT
+            };
+            all[tone] += 1;
+            if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                border[tone] += 1;
+            }
+        }
+    }
+    let mostly = |counts: &[u64; 3], tone: usize| 2 * counts[tone] > counts.iter().sum::<u64>();
+    Ok(if all[LIGHT] == 0 {
+        None
+    } else if mostly(&all, DARK) && mostly(&border, DARK) && border[DARK] >= 9 * border[LIGHT] {
+        Some(Backdrop::Dark)
+    } else if all[DARK] == 0 && 10 * all[CLEAR] >= all.iter().sum::<u64>() {
+        Some(Backdrop::Clear)
+    } else {
+        None
+    })
+}
+
+/// The share of the inside of part `t`'s outer contour that is inked: 1 for a part with no hole.
+/// A page of text keeps most of its inside, and a frame has little.
+fn inked_share(t: &tr::TracedPath) -> f64 {
+    let outer = t.path.subpaths.iter().map(|s| s.area().abs()).fold(0.0, f64::max);
+    if outer > 0.0 { t.pixels as f64 / outer } else { 1.0 }
+}
+
+/// Whether the light ink `traced` is mostly panels with dark text on them. More than half of it
+/// lies in parts with three or more holes, which few letters have, that are at least half inked.
+/// Or one part with a hole, at least three quarters inked, has all the other light ink within its
+/// box, specks of a hundredth of its pixels in all aside: a label with a letter or two. One heavy
+/// light letter alone looks the same.
+fn mostly_panels(traced: &[tr::TracedPath]) -> bool {
+    let pixels = |t: &tr::TracedPath| t.pixels as u64;
+    let pages: u64 = traced.iter().filter(|t| t.path.subpaths.len() > 3 && inked_share(t) >= 0.5).map(pixels).sum();
+    if 2 * pages > traced.iter().map(pixels).sum::<u64>() {
+        return true;
+    }
+    let Some(largest) = traced.iter().max_by_key(|t| t.pixels) else { return false };
+    let bounds = |t: &tr::TracedPath| t.path.to_bezpath().bounding_box();
+    let label = bounds(largest);
+    let outside: u64 = traced.iter().filter(|t| !label.contains_rect(bounds(t))).map(pixels).sum();
+    largest.path.subpaths.len() > 1 && inked_share(largest) >= 0.75 && 100 * outside <= pixels(largest)
+}
+
+/// The gray negative of `raster`, with its alpha. The gray of each pixel ([`luma`]) is the exact
+/// complement, so the pixels a threshold splits stay split the same way.
+fn negative(raster: &tr::Raster) -> tr::Raster {
+    let mut out = raster.clone();
+    for p in out.rgba.as_chunks_mut::<4>().0 {
+        let gray = u8::MAX - u8::try_from(luma(*p)).unwrap_or(u8::MAX);
+        *p = [gray, gray, gray, p[3]];
+    }
+    out
+}
+
+/// The parts of `raster` darker than `threshold`, traced in black and white.
+fn dark_parts(raster: &tr::Raster, threshold: u8) -> Result<Vec<tr::TracedPath>> {
+    let params = tr::TraceParams {
+        mode: tr::Mode::BlackAndWhite,
+        threshold,
+        paths: 90.0,
+        corners: 75.0,
+        noise: NOISE,
+        ignore_white: true,
+        ..tr::TraceParams::default()
+    };
+    let res = tr::trace_watched(raster, &params, MAX_ANCHORS, &|done, total| {
+        vectorcraft_doc::cancel::progress(done, total, "Tracing image");
+        !vectorcraft_doc::cancel::is_cancelled()
+    })
+    .map_err(|e| match e {
+        tr::TraceError::Cancelled => EngineError::Cancelled,
+        other => EngineError::Other(other.to_string()),
+    })?;
+    vectorcraft_doc::cancel::check()?;
+    Ok(res.paths.into_iter().filter(|tp| tp.stroke.is_none()).collect())
+}
+
+/// The ink parts of `raster` at `threshold`, and which pixels they were traced from. Light ink is
+/// traced as the dark ink of the negative, at the threshold that splits the pixels the same way.
+/// Light ink on a dark backdrop that is mostly panels is left, and the dark ink is traced, as it is
+/// when the image does not paint its light pixels (`paints_light`) and when they are only specks
+/// that the tracer drops, as around a dark stroke cropped to its edges. A clear backdrop has no dark ink
+/// that could be text on a panel.
+pub(super) fn ink_parts(raster: &tr::Raster, threshold: u8, paints_light: bool) -> Result<(Vec<tr::TracedPath>, Ink)> {
+    if paints_light && let Some(backdrop) = light_ink(raster, threshold)? {
+        let traced = dark_parts(&negative(raster), (u8::MAX - threshold).saturating_add(1))?;
+        if !traced.is_empty() && (backdrop == Backdrop::Clear || !mostly_panels(&traced)) {
+            return Ok((traced, Ink::light(threshold)));
+        }
+    }
+    Ok((dark_parts(raster, threshold)?, Ink::dark(threshold)))
+}
+
 /// The letters of image `img` (object `n` of `d`) in reading order, as shapes in document space:
 /// rows from the top, each from the left. At most `room` letters; `truncated` is set when more
 /// were left out. Each letter takes the next id from `next`, and the first one ends any line
@@ -84,26 +250,15 @@ pub(super) fn letters(
     } else {
         source
     };
-    let params = tr::TraceParams {
-        mode: tr::Mode::BlackAndWhite,
-        threshold,
-        paths: 90.0,
-        corners: 75.0,
-        noise: NOISE,
-        ignore_white: true,
-        ..tr::TraceParams::default()
-    };
-    let res = tr::trace_watched(&raster, &params, MAX_ANCHORS, &|done, total| {
-        vectorcraft_doc::cancel::progress(done, total, "Tracing image");
-        !vectorcraft_doc::cancel::is_cancelled()
-    })
-    .map_err(|e| match e {
-        tr::TraceError::Cancelled => EngineError::Cancelled,
-        other => EngineError::Other(other.to_string()),
-    })?;
-    vectorcraft_doc::cancel::check()?;
-    let (parts, cut) = kept_parts(res.paths.iter().filter(|tp| tp.stroke.is_none()).map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS)?;
-    drop(res);
+    // A colorized image shows its ink in the colorize color, unless its pixels do not take it (a
+    // linked image showing a preview that is not grayscale), as the renderer draws it. Its white
+    // pixels are clear unless it is opaque on the canvas with Overprint Preview off (whether or not
+    // that view is on), so light letters have no color of their own then.
+    let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
+    let paints_light = colorize.is_none() || (n.colorize_opaque() && !n.colorize_clear_on_screen());
+    let (traced, ink) = ink_parts(&raster, threshold, paints_light)?;
+    let (parts, cut) = kept_parts(traced.iter().map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS)?;
+    drop(traced);
     *truncated |= cut;
     // Pixel space of the decoded raster → the image's pixel space → the document.
     let sx = f64::from(img.width.max(1)) / f64::from(raster.width.max(1));
@@ -115,12 +270,11 @@ pub(super) fn letters(
         letters.truncate(room);
     }
     let mut appearance = Appearance::default();
-    // A colorized image shows its ink in the colorize color, unless its pixels do not take it (a
-    // linked image showing a preview that is not grayscale), as the renderer draws it.
-    let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
+    // Light ink of a colorized image takes the tint of the colorize color its darkness gives, which
+    // for white is white. The tint keeps the color's swatch.
     appearance.set_fill(match colorize {
-        Some(paint) => paint.clone(),
-        None => {
+        Some(paint) if !ink.light => paint.clone(),
+        _ => {
             let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
             let mut source = None;
             if oversized && profile.needs_conversion() && !letters.is_empty() {
@@ -135,7 +289,16 @@ pub(super) fn letters(
                 }
                 source = Some(decoded);
             }
-            Paint::solid(profiled_ink_color(&raster, threshold, &letters, &profile, source.as_ref())?)
+            let shown = profiled_ink_color(&raster, ink, &letters, &profile, source.as_ref())?;
+            match colorize {
+                Some(Paint::Solid { color, swatch, tint }) => {
+                    let [r, g, b] = shown.to_rgb();
+                    let dark = (1.0 - (0.2126 * r + 0.7152 * g + 0.0722 * b)).clamp(0.0, 1.0);
+                    let tint = if swatch.is_some() { tint * dark } else { 1.0 };
+                    Paint::Solid { color: color.tinted(dark), swatch: swatch.clone(), tint }
+                }
+                _ => Paint::solid(shown),
+            }
         }
     });
     let parent = d.parent_of(n.id);
@@ -161,17 +324,18 @@ pub(super) fn letters(
     Ok(out)
 }
 
-/// The mean color of the retained letters' opaque ink, preferring samples darker than half
-/// `threshold` to exclude pale edges. Discarded noise and omitted rows supply no samples.
-/// Black when the retained paths contain no ink sample.
+/// [`profiled_ink_color`] of dark ink in an image with no profile.
 #[cfg(test)]
 pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath]) -> Result<Color> {
-    profiled_ink_color(raster, threshold, letters, &vectorcraft_doc::source_icc::SampleProfile::resolve(None, true), None)
+    profiled_ink_color(raster, Ink::dark(threshold), letters, &vectorcraft_doc::source_icc::SampleProfile::resolve(None, true), None)
 }
 
+/// The mean color of the retained letters' opaque ink, preferring solid samples
+/// ([`Ink::is_solid`]) to exclude the blended edges. Discarded noise and omitted rows supply no samples.
+/// Black, or white for light ink, when the retained paths contain no ink sample.
 pub(super) fn profiled_ink_color(
     raster: &tr::Raster,
-    threshold: u8,
+    ink: Ink,
     letters: &[BezPath],
     profile: &vectorcraft_doc::source_icc::SampleProfile,
     fitted_source: Option<&tr::Raster>,
@@ -198,21 +362,21 @@ pub(super) fn profiled_ink_color(
                 for x in from..to {
                     let at = (y as usize * raster.width as usize + x as usize) * 4;
                     let Some(&[r, g, b, a]) = raster.rgba.get(at..at + 4).and_then(|p| <&[u8; 4]>::try_from(p).ok()) else { continue };
-                    let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000;
-                    if a < 128 || luma >= u32::from(threshold) {
+                    let luma = luma([r, g, b, a]);
+                    if a < 128 || !ink.holds(luma) {
                         continue;
                     }
                     // The raw threshold still decides which pixels are ink and which are solid.
                     // The fourth slot now records that solid flag, which ICC conversion preserves.
                     let [r, g, b] = fitted_source.map_or([r, g, b], |source| fitted_display_sample(source, raster, x, y));
-                    let ink = [r, g, b, u8::from(luma < u32::from(threshold) / 2)];
+                    let sample = [r, g, b, u8::from(ink.is_solid(luma))];
                     if profiled {
-                        pending.push(ink);
+                        pending.push(sample);
                         if pending.len() == RUN {
                             flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
                         }
                     } else {
-                        add_ink(ink, &mut all, &mut solid);
+                        add_ink(sample, &mut all, &mut solid);
                     }
                 }
             }
@@ -223,7 +387,7 @@ pub(super) fn profiled_ink_color(
     }
     let [r, g, b, count] = if solid[3] > 0 { solid } else { all };
     if count == 0 {
-        return Ok(Color::rgb8(0, 0, 0));
+        return Ok(if ink.light { Color::rgb8(255, 255, 255) } else { Color::rgb8(0, 0, 0) });
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
     let space = ImageSampleSpace::from_working(profile.uses_working_rgb());

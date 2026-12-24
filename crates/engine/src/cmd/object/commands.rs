@@ -204,7 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Compound Path"],
             Some("Cmd+8"),
-            "{ids?: [id…] (selected first; default: the selection)} make one compound path of the selected paths, with the backmost object's paint and transparency (opacity, blend mode, Isolate Blending, Knockout Group, Knockout Shape and opacity mask); a selected group's transparency applies to the backmost path in it, with the two opacities multiplied",
+            "{ids?: [id…] (selected first; default: the selection)} make one compound path of the selected paths, with the backmost object's paint and transparency (opacity, blend mode, Isolate Blending, Knockout Group, Knockout Shape and opacity mask); a selected group's transparency applies to the backmost path in it, with the two opacities multiplied; it is even-odd when every path is, and otherwise non-zero, with closed paths reversed where they need to be to cut holes: one in an area that others fill runs opposite to them, and those that cross run opposite to the backmost of them; an open path and one that overlaps nothing keep their direction, and the paths of a non-zero compound path turn together",
             has_selection,
             compound_make
         ),

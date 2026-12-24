@@ -31,7 +31,7 @@ use crate::panels::{artboards, transform};
 /// orientation, and Move and Scale Artwork with Artboard; then an Artboards section with its
 /// name (edited to rename it), the Artboard Options icon, its Fill, Guide Label, display
 /// marks and Video Ruler Pixel Aspect Ratio (also for every selected artboard), New Artboard and Delete Artboard;
-/// Global with Artboard Options' two application preferences; and Quick Actions: Rearrange All and Exit back to the
+/// Global with Artboard Options' three application preferences; and Quick Actions: Rearrange All and Exit back to the
 /// Selection tool.
 pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let n = app.session.active().map_or(0, |d| d.doc.artboards.len());
@@ -553,6 +553,43 @@ mod tests {
         panel.frame();
         assert_eq!(panel.toggled("Fade Region Outside Artboard"), Some(Mixed::Same(true)));
         assert_eq!(panel.toggled("Update While Dragging"), Some(Mixed::Same(false)));
+    }
+
+    /// The Convert to Artboards Offset under Global shows the preference in the General unit. A typed length is a draft
+    /// until Enter, which sets the preference without an undo step, and the next Convert to Artboards uses it.
+    #[test]
+    fn the_convert_to_artboards_offset_sets_the_preference_in_the_general_unit() {
+        const OFFSET: &str = "Convert to Artboards Offset:";
+        let mut app = three_boards(&[0]);
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(800.0, 900.0));
+        let undo = undo_steps(&panel);
+        let offset = |panel: &Panel| panel.app().session.prefs.convert_to_artboards_offset;
+        assert!(panel.value_role(OFFSET, Role::SPIN_BUTTON).unwrap().ends_with("mm"));
+        for (key, points) in [(egui::Key::Escape, 0.0), (egui::Key::Enter, -72.0)] {
+            panel.click_role(OFFSET, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(&crate::tests::regional_text("-25.4"));
+            assert_eq!(offset(&panel), 0.0, "a typed offset is a draft");
+            panel.key(key, egui::Modifiers::NONE);
+            assert!((offset(&panel) - points).abs() < 1e-6, "{key:?}: {}", offset(&panel));
+        }
+        assert_eq!(undo_steps(&panel), undo);
+
+        // A draft typed in one unit is dropped, not read in another, when the unit changes.
+        panel.click_role(OFFSET, Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("10");
+        panel.app().run("document.setUnits", json!({"units": "Inches"})).unwrap();
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert!((offset(&panel) + 72.0).abs() < 1e-6, "{}", offset(&panel));
+
+        panel.app().run("shape.rectangle", json!({"x": 0, "y": 300, "width": 200, "height": 180})).unwrap();
+        panel.app().run("artboard.convertToArtboards", json!({})).unwrap();
+        let board = doc(&panel).artboards.last().unwrap().rect;
+        assert!((board.width() - 56.0).abs() < 1e-6 && (board.height() - 36.0).abs() < 1e-6, "{board:?}");
     }
 
     /// The Preset menu fits each selected artboard to the art on it, and the active one to the selected art.

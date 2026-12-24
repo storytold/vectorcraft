@@ -408,6 +408,67 @@ fn export_as_with_a_range_then_png_options_writes_one_file_per_artboard() {
     assert!(img.pixels().all(|p| p[3] == 0 || p[3] == 255), "no anti-aliasing");
 }
 
+/// Export As promises one file named after each chosen artboard, even if the range names only one.
+#[test]
+fn export_as_single_artboard_suggests_the_artboard_name() {
+    let (mut app, written) = app(3);
+    app.session.active_mut().unwrap().path = Some("/source/Logo.vectorcraft".into());
+    app.run("artboard.setProps", json!({"index": 2, "name": "Hero / Wide"})).unwrap();
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "range": "3"})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+    assert_eq!(fields(&app)["path"], "/out/Logo-Hero---Wide.png");
+    assert!(written.borrow().is_empty());
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/Logo-Hero---Wide.png"]);
+}
+
+/// The embedded web host must receive a complete extension, even for a long artboard name.
+#[test]
+fn export_as_single_artboard_keeps_the_extension_on_long_web_names() {
+    for board in ["A".repeat(300), "界".repeat(300)] {
+        let written = Written::default();
+        let w = written.clone();
+        let services = Services {
+            host_bridge: true,
+            download: Some(Box::new(move |name, bytes| {
+                w.borrow_mut().push((name.to_string(), bytes.to_vec()));
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+        app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
+        app.run("artboard.setProps", json!({"index": 0, "name": board})).unwrap();
+        app.run("file.exportAs", json!({"format": "png", "useArtboards": true, "range": "1"})).unwrap();
+        confirm(&mut app);
+        assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+        confirm(&mut app);
+        let written = written.borrow();
+        let [(name, bytes)] = written.as_slice() else { panic!("one PNG download") };
+        assert!(name.starts_with("Untitled-1-"), "{name}");
+        assert_eq!(crate::io::host_file_name(name).as_deref(), Some(name.as_str()), "the host must not truncate the download name");
+        assert!(name.ends_with(".png"), "{name}");
+        assert_eq!(rgba(bytes).dimensions(), (60, 40));
+    }
+}
+
+/// All on a one-artboard document uses the same suggestion, but the name remains editable.
+#[test]
+fn export_as_single_artboard_respects_an_edited_file_name() {
+    let (mut app, written) = app_saving(1, |pick| {
+        assert_eq!(pick.file_name.as_deref(), Some("Untitled-1-Artboard-1.png"));
+        "/out/Custom.png".into()
+    });
+    app.run("file.exportAs", json!({"format": "png", "useArtboards": true})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("pngOptions"));
+    assert_eq!(fields(&app)["path"], "/out/Custom.png");
+    confirm(&mut app);
+    assert_eq!(names(&written), ["/out/Custom.png"]);
+}
+
 #[test]
 fn export_as_can_apply_its_inline_raster_options_and_keep_format_defaults_separate() {
     let (mut app, written) = app(2);
@@ -421,7 +482,7 @@ fn export_as_can_apply_its_inline_raster_options_and_keep_format_defaults_separa
     set(&mut app, "interlaced", json!(true));
     confirm(&mut app);
     assert!(kind(&app).is_none(), "a raster options dialog no longer follows");
-    assert_eq!(names(&written), ["/out/Untitled-1.png"]);
+    assert_eq!(names(&written), ["/out/Untitled-1-Artboard-2.png"]);
     let png = &written.borrow()[0].1;
     assert_eq!(png[28], 1, "interlaced");
     assert_eq!(rgba(png).dimensions(), (120, 80), "144 ppi");
@@ -702,7 +763,8 @@ fn export_as_writes_only_the_chosen_artboard_in_every_format() {
                 confirm(&mut app);
             }
             assert!(kind(&app).is_none(), "{format} {range}: every dialog confirmed");
-            assert_eq!(names(&written), [format!("/out/Untitled-1.{format}")], "{format} {range}");
+            let expected = if format == "png" { format!("/out/Untitled-1-Artboard-{range}.{format}") } else { format!("/out/Untitled-1.{format}") };
+            assert_eq!(names(&written), [expected], "{format} {range}");
             if !ellipse.is_empty() {
                 let text = String::from_utf8_lossy(&written.borrow()[0].1).into_owned();
                 assert_eq!(text.contains(ellipse), on, "{format} {range}: {text}");

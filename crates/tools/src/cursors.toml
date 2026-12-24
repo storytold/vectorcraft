@@ -254,7 +254,7 @@ look = "The Pen nib with a minus badge."
 id = "PenClose"
 group = "Pen"
 shown_when = [
-    "The Pen while drawing, over the first anchor of the path (a click closes it).",
+    "The Pen or the Quick Pen while drawing, over the first anchor of the path (a click closes it).",
     "The Curvature tool over its first point (three points or more), or near the other end of the current open path.",
 ]
 hotspot = "The nib's tip."
@@ -274,7 +274,7 @@ look = "The Pen nib with a slash badge."
 [[cursor]]
 id = "PenJoin"
 group = "Pen"
-shown_when = ["The Pen while drawing, over an end of another open path (a click joins the two)."]
+shown_when = ["The Pen or the Quick Pen while drawing, over an end of another open path (a click joins the two)."]
 hotspot = "The nib's tip."
 look = "The Pen nib with a badge showing a line running into an end point."
 

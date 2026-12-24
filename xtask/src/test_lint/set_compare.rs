@@ -52,7 +52,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                     distinct(m, t, list, a.at)
                         || checks.iter().any(|(check, values)| {
                             counts(values, list, &|read, (count, against)| {
-                                !restates(m, t, list, against, (check, a)) && same_state(m, t, read, (check, count), (a, list))
+                                !restates(file, t, list, against, (check, a)) && same_state(file, t, read, (check, count), (a, list))
                             })
                         })
                 };
@@ -210,7 +210,8 @@ fn gives_number(value: &str, count: &str) -> bool {
 /// mentions the list between the two reads when it can change it, and the local again when it
 /// updates it or states its value. The assertion can state the value too
 /// (`assert!(got.len() == n && n == 2)`). `compared` is the comparison of the sets.
-fn restates(m: &[u8], t: &TestFn, chain: &str, against: &str, (check, compared): (&MacroCall, &MacroCall)) -> bool {
+fn restates(file: &File, t: &TestFn, chain: &str, against: &str, (check, compared): (&MacroCall, &MacroCall)) -> bool {
+    let m = &file.exec;
     let head = head(chain);
     let number = |value: &str| {
         gives_number(value, &format!("{chain}.count()"))
@@ -235,7 +236,7 @@ fn restates(m: &[u8], t: &TestFn, chain: &str, against: &str, (check, compared):
         let sets = (compared.at - start, compared.args.last().map_or(compared.at, |arg| arg.1) - start);
         let only_read = |used: usize| {
             if sets.0 < used && used < sets.1 {
-                return !changes(body, head, at, sets, true);
+                return !changes(file, t, head, at, sets, true);
             }
             let first = skip_ws(m, statement_start(m, t.open, start + used));
             norm(&m[first..statement_end(m, first)]).strip_prefix("let").and_then(|made| made.split_once('=')).is_some_and(|(_, value)| number(value))
@@ -331,7 +332,8 @@ const RESIZES: &[&str] = &[
 /// items, and in the one that compares the iterator `chain` of it. The test does not change them
 /// between the two reads, and it can run the assertion of the number, and not only under an `if` that
 /// requires the number already.
-fn same_state(m: &[u8], t: &TestFn, list: &str, (check, count): (&MacroCall, &str), (compared, chain): (&MacroCall, &str)) -> bool {
+fn same_state(file: &File, t: &TestFn, list: &str, (check, count): (&MacroCall, &str), (compared, chain): (&MacroCall, &str)) -> bool {
+    let m = &file.exec;
     let start = t.open + 1;
     let body = &m[start..t.close];
     let (check_first, a, b) = (check.at <= compared.at, (check, count), (compared, chain));
@@ -342,13 +344,25 @@ fn same_state(m: &[u8], t: &TestFn, list: &str, (check, count): (&MacroCall, &st
     // An operand can change the list after the first assertion reads it (`{ got.push(1); 2 }`), or
     // before the last one does.
     let (from, to) = operands(first);
-    let after_first = (reads(body, first_read, (from, to)).next().unwrap_or(from), to);
+    let first_at: Vec<usize> = reads(body, first_read, (from, to)).collect();
+    let after_first = (first_at.first().copied().unwrap_or(from), to);
     let between = (end(first, usize::MAX), last.at - start);
     let (from, to) = operands(last);
-    let before_last = (from, reads(body, last_read, (from, to)).last().unwrap_or(to));
+    let last_at: Vec<usize> = reads(body, last_read, (from, to)).collect();
+    let before_last = (from, last_at.last().copied().unwrap_or(to));
+    // The list with the text of its keys, which `rows["a"]` and `rows["b"]` differ in. An assertion can
+    // read both, and one that the other assertion reads too is enough.
+    let keyed_at = |&at: &usize| keyed(file, (start + at, start + end_of(body, list, at)));
+    let [first_lists, last_lists] = [&first_at, &last_at].map(|found| found.iter().map(keyed_at).collect::<Vec<String>>());
+    let lists: Vec<String> = match (first_lists.is_empty(), last_lists.is_empty()) {
+        (true, true) => vec![list.to_owned()],
+        (true, false) => last_lists,
+        (false, true) => first_lists,
+        (false, false) => first_lists.into_iter().filter(|list| last_lists.contains(list)).collect(),
+    };
     // `if got.len() == 2 { assert_eq!(got.len(), 2); }` never fails. The body of a closure in the
     // condition is not the block of the `if`. One that ends a loop or the test does not let the
-    // comparison run without the number.
+    // comparison run without the number, and neither does an `else` that fails or leaves.
     // Neither does an `if` around the comparison that requires the number.
     let blocks = |at: usize| {
         let opens = (start..at).filter(|&open| m[open] == b'{');
@@ -363,7 +377,7 @@ fn same_state(m: &[u8], t: &TestFn, list: &str, (check, count): (&MacroCall, &st
     };
     let vacuous = blocks(check.at).any(|(open, close)| {
         requires_number(open)
-            && !m[skip_ws(m, close + 1)..].starts_with(b"else")
+            && !else_stops(m, close)
             && [&b"break"[..], b"continue", b"return"].iter().all(|exit| words(m, exit, open, close).is_empty())
     });
     if vacuous && !blocks(compared.at).any(|(open, _)| requires_number(open)) {
@@ -371,11 +385,86 @@ fn same_state(m: &[u8], t: &TestFn, list: &str, (check, count): (&MacroCall, &st
     }
     // Which items a `filter` keeps can change with an item (`got[2].on = true`).
     let whole = ![".filter", ".flat", ".scan(", "_while("].iter().any(|step| list.contains(step));
-    places(&uncast(list)).iter().all(|place| {
+    let unchanged = |place: &&str| {
         let name = root(place);
         shadow_binding(body, name, last.at - start) == shadow_binding(body, name, first.at - start)
-            && ![after_first, between, before_last].into_iter().any(|span| changes(body, place, first.at - start, span, whole))
-    }) && runs_with_assertion_within(m, start, t.close, check.at, &[], true)
+            && ![after_first, between, before_last].into_iter().any(|span| changes(file, t, place, first.at - start, span, whole))
+    };
+    lists.iter().any(|list| places(&uncast(list)).iter().all(unchanged)) && runs_with_assertion_within(m, start, t.close, check.at, &[], true)
+}
+
+/// Whether the `if` whose block closes at `close` has an `else`, and each block after it fails, asserts
+/// something or leaves (`else { panic!(…) }`). One that only prints lets the test go on.
+fn else_stops(m: &[u8], close: usize) -> bool {
+    let mut at = skip_ws(m, close + 1);
+    while m[at..].starts_with(b"else") {
+        let Some((open, end)) = branch_block(m, at) else { return false };
+        let fails = macro_calls(m, open, end).into_iter().filter(|c| is_assert_macro(&c.name) || FAILS.contains(&c.name.as_str())).map(|c| c.at);
+        let leaves = [&b"break"[..], b"continue", b"return"].into_iter().flat_map(|exit| words(m, exit, open, end));
+        if !fails.chain(leaves).any(|stop| runs_with_assertion_within(m, open + 1, end, stop, &[], false)) {
+            return false;
+        }
+        if norm(&m[at..open]) == "else" {
+            return true;
+        }
+        at = skip_ws(m, end + 1);
+    }
+    false
+}
+
+/// The block of the `else` or `else if` at `at`. Braces in the condition belong to a pattern
+/// (`else if let Kind::Point { x } = k {`) or to a closure in brackets.
+fn branch_block(m: &[u8], at: usize) -> Option<Span> {
+    let mut i = at;
+    while i < m.len() {
+        match m[i] {
+            b'(' | b'[' => i = matching(m, i)?,
+            b'{' => {
+                let end = matching(m, i)?;
+                if !m[skip_ws(m, end + 1)..].first().is_some_and(|c| b"={|&.,?".contains(c)) {
+                    return Some((i, end));
+                }
+                i = end;
+            }
+            b';' | b'}' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Macros that always panic.
+const FAILS: &[&str] = &["panic", "unreachable", "todo", "unimplemented"];
+
+/// The code in `span` without whitespace, with the text of each literal as `0` and hexadecimal digits:
+/// one word that no local has as its name, and no bracket or period inside the quotes.
+fn keyed(file: &File, (from, to): Span) -> String {
+    let (m, mut out) = (&file.exec, String::new());
+    let mut quote = None;
+    for at in from..to {
+        let c = m[at];
+        if quote.is_some_and(|q| q != c) {
+            out.push_str(&format!("{:02x}", file.src[at]));
+        } else if quote.is_some() {
+            quote = None;
+            out.push(char::from(c));
+        } else if !c.is_ascii_whitespace() {
+            out.push(char::from(c));
+            // A lifetime (`'a`) has a letter after its quote, and the text of a literal is blank.
+            if c == b'"' || c == b'\'' && m.get(at + 1) == Some(&b' ') {
+                quote = Some(c);
+                out.push('0');
+            }
+        }
+    }
+    out
+}
+
+/// Where the expression `text`, which is without whitespace and starts at `at` in `body`, ends.
+fn end_of(body: &[u8], text: &str, at: usize) -> usize {
+    let mut code = (at..body.len()).filter(|&i| !body[i].is_ascii_whitespace());
+    code.nth(text.len().saturating_sub(1)).map_or(body.len(), |last| last + 1)
 }
 
 /// Where `body[from..to]` has the expression `text`, which is without whitespace.
@@ -417,24 +506,26 @@ fn steps(place: &str) -> Vec<&str> {
 /// list, whatever its items hold.
 fn reaches(written: &str, place: &str, same_local: &dyn Fn(&str) -> bool, whole: bool) -> bool {
     let (written, place) = (steps(written), steps(place));
-    // The text of a literal key is blank here, and a slice has a length of its own.
-    let fixed = |index: &str| !index.contains(['"', '\'']) && !index.contains("..") && places(index).into_iter().all(|used| same_local(root(used)));
+    // A slice has a length of its own.
+    let fixed = |index: &str| !index.contains("..") && places(index).into_iter().all(|used| same_local(root(used)));
     let same = |a: &str, b: &str| a == b && (!a.starts_with('[') || fixed(a));
     // A change of one item leaves the length of the list that holds it.
     let item = whole && written.iter().skip(place.len()).any(|step| step.starts_with('['));
     !item && written.iter().zip(&place).all(|(a, b)| same(a, b))
 }
 
-/// Whether the test can run code in `body[from..to]` that changes the list at `place` (`s.objects`)
-/// whose locals the test reads at `read`: it lends the list or what holds it as `&mut`, assigns to it,
-/// or calls one of [`RESIZES`]. `whole` is as in [`reaches`].
-fn changes(body: &[u8], place: &str, read: usize, (from, to): Span, whole: bool) -> bool {
+/// Whether the test can run code in `from..to` of its body that changes the list at `place`
+/// (`s.objects`, as [`keyed`] writes it) whose locals the test reads at `read`: it lends the list or what
+/// holds it as `&mut`, assigns to it, or calls one of [`RESIZES`]. `whole` is as in [`reaches`].
+fn changes(file: &File, t: &TestFn, place: &str, read: usize, (from, to): Span, whole: bool) -> bool {
+    let start = t.open + 1;
+    let body = &file.exec[start..t.close];
     let name = root(place);
     words(body, name.as_bytes(), from, to).into_iter().any(|at| {
         let before = body[..at].trim_ascii_end();
         let (end, method) = place_end(body, at);
         let same_local = |name: &str| shadow_binding(body, name, at) == shadow_binding(body, name, read);
-        if before.ends_with(b".") || !reaches(&uncast(&norm(&body[at..end])), place, &same_local, whole) || !same_local(name) {
+        if before.ends_with(b".") || !reaches(&uncast(&keyed(file, (start + at, start + end))), place, &same_local, whole) || !same_local(name) {
             return false;
         }
         let lent = before.strip_suffix(b"mut").is_some_and(|b| b.trim_ascii_end().ends_with(b"&"));
@@ -734,6 +825,18 @@ mod tests {
             (format!("if got.len() == 2 {{\n    {len}\n}}\n{same}"), 1),
             (format!("{same}\nif wide && got.len() == 2 {{\n    {len}\n}}"), 1),
             (format!("if got.len() == 2 {{\n    {len}\n}} else {{\n    panic!();\n}}\n{same}"), 0),
+            // Only an `else` that fails or leaves says that the number was right.
+            (format!("if got.len() == 2 {{\n    {len}\n}} else {{\n    println!(\"{{got:?}}\");\n}}\n{same}"), 1),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else {{\n    assert!(got.is_empty());\n}}\n{same}"), 0),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else {{\n    return;\n}}\n{same}"), 0),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else {{\n    let later = || panic!();\n    drop(later);\n}}\n{same}"), 1),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else {{\n    if wide {{\n        panic!();\n    }}\n}}\n{same}"), 1),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else if wide {{\n    panic!();\n}}\n{same}"), 1),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else if wide {{\n    panic!();\n}} else {{\n    panic!();\n}}\n{same}"), 0),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else if wide {{\n    show();\n}} else {{\n    panic!();\n}}\n{same}"), 1),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else if let P {{ x }} = k {{\n    panic!();\n}} else {{\n    panic!();\n}}\n{same}"), 0),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else if let P {{ x }} = k {{\n    show();\n}} else {{\n    panic!();\n}}\n{same}"), 1),
+            (format!("if got.len() == 2 {{\n    {len}\n}} else if any(|n| {{ n.on }}) {{\n    panic!();\n}} else {{\n    panic!();\n}}\n{same}"), 0),
             (format!("loop {{\n    if got.len() == 2 {{\n        {len}\n        break;\n    }}\n}}\n{same}"), 0),
             (format!("if got.len() == 2 {{\n    {len}\n    {same}\n}}"), 0),
             (format!("if wide {{\n    show();\n}} else if got.len() == 2 {{\n    {len}\n}}\n{same}"), 1),
@@ -780,6 +883,13 @@ mod tests {
             ("got[i as usize]", "i = 1;", 1),
             ("got[i]", "show(i + 1);", 0),
             ("got[\"a\"]", "got[\"b\"] = second();", 0),
+            ("got[\"a\"]", "got[\"a\"] = second();", 1),
+            ("got[\"a\"]", "add(&mut got[ \"a\" ]);", 1),
+            ("got[\"a\"]", "add(&mut got[\"b\"]);", 0),
+            ("got[\"a].b\"]", "got[\"a].b\"].push(A);", 1),
+            ("got[\"a].b\"].rows", "got[\"a].b\"].names.push(A);", 0),
+            ("got[&'a']", "got[&'a'].push(A);", 1),
+            ("got[&'a']", "got[&'b'].push(A);", 0),
             ("got[0]", "got[0][1].push(A);", 0),
             ("s.rows[0].cells", "s.rows[0].cells.push(A);", 1),
             ("s.rows[0].cells", "s.rows[0].names.push(A);", 0),
@@ -792,6 +902,16 @@ mod tests {
             let body = format!("let mut i = 0;\nassert_eq!({list}.len(), 2);\n{between}\n{}", sets(list));
             assert_eq!(in_test(&body), hits, "{list}: {between}");
         }
+        // The length of another list of the same map.
+        for (key, hits) in [("a", 0), ("b", 1)] {
+            assert_eq!(in_test(&format!("assert_eq!(got[\"{key}\"].len(), 2);\n{}", sets("got[\"a\"]"))), hits, "{key}");
+            assert_eq!(in_test(&format!("{}\nassert_eq!(got[\"{key}\"].len(), 2);", sets("got[\"a\"]"))), hits, "{key} after");
+        }
+        // An assertion that reads both lists states the length of each.
+        let (both, second) = ("assert_eq!((got[\"a\"].len(), got[\"b\"].len()), (2, 3));", sets("got[\"b\"]"));
+        assert_eq!(in_test(&format!("{both}\n{second}")), 0);
+        assert_eq!(in_test(&format!("{both}\ngot[\"b\"].push(A);\n{second}")), 1);
+        assert_eq!(in_test(&format!("{both}\n{}", sets("got[\"c\"]"))), 1);
         // An item says whether a `filter` keeps it.
         for (between, hits) in [("", 0), ("turn_on(&mut got[2]);", 1), ("got[2].on = true;", 1), ("other[2].on = true;", 0)] {
             let on = "got.iter().filter(|n| n.on)";

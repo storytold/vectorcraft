@@ -360,16 +360,21 @@ fn restamp_scripts(d: &mut Document) {
             super::typecmd::refresh_bounds(t);
         }
     }
-    // Character styles store the attributes they set by their serialized names.
     for def in &mut d.char_styles {
-        if let Some(v) = def.attrs.get_mut("position")
-            && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
-        {
-            *v = serde_json::to_value(position_in(&setup, p)).unwrap_or(Value::Null);
-        }
-        if let Some(v) = def.attrs.get_mut("small_caps").filter(|v| v.is_number()) {
-            *v = json!(setup.small_caps_size);
-        }
+        restamp_attrs(&setup, &mut def.attrs);
+    }
+}
+
+/// The superscript, subscript and small caps in the character style attributes `attrs`, which are
+/// stored by their serialized names, take `setup`'s proportions.
+pub(super) fn restamp_attrs(setup: &DocSetup, attrs: &mut Map<String, Value>) {
+    if let Some(v) = attrs.get_mut("position")
+        && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
+    {
+        *v = serde_json::to_value(position_in(setup, p)).unwrap_or(Value::Null);
+    }
+    if let Some(v) = attrs.get_mut("small_caps").filter(|v| v.is_number()) {
+        *v = json!(setup.small_caps_size);
     }
 }
 

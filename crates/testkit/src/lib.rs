@@ -137,6 +137,29 @@ pub fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// How long [`wait_until`] waits: longer than the time limits of a plug-in's load, a connection and a
+/// call, so that their own errors come first.
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Wait until `done` gives true, letting other threads run in between. `done` may do the test's own
+/// part of the work, such as polling a job. Panics with `what` when it is still false after two
+/// minutes, so a test that waits for something that never happens fails instead of hanging.
+#[track_caller]
+pub fn wait_until(what: &str, done: impl FnMut() -> bool) {
+    wait_within(WAIT_LIMIT, what, done);
+}
+
+#[track_caller]
+fn wait_within(limit: std::time::Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed() >= limit {
+            panic!("waited {} s for {what}", limit.as_secs());
+        }
+        std::thread::yield_now();
+    }
+}
+
 thread_local! {
     static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -203,6 +226,22 @@ mod tests {
         assert_eq!(r.err().as_deref(), Some("the test fails"));
         let path = path.unwrap();
         assert!(!path.exists(), "{} is left", path.display());
+    }
+
+    #[test]
+    fn a_wait_ends_when_its_condition_holds() {
+        let mut polls = 0;
+        super::wait_until("the third poll", || {
+            polls += 1;
+            polls == 3
+        });
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn a_wait_past_its_limit_panics_with_what_it_waited_for() {
+        let r = super::catch_quiet(|| super::wait_within(std::time::Duration::ZERO, "the export to be written", || false));
+        assert_eq!(r.err().as_deref(), Some("waited 0 s for the export to be written"));
     }
 
     #[test]

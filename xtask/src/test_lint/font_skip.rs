@@ -102,6 +102,25 @@ fn looks_up(m: &[u8], scope: usize, (from, to): Span) -> bool {
     })
 }
 
+/// Whether `m[from..to]`, in the function that starts at `scope`, asks whether a font is there: the
+/// methods `has_family` and `face` of a font database, or a function or a local with `has_family` in
+/// its name. These methods of another type say nothing about the fonts of the build.
+pub(super) fn asks_for_font(m: &[u8], scope: usize, (from, to): Span) -> bool {
+    let methods: Vec<usize> = calls_at(m, from, to).into_iter().filter(|(.., method)| *method).map(|(at, ..)| at).collect();
+    let mut at = from;
+    while at < to {
+        let end = at + m[at..to].iter().take_while(|&&c| is_ident(c)).count();
+        let name = &m[at..end];
+        let method = methods.contains(&at);
+        let asks = name.windows(b"has_family".len()).any(|part| part.eq_ignore_ascii_case(b"has_family")) || method && name == b"face";
+        if asks && (!method || on_font_db(m, scope, at)) {
+            return true;
+        }
+        at = end + 1;
+    }
+    false
+}
+
 /// Whether the method at `at`, in the function that starts at `scope`, is called on a font database.
 fn on_font_db(m: &[u8], scope: usize, at: usize) -> bool {
     let Some(mut receiver) = m[..at].trim_ascii_end().strip_suffix(b".").map(<[u8]>::trim_ascii_end) else { return false };
@@ -320,6 +339,29 @@ mod tests {
         assert_eq!(hits(&inline("super::")).len(), 1, "the module above is in the file");
         assert!(hits(&inline("self::")).is_empty(), "the test's own module gets it from elsewhere");
         assert!(hits(&inline("super::super::")).is_empty(), "two modules above is another file");
+    }
+
+    /// A silent return on a method of these names of another type is a hit of `early-return`, or of
+    /// `value-skip` when a comment explains it. On a font database it is a hit of this rule.
+    #[test]
+    fn a_family_or_a_face_of_another_type_says_nothing_about_the_fonts() {
+        let ids = |body: &str| {
+            let src = format!("#[test]\nfn t() {{\n{body}\nassert_eq!(draw(), 1);\n}}\n");
+            lint_file("crates/x/src/tests.rs", &src, &Ctx::default()).into_iter().map(|h| h.rule.id()).collect::<Vec<_>>()
+        };
+        for (body, rules) in [
+            ("if !store.has_family(\"Arial\") {\n    return;\n}", &["early-return"][..]),
+            ("let Some(face) = solid.face(0) else { return };", &["early-return"]),
+            ("let db = Store::open();\nif !db.has_family(\"Arial\") {\n    return;\n}", &["early-return"]),
+            ("let found = store.has_family(\"Arial\");\nif !found {\n    return; // None here.\n}", &["value-skip"]),
+            ("if !db.has_family(\"Arial\") {\n    return;\n}", &["silent-font-skip"]),
+            ("let Some(face) = db.face(\"Arial\", \"Regular\") else { return };", &["silent-font-skip"]),
+            // A function of another file can ask the font database.
+            ("if !has_family(\"Arial\") {\n    return;\n}", &[]),
+            ("if !kit::has_family(\"Arial\") {\n    return;\n}", &[]),
+        ] {
+            assert_eq!(ids(body), rules, "{body}");
+        }
     }
 
     #[test]

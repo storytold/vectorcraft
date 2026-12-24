@@ -1827,11 +1827,14 @@ pub(crate) mod tests {
         UNSCROLLED_HEIGHT.with(|h| h.set(ui.min_rect().bottom() - top));
     }
 
-    /// Panel `id` drawn by `draw` over a document with nothing selected, in `room`.
+    /// Panel `id` drawn by `draw` in `room` where it shows only its empty state: Paragraph over a document with
+    /// nothing selected, Character without a document.
     fn empty_panel(id: &'static str, draw: fn(&mut VectorcraftApp, &mut Ui), room: egui::Vec2) -> Panel {
         SHOWN.with(|s| *s.borrow_mut() = id);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        if id != "character" {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        }
         let mut panel = Panel::new(app, draw);
         panel.room(room);
         panel.frame();
@@ -2185,7 +2188,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 32] = [
+        let changes: [(&str, Change); 33] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
@@ -2250,6 +2253,7 @@ pub(crate) mod tests {
             ("Update While Dragging", |app| {
                 app.session.prefs.artboard_update_while_dragging = !app.session.prefs.artboard_update_while_dragging;
             }),
+            ("Convert to Artboards Offset", |app| app.session.prefs.convert_to_artboards_offset += 1.0),
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();
