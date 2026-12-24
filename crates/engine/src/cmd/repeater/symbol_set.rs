@@ -184,10 +184,10 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     }
     let mut art = (**source).clone();
     threads::keep_shown_text(d, &mut art);
-    // The symbols of placed documents that join `d` with the art of an envelope.
-    let joined = d.symbols.len();
-    work.expand_nested(d, &mut art, CONVERT, LABEL)?;
-    symbols.taken.extend(d.symbols.iter().skip(joined).map(|s| s.name.clone()));
+    let had = d.symbols.len();
+    work.expand_nested(d, &mut art, LABEL)?;
+    // An envelope brings in the symbols that its placed documents show.
+    symbols.taken.extend(d.symbols.iter().skip(had).map(|s| s.name.clone()));
     if art.geometric_bounds().is_none() {
         return Ok(Arc::new(Node::group(NodeId(0), vec![])));
     }

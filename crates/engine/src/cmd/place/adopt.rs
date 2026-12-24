@@ -1215,8 +1215,9 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     }
 }
 
-/// The names that the graphs of `d` and of the art `beside` give for designs that `d` does not have.
-fn lacking_designs(d: &Document, beside: &[&Node]) -> BTreeSet<String> {
+/// The names that the graphs of `d`, of the art of its `brushes` and of the art `beside` give for
+/// designs that `d` does not have.
+fn lacking_designs(d: &Document, brushes: &[Brush], beside: &[&Node]) -> BTreeSet<String> {
     let held: BTreeSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
     let mut names = BTreeSet::new();
     let mut note = |n: &Node| {
@@ -1225,7 +1226,8 @@ fn lacking_designs(d: &Document, beside: &[&Node]) -> BTreeSet<String> {
         }
     };
     d.visit_stored(|n, _| note(n));
-    beside.iter().for_each(|n| vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| note(n)));
+    let apart = brushes.iter().flat_map(Brush::art).chain(beside.iter().copied());
+    apart.for_each(|n| vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| note(n)));
     names
 }
 
@@ -1319,7 +1321,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
     // design that the document lacks is not free: the graph would draw with the design copied in
     // under it. The loop copies such a design under a free name too.
     let [src_designs, dst_designs] = [src, &*dst].map(|d| Definitions::new(d.graph_designs.iter().map(|g| (g.name.as_str(), g))));
-    let lacking = if used.graph_designs.is_empty() { BTreeSet::new() } else { lacking_designs(dst, beside) };
+    let lacking = if used.graph_designs.is_empty() { BTreeSet::new() } else { lacking_designs(dst, &dst_brushes, beside) };
     let mut designs = names(listed(&used.graph_designs), &src_designs, &dst_designs, |_, _| true);
     designs.iter_mut().filter(|(name, _)| lacking.contains(name.as_str())).for_each(|(_, (_, copy))| *copy = false);
     let mut differing: BTreeSet<&String> = lacking.iter().collect();
@@ -2293,19 +2295,22 @@ mod reference_tests {
         let mut source = Document::new(10.0, 10.0);
         source.graph_designs.push(design("Coin", square(900, Color::WHITE)));
         for (own, want) in [(["Coin", "Coin"], "Coin 2"), (["Coin", "Coin 2"], "Coin 3"), (["Coin 2", "Gone"], "Coin")] {
-            for in_symbol in [false, true] {
+            for place in ["layer", "symbol", "brush"] {
                 let mut target = Document::new(10.0, 10.0);
                 let own_graph = graph(own[0], own[1]);
-                if in_symbol {
+                if place == "symbol" {
                     target.symbols.push(Symbol { dynamic: false, name: "Chart".into(), art: Arc::new(own_graph) });
+                } else if place == "brush" {
+                    let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art: own_graph, ..Default::default() });
+                    vectorcraft_brush::store(&mut target, &[Brush { name: "Chart".into(), kind }]);
                 } else {
                     target.insert(Some(target.layers[0].id), 0, own_graph).unwrap();
                 }
                 for _ in 0..2 {
                     let mut art = [graph("Coin", "Coin")];
                     adopt(&mut target, &source, &mut art, "file.place").unwrap();
-                    assert_eq!(designs_in(&art[0]), [want, want], "{own:?}, in a symbol: {in_symbol}");
-                    assert_eq!(held(&target).0, [want], "{own:?}, in a symbol: {in_symbol}");
+                    assert_eq!(designs_in(&art[0]), [want, want], "{own:?}, in a {place}");
+                    assert_eq!(held(&target).0, [want], "{own:?}, in a {place}");
                 }
             }
         }

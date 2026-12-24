@@ -205,6 +205,12 @@ pub(crate) const MAX_COPY_ANCHORS: usize = 2_000_000;
 /// not on each effect's count.
 pub(crate) const MAX_COPY_OBJECTS: usize = 2_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// The copies Transform effects have made on this thread.
+    pub(crate) static COPIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Does `r` stay within [`MAX_REACH`] of the origin? A Transform effect's copies stop before one
 /// doesn't.
 pub(crate) fn within_reach(r: Rect) -> bool {
@@ -222,7 +228,8 @@ pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
     transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
 }
 
-/// [`transform`] whose copies make at most `max` anchors of the path, the original included.
+/// [`transform`] whose copies make at most `max` anchors of the path, the original included, and
+/// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`]).
 pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
@@ -239,6 +246,11 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
         if anchors > max {
             break;
         }
+        if !vectorcraft_doc::live::reserve_copy_work(cur.subpaths.len()) {
+            break;
+        }
+        #[cfg(test)]
+        COPIES_MADE.with(|n| n.set(n.get() + 1));
         cur = cur.transformed(m);
         if !cur.bounds().is_some_and(within_reach) {
             break;
@@ -392,8 +404,8 @@ fn pinned_reference(p: &Value) -> Option<Point> {
 
 /// Prepares the stored params `cur` of effect `id` for the values `new`: another reference point for
 /// a Transform effect is one of the nine on the object's own bounds, so the map that a placement
-/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map. Numbers past the last
-/// point are that point ([`reference`]).
+/// gave the effect ([`REFERENCE_MAP`]) goes, unless `new` gives another map. Two numbers that draw
+/// about the same point ([`reference`]) are one point here too.
 pub fn pick_reference(id: &str, cur: &mut Map<String, Value>, new: &mut Map<String, Value>) {
     let at = |p: &Map<String, Value>| reference(&serde_json::json!({ "reference": p.get("reference") }));
     if id == "distort.transform" && new.contains_key("reference") && at(new) != at(cur) {

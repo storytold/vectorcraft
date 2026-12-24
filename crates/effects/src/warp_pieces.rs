@@ -765,7 +765,7 @@ mod tests {
         };
         for masked in [false, true] {
             let ring = bent(&ring, Affine::scale(5.0), masked);
-            assert!(edges(&ring, 0.5).iter().all(|over| *over == Sides::default()), "masked {masked}");
+            assert_eq!(edges(&ring, 0.5), vec![Sides::default(); 32], "masked {masked}");
             let over = edges(&ring, 6.0);
             assert!(over.iter().any(|o| o.left) && over.iter().any(|o| o.right), "masked {masked}: {over:?}");
         }
@@ -848,9 +848,8 @@ mod tests {
                     let first = 32 - gone.clone().filter(|i| *i < 32).count();
                     let mut left = copies.clone();
                     left.drain(gone.clone());
-                    let images = warp_piece_images(&left);
-                    let case = format!("masked {masked}, turned {turned}, without {gone:?}: {images:?}");
-                    assert!(images[..first].iter().all(|i| *i == Some(0)) && images[first..].iter().all(|i| *i == Some(1)), "{case}");
+                    let expected: Vec<_> = (0..64 - gone.len()).map(|i| Some(usize::from(i >= first))).collect();
+                    assert_eq!(warp_piece_images(&left), expected, "masked {masked}, turned {turned}, without {gone:?}");
                 }
             }
         }
@@ -886,8 +885,8 @@ mod tests {
                 let mut twice = pieces.clone();
                 twice.insert(i, pieces[i].clone());
                 twice.drain(gap.clone());
-                let images = warp_piece_images(&twice);
-                assert!(images.iter().all(|i| *i == Some(0)), "turned {turned}, wide {wide}, piece {i}, without {gap:?}: {images:?}");
+                let expected = vec![Some(0); 33 - gap.len()];
+                assert_eq!(warp_piece_images(&twice), expected, "turned {turned}, wide {wide}, piece {i}, without {gap:?}");
             }
             // A piece drawn last, under another copy of the image.
             for i in [0, 1, 2, 3, 5, 12, 30] {
@@ -895,9 +894,8 @@ mod tests {
                 let moved = both.remove(i);
                 both.push(moved);
                 both.extend(copy(5.0));
-                let images = warp_piece_images(&both);
-                let case = format!("turned {turned}, wide {wide}, piece {i}: {images:?}");
-                assert!(images[..32].iter().all(|i| *i == Some(0)) && images[32..].iter().all(|i| *i == Some(1)), "{case}");
+                let expected: Vec<_> = (0..64).map(|i| Some(usize::from(i >= 32))).collect();
+                assert_eq!(warp_piece_images(&both), expected, "turned {turned}, wide {wide}, piece {i}");
             }
         }
     }

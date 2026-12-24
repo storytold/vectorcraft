@@ -1373,9 +1373,8 @@ impl<'a> RepeatExpansion<'a> {
     /// draws other steps between groups than between Repeats, and an envelope maps from the box of
     /// its content, which for a turned Repeat is larger than the box of the copies. So a blend with
     /// a Repeat in its keys becomes its steps first, and an envelope with one in its content becomes
-    /// the art it draws, with the resources of its placed documents in `d`. `label` starts the error
-    /// of an expansion past the limit, and the error of a placed document's art names `cmd`.
-    pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, cmd: &str, label: &str) -> Result<()> {
+    /// the art it draws. `label` starts the error of an expansion past the limit.
+    pub(super) fn expand_nested(&mut self, d: &mut Document, art: &mut Node, label: &str) -> Result<()> {
         if !holds_repeat(art) {
             return Ok(());
         }
@@ -1395,7 +1394,7 @@ impl<'a> RepeatExpansion<'a> {
             }
             NodeKind::Envelope { content, .. } if holds(content) => {
                 let left = &mut self.copies_left;
-                *art = super::live::envelope_art(d, art, cmd, |d, n| {
+                *art = super::live::envelope_art(d, art, label, |d, n| {
                     let expanded = vectorcraft_render::effects::expanded_live_group_charged(Some(d), n, left);
                     expanded.map(|(group, _)| group).ok_or_else(|| past_expansion_limit(label))
                 })?;
@@ -1403,10 +1402,10 @@ impl<'a> RepeatExpansion<'a> {
             _ => {}
         }
         if let Some(mask) = art.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-            self.expand_nested(d, Arc::make_mut(&mut mask.art), cmd, label)?;
+            self.expand_nested(d, Arc::make_mut(&mut mask.art), label)?;
         }
         for child in art.children_mut().into_iter().flatten() {
-            self.expand_nested(d, Arc::make_mut(child), cmd, label)?;
+            self.expand_nested(d, Arc::make_mut(child), label)?;
         }
         Ok(())
     }
@@ -1621,15 +1620,15 @@ mod expansion_tests {
         let mut placed = HashSet::new();
         let mut work = RepeatExpansion::new(&mut placed);
         let mut expanded = group.clone();
-        work.expand_nested(&mut doc, &mut expanded, "test", "Test").unwrap();
+        work.expand_nested(&mut doc, &mut expanded, "Test").unwrap();
         assert!(!holds_repeat(&expanded));
         assert!(expanded.count() > group.count(), "the copies are in the group");
 
         work.copies_left = 3;
-        let error = work.expand_nested(&mut doc, &mut group.clone(), "test", "Test").unwrap_err().to_string();
+        let error = work.expand_nested(&mut doc, &mut group.clone(), "Test").unwrap_err().to_string();
         assert!(error.contains("Test: generated artwork exceeds the expansion limit"), "{error}");
         let mut plain = square.clone();
-        work.expand_nested(&mut doc, &mut plain, "test", "Test").unwrap();
+        work.expand_nested(&mut doc, &mut plain, "Test").unwrap();
         assert_eq!(plain, square);
     }
 
@@ -1645,7 +1644,7 @@ mod expansion_tests {
         let on_path = doc.node(NodeId(group["id"].as_u64().unwrap())).unwrap().clone();
         assert!(on_path.extras().objects_on_path.is_some());
         let mut art = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(on_path)], 2.0, 2.0)));
-        RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "test", "Test").unwrap();
+        RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
         let mut paths = HashSet::new();
         art.walk(&mut |n| {
             let Some(record) = &n.extras().objects_on_path else { return };
