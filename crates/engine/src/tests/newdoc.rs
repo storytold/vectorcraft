@@ -801,6 +801,20 @@ fn rearrange_stacks_a_column_up_from_the_first_artboard() {
     assert_eq!(boards(&s), stacked);
 }
 
+/// #14244: a step along one column is the spacing plus the height of the artboard it leaves from top
+/// to bottom, and plus the height of the next one from bottom to top. A negative sum reverses it.
+#[test]
+fn rearrange_reverses_a_column_step_by_the_height_it_covers() {
+    for (order, tops) in [("topToBottom", [0.0, -100.0, 0.0]), ("bottomToTop", [0.0, -100.0, 50.0])] {
+        let mut s = new_doc(json!({"width": 100, "height": 100, "artboards": 3}));
+        s.execute("artboard.setProps", &json!({"index": 1, "height": 300})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 2, "height": 50})).unwrap();
+        s.execute("artboard.rearrange", &json!({"layout": "column", "order": order, "spacing": -200})).unwrap();
+        let placed: Vec<f64> = boards(&s).iter().map(|r| r.y0).collect();
+        assert_eq!(placed, tops, "{order}");
+    }
+}
+
 /// #14244: the orders along a column are refused with every other layout, the default one included,
 /// and nothing moves.
 #[test]

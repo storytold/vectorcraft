@@ -355,13 +355,13 @@ impl StackDialog for RearrangeArtboardsDialog {
         Some(fields)
     }
 
-    // Puts every setting back when a field is refused: `json_fields` leaves out the settings the
-    // layout does not use.
+    // Puts every setting and the Preview check box back when a field is refused: `json_fields` leaves
+    // out the settings the layout does not use.
     fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
-        let before = self.values.clone();
+        let before = (self.values.clone(), self.preview);
         for (field, value) in fields {
             if let Err(refusal) = self.set_json_field(ctx, field, value.clone()) {
-                self.values = before;
+                (self.values, self.preview) = before;
                 return Err(refusal);
             }
         }
@@ -883,13 +883,16 @@ mod tests {
         assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
     }
 
-    /// A list of fields with one refused leaves every setting as it was, those the layout does not show included.
+    /// A list of fields with one refused leaves every setting and the Preview check box as they were, the settings
+    /// the layout does not show included.
     #[test]
     fn refused_fields_leave_the_orders_of_the_other_layouts() {
         let mut app = app(3);
         open_from_menu(&mut app);
         let before = fields(&app);
-        let edits = [("layout", json!("column")), ("order", json!("bottomToTop")), ("spacing", json!("wide"))].map(|(k, v)| (k.to_string(), v));
+        assert_eq!(before["preview"], false);
+        let edits = [("preview", json!(true)), ("layout", json!("column")), ("order", json!("bottomToTop")), ("spacing", json!("wide"))]
+            .map(|(k, v)| (k.to_string(), v));
         let (ctx, id) = (app.ui_ctx.clone().unwrap(), open_id(&app));
         assert!(app.dialogs().unwrap().with(|host| host.set_json_fields(&ctx, id, &edits)).is_err());
         assert_eq!(fields(&app), before);

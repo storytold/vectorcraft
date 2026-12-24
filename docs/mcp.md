@@ -17111,10 +17111,13 @@ lay out every artboard at once.
 `artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
 top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
 artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
-from it. A locked artboard stays where it is and keeps its cell. A negative `spacing` is accepted: below minus an
-artboard's height, the step past that artboard reverses, so with `spacing: -200` and artboards 100 pt high,
-`topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. `at` is then still the top-left of the
-same cell (the first artboard's with `topToBottom`, the last one's with `bottomToTop`), and the other cells are above it.
+from it. A locked artboard stays where it is and keeps its cell. From one artboard to the next, `topToBottom` goes down by
+`spacing` plus the height of the artboard it leaves, and `bottomToTop` goes up by `spacing` plus the height of the next
+artboard. A negative `spacing` is accepted, and a step whose sum is below zero goes the other way. With `spacing: -200`
+and artboards 100 pt high, `topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. With
+`spacing: -200`, a first artboard 100 pt high and a second one 300 pt high, `topToBottom` and `bottomToTop` both put the
+second one 100 pt above the first. `at` is the top-left of the same cell at any `spacing` (the first artboard's with
+`topToBottom`, the last one's with `bottomToTop`), and with a reversed step other cells can be above it.
 Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to Top while
 Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or Right-to-Left choice.
 The vertical order is VectorCraft's own.
