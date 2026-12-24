@@ -1678,8 +1678,10 @@ display-sRGB input once on the next draw, which removes the key.
 When the opening color context changes, Artboard Options refreshes the background swatches. Reopen the dialog to
 edit Background Color or save the draft.
 Raster export options that offer an output color model use that model for the background swatch and its Color Picker.
-`ui.colorPanel` selects the panel mode. A rejected conversion leaves
-the previous mode selected, and
+`ui.colorPanel` selects the panel mode. The mode chooses the values the panel shows, converted through the document's
+color settings; the color, its swatch link and the undo history stay as they are until a value is edited. The picked
+mode shows this color, and what Invert and Complement make of it, until the selection changes. A color set another way
+shows in its own color model.
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
@@ -12268,20 +12270,20 @@ there does not recolor selected freeform points.
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
 The mode-row commands `colorPanel.grayscaleSlider`, `colorPanel.rgbSliders`, `colorPanel.hsbSliders`,
-`colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to convert
-the open popover's selected stop or point, including a mixed selection. `ui.colorPanel` does not accept
-`target`. For example, this request converts the selected stop or point to CMYK:
+`colorPanel.cmykSliders` and `colorPanel.webColorSliders` accept `{"target": "gradientStop"}` to show
+the open popover's selected stop or point in that mode. They edit nothing. `ui.colorPanel` does not accept
+`target`. For example, this request shows the selected stop or point as CMYK:
 
 ```json
 {"name":"run_command","arguments":{"command":"colorPanel.cmykSliders","params":{"target":"gradientStop"}}}
 ```
 
-If a targeted freeform gradient lacks the selected point,
-the command returns an error and leaves the gradients and panel mode unchanged.
+To convert the stops or points themselves, use the `colorMode` of `paint.editGradient`'s `stop` or of
+`paint.freeform.setPoint`.
 The popover closes and clears the selected stop if a Location edit moves stops to different indices or
 if the new index matches a stop in a ramp gradient that lacked the original stop. Pick a stop again to
 continue editing.
-The same commands without that parameter retain the Color panel's active-proxy behavior.
+The same commands without that parameter show the active proxy's color in the Color panel.
 
 Applying a gradient swatch (`paint.setFill {swatch}`) records it as the gradient's `swatch` (the Swatches panel
 highlights it; new stops drop the link). A gradient stop can link to a global or spot swatch like a solid colour:
