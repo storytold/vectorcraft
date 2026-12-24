@@ -212,7 +212,7 @@ fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
     // A halftone whose white stroke is separated.
     s.execute("shape.rectangle", &json!({"x": 1020, "y": 20, "width": 40, "height": 40})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    s.execute("paint.setStroke", &json!({"color": "#ffffff", "width": 4})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
     s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
     // A brush whose art has no halftone.
     s.execute("shape.rectangle", &json!({"x": 1100, "y": 100, "width": 40, "height": 40})).unwrap();
