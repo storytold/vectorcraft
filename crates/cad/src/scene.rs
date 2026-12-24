@@ -930,13 +930,33 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The layers among `nodes`, and their sublayers, as DXF layers without their art.
+    /// The layers among `nodes`, their sublayers and the layers in their groups, as DXF layers
+    /// without their art. As in [`Self::node`], a group that is hidden, left out or off the region
+    /// gives none.
     fn empty_layers(&mut self, nodes: &[std::sync::Arc<Node>]) {
-        for n in nodes.iter().filter(|n| n.is_layer() && !n.is_template()) {
-            let outer = self.open_layer(n);
-            self.empty_layers(n.children().map_or(&[][..], |c| &c[..]));
-            (self.layer, self.flags) = outer;
+        for n in nodes.iter().filter(|n| !n.is_template()) {
+            let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { continue };
+            let layer = n.is_layer();
+            if !layer && (!n.visible || self.left_out(n.opacity) || self.off_region(n)) {
+                continue;
+            }
+            let outer = layer.then(|| self.open_layer(n));
+            let opacity = self.opacity;
+            self.opacity *= n.opacity.clamp(0.0, 1.0);
+            // A layer that clips the others is no DXF layer.
+            self.empty_layers(children.get(usize::from(*clip)..).unwrap_or_default());
+            self.opacity = opacity;
+            if let Some(outer) = outer {
+                (self.layer, self.flags) = outer;
+            }
         }
+    }
+
+    /// Is everything `n` paints off the region that the drawing is cropped to?
+    fn off_region(&self, n: &Node) -> bool {
+        self.o.crop
+            && n.visual_bounds_with(&self.symbols)
+                .is_some_and(|b| !overlaps(b, self.o.region) && !self.type_reaches_region(n, b) && !self.brush_art_reaches_region(n))
     }
 
     /// Group `n` as a block of its children's entities and an INSERT that places it on the current

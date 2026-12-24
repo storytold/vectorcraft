@@ -2046,6 +2046,46 @@ fn crop_leaves_out_what_a_layer_clips_off_the_region() {
     }
 }
 
+/// A clipping layer holds groups with a layer in each: one that crosses the region, one that is
+/// hidden, one off the region, and a clip group that clips by a layer. The drawing has the same DXF
+/// layers, without that of the hidden group, of the group off the region or of the clipping path,
+/// whether the clipping layer's path is on the region or left of it, where no art is written.
+#[test]
+fn layers_in_groups_that_a_layer_clips_off_the_region_are_kept() {
+    for (left, on) in [(10.0, true), (-60.0, false)] {
+        let mut d = Document::new(200.0, 100.0);
+        let square = |d: &mut Document, x: f64| {
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            Arc::new(path(d, shapes::rectangle(Rect::new(x, 40.0, x + 100.0, 60.0)), red, Paint::None, 0.0))
+        };
+        let layer = |d: &mut Document, name: &str, x: f64| {
+            let mut n = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+            n.children_mut().unwrap().push(square(d, x));
+            Arc::new(n)
+        };
+        let clip = path(&mut d, shapes::rectangle(Rect::new(left, 40.0, left + 50.0, 60.0)), Paint::None, Paint::None, 0.0);
+        let cuts = layer(&mut d, "Cuts", -50.0);
+        let crossing = Node::group(d.alloc_id(), vec![cuts]);
+        let unseen = layer(&mut d, "Unseen", -50.0);
+        let mut hidden = Node::group(d.alloc_id(), vec![unseen]);
+        hidden.visible = false;
+        let far = layer(&mut d, "Far", 400.0);
+        let outside = Node::group(d.alloc_id(), vec![far]);
+        let (mask, inner) = (layer(&mut d, "Mask", -50.0), layer(&mut d, "Inner", -50.0));
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask, inner], clip: true });
+        let top = d.layers[0].id;
+        for n in [clip, crossing, hidden, outside, clipped] {
+            d.insert(Some(top), usize::MAX, n).unwrap();
+        }
+        clip_layer(&mut d, top);
+
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let names: Vec<String> = table(&out, "LAYER").iter().map(|o| get(o, 2).unwrap().to_string()).collect();
+        assert_eq!(names, ["0", "Layer 1", "Cuts", "Inner"], "clip from {left}");
+        assert_eq!(!entities(&out).is_empty(), on, "clip from {left}: {:?}", kinds(&out));
+    }
+}
+
 /// A clipping path with a 10 pt blue stroke clips a red rectangle that crosses the region, in a
 /// layer and in a group. When the path ends 3 pt left of the region, so that only its stroke reaches
 /// it, a cropped drawing holds the stroke, without the rectangle and the note about clipping masks.
