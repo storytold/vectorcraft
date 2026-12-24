@@ -13,6 +13,7 @@
 //!   per-format options (`file.formatOptions`); [`save_with`] is the one save path of every frontend.
 //! - `pdf`: PDF settings and presets for every PDF export, `document.exportPdf`.
 //! - `pdfimport`: the PDF pages, box and password `document.open` and Place read, `document.pdfInfo`.
+//! - `outlines`: type as outlines in all the art of a document read from an editor's own copy.
 //! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
@@ -63,6 +64,7 @@ mod jp2read;
 mod metafile;
 mod naming;
 mod native;
+mod outlines;
 mod pcraftread;
 pub(crate) use pcraftread::is_pcraft;
 mod pcxread;
@@ -341,6 +343,9 @@ mod tests_epsimport;
 
 #[cfg(test)]
 mod tests_aiimport;
+
+#[cfg(test)]
+mod tests_outlines;
 
 #[cfg(test)]
 mod tests_pdflayers;

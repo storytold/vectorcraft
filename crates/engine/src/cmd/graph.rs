@@ -34,6 +34,7 @@ mod series;
 
 #[cfg(test)]
 use axis::{nice_axis, tick_values};
+pub(crate) use columns::holds_total;
 #[cfg(test)]
 use columns::{fill_totals, total_text};
 pub use commands::specs;
