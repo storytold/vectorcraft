@@ -2624,7 +2624,8 @@ with a warning. Type drawn in a font only the document carries (kept from an ope
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding, the
 type uses color glyphs, or ligatures or combined characters of a font embedded as a subset, or `profile` is
-`tiny12`; the warning then names the reason. Type that is written as outlines anyway (vertical type, small caps,
+`tiny12`; the warning then names the reason. Some right-to-left and mixed-direction type is written as outlines with
+`embedFonts: true` only (Character Direction, below, lists it). Type that is written as outlines anyway (vertical type, small caps,
 `outlineText`) gives no warning about the font. Type names its faces by numeric `font-weight` (600 for Semibold and for a Japanese face's W6, 300 for
 Light, `bold` for 700), embedded or not. When another face of the family fits the weight, slant and width as well or
 better (Skinny beside Bulky), `font-family` lists the face's legacy family name and its PostScript name before the
@@ -21899,9 +21900,13 @@ direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `u
 direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
 with a warning, when it is on a path, justified, holds a tab or an inline graphic, has letter spacing or manual kerning on
 right-to-left characters, is kerned optically, advances by whole points (Fractional Widths off, System Layout), uses a
-Standard composer, or has lines that no single base direction puts in order. With `embedFonts`, type whose
-right-to-left characters are drawn joined, combined, mirrored or kerned is outlined too. Character Direction is Default
-until set and is saved only when set, and character styles captured from type carry it. Each command is one undo step.
+Standard composer, or has lines that no single base direction puts in order. With `embedFonts`, this type is outlined too
+when one of its lines with right-to-left characters or several style runs has characters that the font draws joined,
+combined, mirrored, as ligatures, with its own kerning or as marks placed on their letters, or has no glyph for, and the
+font is embedded without its layout features (a subset, or an instance of a variable font). A static font embedded whole
+keeps the type live, and so does `tiny12`, which embeds no fonts. Area type opens again from the SVG as point type, a line
+for each of its lines. Character Direction is Default until set and is saved only when set, and
+character styles captured from type carry it. Each command is one undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":12,"start":9,"end":19,"charDirection":"leftToRight"}}}

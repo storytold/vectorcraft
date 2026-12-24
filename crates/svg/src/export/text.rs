@@ -361,7 +361,7 @@ impl Writer<'_> {
         let rtl_runs = t.runs.iter().any(|r| r.style.char_direction == Some(vectorcraft_doc::ParaDirection::RightToLeft));
         if lay.glyphs.iter().any(|g| g.rtl) || lay.lines.iter().any(|l| l.rtl) || rtl_runs {
             let embedded = self.opts.embed_fonts && !self.tiny();
-            let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| !embedded || embedded_fonts_draw_rtl(t, lay)) else {
+            let Some((rtl, lines)) = bidi_lines(t, lay).filter(|_| !embedded || embedded_fonts_draw_bidi(t, lay)) else {
                 self.warn("bidirectional text is outlined to preserve shaping and visual order");
                 return self.text_outlines(n, t, lay);
             };
@@ -1449,11 +1449,7 @@ fn bidi_source(
     starts: &[usize],
     line: &vectorcraft_text::LineInfo,
 ) -> Option<BidiSource> {
-    let mut text = plain.get(line.start..line.end)?;
-    // Spaces where the line wrapped (it doesn't end its paragraph) don't belong to the line.
-    if plain.get(line.end..).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('\n')) {
-        text = text.trim_end();
-    }
+    let text = written_text(plain, line)?;
     let end = line.start + text.len();
     let mut chars: Vec<(usize, usize, String)> = Vec::with_capacity(text.len());
     for (i, c) in text.char_indices() {
@@ -1578,17 +1574,25 @@ fn bidi_line(t: &TextObject, line: BidiSource, rtl: bool) -> BidiLine {
     BidiLine { segs, at: (x, line.y), anchor }
 }
 
-/// Whether the fonts embedded for type `t`, laid out as `lay`, draw its right-to-left characters as
+/// Whether the fonts embedded for bidirectional type `t`, laid out as `lay`, draw its characters as
 /// the layout does. A subset holds each character's own glyph and none of the font's layout features
-/// ([`FontFace::embed`]), so it has no joined, mirrored or combined forms and no kerning.
-fn embedded_fonts_draw_rtl(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
+/// ([`FontFace::embed`]), so it has no joined, mirrored or combined forms, no ligatures or kerning
+/// and no marks placed on their letters. A line is one text chunk: a left-to-right word drawn wider
+/// or narrower would move the right-to-left characters beside it too, and the runs after its own. A
+/// left-to-right line of one run has neither: it is drawn as in left-to-right type, which is live with
+/// a subset whether the font kerns it or not.
+fn embedded_fonts_draw_bidi(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
     use vectorcraft_text::embed::Embedding;
     let db = FontDb::global();
     let plain = t.plain_text();
     // The face of the glyph before, and whether it is embedded without its layout features.
     let mut last: Option<(Arc<FontFace>, bool)> = None;
-    // Color glyphs are not embedded.
-    lay.glyphs.iter().filter(|g| g.rtl && g.image.is_none() && g.colour.is_none()).all(|g| {
+    let mut draws = |line: &[&vectorcraft_text::PositionedGlyph], i: usize, g: &vectorcraft_text::PositionedGlyph| {
+        // Color glyphs are not embedded, and a character without ink or room (a direction mark, a
+        // soft return, a soft hyphen) looks the same in any font.
+        if g.image.is_some() || g.colour.is_some() || (g.outline.elements().is_empty() && g.advance.abs() <= PLACE_TOLERANCE) {
+            return true;
+        }
         if last.as_ref().is_none_or(|(face, _)| face.id() != g.font_id) {
             last = db.face_by_id(g.font_id).map(|face| {
                 let bare = match face.embedding() {
@@ -1600,12 +1604,41 @@ fn embedded_fonts_draw_rtl(t: &TextObject, lay: &vectorcraft_text::TextLayout) -
             });
         }
         let Some((face, _)) = last.as_ref().filter(|(_, bare)| *bare) else { return true };
-        let digits = t.runs.get(g.run).map(|r| r.style.digits).unwrap_or_default();
-        let mut chars = plain.get(g.byte..g.byte + g.len).unwrap_or("").chars();
-        // Kerning is in the advance after the glyph's own width, or moves the glyph along it.
-        let unkerned = (g.advance - g.width).abs() <= PLACE_TOLERANCE && g.width_start.abs() <= PLACE_TOLERANCE;
-        unkerned && chars.next().is_some_and(|c| chars.next().is_none() && face.glyph_for(digits.map(c)) == g.gid)
+        let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { return false };
+        let shown = shown_text(plain.get(g.byte..g.byte + g.len).unwrap_or(""), st);
+        // A character shown as several (`ß` in All Caps) has a glyph for each of them, in order.
+        let before = line.iter().take(i).rev().take_while(|o| o.byte == g.byte).count();
+        let after = line.iter().skip(i + 1).take_while(|o| o.byte == g.byte).count();
+        let count = shown.chars().count();
+        let Some(c) = shown.chars().nth(before).filter(|_| before + 1 + after == count) else { return false };
+        // The tracking and manual kerning written as `letter-spacing`, which a reader adds after
+        // each character, and the layout once after all that one character is shown as.
+        let spacing = (st.tracking + st.kerning.unwrap_or(0.0)) / 1000.0 * st.size * lay.fit_scale * vectorcraft_text::spacing_scale(st, false);
+        if count > 1 && (g.rtl || spacing != 0.0) {
+            return false;
+        }
+        // The font's kerning is in the advance after the glyph's own width, or moves the glyph along
+        // it. A mark moved up or down alone is drawn off its pen position ([`PositionedGlyph::pivot`]).
+        let unkerned = (g.advance - g.width - spacing).abs() <= PLACE_TOLERANCE && g.width_start.abs() <= PLACE_TOLERANCE;
+        let at_pen = (g.xf * g.pivot - g.xf.translation().to_point()).hypot() <= PLACE_TOLERANCE;
+        // A subset leaves out a character the font has no glyph for, and a viewer draws it in another font.
+        unkerned && at_pen && g.gid != 0 && face.glyph_for(c) == g.gid
+    };
+    lay.lines.iter().all(|line| {
+        let end = line.start + written_text(&plain, line).unwrap_or("").len();
+        let glyphs = lay.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
+        let written: Vec<_> = glyphs.iter().filter(|g| g.byte < end).collect();
+        let alone = written.iter().all(|g| !g.rtl) && written.windows(2).all(|w| matches!(w, [a, b] if a.run == b.run));
+        alone || written.iter().enumerate().all(|(i, g)| draws(&written, i, g))
     })
+}
+
+/// The text of line `line` of a layout of `plain` that is written: without the spaces where the
+/// line wrapped (it doesn't end its paragraph), which don't belong to it.
+fn written_text<'a>(plain: &'a str, line: &vectorcraft_text::LineInfo) -> Option<&'a str> {
+    let text = plain.get(line.start..line.end)?;
+    let wrapped = plain.get(line.end..).is_some_and(|rest| !rest.is_empty() && !rest.starts_with('\n'));
+    Some(if wrapped { text.trim_end() } else { text })
 }
 
 /// Where a line of segments starts: where its first segment starts or, `anchor`ed (0.5: center, 1:

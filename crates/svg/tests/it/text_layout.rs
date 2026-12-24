@@ -799,13 +799,22 @@ fn bidirectional_type_readers_draw_differently_is_outlined() {
     outlined("composer", bidi_doc(hebrew, |t| t.para.composer = vectorcraft_doc::Composer::StandardEveryLine));
 }
 
-/// An embedded subset holds no mirrored forms: a bracket drawn right to left keeps its look as
-/// outlines when fonts are embedded, and is live text when they are not. A full stop is its own
-/// mirror image and stays live.
+/// An embedded subset holds no mirrored forms and no kerning: a bracket drawn right to left, and a
+/// left-to-right pair the font kerns (A followed by V), keep their look as outlines when fonts are
+/// embedded, and are live text when they are not. A full stop is its own mirror image and stays live.
 #[test]
-fn embedded_fonts_keep_the_mirrored_forms_of_right_to_left_type() {
-    let rtl = |text: &str| bidi_doc(text, |t| t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft));
-    for (text, embed_fonts, live) in [("(abc", false, true), ("(abc", true, false), ("abc.", true, true)] {
+fn embedded_fonts_keep_the_mirrored_forms_and_kerning_of_bidirectional_type() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    vectorcraft_text::FontDb::global().add_font(pair_kerning_font().unwrap());
+    let rtl = |text: &str| {
+        bidi_doc(text, |t| {
+            t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+            t.runs[0].style.font_family = PAIR_KERNING_FAMILY.into();
+        })
+    };
+    for (text, embed_fonts, live) in
+        [("(abc", false, true), ("(abc", true, false), ("abc.", true, true), ("AV.", false, true), ("AV.", true, false), ("VA.", true, true)]
+    {
         let d = rtl(text);
         let svg = export(&d, &ExportOptions { embed_fonts, ..Default::default() });
         assert_eq!(svg.contains("<text"), live, "{text} {embed_fonts}: {svg}");

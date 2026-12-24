@@ -508,7 +508,7 @@ fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
 }
 
 /// An embedded subset draws right-to-left characters that are set as their own glyphs at their own
-/// widths, and not kerned or replaced ones.
+/// widths, and not kerned, moved or replaced ones.
 #[test]
 fn embedded_fonts_draw_only_plain_right_to_left_glyphs() {
     use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, right_to_left_optical_font};
@@ -518,14 +518,82 @@ fn embedded_fonts_draw_only_plain_right_to_left_glyphs() {
     let t = TextObject::point(Point::new(20.0, 20.0), "\u{5D0}\u{5D1}", style);
     let lay = vectorcraft_text::layout(db, &t);
     assert!(lay.glyphs.len() == 2 && lay.glyphs.iter().all(|g| g.rtl));
-    assert!(embedded_fonts_draw_rtl(&t, &lay));
+    assert!(embedded_fonts_draw_bidi(&t, &lay));
     for (name, advance, placement, gid) in [("kerned", -0.5, 0.0, 0), ("placed", 0.0, 0.5, 0), ("replaced", 0.0, 0.0, 1)] {
         let mut lay = lay.clone();
         let g = &mut lay.glyphs[0];
         g.advance += advance;
         g.width_start += placement;
         g.gid += gid;
-        assert!(!embedded_fonts_draw_rtl(&t, &lay), "{name}");
+        assert!(!embedded_fonts_draw_bidi(&t, &lay), "{name}");
+    }
+    // A mark that the font moves up or down alone: its advance and its place along the line stay.
+    let mut raised = lay.clone();
+    raised.glyphs[0].pivot.y += 100.0;
+    assert!(!embedded_fonts_draw_bidi(&t, &raised), "raised");
+    // A character the font has no glyph for (gimel), drawn as the font's glyph 0.
+    let mut other = t.clone();
+    other.runs[0].text = "\u{5D0}\u{5D2}".into();
+    let mut missing = lay.clone();
+    missing.glyphs.iter_mut().find(|g| g.byte == 2).unwrap().gid = 0;
+    assert!(!embedded_fonts_draw_bidi(&other, &missing), "missing");
+}
+
+/// An embedded subset doesn't draw left-to-right characters the font kerns, whose other width would
+/// move the right-to-left characters and the other runs of their line. Tracking and manual kerning are
+/// written as `letter-spacing`, and All Caps as capitals, so a subset draws them. Characters without ink
+/// or room and left-to-right lines of one run are not checked.
+#[test]
+fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, RIGHT_TO_LEFT_OPTICAL_FAMILY, pair_kerning_font, right_to_left_optical_font};
+    let db = FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    db.add_font(right_to_left_optical_font().unwrap());
+    // `text` in a right-to-left paragraph, before a full stop, which is drawn right to left.
+    let drawn = |text: &str, edit: fn(&mut CharStyle)| {
+        let plain = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 20.0), text, plain.clone());
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        edit(&mut t.runs[0].style);
+        t.runs.push(TextRun::new(".", plain));
+        let lay = vectorcraft_text::layout(db, &t);
+        assert!(lay.glyphs.iter().any(|g| g.rtl), "{text}");
+        embedded_fonts_draw_bidi(&t, &lay)
+    };
+    // The font kerns A followed by V and no other of these pairs.
+    assert!(!drawn("AV", |_| {}));
+    assert!(drawn("VA", |_| {}));
+    assert!(drawn("va", |st| st.all_caps = true));
+    assert!(drawn("VA", |st| st.tracking = 100.0));
+    // Manual kerning takes the place of the font's.
+    assert!(drawn("AV", |st| st.kerning = Some(50.0)));
+    // One character that All Caps shows as two, F and I.
+    assert!(drawn("\u{FB01}", |st| st.all_caps = true));
+    // A direction mark and a soft return.
+    assert!(drawn("VA\u{200E}", |_| {}));
+    assert!(drawn("\u{2028}VA", |_| {}));
+    // The kerned pair is on a line of its own.
+    assert!(drawn("AV\nVA", |_| {}));
+    // Also where that line wraps at a space drawn right to left, which isn't written.
+    let style = CharStyle { font_family: PAIR_KERNING_FAMILY.into(), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "AV ", style.clone());
+    let hebrew = CharStyle { font_family: RIGHT_TO_LEFT_OPTICAL_FAMILY.into(), ..CharStyle::default() };
+    t.runs.push(TextRun::new("\u{5D0}\u{5D1}", hebrew));
+    t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let advance: f64 = vectorcraft_text::layout(db, &t).glyphs.iter().map(|g| g.advance).sum();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, advance * 0.75, 100.0)) };
+    let lay = vectorcraft_text::layout(db, &t);
+    assert!(lay.lines.len() == 2 && lay.glyphs.iter().any(|g| g.line == 0 && g.rtl), "{:?}", lay.lines);
+    assert!(embedded_fonts_draw_bidi(&t, &lay));
+    // A run after the kerned pair on its line has no position of its own: the pair moves it.
+    for (pair, live) in [("AV", false), ("VA", true)] {
+        let mut t = TextObject::point(Point::new(20.0, 20.0), pair, style.clone());
+        t.runs.push(TextRun::new("i\nVA.", CharStyle { size: style.size * 2.0, ..style.clone() }));
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        let lay = vectorcraft_text::layout(db, &t);
+        // Only the full stop on the second line is drawn right to left.
+        assert!(lay.glyphs.iter().any(|g| g.rtl) && lay.glyphs.iter().filter(|g| g.byte < 3).all(|g| !g.rtl), "{pair}");
+        assert_eq!(embedded_fonts_draw_bidi(&t, &lay), live, "{pair}");
     }
 }
 
