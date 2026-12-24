@@ -3520,13 +3520,10 @@ fn low_res_proxy_eps_preference_does_not_swap_full_resolution_pixels() {
 /// and bumps open documents so type reflows. Parsing of the list is covered in `vectorcraft-text`.
 #[test]
 fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The exceptions are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::hyphenation_exceptions_preference_reaches_the_hyphenator") {
+        return;
     }
-    let _clear = Clear;
     let mut s = Session::new();
     set_pref(&mut s, "hyphenationExceptions", json!(""));
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
@@ -3790,6 +3787,19 @@ fn the_embedded_fonts_preference_reaches_the_import_options() {
     let own = s.prefs.with_pdf_font_choice(&json!({"embeddedFonts": true}));
     assert!(LoadOptions::from_params("x", &own).unwrap().embedded_fonts);
     assert!(LoadOptions::from_params("x", &json!({"embeddedFonts": "yes"})).is_err());
+}
+
+/// Type › Load fonts from the document's Fonts folder (`loadDocumentFonts`, off by default) reaches
+/// Open as the `loadDocumentFonts` choice, unless a call gives its own.
+#[test]
+fn the_document_fonts_preference_reaches_the_open_options() {
+    use crate::cmd::fileio::LoadOptions;
+    let mut s = Session::new();
+    let loads = |s: &Session, p: &Value| LoadOptions::from_params("x", &s.prefs.with_open_import_choices(p)).unwrap().load_document_fonts;
+    assert!(!loads(&s, &json!({})), "off by default");
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    assert!(loads(&s, &json!({"page": 2})) && loads(&s, &Value::Null));
+    assert!(!loads(&s, &json!({"loadDocumentFonts": false})), "the call's own choice wins");
 }
 
 /// Pixel Snapping Options: `view.snapToPixel.options` reads and sets While Drawing, While Moving
