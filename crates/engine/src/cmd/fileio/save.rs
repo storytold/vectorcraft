@@ -1322,20 +1322,18 @@ impl SaveJob {
         }
         // A generated image is named after its bytes: a file by its name that holds them already is
         // left as it is.
-        let writes: Vec<_> = files
-            .iter()
-            .enumerate()
-            .filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes)))
-            .map(|(_, f)| f)
-            .collect();
+        let writes: Vec<_> =
+            files.iter().enumerate().filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes))).collect();
         // Every path is checked against the file access in force, and as a write target, before
         // the first file is written. A refused file, or a folder at a file's path, is not handed to
         // `write`, so a writer that does not check the file access writes none of the files; the
         // error is the file access's own refusal, as the writers that check it give.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            if let Some(refused) = writes.iter().find_map(|(p, _)| {
-                super::access::may_write_file(p).err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
+            if let Some(refused) = writes.iter().find_map(|(i, (p, bytes))| {
+                let check = || super::access::may_write_file(p);
+                let result = if content_named.contains(i) { super::export_names::write_image_again(p, bytes, check) } else { check() };
+                result.err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
             }) {
                 return Err(refused);
             }
@@ -1346,19 +1344,27 @@ impl SaveJob {
         // An existing destination that is a read-only file is refused before any file is written too.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for (p, _) in &writes {
+            for (_, (p, _)) in &writes {
                 if std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
                     let refused = super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                     return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
                 }
             }
         }
-        for (i, (p, bytes)) in writes.into_iter().enumerate() {
-            if i == 0 {
-                write(p, bytes)?;
+        for (n, (i, (p, bytes))) in writes.into_iter().enumerate() {
+            let mut write_one = || {
+                if n == 0 {
+                    write(p, bytes)
+                } else {
+                    // Once a file is in place, a Cancel no longer stops the save: the set is written whole.
+                    crate::cancel::scope(&crate::cancel::CancelToken::new(), None, || write(p, bytes))
+                }
+            };
+            if content_named.contains(&i) {
+                super::export_names::write_image_again(p, bytes, write_one)?;
+                super::export_names::note_image(p, bytes);
             } else {
-                // Once a file is in place, a Cancel no longer stops the save: the set is written whole.
-                crate::cancel::scope(&crate::cancel::CancelToken::new(), None, || write(p, bytes))?;
+                write_one()?;
             }
         }
         let bytes = files.first().map_or(0, |f| f.1.len());

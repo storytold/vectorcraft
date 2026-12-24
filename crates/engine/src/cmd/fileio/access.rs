@@ -611,11 +611,15 @@ fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
 /// Gives `path`, where a write put its file (the path its last check was given, when writes are
 /// checked), to the thread's write record ([`crate::file_access::with_write_record`]) when the write
 /// that ended with `written` put the file in place, also when only flushing its folder failed
-/// afterwards ([`vectorcraft_format::put_in_place`]).
+/// afterwards ([`vectorcraft_format::put_in_place`]). A write that failed while it overwrote the file
+/// ([`vectorcraft_format::overwrite_cut_short`]) is not given to the record, but the contents noted
+/// for the file are forgotten.
 #[cfg(not(target_arch = "wasm32"))]
 fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
         crate::file_access::note_written(path);
+    } else if written.as_ref().is_err_and(vectorcraft_format::overwrite_cut_short) {
+        crate::file_access::forget_overwritten(path);
     }
 }
 
@@ -1122,6 +1126,39 @@ mod tests {
         write_file(checked.to_str().unwrap(), b"after").unwrap();
         assert_eq!(*seen.borrow(), [same, new]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A write that fails while it overwrites the file makes a batch forget the contents noted for the
+    /// file, with and without a checked write. A write that fails before that, and a new-file write
+    /// where a file is there, leave the file and its note as they were.
+    #[test]
+    fn a_write_cut_short_forgets_the_noted_contents() {
+        use crate::file_access::{note_contents, with_written_contents, wrote_contents};
+
+        let dir = vectorcraft_testkit::TempDir::new("access-failed-write");
+        let file = dir.join("image.png");
+        let path = file.to_str().unwrap();
+        let roots = AutomationRoots::new(&[], &[dir.as_path()]).unwrap();
+        // The writer's own error for a copy into the file that failed, given here by `fill`.
+        let cut_short = || std::io::Error::other(vectorcraft_format::OverwriteError("the disk went away".into()));
+        let fails = |error: std::io::Error| {
+            let mut error = Some(error);
+            let failed = write_file_with(path, &mut |_| Err(error.take().unwrap())).unwrap_err().to_string();
+            assert!(failed.contains("the disk went away"), "{failed}");
+        };
+        let check = |checked: bool| {
+            write_file(path, b"one").unwrap();
+            note_contents(path, b"one");
+            assert!(write_new_file(path, b"two").is_err(), "checked: {checked}");
+            fails(std::io::Error::other("the disk went away"));
+            assert!(wrote_contents(path, b"one"), "the file is as it was, checked: {checked}");
+            fails(cut_short());
+            assert!(!wrote_contents(path, b"one"), "the file was being overwritten, checked: {checked}");
+        };
+        with_written_contents(|| {
+            check(false);
+            confine(roots.as_ref(), || check(true));
+        });
     }
 
     /// An error about a path the client did not give, under roots that don't let it be read: the

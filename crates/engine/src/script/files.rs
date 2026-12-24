@@ -497,7 +497,26 @@ impl Disk {
         std::mem::take(&mut self.wrote)
     }
 
+    /// Records that the run changed the file at `real`: the report names it, and what a batch noted of
+    /// its contents no longer holds ([`crate::file_access::forget_contents`]).
     fn wrote(&mut self, real: &Path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::file_access::forget_contents(real);
+        self.report(real);
+    }
+
+    /// Records that the run renamed or removed the file or folder at `real`, the name the file system
+    /// keeps or kept: what a batch noted at that path, or in the folder there, no longer holds
+    /// ([`crate::file_access::forget_name`]).
+    fn forget_name(real: &Path) {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::file_access::forget_name(real);
+        #[cfg(target_arch = "wasm32")]
+        let _ = real;
+    }
+
+    /// Names the file or folder at `real` in the report.
+    fn report(&mut self, real: &Path) {
         let shown = crate::cmd::findfiles::plain(real.to_path_buf()).to_string_lossy().into_owned();
         if !self.wrote.contains(&shown) {
             self.wrote.push(shown);
@@ -2180,6 +2199,10 @@ fn remove(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         Ok(t) => t,
         Err(m) => return Ok(error(m)),
     };
+    // `target` keeps the last name as given, which where case does not matter can differ in case
+    // from the file's own, and that name cannot be looked up once the file is gone.
+    let link = std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink());
+    let kept = std::fs::canonicalize(&target).ok().filter(|_| !link);
     let r = match std::fs::symlink_metadata(&target) {
         Err(_) => Err(NOT_FOUND),
         Ok(m) if m.is_dir() => std::fs::remove_dir(&target)
@@ -2206,7 +2229,8 @@ fn remove(host: &Host, a: &[Data]) -> Result<Data, HostError> {
             file.target = None;
             file.removed = true;
         }
-        disk.wrote(&target);
+        Disk::forget_name(kept.as_deref().unwrap_or(&target));
+        disk.report(&target);
     }
     Ok(done(r))
 }
@@ -2260,9 +2284,11 @@ fn rename_in(disk: &mut Disk, path: &str, name: &str) -> Result<String, &'static
         moved(&mut file.target);
         moved(&mut file.read_from);
     }
+    Disk::forget_name(&kept);
+    Disk::forget_name(&to);
     // The old path no longer holds the file, so the report names it as well as the new one.
-    disk.wrote(&from);
-    disk.wrote(&to);
+    disk.report(&from);
+    disk.report(&to);
     Ok(new)
 }
 
@@ -2470,7 +2496,7 @@ fn set_readonly(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         Ok(())
     });
     if r.is_ok() {
-        disk.wrote(&target);
+        disk.report(&target);
     }
     Ok(done(r))
 }

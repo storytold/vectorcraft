@@ -288,10 +288,10 @@ fn a_drawing_export_writes_opens_again() {
 
 /// A folder of a drawing linking `img\photo.png`, a 30 × 20 pixel PNG beside it, and `gone.png`,
 /// which isn't there (removed when dropped).
-struct Linked(std::path::PathBuf);
+pub(super) struct Linked(std::path::PathBuf);
 
 impl Linked {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("vectorcraft-dxfimage-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("img")).unwrap();
@@ -321,7 +321,7 @@ impl Linked {
         Self(dir)
     }
 
-    fn drawing(&self) -> String {
+    pub(super) fn drawing(&self) -> String {
         self.0.join("plan.dxf").to_string_lossy().into_owned()
     }
 }
