@@ -211,7 +211,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Whether an update may install and close the app: no document holds unsaved work, no save,
-/// export, file opening, plug-in filter or Image Trace is running, no action is playing, no
+/// export, file opening, plug-in filter or Image Trace is running, no close waits, no action is playing, no
 /// dialog (the update's own aside) or file dialog is open, and no tool is in the middle of a drag
 /// or an edit it computes on another thread.
 #[cfg(not(target_arch = "wasm32"))]
@@ -222,7 +222,8 @@ fn safe_to_close(app: &VectorcraftApp) -> bool {
         d.with(|h| h.open_dialogs().len() > usize::from(h.is_open::<UpdatePromptDialog>()) + usize::from(h.is_open::<UpdateCheckDialog>()))
     });
     !crate::unsaved::any_dirty(app)
-        && app.background.jobs.is_empty()
+        && app.background.idle()
+        && !app.close_waits.any()
         && !crate::opening::long_operation_busy(app)
         && app.ui.action_playing.is_none()
         && !others_open
@@ -775,6 +776,6 @@ mod tests {
         app.session.pointer(&PointerEvent::new(PointerKind::Up, 15.0, 110.0), view).unwrap();
         assert!(app.session.tool_editing() && !crate::unsaved::any_dirty(&app), "the click starts a merge on another thread");
         assert!(!safe_to_close(&app), "a tool's edit");
-        crate::unsaved::finish_pending(&mut app);
+        crate::unsaved::finish_tool_edit(&mut app);
     }
 }

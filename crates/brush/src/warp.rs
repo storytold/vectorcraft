@@ -567,7 +567,7 @@ impl AlongMap {
         (0..3).find_map(|i| {
             let ((x0, x1), (s0, s1)) = ((self.xs[i], self.xs[i + 1]), (self.ss[i], self.ss[i + 1]));
             let spans = x1 - x0 > 1e-12 && (s1 - s0).abs() > 1e-12 && s0.min(s1) <= s && s <= s0.max(s1);
-            spans.then(|| x0 + (s - s0) / (s1 - s0) * (x1 - x0))
+            spans.then_some(x0 + (s - s0) / (s1 - s0) * (x1 - x0))
         })
     }
 }
@@ -1096,6 +1096,7 @@ fn outline_profile_art(
                 visible: st.visible,
                 effects: vec![],
                 overprint: st.overprint,
+                open: Default::default(),
             };
             Node::path(NodeId(0), region, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() })
         } else {
