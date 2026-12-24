@@ -214,17 +214,21 @@ fn make_gradient_from_selected_swatches_and_color_group() {
     // A color group with 2+ solid swatches offers Make Gradient and uses its swatches in order.
     let group_key = SwatchKey::Group("Brights".into());
     assert!(has_make_gradient(&app, &group_key));
-    let expected_count = doc(&app).swatch_groups.iter().find(|g| g.name == "Brights").unwrap().swatches.len();
-    assert!(expected_count >= 2);
+    let group_names: Vec<String> =
+        doc(&app).swatch_groups.iter().find(|g| g.name == "Brights").unwrap().swatches.iter().map(|w| w.name.clone()).collect();
+    assert!(group_names.len() >= 2);
     menu_command(&mut app, &group_key, "makeGradient");
     let d2 = doc(&app);
     let sw2 = d2.swatch("New Gradient Swatch 2").expect("group gradient swatch created");
     let Paint::Gradient(gp2) = &sw2.paint else { panic!("expected gradient paint, got {:?}", sw2.paint) };
-    assert_eq!(gp2.gradient.stops.len(), expected_count);
+    assert_eq!(gp2.gradient.stops.len(), group_names.len());
+    for (stop, name) in gp2.gradient.stops.iter().zip(&group_names) {
+        assert_eq!(stop.color, d2.swatch(name).unwrap().paint.color().unwrap(), "stop order mismatch for {name}");
+    }
     drop(d2);
 
     // Selecting a color group alongside a swatch expands the group (deduped) in both menus.
-    let bright_first = doc(&app).swatch_groups.iter().find(|g| g.name == "Brights").unwrap().swatches[0].name.clone();
+    let bright_first = group_names[0].clone();
     select_rows(&mut app, &["Brights", "Black", &bright_first]);
     assert!(has_make_gradient(&app, &key_of(&app, "Black")));
     let mut states = craft::ui::runtime::commands::CommandStates::new();
@@ -240,7 +244,12 @@ fn make_gradient_from_selected_swatches_and_color_group() {
     let d3 = doc(&app);
     let sw3 = d3.swatch("New Gradient Swatch 3").expect("panel menu gradient swatch created");
     let Paint::Gradient(gp3) = &sw3.paint else { panic!("expected gradient paint, got {:?}", sw3.paint) };
-    assert_eq!(gp3.gradient.stops.len(), expected_count + 1);
+    let mut expected_mixed = group_names.clone();
+    expected_mixed.push("Black".into());
+    assert_eq!(gp3.gradient.stops.len(), expected_mixed.len());
+    for (stop, name) in gp3.gradient.stops.iter().zip(&expected_mixed) {
+        assert_eq!(stop.color, d3.swatch(name).unwrap().paint.color().unwrap(), "mixed stop order mismatch for {name}");
+    }
     drop(d3);
 
     // A single selected swatch disables the panel menu's Make Gradient row.
