@@ -245,6 +245,15 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
+    /// its paths with the group's opacity and blend mode, as they do an instance's. Expand Envelope
+    /// keeps such groups in the document, so files save it.
+    pub instance_art: bool,
+    /// As a placed document in the art that another one shows, what the Transform effects around it
+    /// and its own do to its art: the linear part of their map in the other document's file and of
+    /// their map where that file is placed, both in this object's own coordinates. Live evaluation
+    /// sets it ([`crate::placed_document::FileArt::around`]); documents do not save it.
+    pub placed_around: Option<Box<[Affine; 2]>>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -311,6 +320,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    instance_art: false,
+    placed_around: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

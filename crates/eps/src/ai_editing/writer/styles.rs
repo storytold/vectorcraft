@@ -963,9 +963,7 @@ impl Writer<'_> {
         }
         match &look.kind {
             NodeKind::Group { children, clip: false } => {
-                for c in children.clone() {
-                    self.node(&c);
-                }
+                self.members(n, children, None);
             }
             _ => self.node(&look),
         }

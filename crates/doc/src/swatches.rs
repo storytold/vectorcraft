@@ -462,7 +462,7 @@ pub fn graph_paints(n: &Node) -> impl Iterator<Item = &Paint> {
 }
 
 /// Mutable [`graph_paints`] of graph `g`, in the same order.
-fn graph_paints_mut(g: &mut crate::graph::GraphSpec) -> impl Iterator<Item = &mut Paint> {
+pub fn graph_paints_mut(g: &mut crate::graph::GraphSpec) -> impl Iterator<Item = &mut Paint> {
     let series = g.series_paints.iter_mut().flat_map(|s| [s.fill.as_mut(), s.stroke.as_mut()]).flatten();
     let l = &mut g.label_styles;
     let labels = [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten();
@@ -617,11 +617,6 @@ pub fn map_node_solid_paints(n: &mut Node, f: &mut LinkFn) -> usize {
     map_node_paints(n, &mut relink(f))
 }
 
-/// [`map_node_solid_paints`] for a shared node, which stays shared when no paint changes.
-pub fn map_shared_solid_paints(n: &mut Arc<Node>, f: &mut LinkFn) -> usize {
-    map_tree(n, &mut relink(f))
-}
-
 /// [`Document::map_paints`] for art a document keeps outside its trees, such as the art of a brush:
 /// `f` applied to every paint of `n` and its subtree (opacity masks included). Only the nodes
 /// holding a changed paint are copied. Returns the number of changed paints.
@@ -635,7 +630,8 @@ pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
     }
 }
 
-fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
+/// [`map_node_paints`] for a shared node, which stays shared when no paint changes.
+pub(crate) fn map_tree(n: &mut Arc<Node>, f: &mut PaintFn) -> usize {
     match map_node(n, f) {
         Some((new, count)) => {
             *n = Arc::new(new);

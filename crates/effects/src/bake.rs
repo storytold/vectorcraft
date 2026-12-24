@@ -398,7 +398,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             }
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
-                    let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer));
+                    let p = within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer, self.doc));
                     p.art_read(Some(self.doc)).0.is_some_and(|read| {
                         let bent = p.art_xf(read.frame).map_or(bent, |xf| self.placed(bent, xf));
                         self.files.insert((p.key.clone(), bent)) && self.holds(&read.art, false, bent, Some((&p, &read.doc)))

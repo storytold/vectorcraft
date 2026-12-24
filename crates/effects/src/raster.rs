@@ -709,7 +709,7 @@ pub(crate) fn holds_back(e: &Effect) -> bool {
 /// when it is a visible Transform effect that moves the art once, the identity when it is no
 /// Transform effect, is hidden or has Transform Objects off (the art stays where it is), and `None`
 /// when it makes copies or moves at random.
-fn transform_step(e: &Effect) -> Option<Affine> {
+pub(crate) fn transform_step(e: &Effect) -> Option<Affine> {
     if e.id != "distort.transform" || !e.visible {
         return Some(Affine::IDENTITY);
     }
@@ -785,7 +785,8 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
     let mut maps = vec![Affine::IDENTITY];
     for &i in at {
         let e = effects.get(i)?;
-        let p = merged_params(&e.id, &e.params);
+        let mut p = merged_params(&e.id, &e.params);
+        crate::distort::pin_reference(&e.id, &mut p, |back| cur.transformed(back).bounds());
         let (m, copies) = crate::distort::transform_map(b, &p, 0);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
@@ -852,7 +853,7 @@ impl Drop for LaterGroups {
 /// it ([`pixel::turned_directions`]; `later` is the map `e` still goes through when it is drawn,
 /// before the Transform effects of the groups around it in [`LATER_GROUPS`]). Effects that
 /// [`follows`] leaves out stay as they are.
-fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
+pub(crate) fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
     if !follows(&e.id) {
         return;
     }
