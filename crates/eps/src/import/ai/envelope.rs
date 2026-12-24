@@ -60,7 +60,8 @@ pub(crate) fn drawn_note(typed: bool) -> &'static str {
 }
 /// The most envelopes waiting for their drawn art at once.
 pub(super) const MAX_PENDING: usize = 64;
-/// The most envelopes and warped text objects one import draws to check; more keep their drawn art.
+/// The most envelopes and images, paths and text objects with a Warp one import draws to check; more
+/// keep their drawn art.
 pub(crate) const MAX_CHECKED: usize = 256;
 /// The most comparisons with pages those checks make in one import, one for each page an object
 /// is on ([`drawn_alike`]); an object that needs more keeps its drawn art.
@@ -845,21 +846,27 @@ impl Spent {
     }
 }
 
-/// The comparisons a save makes of type under a Warp with its drawn look: the ones
-/// [`WarpedType::settle`] makes when the file is opened, with what the file's envelopes and images
-/// with a Warp, which are compared before the type, are expected to leave.
+/// The comparisons a save makes of paths and type under a Warp with their drawn looks: the ones the
+/// reader makes when the file is opened, of paths as it reads the layers and of type afterwards
+/// ([`WarpedType::settle`]), with what the file's envelopes and images with a Warp, which are
+/// compared before the type, are expected to leave.
 #[derive(Debug)]
 pub(crate) struct WarpedTypeSave {
     /// The pages the art may be compared with, in the document.
     pages: Vec<Rect>,
     /// The type's own shares of those pages, and the comparisons with pages used or kept.
     spent: Spent,
+    /// The paths' own, as `spent` holds the type's.
+    paths: Spent,
     /// `spent` with the type last compared, when it draws alike.
     tried: Option<Spent>,
+    /// `paths` with the path last compared, when it draws alike. The opacity mask of type compared and
+    /// not yet written can hold paths, so the two are apart.
+    tried_path: Option<Spent>,
     /// How many more objects may be drawn to compare them, written live or not ([`MAX_CHECKED`]).
     left: usize,
-    /// How many more objects of type may be written live: the checks that the envelopes and images
-    /// don't take.
+    /// How many more objects of type may be written live: the checks that the envelopes, images and
+    /// paths don't take.
     room: usize,
     /// The document's brushes.
     brushes: Brushes,
@@ -868,9 +875,11 @@ pub(crate) struct WarpedTypeSave {
 impl WarpedTypeSave {
     /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
     /// one page, and an envelope or image with a Warp for each of `others`: the box it draws in, or
-    /// `None` for one that may be on any page. For each, a check and a comparison with every page it is
-    /// on are kept, and for all those on a page half of what the comparisons may differ by there.
-    pub(crate) fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>]) -> Self {
+    /// `None` for one that may be on any page. `paths` are the boxes of the paths with a Warp. For each
+    /// of both, a check and a comparison with every page it is on are kept from the type, and for all
+    /// those on a page half of what the comparisons may differ by there. The paths have that half, or
+    /// half of it on a page that one of `others` is on, and the comparisons `others` leave.
+    pub(crate) fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
         let mut pages: Vec<Rect> = vec![];
         for page in boxes {
             let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
@@ -878,18 +887,26 @@ impl WarpedTypeSave {
                 pages.push(page);
             }
         }
-        let room = MAX_CHECKED.saturating_sub(others.len());
-        let mut spent = Spent::default();
-        // With no room, no type is compared.
-        for &page in pages.iter().filter(|_| room > 0) {
+        let room = MAX_CHECKED.saturating_sub(others.len().saturating_add(paths.len()));
+        let (mut spent, mut own) = (Spent::default(), Spent::default());
+        // With no room and no paths, nothing is compared.
+        for &page in pages.iter().filter(|_| room > 0 || !paths.is_empty()) {
             let on = |b: &Rect| b.x0 < page.x1 && page.x0 < b.x1 && b.y0 < page.y1 && page.y0 < b.y1;
-            let there = others.iter().filter(|b| b.as_ref().is_none_or(on)).count();
-            if there > 0 {
-                spent.compared = spent.compared.saturating_add(there);
+            let there = |boxes: &[Option<Rect>]| boxes.iter().filter(|b| b.as_ref().is_none_or(on)).count();
+            let (before, warped) = (there(others), there(paths));
+            if before + warped > 0 {
+                spent.compared = spent.compared.saturating_add(before + warped);
                 spent.set(page, MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.0);
             }
+            // One limit holds the comparisons with every page, with a path on it or not.
+            own.compared = own.compared.saturating_add(before);
+            if warped > 0 {
+                // A path draws alike while the page's share stays at half of the limit.
+                let kept = if before > 0 { 3.0 / 8.0 } else { 1.0 / 4.0 };
+                own.set(page, MAX_DIFFERENCE * kept, MAX_SOLID_DIFFERENCE * kept);
+            }
         }
-        Self { pages, spent, tried: None, left: MAX_CHECKED, room, brushes: Brushes::default() }
+        Self { pages, spent, paths: own, tried: None, tried_path: None, left: MAX_CHECKED, room, brushes: Brushes::default() }
     }
 
     /// The object of type last compared was written live.
@@ -898,6 +915,55 @@ impl WarpedTypeSave {
         if let Some(spent) = self.tried.take() {
             self.spent = spent;
         }
+    }
+
+    /// The path last compared was written live.
+    pub(crate) fn path_written(&mut self) {
+        if let Some(spent) = self.tried_path.take() {
+            self.paths = spent;
+        }
+    }
+
+    /// Does `path`, a path or compound path of `doc` under a Warp, draw as `look`, the art that baking
+    /// left of it? They are compared as [`Self::opens_live`] compares type, and a look that paints
+    /// nothing isn't the path's, as on opening. What the comparison spends counts once the path is
+    /// [`Self::path_written`].
+    pub(crate) fn path_opens_live(&mut self, doc: &Document, path: &Node, look: &Node, shown: bool) -> bool {
+        self.tried_path = None;
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        self.tried_path = self.alike(doc, path, look, shown, self.paths.clone()).flatten();
+        self.tried_path.is_some()
+    }
+
+    /// `spent` with the differences between `live`, an object of `doc`, and its drawn look `look`,
+    /// without the effects that a drawn look is written without: `Some(None)` when they draw unlike.
+    /// Both are compared shown and opaque, without the opacity mask, which the file writes on the
+    /// object, and with the pages only when `shown`. `None` for a look that paints nothing, which is
+    /// not compared.
+    fn alike(&mut self, doc: &Document, live: &Node, look: &Node, shown: bool, mut spent: Spent) -> Option<Option<Spent>> {
+        let brushes = self.brushes.on(doc, live);
+        let (mut live, mut drawn) = (live.clone(), look.clone());
+        without_effects(&mut drawn);
+        // The pieces that baking made of a hidden object are hidden as it is.
+        if !drawn.visible {
+            super::read::show_members(&mut drawn);
+        }
+        for n in [&mut live, &mut drawn] {
+            (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
+            if n.extras().mask.is_some() {
+                n.extras_mut().mask = None;
+            }
+        }
+        if !paints(&drawn, 0) {
+            return None;
+        }
+        let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &brushes };
+        let on: &[Rect] = if shown { &self.pages } else { &[] };
+        let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
+        Some(alike.then_some(spent))
     }
 
     /// Does `text`, type of `doc` under a Warp, draw as `look`, its outlines as baking left them,
@@ -911,24 +977,9 @@ impl WarpedTypeSave {
             return false;
         }
         self.left -= 1;
-        let (mut live, mut drawn) = (text.clone(), look.clone());
-        without_effects(&mut drawn);
-        for n in [&mut live, &mut drawn] {
-            (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
-            if n.extras().mask.is_some() {
-                n.extras_mut().mask = None;
-            }
-        }
-        if !paints(&drawn, 0) {
-            return true;
-        }
-        let brushes = self.brushes.on(doc, text);
-        let shared = Shared { patterns: &doc.patterns, images: &doc.images, brushes: &brushes };
-        let on: &[Rect] = if shown { &self.pages } else { &[] };
-        let mut spent = self.spent.clone();
-        let alike = warped_alike(&live, &drawn, None, NodeId(u64::MAX), &shared, on, &mut spent);
-        self.tried = alike.then_some(spent);
-        alike
+        let Some(tried) = self.alike(doc, text, look, shown, self.spent.clone()) else { return true };
+        self.tried = tried;
+        self.tried.is_some()
     }
 }
 

@@ -502,7 +502,8 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: boo
         (!paths.is_empty() && paths.iter().all(|p| matches!(p.kind, NodeKind::Path { .. }))).then_some(())?;
         let (mut fills, mut strokes, mut banded) = (vec![], vec![], false);
         for p in &paths {
-            as_drawn(p).then_some(())?;
+            // A series' paint holds no Warp, and the graph would draw the mark again without it.
+            (as_drawn(p) && !p.appearance.effects.iter().any(|e| e.id.starts_with("warp."))).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(&outline) {
@@ -701,6 +702,22 @@ mod tests {
         let kept = series_paints(&art(one, |_| {}), &tags, false, false).expect("one fill");
         assert_eq!((kept[0].fill.as_ref(), kept[0].stroke.as_ref()), (Some(&red), Some(&Paint::None)));
         assert!(series_paints(&art(two, |_| {}), &tags, false, false).is_none());
+    }
+
+    /// A series whose mark has a Warp, on the object or on its fill, isn't drawn again so.
+    #[test]
+    fn a_series_mark_with_a_warp_has_no_series_paint() {
+        let warp = || vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true };
+        let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let (mut object, mut fill) = (plain.clone(), plain.clone());
+        object.effects.push(warp());
+        for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
+            item.effects_mut().push(warp());
+        }
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        assert!(series_paints(&art(plain, |_| {}), &tags, false, false).is_some());
+        assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "on the object");
+        assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "on the fill");
     }
 
     /// With filled lines, a band's thin black outline is not the series' stroke: its markers' stroke

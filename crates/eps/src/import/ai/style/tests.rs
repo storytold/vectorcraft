@@ -436,6 +436,51 @@ fn blend(mode: u8, opacity: f64) -> String {
     basic("Blend Style Filter", &format!("/BlendStyle : {mode} {opacity} 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n/Def ;\n (BlendStyle) ,\n"))
 }
 
+/// A style with Warps on a fill, a stroke or the object, up to [`MAX_PATH_WARPS`] of them, is one a
+/// path takes; one with more, with another effect on a fill or stroke, an effect on the object that
+/// moves the outline, a pattern or nothing painted is not.
+#[test]
+fn a_path_takes_a_style_of_warps_within_the_limit() {
+    let warp = || basic("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
+    let offset = || basic("Adobe Offset Path", "3.5 /Real (ofst) ,\n0 /Int (jntp) ,\n4 /Real (mlim) ,\n"); // brand-ok: the filter's name in the files
+    let twirl = || basic("Adobe Twirl", "45 /Real (angle) ,\n"); // brand-ok: the filter's name in the files
+    let red = || fill("0 0 0 0 1 0 0 Xa");
+    let stroke = || {
+        basic("Stroke Style Filter", "/StrokeStyle : 0 1 0 0 0 Xy\n0 J 0 j 2 w 10 M []0 d0 XR\n0 0 0 1 0 0 0 XA\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n")
+    };
+    let chain = |kids: Vec<String>| compound("Chain Style Filter", &kids);
+    let read = |on_object: Vec<String>, rows: Vec<String>| {
+        let stack = compound("Stack Style Filter", &rows.into_iter().chain([basic("Conduit Filter", "")]).collect::<Vec<_>>());
+        let root = chain(on_object.into_iter().chain([stack]).collect());
+        art_styles(format!("/KnownStyle :\n(S) /Name ,\n/ActiveStyle :\n{root}\n/Execution ;\n /Def ;\n").as_bytes()).remove("S").unwrap()
+    };
+    let most = MAX_PATH_WARPS;
+    let taken = [
+        ("on the fill", read(vec![], vec![chain(vec![warp(), red()])]), 1),
+        ("on the stroke", read(vec![], vec![chain(vec![warp(), stroke()]), red()]), 1),
+        ("on both and the object", read(vec![warp()], vec![chain(vec![warp(), stroke()]), chain(vec![warp(), red()])]), 3),
+        ("beside Offset Path on the object", read(vec![offset(), warp()], vec![red()]), 1),
+        ("as many as are read", read(vec![], (0..most).map(|_| chain(vec![warp(), red()])).collect()), most),
+    ];
+    for (what, st, want) in taken {
+        let found = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(|e| e.id == "warp.arc").count();
+        assert_eq!((st.path_warp, st.simple, st.stacked, found), (true, false, false, want), "{what}: {:?} {:?}", st.effects, st.looks);
+    }
+    let left = [
+        ("no Warp", read(vec![], vec![red()])),
+        ("Offset Path on the fill", read(vec![], vec![chain(vec![warp(), offset(), red()])])),
+        ("Twist on the object", read(vec![twirl()], vec![chain(vec![warp(), red()])])),
+        ("a pattern fill", read(vec![], vec![chain(vec![warp(), fill("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")])])),
+        ("nothing painted", read(vec![warp()], vec![])),
+        ("one Warp too many", read(vec![], (0..=most).map(|_| chain(vec![warp(), red()])).collect())),
+        ("Warps on 1,000 fills", read(vec![], (0..1000).map(|_| chain(vec![warp(), red()])).collect())),
+        ("a stack of Warps on one fill", read(vec![], vec![chain((0..=most).map(|_| warp()).chain([red()]).collect())])),
+    ];
+    for (what, st) in left {
+        assert!(!st.path_warp, "{what}: {:?} {:?}", st.effects, st.looks);
+    }
+}
+
 /// A comic-lettering style: a warp over a stack of a textured fill, a gradient, a white rim
 /// repeated by Transform, and the characters at the bottom.
 fn lettering() -> String {

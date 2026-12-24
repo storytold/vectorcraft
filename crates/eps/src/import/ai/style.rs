@@ -195,7 +195,7 @@ pub(super) struct ArtStyle {
     /// Feather, Round Corners, Scribble, Convert to Shape, the Path effects (Offset Path, Outline Object, Outline Stroke),
     /// Bas Relief read from its settings block and some Distort & Transform effects ([`any_object_takes`]) on the object
     /// (and Pathfinder effects when it has no fills or strokes): what any object is read with. Type takes the other plain styles too (its drawn look
-    /// can't be retyped), paths and compound paths [`Self::stacked`] ones; other objects keep their drawn look, which is the app's own rendering.
+    /// can't be retyped), paths and compound paths [`Self::stacked`] and [`Self::path_warp`] ones; other objects keep their drawn look, which is the app's own rendering.
     pub simple: bool,
     /// A Stroke Style filter in it has a variable width written as one centered array
     /// ([`centered_widths`]): an object other than type takes the style with its profile where it
@@ -213,6 +213,13 @@ pub(super) struct ArtStyle {
     /// effects of their own: what an image is read with when its live warp draws as its drawn look
     /// (`read::ops`' `styled`).
     pub image_warp: bool,
+    /// It has a Warp on the whole object or on a fill or stroke, [`MAX_PATH_WARPS`] of them at most,
+    /// over fills and strokes in solid colours or gradients (strokes without a brush, a gradient, a
+    /// pattern or [`Self::centered`] widths) that have no other effects of their own, with only
+    /// Warps and the effects any object takes that don't move the outline on the object: what a path
+    /// or compound path is read with when its live Warps draw as its drawn look and each gradient is
+    /// placed as that look has it (`read::ops`' `styled`).
+    pub path_warp: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
     /// Each item's own visibility, transparency and effects, in the order of [`Self::items`].
@@ -461,6 +468,10 @@ enum LastPaint {
 
 /// Most filters read in one style.
 const MAX_FILTERS: usize = 4096;
+/// The most Warps, on the object and on its fills and strokes, in a style that a path or compound path
+/// is read with ([`ArtStyle::path_warp`]): each is worked out when the object is compared with its
+/// drawn look.
+pub(crate) const MAX_PATH_WARPS: usize = 32;
 
 /// Most entries read from a style list.
 pub(crate) const MAX_LISTED: usize = 4096;
@@ -2120,6 +2131,21 @@ fn style(filters: &[Filter]) -> ArtStyle {
         && matches!(st.effects.as_slice(), [e] if e.id.starts_with("warp."))
         && st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| l.effects.is_empty());
+    let warp = |e: &&Effect| e.id.starts_with("warp.");
+    let warps = st.effects.iter().chain(st.looks.iter().flat_map(|l| &l.effects)).filter(warp).count();
+    st.path_warp = st.plain
+        && (1..=MAX_PATH_WARPS).contains(&warps)
+        && !st.centered
+        && !st.pathfinder
+        && !st.moves_outline()
+        && st
+            .items
+            .iter()
+            .all(|i| matches!(i, StyleItem::Fill(_) | StyleItem::Gradient { .. } | StyleItem::Stroke { brush: None, pattern: None, .. }))
+        && !st.items.iter().any(gradient_stroke)
+        && !st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
+        && st.looks.iter().flat_map(|l| &l.effects).all(|e| warp(&e))
+        && st.effects.iter().all(|e| warp(&e) || any_object_takes(e));
     st
 }
 

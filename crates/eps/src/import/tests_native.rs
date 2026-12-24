@@ -11125,7 +11125,7 @@ fn type_in_a_styled_groups_contents_is_noted_when_the_contents_come_in() {
 
 /// Where [`warped_style`] puts its Warp.
 #[derive(Clone, Copy)]
-enum WarpOn {
+pub(super) enum WarpOn {
     Object,
     Fill,
     Stroke,
@@ -11133,7 +11133,7 @@ enum WarpOn {
 
 /// An art style section with style `Warped`: a red fill with Effect › Warp › Arc at `bend` percent on
 /// `on`.
-fn warped_style(bend: f64, on: WarpOn) -> String {
+pub(super) fn warped_style(bend: f64, on: WarpOn) -> String {
     let basic = |name: &str, body: &str| {
         format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
     };
@@ -11303,6 +11303,60 @@ fn warped_type_that_draws_apart_from_its_look_comes_in_as_the_look() {
         assert_eq!(noted, ["warped text objects that came in as drawn art, not as editable type: 2"], "{notes:?}");
         assert!(crate::is_loss(noted[0]));
     }
+}
+
+/// The editing copy of `n` red rectangles from (20, 20) to (80, 70) in the document's coordinates,
+/// under [`warped_style`] at 40% on `on`, each with the look `drawing`.
+fn warped_paths_file(on: WarpOn, n: usize, drawing: &str) -> String {
+    let own = "%_0 1 1 0 1 0 0 Xa\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_20 30 L\n%_f\n";
+    let one = format!("u\n{drawing}\nU\n9 () XW\n{own}1 (Warped) XW\n");
+    native(&(warped_style(40.0, on) + &layer("Art", true, &one.repeat(n))))
+}
+
+/// What the live Arc at 40% draws of the rectangle of [`warped_paths_file`], as look operators.
+pub(super) fn warped_rect_look() -> String {
+    use vectorcraft_color::{Color, Paint};
+    let rect = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 20.0, 80.0, 70.0), 0.1);
+    let mut appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    appearance.effects = warped_appearance().effects;
+    let path = Node::path(vectorcraft_doc::NodeId(1), craft_geom::PathData::from_bezpath(&rect), appearance);
+    drawn_as_operators(&outlines_of(&vectorcraft_effects::bake_appearance(None, &path).unwrap()))
+}
+
+/// How many paths on the first layer of `d` have a Warp, and how many groups are there.
+fn warped_paths(d: &Document) -> (usize, usize) {
+    let warped = |n: &Node| {
+        let rows = n.appearance.items.iter().flat_map(|i| i.effects());
+        matches!(n.kind, NodeKind::Path { .. }) && n.appearance.effects.iter().chain(rows).any(|e| e.id.starts_with("warp."))
+    };
+    let art = d.layers[0].children().unwrap();
+    (art.iter().filter(|n| warped(n)).count(), art.iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).count())
+}
+
+/// A path under a style with a Warp on its fill or on the object comes in as that path with the Warp
+/// live where it draws as its drawn look, and as the look where it draws apart from it or the style's
+/// Warp is on a stroke that the look doesn't have.
+#[test]
+fn a_warped_path_comes_in_live_where_it_draws_as_its_look() {
+    // GUARDS: a path with a Warp on its fill came in as its drawn look.
+    let look = warped_rect_look();
+    for on in [WarpOn::Object, WarpOn::Fill] {
+        let (d, notes) = crate::ai_alone(&private(&warped_paths_file(on, 1, &look))).unwrap();
+        assert_eq!(warped_paths(&d), (1, 0), "{notes:?}");
+    }
+    let flat = "0 1 1 0 1 0 0 Xa\n20 80 m\n80 80 L\n80 30 L\n20 30 L\nf";
+    for on in [WarpOn::Object, WarpOn::Fill, WarpOn::Stroke] {
+        let (d, notes) = crate::ai_alone(&private(&warped_paths_file(on, 1, flat))).unwrap();
+        assert_eq!(warped_paths(&d), (0, 1), "{notes:?}");
+    }
+}
+
+/// Paths with a Warp share the checks of the import's envelopes: one past them keeps its look.
+#[test]
+fn warped_paths_past_the_checks_keep_the_look() {
+    let n = crate::import::ENVELOPE_CHECKS;
+    let (d, notes) = crate::ai_alone(&private(&warped_paths_file(WarpOn::Fill, n + 1, &warped_rect_look()))).unwrap();
+    assert_eq!(warped_paths(&d), (n, 1), "{notes:?}");
 }
 
 /// An art style section with style `Dashed`: a black stroke 2 units wide with butt caps, miter joins

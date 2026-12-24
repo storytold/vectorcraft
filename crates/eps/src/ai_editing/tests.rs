@@ -13073,15 +13073,8 @@ fn appearances_the_reader_wouldnt_read_are_their_drawn_look() {
     ap.items.push(AppearanceItem::Fill(FillLayer::new(shades(Color::rgb(1.0, 0.0, 0.0)))));
     two.appearance = ap.into();
     doc.insert(Some(layer), usize::MAX, two).unwrap();
-    // A warp on a path: the reader keeps a path's drawn look for it.
-    let warped = styled_rect(
-        &mut doc,
-        "Warped",
-        Rect::new(50.0, 10.0, 80.0, 40.0),
-        solid(Color::BLACK),
-        Paint::None,
-        vec![fx("warp.arc", serde_json::json!({}))],
-    );
+    // A Warp with no map version on a path: the reader opens every Warp with the current map.
+    let warped = styled_rect(&mut doc, "Warped", Rect::new(50.0, 10.0, 80.0, 40.0), solid(Color::BLACK), Paint::None, vec![old_warp()]);
     doc.insert(Some(layer), usize::MAX, warped).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
@@ -13753,6 +13746,264 @@ fn read_one(make: impl FnOnce(&mut Document) -> Node) -> (Arc<Node>, Vec<String>
     let out = export_ai_editing(&doc, &opts()).unwrap();
     let back = read_back(&doc);
     (back.layers[0].children().unwrap()[0].clone(), out.warnings, shown(&out.program))
+}
+
+fn arc() -> vectorcraft_doc::Effect {
+    fx("warp.arc", serde_json::json!({"bend": 40.0}))
+}
+
+/// How many Warps `n`, its fills and strokes and the objects in it have.
+fn warps_in(n: &Node) -> usize {
+    let own = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(AppearanceItem::effects));
+    own.filter(|e| e.id.starts_with("warp.")).count() + n.children().into_iter().flatten().map(|c| warps_in(c)).sum::<usize>()
+}
+
+/// A closed path, an open path of three corners and a compound path, each with `ap`.
+fn three_shapes(doc: &mut Document, ap: &Appearance) -> [Node; 3] {
+    let closed = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 90.0, 70.0)), ap.clone());
+    let corners = [(20.0, 70.0), (50.0, 20.0), (90.0, 60.0)].map(kurbo::Point::from);
+    let mut line = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+        kurbo::PathEl::MoveTo(corners[0]),
+        kurbo::PathEl::LineTo(corners[1]),
+        kurbo::PathEl::LineTo(corners[2]),
+    ]));
+    line.subpaths.iter_mut().for_each(|sp| sp.closed = false);
+    [closed, Node::path(doc.alloc_id(), line, ap.clone()), ring(doc, ap.clone())]
+}
+
+/// A path (closed or open) or a compound path with a Warp is written as itself with an art style and
+/// opens as the same object with the same appearance: with the Warp on a fill, a stroke, both, one of
+/// several fills, a see-through fill, a stroke over a gradient fill, a hidden fill, or hidden itself;
+/// on the object alone, and on the object and its fills and strokes.
+#[test]
+fn a_path_keeps_a_warp_on_a_fill_or_a_stroke() {
+    // GUARDS: a path with a Warp on a fill or a stroke came back as its drawn look, with no warning.
+    let flag = || fx("warp.flag", serde_json::json!({"bend": 25.0, "horizontal": 10.0, "orientation": "vertical"}));
+    let fill = || clear_fill(solid(SKY), 1.0, BlendMode::Normal);
+    let stroke = || clear_stroke(black_fill(), 1.0, BlendMode::Normal);
+    let faint = || clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Multiply);
+    let hidden = || AppearanceItem::Fill(FillLayer { visible: false, ..FillLayer::new(solid(LEAF)) });
+    let unseen = || vectorcraft_doc::Effect { visible: false, ..arc() };
+    let cases: [(&str, Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>); 11] = [
+        ("on a fill", vec![with_effect(fill(), arc())], vec![]),
+        ("on a stroke", vec![fill(), with_effect(stroke(), arc())], vec![]),
+        ("on both", vec![with_effect(fill(), arc()), with_effect(stroke(), flag())], vec![]),
+        ("on the object", vec![fill(), stroke()], vec![arc()]),
+        ("on both and the object", vec![with_effect(fill(), arc()), with_effect(stroke(), arc())], vec![flag()]),
+        ("on one of several fills", vec![fill(), with_effect(faint(), arc()), stroke()], vec![]),
+        ("two on a see-through fill", vec![with_effect(with_effect(faint(), arc()), flag())], vec![]),
+        ("on a stroke over a gradient fill", vec![graded_fill(sunset()), with_effect(stroke(), arc())], vec![]),
+        ("on a hidden fill", vec![with_effect(hidden(), arc()), stroke()], vec![]),
+        ("a hidden one", vec![with_effect(fill(), unseen()), stroke()], vec![]),
+        ("beside Offset Path on the object", vec![with_effect(fill(), arc())], vec![fx("path.offsetPath", serde_json::json!({"offset": 3.0}))]),
+    ];
+    for (what, items, effects) in cases {
+        let ap = Appearance { items, effects, ..Appearance::default() };
+        for shape in 0..3 {
+            let what = format!("{what}, shape {shape}");
+            let mut made = None;
+            let (n, warnings, p) = read_one(|doc| {
+                let n = three_shapes(doc, &ap).into_iter().nth(shape).unwrap();
+                made = Some(n.clone());
+                see_through(named(n, "Bent"), 0.8, BlendMode::Lighten)
+            });
+            let made = made.unwrap();
+            assert_eq!(warnings, Vec::<String>::new(), "{what}");
+            assert!(p.contains("\n1 (Anon 1) XW\n"), "{what}: {p}");
+            assert_eq!(std::mem::discriminant(&n.kind), std::mem::discriminant(&made.kind), "{what}: {n:?}");
+            assert_eq!(n.name.as_deref(), Some("Bent"), "{what}");
+            assert!((n.opacity - 0.8).abs() < 1e-3 && n.blend == BlendMode::Lighten, "{what}: {} {:?}", n.opacity, n.blend);
+            let (got, want) = (n.geometric_bounds().unwrap(), made.geometric_bounds().unwrap());
+            assert!((got.origin() - want.origin()).hypot() < 1e-2 && (got.size() - want.size()).to_vec2().hypot() < 1e-2, "{what}: {got:?}");
+            assert!(writer::same_appearance(&unplaced(&n.appearance), &unplaced(&ap)), "{what}:\n  got  {:?}\n  want {ap:?}", n.appearance);
+        }
+    }
+}
+
+/// A path with a Warp on its fill keeps it with an opacity mask, hidden and locked, in an opacity
+/// mask's art, and linked to a graphic style of its appearance.
+#[test]
+fn a_warped_path_keeps_its_mask_state_and_link() {
+    let ap = || Appearance { items: vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())], ..Appearance::default() };
+    let bent = |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 45.0)), ap());
+    let (n, warnings, _) = read_one(|doc| {
+        let art = square(doc, Rect::new(10.0, 10.0, 90.0, 50.0), Color::WHITE);
+        with_mask(bent(doc), art)
+    });
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    assert!(matches!(n.kind, NodeKind::Path { .. }) && n.extras().mask.is_some() && warps_in(&n) == 1, "{n:?}");
+    let (n, warnings, _) = read_one(|doc| {
+        let mut n = bent(doc);
+        (n.visible, n.locked) = (false, true);
+        n
+    });
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    assert!(matches!(n.kind, NodeKind::Path { .. }) && !n.visible && n.locked && warps_in(&n) == 1, "{n:?}");
+    let (n, warnings, _) = read_one(|doc| {
+        let art = bent(doc);
+        masked_square(doc, art)
+    });
+    assert!(!warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    assert_eq!(mask_art_in(&n).map(|art| warps_in(&art)), Some(1), "{n:?}");
+    let mut doc = Document::new(200.0, 100.0);
+    let mut g = vectorcraft_doc::GraphicStyle::new("Bent", ap());
+    g.id = 7;
+    doc.graphic_styles.push(g);
+    let mut linked = bent(&mut doc);
+    linked.extras_mut().graphic_style = Some(7);
+    put(&mut doc, linked);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::WARPED_PATHS || w == writer::STYLE_LINKS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    let n = &back.layers[0].children().unwrap()[0];
+    let link = n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id)).map(|g| g.name.as_str());
+    assert_eq!((link, warps_in(n)), (Some("Bent"), 1), "{n:?}");
+}
+
+/// A path with a Warp that the reader wouldn't open live is written as its drawn look, with the
+/// warning, and opens as art that paints and has no Warp.
+#[test]
+fn a_warped_path_no_style_holds_is_its_drawn_look() {
+    // GUARDS: a path lost its Warp without a warning.
+    type Case = (&'static str, fn(&mut Document) -> (Vec<AppearanceItem>, Vec<vectorcraft_doc::Effect>));
+    let cases: [Case; 14] = [
+        ("a Warp without a map version", |_| (vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), old_warp())], vec![])),
+        ("a gradient that a Warp on its fill moves", |_| (vec![with_effect(graded_fill(sunset()), arc())], vec![])),
+        ("a gradient that a Warp on the object moves", |_| (vec![graded_fill(sunset())], vec![arc()])),
+        ("a gradient on a stroke", |_| (vec![with_effect(graded_stroke(sunset(), 2.0), arc())], vec![])),
+        ("two gradient fills", |_| {
+            (vec![graded_fill(sunset()), graded_fill(glow()), with_effect(clear_stroke(black_fill(), 1.0, BlendMode::Normal), arc())], vec![])
+        }),
+        ("a pattern fill", |doc| {
+            *doc = tiled_document(200.0, 100.0, &["Dots"]);
+            (vec![with_effect(tiled_fill("Dots", Affine::IDENTITY), arc())], vec![])
+        }),
+        ("a brush", |doc| {
+            vectorcraft_brush::store(doc, &nibs());
+            (vec![with_effect(AppearanceItem::Stroke(brush_line("Flat", 1.0)), arc())], vec![])
+        }),
+        ("an arrowhead", |_| {
+            let headed = StrokeLayer { end_arrow: Some(vectorcraft_doc::Arrowhead::Triangle), ..StrokeLayer::new(black_fill(), 2.0) };
+            (vec![with_effect(AppearanceItem::Stroke(headed), arc())], vec![])
+        }),
+        ("dashes aligned to corners", |_| {
+            let dash = Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true });
+            (vec![with_effect(AppearanceItem::Stroke(StrokeLayer { dash, ..StrokeLayer::new(black_fill(), 2.0) }), arc())], vec![])
+        }),
+        ("another effect on the fill", |_| {
+            let grown = with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), fx("path.offsetPath", serde_json::json!({"offset": 3.0})));
+            (vec![with_effect(grown, arc())], vec![])
+        }),
+        ("a shadow on the object", |_| (vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())], vec![drop_shadow()])),
+        ("Twist on the object", |_| {
+            let twist = fx("distort.twist", serde_json::json!({"angle": 30.0}));
+            (vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc())], vec![twist])
+        }),
+        ("a fill drawn too faintly to compare", |_| {
+            let faint = FillLayer { opacity: 0.001, ..FillLayer::new(solid(SKY)) };
+            (vec![with_effect(AppearanceItem::Fill(faint), arc())], vec![])
+        }),
+        ("more Warps than the reader reads", |_| {
+            let hidden = vectorcraft_doc::Effect { visible: false, ..arc() };
+            (vec![AppearanceItem::Fill(FillLayer::new(solid(SKY)))], vec![hidden; crate::import::MAX_PATH_WARPS + 1])
+        }),
+    ];
+    for (what, make) in cases {
+        let (n, warnings, p) = read_one(|doc| {
+            let (items, effects) = make(doc);
+            three_shapes(doc, &Appearance { items, effects, ..Appearance::default() }).into_iter().nth(1).unwrap()
+        });
+        assert!(warnings.iter().any(|w| w == writer::WARPED_PATHS), "{what}: {warnings:?}");
+        assert!(!p.contains("1 (Anon"), "{what}: {p}");
+        assert_eq!(warps_in(&n), 0, "{what}: {n:?}");
+        assert!(n.visual_bounds().is_some(), "{what}: {n:?}");
+    }
+}
+
+/// A path in a graph written as a graph has no art style, so a Warp on its fill is in its drawn look
+/// alone, with the warning, and the graph stays live.
+#[test]
+fn a_warped_path_in_a_live_graph_is_its_drawn_look() {
+    use crate::ai_graph::sample;
+    let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+    let swatch = {
+        let legend = doc.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+        legend.children().unwrap()[0].id
+    };
+    let items = vec![with_effect(AppearanceItem::Fill(FillLayer::new(solid(LEAF))), arc())];
+    doc.node_mut(swatch).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::WARPED_PATHS), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!((sample::graphs(&back).len(), warps_in(&back.layers[0])), (1, 0), "{:?}", out.warnings);
+}
+
+/// A path takes one of the reader's checks however many Warps it has: beside envelopes that leave two
+/// checks, two such paths stay live and a third is written as its drawn look, with the warning.
+#[test]
+fn a_path_with_a_warp_on_each_row_takes_one_check() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..limit - 2 {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    for name in ["First", "Second", "Third"] {
+        let items = vec![
+            with_effect(AppearanceItem::Fill(FillLayer::new(solid(SKY))), arc()),
+            with_effect(AppearanceItem::Stroke(StrokeLayer::new(black_fill(), 2.0)), arc()),
+        ];
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), items);
+        n.appearance = Appearance { effects: vec![arc()], ..(*n.appearance).clone() }.into();
+        put(&mut doc, named(n, name));
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::WARPED_PATHS), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    let a = back.layers[0].children().unwrap();
+    let live: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. }) && warps_in(n) == 3).map(|n| n.name.as_deref()).collect();
+    assert_eq!(live, [Some("First"), Some("Second")], "{notes:?}");
+    let envelopes = a.iter().filter(|n| matches!(n.kind, NodeKind::Envelope { .. })).count();
+    assert_eq!((envelopes, a.len()), (limit - 2, limit + 1), "{notes:?}");
+}
+
+/// Paths written as their drawn look wherever they draw (for a gradient that their Warp moves, or in art
+/// cut to a clipping object that isn't a path), however many there are, take no check from type with
+/// a Warp.
+#[test]
+fn warped_paths_never_written_live_leave_the_checks_to_type() {
+    for cut in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut members = vec![];
+        for _ in 0..crate::import::ENVELOPE_CHECKS {
+            let fill = if cut { AppearanceItem::Fill(FillLayer::new(solid(SKY))) } else { graded_fill(sunset()) };
+            members.push(painted(&mut doc, shapes::rectangle(Rect::new(40.0, 30.0, 110.0, 70.0)), vec![with_effect(fill, arc())]));
+        }
+        if cut {
+            // The clipping object is an empty group.
+            let first = Node::group(doc.alloc_id(), vec![]);
+            let children = std::iter::once(first).chain(members).map(Arc::new).collect();
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+            put(&mut doc, group);
+        } else {
+            for n in members {
+                put(&mut doc, n);
+            }
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "Last");
+        n.appearance.effects = vec![arc()];
+        put(&mut doc, n);
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "cut {cut}: {warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let typed: Vec<_> =
+            back.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
+        assert_eq!(typed, [Some("Last")], "cut {cut}: {notes:?}");
+    }
 }
 
 /// Stroke widths that run on across the start of a closed path still do when the file is reopened,

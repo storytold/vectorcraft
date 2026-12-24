@@ -913,7 +913,10 @@ impl<'a> Reader<'a> {
         // or a compound path, in a brush's art, and once no check is left.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
         let unchecked = centered && !can_check_widths(object, self.in_brush_art, self.dash_checks);
-        let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
+        // In a brush's art, a path or compound path with a Warp, shown or hidden, keeps its look too:
+        // an Art brush bends no art with an effect.
+        let live = |st: &ArtStyle| !(self.in_brush_art && st.path_warp && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        let appearance = self.styles.get(&style).filter(|st| !unchecked && live(st) && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
                 look,
@@ -940,12 +943,14 @@ impl<'a> Reader<'a> {
                 appearance
             })
         });
-        // An image with a Warp is the object only where its live warp draws as its drawn look, and
-        // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
-        // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
-        // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page:
-        // the envelopes' checks and share of the page check stay theirs alone. Type with such
-        // dashes waits over its drawn look until it is laid out
+        // An image, path or compound path with a Warp is the object only where its live warp draws as
+        // its drawn look, and while the import has a check left for it, one however many Warps it has;
+        // otherwise its drawn look stays. The look has no opacity mask, so the object is compared
+        // without its own. A stroke with dashes aligned to corners and path ends, whose fitting is
+        // VectorCraft's own, is checked too, within checks of its own
+        // ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page: the envelopes'
+        // checks and share of the page check stay theirs alone. Type with such dashes waits over its
+        // drawn look until it is laid out
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
         // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]).
@@ -955,9 +960,15 @@ impl<'a> Reader<'a> {
                 dashed = Some(ap);
                 None
             }
-            Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
+            Some(ap) if checks_warp(object, &ap) => {
                 let alike = self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;
+                    let unmasked = object.extras().mask.is_some().then(|| {
+                        let mut object = object.clone();
+                        object.extras_mut().mask = None;
+                        object
+                    });
+                    let object = unmasked.as_ref().unwrap_or(object);
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
                     let shown = !hidden && object.visible && look.visible;
@@ -1488,14 +1499,24 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     matches!(object.kind, NodeKind::Image(_)) && object.extras().mask.is_none() && st.image_warp
 }
 
-/// Does `object` with `appearance` (an image's Warp, or a stroke with dashes aligned to corners or
-/// one centered width array) draw as `look`, its drawn look, compared over all that it draws,
-/// effects included ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no
-/// other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look is drawn with
-/// every object in it shown, as the hidden object's look holds them. The differences of an object
-/// with a centered width array are weighed against its stroke `varied`. Unless the look is on `%_`
-/// lines itself (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out, but
-/// not the text slots of `kept_type` ([`strip`]).
+/// Is `object`, with `appearance` from its style, checked against its drawn look for a Warp: an image
+/// with one, or a path or compound path with one that shows?
+fn checks_warp(object: &Node, appearance: &Appearance) -> bool {
+    match object.kind {
+        NodeKind::Image(_) => appearance.effects.iter().any(|e| e.id.starts_with("warp.")),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => crate::import::ai::envelope::warps(appearance),
+        _ => false,
+    }
+}
+
+/// Does `object` with `appearance` (the Warps of an image, path or compound path, or a stroke with
+/// dashes aligned to corners or one centered width array) draw as `look`, its drawn look, compared
+/// over all that it draws, effects included ([`crate::import::ai::envelope::warped_alike`]), on
+/// `layer`, a layer id no other node has? Both are drawn shown, opaque and in the Normal mode; a
+/// hidden look is drawn with every object in it shown, as the hidden object's look holds them. The
+/// differences of an object with a centered width array are weighed against its stroke `varied`.
+/// Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on `%_` lines
+/// (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1560,7 +1581,7 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
 }
 
 /// Show every object in container `n`, at any depth.
-pub(super) fn show_members(n: &mut Node) {
+pub(crate) fn show_members(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         let c = Arc::make_mut(c);
         c.visible = true;
@@ -1578,8 +1599,9 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     use crate::import::ai::style::StyleItem;
     // A text object's slot (an empty group standing for it) takes the style as the type will.
     let slot = slot_of(object.name.as_deref()).is_some();
-    // Several fills and strokes, on a path or a compound path.
-    let stacked = !slot && !st.simple && st.stacked && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    // Several fills and strokes, or a Warp, on a path or a compound path. The caller checks one with a
+    // Warp that shows against its drawn look ([`look_alike`]).
+    let stacked = !slot && !st.simple && (st.stacked || st.path_warp) && matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     // One Warp on an image, checked against its drawn look by the caller ([`look_alike`]).
     let image_warp = !st.simple && image_warps(object, st);
     // A symbol instance draws its symbol's art: it keeps its drawn look.
@@ -2000,6 +2022,9 @@ pub(crate) struct StyleRead {
     /// An image without an opacity mask is read with it where its live warp draws as its drawn
     /// look ([`crate::import::ai::style::ArtStyle::image_warp`]).
     pub image_warp: bool,
+    /// A path or compound path is read with it where its live Warps draw as its drawn look
+    /// ([`crate::import::ai::style::ArtStyle::path_warp`]).
+    pub path_warp: bool,
     /// It has Effect › Pathfinder effects, which only a group with no fills or strokes is read with.
     pub pathfinder: bool,
     /// It has a gradient on a stroke whose place the drawn look can't tell, which type isn't read with
@@ -2108,6 +2133,7 @@ pub(crate) fn read_parsed_style(
         simple: st.simple,
         stacked: st.stacked,
         image_warp: st.image_warp,
+        path_warp: st.path_warp,
         pathfinder: st.pathfinder,
         unplaced_gradient_stroke: parsed.style.unplaced_gradient_stroke(),
         transparency: st.transparency,
@@ -2495,8 +2521,8 @@ mod tests {
     }
 
     /// An image takes a style of one Warp, under fills and strokes that paint nothing, and no
-    /// other style with a geometry effect: those keep its drawn look. A path, and an image with an
-    /// opacity mask, keep their drawn look with the Warp too.
+    /// other style with a geometry effect: those keep its drawn look. A path that the style paints
+    /// nothing on, and an image with an opacity mask, keep their drawn look with the Warp too.
     #[test]
     fn an_image_takes_a_style_of_one_warp_alone() {
         // GUARDS: an image with a Warp in its art style came in as its drawn look.
@@ -2525,7 +2551,7 @@ mod tests {
         assert_eq!(ids, ["warp.arc"]);
         // The image's own look: none of the look's fills and strokes.
         assert!(ap.items.is_empty(), "{ap:?}");
-        // Not on a path, nor on an image with an opacity mask.
+        // Not on a path that it paints nothing on, nor on an image with an opacity mask.
         assert!(styled(&square(3, Paint::None), &look, &st, &paints).is_none());
         let mut masked = image.clone();
         masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(7), vec![]), true)));
@@ -2547,6 +2573,18 @@ mod tests {
             assert!(!st.image_warp, "{effects:?} {painted}");
             assert!(styled(&image, &look, &st, &paints).is_none(), "{effects:?} {painted}");
         }
+        // A path takes the Warp over the fill that paints, and is checked against its look for it;
+        // the image isn't painted by such a style, and other objects keep their look.
+        let st = effects_style(&[warp], "0 1");
+        assert!(st.path_warp && !st.simple && !st.stacked, "{st:?}");
+        let path = square(3, Paint::None);
+        let ap = styled(&path, &look, &st, &paints).expect("a path takes a Warp over its fill");
+        assert_eq!((ap.items.len(), ap.effects.len()), (1, 1), "{ap:?}");
+        assert!(checks_warp(&path, &ap) && !checks_warp(&Node::group(NodeId(5), vec![]), &ap));
+        let mut unseen = ap.clone();
+        unseen.effects[0].visible = false;
+        assert!(!checks_warp(&path, &unseen), "a hidden Warp draws nothing to check");
+        assert!(styled(&Node::group(NodeId(5), vec![path]), &look, &st, &paints).is_none());
     }
 
     #[test]

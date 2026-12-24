@@ -293,7 +293,7 @@ private editing data. VectorCraft:
   is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
   and alignments inside or outside the path on brushed strokes, dashes aligned to corners,
   Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
-  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images and
+  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images, paths and
   type objects with a Warp it compares, or past 1,024 comparisons with artboards), gradients on strokes
   in version 14 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no
   length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke or a stroke beside a Warp, lie at more
@@ -310,7 +310,9 @@ private editing data. VectorCraft:
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
-  stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
+  stack with a gradient fill also needs an outline that the object's effects don't leave empty. A path or
+  compound path with Warps on its fills and strokes, on the object or both, 32 at most, keeps them in an art style too, with
+  solid colors and one gradient fill that no Warp moves, where it draws as its drawn look. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
@@ -388,7 +390,8 @@ private editing data. VectorCraft:
   the effect live, and type that draws differently, or that the file's limit of checks has no check left for, opens
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
-  object doesn't come in as one text object.
+  object doesn't come in as one text object. A path or compound path with Warps on the object or on its fills and
+  strokes is compared the same way, within the same limit: it opens with them live, or as the saved art.
   Legacy `.ai` type keeps its manual kerning pairs (`Tk`, `TK`: the kerning after the character before the
   pair, or at a line's start the space before its first character), its discretionary hyphens (`T+`, `T-`) as
   soft hyphens and its hyphenation language (`XL`); a line breaking value (`TG`) and Japanese layout rules
