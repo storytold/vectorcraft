@@ -128,6 +128,38 @@ fn a_palette_shown_before_a_modal_dialog_does_not_open_above_it() {
 }
 
 #[test]
+fn a_palette_a_dialog_s_handler_shows_does_not_open_above_the_dialog() {
+    let mut app = app();
+    start(
+        &mut app,
+        "#targetengine tools\nvar p = new Window('palette', 'Tools'); var d = new Window('dialog', 'Ask'); \
+         d.add('button', undefined, 'Go').onClick = function () { p.show(); p.update(); }; d.add('button', undefined, 'OK'); vc.log(d.show());",
+    );
+    let until_waiting = |app: &mut VectorcraftApp| {
+        let mut paused = false;
+        for _ in 0..10_000 {
+            script_runs::poll(app);
+            follow(app);
+            if app.session.script_window().is_some() {
+                return paused;
+            }
+            paused |= !app.session.script_palettes().is_empty();
+        }
+        panic!("the dialog does not wait");
+    };
+    until_waiting(&mut app);
+    app.session.script_window_answer(UiEvent::Click(1)).unwrap();
+    assert!(until_waiting(&mut app), "the handler paused with its palette shown");
+    assert!(crate::dialogs::script_window::is_top(&app), "the modal dialog stays on top and takes its answers");
+    assert!(!is_open::<PaletteWindow>(&app));
+    app.session.script_window_answer(UiEvent::Click(2)).unwrap();
+    run_to_end(&mut app);
+    follow(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!([1]));
+    assert!(is_open::<PaletteWindow>(&app), "the palette opens once the dialog has closed");
+}
+
+#[test]
 fn a_click_on_a_palette_asks_for_the_frame_that_starts_its_run() {
     let mut app = app();
     let id = shown(&mut app, TOOLS);

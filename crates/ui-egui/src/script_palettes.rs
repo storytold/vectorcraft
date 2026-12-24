@@ -276,10 +276,10 @@ fn shown_dialog<'a>(dialog: &'a ScriptUiDialog, pending: &BTreeMap<u64, String>)
 /// each palette in line.
 pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let shown: Vec<ScriptPalette> = app.session.script_palettes().iter().filter(|p| p.visible).cloned().collect();
-    // A new palette waits while the run waits at a modal dialog, a file dialog or a growth prompt,
-    // which stays the top dialog and takes its answers.
+    // A new palette waits while the run shows a modal dialog, whose handlers may pause the run, or
+    // waits at a file dialog or a growth prompt, which stays the top dialog and takes its answers.
     let s = &app.session;
-    let modal = s.script_window().is_some() || s.script_dialog().is_some() || s.script_picker().is_some() || s.script_waiting();
+    let modal = s.script_window_showing().is_some() || s.script_dialog().is_some() || s.script_picker().is_some() || s.script_waiting();
     let waiting = s.script_palette_changes_waiting();
     let taken = with_host(app, |host, ctx| {
         let ids: Vec<DialogId> = shown.iter().map(|p| palette_id(p.id)).collect();
