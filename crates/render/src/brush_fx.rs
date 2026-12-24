@@ -166,8 +166,14 @@ impl BrushCache {
     /// [`Self::library_key`] checked now, between frames: `doc` may be the document of the last
     /// frame, edited in place.
     pub(crate) fn library_key_now(&mut self, doc: &Document, stamp: u64) -> u64 {
-        self.checked = (u64::MAX, 0);
+        self.forget_document();
         self.library_key(doc, stamp)
+    }
+
+    /// Makes the next lookup check the library again: another document can have the address of the
+    /// one checked last.
+    pub(crate) fn forget_document(&mut self) {
+        self.checked = (u64::MAX, 0);
     }
 }
 
@@ -298,7 +304,7 @@ impl Renderer {
                 f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
             // A piece without bounds leaves the group without them.
             let bounds =
-                if editor_marks { pieces.iter().map(|p| self.frame_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
+                if editor_marks { pieces.iter().map(|p| self.offscreen_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut draw);
         } else {

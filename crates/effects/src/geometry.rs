@@ -8,6 +8,11 @@ use std::sync::Arc;
 use vectorcraft_doc::Document;
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
+/// Whether a visible effect uses the object's ID as its random seed.
+pub fn is_id_seeded(e: &Effect) -> bool {
+    e.visible && e.id == "distort.transform" && util::flag(&e.params, "random", false)
+}
+
 /// Context the geometry effects may need from the object's appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GeomContext<'a> {
@@ -504,7 +509,8 @@ pub(crate) fn chain(
         if cur.is_empty() {
             break;
         }
-        let p = merged_params(&e.id, &e.params);
+        let mut p = merged_params(&e.id, &e.params);
+        distort::pin_reference(&e.id, &mut p, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let next = match (showing.as_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
             (Some((out, _)), Some(plugin)) => {

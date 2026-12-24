@@ -58,6 +58,17 @@ pub fn raster_px_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f
     documented_range(id, key, "px")
 }
 
+/// The range an effect with a texture surface draws parameter `key` within: `scaling`, a percentage of the texture's
+/// size, or `relief`, its depth. An effect takes a number outside it and draws the nearer end. `None` for other
+/// parameters, and for the `relief` of an effect without a texture (Note Paper, Patchwork).
+pub fn texture_surface_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    if !matches!(key, "scaling" | "relief") {
+        return None;
+    }
+    let textured = catalog_index().get(id)?.defaults.get("texture").is_some_and(serde_json::Value::is_string);
+    textured.then(|| any_documented_range(id, key)).flatten()
+}
+
 /// The range parameter `key` of effect `id` is documented with, after any number of unit words
 /// (`key: lo..hi`, `key: unit lo..hi`, `key: screen angle deg lo..hi`) or as the first word of its
 /// description in parentheses (`key: unit (lo..hi, default)`), and before the rest of that
@@ -159,13 +170,11 @@ fn lengths_of(id: &str) -> Lengths {
         "brushStrokes.sumiE" => always(&["strokeWidth"]),
         "pixelate.crystallize" | "pixelate.pointillize" => always(&["cellSize"]),
         "texture.craquelure" => always(&["crackSpacing"]),
-        "texture.mosaicTiles" => always(&["tileSize"]),
+        "texture.mosaicTiles" => always(&["tileSize", "groutWidth"]),
         "texture.patchwork" => always(&["squareSize"]),
         "texture.stainedGlass" => always(&["cellSize"]),
         "sketch.graphicPen" => always(&["strokeLength"]),
         "sketch.halftonePattern" => always(&["size"]),
-        "sketch.notePaper" => always(&["relief"]),
-        "sketch.tornEdges" => always(&["smoothness"]),
         "sketch.waterPaper" => always(&["fiberLength"]),
         TRAP => always(&["thickness", "precision"]),
         // The Pathfinder Options' refit tolerance.
@@ -326,7 +335,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "distort.transform",
             "Transform…",
             DT,
-            "{scaleH: % (100), scaleV: % (100), moveH: pt (0; right = +), moveV: pt (0; down = +), rotate: deg (0; counter-clockwise; when the effect turns, reflects or scales the object unevenly, a gradient fitted to the object is fixed to its fit and turns with the object and with each copy), copies: 0..1000 (0; each copy transforms the last again and is painted below it, the object on top; a group's copies each hold all its members, and a group with a member that carries a geometry, Pathfinder or 3D effect copies each member in its place; placed gradients transform with the object and with each copy), reflectX: bool (false; flips left to right), reflectY: bool (false; flips top to bottom), reference: 0..8 (4; the point of the bounds' 9-point grid it scales, rotates and reflects about: 0 top left, 4 centre, 8 bottom right), random: bool (false; each scale goes a random share of the way from 100 % to its value, each move and the angle a random share of theirs, differently for each object and the same on every redraw), objects: bool (true; Transform Objects: off, the geometry stays where it is and makes no copies, and only the two options below apply, once; on, without copies or random, the raster effects listed before this effect (Rasterize and SVG filters excepted) transform with the art whatever strokes says: their sizes scale by the mean scale, a Drop Shadow's offset turns, reflects and scales, a pixel filter's lightDirection or strokeDirection turns and reflects to the nearest choice (at a tie, the one clockwise of it; VectorCraft's own rule), and Color Halftone's channel angles turn and reflect with the art (0 to 360); so do the raster effects of the object's fills and strokes and, on a group, those of its members, of their fills and strokes and of their linked opacity masks' art, after their own Transform effects, including those that a member's own Transform effect with copies or random holds back), patterns: bool (false; Transform Patterns: pattern fills and strokes transform along; with copies the original keeps its pattern and copy k takes the transformation k times), strokes: bool (false; Scale Strokes & Effects: stroke weights and dashes, and the distances of the effects on the fills and strokes, scale by the mean scale √|scaleH·scaleV|, copy k by its k-th power; raster effects that transform with the art are not scaled again; on a fill or stroke, the effects listed after this effect in that fill's or stroke's own list keep their distances and apply to the transformed art, and with objects off so do the effects before it)}",
+            "{scaleH: % (100), scaleV: % (100), moveH: pt (0; right = +), moveV: pt (0; down = +), rotate: deg (0; counter-clockwise; when the effect turns, reflects or scales the object unevenly, a gradient fitted to the object is fixed to its fit and turns with the object and with each copy), copies: 0..1000 (0; each copy transforms the last again and is painted below it, the object on top; a group's copies each hold all its members, and a group with a member that carries a geometry, Pathfinder or 3D effect copies each member in its place; placed gradients transform with the object and with each copy), reflectX: bool (false; flips left to right), reflectY: bool (false; flips top to bottom), reference: 0..8 (4; the point of the bounds' 9-point grid it scales, rotates and reflects about: 0 top left, 4 centre, 8 bottom right), random: bool (false; each scale goes a random share of the way from 100 % to its value, each move and the angle a random share of theirs, differently for each object and the same on every redraw), objects: bool (true; Transform Objects: off, the geometry stays where it is and makes no copies, and only the two options below apply, once; on, without copies or random, the raster effects listed before this effect (Rasterize and SVG filters excepted) transform with the art whatever strokes says: their sizes scale by the mean scale, a Drop Shadow's offset turns, reflects and scales, a pixel filter's lightDirection or strokeDirection turns and reflects to the nearest choice (at a tie, the one clockwise of it; VectorCraft's own rule), and Color Halftone's channel angles turn and reflect with the art (0 to 360); so do the raster effects of the object's fills and strokes and, on a group, those of its members, of their fills and strokes and of their linked opacity masks' art, after their own Transform effects, including those that a member's own Transform effect with copies or random holds back), patterns: bool (false; Transform Patterns: pattern fills and strokes transform along; with copies the original keeps its pattern and copy k takes the transformation k times), strokes: bool (false; Scale Strokes & Effects: stroke weights and dashes, and the distances of the effects on the fills and strokes, scale by the mean scale √|scaleH·scaleV|, copy k by its k-th power; raster effects that transform with the art are not scaled again; on a fill or stroke, the effects listed after this effect in that fill's or stroke's own list keep their distances and apply to the transformed art, and with objects off so do the effects before it), moveMap?: [a, b, c, d], scaleSharesSwapped?: bool, referenceMap?: [a, b, c, d] (these three are what the placement of a placed document gave the effect: the map of a random or very long move, whether random takes the shares of the two scales swapped, and the turn or skew of the art, turned back by which the bounds hold the reference point; an edit that picks another reference drops referenceMap)}",
             json!({"scaleH": 100.0, "scaleV": 100.0, "moveH": 0.0, "moveV": 0.0, "rotate": 0.0, "copies": 0, "reflectX": false, "reflectY": false, "reference": 4, "random": false, "objects": true, "patterns": false, "strokes": false}),
         ),
         g(
@@ -631,7 +640,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.basRelief",
             "Bas Relief…",
             SKETCH,
-            "{detail: 1..15 (13; the larger, the finer the features that stay), smoothness: 1..15 (3; rounds the carving), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"bottom\"; where the light comes from)} carves the object in low relief in black and white: surfaces facing the light turn white, those turned away black, flat areas grey. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{detail: 1..15 (13; the larger, the finer the features that stay), smoothness: 1..15 (3; rounds the carving), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"bottom\"; where the light comes from)} carves the object in low relief: flat areas run from white on the side facing the light to black on the other, edges that get lighter towards the light turn white and those that get darker turn black. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"detail": 13.0, "smoothness": 3.0, "lightDirection": "bottom"}),
         ),
         r(
@@ -652,8 +661,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.chrome",
             "Chrome…",
             SKETCH,
-            "{detail: 0..10 (4; finer surface texture), smoothness: 0..10 (4; softer relief before the highlights and shadows)} treats the object as polished chrome lit from the top left: bright highlights on high points and dark shadows in low ones, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"detail": 4.0, "smoothness": 4.0}),
+            "{detail: 0..10 (4; finer relief on the surface), smoothness: 0..10 (7; evens the surface)} treats the object as polished chrome in grays: its light areas are high, its dark areas low, and the slopes between them mirror the rest of the object in bent bands, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"detail": 4.0, "smoothness": 7.0}),
         ),
         r(
             "sketch.conteCrayon",
@@ -688,8 +697,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.notePaper",
             "Note Paper…",
             SKETCH,
-            "{imageBalance: 0..50 (25; lower tones darken the emboss, higher lighten it), graininess: 0..10 (0; fibrous paper texture), relief: 0..50 (4; emboss strength in points)} embosses the object's tones on warm paper, keeping its coverage. Original visual approximation from the public Sketch effects reference; slider ranges follow the documented control names, numeric defaults are chosen for VectorCraft and are not verified against proprietary defaults (the public help pages give no numbers).",
-            json!({"imageBalance": 25.0, "graininess": 0.0, "relief": 4.0}),
+            "{imageBalance: 0..50 (25; the tone the two papers are split at, the higher, the more is dark paper), graininess: 0..10 (10; how rough the paper is), relief: 0..50 (11; how strongly the grain and the edges stand out)} cuts the object from a light and a dark gray paper with a grain, embossed and lit from the top, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"imageBalance": 25.0, "graininess": 10.0, "relief": 11.0}),
         ),
         r(
             "sketch.photocopy",
@@ -702,8 +711,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.plaster",
             "Plaster…",
             SKETCH,
-            "{imageBalance: 1..50 (20; higher values sink more of the image), smoothness: 1..15 (8; higher values soften the relief), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\")} molds the object in relief plaster and lights it from that direction; dark areas are raised and light areas recessed, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"imageBalance": 20.0, "smoothness": 8.0, "lightDirection": "top"}),
+            "{imageBalance: 1..50 (20; the tone below which areas are raised, the higher, the more is raised), smoothness: 1..15 (2; higher values simplify the shapes), lightDirection: \"bottom\"|\"bottomLeft\"|\"left\"|\"topLeft\"|\"top\"|\"topRight\"|\"right\"|\"bottomRight\" (\"top\")} molds the object in gray plaster lit from that direction: dark areas are raised as black shapes with a bright slope facing the light and a dark one behind, and the light areas run from white near the light to black far from it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"imageBalance": 20.0, "smoothness": 2.0, "lightDirection": "top"}),
         ),
         r(
             "sketch.reticulation",
@@ -723,7 +732,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "sketch.tornEdges",
             "Torn Edges…",
             SKETCH,
-            "{imageBalance: 0..50 (25; lower leaves more midtones as ink, higher as paper), smoothness: 0..15 (11; softens tones and the ragged edges), contrast: 0..20 (17; 20 is pure black and white)} redraws the object in high-contrast black and white with torn, ragged edges along its tones, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            "{imageBalance: 0..50 (25; the tone black and white are split at, the higher, the more is black), smoothness: 0..15 (11; higher values narrow the ragged edges and keep smaller pieces), contrast: 0..20 (17; 20 is pure black and white)} redraws the object in high-contrast black and white with torn, ragged edges along its tones, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
             json!({"imageBalance": 25.0, "smoothness": 11.0, "contrast": 17.0}),
         ),
         r(
@@ -758,21 +767,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.mezzotint",
             "Mezzotint…",
             PIXELATE,
-            "{type: \"fineDots\"|\"mediumDots\"|\"grainyDots\"|\"coarseDots\"|\"shortLines\"|\"mediumLines\"|\"longLines\"|\"shortStrokes\"|\"mediumStrokes\"|\"longStrokes\" (\"fineDots\")} turns each colour channel fully on or off against a random pattern of dots, lines or strokes: fully saturated colours",
+            "{type: \"fineDots\"|\"mediumDots\"|\"grainyDots\"|\"coarseDots\"|\"shortLines\"|\"mediumLines\"|\"longLines\"|\"shortStrokes\"|\"mediumStrokes\"|\"longStrokes\" (\"fineDots\")} turns each colour channel fully on or off against one random pattern of dots, lines or strokes: greys become black and white, colours fully saturated, and black and white areas get a scatter of the other",
             json!({"type": "fineDots"}),
         ),
         r(
             "pixelate.pointillize",
             "Pointillize…",
             PIXELATE,
-            "{cellSize: pt 3..300 (5)} redraws the object as randomly placed dots of its colours on a white canvas",
+            "{cellSize: pt 3..300 (5)} redraws the object as closely packed, randomly placed dots about 0.9 cellSize across on a white canvas, each in the object's colour there with every channel a little off at random; the object keeps its outline",
             json!({"cellSize": 5.0}),
         ),
         r(
             "texture.craquelure",
             "Craquelure…",
             TEXTURE,
-            "{crackSpacing: pt 2..100 (15; how far apart the cracks are), crackDepth: 0..10 (6; how deep and wide the cracks are, and how high the plates and the tones stand), crackBrightness: 0..10 (9; how brightly the plaster is lit)} paints the object on relief plaster cracked into plates and along the contours of its tones",
+            "{crackSpacing: pt 2..100 (15; how far apart the cracks are), crackDepth: 0..10 (6; how deep the cracks are and how strong the relief is, 0 leaves the object as it is), crackBrightness: 0..10 (9; how light the bottoms of the cracks are)} paints the object on cracked relief plaster lit from the top of the page, where light tones stand higher than dark ones; specks and thin lines become as bright as the art around them, in their own hue",
             json!({"crackSpacing": 15.0, "crackDepth": 6.0, "crackBrightness": 9.0}),
         ),
         r(
@@ -786,14 +795,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.mosaicTiles",
             "Mosaic Tiles…",
             TEXTURE,
-            "{tileSize: pt 2..100 (12), groutWidth: 1..15 (3; the grout is half a point wide per step), lightenGrout: 0..10 (9; how light the grout is)} lays the object in irregular tiles bevelled at their edges, with sunken grout between them",
+            "{tileSize: pt 2..100 (12), groutWidth: pt 1..15 (3; the space between tiles), lightenGrout: 0..10 (9; how light the grout is), _scaled?: object (stored when the object is scaled with its effects: the tileSize and groutWidth that this took past their ranges, which are drawn up to there)} lays the object in rough-edged square tiles with sunken grout in darker tones of its colours between them, in relief lit from the top of the page",
             json!({"tileSize": 12.0, "groutWidth": 3.0, "lightenGrout": 9.0}),
         ),
         r(
             "texture.patchwork",
             "Patchwork…",
             TEXTURE,
-            "{squareSize: pt 0..10 (4; 0 draws 1 pt squares), relief: 0..25 (8)} redraws the object in squares of the colour around their centres, raised to heights that follow its highlights and shadows, a little more or less at random, lit from the top left",
+            "{squareSize: pt 0..10 (4; the squares are 5 pt wider than this), relief: 0..25 (8; how strong the light and shade are), _scaled?: object (stored when the object is scaled with its effects: the squareSize that this took past its range, which is drawn up to there, in squares of 0.5 to 45 pt)} redraws the object in squares of the brightened colour around their centres, the brighter the higher, a little more or less at random, lit from the top of the page; the object keeps its outline, and squares there take in the white around it",
             json!({"squareSize": 4.0, "relief": 8.0}),
         ),
         r(

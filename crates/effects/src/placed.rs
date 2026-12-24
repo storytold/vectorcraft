@@ -9,7 +9,7 @@ use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Scaling, SymbolBoxes, symbol_overrides};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, PlacedDocument, Scaling, SymbolBoxes, symbol_overrides};
 
 use crate::OutlineHook;
 use crate::reshape::{SymbolNodes, instance_as_art};
@@ -54,10 +54,15 @@ pub fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
 /// bounds expansion and `shown` names the enclosing symbols. An instance `outline` leaves alone
 /// gives [`instance_as_art`]. The caller expands the remaining live art. `None` for
 /// art that placing alone draws right: without symbol instances, and without effects or at the
-/// file's size.
+/// file's size. In art that another placed document shows, the geometry effects first take the
+/// correction that [`live_art`] gives them for the Transform effects around the placed document.
+/// Raster effects stay live and only take the scale of the placement, and symbol instances with
+/// geometry effects of their own or around them in the file take no correction in their art.
 pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let resized = resized(file);
-    if !(holds_instance(&file.read.art) || resized && holds_sized_effect(&file.read.art)) {
+    let around = Later::around(file);
+    let corrected = around != Later::NONE && follows_around(&file.read.art);
+    if !(holds_instance(&file.read.art) || resized && holds_sized_effect(&file.read.art) || corrected) {
         return None;
     }
     let host = file.resources(doc);
@@ -65,6 +70,18 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     let drawn = |n: &Node| outline(n).or_else(|| drawn_instance(&symbols, n));
     // The file's art can itself be an object that evaluation replaces.
     let mut art = Node::group(NodeId(0), vec![Arc::new(file.art())]);
+    if around != Later::NONE {
+        // The art of these symbols counts as that of the others does.
+        if nodes.left() > 0 {
+            let live = LiveInstances { doc: &host, symbols: placed_symbols(file, true), nodes: SymbolNodes::default(), leave_reshaped: true };
+            live.nodes.restart_with(nodes.left());
+            live.outline_in(&mut art, &mut shown.to_vec(), 0);
+            nodes.restart_with(live.nodes.left());
+        }
+        // The art is placed after its geometry effects are applied here, so they take the
+        // correction in the file's coordinates.
+        follow_placement(&mut art, Affine::IDENTITY, around.placed_in(file.xf));
+    }
     crate::group::members_as_drawn(Some(&host), &mut art);
     members_as_art(&host, &mut art, &drawn, nodes, shown, (0, None));
     masks_as_art(&host, &mut art, &drawn, nodes, &mut MaskOwner::any(), (0, None));
@@ -78,23 +95,24 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// the art ([`follow_effects`]), and the distances of the other effects by its mean scale. Symbol
 /// instances stay live, except those that placing alone would draw differently
 /// ([`symbols_to_place`]): with a document, they become their art where [`LiveInstances`] can
-/// replace them. `None` for art that placing alone draws right.
+/// replace them. In art that another placed document shows, the effects also follow the Transform
+/// effects around the placed document, as those of the objects beside it do ([`Later::around`]).
+/// `None` for art that placing alone draws right.
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
-    let resized = resized(file);
-    let sized = resized && holds_sized_effect(&file.read.art);
-    let placed = doc.filter(|_| file.xf != Affine::IDENTITY).map(|doc| (doc, symbols_to_place(file)));
+    let around = Later::around(file);
+    let resized = resized(file) || around != Later::NONE;
+    let sized = resized && holds_sized_effect(&file.read.art) || around != Later::NONE && follows_around(&file.read.art);
+    let placed = doc.filter(|_| resized || file.xf != Affine::IDENTITY).map(|doc| (doc, placed_symbols(file, resized)));
     let placed = placed.filter(|(_, symbols)| !symbols.is_empty());
     if !sized && placed.is_none() {
         return None;
     }
     let art = file.art();
     let mut art = if let Some((doc, symbols)) = placed {
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
-        let symbols = symbols.into_iter().map(|name| format!("{prefix}{name}")).collect();
         // The file's art can itself be an instance.
         let mut root = Node::group(NodeId(0), vec![Arc::new(art)]);
         let host = file.resources(doc);
-        LiveInstances { doc: &host, symbols, nodes: SymbolNodes::default() }.outline_in(&mut root, &mut vec![], 0);
+        LiveInstances { doc: &host, symbols, nodes: SymbolNodes::default(), leave_reshaped: false }.outline_in(&mut root, &mut vec![], 0);
         root.children_mut()?.pop().map(Arc::unwrap_or_clone)?
     } else {
         art
@@ -103,17 +121,31 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
     if resized {
-        follow_placement(&mut art, file.xf.with_translation(Vec2::ZERO), Later::NONE);
+        follow_placement(&mut art, file.xf.with_translation(Vec2::ZERO), around);
     }
     Some(art)
 }
 
-/// The symbols that the art of `file` shows, in the art of other symbols too, whose art depends on
+/// [`symbols_to_place`] for the art of `file`, by the names the symbols have in that art.
+fn placed_symbols(file: &FileArt<'_>, resized: bool) -> HashSet<String> {
+    let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, file.placed.key);
+    let symbols = symbols_to_place(&file.read.doc, &file.read.art, resized, file.changes_slices());
+    symbols.into_iter().map(|name| format!("{prefix}{name}")).collect()
+}
+
+/// Whether the art of a placed document has anything that takes the correction for the Transform
+/// effects around it: effects, or a placed document, whose file can hold them.
+fn follows_around(art: &Node) -> bool {
+    holds_sized_effect(art) || holds_placed(art)
+}
+
+/// The symbols of `doc` that `art` shows, in the art of other symbols too, whose art depends on
 /// more of a placement than its instances carry: their art or that of symbols within them has
-/// pattern paints, unlinked opacity masks, or, when [`resized`], effects that have distances, or
-/// they have 9-slice guides and the placement scales them. So do the symbols with an instance that
+/// pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances or
+/// placed documents, whose files can hold such effects, or, when `changes_slices`
+/// ([`FileArt::changes_slices`]), they have 9-slice guides. So do the symbols with an instance that
 /// puts a pattern paint of its own on their art.
-fn symbols_to_place<'d>(file: &FileArt<'d>) -> HashSet<&'d str> {
+fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes_slices: bool) -> HashSet<&'d str> {
     fn shown<'d>(n: &'d Node, out: &mut Vec<&'d str>, found: &mut HashSet<&'d str>) {
         walk_with_masks(n, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -124,21 +156,18 @@ fn symbols_to_place<'d>(file: &FileArt<'d>) -> HashSet<&'d str> {
             }
         });
     }
-    let read = file.read;
-    let doc = &read.doc;
-    let resized = resized(file);
     let mut left = vec![];
     let mut found = HashSet::new();
-    shown(&read.art, &mut left, &mut found);
+    shown(art, &mut left, &mut found);
     if left.is_empty() {
         return HashSet::new();
     }
-    let sliced = if file.changes_slices() { doc.symbols_with_slices() } else { HashSet::new() };
+    let sliced = if changes_slices { doc.symbols_with_slices() } else { HashSet::new() };
     let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
     let mut shows: HashMap<&str, Vec<&str>> = HashMap::new();
     while let Some(name) = left.pop() {
         let Some(art) = symbols.get(name).filter(|_| !shows.contains_key(name)) else { continue };
-        let mut depends = sliced.contains(name) || resized && holds_sized_effect(art);
+        let mut depends = sliced.contains(name) || resized && follows_around(art);
         walk_with_masks(art, &mut |n| {
             depends |= n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
                 || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
@@ -170,6 +199,9 @@ struct LiveInstances<'a> {
     doc: &'a Document,
     symbols: HashSet<String>,
     nodes: SymbolNodes,
+    /// Whether instances with geometry effects stay, and those in a group or layer with some: the
+    /// effects are applied next, and they leave the instances' art as the canvas draws it.
+    leave_reshaped: bool,
 }
 
 impl LiveInstances<'_> {
@@ -182,7 +214,9 @@ impl LiveInstances<'_> {
         if depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !holds_instance(n) {
             return;
         }
+        let stays = self.leave_reshaped && reshaped(n);
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && !stays
             && self.symbols.contains(symbol)
             && shown.len() < vectorcraft_doc::depth::MAX_DEPTH
             && !shown.contains(symbol)
@@ -200,7 +234,7 @@ impl LiveInstances<'_> {
             art.extras_mut().shape_mode = n.extras().shape_mode;
             art.extras_mut().attrs = n.extras_mut().attrs.take();
             *n = art;
-        } else if !vectorcraft_doc::live::is_live(n) {
+        } else if !vectorcraft_doc::live::is_live(n) && !stays {
             let clip = usize::from(n.clips());
             for c in n.children_mut().into_iter().flatten().skip(clip) {
                 if holds_instance(c) {
@@ -212,6 +246,11 @@ impl LiveInstances<'_> {
             self.outline_in(Arc::make_mut(&mut mask.art), shown, depth + 1);
         }
     }
+}
+
+/// Whether `n` is a compound shape or has geometry effects of its own.
+fn reshaped(n: &Node) -> bool {
+    crate::group::has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty()
 }
 
 /// Scales the distances of the effects that [`follow_placement`] leaves alone.
@@ -228,18 +267,50 @@ const SAME: f64 = 1e-9;
 
 /// What the Transform effects that apply after an effect do to it: the linear part of their maps in
 /// the file, and once they follow the placement.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Later {
     file: Affine,
     placed: Affine,
+    /// Whether raster effects are left as they are: the art is placed once its geometry effects are
+    /// applied, and its raster effects then take the scale of the placement ([`file_art`]).
+    geometry_only: bool,
 }
 
 impl Later {
-    pub(crate) const NONE: Self = Self { file: Affine::IDENTITY, placed: Affine::IDENTITY };
+    pub(crate) const NONE: Self = Self::new(Affine::IDENTITY, Affine::IDENTITY);
+
+    const fn new(file: Affine, placed: Affine) -> Self {
+        Self { file, placed, geometry_only: false }
+    }
+
+    /// What the Transform effects around the placed document of `file` do to its art when another
+    /// placed document shows it ([`Self::stored`]), in the coordinates of `file`.
+    fn around(file: &FileArt<'_>) -> Self {
+        let Some([map, placed]) = file.around else { return Self::NONE };
+        let to_document = file.placed.xf.inverse();
+        let around = Self::new(seen_from(map, to_document * file.xf), seen_from(placed, to_document));
+        if around.file.is_finite() && around.placed.is_finite() { around } else { Self::NONE }
+    }
+
+    /// These effects, those around placed document `p` and its own in the art that another placed
+    /// document shows, for [`vectorcraft_doc::NodeExtras::placed_around`]. `a` is the linear part
+    /// of that document's placement, which `p` has taken already.
+    fn stored(self, p: &PlacedDocument, a: Affine) -> Option<Box<[Affine; 2]>> {
+        let [file, placed] = [seen_from(self.file, a.inverse() * p.xf), seen_from(self.placed, p.xf)];
+        (self != Self::NONE && file.is_finite() && placed.is_finite()).then(|| Box::new([file, placed]))
+    }
+
+    /// These effects, whose `file` is in the coordinates of a file that `xf` places, for art that
+    /// `xf` places after the geometry effects before them are applied.
+    fn placed_in(self, xf: Affine) -> Self {
+        let placed = seen_from(self.placed, xf);
+        let placed = if placed.is_finite() { Self::new(self.file, placed) } else { Self::NONE };
+        Self { geometry_only: true, ..placed }
+    }
 
     /// These effects after those of `inner`.
     fn after(self, inner: Self) -> Self {
-        Self { file: self.file * inner.file, placed: self.placed * inner.placed }
+        Self { file: self.file * inner.file, placed: self.placed * inner.placed, ..self }
     }
 
     /// The linear map an effect before them takes to draw, once they have transformed it, as `a`
@@ -254,6 +325,12 @@ impl Later {
     }
 }
 
+/// Linear map `m` in the coordinates that the linear part of `from` takes to those of `m`.
+fn seen_from(m: Affine, from: Affine) -> Affine {
+    let from = from.with_translation(Vec2::ZERO);
+    from.inverse() * m * from
+}
+
 /// Makes the raster, Transform and Twist effects of `effects` follow `a`, the linear part of the
 /// placement. `outer` is what the Transform effects of the objects around them do to them.
 pub(crate) fn follow_effects(effects: &mut [Effect], a: Affine, outer: Later) {
@@ -265,14 +342,14 @@ pub(crate) fn follow_effects(effects: &mut [Effect], a: Affine, outer: Later) {
         if e.id == TRANSFORM {
             let file = crate::raster::transform_step(e);
             follow_transform_effect(e, a, c);
-            let step = file.zip(crate::raster::transform_step(e)).map(|(file, placed)| Later { file, placed });
+            let step = file.zip(crate::raster::transform_step(e)).map(|(file, placed)| Later::new(file, placed));
             after = after.zip(step).map(|(after, step)| after.after(step));
         } else if e.id == "distort.twist" {
             if a.determinant() < 0.0 {
                 let angle = crate::util::num(&crate::merged_params(&e.id, &e.params), "angle", 10.0);
                 set_params(e, [("angle", 0.0 - angle)]);
             }
-        } else if c.is_finite() {
+        } else if c.is_finite() && !outer.geometry_only {
             crate::raster::follow_transform(e, c, later.placed);
         }
     }
@@ -290,7 +367,8 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 
 /// Makes Transform effect `e` follow `a`, the linear part of the placement: it scales, turns and
 /// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
-/// its reference point is placed at, and its move takes `moves`. A random move that turns, and one
+/// its reference point is placed at ([`crate::distort::REFERENCE_MAP`] where the bounds of the
+/// placed art do not have that point), and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
 /// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
 /// follows as the file draws it, except a random one, whose limit then applies once placed.
@@ -343,16 +421,26 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);
         e.params["reflectY"] = serde_json::json!(placed.reflect[1]);
     }
-    // The bounds of the art keep their corners under reflections and quarter turns only.
-    if keeps_axes(a) || swaps_axes(a) {
-        let at = num("reference", 4.0).clamp(0.0, 8.0) as usize;
-        let to = a * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
-        let near = SAME * largest(a);
+    // The bounds of the art keep their corners under reflections and quarter turns only. Under any
+    // other placement the effect finds its point on the bounds that the art has in its file. A move
+    // alone is the same about every point, but Random can take a part of a full turn.
+    let whole = crate::distort::reference_map(&p).map_or(a, |inner| a * inner);
+    if keeps_axes(whole) || swaps_axes(whole) {
+        let at = crate::distort::reference(&p);
+        let to = whole * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let near = SAME * largest(whole);
         let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
         let placed = step(to.y) * 3 + step(to.x);
         if placed != at {
             e.params["reference"] = serde_json::json!(placed);
         }
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(crate::distort::REFERENCE_MAP);
+        }
+    } else if whole.is_finite() && turn != Turn::NONE {
+        let [xx, xy, yx, yy, _, _] = whole.as_coeffs();
+        set_params(e, []);
+        e.params[crate::distort::REFERENCE_MAP] = serde_json::json!([xx, xy, yx, yy]);
     }
 }
 
@@ -366,6 +454,8 @@ struct Turn {
 }
 
 impl Turn {
+    const NONE: Self = Self { rotate: 0.0, scale: [100.0, 100.0], reflect: [false, false] };
+
     fn linear(self) -> Affine {
         let [x, y] = self.signed();
         Affine::rotate(-self.rotate.to_radians()) * Affine::scale_non_uniform(x, y)
@@ -438,14 +528,19 @@ fn swaps_axes(a: Affine) -> bool {
 
 /// Makes the raster, Transform and Twist effects in `n`, its opacity masks included, follow `a`, the
 /// linear part of the placement ([`follow_effects`]). `up` is what the Transform effects of the
-/// objects around `n` do to its effects.
+/// objects around `n` do to its effects. The art of a placed document in `n` is evaluated later, so
+/// the document keeps what the Transform effects do to it.
 fn follow_placement(n: &mut Node, a: Affine, up: Later) {
-    if !holds_sized_effect(n) {
+    if !(holds_sized_effect(n) || up != Later::NONE && holds_placed(n)) {
         return;
     }
     // The appearance is shared until it changes.
     let has_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
     let below = if has_effects { follow_look(&mut n.appearance, a, up) } else { up };
+    if let NodeKind::PlacedDocument(p) = &n.kind {
+        let around = below.stored(p, a);
+        n.extras_mut().placed_around = around;
+    }
     // The type path of type is drawn with its own effects before those of the type.
     if let NodeKind::Text(t) = &mut n.kind
         && let Some(path) = t.type_path_paint.as_deref_mut()
@@ -466,7 +561,7 @@ fn follow_look(look: &mut Appearance, a: Affine, up: Later) -> Later {
     let step = |fx: &[Effect]| crate::raster::contents_step(fx).unwrap_or(Affine::IDENTITY);
     let file = step(&look.effects);
     follow_effects(&mut look.effects, a, up);
-    let below = up.after(Later { file, placed: step(&look.effects) });
+    let below = up.after(Later::new(file, step(&look.effects)));
     for item in &mut look.items {
         follow_effects(item.effects_mut(), a, below);
     }
@@ -480,10 +575,11 @@ fn resized(file: &FileArt<'_>) -> bool {
 
 /// Applies the geometry effects of the objects in the opacity masks of `n` before replacing their
 /// symbol instances by the art they draw, in the coordinates of the symbols' stored art, so that
-/// placing `n` places what the masks show. Takes the objects of symbol and live art it adds,
-/// opacity masks included, from `left`, or the objects a mask gains where its effects make more. The
-/// symbol art limit applies to the mask of each object on its own. Replacements stop at the first mask
-/// past either limit. → `false` then: that mask and those after it stay as they are.
+/// placing `n` places what the masks show. Takes the objects that symbol and live art and geometry
+/// effects make, opacity masks included, from `left`: those that an effect takes away again count
+/// too. The symbol art limit applies to the mask of each object on its own. Copies past either limit
+/// are refused before they are made, and replacements stop at the first mask that needs them.
+/// → `false` then: that mask and those after it stay as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
 /// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
 /// paths without paint and effects, and of clipping paths without paint, stay as they are too, and so
@@ -495,9 +591,9 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
     }
     let symbols = doc.symbol_boxes();
     let drawn = |n: &Node| drawn_instance(&symbols, n);
-    let mut owner = MaskOwner { place: vec![], shown, left: Some(left), fits: true };
-    masks_as_art(doc, n, &drawn, &SymbolNodes::default(), &mut owner, (0, Some(parent_knockout)));
-    owner.fits
+    let nodes = SymbolNodes::default();
+    masks_as_art(doc, n, &drawn, &nodes, &mut MaskOwner { place: vec![], shown, left: Some(left) }, (0, Some(parent_knockout)));
+    !nodes.spent()
 }
 
 /// The object that [`masks_as_art`] looks at, and which objects it draws the masks of.
@@ -505,17 +601,15 @@ struct MaskOwner<'a> {
     /// The index of a member at each level from the art's root to the object.
     place: Vec<usize>,
     shown: &'a dyn Fn(&[usize]) -> bool,
-    /// The objects that all the masks can still gain, with a count of the symbol art for each mask
+    /// The objects that all the masks can still take, with a count of the symbol art for each mask
     /// from the start. With `None`, one count of the symbol art limits all of them.
     left: Option<&'a mut u64>,
-    /// No mask has passed `left` or the symbol art limit yet.
-    fits: bool,
 }
 
 impl MaskOwner<'_> {
     /// The root of art whose masks are all drawn.
     fn any() -> Self {
-        Self { place: vec![], shown: &|_| true, left: None, fits: true }
+        Self { place: vec![], shown: &|_| true, left: None }
     }
 }
 
@@ -538,18 +632,20 @@ fn draws(n: &Node, knockout: Option<bool>) -> bool {
 
 /// The `knockout` of [`draws`] for the member of `n` at an index. It is `None` where a member at 0%
 /// opacity or without paint still gives shape or paint: in a clipping path, a compound path, a live
-/// object, and a group with effects.
+/// object, a compound shape, and a group with effects or with a fill or stroke of its own.
 fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<bool> + use<> {
     let effects = |fx: &[Effect]| fx.iter().any(|e| e.visible);
     let plain = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && !n.is_compound_shape()
         && !effects(&n.appearance.effects)
-        && !n.appearance.items.iter().any(|i| effects(i.effects()));
+        && !n.appearance.items.iter().any(|i| crate::paints(i) || effects(i.effects()));
     let (clips, inside) = (n.clips(), knockout.filter(|_| plain).map(|k| n.knocks_out(k)));
     move |i| inside.filter(|_| !(clips && i == 0))
 }
 
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep, for the objects that
-/// [`draws`] keeps with `knockout` and `owner` shows.
+/// [`draws`] keeps with `knockout` and `owner` shows. Once `nodes` refuses art, the masks left stay as
+/// they are.
 fn masks_as_art(
     doc: &Document,
     n: &mut Node,
@@ -559,7 +655,7 @@ fn masks_as_art(
     (depth, knockout): (usize, Option<bool>),
 ) {
     // A symbol whose art is masked by an instance of itself gives masks in masks without end.
-    if depth >= vectorcraft_doc::depth::MAX_DEPTH || !owner.fits || !masks_change(n, knockout) {
+    if nodes.spent() || depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
         return;
     }
     let inside = member_knockout(n, knockout);
@@ -569,20 +665,19 @@ fn masks_as_art(
         }
         let available = nodes.left();
         let mut art = Node::group(NodeId(0), vec![mask.art.clone()]);
-        crate::group::members_as_drawn(Some(doc), &mut art);
-        members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
-        masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+        if members_as_drawn(doc, &mut art, nodes, IN_MASK) {
+            members_as_art(doc, &mut art, outline, nodes, &[], (0, IN_MASK));
+            masks_as_art(doc, &mut art, outline, nodes, &mut MaskOwner::any(), (depth + 1, IN_MASK));
+        }
+        if let Some(left) = owner.left.as_deref_mut() {
+            *left -= available - nodes.left();
+        }
+        // Refused part of the way: the mask stays whole as it is.
+        if nodes.spent() {
+            return;
+        }
         if let Some(art) = art.children_mut().and_then(Vec::pop) {
-            if let Some(left) = owner.left.as_deref_mut() {
-                // `nodes` does not count the objects that geometry effects make, such as copies.
-                let gained = art.count_with_masks().saturating_sub(mask.art.count_with_masks()) as u64;
-                let used = (available - nodes.left()).max(gained);
-                owner.fits = !nodes.spent() && used <= *left;
-                *left = left.saturating_sub(used);
-            }
-            if owner.fits {
-                mask.art = art;
-            }
+            mask.art = art;
         }
     }
     let clips = knockout.is_some() && n.clips();
@@ -593,6 +688,66 @@ fn masks_as_art(
             owner.place.pop();
         }
     }
+}
+
+/// The art `make` gives, with what `nodes` has left as its placement limit
+/// ([`vectorcraft_doc::live::reserve_placement_work`]). Takes the objects it reserves from `nodes`, or
+/// the count it gives with the art when that is more. `None` when they do not fit: `nodes` then
+/// refuses all art.
+fn within<T>(nodes: &SymbolNodes, make: impl FnOnce() -> (T, usize)) -> Option<T> {
+    let room = usize::try_from(nodes.left()).unwrap_or(usize::MAX);
+    let mut left = room;
+    let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, make);
+    let fits = nodes.charge_count(if made.is_some() { (room - left) as u64 } else { u64::MAX });
+    made.filter(|_| fits).map(|(art, _)| art)
+}
+
+/// Applies the geometry effects of the members of `n` ([`crate::group::members_as_drawn`]) and
+/// takes the objects they make, opacity masks included, from `nodes`: `false` when `nodes` refuses
+/// them, with only some of the effects applied. Objects that [`draws`] leaves out with `knockout`,
+/// that of `n`, stay as they are.
+fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout: Option<bool>) -> bool {
+    let mut undrawn = vec![];
+    undrawn_members(n, knockout, &mut vec![], &mut undrawn);
+    // Effects are not applied to hidden members, and the groups around these keep their members.
+    let mut aside = vec![];
+    for path in undrawn {
+        if let Some(c) = member_at(n, &path) {
+            aside.push((path, c.clone()));
+            Arc::make_mut(c).visible = false;
+        }
+    }
+    let fits = within(nodes, || (crate::group::members_as_drawn(Some(doc), n), 0)).is_some();
+    for (path, was) in aside {
+        if let Some(c) = member_at(n, &path) {
+            *c = was;
+        }
+    }
+    fits
+}
+
+/// Adds to `out` the indices, from `n` down, of the visible objects in it that [`draws`] leaves out
+/// with `knockout`, that of `n`. `path` leads to `n`.
+fn undrawn_members(n: &Node, knockout: Option<bool>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+    let inside = member_knockout(n, knockout);
+    for (i, c) in n.children().into_iter().flatten().enumerate().filter(|(_, c)| c.visible) {
+        // Every visible object without one counts, and so does all it holds.
+        let Some(k) = inside(i) else { continue };
+        path.push(i);
+        if draws(c, Some(k)) {
+            undrawn_members(c, Some(k), path, out);
+        } else {
+            out.push(path.clone());
+        }
+        path.pop();
+    }
+}
+
+/// The object of `n` that `path`, from [`undrawn_members`], leads to.
+fn member_at<'a>(n: &'a mut Node, path: &[usize]) -> Option<&'a mut Arc<Node>> {
+    let (first, rest) = path.split_first()?;
+    let c = n.children_mut()?.get_mut(*first)?;
+    if rest.is_empty() { Some(c) } else { member_at(Arc::make_mut(c), rest) }
 }
 
 /// Replaces the visible symbol instances in `n` by the art they draw, and the visible live objects
@@ -608,6 +763,7 @@ fn members_as_art(
     shown: &[String],
     (depth, knockout): (usize, Option<bool>),
 ) {
+    // With nothing left, the next replacement is refused.
     if nodes.spent() || !draws(n, knockout) || depth >= vectorcraft_doc::depth::MAX_DEPTH {
         return;
     }
@@ -616,11 +772,18 @@ fn members_as_art(
         if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
             return;
         }
-        if let Some(mut art) = outline(n).filter(|art| nodes.charge_with_masks(art)) {
-            let mut within = shown.to_vec();
-            within.push(symbol.clone());
-            crate::group::members_as_drawn(Some(doc), &mut art);
-            members_as_art(doc, &mut art, outline, nodes, &within, (depth + 1, knockout));
+        let art = within(nodes, || {
+            let art = outline(n);
+            let made = art.as_ref().map_or(0, Node::count_with_masks);
+            (art, made)
+        });
+        if let Some(mut art) = art.flatten() {
+            let mut names = shown.to_vec();
+            names.push(symbol.clone());
+            if !members_as_drawn(doc, &mut art, nodes, knockout) {
+                return;
+            }
+            members_as_art(doc, &mut art, outline, nodes, &names, (depth + 1, knockout));
             art.name = n.name.clone();
             (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
             *n = art;
@@ -629,19 +792,21 @@ fn members_as_art(
         if !(holds_instance(n) || holds_geometry(n)) {
             return;
         }
-        let mut art = if let Some(art) = crate::reshape::reshape(Some(doc), n, None) {
-            art
-        } else {
-            let mut expanded = crate::live::expanded_live_group(Some(doc), n);
-            // A distorted Repeater's boundary effects run before its own effects.
-            expanded.appearance.effects.extend(n.appearance.effects.iter().cloned());
-            expanded
-        };
         // Live evaluation draws instances without the `shown` guard, so charge its art too.
-        if art.children().is_some_and(Vec::is_empty) || !nodes.charge_with_masks(&art) {
+        let art = within(nodes, || {
+            let art = crate::reshape::reshape(Some(doc), n, None).unwrap_or_else(|| {
+                let mut expanded = crate::live::expanded_live_group(Some(doc), n);
+                // A distorted Repeater's boundary effects run before its own effects.
+                expanded.appearance.effects.extend(n.appearance.effects.iter().cloned());
+                expanded
+            });
+            let made = art.count_with_masks();
+            (art, made)
+        });
+        let Some(mut art) = art.filter(|art| art.children().is_none_or(|c| !c.is_empty())) else { return };
+        if !members_as_drawn(doc, &mut art, nodes, knockout) {
             return;
         }
-        crate::group::members_as_drawn(Some(doc), &mut art);
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
         *n = art;
     } else if let Some(children) = n.children_mut() {
@@ -652,11 +817,24 @@ fn members_as_art(
 }
 
 /// The art symbol instance `n` draws, with its transparency, opacity mask and raster effects;
-/// `None` for other objects and for an instance of a symbol the document doesn't hold.
+/// `None` for other objects, for an instance of a symbol the document doesn't hold and for one whose
+/// art does not fit the placement limit.
 fn drawn_instance(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let art = symbol_overrides::instance_art(&symbols.symbol(symbol)?.art, n);
+    let source = &symbols.symbol(symbol)?.art;
+    // The art goes in a group for the instance.
+    if !vectorcraft_doc::live::reserve_placement_work(|| source.count_with_masks().saturating_add(1)) {
+        return None;
+    }
+    let art = symbol_overrides::instance_art(source, n);
     instance_as_art(Some(symbols.document()), n, Some(&art))
+}
+
+/// Whether `n` holds a placed document, in its opacity masks included.
+fn holds_placed(n: &Node) -> bool {
+    let mut found = false;
+    walk_with_masks(n, &mut |n| found |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+    found
 }
 
 /// Whether `n` shows a symbol instance, in its opacity masks included.

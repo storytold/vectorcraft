@@ -210,8 +210,12 @@ pub(super) struct SnapChecks {
     snap_to_glyph: bool,
     /// The Alignment Guides preference.
     alignment_guides: bool,
+    /// The Snap Moved Objects by Nearest Point preference.
+    snap_moved_nearest: bool,
     /// The Snap to Tangent preference.
     snap_tangent: bool,
+    /// The Snap Moved Objects Tangent to Paths preference.
+    snap_moved_tangent: bool,
     /// The Snap to Perpendicular preference.
     snap_perpendicular: bool,
     /// The Snap to Slices preference.
@@ -231,7 +235,9 @@ impl SnapChecks {
             snap_to_pixel: view.snap_to_pixel,
             snap_to_glyph: view.snap_to_glyph,
             alignment_guides: prefs.alignment_guides,
+            snap_moved_nearest: prefs.snap_moved_nearest,
             snap_tangent: prefs.snap_tangent,
+            snap_moved_tangent: prefs.snap_moved_tangent,
             snap_perpendicular: prefs.snap_perpendicular,
             snap_to_slices: prefs.snap_to_slices,
         }
@@ -255,7 +261,9 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
         ],
         vec![
             preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
+            preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
+            preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
             preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
         ],

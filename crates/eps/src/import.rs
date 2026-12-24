@@ -101,16 +101,19 @@ pub(crate) use ai::{
     BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
     MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
     MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright,
-    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member,
-    turn_brush_art_over, warp_number,
+    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, pathfinder_command, read_brush_object, read_parsed_style,
+    read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
 };
 pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
-pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
+pub(crate) use ate::{
+    MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_SPACING_NUMBER, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, STRAIGHT_TURN,
+    record_version, spacing_share, turn_under,
+};
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
-    layered_ai, layered_ai_from,
+    layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
 pub(crate) use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
@@ -149,6 +152,8 @@ struct Dsc {
     /// Its prolog is the one VectorCraft's legacy `.ai` writer includes
     /// ([`crate::legacy_ai::PROCSET`] in `%%DocumentSuppliedResources`).
     own_legacy: bool,
+    /// The page header identifies our EPS writer. The editing program has its own creator.
+    own_eps: bool,
 }
 
 /// The four numbers of a bounding box comment's value, when it has them and they make a box
@@ -167,7 +172,7 @@ impl Dsc {
     fn read(ps: &[u8]) -> Self {
         let shared = craft_eps::Comments::read_with_header_limit(ps, craft_eps::MAX_EXTENDED_HEADER);
         let head = &ps[..ps.len().min(craft_eps::MAX_EXTENDED_HEADER)];
-        let (mut bbox, mut hires, mut atend, mut own_legacy) = (None, None, false, false);
+        let (mut bbox, mut hires, mut atend, mut own_legacy, mut own_eps) = (None, None, false, false, false);
         for raw in head.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(raw);
             let line = line.trim_end();
@@ -178,6 +183,7 @@ impl Dsc {
             if value("%%DocumentSuppliedResources:").is_some_and(|v| v.strip_prefix("procset ") == Some(crate::legacy_ai::PROCSET)) {
                 own_legacy = true;
             }
+            own_eps |= value("%%Creator:").is_some_and(|creator| creator.starts_with("VectorCraft "));
             if let Some(v) = value("%%HiResBoundingBox:") {
                 if v.starts_with("(atend)") {
                     atend = true;
@@ -207,7 +213,7 @@ impl Dsc {
                 }
             }
         }
-        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy }
+        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy, own_eps }
     }
 }
 
@@ -356,7 +362,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     let ran = run_program(ps, &dsc, page, frame);
     let drew = !ran.out.drawn.is_empty();
     let why = match (&ran.result, drew) {
-        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, dsc.illustrator, ai_file, names),
+        (Ok(()), true) if editing_data => return native::layered(ps, ran.finish(), page, trust, &dsc, ai_file, names),
         (Ok(()), true) => return Ok(ran.finish()),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, ran.fault.as_ref()),
