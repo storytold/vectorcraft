@@ -375,9 +375,11 @@ enum Place {
     Text,
 }
 
-/// The element that gives an inherited property, and whether it is part of a copy a `<use>` makes:
-/// `None` when nothing inside the part gives it.
-type Giver<'a, 'i> = Option<(XNode<'a, 'i>, bool)>;
+/// An element that gives a value to those in it, and whether it is part of a copy a `<use>` makes.
+type Source<'a, 'i> = (XNode<'a, 'i>, bool);
+
+/// The element that gives an inherited property: `None` when nothing inside the part gives it.
+type Giver<'a, 'i> = Option<Source<'a, 'i>>;
 
 /// The resources one value names, each with how many times it does.
 type Named<'a, 'i> = Rc<[(XNode<'a, 'i>, u64)]>;
@@ -458,8 +460,8 @@ struct Reader<'a, 'i, 'm> {
     own: HashMap<roxmltree::NodeId, [Own<'a>; PROPS.len()]>,
     /// The elements that give a value for `inherit`, each with the next one, by index, when it gives
     /// `inherit` too: then the value may be from either.
-    givers: Vec<(XNode<'a, 'i>, Option<usize>)>,
-    giver_at: HashMap<(roxmltree::NodeId, Option<usize>), usize>,
+    givers: Vec<(Source<'a, 'i>, Option<usize>)>,
+    giver_at: HashMap<(Source<'a, 'i>, Option<usize>), usize>,
     /// The elements whose `filter` usvg drops: a `feImage` of that filter shows them.
     unfiltered: HashSet<roxmltree::NodeId>,
     parts: Vec<Part<'a, 'i>>,
@@ -1024,22 +1026,22 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// around it.
     fn filter_bytes(&mut self, n: XNode<'a, 'i>) -> u64 {
         let taken = self.taken_there(n, FILTER);
-        let values = self.with_givers(n, taken).into_iter().filter_map(|e| self.own(e)[FILTER].value);
-        values.map(|v| v.len() as u64).sum()
+        let givers = [(n, false)].into_iter().chain(self.sources(taken));
+        givers.filter_map(|(e, _)| self.own(e)[FILTER].value).map(|v| v.len() as u64).sum()
     }
 
-    /// What gives the elements in `n` the property at index `prop` for `inherit`, by index into
-    /// [`Reader::givers`]: `n`, and `taken`, what gives it to `n`, when `n` gives `inherit`.
-    fn given_by(&mut self, n: XNode<'a, 'i>, prop: usize, taken: Option<usize>) -> Option<usize> {
-        let own = self.own(n)[prop];
+    /// What gives the elements in `source` the property at index `prop` for `inherit`, by index into
+    /// [`Reader::givers`]: `source`, and `taken`, what gives it to that, when it gives `inherit`.
+    fn given_by(&mut self, source: Source<'a, 'i>, prop: usize, taken: Option<usize>) -> Option<usize> {
+        let own = self.own(source.0)[prop];
         let taken = taken.filter(|_| own.inherits);
         if own.value.is_none() {
             return taken;
         }
         let new = self.givers.len();
-        let at = *self.giver_at.entry((n.id(), taken)).or_insert(new);
+        let at = *self.giver_at.entry((source, taken)).or_insert(new);
         if at == new {
-            self.givers.push((n, taken));
+            self.givers.push((source, taken));
         }
         Some(at)
     }
@@ -1052,16 +1054,19 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             next = if self.own(e)[prop].inherits { e.parent_element() } else { None };
             way.extend(next);
         }
-        way.into_iter().rev().fold(None, |taken, e| self.given_by(e, prop, taken))
+        way.into_iter().rev().fold(None, |taken, e| self.given_by((e, false), prop, taken))
     }
 
-    /// `n` and the elements that give it a value for `inherit`, the first of them `taken`.
-    fn with_givers(&self, n: XNode<'a, 'i>, taken: Option<usize>) -> Vec<XNode<'a, 'i>> {
-        let (mut all, mut next) = (vec![n], taken);
-        while let Some((e, after)) = next.and_then(|at| self.givers.get(at)).copied() {
-            all.push(e);
+    /// The elements that give a value for `inherit`, the first of them `taken`. After the first, each
+    /// counts as an element read: an element may be read once for each way to it when there are more.
+    fn sources(&self, taken: Option<usize>) -> Vec<Source<'a, 'i>> {
+        let (mut all, mut next) = (vec![], taken);
+        while let Some((source, after)) = next.and_then(|at| self.givers.get(at)).copied() {
+            all.push(source);
             next = after;
         }
+        let more = all.len().saturating_sub(1) as u64;
+        self.looked.set(self.looked.get().saturating_add(more.saturating_mul(searches::LOOKS)));
         all
     }
 
@@ -1070,7 +1075,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// gives. Each value is read once.
     fn functions(&mut self, n: XNode<'a, 'i>, taken: Option<usize>) -> (u64, u64) {
         let mut all = (0u64, 0u64);
-        for e in self.with_givers(n, taken) {
+        for (e, _) in [(n, false)].into_iter().chain(self.sources(taken)) {
             if let Some(value) = self.own(e)[FILTER].value {
                 let (functions, unlinked) = *self.functions.entry(e.id()).or_insert_with(|| {
                     let functions = value.matches('(').count() as u64;
@@ -1149,10 +1154,12 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     /// Links part `from`, `times` times, to what the own `clip-path`, `mask` or `filter` of `n`, or
     /// of a copy of it when `copied`, names. `inherit` takes what `taken` gives.
     fn link_own(&mut self, from: usize, n: XNode<'a, 'i>, prop: usize, taken: Option<usize>, copied: bool, times: Times) {
-        for e in self.with_givers(n, taken) {
-            let own = self.own(e)[prop];
-            let certain = e == n && !own.inherits;
-            self.link(from, prop, e, certain, certain && !copied, times);
+        let own = self.own(n)[prop];
+        self.link(from, prop, n, !own.inherits, !own.inherits && !copied, times);
+        for (e, copied) in self.sources(taken) {
+            // The only value there is: usvg drops it here too when it names a resource both are in.
+            let certain = own.value.is_none() && !self.own(e)[prop].inherits && !copied;
+            self.link(from, prop, e, false, certain, times);
         }
     }
 
@@ -1626,7 +1633,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             let own = self.own(node);
             let mut inside = taken;
             for (taken, prop) in inside.iter_mut().zip(TAKEN) {
-                *taken = if own[prop].inherits { self.given_by(n, prop, *taken) } else { None };
+                *taken = if own[prop].inherits { self.given_by((n, copied), prop, *taken) } else { None };
             }
             next.push(Step { node, place, around, taken: inside, copied: copy });
         }
@@ -3156,6 +3163,39 @@ mod tests {
             // The 1,601 elements of b, once more for the rectangle.
             assert_eq!(given(&format!("{prop}='inherit'")) - given(""), 1601 / 16, "{name}");
         }
+    }
+
+    /// usvg drops a value a `<use>` gives for `inherit` when it names the resource the `<use>` is in.
+    #[test]
+    fn a_resource_given_to_what_it_shows_itself_is_read() {
+        for (name, prop) in [("clipPath", "clip-path"), ("mask", "mask")] {
+            let body = |link: &str| {
+                let shown = format!("<defs><rect id='r' width='2' height='2' {prop}='inherit'/></defs>");
+                format!("{shown}<{name} id='m'><use href='#r' {link}/></{name}><rect width='5' height='5' {prop}='url(#m)'/>")
+            };
+            assert_read(&body(&format!("{prop}='url(#m)'")));
+            assert_eq!(counted(&body(&format!("{prop}='url(#m)'"))), counted(&body("")), "{name}");
+        }
+    }
+
+    /// Copies outside every resource aren't searched for links that lead back.
+    #[test]
+    fn copies_that_are_only_drawn_lead_nowhere_back() {
+        let symbol = "<symbol id='s'><rect id='r' width='2' height='2' fill='inherit'/></symbol>";
+        let pattern = "<pattern id='b' width='9' height='9'><use href='#s' fill='red'/></pattern>";
+        let drawn = "<use href='#s' fill='url(#b)'/>".repeat(4000);
+        // About 12,000 elements, gone through twice for the fill and once for the stroke.
+        assert!(searched(&format!("{symbol}{pattern}{drawn}")) < 4 * 12_000 / 16);
+    }
+
+    /// Two copies in each of 18 levels, each with a value of its own besides `inherit`, give the
+    /// innermost element 262,144 different ways to one: past the limit they aren't followed.
+    #[test]
+    fn many_ways_to_a_value_taken_from_uses_are_refused() {
+        let both = "filter='inherit' style='filter:none'";
+        let level = |i: usize| format!("<g id='g{i}' {both}>{}</g>", format!("<use href='#g{}' {both}/>", i + 1).repeat(2));
+        let levels: String = (0..18).map(level).collect();
+        assert_eq!(searched(&format!("<defs>{levels}<g id='g18' {both}/></defs><use href='#g0'/>")), u64::MAX);
     }
 
     /// usvg skips a `<style>` a `<use>` links to, with all it holds.

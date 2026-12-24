@@ -50,7 +50,7 @@ pub(super) fn count<'a, 'i>(reader: &mut Reader<'a, 'i, '_>, held: &Held<'a, 'i>
         }
         // Only a search that goes past the resources themselves can find a link that leads back.
         if resources.iter().any(|at| named.get(*at).is_some_and(|n| *n > 0)) {
-            looks = looks.saturating_mul(names.leading_back(held).saturating_add(1));
+            looks = looks.saturating_mul(names.leading_back(held, &resources).saturating_add(1));
         }
         all = all.saturating_add(looks);
     }
@@ -122,8 +122,9 @@ impl Names {
     }
 
     /// At most how many links lead back to where they are from: those between elements that lead to
-    /// each other.
-    fn leading_back(&self, held: &Held) -> u64 {
+    /// each other. usvg finds only those in one of the `resources`, or in an element something names:
+    /// the other copies of an element, such as those drawn, don't count.
+    fn leading_back(&self, held: &Held, resources: &[usize]) -> u64 {
         // The values follow the elements.
         let first = held.to.len();
         let elements = held.to.iter().zip(&self.of).map(|(to, value)| to.iter().copied().chain(value.map(|value| first + value)).collect());
@@ -137,7 +138,14 @@ impl Names {
                 }
             }
         }
-        let links = self.of.iter().zip(&held.times).enumerate().filter_map(|(at, (value, times))| Some((at, (*value)?, times)));
+        let mut searched = vec![false; held.to.len()];
+        for at in resources.iter().chain(self.values.iter().flat_map(|value| &value.names)) {
+            if let Some(searched) = searched.get_mut(*at) {
+                *searched = true;
+            }
+        }
+        let times = held.times_in(&searched);
+        let links = self.of.iter().zip(&times).enumerate().filter_map(|(at, (value, times))| Some((at, (*value)?, times)));
         let back = links.filter(|(at, value, _)| group_of.get(*at) == group_of.get(first + value));
         back.fold(0u64, |sum, (_, value, times)| {
             let names = self.values.get(value).map_or(1, |value| value.most);
@@ -231,6 +239,25 @@ impl<'a, 'i> Held<'a, 'i> {
             }
         }
         Held { elements, index, to, order, sizes, times }
+    }
+
+    /// How many times usvg makes each element as one of those `inside`, or in one of them.
+    fn times_in(&self, inside: &[bool]) -> Vec<u64> {
+        let mut all = vec![0u64; self.elements.len()];
+        for at in &self.order {
+            if inside.get(*at) == Some(&true)
+                && let (Some(n), Some(times)) = (all.get_mut(*at), self.times.get(*at))
+            {
+                *n = *times;
+            }
+            let n = all.get(*at).copied().unwrap_or(0);
+            for to in self.to.get(*at).into_iter().flatten() {
+                if let Some(sum) = all.get_mut(*to) {
+                    *sum = sum.saturating_add(n);
+                }
+            }
+        }
+        all
     }
 
     /// The index of `n`, of the one outside a text when there are two.
