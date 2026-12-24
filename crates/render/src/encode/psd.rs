@@ -795,6 +795,12 @@ impl Parts<'_> {
             return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
+        if !n.visible {
+            // The merged image doesn't draw it, so the files placed in it are read here, before what
+            // blends in it is measured ([`Self::over`]).
+            self.base.layers = vec![Arc::new(Node { visible: true, ..n.clone() })];
+            crate::placed_document::read_drawn_files(&super::template_sublayers_drawn(&self.base));
+        }
         self.add_parts(n)?;
         if !drawn(n) {
             // Nothing in it shows: it is below nothing, and blends with nothing.
@@ -956,8 +962,7 @@ impl Parts<'_> {
         let whole = reaches_beyond(&layer);
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
-        // `base` is drawn as it is held. The files placed in a layer hidden in the document are read
-        // here for the first time.
+        // `base` is drawn as it is held.
         let bounds = if whole { Some(self.canvas()) } else { super::read_output_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };

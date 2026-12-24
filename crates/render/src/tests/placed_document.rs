@@ -1548,6 +1548,34 @@ fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
     assert!(!read(hidden), "nothing draws it");
 }
 
+/// The brush art of a placed file in a hidden layer paints over the orange on the layer below: with
+/// its own blend mode it is a layer of its own in the first PSD, before anything read the file.
+#[test]
+fn a_psd_splits_out_the_blending_brush_art_of_a_file_in_a_hidden_layer_not_read_yet() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "psd-hidden-nib";
+    let mut d = Document::new(100.0, 60.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"nib hidden".to_vec()));
+    let orange = Appearance::basic(Paint::solid(Color::rgb8(255, 128, 0)), Paint::None, 0.0);
+    let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 60.0)), orange);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, below).unwrap();
+    // The 20 pt nib on the left edge of the file, at x 57, paints to x 47.
+    let mut placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((57.0, 20.0)));
+    placed.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut shading = Node::layer(d.alloc_id(), "Shading", vectorcraft_doc::LayerColor::Preset(1));
+    shading.visible = false;
+    shading.children_mut().unwrap().push(Arc::new(placed));
+    d.layers.push(Arc::new(shading));
+
+    let psd = encode::psd::PsdOptions { hidden_layers: true, embed_icc: false, ..Default::default() };
+    let opts = encode::RasterExportOptions { psd, ..Default::default() };
+    let (file, report) = Renderer::new().export_psd(&d, Rect::new(0.0, 0.0, 100.0, 60.0), &opts).unwrap();
+    assert!(file.windows(8).any(|w| w == b"8BIMmul "), "no layer multiplies");
+    assert!(report.lost.is_empty(), "{:?}", report.lost);
+}
+
 /// A placed file that shows one file twice, first through a link it can't be read by: the second link
 /// is tried too.
 #[test]
