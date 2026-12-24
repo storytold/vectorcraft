@@ -9,8 +9,12 @@
 //!
 //! These are not reported:
 //!
-//! - A closure that asks for any ink, such as `p[3] > 0` or `*p != WHITE`, or for one channel.
-//! - A test that uses the picture again: it reads a pixel of it, or compares it with another picture.
+//! - A closure that asks for any ink, such as `p[3] > 0`, `*p != WHITE` or an upper limit on each channel, or
+//!   for one channel.
+//! - A test that also asserts that no pixel of another picture has the color.
+//! - A test that uses the picture for anything else, because that can check the place: it reads a pixel or
+//!   the size, compares it with another picture, gives it to other code (also a `&mut` that draws into it),
+//!   or goes on using the value whose method drew it (`s` in `s.render()`).
 //! - Pixels that a range, a `filter`, a `skip` or a `take` selects.
 //! - An `.any(…)` over the paints of a list of paths or swatches, where the color can be the whole claim.
 //! - A closure passed by name, a picture that a loop, a pattern or a parameter gives, and an assertion in a
@@ -21,15 +25,21 @@ use super::fill_presence::{Asked, only_asked, repeats};
 use super::flow::{Span, arguments, receiver, unborrowed};
 use super::{File, Hit, Rule, calls_at, contains, is_ident, norm};
 
-/// How a test reaches every pixel of a picture.
-const PIXELS: &[&str] = &[".pixels()", ".pixels.iter()", ".as_chunks::<4>().0.iter()", ".chunks_exact(4)", ".chunks(4)"];
-
-/// The bytes of a picture, before `chunks(4)`.
-const BYTES: &[&str] = &[".pixels", ".rgba"];
+/// How a test reaches every pixel of a picture. Other lists of numbers have `chunks(4)` as well.
+const PIXELS: &[&str] = &[
+    ".pixels()",
+    ".pixels.iter()",
+    ".pixels.as_chunks::<4>().0.iter()",
+    ".pixels.chunks_exact(4)",
+    ".pixels.chunks(4)",
+    ".rgba.as_chunks::<4>().0.iter()",
+    ".rgba.chunks_exact(4)",
+    ".rgba.chunks(4)",
+];
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
-    if !contains(m, b"any(") || !contains(m, b"pixels") && !contains(m, b"chunks") {
+    if !contains(m, b"any(") || !contains(m, b"pixels") && !contains(m, b"rgba") {
         return vec![];
     }
     only_asked(file, Rule::ColorPresence, "this color anywhere in the picture passes this check", asked)
@@ -48,15 +58,10 @@ fn asked(m: &[u8], part: Span) -> Option<Asked> {
     if !asks_for_a_color(&norm(&m[pipe + 1..params]), &norm(&m[params + 1..close])) {
         return None;
     }
-    // Not `img.pixels[..160].chunks(4)`.
-    let picture = without(m, (whole.0, receiver(m, any).1), PIXELS).filter(|&(_, to)| m[to - 1] != b']')?;
-    Some(Asked { list: without(m, picture, BYTES).unwrap_or(picture), whole })
-}
-
-/// The expression in front of the one of `ends` that `span` ends with.
-fn without(m: &[u8], (from, to): Span, ends: &[&str]) -> Option<Span> {
-    let at = (from..to).filter(|&at| m[at] == b'.').find(|&at| ends.iter().any(|end| repeats(m, at, end) == Some(to)))?;
-    Some(receiver(m, at + 1)).filter(|front| front.0 == from && front.1 > from)
+    let end = receiver(m, any).1;
+    let at = (whole.0..end).filter(|&at| m[at] == b'.').find(|&at| PIXELS.iter().any(|pixels| repeats(m, at, pixels) == Some(end)))?;
+    let list = receiver(m, at + 1);
+    (list.0 == whole.0 && list.1 > list.0).then_some(Asked { list, whole })
 }
 
 /// Whether a closure with the parameter `pattern` and the body `body` asks for a color of a pixel.
@@ -69,16 +74,28 @@ fn asks_for_a_color(pattern: &str, body: &str) -> bool {
     if terms().any(|term| term.split_once("==").is_some_and(|(pixel, color)| is_pixel(pixel, name) && is_color(color))) {
         return true;
     }
-    // `p[0]`, `p.0[0]` and `p.r()`: the place in `at` is after the name.
-    let reads = |channel: &str| {
-        body.match_indices(name).any(|(at, _)| {
-            let alone = !body[..at].bytes().last().is_some_and(is_ident);
-            let rest = &body[at + name.len()..];
-            alone && rest.strip_prefix(".0").unwrap_or(rest).starts_with(channel)
-        })
-    };
-    let channels = [["[0]", ".r()"], ["[1]", ".g()"], ["[2]", ".b()"]].iter().filter(|names| names.iter().any(|channel| reads(channel))).count();
-    channels > 1 && body.contains(['<', '>'])
+    let (mut limited, mut dark) = ([false; 3], true);
+    for term in terms().filter(|term| !term.contains("abs_diff")) {
+        // `p[0]`, `p.0[0]` and `p.r()` in the term.
+        let reads = |channel: &str| {
+            term.match_indices(name).any(|(at, _)| {
+                let alone = !term[..at].bytes().last().is_some_and(is_ident);
+                let rest = &term[at + name.len()..];
+                alone && rest.strip_prefix(".0").unwrap_or(rest).starts_with(channel)
+            })
+        };
+        let read = [["[0]", ".r()"], ["[1]", ".g()"], ["[2]", ".b()"]].map(|names| names.iter().any(|channel| reads(channel)));
+        let several = read.iter().filter(|&&read| read).count() > 1;
+        // `p[0] == p[1]` is a gray.
+        let level = term.split_once("==").map(|(_, level)| level.starts_with(|c: char| c.is_ascii_digit()));
+        if !level.unwrap_or(term.contains(['<', '>'])) || several && level.is_some() {
+            continue;
+        }
+        // Dark ink has an upper limit on each channel.
+        dark &= !several && level.is_none() && term.contains('<') || !read.contains(&true);
+        limited = std::array::from_fn(|i| limited[i] || read[i]);
+    }
+    !dark && limited.iter().filter(|&&limited| limited).count() > 1
 }
 
 /// Whether `text` is the pixel `name` as a whole, or its red, green and blue.
@@ -92,7 +109,9 @@ fn is_color(text: &str) -> bool {
     if text.starts_with('[') {
         return text != "[0,0,0,0]" && text != "[0;4]";
     }
-    text.contains("Color32::") && !text.contains("TRANSPARENT") || !text.is_empty() && text.bytes().all(is_ident)
+    // Not `v == 255`, which asks for a byte.
+    let local = text.bytes().all(is_ident) && text.starts_with(|c: char| !c.is_ascii_digit());
+    text.contains("Color32::") && !text.contains("TRANSPARENT") || local
 }
 
 #[cfg(test)]
@@ -119,6 +138,7 @@ mod tests {
             "assert!(image(&stroke).pixels.iter().any(|c| c.g() > 100 && c.r() < 60 && c.b() < 60), \"the stroke shows\");",
             "let img = image(&g);\nassert!(img.pixels.iter().any(|p| *p == Color32::RED));",
             "let img = image(&g);\nassert!(img.pixels.iter().any(|&p| p == red));",
+            "let img = open(&png);\nassert!(img.pixels().any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0));",
             "let plain = render(r);\nassert!(plain.pixels.iter().any(|p| i32::from(p.b()) > i32::from(p.r()) + 40));",
             // Two colors, each anywhere.
             "let img = open(&png);\nassert!(img.pixels().any(|p| p.0 == red));\nassert!(img.pixels().any(|p| p.0 == teal));",
@@ -134,6 +154,11 @@ mod tests {
             "let img = draw(&d);\nassert!(img.pixels.chunks(4).any(|p| p[3] > 0 && p[0] < 128));",
             "let img = draw(&d);\nassert!(img.pixels.iter().any(|p| *p != Color32::WHITE));",
             "let img = draw(&d);\nassert!(img.pixels().any(|p| p[0] != p[1]));",
+            "let img = draw(&d);\nassert!(img.pixels().any(|p| p[0] == p[1] && p[3] == 255));",
+            "let img = draw(&d);\nassert!(img.pixels().any(|p| p[0].abs_diff(p[1]) > 8));",
+            "let img = draw(&d);\nassert!(img.pixels().any(|p| p[0] < 128 && p[1] < 128 && p[2] < 128 && p[3] > 0));",
+            // One byte of a picture that is a list of bytes.
+            "let img = draw(&d);\nassert!(img.pixels.iter().any(|&v| v == 255));",
             "let img = draw(&d);\nassert!(img.pixels().any(|p| p.0 == [0, 0, 0, 0]));",
             "let img = draw(&d);\nassert!(img.pixels.iter().any(|p| *p == Color32::TRANSPARENT));",
             "let img = draw(&d);\nassert!(!img.pixels().any(|p| p.0 == [255, 0, 0, 255]));",
@@ -141,6 +166,12 @@ mod tests {
             "assert!(paths.iter().any(|p| p.color == [255, 255, 255]));",
             "assert!(fills.iter().any(|c| *c == red));",
             "assert!(bytes.windows(4).any(|w| w == magic));",
+            "assert!(bytes.chunks(4).any(|w| w == magic));",
+            "assert!(coords.chunks_exact(4).any(|r| r[0] > 10.0 && r[1] < 5.0));",
+            // The red goes away.
+            "assert!(png(&mut s).pixels().any(|p| p.0 == red));\nhide(&mut s);\nassert!(!png(&mut s).pixels().any(|p| p.0 == red));",
+            "let corner = crop_imm(&img, 10, 10, 5, 5).to_image();\nassert!(corner.pixels().any(|p| p.0 == [255, 0, 0, 255]));",
+            "let (mut s, id) = fixture();\nassert!(s.picture().pixels().any(|p| p.0 == [255, 0, 0, 255]));",
         ] {
             assert_eq!(in_test(body), 0, "{body}");
         }
@@ -150,7 +181,7 @@ mod tests {
     fn a_test_that_looks_at_the_picture_again_is_not_reported() {
         let asked = "let img = draw(&d);\nassert!(img.pixels.chunks(4).any(|p| p[0] > 200 && p[1] < 60), \"{:?}\", img);";
         assert_eq!(in_test(asked), 1, "the message is not a look");
-        for look in ["assert_eq!(img.pixel(20, 30), [255, 0, 0, 255]);", "assert!(restored == img);", "check(&img);"] {
+        for look in ["assert_eq!(img.pixel(20, 30), [255, 0, 0, 255]);", "assert!(restored == img);", "check(&img);", "wide(img.width());"] {
             assert_eq!(in_test(&format!("{asked}\n{look}")), 0, "{look}");
         }
         assert_eq!(in_test(&format!("{asked}\nassert_eq!(other.pixel(20, 30), [255, 0, 0, 255]);")), 1, "another picture");

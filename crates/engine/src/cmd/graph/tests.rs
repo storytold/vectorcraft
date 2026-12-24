@@ -4948,7 +4948,7 @@ fn series_colours_survive_native_save_open_and_export() {
     let third = group(n, "Series 3").children().unwrap().first().unwrap();
     assert_eq!(third.appearance.fill_paint().color().unwrap().to_hex(), "#cccccc");
     let [red, teal] = ["2024", "2025"].map(|series| group(n, series).children().unwrap()[0].geometric_bounds().unwrap().center());
-    let svg =s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
     let svg = svg["text"].as_str().unwrap();
     assert!(svg.contains("#ff0000") && svg.contains("#008080"));
     let png = dir.join("palette.png");

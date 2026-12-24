@@ -11,11 +11,13 @@
 //! These are not reported:
 //!
 //! - A closure that looks at anything else, such as the color, the bounds or the name of the entry.
-//! - A list that a `filter` of the chain, of its `let` or of a function of the file it calls narrows.
+//! - A list that a `filter`, `skip` or `take` of the chain, of its `let` or of a function of the file it calls narrows.
 //! - A test that uses the list for more than its length or a second such assertion: a loop over it, an
 //!   entry taken from it, or a call that gets it. A list that is written as an expression counts as used
 //!   when the test has the same expression again, also for another value of its names, unless it has a
 //!   `&mut`, which can give another list each time.
+//! - A test that also asserts that no entry of another list passes the same closure, as before and after a
+//!   command that removes the fill.
 //! - A closure passed by name, a list that a loop, a pattern or a parameter gives, and an assertion in a
 //!   function that the test calls.
 
@@ -25,6 +27,9 @@ use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident
 
 /// The names of a tuple's entry that says whether its path is filled.
 const FLAGS: &[&str] = &["fill", "filled", "is_filled", "has_fill"];
+
+/// Steps that select some of the entries of a list, or a part of a picture.
+const NARROWS: &[&str] = &[".filter(", ".filter_map(", ".skip(", ".skip_while(", ".take(", ".take_while(", "crop", "sub_image", ".view("];
 
 /// An `.any(…)` over the entries of a list.
 pub(super) struct Asked {
@@ -64,8 +69,20 @@ pub(super) fn only_asked(file: &File, rule: Rule, note: &str, asked: fn(&[u8], S
             };
             idle.extend(a.args.iter().skip(operands));
         }
+        // `assert!(!after.iter().any(…))` with the same closure: the test is about whether there is an entry.
+        let closure = |asked: &Asked| {
+            let text = norm(&m[asked.whole.0..asked.whole.1]);
+            text.rsplit_once(".any(").map(|(_, closure)| closure.to_owned())
+        };
+        let conditions = calls.iter().filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str())).filter_map(|a| a.args.first());
+        let denied: Vec<_> = conditions
+            .flat_map(|&condition| parts(m, condition))
+            .map(|(from, to)| (skip_ws(m, from), to))
+            .filter(|&(from, _)| m[from] == b'!')
+            .filter_map(|(from, to)| closure(&asked(m, (from + 1, to))?))
+            .collect();
         for (at, condition, asked) in &found {
-            if used_again(file, &all, t, asked.list, &idle) {
+            if closure(asked).is_some_and(|closure| denied.contains(&closure)) || used_again(file, &all, t, asked.list, &idle) {
                 continue;
             }
             let mut hit = file.hit(*at, rule, &t.name, note.to_owned());
@@ -137,7 +154,7 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
     }
     let text = norm(&m[list.0..list.1]);
     // Also in a function or a closure of the file that gives the list.
-    let narrows = |(from, to): Span| contains(&m[from..to], b".filter(") || contains(&m[from..to], b".filter_map(");
+    let narrows = |(from, to): Span| NARROWS.iter().any(|step| contains(&m[from..to], step.as_bytes()));
     let calls = calls_at(m, list.0, list.1).into_iter().filter(|(.., method)| !method);
     if narrows(list) || calls.flat_map(|(at, name, _)| called(file, all, &name, at)).any(|i| narrows(all[i].body)) {
         return true;
@@ -157,7 +174,8 @@ fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Spa
         return locals(m, (value.1, t.close)).into_iter().any(|(at, own)| own == name && outside(at) && same(at) && !measured(at))
             || used_again(file, all, t, value, &idle);
     }
-    if field {
+    // A parameter, or a name that a loop or a pattern binds.
+    if field || matches!(local, Some((_, Some(_)))) {
         return true;
     }
     // `held(&mut s)` can give another list after each step of the test.
