@@ -7645,13 +7645,8 @@ pub(crate) fn blend_expand_with(
         return None;
     }
     let k = keys.len();
-    let drawn_key = |n: &Arc<Node>| {
-        let mut key = (**n).clone();
-        crate::open_fills::settle_key(&mut key);
-        key
-    };
     if k < 2 {
-        return Some(keys.iter().map(drawn_key).collect());
+        return Some(keys.iter().map(|n| (**n).clone()).collect());
     }
     let CountedBlend { rail, steps: counts, mut pairs } = counted.unwrap_or_else(|| CountedBlend::new(keys, spec));
     let stored = stored_matches(keys, spec);
@@ -7659,7 +7654,7 @@ pub(crate) fn blend_expand_with(
     let pair_count = counts.iter().take(k - 1).filter(|&&n| n > 0).count().max(1);
     let share = RING_WORK / pair_count;
     for (i, a) in keys.iter().enumerate() {
-        let mut key = drawn_key(a);
+        let mut key = (**a).clone();
         if let Some(r) = &rail {
             r.place(&mut key, i, 0.0);
         }

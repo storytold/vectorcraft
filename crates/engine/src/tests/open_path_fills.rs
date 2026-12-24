@@ -1300,16 +1300,23 @@ fn expand_appearance_keeps_the_fill_under_path_effects_that_do_not_close_a_path(
     let mut effects = 0;
     doc(&s).walk(|n| effects += n.appearance.effects.len());
     assert_eq!(effects, 0, "the dashes are baked");
-    // Nor those of a symbol instance the fill of a stroked path in its symbol.
-    let mut s = session();
-    let path = filled(&mut s, BENT);
-    stroked(&mut s, path);
-    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [path.0]}))["id"].as_u64().unwrap());
-    own_effect(&mut s, instance, effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4})));
-    set(&mut s, true);
-    on(&mut s, "effect.expandAppearance", &[instance], json!({}));
-    let found = paths(doc(&s));
-    assert!(found.iter().any(|(p, fill, _)| *fill && p.subpaths.iter().all(|sp| !sp.closed)), "{found:?}");
+    // Nor those of a symbol instance the fill of a stroked path in its symbol, alone or with a closed one.
+    for beside in [None, Some("M10 60 L30 60 L30 80 L10 80 Z")] {
+        let mut s = session();
+        let path = filled(&mut s, BENT);
+        stroked(&mut s, path);
+        let mut art = vec![path.0];
+        art.extend(beside.map(|d| filled(&mut s, d).0));
+        let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": art}))["id"].as_u64().unwrap());
+        own_effect(&mut s, instance, effect("addon.path.dashes", json!({"dash1": 8, "gap1": 4})));
+        set(&mut s, true);
+        on(&mut s, "effect.expandAppearance", &[instance], json!({}));
+        let found = paths(doc(&s));
+        let right = |p: &PathData| p.bounds().is_some_and(|b| b.x1 > 60.0);
+        let kept = found.iter().any(|(p, fill, _)| *fill && right(p) && p.subpaths.iter().all(|sp| !sp.closed));
+        assert!(kept, "beside {beside:?}: {found:?}");
+        assert!(!shows(&picture(&s), INSIDE), "beside {beside:?}");
+    }
     // Close Path does close it: the art has no fill that was not drawn.
     let mut s = session();
     let path = filled(&mut s, BENT);
@@ -1534,6 +1541,140 @@ fn a_blend_of_mixed_paths_does_not_fill_the_open_subpaths_that_an_effect_closes(
     assert_eq!(probes.map(|p| shows(&picture(&s), p)), [true; 4]);
     set(&mut s, true);
     assert_eq!(probes.map(|p| shows(&picture(&s), p)), [false, false, false, true]);
+}
+
+fn transform(params: Value) -> Effect {
+    effect("distort.transform", params)
+}
+
+/// Turned half around the middle of [`MIXED`], its square is here.
+const TURNED_SQUARE: Point = Point::new(75.0, 25.0);
+/// And its open corner covers this, as does the band that Offset Path makes of that corner.
+const TURNED_CORNER: Point = Point::new(12.0, 25.0);
+
+/// The effects of a path of open and closed subpaths reshape all of it, so its fill is where it is with
+/// the setting off. Only the closed subpaths have it, also after an effect that closes the open ones.
+#[test]
+fn the_fill_of_the_closed_subpaths_stays_where_the_effects_of_the_whole_path_put_it() {
+    let turn = || transform(json!({"rotate": 180}));
+    // The effects of the path, and those of its fill.
+    let cases = [
+        (vec![], vec![turn()]),
+        (vec![turn()], vec![]),
+        (vec![offset(5.0), turn()], vec![]),
+        (vec![offset(5.0)], vec![turn()]),
+        (vec![], vec![offset(5.0), turn()]),
+        (vec![offset(5.0)], vec![transform(json!({"rotate": 180, "strokes": true}))]),
+        (vec![offset(5.0), transform(json!({"rotate": 180, "strokes": true}))], vec![]),
+    ];
+    for (own, row) in cases {
+        let what = format!("{own:?}, fill {row:?}");
+        let mut s = session();
+        let id = filled(&mut s, MIXED);
+        own.into_iter().for_each(|e| own_effect(&mut s, id, e));
+        row.into_iter().for_each(|e| fill_effect(&mut s, id, e));
+        let probes = |s: &Session| [TURNED_SQUARE, TURNED_CORNER].map(|p| shows(&picture(s), p));
+        assert_eq!(probes(&s), [true, true], "{what}: the setting is off");
+        set(&mut s, true);
+        assert_eq!(probes(&s), [true, false], "{what}: as drawn");
+        on(&mut s, "effect.expandAppearance", &[id], json!({}));
+        assert_eq!(probes(&s), [true, false], "{what}: expanded");
+    }
+}
+
+/// Convert to Shape makes one rectangle of the whole path, for its fill as for its stroke.
+#[test]
+fn the_fill_of_a_converted_shape_reaches_its_stroke() {
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    own_effect(&mut s, id, effect("convertToShape.rectangle", json!({"extraW": 0, "extraH": 0})));
+    let at = Point::new(50.0, 25.0);
+    assert!(shows(&picture(&s), at), "the setting is off");
+    set(&mut s, true);
+    assert!(shows(&picture(&s), at), "as drawn");
+}
+
+/// Each copy of a path with a gradient fill is an object of its own. The copies turn around the middle
+/// of the whole path, and none has a fill in the band that Offset Path makes of the open corner.
+#[test]
+fn the_copies_of_a_gradient_filled_path_fill_only_its_closed_subpaths() {
+    // The copies, and the point in one that the setting leaves out, if the copies do not cover it.
+    for (copies, shown, hidden) in [
+        (json!({"rotate": 180, "copies": 1}), TURNED_SQUARE, None),
+        (json!({"moveV": 45, "copies": 1}), Point::new(25.0, 70.0), Some(Point::new(92.0, 70.0))),
+    ] {
+        let mut s = session();
+        let id = filled(&mut s, MIXED);
+        run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+        own_effect(&mut s, id, offset(5.0));
+        own_effect(&mut s, id, transform(copies.clone()));
+        let r = picture(&s);
+        assert!(shows(&r, shown) && hidden.is_none_or(|p| shows(&r, p)), "{copies}: the setting is off");
+        set(&mut s, true);
+        for what in ["as drawn", "expanded"] {
+            let r = picture(&s);
+            assert!(shows(&r, IN_SQUARE) && shows(&r, shown), "{copies}: {what}");
+            assert!(hidden.is_none_or(|p| !shows(&r, p)), "{copies}: {what}");
+            if what == "as drawn" {
+                on(&mut s, "effect.expandAppearance", &[id], json!({}));
+            }
+        }
+    }
+}
+
+/// Expand of a gradient fill alone takes the closed subpaths as they are before the path's effects.
+#[test]
+fn expand_of_a_gradient_fill_leaves_out_an_open_subpath_that_an_effect_closes() {
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    own_effect(&mut s, id, offset(5.0));
+    own_effect(&mut s, id, transform(json!({"rotate": 180})));
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
+    assert_eq!([TURNED_SQUARE, TURNED_CORNER].map(|p| shows(&picture(&s), p)), [true, false]);
+}
+
+/// An effect of a path in a symbol closes it, and one of the instance does not: Expand Appearance
+/// fills nothing that was not drawn.
+#[test]
+fn expand_appearance_of_an_instance_fills_no_path_that_an_effect_in_its_symbol_closes() {
+    let mut s = session();
+    let path = filled(&mut s, BENT);
+    stroked(&mut s, path);
+    own_effect(&mut s, path, offset(5.0));
+    let instance = NodeId(run(&mut s, "symbol.new", json!({"name": "Mark", "ids": [path.0]}))["id"].as_u64().unwrap());
+    own_effect(&mut s, instance, transform(json!({"moveH": 1})));
+    // In the band that Offset Path makes of the right edge of the path.
+    let band = Point::new(80.0, 45.0);
+    assert!(shows(&picture(&s), band), "the setting is off");
+    set(&mut s, true);
+    assert!(!shows(&picture(&s), band), "as drawn");
+    on(&mut s, "effect.expandAppearance", &[instance], json!({}));
+    assert!(!shows(&picture(&s), band), "expanded");
+}
+
+/// An effect of its fill shapes what a clipping path clips to, whether the fill shows or not.
+#[test]
+fn an_open_clipping_path_clips_to_what_an_effect_makes_of_its_hidden_fill() {
+    // The effect, and a point outside the path that it adds to what the path clips to: below it, and
+    // in the band around its right edge.
+    for (e, added) in [(transform(json!({"moveV": 20})), Point::new(77.0, 80.0)), (offset(5.0), Point::new(83.0, 45.0))] {
+        let what = e.id.clone();
+        let mut s = session();
+        let rect = filled(&mut s, "M0 0 L100 0 L100 100 L0 100 Z");
+        let clip = filled(&mut s, BENT);
+        on(&mut s, "object.clippingMask.make", &[rect, clip], json!({}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [clip.0]}));
+        let probes = |s: &Session| [added, Point::new(30.0, 80.0)].map(|p| shows(&picture(s), p));
+        assert_eq!(probes(&s), [false, false], "{what}: the path alone");
+        fill_effect(&mut s, clip, e);
+        assert_eq!(probes(&s), [true, false], "{what}: the setting is off");
+        set(&mut s, true);
+        assert_eq!(probes(&s), [true, false], "{what}: as drawn");
+        on(&mut s, "effect.expandAppearance", &[clip], json!({}));
+        assert_eq!(probes(&s), [true, false], "{what}: expanded");
+    }
 }
 
 /// A clipping path clips as before.

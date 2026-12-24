@@ -1040,6 +1040,8 @@ pub(crate) fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     let (path, _) = node_path(l)?;
     let (g, carry) = apply_geometry_carrying(&l.appearance.effects, &path, path.bounds()?, &GeomContext { doc: Some(doc), ..GeomContext::of(l) });
     let mut m = with_path(l, g);
+    // A fill that paints only the closed subpaths goes by those the path had before its effects.
+    vectorcraft_render::effects::keep_parts(l, &mut m, Some(doc));
     // Its gradients move with the outline, as the canvas paints them.
     if carry.moves(&m.appearance) {
         carry.apply(&mut m.appearance);

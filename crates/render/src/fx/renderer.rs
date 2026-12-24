@@ -691,7 +691,7 @@ impl Renderer {
             self.outline_shape(ctx, f, g, rule);
             return;
         }
-        let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
+        let gctx = GeomContext { doc: Some(f.symbols.document()), source: Some(n), ..GeomContext::of(paints) };
         // `paints` hides the Transform effects that did not move `g`.
         let rfx = effects::raster_effects(&paints.appearance.effects);
         // Document-space reach of the painted geometry (strokes, arrowheads…).

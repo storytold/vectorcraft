@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
+use vectorcraft_doc::open_fills;
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
@@ -2494,7 +2495,9 @@ fn as_art_opts(
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
         let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
-        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
+        let mut art = copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None)?;
+        split_parts(&mut art, paint_doc);
+        return Some(with_attributes(dressed_keeping_effects(art, n), n));
     }
     let fx = geometry_effects(n);
     let mut art = match &n.kind {
@@ -2593,6 +2596,7 @@ fn as_art_opts(
         hoist_copies(&mut art);
     }
     transform_items(&mut art, paint_doc);
+    split_parts(&mut art, paint_doc);
     // Type and symbols in perspective: the art projected onto their plane.
     if let Some(h) = n.projection() {
         project_leaves(&mut art, &h, paint_doc);
@@ -2775,8 +2779,9 @@ pub fn outer_effects(n: &Node) -> &[Effect] {
 }
 
 /// A group with `n`'s id holding `n` without its lock, transparency, opacity mask and effects: the
-/// one piece that `n`'s own geometry effects reshape. The art made of it takes `n`'s lock
-/// ([`dressed`]), so its copies are unlocked.
+/// one piece that `n`'s own geometry effects reshape. Its fills that paint only some of its subpaths
+/// keep those ([`crate::geometry::start_parts`]) until [`split_parts`]. The art made of it takes `n`'s
+/// lock ([`dressed`]), so its copies are unlocked.
 fn one_piece(n: &Node) -> Node {
     let mut one = n.clone();
     one.locked = false;
@@ -2785,7 +2790,117 @@ fn one_piece(n: &Node) -> Node {
     one.isolate = false;
     one.extras_mut().mask = None;
     one.appearance.effects.clear();
+    crate::geometry::start_parts(&mut one);
     Node::group(n.id, vec![Arc::new(one)])
+}
+
+/// Every path under `art` with a fill that keeps the subpaths it paints ([`one_piece`]), as a group of
+/// a path for each such fill, with the fill's own geometry effects applied, and one for each run of the
+/// other fills and strokes between them. A path whose subpaths still tell what its fills paint stays
+/// one path, and so does one whose pieces would take the art past [`Budget::EFFECTS`]: its fills keep
+/// their subpaths, which drawing goes by.
+fn split_parts(art: &mut Node, doc: Option<&Document>) {
+    split_parts_within(art, doc, Budget::EFFECTS);
+}
+
+/// [`split_parts`] within `budget`, or what `art` costs already where that is more.
+pub(crate) fn split_parts_within(art: &mut Node, doc: Option<&Document>, budget: Budget) {
+    let mut held = false;
+    art.walk(&mut |n| held |= n.appearance.items.iter().any(crate::geometry::paints_part));
+    if !held {
+        return;
+    }
+    let mut used = art_cost(art);
+    let max = budget.at_least(used);
+    for_each_leaf(art, &mut |leaf| {
+        if !leaf.appearance.items.iter().any(crate::geometry::paints_part) {
+            return;
+        }
+        if !crate::geometry::needs_parts(&leaf.appearance.items) {
+            crate::geometry::forget_parts(&mut leaf.appearance.items);
+            return;
+        }
+        let Some((path, rule)) = leaf_geometry(leaf).filter(|_| !matches!(leaf.kind, NodeKind::Path { clipping: true, .. })) else { return };
+        if !vectorcraft_doc::live::reserve_placement_work(|| {
+            leaf.appearance.items.len().saturating_mul(1usize.saturating_add(compound_members(&path))).saturating_add(1)
+        }) {
+            return;
+        }
+        // What the pieces cost together, in place of the leaf's own path.
+        let cost = Budget::of(&path);
+        let others = used.minus(cost);
+        let mut made = Budget { anchors: 0, lines: 0 };
+        let mut fits = |piece: Budget| {
+            made = made.plus(piece);
+            max.fits(others.plus(made))
+        };
+        let original = leaf.clone();
+        // The object's effects are in the leaf's path already.
+        let ctx = GeomContext { source: None, doc, ..GeomContext::of(&original) };
+        let piece = |items: Vec<AppearanceItem>| plain_piece(&original, items);
+        let paints = |id: &str| original.appearance.items.iter().any(|i| i.effects().first().is_some_and(|e| e.id == id));
+        let mut pieces: Vec<Arc<Node>> = vec![];
+        let mut plain: Vec<AppearanceItem> = vec![];
+        let whole = original.appearance.items.iter().any(|i| !crate::geometry::paints_part(i));
+        if !whole && !(paints(open_fills::OPEN_PARTS) && paints(open_fills::CLOSED_PARTS)) {
+            // The later effects of the art around it measure the whole path.
+            if !fits(cost) {
+                return;
+            }
+            pieces.push(Arc::new(piece(vec![])));
+        }
+        for item in &original.appearance.items {
+            if !crate::geometry::paints_part(item) {
+                plain.push(item.clone());
+                continue;
+            }
+            if !plain.is_empty() {
+                if !fits(cost) {
+                    return;
+                }
+                pieces.push(Arc::new(piece(std::mem::take(&mut plain))));
+            }
+            let (part, item) = crate::bake::apply_item(item, item, &path, &ctx);
+            if part.is_empty() {
+                continue;
+            }
+            if !fits(Budget::of(&part)) {
+                return;
+            }
+            let mut items = [item];
+            crate::bake::clear_item_effects(&mut items[0]);
+            crate::geometry::forget_parts(&mut items);
+            let mut p = piece(items.into());
+            set_geometry(&mut p, part, rule);
+            pieces.push(Arc::new(p));
+        }
+        if !plain.is_empty() {
+            if !fits(cost) {
+                return;
+            }
+            pieces.push(Arc::new(piece(plain)));
+        }
+        used = others.plus(made);
+        leaf.appearance.items.clear();
+        leaf.appearance.contents_index = None;
+        leaf.knockout = vectorcraft_doc::Knockout::Off;
+        leaf.kind = NodeKind::Group { children: pieces, clip: false };
+    });
+}
+
+/// `leaf`, a path or compound path, painted by `items` alone, without its transparency, opacity mask
+/// and object effects.
+fn plain_piece(leaf: &Node, items: Vec<AppearanceItem>) -> Node {
+    let mut p = leaf.clone();
+    p.appearance.items = items;
+    p.appearance.effects.clear();
+    p.appearance.contents_index = None;
+    p.opacity = 1.0;
+    p.blend = Default::default();
+    p.isolate = false;
+    p.knockout = Default::default();
+    p.extras_mut().mask = None;
+    p
 }
 
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
@@ -2811,7 +2926,9 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
         return None;
     }
     if let Some(t) = copied_raster_at(n) {
-        return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|art| dressed_keeping_effects(art, n));
+        let mut art = copied_raster_art(doc, n, t, (false, true), &|_| None, None)?;
+        split_parts(&mut art, doc);
+        return Some(dressed_keeping_effects(art, n));
     }
     if n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())) {
         // One element: its pieces never knock each other out.
@@ -2821,6 +2938,7 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
     let mut art = one_piece(n);
     let carry = reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
     transform_items(&mut art, doc);
+    split_parts(&mut art, doc);
     let mut art = dressed(art, n);
     // The raster effects before a Transform effect the path did not take stay as the path does.
     if carry.skipped() {
@@ -3906,7 +4024,12 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
-            let Some(out) = apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict) else {
+            let out = apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict).and_then(|out| {
+                // The subpaths that a fill of the path keeps ([`one_piece`]) take the effect with it.
+                let items = crate::geometry::advanced_parts(&leaf.appearance.items, (&e.id, params, bounds), (&path, &out), &ctx, room)?;
+                Some((out, items))
+            });
+            let Some((out, items)) = out else {
                 kept_ids.insert(leaf.id);
                 kept_leaves.insert(at);
                 return;
@@ -3917,6 +4040,9 @@ impl Step<'_> {
                 return;
             }
             took = true;
+            if let Some(items) = items {
+                leaf.appearance.items = items;
+            }
             // A Transform effect's copies of a path are subpaths of it, each with the path's anchors.
             if counts(leaf.id)
                 && let Some((_, copies, _, _)) = transform
@@ -4636,6 +4762,8 @@ fn paint_leaf(
         one.name = None;
         one.appearance = vectorcraft_plugins::painted::appearance(&leaf.appearance, p).into();
         set_geometry(&mut one, p.path.clone(), p.rule);
+        // A fill that paints only some subpaths of the leaf goes by those of the piece from here on.
+        crate::geometry::start_parts(&mut one);
         // The pieces' own geometry effects keep to what the pieces before them leave of the budget.
         made = made.plus(dress_piece(&mut one, &p.look, budget.minus(made), doc)?);
         children.push(Arc::new(one));
@@ -4881,22 +5009,12 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     }
     let Some((path, rule)) = leaf_geometry(leaf) else { return };
     let original = leaf.clone();
-    let ctx = GeomContext::of(&original);
+    // The object's effects are in the leaf's path already.
+    let ctx = GeomContext { source: None, ..GeomContext::of(&original) };
     let bounds = path.bounds().unwrap_or_default();
     // A path of the leaf's geometry painted by `items` alone, without the leaf's transparency and
     // object effects (the group keeps them).
-    let piece = |items: Vec<AppearanceItem>| {
-        let mut p = original.clone();
-        p.appearance.items = items;
-        p.appearance.effects.clear();
-        p.appearance.contents_index = None;
-        p.opacity = 1.0;
-        p.blend = Default::default();
-        p.isolate = false;
-        p.knockout = Default::default();
-        p.extras_mut().mask = None;
-        p
-    };
+    let piece = |items: Vec<AppearanceItem>| plain_piece(&original, items);
     // The pieces replace the leaf's own geometry (counted in `used`): each plain piece costs that
     // geometry again, and each transformed fill or stroke what its paths cost.
     let cost = Budget::of(&path);
@@ -4931,12 +5049,14 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let room = limit.minus(*used);
         // The fill's or stroke's gradient follows the geometry effects before the Transform effect.
         let mut carry = crate::Carry::default();
-        let g = if crate::has_geometry(before) && !path.is_empty() {
-            crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
+        // `whole`: the leaf's path after them, for a fill that paints only some of its subpaths.
+        let (g, whole) = if crate::has_geometry(before) && !path.is_empty() {
+            crate::geometry::apply_geometry_measured_within(before, &path, bounds, &ctx.item(item), room, &mut carry)
         } else {
-            path.clone()
+            (path.clone(), None)
         };
         let Some(tb) = g.bounds() else { continue };
+        let tb = whole.as_ref().and_then(PathData::bounds).unwrap_or(tb);
         let params = merged_params(&fx[at].id, &fx[at].params);
         // Where each effect the piece keeps sits among the item's effects.
         let kept: Vec<usize> = (0..at).filter(|&k| !is_geometry(&fx[k].id)).chain(at + 1..fx.len()).collect();
@@ -5010,7 +5130,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             };
             *used = used.plus(made);
             let mut p = Node::group(leaf.id, group);
-            transform_piece(&mut p, (ctx.seed, i, &kept), crate::raster::held_back(before), true, limit, used, doc);
+            transform_piece(&mut p, (ctx.seed, i, &kept), (crate::raster::held_back(before), None), true, limit, used, doc);
             pieces.push(Arc::new(p));
             continue;
         }
@@ -5035,14 +5155,22 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         // Each copy carries the raster effects before the Transform effect, following that copy's
         // map, unless a Transform effect before or after it holds them back.
         let copied = copies > 0 && !held_later && from == 0;
-        let (made, moved) = transform_leaf(&mut p, &g, map, copies, options, room, copied, Some((&rest, &keep)));
+        // The Transform effect is left out for the piece when it would be for the whole path.
+        let moved_whole = whole.as_ref().map(|whole| apply_one(&fx[at].id, &params, whole, tb, &ctx.item(item), room, false));
+        let (made, moved) = if matches!(moved_whole, Some(None)) {
+            crate::note_incomplete_effect();
+            (Budget::of(&g), false)
+        } else {
+            transform_leaf(&mut p, &g, map, copies, options, room, copied, Some((&rest, &keep)))
+        };
         *used = used.plus(made);
         if moved && copied {
             follow_copies(&mut p, map, Some(0..after));
         } else if moved && !held_later {
             follow_piece(&mut p, kept_before.get(from..).unwrap_or_default(), from, &fx[at]);
         }
-        transform_piece(&mut p, (ctx.seed, i, &kept), crate::raster::held_back(&fx[..=at]), false, limit, used, doc);
+        let whole = moved_whole.flatten().filter(|_| moved).or(whole).map(|whole| (whole, rest.as_slice()));
+        transform_piece(&mut p, (ctx.seed, i, &kept), (crate::raster::held_back(&fx[..=at]), whole), false, limit, used, doc);
         // Without Transform Patterns and Scale Strokes & Effects, the raster effects after the
         // Transform effect paint once around all the copies, as they paint around the one path of
         // every copy.
@@ -5084,11 +5212,13 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
 /// `doc`. `(seed, source, kept)`: the object's seed, the index in the object's appearance of the
 /// fill or stroke the piece was made from, and the index among that item's effects of each effect
 /// the piece kept, which a deferred live-effect plug-in is listed by. `painted`: `p`'s paths are
-/// the pieces of a painted run, each of which `used` counts at [`piece_cost`].
+/// the pieces of a painted run, each of which `used` counts at [`piece_cost`]. `whole`: for a fill
+/// that paints only some subpaths of its path, the whole path where the piece starts and the piece's
+/// effects: each effect then takes the bounds of the whole path as its reference box.
 fn transform_piece(
     p: &mut Node,
     (seed, source, kept): (u64, usize, &[usize]),
-    held: usize,
+    (held, mut whole): (usize, Option<(PathData, &[Effect])>),
     painted: bool,
     max: Budget,
     used: &mut Budget,
@@ -5118,6 +5248,32 @@ fn transform_piece(
     let mut shares = vec![painted; leaf_count(p)];
     for j in 0..count {
         let Some(bounds) = p.geometric_bounds() else { break };
+        let bounds = whole.as_ref().and_then(|(path, _)| path.bounds()).unwrap_or(bounds);
+        // What the effect makes of the whole path, within what the piece could take: it is left out
+        // for the piece when it would be for the whole path.
+        let next_whole = whole.as_ref().and_then(|(path, effects)| {
+            let e = effects.get(j).filter(|e| e.visible && is_geometry(&e.id))?;
+            // A live-effect plug-in is given what the piece gives it.
+            let mut first = None;
+            p.walk(&mut |l| {
+                if first.is_none() && !l.appearance.items.is_empty() {
+                    first = leaf_geometry(l).map(|(_, rule)| (l.appearance.clone(), rule));
+                }
+            });
+            let (appearance, rule) = first?;
+            let stage = vectorcraft_plugins::deferred::Stage { object: seed, effect: kept.get(j).copied().unwrap_or(j), item: Some(source) };
+            let ctx = GeomContext { seed, doc, rule, appearance: Some(&appearance), item: Some(0), stage: Some(stage), ..Default::default() };
+            let room = max.minus(used.minus(art_cost(p)));
+            let next = apply_one(&e.id, &merged_params(&e.id, &e.params), path, bounds, &ctx, room, false);
+            if next.is_none() && crate::raster::holds_back(e) {
+                held = held.max(j);
+            }
+            Some(next)
+        });
+        if matches!(next_whole, Some(None)) {
+            crate::note_incomplete_effect();
+            continue;
+        }
         let from = held.min(j);
         let mut holds = false;
         let stage = vectorcraft_plugins::deferred::Stage { object: seed, effect: kept.get(j).copied().unwrap_or(j), item: Some(source) };
@@ -5318,12 +5474,18 @@ fn transform_piece(
         };
         let mut next: Vec<bool> = vec![];
         let mut visited = 0;
+        let mut took = false;
         for_each_leaf(p, &mut |leaf| {
             let share = shares.get(visited).copied().unwrap_or(false);
             visited += 1;
-            next.extend(on_leaf(leaf, share).unwrap_or_else(|| vec![share]));
+            let made = on_leaf(leaf, share);
+            took |= made.is_some();
+            next.extend(made.unwrap_or_else(|| vec![share]));
         });
         shares = next;
+        if let (Some((path, _)), Some(next)) = (&mut whole, next_whole.flatten().filter(|_| took)) {
+            *path = next;
+        }
         if holds {
             held = held.max(j);
         }
@@ -5442,7 +5604,17 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Stroke(s) => Some(s),
         AppearanceItem::Fill(_) => None,
     };
-    let ctx = GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage) };
+    let ctx = GeomContext {
+        stroke,
+        rule,
+        seed: at.seed,
+        appearance: Some(appearance),
+        item: Some(index),
+        doc: at.doc,
+        stage: Some(at.stage),
+        source: None,
+        part: None,
+    };
     let mut carry = crate::Carry::default();
     let out = crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry));
     if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {

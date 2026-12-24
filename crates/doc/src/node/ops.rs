@@ -937,6 +937,9 @@ impl Node {
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
         }
+        if crate::open_fills::has_part_paths(&self.appearance) {
+            crate::open_fills::transform_part_paths(&mut self.appearance, a);
+        }
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
         }

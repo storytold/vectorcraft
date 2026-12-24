@@ -37,6 +37,31 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
+/// A fill of closed subpaths alone paints those of the pieces a painted effect returns, whatever a later
+/// effect of the object closes.
+#[test]
+fn the_fill_of_closed_subpaths_goes_by_those_of_a_painted_piece() {
+    let id = "test.effects.parts.piece";
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut open = shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0));
+    open.subpaths[0].closed = false;
+    let piece = PathData::new(open.subpaths.iter().chain(&square.subpaths).cloned().collect());
+    install_painting(id, &json!({"objects": [{"path": piece}]}));
+    let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let mut n = Node::path(NodeId(9), piece, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    n.appearance.items[0].effects_mut().push(fx(vectorcraft_doc::open_fills::CLOSED_PARTS, json!(null)));
+    n.appearance.effects = vec![fx(&format!("plugin.{id}"), json!({})), fx("addon.path.close", json!({}))];
+    let art = crate::expand_outlined(None, &n, None);
+    vectorcraft_plugins::registry::remove(id);
+    let mut fills = vec![];
+    art.expect("the art of the path").walk(&mut |c| {
+        if c.appearance.items.iter().any(|i| i.is_fill()) {
+            fills.extend(reshape::leaf_geometry(c).map(|(path, _)| path.subpaths));
+        }
+    });
+    assert_eq!(fills, [square.subpaths]);
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;

@@ -7,8 +7,9 @@
 //! - A path is open when none of its subpaths is closed. Ends that meet without being joined are
 //!   open. All its fills go; its strokes, opacity and effects stay.
 //! - A compound path, or a path of several subpaths, fills only its closed subpaths, so holes keep
-//!   working ([`CLOSED_PARTS`]). A clipping path of that kind keeps its fill whole: its fill also
-//!   decides what it clips to.
+//!   working ([`CLOSED_PARTS`]). Its effects stay where they are and reshape the whole path: which
+//!   subpaths a fill paints goes by those the path has before them. A clipping path of that kind
+//!   keeps its fill whole: its fill also decides what it clips to.
 //! - The fills of a group or layer paint only the closed subpaths of its members.
 //! - A blend's keys follow the rule, and so does each step ([`settle_step`]). An open key blends as a
 //!   key without a fill, so a closed step beside it has the other key's fill.
@@ -45,6 +46,17 @@ use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeI
 pub const CLOSED_PARTS: &str = "openFills.closedParts";
 /// The geometry effect that keeps the open subpaths ([`CLOSED_PARTS`]).
 pub const OPEN_PARTS: &str = "openFills.openParts";
+
+/// The subpaths that a fill with [`CLOSED_PARTS`] or [`OPEN_PARTS`] paints ([`FillLayer::part`]), kept
+/// when the path already has the object's effects in it, so that it no longer tells which those are.
+/// They move with the object. Never saved.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FillPart {
+    pub path: PathData,
+    /// The place of each of its subpaths among those of the whole path, while the effects keep them
+    /// apart.
+    pub at: Option<Vec<usize>>,
+}
 
 /// What Don't Fill Open Paths did with a fill, in the document as it is drawn. Never saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +145,20 @@ pub fn is_part_effect(id: &str) -> bool {
     matches!(id, CLOSED_PARTS | OPEN_PARTS)
 }
 
+/// Does a fill of `ap` hold the subpaths it paints ([`FillPart`])?
+pub(crate) fn has_part_paths(ap: &Appearance) -> bool {
+    ap.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.part.is_some()))
+}
+
+/// Move the subpaths that the fills of `ap` hold ([`FillPart`]) by `a`, as the object moves.
+pub(crate) fn transform_part_paths(ap: &mut Appearance, a: craft_geom::Affine) {
+    for i in &mut ap.items {
+        if let AppearanceItem::Fill(FillLayer { part: Some(part), .. }) = i {
+            Arc::make_mut(part).path.transform(a);
+        }
+    }
+}
+
 /// A step of a blend as Don't Fill Open Paths draws it: `appearance`, interpolated between the keys'
 /// fills and strokes, for the step's path or compound path `n`. An open step draws no fill, one of
 /// open and closed subpaths fills the closed ones, and a closed one is no unpainted path, whichever
@@ -162,42 +188,13 @@ pub(crate) fn settle_step(appearance: &mut Appearance, n: &Node) {
     }
 }
 
-/// `key`, a blend's key that the blend draws, as Don't Fill Open Paths draws it: the fills of its
-/// paths of open and closed subpaths go by the subpaths before the effects of the path can close
-/// them. The keys the steps are made from stay as they are, since the steps pair their effects.
-pub(crate) fn settle_key(key: &mut Node) {
-    if is_leaf(key) {
-        let (open, closed) = count_parts(key);
-        if open > 0 && closed > 0 && fills_closed_parts(&key.appearance) {
-            close_parts_first(&mut key.appearance);
-        }
-        return;
-    }
-    // The keys of a blend in a key are settled when that blend is drawn.
-    if !matches!(key.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-        return;
-    }
-    let holds = |n: &Node| {
-        let mut found = false;
-        n.walk(&mut |c| found |= is_leaf(c) && fills_closed_parts(&c.appearance));
-        found
-    };
-    for c in key.children_mut().into_iter().flatten() {
-        if holds(c) {
-            settle_key(Arc::make_mut(c));
-        }
-    }
-}
-
-/// Give each fill of a path that paints [`CLOSED_PARTS`] once, before the path's own effects that can
-/// close an open subpath ([`take_closing_effects`]).
+/// Give each fill of a path that paints [`CLOSED_PARTS`] once, before its other effects.
 fn close_parts_first(ap: &mut Appearance) {
     for i in &mut ap.items {
         if i.is_fill() {
             i.effects_mut().retain(|e| e.id != CLOSED_PARTS);
         }
     }
-    take_closing_effects(ap);
     close_parts(ap);
 }
 
@@ -266,7 +263,8 @@ fn paints_stroke(i: &AppearanceItem) -> bool {
 /// Take the fills of an open path's appearance: one row without paint stands for them, or with
 /// `keep_rows` one for each, so that a blend still pairs them and an instance's own fill replaces
 /// the top one alone. `held`: a file holds the path when nothing paints it, which a clipping path
-/// and a piece of a brush or pattern are not for.
+/// and a piece of a brush or pattern are not for. A row that no file holds keeps its effects: the
+/// fills of a clipping path shape what it clips to, whether they paint or not.
 fn withhold(ap: &mut Appearance, keep_rows: bool, held: bool) {
     let stroked = ap.items.iter().any(paints_stroke);
     let mark = |i: &AppearanceItem| {
@@ -292,7 +290,10 @@ fn withhold(ap: &mut Appearance, keep_rows: bool, held: bool) {
         }
     }
     for (i, open) in ap.items.iter_mut().zip(marks) {
-        if let AppearanceItem::Fill(f) = i {
+        let AppearanceItem::Fill(f) = i else { continue };
+        if open == OpenFill::Withheld {
+            (f.paint, f.open) = (Paint::None, open);
+        } else {
             *f = FillLayer { open, ..FillLayer::new(Paint::None) };
         }
     }
@@ -532,21 +533,6 @@ pub fn fills_nothing(n: &Node, item: &AppearanceItem) -> bool {
     fills_only_closed(item) && !has_closed_part(n)
 }
 
-/// Move the effects of the object itself that reshape it, from the first that can close an open
-/// subpath or open a closed one (Offset Path, Outline Stroke), to the start of each fill's and
-/// stroke's own: they draw the same there, and [`CLOSED_PARTS`] and [`OPEN_PARTS`] before them go by
-/// the subpaths as the object has them. Returns the effects moved.
-fn take_closing_effects(ap: &mut Appearance) -> Vec<Effect> {
-    let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id);
-    let Some(first) = ap.effects.iter().position(|e| reshapes(e) && !keeps_ends(&e.id)) else { return vec![] };
-    let (own, rest): (Vec<Effect>, Vec<Effect>) = ap.effects.split_off(first).into_iter().partition(reshapes);
-    ap.effects.extend(rest);
-    for i in &mut ap.items {
-        i.effects_mut().splice(0..0, own.iter().cloned());
-    }
-    own
-}
-
 /// Mark the top fill of an object in a symbol's art, or a new row without paint, for the fill an
 /// instance can give the object ([`set_instance_fill`]). A mark, and not an effect on a fill that
 /// paints nothing: the files of a symbol whose art has effects hold a copy for each instance.
@@ -600,7 +586,7 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
             }
             ap.insert_item(0, AppearanceItem::Fill(FillLayer::new(Paint::None)));
         }
-        withhold(&mut ap, at.blend || at.symbol, held);
+        withhold(&mut ap, at.blend || at.symbol || at.clip, held);
         return Some(ap);
     }
     if at.clip || !(paints || (at.symbol && !at.blend)) {
@@ -613,11 +599,10 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
             ap.pin_gradients(b);
         }
     }
-    // A blend's keys keep their rows and effects, which the steps pair.
-    let mut own = if at.blend { vec![] } else { take_closing_effects(&mut ap) };
     if paints {
         close_parts(&mut ap);
     }
+    // A blend's keys keep their rows, which the steps pair.
     if at.blend {
         mark_key(&mut ap);
         return Some(ap);
@@ -629,10 +614,8 @@ fn leaf_appearance(n: &Node, at: Within) -> Option<Appearance> {
     // fill ([`set_instance_fill`]).
     let stroked = ap.items.iter().any(paints_stroke);
     if held && (at.symbol || !stroked) {
-        if paints {
-            own.insert(0, part_effect(OPEN_PARTS));
-        }
-        let open = FillLayer { open: OpenFill::held(paints, stroked), effects: own, ..FillLayer::new(Paint::None) };
+        let effects = if paints { vec![part_effect(OPEN_PARTS)] } else { vec![] };
+        let open = FillLayer { open: OpenFill::held(paints, stroked), effects, ..FillLayer::new(Paint::None) };
         ap.insert_item(0, AppearanceItem::Fill(open));
     }
     Some(ap)
@@ -709,10 +692,17 @@ fn open_form(n: &Node, clip: bool, around: Around, how: &Bakes, unseen: &Unseen)
         ap.effects.retain(|e| !(how.images)(e));
     }
     for i in ap.items.iter_mut().filter(|i| paints_fill(i)) {
-        if !shut(i) {
+        let shut = shut(i);
+        // The fills of a clipping path shape what it clips to.
+        if !shut || clip {
             i.effects_mut().retain(|e| !(how.images)(e));
-        } else if let AppearanceItem::Fill(f) = i {
-            *f = FillLayer::new(Paint::None);
+        }
+        if shut && let AppearanceItem::Fill(f) = i {
+            if clip {
+                f.paint = Paint::None;
+            } else {
+                *f = FillLayer::new(Paint::None);
+            }
         }
     }
     Some(Node { appearance: ap.into(), ..n.clone() })
@@ -731,6 +721,15 @@ fn expandable_form(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &U
     let mut out = made.unwrap_or_else(|| n.clone());
     out.appearance.effects.retain(|e| !(how.images)(e));
     Some(out)
+}
+
+/// `art`, a symbol's art, as Expand Appearance takes it apart where the effects around its instance
+/// close no open path: one that stays open keeps its fill, as in
+/// [`Document::expandable_with_open_fills_hidden`]. `parts`: those effects can open a closed subpath.
+/// The instance gives the art no fill of its own. `None` when the form is `art` itself.
+pub fn expandable_symbol_art(art: &Node, parts: bool, how: &Bakes) -> Option<Node> {
+    let around = Around { bakes: true, closes: false, parts };
+    expandable_form(art, Within::default(), around, how, &Unseen::default())
 }
 
 /// [`expandable_form`] of an object that is not left as it is, with the raster effects of the object
@@ -765,7 +764,6 @@ fn form_of(n: &Node, at: Within, around: Around, how: &Bakes, unseen: &Unseen) -
             if let Some(b) = n.geometric_bounds() {
                 ap.pin_gradients(b);
             }
-            take_closing_effects(&mut ap);
             for (i, _) in ap.items.iter_mut().zip(shut).filter(|(_, shut)| *shut) {
                 i.effects_mut().insert(0, part_effect(CLOSED_PARTS));
             }
@@ -1231,23 +1229,49 @@ mod tests {
         assert!(parts("distort.twist", &both).is_none());
     }
 
+    fn effect(id: &str) -> Effect {
+        Effect { id: id.into(), params: serde_json::Value::Null, visible: true }
+    }
+
+    fn ids(list: &[Effect]) -> Vec<&str> {
+        list.iter().map(|e| e.id.as_str()).collect()
+    }
+
+    /// The effects of the object also reshape its strokes and move its shadow, in the order it has them.
     #[test]
-    fn the_closed_subpaths_are_told_before_an_effect_closes_the_open_ones() {
-        let effect = |id: &str| Effect { id: id.into(), params: serde_json::Value::Null, visible: true };
+    fn the_effects_of_a_path_of_open_and_closed_subpaths_stay_where_they_are() {
+        let own = ["distort.transform", "path.offsetPath", "stylize.dropShadow", "distort.roughen"];
         let mut look = filled();
-        look.effects = ["distort.transform", "path.offsetPath", "stylize.dropShadow", "distort.roughen"].map(effect).to_vec();
+        look.effects = own.map(effect).to_vec();
+        for i in &mut look.items {
+            i.effects_mut().push(effect("distort.twist"));
+        }
         let d = doc(vec![path(10, &[false, true], look)]);
         let drawn = d.with_open_fills_hidden();
         let ap = &drawn.node(NodeId(10)).unwrap().appearance;
-        let ids = |list: &[Effect]| list.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(&ap.effects), ["distort.transform", "stylize.dropShadow"]);
+        assert_eq!(ids(&ap.effects), own);
         let rows: Vec<_> = ap.items.iter().map(|i| ids(i.effects())).collect();
-        let moved = ["path.offsetPath", "distort.roughen"];
-        assert_eq!(
-            rows,
-            [vec![OPEN_PARTS, moved[0], moved[1]], vec![CLOSED_PARTS, moved[0], moved[1]], moved.to_vec()],
-            "the fills, then the stroke"
-        );
+        assert_eq!(rows, [vec![OPEN_PARTS], vec![CLOSED_PARTS, "distort.twist"], vec!["distort.twist"]], "the fills, then the stroke");
+    }
+
+    /// Its fills shape what a clipping path clips to, so each keeps its effects.
+    #[test]
+    fn the_fills_of_an_open_clipping_path_keep_their_effects() {
+        let mut look = filled();
+        look.items.insert(1, look.items[0].clone());
+        for (i, id) in look.items.iter_mut().zip(["path.offsetPath", "distort.transform"]) {
+            i.effects_mut().push(effect(id));
+        }
+        let mut g = Node::group(NodeId(10), vec![Arc::new(path(11, &[false], look)), Arc::new(path(12, &[true], filled()))]);
+        if let NodeKind::Group { clip, .. } = &mut g.kind {
+            *clip = true;
+        }
+        let d = doc(vec![g]);
+        let drawn = d.with_open_fills_hidden();
+        assert_eq!(fills(&drawn, 11), (0, vec![OpenFill::Withheld; 2]));
+        let ap = &drawn.node(NodeId(11)).unwrap().appearance;
+        let rows: Vec<_> = ap.items.iter().filter(|i| i.is_fill()).map(|i| ids(i.effects())).collect();
+        assert_eq!(rows, [["path.offsetPath"], ["distort.transform"]]);
     }
 
     #[test]

@@ -1506,7 +1506,8 @@ impl DrawnSymbols {
             return made.clone();
         }
         let Some(own) = d.symbol(name).cloned() else { return name.to_string() };
-        let closes = at.closes || at.parts && open_fills::has_closed_part(&own.art);
+        // A fill that an instance gives a path of open and closed subpaths goes by the art as it is drawn.
+        let closes = at.closes || at.overridden && at.parts && open_fills::has_closed_part(&own.art);
         let mut made = format!("{name}\0{closes}");
         while d.symbol(&made).is_some() || self.0.values().any(|other| *other == made) {
             made.push('\0');
@@ -1514,8 +1515,12 @@ impl DrawnSymbols {
         self.0.insert(key, made.clone());
         let baked = if closes { None } else { super::live::with_baked_blends(d, &own.art, true, &bakes, &HashSet::new()) };
         let baked = baked.map_or_else(|| own.art.clone(), Arc::new);
-        let mut art =
-            if closes { d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone()) } else { (*baked).clone() };
+        let mut art = if closes {
+            d.with_open_fills_hidden().symbol(name).map_or_else(|| (*own.art).clone(), |s| (*s.art).clone())
+        } else {
+            let form = (!at.overridden).then(|| open_fills::expandable_symbol_art(&baked, at.parts, &BAKES)).flatten();
+            form.unwrap_or_else(|| (*baked).clone())
+        };
         // An override can give a path a stroke, which its raster effects then draw with.
         if !at.overridden {
             without_blank_images(d, &mut art, &baked);

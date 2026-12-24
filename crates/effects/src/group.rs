@@ -362,6 +362,10 @@ fn reshaped(src: &Node, n: &Node, doc: Option<&Document>) -> Node {
         let (g, carry) =
             crate::apply_geometry_carrying(&n.appearance.effects, &path, bounds, &crate::GeomContext { doc, ..crate::GeomContext::of(n) });
         m.kind = NodeKind::Path { path: g, rule, live: None, clipping: false, guide: false };
+        // A fill that paints only the closed subpaths goes by those the path had before its effects.
+        if geometry(n).is_some() {
+            crate::keep_parts(n, &mut m, doc);
+        }
         // Its gradients move with the outline, as the canvas paints them.
         if carry.moves(&m.appearance) {
             carry.apply(&mut m.appearance);
@@ -949,7 +953,7 @@ fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], 
 type Shapes = Vec<(PathData, FillRule)>;
 
 /// Can geometry effect `e` close an open subpath?
-fn can_close(e: &vectorcraft_doc::Effect) -> bool {
+pub(crate) fn can_close(e: &vectorcraft_doc::Effect) -> bool {
     e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)
 }
 

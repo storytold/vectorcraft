@@ -46,6 +46,143 @@ fn run(id: &str, params: Value, p: &PathData) -> PathData {
     apply_geometry(&[fx(id, params)], p, p.bounds().unwrap())
 }
 
+/// Three open sides of a rectangle, then [`square`].
+fn open_and_closed() -> PathData {
+    let mut open = shapes::rectangle(Rect::new(120.0, 0.0, 160.0, 60.0));
+    open.subpaths[0].closed = false;
+    PathData::new([open, square()].into_iter().flat_map(|p| p.subpaths).collect())
+}
+
+/// An effect that does not fit the budget for the whole path is left out for the fill of its closed
+/// subpaths too, which alone would fit it.
+#[test]
+fn the_closed_subpaths_of_a_path_keep_to_what_the_budget_allows_the_whole_path() {
+    use vectorcraft_doc::open_fills;
+    let path = open_and_closed();
+    let effects = [fx(open_fills::CLOSED_PARTS, Value::Null), fx("addon.path.close", json!({})), fx("stylize.roundCorners", json!({"radius": 10}))];
+    let made = |anchors: usize| {
+        let budget = Budget { anchors, lines: 1_000_000 };
+        crate::geometry::apply_geometry_within(&effects, &path, path.bounds().unwrap(), &GeomContext::default(), budget)
+    };
+    // Rounded, the square has 8 anchors and the whole path 16.
+    assert_eq!(made(16).anchor_count(), 8);
+    assert_eq!(made(10).subpaths, square().subpaths);
+}
+
+/// A Transform effect that scales strokes makes art of the path, which its effects reshape one by one.
+/// The fill of its closed subpaths then has the outline that its stroke has around them.
+#[test]
+fn the_fill_of_the_closed_subpaths_keeps_the_outline_of_its_stroke_in_art() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, NodeId, open_fills};
+    let effects = [
+        fx("distort.roughen", json!({"size": 10, "detail": 5})),
+        fx("addon.path.close", json!({})),
+        fx("distort.transform", json!({"rotate": 90, "moveH": 300, "strokes": true})),
+    ];
+    let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+    n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+    n.appearance.effects = effects.to_vec();
+    let art = expand_outlined(None, &n, None).expect("the art of the path");
+    let (mut fills, mut strokes) = (vec![], vec![]);
+    art.walk(&mut |c| {
+        let Some((path, _)) = crate::reshape::leaf_geometry(c) else { return };
+        for item in &c.appearance.items {
+            match item {
+                AppearanceItem::Fill(_) => fills.push(path.clone()),
+                AppearanceItem::Stroke(_) => strokes.push(path.clone()),
+            }
+        }
+    });
+    assert_eq!((fills.len(), strokes.len()), (1, 1));
+    assert_eq!(strokes[0].subpaths.len(), 2);
+    assert!(strokes[0].subpaths.iter().all(|sp| sp.closed));
+    assert_eq!(fills[0].subpaths, strokes[0].subpaths[1..]);
+}
+
+/// [`open_and_closed`] with a stroke with the effects `row` and a fill of its closed subpaths, whose
+/// open one an effect of the object closes.
+fn closed_by_its_effect(row: Vec<Effect>) -> Node {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let mut n = Node::path(NodeId(7), open_and_closed(), Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0));
+    n.appearance.items[0].effects_mut().push(fx(open_fills::CLOSED_PARTS, Value::Null));
+    n.appearance.items[1].effects_mut().extend(row);
+    n.appearance.effects = vec![fx("addon.path.close", json!({}))];
+    n
+}
+
+/// What each fill under `art` that still goes by some subpaths of its path paints.
+fn parted_fills(art: &Node) -> Vec<Vec<SubPath>> {
+    let mut out = vec![];
+    art.walk(&mut |c| {
+        let Some((path, _)) = crate::reshape::leaf_geometry(c) else { return };
+        for item in c.appearance.items.iter().filter(|i| crate::geometry::paints_part(i)) {
+            let ctx = GeomContext::of(c);
+            out.push(apply_geometry_with(item.effects(), &path, path.bounds().unwrap(), &ctx.item(item)).subpaths);
+        }
+    });
+    out
+}
+
+/// Art that holds the effects of the object in its paths, such as a fill beside a stroke with a 3D
+/// effect: the fill still leaves out the subpath that was open.
+#[test]
+fn a_fill_of_closed_subpaths_keeps_to_them_in_art_with_the_effects_of_the_object() {
+    let extruded = closed_by_its_effect(vec![fx(EXTRUDE, json!({}))]);
+    let revolved = closed_by_its_effect(vec![fx(REVOLVE, json!({}))]);
+    let plain = closed_by_its_effect(vec![]);
+    let arts = [("extrude", solid_art(&extruded)), ("revolve", revolve_art(&revolved)), ("path", shape_art(None, &plain, None))];
+    for (what, art) in arts {
+        assert_eq!(parted_fills(&art.expect(what)), [square().subpaths], "{what}");
+    }
+}
+
+/// The pieces of a path whose fill holds the subpaths it paints count toward the budget of the art. A
+/// path without room for them stays whole, and its fill paints the same.
+#[test]
+fn the_pieces_of_a_path_keep_to_the_budget_of_its_art() {
+    let n = closed_by_its_effect(vec![]);
+    let split = |anchors: usize| {
+        let mut m = shape_art(None, &n, None).expect("the path with its effect");
+        crate::reshape::split_parts_within(&mut m, None, Budget { anchors, lines: 1_000_000 });
+        m
+    };
+    // The path has 8 anchors, and its square 4.
+    let whole = split(11);
+    assert!(whole.children().is_none());
+    assert_eq!(parted_fills(&whole), [square().subpaths]);
+    let pieces = split(12);
+    let anchors: Vec<usize> =
+        pieces.children().into_iter().flatten().filter_map(|c| crate::reshape::leaf_geometry(c)).map(|(p, _)| p.anchor_count()).collect();
+    assert_eq!(anchors, [4, 8]);
+}
+
+/// The effects after [`open_fills::CLOSED_PARTS`] make of the closed subpaths what they make of them in
+/// the whole path: Roughen moves each subpath by its place in the path, and Transform measures the path.
+#[test]
+fn the_closed_subpaths_of_a_path_take_an_effect_as_in_the_whole_path() {
+    use vectorcraft_doc::open_fills;
+    let path = open_and_closed();
+    let b = path.bounds().unwrap();
+    let transform = |params: Value| fx("distort.transform", params);
+    let roughen = fx("distort.roughen", json!({"size": 10, "detail": 5}));
+    // The effects, and the places of the closed subpaths in what they make of the whole path.
+    let cases = [
+        (vec![roughen.clone()], vec![1]),
+        (vec![transform(json!({"rotate": 180}))], vec![1]),
+        (vec![transform(json!({"moveH": 200, "copies": 2})), roughen], vec![1, 3, 5]),
+    ];
+    for (effects, at) in cases {
+        let ids: Vec<_> = effects.iter().map(|e| e.id.clone()).collect();
+        let whole = apply_geometry(&effects, &path, b);
+        let mut parted = vec![fx(open_fills::CLOSED_PARTS, Value::Null)];
+        parted.extend(effects);
+        let want: Vec<_> = at.iter().map(|&i| whole.subpaths[i].clone()).collect();
+        assert_eq!(apply_geometry(&parted, &path, b).subpaths, want, "{ids:?}");
+    }
+}
+
 fn close(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
 }

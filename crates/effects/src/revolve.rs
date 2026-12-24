@@ -1233,7 +1233,8 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
                 }
                 children.push(Arc::new(art));
             } else {
-                let flat = Appearance { items: vec![item.clone()], ..Default::default() };
+                let item = crate::geometry::with_part(item.clone(), original, &path, &GeomContext { doc, ..ctx });
+                let flat = Appearance { items: vec![item], ..Default::default() };
                 children.push(Arc::new(crate::group::shape_node(n.id, path.clone(), rule, flat)));
             }
         }
