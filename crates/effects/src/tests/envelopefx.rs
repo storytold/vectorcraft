@@ -290,7 +290,8 @@ const STROKE_ON_CLIP: Part = ("stroke", 0, &[REGION]);
 /// What `art` clips to and paints, in paint order, each with how many clip groups clip it and its
 /// outline: "clip" for a clipping path's region, "dot" for a pattern's dot, "line" for the filled
 /// outline of the clipping path's stroke, "art" for the clipped art, "pattern" for a pattern fill
-/// and "stroke" for a stroke. A clip group does not clip its own clipping path.
+/// and "stroke" for a stroke. A clip group does not clip its own clipping path. Paint on anything
+/// but a path or compound path, such as a group, is "paint on another object" without an outline.
 fn parts(art: &Node) -> Vec<(&'static str, usize, BezPath)> {
     fn add(n: &Node, clips: bool, depth: usize, rows: &mut Vec<(&'static str, usize, BezPath)>) {
         if let Some(outline) = n.stroke_path() {
@@ -311,6 +312,8 @@ fn parts(art: &Node) -> Vec<(&'static str, usize, BezPath)> {
             }
             return;
         }
+        let painted = n.appearance.items.iter().filter(|item| crate::paints(item));
+        rows.extend(painted.map(|_| ("paint on another object", depth, BezPath::new())));
         for (i, c) in n.children().into_iter().flatten().enumerate() {
             let clips = i == 0 && n.clips();
             add(c, clips, depth + usize::from(n.clips() && !clips), rows);
@@ -321,32 +324,67 @@ fn parts(art: &Node) -> Vec<(&'static str, usize, BezPath)> {
     rows
 }
 
-/// `outline` is made of `rings`, moved right by `by`: one contour a ring, with a point at each
-/// corner and none off their sides.
-fn assert_rings(outline: &BezPath, rings: &[Ring], by: f64, what: &str) {
-    const NEAR: f64 = 0.02;
-    let rings: Vec<[Point; 4]> = rings.iter().map(|ring| ring.map(|(x, y)| Point::new(x + by, y))).collect();
-    let (mut contours, mut points) = (0, vec![]);
+/// The points of each contour of `outline`, its curves flattened.
+fn contours(outline: &BezPath) -> Vec<Vec<Point>> {
+    let mut contours: Vec<Vec<Point>> = vec![];
     flatten(outline, 0.001, |el| match el {
-        PathEl::MoveTo(p) => {
-            contours += 1;
-            points.push(p);
-        }
-        PathEl::LineTo(p) => points.push(p),
+        PathEl::MoveTo(p) => contours.push(vec![p]),
+        PathEl::LineTo(p) => contours.last_mut().unwrap().push(p),
         _ => {}
     });
-    assert_eq!(contours, rings.len(), "{what}: {outline:?}");
-    let off_side = |p: Point, a: Point, b: Point| {
+    contours
+}
+
+/// The area a closed contour through `points` goes around, whichever way it goes.
+fn area(points: &[Point]) -> f64 {
+    let next = points.iter().cycle().skip(1);
+    (points.iter().zip(next).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum::<f64>() / 2.0).abs()
+}
+
+/// Does the closed contour through `points` go once around `ring`: does each of its segments run
+/// along one side, with a point at each corner? It may have more points along a side.
+fn follows(points: &[Point], ring: &[Point; 4]) -> bool {
+    const NEAR: f64 = 0.02;
+    let sides = [(ring[0], ring[1]), (ring[1], ring[2]), (ring[2], ring[3]), (ring[3], ring[0])];
+    let on_side = |p: Point, (a, b): (Point, Point)| {
         let along = ((p - a).dot(b - a) / (b - a).hypot2()).clamp(0.0, 1.0);
-        p.distance(a + (b - a) * along)
+        p.distance(a + (b - a) * along) < NEAR
     };
-    for &p in &points {
-        let off = rings.iter().flat_map(|r| (0..4).map(|i| off_side(p, r[i], r[(i + 1) % 4]))).fold(f64::INFINITY, f64::min);
-        assert!(off < NEAR, "{what}: {p:?} is {off} pt off the sides of {rings:?}");
+    let mut segments = points.iter().zip(points.iter().cycle().skip(1));
+    let along_sides = segments.all(|(&p, &q)| sides.iter().any(|&side| on_side(p, side) && on_side(q, side)));
+    let at_corners = ring.iter().all(|corner| points.iter().any(|p| p.distance(*corner) < NEAR));
+    // A contour that turns back along the sides goes around no area.
+    let around = sides.iter().map(|(a, b)| a.distance(*b)).sum::<f64>();
+    along_sides && at_corners && (area(points) - area(ring)).abs() < NEAR * around
+}
+
+/// `outline` is made of `rings`, moved right by `by`: one contour for each ring, going once around it.
+fn assert_rings(outline: &BezPath, rings: &[Ring], by: f64, what: &str) {
+    let contours = contours(outline);
+    assert_eq!(contours.len(), rings.len(), "{what}: {outline:?}");
+    for ring in rings {
+        let ring = ring.map(|(x, y)| Point::new(x + by, y));
+        assert!(contours.iter().any(|points| follows(points, &ring)), "{what}: no contour goes around {ring:?}: {contours:?}");
     }
-    for &corner in rings.iter().flatten() {
-        let off = points.iter().map(|p| p.distance(corner)).fold(f64::INFINITY, f64::min);
-        assert!(off < NEAR, "{what}: no point at {corner:?}: {points:?}");
+}
+
+/// An outline with a point at each corner of a ring and none off its sides is still refused when it
+/// crosses from side to side, turns back or misses a corner; extra points along a side are fine.
+#[test]
+fn an_outline_follows_a_ring_only_along_its_sides() {
+    let [a, b, c, d] = REGION.map(Point::from);
+    let ring = [a, b, c, d];
+    let halfway = b.midpoint(c);
+    for (points, expected) in [
+        (vec![a, b, c, d], true),
+        (vec![c, b, a, d], true),
+        (vec![halfway, c, d, a, b], true),
+        (vec![a, b, c, d, a], true),
+        (vec![a, c, b, d], false),
+        (vec![a, b, c, d, c, b], false),
+        (vec![a, b, halfway, d], false),
+    ] {
+        assert_eq!(follows(&points, &ring), expected, "{points:?}");
     }
 }
 
