@@ -115,11 +115,13 @@ pub(crate) fn state_id(command: &CommandRef) -> &str {
     chrome_entry(command).unwrap_or(&command.id)
 }
 
-/// `overrides` with each Effect menu item's shortcut under the command its item runs while the
-/// menu holds `effects`: a shortcut saved while a plug-in effect was missing, or while it had
-/// options it no longer has, stays that effect's.
-pub(crate) fn effect_keys_in(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
+/// `overrides` as the window's keymap takes them. Each Effect menu item's shortcut is under the
+/// command its item runs while the menu holds `effects`: a shortcut saved while a plug-in effect was
+/// missing, or while it had options it no longer has, stays that effect's. The Type tool's copies of
+/// app commands have no entry of their own ([`shortcut_editor::move_type_copies`]).
+pub(crate) fn overrides_in_use(overrides: &Overrides, effects: &[EffectItem]) -> Overrides {
     let mut out = overrides.clone();
+    shortcut_editor::move_type_copies(&mut out, platform());
     for (k, texts) in overrides.iter() {
         let entry = entry_of_stored(k);
         if !entry.starts_with("effect:") {

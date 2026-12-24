@@ -115,6 +115,31 @@ fn a_rebound_command_shows_its_new_key_in_the_menu_bar() {
     assert_ne!(shown, old);
 }
 
+/// While the Type tool types, a chord given to one of its own commands is not an item's key equivalent, which AppKit
+/// would run in place of the tool's command. The item has the chord again once the typing ends.
+#[test]
+fn an_item_gives_its_key_to_the_type_tools_command_while_typing() {
+    let mut m = Mac::new(true);
+    let chord = default_chord("type.createOutlines");
+    assert!(chord.is_some());
+    m.app.run("shortcuts.set", json!({"id": "typeEditor.stepRight", "shortcut": "Cmd+Shift+O"})).unwrap();
+    m.frame(vec![]);
+    m.frame(vec![]);
+    let shown = |m: &Mac| find(&m.fake.last(), "type.createOutlines").shortcut;
+    assert_eq!(shown(&m), chord);
+    m.app.run("text.create", json!({"x": 50, "y": 50, "text": "Hi"})).unwrap();
+    m.app.select_tool("type");
+    m.app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    m.app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+    assert!(m.app.session.tool_wants_text());
+    m.frame(vec![]);
+    assert_eq!(shown(&m), None);
+    m.app.select_tool("selection");
+    assert!(!m.app.session.tool_wants_text());
+    m.frame(vec![]);
+    assert_eq!(shown(&m), chord);
+}
+
 /// Settings › General… carries Preferences' shortcut as the user set it, not the default one.
 #[test]
 fn settings_general_follows_a_rebound_preferences() {

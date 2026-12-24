@@ -1579,6 +1579,84 @@ fn a_type_command_moved_to_another_chord_runs_on_it_while_typing() {
     assert!(right(&app), "the new chord: {}", app.ui.status);
 }
 
+/// A chord the user gives to one of the Type tool's own commands runs it while the tool types, not the app command that
+/// has the chord too, here Cmd+Alt+K for the Kerning field.
+#[test]
+fn a_type_tool_command_given_an_app_commands_chord_runs_on_it_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    app.run("shortcuts.set", json!({"id": "typeEditor.stepRight", "shortcut": "Cmd+Alt+K"})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::K, cmd() | Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "tracking"), json!(100.0), "five steps: {}", app.ui.status);
+    assert_eq!(app.character_focus, None, "the Kerning field is not highlighted");
+}
+
+/// A set can give an app command a chord that one of the Type tool's own commands has by default, here Alt+Up for the
+/// leading step, also when the step's entry lists the defaults it kept: the user's choice runs while the tool types.
+#[test]
+fn an_app_command_given_a_type_tool_commands_default_runs_on_it_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("type.underline", vec!["Alt+Up".to_string()]));
+    assert!(set.insert("typeEditor.stepUp", vec!["Alt+Up".to_string(), "Cmd+Alt+Up".to_string()]));
+    app.shortcut_overrides = std::sync::Arc::new(set);
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
+}
+
+/// `shortcuts.set` can give a Type tool command its default back after an app command took it: it runs again while the
+/// tool types.
+#[test]
+fn a_type_tool_command_given_its_default_back_runs_on_it_while_typing() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    app.run("shortcuts.set", json!({"id": "type.underline", "shortcut": "Alt+Up"})).unwrap();
+    app.run("shortcuts.set", json!({"id": "typeEditor.stepUp", "shortcut": "Alt+Up"})).unwrap();
+    let leading = last_style(&mut app, id, "leading");
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::ALT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(false), "{}", app.ui.status);
+    assert_ne!(last_style(&mut app, id, "leading"), leading);
+}
+
+/// The shortcuts a set gives to the Type tool's own commands are read whichever way the set spells a command. A default
+/// with only a hold shortcut beside it is the user's choice; one beside another shortcut (Alt+Down) is left from before.
+#[test]
+fn a_sets_shortcuts_of_the_type_tools_commands_are_its_own_keys() {
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("typeEditor.stepRight {}", vec!["Cmd+Shift+O".to_string()]));
+    assert!(set.insert("typeEditor.stepUp", vec!["Alt+Up".to_string(), "Hold P".to_string()]));
+    assert!(set.insert("typeEditor.stepDown", vec!["Alt+Down".to_string(), "F9".to_string()]));
+    let platform = crate::keymap::platform();
+    let keys = |texts: &[&str]| texts.iter().map(|text| craft::keymap::Binding::parse(text).unwrap().trigger.effective(platform)).collect();
+    assert_eq!(crate::type_editing::own_keys(&set), keys(&["Cmd+Shift+O", "Alt+Up", "F9"]));
+}
+
+/// A set can hold a shortcut saved for the Type tool's copy of Underline: Underline's own chord still underlines while
+/// the tool types.
+#[test]
+fn a_saved_shortcut_of_a_type_tool_copy_does_not_replace_the_app_commands() {
+    let mut app = new_app();
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "One Two"})).unwrap()["id"].as_u64().unwrap();
+    let mut set = craft::keymap::Overrides::new();
+    assert!(set.insert("typeEditor.underline", vec![]));
+    app.shortcut_overrides = std::sync::Arc::new(set);
+    let ctx = ready(&mut app);
+    edit(&mut app, 4, 7);
+    key_frame(&mut app, &ctx, vec![]);
+    key_frame(&mut app, &ctx, tap(Key::U, cmd() | Modifiers::SHIFT));
+    assert_eq!(last_style(&mut app, id, "underline"), json!(true), "{}", app.ui.status);
+}
+
 /// A shortcut given to an item of Type › Change Case changes the characters the Type tool selects, and the item shows
 /// it; the other items have none of it (#14628).
 #[test]
