@@ -1733,9 +1733,9 @@ fn text_panels_cycle_display_sizes_only_with_text_to_set() {
                 .filter_map(|(_, node)| {
                     let b = node.bounds()?;
                     let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
-                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                    (tab.y_range().contains(center.y) && center.x >= tab.right()).then_some((node.is_disabled(), center))
                 })
-                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .min_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
                 .expect("the active panel has a display-size button")
         };
         let (disabled, point) = button(&h);
@@ -1824,6 +1824,96 @@ fn panels_without_visible_options_do_not_cycle_display_sizes() {
     for panel in ["transform", crate::panels::flattener_preview::ID] {
         assert!(!sizes::button(&h.app, panel).unwrap().0);
         assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
+}
+
+/// #14310: Align has display sizes and Pathfinder has none. Bringing either to the front of a group they share, docked,
+/// floating or in an icon column's flyout, leaves both tabs where they were, with the button after them.
+#[test]
+fn tabs_keep_their_places_when_only_some_panels_have_display_sizes() {
+    let onto_align = || json!({"panel": "pathfinder", "onto": "align"});
+    let docks = vec![("window.panel.dock", json!({"panel": "align", "below": "layers"})), ("window.panel.dock", onto_align())];
+    let floats = vec![("window.panel.float", json!({"panel": "align"})), ("window.panel.float", onto_align())];
+    // The default icon column holds Transform, Align and Pathfinder in one group.
+    let flyout = vec![("window.panel.close", json!({"panel": "transform"}))];
+    for (place, setup) in [("docked", docks), ("floating", floats), ("flyout", flyout)] {
+        let mut h = Harness::new();
+        for (command, params) in setup {
+            h.app.run(command, params).unwrap_or_else(|error| panic!("{place}: {error}"));
+        }
+        h.frames(3);
+        let mut tabs_with = |front: &str| {
+            h.app.run("window.panel.activate", json!({"panel": front})).unwrap();
+            h.frames(3);
+            let button = h.node_named("Cycle Display Sizes").filter(|_| front == "align").and_then(|node| node.bounds());
+            let tabs =
+                ["align", "pathfinder"].map(|panel| h.tab(panel).unwrap_or_else(|| panic!("{place}: the {panel} tab shows with {front} in front")));
+            (tabs, button)
+        };
+        let (with_align, button) = tabs_with("align");
+        let button = button.unwrap_or_else(|| panic!("{place}: Align in front shows its display-size button"));
+        for tab in with_align {
+            assert!(tab.right() <= button.x0 as f32 + 0.5, "{place}: the tab {tab:?} is before the button {button:?}");
+        }
+        let (with_pathfinder, _) = tabs_with("pathfinder");
+        for (before, after) in with_align.into_iter().zip(with_pathfinder) {
+            assert!((before.left() - after.left()).abs() < 0.5, "{place}: the tab moved from {before:?} to {after:?}");
+            assert!((before.right() - after.right()).abs() < 0.5, "{place}: the tab was resized from {before:?} to {after:?}");
+        }
+    }
+}
+
+/// In a docked group too narrow for its tabs, the display-size button stays whole beside them: it is clear of every tab
+/// and of the panel menu button, and a click near either side of it changes the panel's size.
+#[test]
+fn the_display_size_button_takes_clicks_in_a_narrow_crowded_group() {
+    use egui::accesskit::Role;
+
+    let mut h = Harness::new();
+    let docks = [
+        json!({"panel": "transform", "below": "layers"}),
+        json!({"panel": "align", "onto": "transform"}),
+        json!({"panel": "pathfinder", "onto": "align"}),
+    ];
+    for params in docks {
+        h.app.run("window.panel.dock", params).unwrap();
+    }
+    h.app.run("window.panel.activate", json!({"panel": "align"})).unwrap();
+    for wider in [0.0, 10.0, 20.0, 40.0] {
+        let mut layout = h.layout();
+        for column in end_dock_mut(&mut layout).expect("the default layout has an end dock").iter_mut().filter(|column| !column.iconic) {
+            column.width = Some(PANEL_MIN_WIDTH + wider);
+        }
+        h.set_layout(layout);
+        h.frames(3);
+        let button = h.named("Cycle Display Sizes", Role::Button).expect("Align in front shows its display-size button");
+        for panel in ["transform", "align", "pathfinder"] {
+            if let Some(tab) = h.tab(panel) {
+                assert!(tab.right() <= button.left() + 0.5, "{wider} points over the least: the tab {tab:?} is before the button {button:?}");
+            }
+        }
+        let on_line = |r: &Rect| r.y_range().contains(button.center().y) && r.left() > button.center().x;
+        let menus: Vec<Rect> = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Panel Menu"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .filter(on_line)
+            .collect();
+        assert!(!menus.is_empty(), "the group's panel menu button follows the display-size button");
+        for menu in menus {
+            assert!(button.right() <= menu.left() + 0.5, "{wider} points over the least: the button {button:?} is before the menu {menu:?}");
+        }
+        for x in [button.left() + button.width() * 0.1, button.right() - button.width() * 0.1] {
+            let hidden = crate::panels::part_hidden(&h.app, "align-hide-options");
+            h.click(pos2(x, button.center().y));
+            assert_ne!(
+                crate::panels::part_hidden(&h.app, "align-hide-options"),
+                hidden,
+                "{wider} points over the least: a click at {x} on {button:?}"
+            );
+        }
     }
 }
 
@@ -1924,7 +2014,7 @@ fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
 }
 
 /// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
-/// the Cycle Display Sizes button at the start of the group's tab strip.
+/// the Cycle Display Sizes button after the group's tabs.
 #[test]
 fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
     let mut h = Harness::new();
