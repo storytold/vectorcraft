@@ -1086,8 +1086,8 @@ Read slice options with `slice.list`.
 
 The Slice tools: `ui.pointer` drags with the `slice` tool make a user slice (Shift square, Alt from the centre; one
 undo step). With `sliceSelection` a click selects a slice (Shift toggles), a drag moves the selected slices, a drag on
-a selected user slice's handle resizes it, a double click opens Slice Options and `ui.key` Delete deletes the
-selected slices. Hidden or locked slices (`view.slices.hide`, `view.slices.lock`) can't be picked.
+a selected user slice's handle resizes it (both snap), a double click opens Slice Options and `ui.key` Delete deletes
+the selected slices. Hidden or locked slices (`view.slices.hide`, `view.slices.lock`) can't be picked.
 
 EPS Options: Export As… with the EPS format (`file.exportAs {format: "eps"}`, then the save dialog), or
 `ui.epsOptionsDialog {path?, …document.exportEps options}` for agents, opens the `epsOptions` dialog. Its fields are
