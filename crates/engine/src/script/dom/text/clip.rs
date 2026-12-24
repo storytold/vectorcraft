@@ -30,7 +30,7 @@ use vectorcraft_text::edit;
 
 use super::super::{Host, Item, edit_item, ends_run, with_doc};
 use super::edits::{Whole, copied, note, pasted, whole};
-use super::selection::{Picked, Reach, current, hold};
+use super::selection::{Others, Picked, Reach, current, hold};
 use super::threads::frame_spans;
 use super::{How, STALE_RANGE, refuse_protected, text_of};
 use crate::{Clipboard, NodeId};
@@ -79,11 +79,11 @@ fn caret(h: &Host, w: &Whole, at: usize, edited: Item) -> Done<()> {
     if !now.story && !(now.before..=now.before + now.index.text.len()).contains(&at) {
         now = whole(h, w.item, true)?;
     }
-    match hold(h, &now, at, at, true) {
+    match hold(h, &now, at, at, Others::Follow) {
         Err(e) if !ends_run(&e) => {
             let last = whole(h, edited, false)?;
             let at = at.clamp(last.before, last.before + last.index.text.len());
-            hold(h, &last, at, at, true)
+            hold(h, &last, at, at, Others::Follow)
         }
         held => held,
     }

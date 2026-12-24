@@ -5777,7 +5777,8 @@ through `$`:
   paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
   range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
   put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
-  was; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  was; a range that starts or ends at the place, such as the relative object, does not take in the text put there. A
+  range the place is inside takes it in, so a range duplicated to a place inside itself then holds the copy too. The
   paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
   makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
   Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call is one step for `app.undo()`, and one that throws changes nothing. Members
@@ -5795,12 +5796,17 @@ through `$`:
   `select()` makes the range's text frame the only selected object, a frame that cannot be selected, such as a hidden
   or locked one, throws `Cannot select`, and an empty range is an insertion point. `select(true)` joins the range to
   the selected text when the two overlap or touch and throws when they do not; when no characters are selected in the
-  document it selects the range and keeps the other selected objects. An `addToDocument` that is not true or false
-  throws a `TypeError`. `deSelect()` of characters in the middle of the selected text throws, `deSelect()` of all of
-  them leaves the text frame selected as an object, and a range that has no selected text changes nothing. A call that
+  document it selects the range and keeps the other selected objects, the text frame of an insertion point included.
+  `addToDocument` is false when it is left out or `undefined`, and any other value that is not true or false throws a
+  `TypeError`. `deSelect()` of characters in the middle of the selected text throws, and `deSelect()` of all of them
+  leaves the text frame selected as an object. `deSelect()` of a range that an insertion point is in, or at an end of,
+  does the same, and a range with no selected characters and no insertion point changes nothing. A call that
   throws leaves the selected text as it was. The selected text keeps its place through the script's edits as a text
-  range does, and no text is selected any more once its range is stale, its characters are in several frames,
-  objects of the document are selected or deselected (the text frame itself too), or `app.selectTool` chooses a tool that cannot hold selected text.
+  range does, and no text is selected any more once its range is stale, its characters come to be in several frames
+  without being the whole text of the story, a command, on its own or as a step of `command.batch`, selects or
+  deselects objects of the document, or `app.selectTool` chooses a tool that cannot hold selected text. A command for
+  selecting objects, such as `select.set`, `layer.target` or `edit.findNext`, does so also when it selects the text
+  frame that is selected already; a command that edits the text frame, given by `ids` or not, keeps the text selected.
   Selecting text changes no document and adds no undo step. When the run ends without an error and the document with
   the selected text is the active one, the text is selected in the current tool, or in the tool `app.selectTool` chose,
   when that is a type tool or the Eyedropper Tool, and otherwise in the Type Tool. A run that fails selects no text, and
@@ -5813,8 +5819,9 @@ through `$`:
   insertion point, and leaves an insertion point after it. Characters keep the attributes they were copied with, unless
   the `pasteTextFormatting` preference is `plain`. With `plain`, and for the text of type copied as objects, the pasted
   text takes the attributes of the text it is put into and has no inline graphics, and nothing is pasted when no text is
-  left. A text range that starts or ends at the insertion point does not take the pasted text in. An insertion point that would be in a text frame that cannot be selected is at the start or the end of
-  the text of the frame that was edited. The clipboard holds what was copied last, objects or characters, and `paste` of
+  left. A text range that starts or ends at the insertion point does not take the pasted text in. An insertion point that
+  would be in a text frame that cannot be selected is at the start or the end of the text of the frame that was edited,
+  and the next `paste` goes there. The clipboard holds what was copied last, objects or characters, and `paste` of
   other art, artboards or ruler guides runs `edit.paste`, which ends the text selection. `cut` and `paste` over a whole
   story throw `Cannot edit TextFrame` and change nothing when one of the text frames that hold its text is hidden,
   locked or on a locked artboard. Copied and pasted text counts toward the limit on data a run may pass before it is
@@ -5872,6 +5879,7 @@ through `$`:
   run's one undo step, and the
   story then flows through its frames again. Such a range has `contents`, `start`, `end`, `characterOffset`,
   `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`, `getParagraphLength()`,
+  `select(addToDocument?)`, `deSelect()` and `textSelection`, and
   `remove()`, `changeCaseTo`, `duplicate` and `move`, which edit every frame they reach, a hidden or locked one too; its
   character and paragraph attributes and the other members are not available yet. It keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's

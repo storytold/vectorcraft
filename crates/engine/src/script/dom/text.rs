@@ -21,11 +21,11 @@
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
-//!   it, except text that `duplicate`, `move` or `app.paste` puts there. When a member finds the frame's text
-//!   different from the text the model last saw, because `vc.run` or an undo changed it, every range
-//!   made before is stale and throws `Stale text range`; a change reversed before that read leaves
-//!   the ranges as they were. After File › Revert every range made before is stale, even when the
-//!   file read back holds the same text.
+//!   it, except text that `duplicate`, `move` or `app.paste` puts there. When a member finds the
+//!   frame's text different from the text the model last saw, because `vc.run` or an undo changed
+//!   it, every range made before is stale and throws `Stale text range`; a change reversed before
+//!   that read leaves the ranges as they were. After File › Revert every range made before is
+//!   stale, even when the file read back holds the same text.
 //! - The model keeps the frame's last [`MAX_EDITS`] edits; a range made before an edit that is no
 //!   longer kept is stale.
 //! - Setting a range's `length` moves its end and leaves the text as it is; each read of a member
