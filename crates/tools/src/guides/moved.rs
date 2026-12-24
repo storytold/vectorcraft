@@ -107,8 +107,10 @@ impl MovedArt {
         if let NodeKind::Path { path, .. } = &n.kind {
             self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).take(left).filter(shows));
             let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg).1));
-            let segments = segments.take(BUDGET.saturating_sub(self.segments.len()));
-            self.segments.extend(segments.flat_map(|seg| masks.clip_segment(seg)).map(with_bounds).filter(|(b, _)| b.is_finite()));
+            // A mask can cut a segment into many pieces, so those count too.
+            let room = BUDGET.saturating_sub(self.segments.len());
+            let pieces = segments.take(room).flat_map(|seg| masks.clip_segment(seg)).map(with_bounds);
+            self.segments.extend(pieces.filter(|(b, _)| b.is_finite()).take(room));
         } else if let Some(corners) = box_corners(n, symbols) {
             self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().take(left).filter(shows));
         }
@@ -561,6 +563,18 @@ mod tests {
         assert_eq!(points, [&ring[..], &image[..]].concat());
         assert_eq!(art.segments.len(), 8, "the edges of the compound path alone");
         assert_eq!(art.bounds, Some(Rect::new(0.0, 0.0, 320.0, 10.0)));
+    }
+
+    /// The pieces that a mask cuts the segments of a moved clip group into count for the most gathered.
+    #[test]
+    fn the_pieces_a_mask_cuts_of_moved_art_stay_within_the_budget() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::Selection;
+
+        let (d, [group, _]) = super::super::tests::cut_by_strips();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(group);
+        assert_eq!(MovedArt::of(&cx(&d, &s, &p), false).segments.len(), BUDGET);
     }
 
     /// What a clipping mask hides of a moved clip group is no part of the moved art, and its edges are cut

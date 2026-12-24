@@ -2919,8 +2919,13 @@ fn the_reference_point_lands_on_the_corners_and_side_middles_of_an_image() {
 /// `art` as the only art of a 500 × 500 pt document, in a clip group with the clipping path `mask`: the
 /// document and the id of the art.
 fn masked_doc(mask: Rect, art: NodeKind) -> (Document, NodeId) {
+    masked_by(craft_geom::shapes::rectangle(mask), art)
+}
+
+/// [`masked_doc`] with any path as the clipping path.
+fn masked_by(mask: craft_geom::PathData, art: NodeKind) -> (Document, NodeId) {
     let mut d = Document::new(500.0, 500.0);
-    let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(mask), Default::default());
+    let mask = Node::path(d.alloc_id(), mask, Default::default());
     let art = Node::new(d.alloc_id(), art);
     let id = art.id;
     let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
@@ -2988,6 +2993,85 @@ fn a_cut_segment_keeps_the_middle_of_the_whole() {
             assert_eq!(landed(past).0, beside(past), "{what}, {right}: past the mask");
         }
     }
+}
+
+/// Where the piece a mask leaves of one segment is just like the whole segment of another path, the
+/// middle of that whole one still pulls, whichever path is in front. Once that path is a guide object that
+/// is hidden, only the piece is left, and its middle pulls nothing.
+#[test]
+fn a_cut_segment_leaves_the_middle_of_one_like_its_piece() {
+    // The mask cuts the first line at x = 132, where the first line of the other path ends. The second
+    // lines put the centers of the paths elsewhere.
+    let bent = |points: [(f64, f64); 3]| craft_geom::PathData::single(SubPath::polyline(&points.map(Point::from), false));
+    let cut = bent([(100.0, 150.0), (228.0, 150.0), (228.0, 400.0)]);
+    let piece = PathSeg::Line(Line::new((100.0, 150.0), (132.0, 150.0)));
+    let (near, middle) = (Point::new(117.0, 151.0), Point::new(116.0, 150.0));
+    for in_front in [false, true] {
+        for is_guide in [false, true] {
+            let (mut d, _) = masked_doc(Rect::new(90.0, 100.0, 132.0, 220.0), Node::path(NodeId(0), cut.clone(), Default::default()).kind);
+            let mut whole = Node::path(d.alloc_id(), bent([(100.0, 150.0), (132.0, 150.0), (170.0, 300.0)]), Default::default());
+            if let NodeKind::Path { guide, .. } = &mut whole.kind {
+                *guide = is_guide;
+            }
+            d.insert(Some(d.layers[0].id), usize::from(in_front), whole).unwrap();
+            let mut t = Targets::for_drawing(&d, &[], None, None);
+            let alike = |t: &Targets| t.segments.iter().filter(|(_, s)| *s == piece).count();
+            assert_eq!(alike(&t), 2, "in front {in_front}, guide {is_guide}: the piece and the whole segment");
+            let (q, ov) = t.snap_point(near, 2.0);
+            assert_eq!((q, labels(&ov).contains(&"midpoint")), (middle, true), "in front {in_front}, guide {is_guide}");
+            if is_guide {
+                let (s, p) = (Selection::default(), paint());
+                t.forget_hidden_guides(&ToolContext { guides_visible: false, ..cx(&d, &s, &p) });
+                assert_eq!(alike(&t), 1, "in front {in_front}: the guide object is hidden");
+                assert_eq!(t.snap_point(near, 2.0).0, Point::new(near.x, middle.y), "in front {in_front}: on the piece");
+            }
+        }
+    }
+}
+
+/// A path of 1,100 level lines 0.4 pt apart from y = 20 down, joined at their ends, under a clipping mask
+/// of 20 upright strips 5 pt wide from x = 100, one every 10 pt, which cut it into 22,000 pieces: the
+/// document and the ids of the clip group and the path.
+pub(super) fn cut_by_strips() -> (Document, [NodeId; 2]) {
+    let mut strips = craft_geom::PathData::default();
+    for i in 0..20 {
+        let x = 100.0 + 10.0 * f64::from(i);
+        strips.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 5.0, 500.0)).subpaths);
+    }
+    let line = |i: u32| {
+        let y = 20.0 + 0.4 * f64::from(i);
+        let ends = [Point::new(90.0, y), Point::new(310.0, y)];
+        if i.is_multiple_of(2) { ends } else { [ends[1], ends[0]] }
+    };
+    let lines = craft_geom::PathData::single(SubPath::polyline(&(0..1100).flat_map(line).collect::<Vec<_>>(), false));
+    let (d, id) = masked_by(strips, Node::path(NodeId(0), lines, Default::default()).kind);
+    let group = d.ancestry(id).unwrap()[1];
+    (d, [group, id])
+}
+
+/// Only so many of the pieces that a mask cuts segments into are gathered, but the edges of the path still
+/// follow all that shows, and a path behind it keeps its segments. Round a point only the pieces near it
+/// are gathered.
+#[test]
+fn the_pieces_a_mask_cuts_stay_within_the_budget() {
+    let (mut d, [_, id]) = cut_by_strips();
+    let t = Targets::for_drawing(&d, &[], None, None);
+    // The pieces, and the four sides of each of the 20 strips of the mask.
+    let most = targets::BUDGET + 80;
+    assert_eq!((t.cut.len(), t.segments.len(), t.angle_segments.len()), (targets::BUDGET, most, most), "drawing");
+    let below = Point::new(311.0, 480.0);
+    assert_eq!(t.snap_point(below, 4.0).0, below, "the right edge at x = 310 is hidden, also once the budget is used up");
+    assert_eq!(Targets::for_anchor_drag(&d, &Selection::default()).segments.len(), most, "anchor drag");
+    // Inside the first strip, on the line at y = 60.
+    let near = Targets::near(&d, &[id], Rect::new(101.0, 59.9, 104.0, 60.1), true, false, false);
+    assert_eq!(near.segments.len(), 1, "one piece of one line");
+
+    let behind = craft_geom::shapes::line(Point::new(400.0, 100.0), Point::new(460.0, 220.0));
+    let behind = Node::path(d.alloc_id(), behind, Default::default());
+    d.insert(Some(d.layers[0].id), 0, behind).unwrap();
+    let t = Targets::for_drawing(&d, &[], None, None);
+    let whole = PathSeg::Line(Line::new((400.0, 100.0), (460.0, 220.0)));
+    assert_eq!((t.segments.len(), t.segments.last().map(|s| s.1)), (most + 1, Some(whole)), "the line behind");
 }
 
 /// The corners, sides and edges of an image outside its clipping mask are no targets; those inside are.

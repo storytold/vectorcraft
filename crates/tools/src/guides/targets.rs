@@ -100,9 +100,9 @@ pub struct Targets {
     /// moved by an anchor or landing by their nearest one ([`Self::for_move_by_anchor`]) and a
     /// transform tool's reference point ([`Self::near`], [`Self::for_reference_point`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
-    /// The pieces among them of segments that clipping masks cut, by [`segment_key`], with the middle of
-    /// the whole segment ([`halfway`]) when it shows: a piece's own middle is no target.
-    pub(super) cut: HashMap<[[u64; 2]; 4], Option<Point>>,
+    /// The pieces among them of segments that clipping masks cut, by where they are in that list, with the
+    /// middle of the whole segment ([`halfway`]) when it shows: a piece's own middle is no target.
+    pub(super) cut: HashMap<usize, Option<Point>>,
     /// The corners of boxes that are not turned ([`box_corners`]), which only moved art lands on
     /// ([`Self::snap_moved_art`]), at most [`BUDGET`]: any other snap lines up with their edges.
     pub(super) upright_corners: Vec<Point>,
@@ -149,7 +149,8 @@ pub struct Targets {
     pub(super) last_location: bool,
 }
 
-/// How many anchors, and how many segments, the targets gather at most.
+/// How many anchors, how many segments, and how many pieces of segments that clipping masks cut, the
+/// targets gather at most.
 pub(super) const BUDGET: usize = 20_000;
 
 /// What [`Targets::collect_inner`] gathers from each path besides its anchors and bounds.
@@ -1218,27 +1219,28 @@ impl Targets {
         }
     }
 
-    /// The pieces of `seg` that `masks` show, as targets. Returns them.
-    fn push_shown_segment(&mut self, seg: PathSeg, masks: &AncestorClips) -> Vec<PathSeg> {
-        let pieces = masks.clip_segment(seg);
-        if pieces != [seg] {
+    /// The `pieces` of `seg`, among those that `masks` show, as targets.
+    fn push_pieces(&mut self, seg: PathSeg, pieces: &[PathSeg], masks: &AncestorClips) {
+        if !pieces.is_empty() && pieces != [seg] {
             let middle = halfway(&seg).filter(|p| masks.contains_inclusive(*p));
-            self.cut.extend(pieces.iter().map(|piece| (segment_key(&with_bounds(*piece)), middle)));
+            let first = self.segments.len();
+            self.cut.extend((first..first + pieces.len()).map(|at| (at, middle)));
         }
         self.segments.extend(pieces.iter().map(|piece| with_bounds(*piece)));
-        pieces
     }
 
     /// The anchors and segments of `path` that `masks` show, as `gather` asks, taking what it goes
-    /// through from the budgets `left`, whether it shows or not. Returns the box round what shows when
-    /// something masks the path, or round the whole path when a budget ran out before its end.
+    /// through from the first two budgets `left`, whether it shows or not, and the pieces of the segments
+    /// that a mask cuts from the third, as it can cut one into many: those leave the whole segments behind
+    /// them their own. Returns the box round what shows when something masks the path, or round the whole
+    /// path when one of the first two ran out before its end.
     fn push_path(
         &mut self,
         path: &craft_geom::PathData,
         masks: &AncestorClips,
         gather: Gather,
         guide: bool,
-        left: &mut (usize, usize),
+        left: &mut (usize, usize, usize),
     ) -> Option<Rect> {
         let count: usize = if masks.is_empty() { 0 } else { path.subpaths.iter().map(|sp| sp.segment_count()).sum() };
         let past_budget = !masks.is_empty() && (count > left.1 || path.anchors().nth(left.0).is_some());
@@ -1266,21 +1268,27 @@ impl Targets {
         let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg)));
         for (bounds, seg) in segments.take(left.1) {
             left.1 -= 1;
-            let pieces = match gather {
-                Gather::Bounds => masks.clip_segment(seg),
+            let mut pieces = masks.clip_segment(seg);
+            if !masks.is_empty() {
+                pieces.iter().for_each(|piece| reaches(piece.bounding_box()));
+            }
+            match gather {
+                Gather::Bounds => {}
                 Gather::Midpoints => {
                     if masks.is_empty() || halfway(&seg).is_some_and(|p| masks.contains_inclusive(p)) {
                         self.sides.push((bounds, seg));
                     }
-                    masks.clip_segment(seg)
                 }
-                Gather::Segments | Gather::AngleEdges | Gather::Drawing => self.push_shown_segment(seg, masks),
-            };
+                Gather::Segments | Gather::AngleEdges | Gather::Drawing => {
+                    if pieces != [seg] {
+                        pieces.truncate(left.2);
+                        left.2 -= pieces.len();
+                    }
+                    self.push_pieces(seg, &pieces, masks);
+                }
+            }
             if matches!(gather, Gather::AngleEdges | Gather::Drawing) {
                 self.angle_segments.extend(pieces.iter().filter_map(|piece| if let PathSeg::Line(l) = piece { Some((*l, guide)) } else { None }));
-            }
-            if !masks.is_empty() {
-                pieces.iter().for_each(|piece| reaches(piece.bounding_box()));
             }
         }
         if past_budget { path.bounds() } else { extent.filter(|_| !masks.is_empty()) }
@@ -1382,10 +1390,11 @@ impl Targets {
                 t.push_rect(doc.setup.bleed_rect(ab.rect), Kind::Bleed);
             }
         }
-        // The anchors, segments and corners of turned boxes left to gather, of the art and of the guide
-        // objects: each has its own budget, so guides that are hidden use up none of the art's, and
-        // turned boxes none of the paths'.
-        let (mut art_budgets, mut guide_budgets) = (((BUDGET, BUDGET), BUDGET), ((BUDGET, BUDGET), BUDGET));
+        // The anchors and segments left to go through, and the pieces of segments that masks cut and the
+        // corners of turned boxes left to gather, of the art and of the guide objects: each has its own
+        // budget, so guides that are hidden use up none of the art's, and turned boxes none of the paths'.
+        let budgets = ((BUDGET, BUDGET, BUDGET), BUDGET);
+        let (mut art_budgets, mut guide_budgets) = (budgets, budgets);
         // Where the targets of each guide object lie in the points, xs, ys, segments and sides.
         let mut from_guides: Vec<[Range<usize>; 5]> = vec![];
         let symbols = doc.symbol_boxes();
@@ -1471,6 +1480,7 @@ impl Targets {
         self.xs.clear();
         self.ys.clear();
         self.segments.clear();
+        self.cut.clear();
         self.sides.clear();
         self.extensions.clear();
         self.angled.clear();
@@ -1549,7 +1559,11 @@ impl Targets {
             take_out(&mut self.points, &g.points, point_key);
             take_out(&mut self.xs, &g.xs, line_key);
             take_out(&mut self.ys, &g.ys, line_key);
-            take_out(&mut self.segments, &g.segments, segment_key);
+            // Each piece that stays keeps its middle at its new place in the list.
+            let mut segments: Vec<_> = std::mem::take(&mut self.segments).into_iter().enumerate().map(|(at, s)| (s, self.cut.remove(&at))).collect();
+            take_out(&mut segments, &g.segments, |(s, _)| segment_key(s));
+            self.cut = segments.iter().enumerate().filter_map(|(at, (_, middle))| middle.map(|m| (at, m))).collect();
+            self.segments = segments.into_iter().map(|(s, _)| s).collect();
             take_out(&mut self.sides, &g.sides, segment_key);
         }
     }
@@ -1666,7 +1680,9 @@ impl Targets {
                     let of =
                         |sp: &SubPath| (0..sp.segment_count()).map(|seg| segment_target(sp, seg)).filter(|(b, _)| reaches(b)).collect::<Vec<_>>();
                     for (_, seg) in path.subpaths.iter().flat_map(of) {
-                        t.push_shown_segment(seg, &masks);
+                        // A mask can cut a segment into many pieces, few of them near.
+                        let pieces = masks.clip_segment(seg).into_iter().filter(|piece| reaches(&with_bounds(*piece).0));
+                        t.push_pieces(seg, &pieces.collect::<Vec<_>>(), &masks);
                     }
                 }
             } else if let Some(corners) = corners {
@@ -2109,20 +2125,22 @@ impl Targets {
     /// middle of another path does not pull `p` off the path it is on. The middles of [`Self::sides`]
     /// all count.
     fn midpoint(&self, p: Point, tol: f64) -> Option<Point> {
-        let in_reach = |list: &[(Rect, PathSeg)]| -> Vec<(f64, PathSeg)> {
+        // How far each segment in reach is, where it is in `list`, and the segment.
+        let in_reach = |list: &[(Rect, PathSeg)]| -> Vec<(f64, usize, PathSeg)> {
             list.iter()
-                .filter(|(b, _)| b.inflate(tol, tol).contains(p))
-                .map(|(_, s)| (s.nearest(p, 1e-6).distance_sq.sqrt(), *s))
-                .filter(|(distance, _)| *distance <= tol)
+                .enumerate()
+                .filter(|(_, (b, _))| b.inflate(tol, tol).contains(p))
+                .map(|(at, (_, s))| (s.nearest(p, 1e-6).distance_sq.sqrt(), at, *s))
+                .filter(|(distance, ..)| *distance <= tol)
                 .collect()
         };
         let paths = in_reach(&self.segments);
-        let nearest = paths.iter().map(|(distance, _)| *distance).fold(f64::INFINITY, f64::min);
+        let nearest = paths.iter().map(|(distance, ..)| *distance).fold(f64::INFINITY, f64::min);
         paths
             .into_iter()
-            .filter(|(distance, _)| *distance <= nearest + 1e-6)
-            .chain(in_reach(&self.sides))
-            .filter_map(|(_, s)| self.cut.get(&segment_key(&(Rect::ZERO, s))).copied().unwrap_or_else(|| halfway(&s)))
+            .filter(|(distance, ..)| *distance <= nearest + 1e-6)
+            .filter_map(|(_, at, s)| self.cut.get(&at).copied().unwrap_or_else(|| halfway(&s)))
+            .chain(in_reach(&self.sides).into_iter().filter_map(|(_, _, s)| halfway(&s)))
             .map(|q| (q.distance(p), q))
             .filter(|(distance, _)| *distance <= tol)
             .min_by(|a, b| a.0.total_cmp(&b.0))
