@@ -82,15 +82,17 @@ fn a_pdf_with_huge_graphics_state_numbers_opens_as_a_document_that_reopens() {
         "0 0 1 rg 200 100 40 40 re f 0 1 0 rg 220 120 40 40 re f",
     );
     let shading = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >>";
+    // The group's blend mode keeps it a group of its own, which holds the opacity it is drawn with.
     let resources = format!(
-        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /ca {huge} /CA {huge} >> >> \
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /ExtGState << /G << /ca {huge} /CA {huge} >> /M << /BM /Multiply /ca {huge} /CA {huge} >> >> \
          /Pattern << /S << /PatternType 2 /Shading {shading} >> /T {first} 0 R >> /XObject << /X {} 0 R >>",
         first + 1
     );
     let content = format!(
         "0 0 0 RG 2 w q {huge} M 20 100 m 280 100 l S BT 1 Tr /F1 40 Tf 20 20 Td (WA) Tj ET Q \
          q [4 2] {huge} d 20 120 m 280 120 l S Q \
-         q /G gs /Pattern cs /S scn 20 140 40 40 re f /T scn 80 140 40 40 re f Q q /G gs /X Do Q"
+         q /G gs /Pattern cs /S scn 20 140 40 40 re f /T scn 80 140 40 40 re f Q q /M gs /X Do Q"
     );
     let bytes = pdf_with(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], &[&tile, &group], None);
     let mut s = Session::new();
@@ -103,6 +105,13 @@ fn a_pdf_with_huge_graphics_state_numbers_opens_as_a_document_that_reopens() {
     for opacity in &opacities {
         assert_eq!(*opacity, 1.0, "{opacities:?}");
     }
+    let mut groups = vec![];
+    opened.walk(|n| {
+        if n.blend == vectorcraft_color::BlendMode::Multiply {
+            groups.push((n.children().map(|c| c.len()), n.opacity));
+        }
+    });
+    assert_eq!(groups, [(Some(2), 1.0)]);
     let again = vectorcraft_format::load(&vectorcraft_format::save_file(&opened)).unwrap();
     assert_eq!(stroke_numbers(&again), (paths, text, opacities));
 }

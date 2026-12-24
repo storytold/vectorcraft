@@ -248,6 +248,36 @@ fn a_pasted_strokes_numbers_are_kept_in_range() {
     assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(vec![max, 2.0]));
 }
 
+/// A character stroke's weight pastes within the range the style commands take.
+#[test]
+fn a_pasted_character_strokes_weight_is_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (weight, want) in [(2.0, 2.0), (2.0 * max, max), (-3.0, 0.0)] {
+        let mut attrs = CharAttrs::new(FontId(0), 12.0);
+        attrs.stroke_width = weight;
+        let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+        payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+        payload.stories =
+            vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
+        let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+        let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+        payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let mut styles = vec![];
+        for n in &clip.nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    styles.extend(t.runs.iter().map(|r| r.style.clone()));
+                }
+            });
+        }
+        let [style] = &styles[..] else { panic!("one run: {styles:?}") };
+        assert_eq!(style.stroke_width, want);
+        assert_eq!(style.check_ranges(|key| key == "stroke_width"), Ok(()), "{weight}");
+    }
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]
