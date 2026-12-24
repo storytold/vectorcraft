@@ -857,6 +857,8 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
         // The art becomes objects of the document, which does not save the mark.
         effects::unmark_inlines(&mut g);
     }
+    // The document does not save the marks on copies of raised members in inline graphics either.
+    vectorcraft_doc::intertwine::clear_raised_marks(&mut g);
     effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
     g.extras_mut().perspective = plane_attachment(n);
     d.adopt_pixels(&mut g);

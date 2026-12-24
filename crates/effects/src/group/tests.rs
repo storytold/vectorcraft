@@ -3025,6 +3025,10 @@ fn a_live_object_in_a_symbols_compound_shape_keeps_its_shape_mode() {
         for (how, front) in [("plain", plain.clone()), ("scaled", with_effect(plain, scaled(50.0)))] {
             let [outside, one, two] = subtracted_areas(front);
             assert!(outside < 10_001.0, "{what}, {how}: {outside}");
+            if what == "intertwine" {
+                // Its squares cover the right half of the 100 pt square.
+                assert!((outside - 5_000.0).abs() < 0.1, "{what}, {how}: {outside}");
+            }
             assert!((one - outside).abs() < 0.1 && (two - outside).abs() < 0.1, "{what}, {how}: {one} and {two}, not {outside}");
         }
     }
@@ -3063,12 +3067,16 @@ fn the_instances_in_an_intertwine_keep_to_the_symbol_art_of_the_operation() {
     }
 }
 
-/// An Intertwine of two 10 pt squares at 0 and 5, the back one raised in an area that reaches 5 pt
-/// past them above and below.
-fn raised_squares() -> Node {
+/// An Intertwine of two 10 pt squares at 0 and 5, the back one raised in `area`.
+fn squares_raised_in(area: Rect) -> Node {
     let mut back = sq(1, 0.0, Color::BLACK);
-    Arc::make_mut(&mut back).extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, -5.0, 10.0, 15.0))));
+    Arc::make_mut(&mut back).extras_mut().intertwine = Some(Box::new(shapes::rectangle(area)));
     Node::new(NodeId(32), NodeKind::Intertwine { children: vec![back, sq(2, 5.0, Color::BLACK)] })
+}
+
+/// [`squares_raised_in`] an area that reaches 5 pt past the squares above and below.
+fn raised_squares() -> Node {
+    squares_raised_in(Rect::new(5.0, -5.0, 10.0, 15.0))
 }
 
 /// A compound shape with an Intertwine in a member draws the shapes of its members in a group with an
@@ -3081,6 +3089,65 @@ fn a_compound_shape_in_a_group_with_an_effect_leaves_raised_areas_out() {
     let outer = with_effect(Node::group(NodeId(35), vec![Arc::new(shape)]), scaled(50.0));
     let height = drawn_bounds(&outer).unwrap().height();
     assert!((height - 5.0).abs() < 1e-6, "{height}");
+}
+
+/// How many clip groups are in `n`, and how many copies of raised members that are marked as such.
+fn clips_and_raised(n: &Node) -> (usize, usize) {
+    let (mut clips, mut raised) = (0, 0);
+    n.walk(&mut |c| {
+        clips += usize::from(c.clips());
+        raised += usize::from(c.extras().raised_copy);
+    });
+    (clips, raised)
+}
+
+/// A Pathfinder operation past its budget draws the members as they are, also the raised one of an
+/// Intertwine: on a group that has a geometry effect too, and for a compound shape in a group with one.
+/// Baked for a document, the copy of the raised member has no mark. Within its budget, the operation
+/// replaces the members.
+#[test]
+fn an_operation_past_its_budget_draws_the_raised_members_of_an_intertwine() {
+    let bars = |n: usize| {
+        let mut g = crossing_bars(n, "pathfinder.divide");
+        g.children_mut().unwrap().push(Arc::new(raised_squares()));
+        g
+    };
+    let compound = |n: usize| {
+        let mut shape = bars(n);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        Node::group(NodeId(35), vec![Arc::new(shape)])
+    };
+    // 130 x 130 bars overlap in more than `PATHFINDER_MAX_OVERLAPS` pairs.
+    for (n, clips) in [(130, 1), (2, 0)] {
+        for (what, g) in [("a Pathfinder group", bars(n)), ("a compound shape", compound(n))] {
+            let g = with_effect(g, scaled(50.0));
+            assert_eq!(clips_and_raised(&evaluate_container(None, &g).unwrap()).0, clips, "{what} of {n} x {n} bars");
+            let baked = crate::bake::bake_art(&mut Document::new(800.0, 800.0), &g).unwrap();
+            assert_eq!(clips_and_raised(&baked), (clips, 0), "{what} of {n} x {n} bars, baked");
+        }
+    }
+}
+
+/// A scaled group and a scaled repeat with an Intertwine give a compound shape the same shapes when a
+/// group with an effect is around that shape as when none is, also when a raised area reaches past the
+/// members on one side.
+#[test]
+fn scaled_members_of_a_compound_shape_are_measured_alike_in_a_group_with_an_effect() {
+    let woven = squares_raised_in(Rect::new(5.0, -15.0, 10.0, 10.0));
+    let group = Node::group(NodeId(34), vec![Arc::new(woven.clone())]);
+    for (what, member) in [("a group", group), ("a repeat", one_cell(woven))] {
+        let mut shape = Node::group(NodeId(33), vec![Arc::new(with_effect(member, scaled(50.0)))]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        let hook = |c: &Node| crate::outline_object(None, c);
+        let alone = compound_shape_area(None, &shape, Some(&hook)).unwrap().bounds().unwrap();
+        assert!((alone.height() - 5.0).abs() < 1e-6, "{what}: {alone:?}");
+        let moved = with_effect(Node::group(NodeId(35), vec![Arc::new(shape)]), effect("distort.transform", serde_json::json!({"moveH": 40})));
+        let inside = drawn_bounds(&moved).unwrap();
+        let want = alone + craft_geom::Vec2::new(40.0, 0.0);
+        assert!((inside.origin() - want.origin()).hypot() < 1e-6 && (inside.height() - 5.0).abs() < 1e-6, "{what}: {inside:?}, not {want:?}");
+    }
 }
 
 /// An Intertwine in a group with an effect, in a repeat or in an envelope also gives its two members

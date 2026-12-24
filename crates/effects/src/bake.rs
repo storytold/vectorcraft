@@ -1819,7 +1819,15 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
-    bake_node(doc, n)
+    bake_whole(doc, n)
+}
+
+/// [`bake_node`] for a whole object of a document, whose art keeps no marks of evaluation on the
+/// copies of raised members ([`vectorcraft_doc::intertwine::clear_raised_marks`]).
+fn bake_whole(d: &mut Document, n: &Node) -> Option<Node> {
+    let mut art = bake_node(d, n)?;
+    vectorcraft_doc::intertwine::clear_raised_marks(&mut art);
+    Some(art)
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes
@@ -1949,7 +1957,7 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
     NESTED_NODES.with(|c| c.set(0));
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
-    d.layers = layers.iter().map(|l| bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect();
+    d.layers = layers.iter().map(|l| bake_whole(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone())).collect();
     Some(d)
 }
 

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
-use vectorcraft_doc::intertwine::MembersOnly;
+use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
@@ -717,11 +717,13 @@ impl PathShapes {
     }
 
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
-    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. When a Pathfinder
-    /// operation replaces the members, an Intertwine gives them its own members only.
-    fn for_members_of(n: &Node) -> Option<(Self, Option<MembersOnly>)> {
-        let shapes = crate::group::has_pathfinder(n) || crate::group::has_own_paint(n);
-        shapes.then(|| (Self::enter(), crate::group::cuts_members(n).then(MembersOnly::enter)))
+    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. In a compound shape
+    /// or a group with a Pathfinder effect, the copies of the raised members of an Intertwine are
+    /// marked: they add no shapes to the operation, and are still drawn with the members where the
+    /// operation leaves them as they are.
+    fn for_members_of(n: &Node) -> Option<(Self, Option<MarkRaised>)> {
+        let pathfinder = crate::group::has_pathfinder(n);
+        (pathfinder || crate::group::has_own_paint(n)).then(|| (Self::enter(), pathfinder.then(MarkRaised::enter)))
     }
 
     pub(crate) fn on() -> bool {

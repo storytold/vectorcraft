@@ -143,6 +143,8 @@ pub fn expanded_clip(clip: &Node) -> Option<Node> {
     }
     let mut m = m.unwrap_or_else(|| clip.clone());
     strip_clip_effects(&mut m);
+    // The callers put it in a document.
+    vectorcraft_doc::intertwine::clear_raised_marks(&mut m);
     Some(m)
 }
 

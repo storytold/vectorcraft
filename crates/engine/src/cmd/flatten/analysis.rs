@@ -1139,7 +1139,10 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(n, g))
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|mut g| {
+        vectorcraft_doc::intertwine::clear_raised_marks(&mut g);
+        carry(n, g)
+    })
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
@@ -1158,6 +1161,7 @@ pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
 /// its transparency, opacity mask and raster effects.
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     effects::reshape(Some(d), n, symbol_art).map(|mut g| {
+        vectorcraft_doc::intertwine::clear_raised_marks(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         g
     })

@@ -24,7 +24,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::intertwine::MembersOnly;
+use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -168,16 +168,17 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 
 /// [`member_leaves`], with the symbol art given so far counted in `nodes`, inside the art of the
 /// symbols that `n` names ([`vectorcraft_doc::NodeExtras::inside_symbols`]). An Intertwine in what
-/// `n` evaluates to is its members too ([`MembersOnly`]).
+/// `n` evaluates to is its members too: its copies of raised members are marked and add nothing
+/// ([`MarkRaised`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
-    let _members = MembersOnly::enter();
+    let _marks = MarkRaised::enter();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
 
 fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     // An image drawn with its own effects adds nothing, as one without effects does.
-    if !n.visible || crate::reshape::is_drawn_image(n) {
+    if !n.visible || n.extras().raised_copy || crate::reshape::is_drawn_image(n) {
         return;
     }
     // A blend, an envelope or an object with a warp takes part as the art it draws.
@@ -417,14 +418,15 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// art, a group of its pieces, whose swatches and patterns must be in `doc` (without one, pieces
 /// that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
-    let _members = MembersOnly::enter();
+    let _marks = MarkRaised::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
-/// [`shape_art`], with the symbol art given so far counted in `nodes`.
+/// [`shape_art`], with the symbol art given so far counted in `nodes`. The effects measure the marked
+/// copies of raised members as the canvas does; the art given is without them.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let _paths = crate::reshape::PathShapes::enter();
-    let mut art = reshaped_art(doc, n, hook, nodes)?;
+    let mut art = without_raised_copies(&reshaped_art(doc, n, hook, nodes)?).into_owned();
     if let Some(h) = hook {
         in_symbol_of(n, || draw_left_instances(doc, &mut art, h, nodes));
     }

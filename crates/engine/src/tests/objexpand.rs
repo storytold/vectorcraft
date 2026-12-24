@@ -257,6 +257,38 @@ fn shadows_under_a_groups_or_an_objects_transform_expand_appearance_as_the_canva
     }
 }
 
+/// Expand Appearance on a group with Trap and a Transform effect keeps the copy of a raised member of
+/// an Intertwine in it, as the canvas draws it. In the document that copy is a clip group like any
+/// other, which a later compound shape or Pathfinder effect takes.
+#[test]
+fn a_raised_member_under_trap_expands_to_a_plain_clip_group() {
+    let mut s = session();
+    let squares = [50, 70].map(|at| run(&mut s, "shape.rectangle", json!({"x": at, "y": 50, "width": 40, "height": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": squares}));
+    run(&mut s, "object.intertwine.make", json!({}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let area = craft_geom::shapes::rectangle(Rect::new(70.0, 30.0, 90.0, 90.0));
+        d.node_mut(NodeId(squares[0])).unwrap().extras_mut().intertwine = Some(Box::new(area));
+    }
+    for (effect, params) in [("pathfinder.trap", json!({})), ("distort.transform", json!({"moveH": 20}))] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [group]}));
+    }
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let (mut clips, mut marked) = (0, 0);
+    let expanded = node(&s, NodeId(group));
+    assert!(expanded.appearance.effects.is_empty());
+    expanded.walk(&mut |c| {
+        clips += usize::from(c.clips());
+        marked += usize::from(c.extras().raised_copy);
+    });
+    assert_eq!((clips, marked), (1, 0));
+    let diff = differing(&before, &render(&s), 64);
+    assert_eq!(diff, 0, "{diff} pixels differ");
+}
+
 /// Each copy of a Transform effect draws the drop shadow listed before the effect under itself,
 /// scaled with it, and Expand Appearance keeps those shadows: the square (20..40) has its shadow
 /// 20 pt to its right, and its copy scaled 200 % about the center of the square with its shadow and

@@ -260,6 +260,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
+    /// shapes to a compound shape or a live Pathfinder effect. Only art expanded under
+    /// [`crate::intertwine::MarkRaised`] has the mark; documents do not save it.
+    pub raised_copy: bool,
     /// The box that a path stands for where the box that 9-slice guides cut is measured, when it is
     /// not the box of the path: the guide path that [`crate::Document::without_template_sublayers`]
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
@@ -339,6 +343,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    raised_copy: false,
     slicing_box: None,
     layout_box: None,
 };

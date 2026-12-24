@@ -12,6 +12,7 @@
 //! The members stay editable, and Release gives them back as they were (the areas let go).
 //! Behaviour: <https://helpx.adobe.com/illustrator/using/intertwine-objects.html>.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -21,31 +22,70 @@ use craft_geom::{FillRule, PathData, Point};
 use crate::{Node, NodeId, NodeKind};
 
 thread_local! {
-    /// Does an Intertwine group expand to its members alone ([`MembersOnly`])?
-    static MEMBERS_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// Are the copies of raised members marked ([`MarkRaised`])?
+    static MARK_RAISED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Until it is dropped, Intertwine groups on this thread expand to their members in their stacking
-/// order, without the raised copies: what a compound shape or a Pathfinder operation takes, as the
-/// areas that clip those copies are no shapes of the art.
-pub struct MembersOnly(bool);
+/// Until it is dropped, Intertwine groups on this thread expand with their copies of raised members
+/// marked ([`crate::NodeExtras::raised_copy`]). A compound shape and a live Pathfinder effect take the
+/// members in their stacking order and leave the marked copies out, as the areas that clip them are no
+/// shapes of the art. Effects still measure the copies, and art that is drawn after all keeps them.
+pub struct MarkRaised(bool);
 
-impl MembersOnly {
+impl MarkRaised {
     pub fn enter() -> Self {
-        Self(MEMBERS_ONLY.replace(true))
+        Self(MARK_RAISED.replace(true))
     }
 }
 
-impl Drop for MembersOnly {
+impl Drop for MarkRaised {
     fn drop(&mut self) {
-        MEMBERS_ONLY.set(self.0);
+        MARK_RAISED.set(self.0);
     }
 }
 
-/// [`tier_areas`] that the expansion draws a raised copy of `n` in: none under [`MembersOnly`].
-fn raised_areas(n: &Node) -> impl Iterator<Item = (usize, &PathData)> {
-    let raises = n.visible && !MEMBERS_ONLY.get();
-    raises.then(|| tier_areas(n)).into_iter().flatten()
+/// `n` without the marked copies of raised members ([`crate::NodeExtras::raised_copy`]) at any depth.
+pub fn without_raised_copies(n: &Node) -> Cow<'_, Node> {
+    fn holds(n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| c.extras().raised_copy || holds(c))
+    }
+    fn drop_copies(n: &mut Node) {
+        let Some(children) = n.children_mut() else { return };
+        children.retain(|c| !c.extras().raised_copy);
+        for c in children.iter_mut().filter(|c| holds(c)) {
+            drop_copies(Arc::make_mut(c));
+        }
+    }
+    if !holds(n) {
+        return Cow::Borrowed(n);
+    }
+    let mut n = n.clone();
+    drop_copies(&mut n);
+    Cow::Owned(n)
+}
+
+/// Take the mark off the copies of raised members ([`crate::NodeExtras::raised_copy`]) in `n`, opacity
+/// masks included, for art that goes into a document: the copies are clip groups like others there.
+pub fn clear_raised_marks(n: &mut Node) {
+    fn marked(n: &Node) -> bool {
+        n.extras().raised_copy || n.extras().mask.as_deref().is_some_and(|m| marked(&m.art)) || n.children().into_iter().flatten().any(|c| marked(c))
+    }
+    fn clear(n: &mut Node) {
+        if n.extras().raised_copy {
+            n.extras_mut().raised_copy = false;
+        }
+        if n.extras().mask.as_deref().is_some_and(|m| marked(&m.art))
+            && let Some(mask) = n.extras_mut().mask.as_mut()
+        {
+            clear(Arc::make_mut(&mut mask.art));
+        }
+        for c in n.children_mut().into_iter().flatten().filter(|c| marked(c)) {
+            clear(Arc::make_mut(c));
+        }
+    }
+    if marked(n) {
+        clear(n);
+    }
 }
 
 /// The areas where `n` is drawn over other members of its Intertwine group, each with its tier
@@ -80,11 +120,13 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
         if !reserve.is_none_or(|charge| charge(count)) {
             return vec![];
         }
-        for (tier, area) in raised_areas(child) {
-            if !reserve.is_none_or(|charge| charge(2 + count)) {
-                return vec![];
+        if child.visible {
+            for (tier, area) in tier_areas(child) {
+                if !reserve.is_none_or(|charge| charge(2 + count)) {
+                    return vec![];
+                }
+                over.push((tier, i, area));
             }
-            over.push((tier, i, area));
         }
     }
     let mut out: Vec<Node> = children.iter().map(|c| plain(c)).collect();
@@ -95,7 +137,11 @@ pub(crate) fn expand_budgeted(children: &[Arc<Node>], reserve: Option<&dyn Fn(us
         clip.appearance = crate::Appearance::default().into();
         let mut copy = plain(c);
         zero_ids(&mut copy);
-        out.push(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true }));
+        let mut raised = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true });
+        if MARK_RAISED.get() {
+            raised.extras_mut().raised_copy = true;
+        }
+        out.push(raised);
     }
     out
 }
@@ -108,7 +154,7 @@ pub(crate) fn expand_bounded(
 ) -> Option<Vec<Node>> {
     let cost = children.iter().fold(0usize, |total, child| {
         let member = child.count_with_masks();
-        let raised = raised_areas(child).count();
+        let raised = if child.visible { tier_areas(child).count() } else { 0 };
         total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
     });
     reserve(cost).then(|| expand_budgeted(children, budget))
@@ -177,6 +223,56 @@ mod tests {
         assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
         assert_eq!(children[1].path_data(), kids[0].path_data());
         assert_eq!((out[2].id, children[1].id), (NodeId(0), NodeId(0)), "generated art has no ids of its own");
+    }
+
+    /// The copy of a raised member is marked while marks are asked for, also by an outer guard when an
+    /// inner one is dropped.
+    #[test]
+    fn raised_copies_are_marked_while_asked() {
+        let mut a = (*square(1, 0.0)).clone();
+        a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+        let kids = vec![Arc::new(a), square(2, 5.0)];
+        let marks = || expand(&kids).iter().map(|n| n.extras().raised_copy).collect::<Vec<_>>();
+        assert_eq!(marks(), [false, false, false]);
+        {
+            let _outer = MarkRaised::enter();
+            {
+                let _inner = MarkRaised::enter();
+                assert_eq!(marks(), [false, false, true]);
+            }
+            assert_eq!(marks(), [false, false, true]);
+        }
+        assert_eq!(marks(), [false, false, false]);
+    }
+
+    /// Marked copies can be taken out of art, or stay in it without their marks, in groups and opacity
+    /// masks too.
+    #[test]
+    fn marked_copies_are_dropped_or_lose_their_marks() {
+        let mut a = (*square(1, 0.0)).clone();
+        a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
+        let marked = || {
+            let _marks = MarkRaised::enter();
+            Node::group(NodeId(3), expand(&[Arc::new(a.clone()), square(2, 5.0)]).into_iter().map(Arc::new).collect())
+        };
+        let mut n = Node::group(NodeId(4), vec![Arc::new(marked()), square(5, 20.0)]);
+        n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(marked(), true)));
+        let count = |n: &Node| {
+            let (mut objects, mut marks) = (0, 0);
+            crate::swatches::walk_with_masks(n, &mut |c| {
+                objects += 1;
+                marks += usize::from(c.extras().raised_copy);
+            });
+            (objects, marks)
+        };
+        // The group, its square, and in it and in the mask a group of two squares and the clip group
+        // of a path and a copy.
+        assert_eq!(count(&n), (14, 2));
+        // The mask is not part of the art that shapes are taken from.
+        assert_eq!(count(&without_raised_copies(&n)), (11, 1));
+        clear_raised_marks(&mut n);
+        assert_eq!(count(&n), (14, 0));
+        assert!(matches!(without_raised_copies(&n), Cow::Borrowed(_)));
     }
 
     #[test]
