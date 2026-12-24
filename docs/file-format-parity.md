@@ -422,7 +422,9 @@ private editing data. VectorCraft:
   whole value needs, wherever the axis starts: 10,005 copies of 1 for a value of 10,005 on an axis from 10,000 to
   20,000, where a grouped column counts 5. The copies one graph draws may hold 200,000 objects and those of all graphs in a
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
-  plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
+  plain art. That count is an estimate on the high side: each copy counts as its design's objects and two more, a group
+  and a clipping path, also where the drawn copy has only the group. Ten series of 7,000 rows with markers of one path
+  count more than 210,000 objects, so that graph comes in as plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
   with a separate scale for each axis and those series on the right (a scatter or pie graph's stays plain). One with every
   series on one axis has its value axis on that side, or on both sides when `useBothAxis` is 1 (printed p. 149),
@@ -432,7 +434,8 @@ private editing data. VectorCraft:
   on the left; a scatter or pie graph keeps one scale, with no series on the right. A graph stays plain when its series differ in another setting of the style. A paint style given to the
   series, their marks or their legend swatches leaves the paint the art draws, and one given to an axis' line or tick
   marks leaves the graph the solid stroke its axis lines have. Such painted parts must have a solid stroke without dashes or none, and
-  that stroke's miter limit must not cut off a corner that the graph draws pointed. A graph may set 4,096
+  that stroke's miter limit must not cut off a corner that the graph draws pointed. A paint style given to a series that
+  is drawn with copies of a design keeps the graph plain, even when its paint is solid. A graph may set 4,096
   customizations, VectorCraft's own limit; one with more comes in as plain art.
   Other graphs (pie graphs
   with percentages or pies on one center, graphs with a part moved, restacked, locked, given a character style or painted
