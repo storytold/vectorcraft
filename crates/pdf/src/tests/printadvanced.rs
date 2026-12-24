@@ -107,6 +107,51 @@ fn discarded_and_simulated_overprints_write_no_overprint() {
     assert!(overprints(&printed_document(&d, &seps)));
 }
 
+/// Separations keep a blend between two spot colors live when a key has a geometry effect, so its
+/// steps blend on the plate of each ink. Composite output holds its steps.
+#[test]
+fn separations_blend_spot_colors_with_effects_on_each_plate() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::{BlendSpec, Effect, NodeId, NodeKind, live::is_live};
+    let ink = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let blend = |links: [&str; 2]| {
+        let mut d = Document::new(200.0, 100.0);
+        for name in ["Ink A", "Ink B"] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(ink), global: true, spot: true });
+        }
+        let keys = [(901, 10.0, links[0]), (902, 110.0, links[1])].map(|(id, x, name)| {
+            let paint = Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 };
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 50.0)), Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 5.0}), visible: true });
+            Arc::new(n)
+        });
+        let n = Node::new(NodeId(900), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(BlendSpec::default()) });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        d
+    };
+    let live = |d: &Document| is_live(d.node(NodeId(900)).unwrap());
+    let separations = settings(json!({"output": {"mode": "separations"}}));
+    let two = blend(["Ink A", "Ink B"]);
+    assert!(live(&printed_document(&two, &separations)));
+    assert!(live(&plate_document(&two, &settings(json!({})), "Ink A")));
+    assert!(!live(&printed_document(&two, &settings(json!({})))), "composite output");
+    assert!(!live(&printed_document(&blend(["Ink A", "Ink A"]), &separations)), "the steps link to the one spot color");
+    let registration = vectorcraft_color::swatch::REGISTRATION;
+    assert!(live(&printed_document(&blend([registration, "a process color"]), &separations)), "Registration prints on every plate");
+    // In the art of a symbol that an envelope shows beside an object with an effect.
+    let mut d = blend(["Ink A", "Ink B"]);
+    let art = d.remove(NodeId(900)).unwrap();
+    let beside = Arc::new(Node { id: NodeId(910), ..(*art.children().unwrap()[0]).clone() });
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Blend".into(), art, dynamic: false });
+    let shown = Arc::new(Node::new(NodeId(911), NodeKind::SymbolInstance { symbol: "Blend".into(), xf: craft_geom::Affine::IDENTITY }));
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![shown, beside], 5.0, 5.0));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, Node::new(NodeId(900), repeat)).unwrap();
+    assert!(live(&printed_document(&d, &separations)));
+    assert!(!live(&printed_document(&d, &settings(json!({})))), "composite output");
+}
+
 #[test]
 fn a_cmyk_printer_profile_writes_device_cmyk_with_the_intent() {
     let d = doc(&[(Color::rgb(1.0, 0.0, 0.0), false)]);

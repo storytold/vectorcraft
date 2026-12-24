@@ -237,8 +237,7 @@ const PAINTED_SLACK: f64 = 1e-4;
 /// round joins, and an upper bound for bevel joins, miters the limit cuts, width profiles and
 /// square-capped dashes; a contour of zero length, which paints nothing in the files' drawn art,
 /// doesn't count, even where VectorCraft draws it as the dot of a round or projecting cap. Effects
-/// on the type object itself are left out: VectorCraft applies them after the envelope bends the
-/// type. `None` when nothing in it has bounds.
+/// on the type object itself do not count. `None` when nothing in it has bounds.
 fn painted_outlines(outlines: &Node) -> Option<Rect> {
     outlines.children().into_iter().flatten().fold(None, |acc, piece| {
         let baked = vectorcraft_effects::bake_type_appearance(None, piece);

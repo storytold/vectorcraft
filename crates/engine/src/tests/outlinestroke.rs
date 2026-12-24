@@ -1032,6 +1032,28 @@ fn flatten_transparency_reports_a_complex_stroke_only_on_its_output_page() {
     }
 }
 
+/// Flatten Transparency reports a stroke that an envelope with Distort Appearance cannot outline
+/// completely, also when other contents of the envelope have a geometry effect.
+#[test]
+fn flatten_transparency_reports_a_complex_stroke_in_an_envelope_beside_an_effect() {
+    use crate::cmd::flatten::{FlattenOptions, flatten_expanded_noting_in};
+
+    for effect in [false, true] {
+        let (mut s, stroke) = filled_path_with_complex_stroke();
+        let rectangle = translucent_rectangle(&mut s);
+        if effect {
+            s.execute("effect.apply", &json!({"ids": [rectangle], "effect": "distort.transform", "params": {"moveH": 5}})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [stroke.0, rectangle]})).unwrap();
+        s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 0})).unwrap();
+        s.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+
+        let page = Rect::new(-40.0, -40.0, 160.0, 160.0);
+        let error = flatten_expanded_noting_in(&s.doc().unwrap().doc, &FlattenOptions::default(), &[page]).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX, "an effect beside it: {effect}");
+    }
+}
+
 /// Flatten Transparency replaces the translucent rectangle and keeps the disjoint opaque path
 /// with its too-complex stroke intact.
 #[test]

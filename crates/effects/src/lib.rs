@@ -77,9 +77,10 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
-    bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, expand_art, expand_leaf, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
+    REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_container_appearance,
+    bake_document, bake_document_placing_symbols, bake_type_appearance, bake_whole_appearance, expand_art, expand_leaf,
+    expand_with_undistorted_copies, fresh_ids, fresh_ids_with, holds_distorted_repeater, is_undistorted_group, keeping_failed_outlines,
+    keeping_spot_blends, needs_bake, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
@@ -144,7 +145,7 @@ pub use solids::{
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;
-pub use type_reach::{ProjectedBounds, glyphs_box, placed_type_reach, type_reach_past, type_reach_within};
+pub use type_reach::{ProjectedBounds, glyphs_box, past_box, placed_type_reach, type_reach_past, type_reach_within};
 pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};

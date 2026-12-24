@@ -2247,6 +2247,182 @@ fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
     }
 }
 
+/// A square whose Transform effect makes it twice as wide.
+fn widened_square(id: u64) -> Node {
+    let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+    n.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200})));
+    n
+}
+
+fn is_live(d: &Document, id: u64) -> bool {
+    vectorcraft_doc::live::is_live(d.node(NodeId(id)).unwrap())
+}
+
+/// An envelope and a Repeat of art with an effect become groups of the art they draw. An allowance
+/// that does not hold that art leaves them live around their baked contents, and one whose contents
+/// have nothing to bake stays as it is.
+#[test]
+fn live_objects_with_effects_in_them_bake_to_their_art_within_the_allowance() {
+    for (id, make) in [(870, (|n| envelope(n, false)) as fn(Node) -> Node), (800, grid)] {
+        let d = doc_with(make(widened_square(900)));
+        let out = bake_document(&d).unwrap();
+        assert!(!is_live(&out, id), "{id}");
+        assert!(!needs_bake(out.node(NodeId(id)).unwrap()), "{id}: no effect is left to apply");
+        let kept = with_repeater_allowance(0, || bake_document(&d)).unwrap();
+        assert!(is_live(&kept, id), "{id}: the art does not fit");
+        let content = &kept.node(NodeId(id)).unwrap().children().unwrap()[0];
+        assert!((content.geometric_bounds().unwrap().width() - 80.0).abs() < 1e-6, "{id}: its contents are baked");
+        let mut plain = widened_square(900);
+        plain.appearance.effects.clear();
+        let mut d = doc_with(make(plain));
+        d.insert(d.default_layer(), 1, widened_square(901)).unwrap();
+        assert!(is_live(&bake_document(&d).unwrap(), id), "{id}: nothing in it has an effect");
+    }
+}
+
+/// The live objects that one bake expands share the allowance: with room for one, the second stays live.
+#[test]
+fn expanded_live_objects_share_the_allowance() {
+    let repeat = |id| Node { id: NodeId(id), ..grid(widened_square(id + 1)) };
+    let mut d = doc_with(repeat(900));
+    d.insert(d.default_layer(), 1, repeat(910)).unwrap();
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(bake_object(&mut d.clone(), &repeat(900)).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(cost > 0);
+    REPEATER_LEFT.with(|c| c.set(Some(cost)));
+    let out = bake(&d, None).unwrap();
+    assert_eq!([900, 910].map(|id| is_live(&out, id)), [false, true]);
+    drop(budget);
+}
+
+/// An envelope of an instance whose symbol's art has an effect, when an export places it, is baked as
+/// the canvas draws it. An envelope measures an instance as the 20 pt square around its symbol's
+/// origin, so for art that fills this square it is also baked as the envelope of that art is.
+#[test]
+fn an_envelope_places_a_symbols_art_before_its_effects_bake() {
+    let mut art = Node::path(NodeId(900), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default_art());
+    art.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200})));
+    let plain = doc_with(envelope(art.clone(), false));
+    let mut placed = doc_with(envelope(shows("Wide"), false));
+    placed.symbols.push(symbol("Wide", art));
+    let exported = |d: &Document| {
+        let baked = bake_document_placing_symbols(d, true, WrittenLayers::default()).unwrap();
+        assert!(!is_live(&baked, 870));
+        bounds(&baked, 870)
+    };
+    let canvas = crate::expanded_live_group_for_drawing(Some(&placed), placed.node(NodeId(870)).unwrap()).geometric_bounds().unwrap();
+    let (instance, art) = (exported(&placed), exported(&plain));
+    assert!(near_rect(instance, canvas), "{instance:?}, not {canvas:?} as on the canvas");
+    assert!(near_rect(instance, art), "{instance:?}, not {art:?} as the art itself");
+}
+
+/// An envelope of a stretched instance of a symbol with 9-slice guides holds clipped cells for a
+/// writer that clips, and none for one that does not.
+#[test]
+fn an_envelope_places_9_sliced_art_as_the_writer_draws_it() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let sliced = NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::new([3.0, 0.0, 0.0, 1.0, 0.0, 0.0]) };
+    let mut d = doc_with(envelope(Node::new(NodeId(850), sliced), false));
+    let mut art = widened_square(900);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    art.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    d.symbols.push(symbol("Wide", art));
+    d.set_symbol_nine_slice("Wide", Some(Default::default()));
+    for clips in [true, false] {
+        let out = bake_document_placing_symbols(&d, clips, WrittenLayers::default()).unwrap();
+        assert!(!is_live(&out, 870), "clips {clips}");
+        let mut clipped = false;
+        out.layers[0].walk(&mut |n| clipped |= n.clips());
+        assert_eq!(clipped, clips);
+    }
+}
+
+/// An envelope and a Repeat of art with only a color adjustment stay live around the adjusted art.
+/// Around an instance whose symbol's art has one, they become their art in an export that places
+/// that art, since they measure the instance as the symbol's square and not as the placed art.
+#[test]
+fn live_objects_with_only_color_adjustments_in_them_stay_live() {
+    for (id, make) in [(870, (|n| envelope(n, false)) as fn(Node) -> Node), (800, grid)] {
+        let mut n = widened_square(900);
+        n.appearance.effects = vec![fx("adjust.brightnessContrast", json!({"brightness": 40}))];
+        let d = doc_with(make(n.clone()));
+        assert!(needs_bake(&d.layers[0]), "{id}: the adjustment is baked");
+        assert!(is_live(&bake_document(&d).unwrap(), id), "{id}");
+
+        let mut d = doc_with(make(shows("Lighter")));
+        d.symbols.push(symbol("Lighter", n));
+        let out = bake_document_placing_symbols(&d, true, WrittenLayers::default()).unwrap();
+        assert!(!is_live(&out, id), "{id}: an instance in it");
+    }
+}
+
+/// [`keeping_spot_blends`] leaves a blend live when a key has a spot color that the next one does
+/// not have. A blend of process colors becomes its art, however many paints each key has.
+#[test]
+fn only_blends_of_spot_colors_are_kept_live() {
+    let black = || Paint::solid(Color::BLACK);
+    let blend = |fill: Paint, stroke: Paint| {
+        let mut key = widened_square(901);
+        key.appearance = Appearance::basic(black(), stroke, 2.0).into();
+        let mut first = widened_square(900);
+        first.appearance.set_fill(fill);
+        first.appearance.set_stroke(Paint::None);
+        let children = vec![Arc::new(first), Arc::new(key)];
+        doc_with(Node::new(NodeId(810), NodeKind::Blend { children, spec: Default::default() }))
+    };
+    let registration = Paint::Solid { color: Color::BLACK, swatch: Some(vectorcraft_doc::color::swatch::REGISTRATION.into()), tint: 1.0 };
+    for (what, fill, stroke, kept) in [
+        ("one paint each", black(), Paint::None, false),
+        ("one paint and two", black(), black(), false),
+        ("a spot color and a process color", registration.clone(), Paint::None, true),
+        ("a spot color and two process colors", registration, black(), true),
+    ] {
+        let out = keeping_spot_blends(|| bake_document(&blend(fill, stroke))).unwrap();
+        assert_eq!(is_live(&out, 810), kept, "{what}");
+    }
+}
+
+/// The text wrap options of a live object stay on the art it bakes to.
+#[test]
+fn a_baked_live_object_keeps_its_text_wrap_options() {
+    let wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: true });
+    let mut n = envelope(widened_square(900), false);
+    n.extras_mut().wrap = wrap;
+    let out = bake_document(&doc_with(n)).unwrap();
+    assert!(!is_live(&out, 870));
+    assert_eq!(out.node(NodeId(870)).unwrap().extras().wrap, wrap);
+}
+
+/// An envelope that is a clipping path stays live, with its contents baked.
+#[test]
+fn an_envelope_that_clips_stays_live() {
+    let art = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default_art());
+    let clip = NodeKind::Group { children: vec![Arc::new(envelope(widened_square(900), false)), Arc::new(art)], clip: true };
+    let out = bake_document(&doc_with(Node::new(NodeId(940), clip))).unwrap();
+    let mut live = 0;
+    out.layers[0].walk(&mut |n| live += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+    assert_eq!(live, 1);
+}
+
+/// A member of an Intertwine object that bakes to other art keeps the areas where it is drawn over
+/// the other members.
+#[test]
+fn a_baked_member_keeps_its_intertwine_areas() {
+    let areas = [Rect::new(110.0, 110.0, 120.0, 120.0), Rect::new(120.0, 120.0, 130.0, 130.0)].map(shapes::rectangle);
+    for (id, mut member) in [(870, envelope(widened_square(900), false)), (900, distorted_repeater(900))] {
+        member.extras_mut().intertwine = Some(Box::new(areas[0].clone()));
+        member.extras_mut().intertwine_tiers = vec![areas[1].clone()];
+        let other = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default_art());
+        let n = Node::new(NodeId(940), NodeKind::Intertwine { children: vec![Arc::new(other), Arc::new(member)] });
+        let out = bake_document(&doc_with(n)).unwrap();
+        assert!(!is_live(&out, id), "{id}");
+        let extras = out.node(NodeId(id)).unwrap().extras();
+        assert_eq!((extras.intertwine.as_deref(), &extras.intertwine_tiers[..]), (Some(&areas[0]), &areas[1..]), "{id}");
+    }
+}
+
 /// After a bake of a distorted Repeater panics, the next one on the thread is charged again.
 #[test]
 fn a_panic_in_a_distorted_repeater_leaves_the_next_one_charged() {

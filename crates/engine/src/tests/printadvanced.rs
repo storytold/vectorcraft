@@ -193,6 +193,33 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
     }
 }
 
+/// The middle step of a blend from one spot color to another prints on the first one's plate when a
+/// key has a geometry effect, also with a raster effect elsewhere on the page, which is rendered first.
+#[test]
+fn separations_blend_spot_colors_with_effects_beside_a_raster_effect() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let mut rect = |x: i32, y: i32, side: i32| {
+        s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (keys, beside) = ([rect(10, 10, 40), rect(130, 10, 40)], rect(150, 70, 20));
+    for (id, name) in keys.into_iter().zip(["Ink A", "Ink B"]) {
+        s.execute("swatch.new", &json!({"name": name, "color": "#c08040", "spot": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "swatch": name})).unwrap();
+    }
+    s.execute("effect.apply", &json!({"ids": [keys[0]], "effect": "distort.transform", "params": {"moveH": 2}})).unwrap();
+    s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let inks: Vec<Value> = ["Cyan", "Magenta", "Yellow", "Black", "Ink B"].map(|name| json!({"name": name, "print": false})).into();
+    let set = json!({"output": {"mode": "separations", "inks": inks}});
+    for shadow in [false, true] {
+        if shadow {
+            s.execute("effect.apply", &json!({"ids": [beside], "effect": "stylize.dropShadow"})).unwrap();
+        }
+        let step = printed_pixel(&mut s, set.clone(), (90.0, 30.0));
+        assert!((40..=215).contains(&step[0]), "a raster effect beside it: {shadow}, {step:?}");
+    }
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();
@@ -2031,6 +2058,37 @@ fn simulated_character_outlines_distort_envelope_appearance() {
     };
     assert_eq!(fixture(true), 0, "Distort Appearance bends the stroke as filled art");
     assert!(fixture(false) > 0, "without Distort Appearance the stroke stays a stroke");
+}
+
+/// The geometry effect of a group in an envelope with Distort Appearance is in the art that the
+/// envelope bends, and is not left on the bent art.
+#[test]
+fn simulated_character_outlines_distort_the_effects_of_groups_in_envelopes() {
+    let live_effects = |distort| {
+        let mut doc = Document::new(300.0, 100.0);
+        let square = patch(&mut doc, "Square", Color::BLACK, Rect::new(10.0, 10.0, 190.0, 70.0));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.zigZag".into(),
+            params: json!({"size": 5, "ridges": 10}),
+            visible: true,
+        });
+        let mut envelope = print_envelope(&mut doc, vec![Arc::new(group)], 55.0);
+        if let NodeKind::Envelope { options, .. } = &mut envelope.kind {
+            options.distort_appearance = distort;
+        }
+        let companion = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(envelope)]);
+        define(&mut doc, "Artwork", art);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut live = 0;
+        doc.layers[0].walk(&mut |node| live += node.appearance.effects.iter().filter(|e| e.id == "distort.zigZag").count());
+        live
+    };
+    assert_eq!(live_effects(true), 0, "Distort Appearance bends the group's Zig Zag with the art");
+    assert!(live_effects(false) > 0, "without Distort Appearance the effect applies to the bent art");
 }
 
 #[test]

@@ -1419,6 +1419,37 @@ fn a_distorted_repeater_with_effects_of_its_own_keeps_its_boundary_effects() {
     }
 }
 
+/// Flatten Transparency gives an envelope of a half-transparent rectangle with a Transform effect, and
+/// a grid repeat of such a rectangle, the shapes that the canvas draws.
+#[test]
+fn live_objects_with_effects_in_them_flatten_to_the_shapes_on_the_canvas() {
+    let _settings = settings_lock();
+    type Make = fn(&mut Session, u64) -> u64;
+    let cases: [(&str, Make); 3] = [
+        ("envelope", |s, _| run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 50}))["id"].as_u64().unwrap()),
+        ("envelope without Distort Appearance", |s, _| {
+            let id = run(s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 50}))["id"].as_u64().unwrap();
+            run(s, "object.envelope.options", json!({"distortAppearance": false}));
+            id
+        }),
+        ("grid repeat", |s, a| {
+            run(s, "object.repeat.grid", json!({"ids": [a], "rows": 1, "cols": 2, "hSpacing": 30, "vSpacing": 0}))["id"].as_u64().unwrap()
+        }),
+    ];
+    for (what, make) in cases {
+        let mut s = session();
+        let a = rect(&mut s, 60.0, 80.0, 30.0, 40.0, "#ff0000");
+        run(&mut s, "effect.apply", json!({"ids": [a], "item": null, "effect": "distort.transform", "params": {"scaleH": 200, "moveH": 10}}));
+        run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
+        run(&mut s, "select.set", json!({"ids": [a]}));
+        let id = make(&mut s, a);
+        let live = picture(&s);
+        run(&mut s, "object.flattenTransparency", json!({"ids": [id], "balance": 100}));
+        let off = changed(&live, &picture(&s));
+        assert!(off < 0.005, "{what}: {off} of the picture changed");
+    }
+}
+
 /// Flattening for EPS draws a distorted Repeater that did not fit in the export's allowance with
 /// its distortion, so the file needs no warning about it.
 #[test]

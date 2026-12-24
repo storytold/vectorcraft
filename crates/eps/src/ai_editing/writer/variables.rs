@@ -205,7 +205,7 @@ impl Writer<'_> {
         let written = |id: &NodeId, name: &String| pairs.contains(&(*id, name.as_str()));
         let kind = |name: &str| vars.variable(name).map(|v| v.kind);
         let missing = vars.bindings.iter().any(|(id, names)| {
-            doc.node(*id).is_some() && names.iter().any(|name| kind(name).is_some_and(|k| k != VariableKind::Unknown) && !written(id, name))
+            self.in_document(*id) && names.iter().any(|name| kind(name).is_some_and(|k| k != VariableKind::Unknown) && !written(id, name))
         });
         if missing {
             self.warn(BINDINGS);

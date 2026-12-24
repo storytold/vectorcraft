@@ -703,6 +703,256 @@ fn type_strokes_paint_at_their_own_weight_in_an_envelope_inside_an_envelope() {
     assert!((past - SQUEEZED_WEIGHT).abs() < 0.5, "the stroke reaches {past} pt past the squeezed stem, both sides together ({plain} → {stroked})");
 }
 
+/// [`rect`] in a group.
+fn grouped_rect(s: &mut Session) -> NodeId {
+    let a = rect(s);
+    group_of(s, a)
+}
+
+/// `a` in a group: the group.
+fn group_of(s: &mut Session, a: NodeId) -> NodeId {
+    sel(s, &[a]);
+    id_of(&s.execute("object.group", &json!({})).unwrap())
+}
+
+/// An instance of a symbol whose black square it draws 200 points wide and 100 tall at (100, 100).
+fn box_instance(s: &mut Session) -> NodeId {
+    s.edit("symbol", |d, _| {
+        let black = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), black);
+        d.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(art) });
+        let id = d.alloc_id();
+        let xf = Affine::translate((200.0, 150.0)) * Affine::scale_non_uniform(10.0, 5.0);
+        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf }))?;
+        Ok(id)
+    })
+    .unwrap()
+}
+
+/// The visible effect `id` with `params`.
+fn effect(id: &str, params: Value) -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: id.into(), params, visible: true }
+}
+
+/// Change the object in envelope `e`.
+fn edit_content(s: &mut Session, e: NodeId, change: impl Fn(&mut Node)) {
+    s.edit("content", |d, _| {
+        let NodeKind::Envelope { content, .. } = &mut d.node_mut(e).unwrap().kind else { panic!("an envelope") };
+        change(Arc::make_mut(&mut content[0]));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// How far right a Transform effect that moves the object in envelope `e` by 40 points moves the left
+/// edge of its ink across height `middle` on the canvas, and how wide the ink then is.
+fn moved_by_its_effect(s: &mut Session, e: NodeId, middle: f64) -> (f64, f64) {
+    let before = ink_across(s, middle).0;
+    edit_content(s, e, |n| n.appearance.effects.push(effect("distort.transform", json!({"moveH": 40}))));
+    let (first, last) = ink_across(s, middle);
+    (first - before, last - first)
+}
+
+/// With Distort Appearance on, the effects of a group, type, a symbol instance and a live object in
+/// an envelope apply before the envelope bends them, as those of a path do: in an envelope that
+/// squeezes them to half their width, a Transform effect that moves them 40 points moves them 20.
+/// With it off, it moves the bent art 40.
+#[test]
+fn distort_appearance_bends_the_effects_of_groups_type_symbols_and_live_objects() {
+    type Make = fn(&mut Session) -> NodeId;
+    let kinds: [(&str, Make); 5] =
+        [("path", rect), ("group", grouped_rect), ("type", tall_i), ("symbol instance", box_instance), ("envelope", |s| enveloped_i(s, false))];
+    for (name, make) in kinds {
+        let (mut s, e, middle) = squeezed(make, Stroked::No);
+        let (moved, _) = moved_by_its_effect(&mut s, e, middle);
+        assert!((moved - 20.0).abs() < 0.5, "{name}: moved {moved} pt, bent with the art");
+        let (mut s, e, middle) = squeezed(make, Stroked::No);
+        sel(&mut s, &[e]);
+        s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+        let (moved, _) = moved_by_its_effect(&mut s, e, middle);
+        assert!((moved - 40.0).abs() < 0.5, "{name}, Distort Appearance off: moved {moved} pt");
+    }
+}
+
+/// How many effects `id` the art that envelope `e` draws has.
+fn drawn_effects(s: &Session, e: NodeId, id: &str) -> usize {
+    let mut count = 0;
+    for n in evaluated(s, e) {
+        n.walk(&mut |c| count += c.appearance.effects.iter().filter(|fx| fx.id == id).count());
+    }
+    count
+}
+
+/// A live object keeps its own effects in a group whose appearance bends: its Transform effect moves
+/// its art before that of the group does, and its Drop Shadow stays on it after the bend.
+#[test]
+fn a_live_object_keeps_its_effects_in_a_group_whose_appearance_bends() {
+    type Make = fn(&mut Session) -> NodeId;
+    fn blend(s: &mut Session) -> NodeId {
+        let ids = [rect(s).0, rect(s).0];
+        let b = id_of(&s.execute("object.blend.make", &json!({"ids": ids, "steps": 1})).unwrap());
+        group_of(s, b)
+    }
+    fn repeat(s: &mut Session) -> NodeId {
+        let a = rect(s);
+        let r = id_of(&s.execute("object.repeat.grid", &json!({"ids": [a.0], "rows": 3, "cols": 1})).unwrap());
+        group_of(s, r)
+    }
+    fn own_effects(group: &mut Node) {
+        let live = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+        assert!(vectorcraft_doc::live::is_live(live), "{:?}", live.kind);
+        live.appearance.effects.push(effect("stylize.dropShadow", json!({})));
+        live.appearance.effects.push(effect("distort.transform", json!({"moveH": 40})));
+    }
+    let kinds: [(&str, Make); 3] = [("envelope", |s| grouped_squeezed_rect(s, false)), ("blend", blend), ("repeat", repeat)];
+    for (name, make) in kinds {
+        let (mut s, e, middle) = squeezed(make, Stroked::No);
+        let (moved, _) = moved_by_its_effect(&mut s, e, middle);
+        assert!((moved - 20.0).abs() < 0.5, "{name}: the group's effect moved it {moved} pt");
+        let before = ink_across(&s, middle).0;
+        edit_content(&mut s, e, own_effects);
+        let moved = ink_across(&s, middle).0 - before;
+        assert!((moved - 20.0).abs() < 0.5, "{name}: its own effect moved it {moved} pt more");
+        assert_eq!(drawn_effects(&s, e, "stylize.dropShadow"), 1, "{name}");
+
+        // A group that only has a stroke of its own.
+        let (mut s, e, _) = squeezed(make, Stroked::No);
+        edit_content(&mut s, e, |group| {
+            own_effects(group);
+            let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+            group.appearance.items.push(AppearanceItem::Stroke(stroke));
+        });
+        assert_eq!(drawn_effects(&s, e, "stylize.dropShadow"), 1, "{name} in a stroked group");
+        assert_eq!(drawn_effects(&s, e, "distort.transform"), 0, "{name} in a stroked group");
+    }
+}
+
+/// A gradient mesh stays a mesh in a group whose own stroke bends, beside an envelope in the group.
+#[test]
+fn a_gradient_mesh_stays_a_mesh_in_a_stroked_group_that_holds_an_envelope() {
+    fn mesh_beside_envelope(s: &mut Session) -> NodeId {
+        let m = rect(s);
+        sel(s, &[m]);
+        s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+        let mesh = s.doc().unwrap().selection.objects[0];
+        let e = grouped_squeezed_rect(s, false);
+        sel(s, &[mesh, e]);
+        id_of(&s.execute("object.group", &json!({})).unwrap())
+    }
+    let (mut s, e, _) = squeezed(mesh_beside_envelope, Stroked::No);
+    edit_content(&mut s, e, |group| {
+        let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        group.appearance.items.push(AppearanceItem::Stroke(stroke));
+    });
+    let mut meshes = 0;
+    for n in evaluated(&s, e) {
+        n.walk(&mut |c| meshes += usize::from(matches!(c.kind, NodeKind::Mesh(_))));
+    }
+    assert_eq!(meshes, 1, "the mesh bends as a mesh");
+}
+
+/// An effect on a group bends with its type, whose stroke still paints at its own weight (#6644).
+/// The stroke of glyph outlines that the group already held is plain art and bends.
+#[test]
+fn an_effect_on_a_group_bends_and_leaves_the_strokes_of_its_type_at_their_weight() {
+    fn stroke(s: &mut Session, a: NodeId) {
+        s.execute("paint.setStroke", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [a.0], "weight": SQUEEZED_WEIGHT})).unwrap();
+    }
+    fn live_type(s: &mut Session) -> NodeId {
+        let t = tall_i(s);
+        stroke(s, t);
+        group_of(s, t)
+    }
+    fn stored_outlines(s: &mut Session) -> NodeId {
+        let a = rect(s);
+        stroke(s, a);
+        let g = group_of(s, a);
+        s.edit("outlines", |d, _| {
+            d.node_mut(g).unwrap().extras_mut().type_outlines = true;
+            Ok(())
+        })
+        .unwrap();
+        g
+    }
+    let width = |make: fn(&mut Session) -> NodeId| {
+        let (mut s, e, middle) = squeezed(make, Stroked::No);
+        let (moved, width) = moved_by_its_effect(&mut s, e, middle);
+        assert!((moved - 20.0).abs() < 0.5, "moved {moved} pt, bent with the art");
+        width
+    };
+    let past = width(live_type) - squeezed_ink(tall_i, Stroked::No);
+    assert!((past - SQUEEZED_WEIGHT).abs() < 0.5, "type: the stroke reaches {past} pt past the squeezed stem");
+    let past = width(stored_outlines) - squeezed_ink(rect, Stroked::No);
+    assert!((past - SQUEEZED_WEIGHT / 2.0).abs() < 0.5, "stored outlines: the stroke reaches {past} pt past the squeezed rectangle");
+}
+
+/// A rectangle in an envelope that squeezes it to half its width, in a group: with `stroked` it has
+/// a stroke [`SQUEEZED_WEIGHT`] wide.
+fn grouped_squeezed_rect(s: &mut Session, stroked: bool) -> NodeId {
+    use vectorcraft_doc::live::EnvelopeKind;
+    let a = rect(s);
+    if stroked {
+        s.execute("paint.setStroke", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [a.0], "weight": SQUEEZED_WEIGHT})).unwrap();
+    }
+    sel(s, &[a]);
+    let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
+    s.edit("squeeze", |d, _| {
+        let NodeKind::Envelope { kind, .. } = &mut d.node_mut(e).unwrap().kind else { panic!("an envelope") };
+        let EnvelopeKind::Mesh { points, handles, .. } = &mut **kind else { panic!("a mesh") };
+        points[1].x = (points[0].x + points[1].x) / 2.0;
+        points[3].x = points[1].x;
+        handles.clear();
+        Ok(())
+    })
+    .unwrap();
+    group_of(s, e)
+}
+
+/// An effect on a group keeps the Distort Appearance of an envelope in the linked opacity mask of a
+/// member: the stroke in the mask bends with that envelope and then with the one around the group.
+#[test]
+fn an_effect_on_a_group_keeps_the_strokes_an_envelope_in_a_mask_bends() {
+    fn masked(s: &mut Session, stroked: bool) -> NodeId {
+        let a = rect(s);
+        let mask = grouped_squeezed_rect(s, stroked);
+        s.edit("mask", |d, _| {
+            let art = Arc::unwrap_or_clone(d.remove(mask)?);
+            d.node_mut(a).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            Ok(())
+        })
+        .unwrap();
+        group_of(s, a)
+    }
+    let width = |make: fn(&mut Session) -> NodeId| {
+        let (mut s, e, _) = squeezed(make, Stroked::No);
+        edit_content(&mut s, e, |n| n.appearance.effects.push(effect("distort.transform", json!({"moveH": 40}))));
+        let mut widths = vec![];
+        for n in evaluated(&s, e) {
+            n.walk(&mut |c| widths.extend(c.extras().mask.as_ref().and_then(|m| m.art.geometric_bounds()).map(|b| b.width())));
+        }
+        let [width] = widths[..] else { panic!("one mask: {widths:?}") };
+        width
+    };
+    let past = width(|s| masked(s, true)) - width(|s| masked(s, false));
+    assert!((past - SQUEEZED_WEIGHT / 4.0).abs() < 0.5, "the stroke reaches {past} pt past the squeezed rectangle, both sides together");
+}
+
+/// An effect on a group keeps the Distort Appearance of an envelope in it: a path's stroke bends
+/// with that envelope and then with the one around the group, so each squeezes it to half.
+#[test]
+fn an_effect_on_a_group_keeps_the_strokes_an_envelope_in_it_bends() {
+    let width = |make: fn(&mut Session) -> NodeId| {
+        let (mut s, e, middle) = squeezed(make, Stroked::No);
+        let (moved, width) = moved_by_its_effect(&mut s, e, middle);
+        assert!((moved - 20.0).abs() < 0.5, "moved {moved} pt, bent with the art");
+        width
+    };
+    let past = width(|s| grouped_squeezed_rect(s, true)) - width(|s| grouped_squeezed_rect(s, false));
+    assert!((past - SQUEEZED_WEIGHT / 4.0).abs() < 0.5, "the stroke reaches {past} pt past the squeezed rectangle, both sides together");
+}
+
 /// An opacity mask on type bends as other art does (#6644): with Distort Appearance its stroke
 /// becomes its bent outline, as on a path, while the type's own stroke stays a stroke.
 #[test]

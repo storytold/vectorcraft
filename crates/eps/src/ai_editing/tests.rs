@@ -15616,6 +15616,55 @@ fn long_xml_ids_and_text_of_many_lines_are_left_out() {
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 }
 
+/// Envelopes, blends and repeats of objects with a geometry effect are written as their art, with a
+/// warning for each kind, in opacity masks too, and for a repeat also for the variables and assets of
+/// the objects in it.
+#[test]
+fn live_objects_with_effects_in_them_are_reported_written_as_their_art() {
+    use vectorcraft_doc::{BlendSpec, EnvelopeKind, RepeatSpec};
+
+    type Make = fn(Vec<Arc<Node>>) -> NodeKind;
+    let cases: [(&str, &str, Make); 3] = [
+        (writer::ENVELOPES, "envelope", |content| NodeKind::Envelope {
+            content,
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        }),
+        (writer::BLENDS, "blend", |children| NodeKind::Blend { children, spec: Box::new(BlendSpec::default()) }),
+        (writer::LIVE, "repeat", |source| NodeKind::Repeat(RepeatSpec::grid(source, 5.0, 5.0))),
+    ];
+    for ((warning, what, make), masks) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        let mut doc = variables_doc();
+        doc.variables.bindings.clear();
+        let layer = doc.layers[0].id;
+        let moved = fx("distort.transform", serde_json::json!({"moveH": 5.0}));
+        let art = [0.0, 40.0].map(|x| {
+            let mut n = square(&mut doc, Rect::new(x, 0.0, x + 20.0, 20.0), Color::BLACK);
+            n.appearance.effects.push(moved.clone());
+            Arc::new(n)
+        });
+        let bound = art[0].id;
+        let mut live = Node::new(doc.alloc_id(), make(art.to_vec()));
+        if masks {
+            let mut owner = square(&mut doc, Rect::new(0.0, 0.0, 80.0, 20.0), Color::BLACK);
+            owner.extras_mut().mask = Some(Box::new(OpacityMask::new(live, true)));
+            live = owner;
+        }
+        doc.insert(Some(layer), usize::MAX, live).unwrap();
+        doc.variables.bind(bound, "show");
+        doc.assets.push(vectorcraft_doc::ExportAsset { id: 1, name: "Square".into(), nodes: vec![bound], format_3d: None });
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        // The copies of a repeat are not the object itself, so nothing holds its binding.
+        let left_out = if what == "repeat" && !masks { vec![writer::BINDINGS, writer::ASSETS] } else { vec![] };
+        for expected in [warning].into_iter().chain(left_out) {
+            assert!(warnings.iter().any(|w| w == expected), "{what}, masks {masks}: no {expected:?} in {warnings:?}");
+        }
+    }
+}
+
 #[test]
 fn a_layer_bound_to_a_visibility_variable_is_reported_left_out() {
     let mut doc = variables_doc();

@@ -52,6 +52,18 @@ fn two_overlapping_cmyk_squares() -> Node {
     )
 }
 
+/// The copies of the members that a group's own fills paint count toward the work limit before they
+/// are made: ten fills on ten squares make ten groups of ten.
+#[test]
+fn a_groups_own_fills_count_toward_the_work_limit() {
+    let mut g = Node::group(NodeId(20), (1..=10).map(|i| sq(i, 12.0 * i as f64, Color::BLACK)).collect());
+    g.appearance.items = (0..10).map(|_| AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))).collect();
+    let bake = |mut left: usize| vectorcraft_doc::live::with_placement_work(&mut left, || (crate::bake_container_appearance(None, &g, false), 0));
+    assert!(bake(109).is_none(), "one object too few");
+    let (art, _) = bake(110).expect("the fills fit");
+    assert_eq!(art.map(|a| a.count()), Some(1 + 10 + 110));
+}
+
 /// Effect › Pathfinder › Trap keeps the members and adds an overprinting strip of the lighter
 /// colour inside the darker one along the edge where they meet.
 #[test]
@@ -1475,6 +1487,86 @@ fn members_with_linked_masks_or_3d_effects_keep_their_own_effects() {
     let mask = ch[0].extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
     assert!((mask.x0 - 150.0).abs() < 1e-6, "the mask moves with the square: {mask:?}");
     assert!(matches!(ch[1].kind, NodeKind::Path { .. }) && ch[1].appearance.effects.len() == 2, "{:?}", ch[1].kind);
+}
+
+/// The geometry effects of a live object in a linked opacity mask apply before those of the group
+/// around the mask, as those of a live member do: an object that its own Transform effect moves
+/// draws as one moved there by itself. Its Drop Shadow stays on it.
+#[test]
+fn a_live_object_in_a_mask_takes_its_own_effects_before_a_groups_effects() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+    let square = |id, side| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(100.0, 100.0, 100.0 + side, 100.0 + side)), black()));
+    let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square(21, 100.0)],
+        kind: Box::new(arc),
+        fidelity: 50.0,
+        options: EnvelopeOptions::NEW,
+        frame: Box::new(Affine::IDENTITY),
+        editing: false,
+    };
+    let blend = NodeKind::Blend { children: vec![square(21, 50.0), square(22, 100.0)], spec: Default::default() };
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![square(21, 20.0)], 5.0, 5.0));
+    for (name, kind) in [("envelope", envelope), ("blend", blend), ("repeat", repeat)] {
+        let live = with_effect(Node::new(NodeId(20), kind), effect("stylize.dropShadow", serde_json::json!({})));
+        // The mask of a square in a group that scales it to half its size.
+        let mask_of = |art: Node| {
+            let mut masked = square_at_100();
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            let group = with_effect(Node::group(NodeId(10), vec![Arc::new(masked)]), scaled(50.0));
+            let art = crate::bake_container_appearance(None, &group, false).expect("the group's effect is baked");
+            art.children().unwrap()[0].extras().mask.as_deref().unwrap().art.clone()
+        };
+        let mut moved = live.clone();
+        moved.transform(Affine::translate((40.0, 0.0)), false);
+        let want = mask_of(moved).geometric_bounds().unwrap();
+        let art = mask_of(with_effect(live, effect("distort.transform", serde_json::json!({"moveH": 40}))));
+        let got = art.geometric_bounds().unwrap();
+        let apart = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(apart.iter().all(|d| d.abs() < 1e-3), "{name}: {got:?}, moved by itself: {want:?}");
+        let mut effects = vec![];
+        art.walk(&mut |c| effects.extend(c.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(effects, ["stylize.dropShadow"], "{name}");
+    }
+}
+
+/// Expanding an envelope keeps the effects of live objects in the disabled opacity masks and hidden
+/// members of a group whose Transform effect it bends: they show again once turned on.
+#[test]
+fn expanding_an_envelope_keeps_the_effects_of_live_objects_that_do_not_show() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::OpacityMask;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+    let shadowed_blend = |id| {
+        let mut children = vec![square_at_100(), square_at_100()];
+        children[0].id = NodeId(id + 1);
+        children[1].id = NodeId(id + 2);
+        let blend = NodeKind::Blend { children: children.into_iter().map(Arc::new).collect(), spec: Default::default() };
+        with_effect(Node::new(NodeId(id), blend), effect("stylize.dropShadow", serde_json::json!({})))
+    };
+    let mut masked = square_at_100();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, ..OpacityMask::new(shadowed_blend(20), true) }));
+    let mut hidden = shadowed_blend(30);
+    hidden.visible = false;
+    for (name, member) in [("a disabled mask", masked), ("a hidden member", hidden)] {
+        let group = with_effect(Node::group(NodeId(10), vec![Arc::new(square_at_100()), Arc::new(member)]), scaled(50.0));
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(group)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            fidelity: 50.0,
+            options: EnvelopeOptions::NEW,
+            frame: Box::new(Affine::IDENTITY),
+            editing: false,
+        };
+        let art = crate::try_live_outlines(|| crate::expanded_live_group(None, &Node::new(NodeId(40), envelope))).unwrap();
+        let mut shadows = 0;
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |c| shadows += c.appearance.effects.len());
+        assert_eq!(shadows, 1, "{name}");
+    }
 }
 
 /// A nested group with a 3D effect stays as it is, with its members: the Transform listed after

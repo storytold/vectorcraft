@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
@@ -51,16 +52,17 @@ pub struct Hooks<'a> {
     pub outline_at_depth: Option<DepthOutliner<'a>>,
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
     pub clipping: bool,
-    /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
-    /// when it has none to bake).
+    /// Distort Appearance: a path's strokes and geometry effects baked into filled art, or a
+    /// group's or layer's geometry effects, Pathfinder effects, fills and strokes into art its
+    /// members make, whose own strokes are baked in turn (`None` when it has none to bake).
     pub appearance: Outliner<'a>,
     /// Distort Appearance for the pieces of type's glyph outlines: their geometry effects baked
     /// as [`Hooks::appearance`] bakes them, their strokes left as strokes, which then paint along
     /// the bent outlines at their own weight (#6644). `None` when a piece has nothing to bake, and
     /// without this hook nothing in type's outlines is baked.
     pub type_appearance: Outliner<'a>,
-    /// Distort Appearance for a clipping path: bake geometry effects into the shape it clips to,
-    /// whether or not it paints, and keep its fills and strokes.
+    /// Distort Appearance for a clipping path of any kind: bake geometry effects into the shape it
+    /// clips to, whether or not it paints, and keep a path's fills and strokes.
     pub clip_appearance: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
@@ -208,10 +210,11 @@ pub(super) struct Warper<'a> {
     /// How many hooks the art being mapped came through.
     pub(super) depth: u32,
     /// Are groups marked as type's glyph outlines ([`crate::NodeExtras::type_outlines`]) in the art
-    /// being mapped type that live evaluation outlined: the type of the envelope's contents, or of
-    /// a live object in them, such as an envelope inside the envelope? Their strokes then paint
-    /// along the bent outlines at their own weight (#6644). Groups so marked in the contents as
-    /// they are, art an earlier Expand made of type, are plain art.
+    /// being mapped type that live evaluation outlined: the type of the envelope's contents, of a
+    /// live object in them, such as an envelope inside the envelope, or of a group or layer whose
+    /// appearance [`Hooks::appearance`] baked? Their strokes then paint along the bent outlines at
+    /// their own weight (#6644). Groups so marked in the contents as they are, art an earlier
+    /// Expand made of type, are plain art.
     pub(super) type_outlines: bool,
     /// Reservations made by the expansion or hook whose result the envelope is mapping.
     pub(super) prepaid: Option<&'a Cell<usize>>,
@@ -310,6 +313,45 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
+/// The plain art of `n`, a live object or placed document that an envelope bends, on its own or in
+/// a group whose appearance is baked first ([`expanded_group_hooks`]), with `n`'s own effects,
+/// which apply as those of type and symbol instances do ([`carry_look`]). They follow the
+/// distortion effects that a Repeater's group keeps from its boundary. In a clipping path the art
+/// has only its shape, without `n`'s effects.
+fn expanded_member(n: &Node, hooks: Hooks) -> Node {
+    let mut group = expanded_group_hooks(n, hooks);
+    if !hooks.clipping && !n.appearance.effects.is_empty() {
+        group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    }
+    group
+}
+
+/// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
+/// `art`, made of group or layer `n`, whose ids marked groups in `n` have: an earlier Expand made
+/// those of type. The outlines that making `art` gave live type keep theirs.
+fn unmark_stored_outlines(n: &Node, art: &mut Node) {
+    fn unmark(art: &mut Node, stored: &HashSet<NodeId>) {
+        if art.extras().type_outlines && stored.contains(&art.id) {
+            art.extras_mut().type_outlines = false;
+        }
+        if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            unmark(Arc::make_mut(&mut mask.art), stored);
+        }
+        for c in art.children_mut().into_iter().flatten() {
+            unmark(Arc::make_mut(c), stored);
+        }
+    }
+    let mut stored = HashSet::new();
+    crate::swatches::walk_with_masks(n, &mut |c| {
+        if c.extras().type_outlines {
+            stored.insert(c.id);
+        }
+    });
+    if !stored.is_empty() {
+        unmark(art, &stored);
+    }
+}
+
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
         return None;
@@ -360,8 +402,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.distort_appearance
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
+        && let Some(mut o) = w.hooks.appearance.and_then(|h| h(n))
     {
+        // Baking a group or layer outlines the type in it, whose strokes keep their own weight
+        // (#6644). Outlines already in its members are plain art.
+        if !d.type_outlines && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            unmark_stored_outlines(n, &mut o);
+            return Warper { type_outlines: true, ..*d }.map_generated(&o, before);
+        }
         return d.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -385,7 +433,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             if let Some(d) = deeper {
                 // Type outlined while expanding this artwork stays type under the outer warp.
                 let d = Warper { type_outlines: true, ..d };
-                return d.map_generated(&expanded_group_hooks(n, w.hooks), before);
+                return d.map_generated(&expanded_member(n, w.hooks), before);
             }
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
@@ -397,7 +445,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_group_hooks(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_member(n, w.hooks), before),
         _ => {}
     }
     map_plain_node(n, w)
@@ -1093,21 +1141,39 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
 /// [`Hooks::live_member`] gives as the art they draw with them.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, false)
+    expand_deep_drawing(n, hooks, Keep::default())
+}
+
+/// [`expand_deep_hooks`], with the group each live object in `n` becomes carrying the object's own
+/// effects ([`expanded_member`]), except in a clipping path. With `keep_meshes`, the gradient meshes
+/// and distorted images in `n` stay as they are.
+pub fn expand_deep_with_effects_hooks(n: &Node, hooks: Hooks, keep_meshes: bool) -> Node {
+    expand_deep_drawing(n, hooks, Keep { effects: true, meshes: keep_meshes, ..Default::default() })
 }
 
 /// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
 pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, true)
+    expand_deep_drawing(n, hooks, Keep { mounted: true, ..Default::default() })
 }
 
-fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
+/// What [`expand_deep_drawing`] keeps of the live art it evaluates.
+#[derive(Clone, Copy, Default)]
+struct Keep {
+    /// The mounted placements, for a writer that draws them in local space.
+    mounted: bool,
+    /// The own effects of live objects, on the groups they become ([`expanded_member`]).
+    effects: bool,
+    /// The gradient meshes and distorted images among the members.
+    meshes: bool,
+}
+
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep: Keep) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
     let _hidden = hooks.enter_if_hidden(n);
     let _generating = Generating::enter();
-    if keep_mounted
+    if keep.mounted
         && let NodeKind::PlacedDocument(p) = &n.kind
         && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
     {
@@ -1115,7 +1181,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = expanded_group_hooks(n, hooks);
+        let g = if keep.effects { expanded_member(n, hooks) } else { expanded_group_hooks(n, hooks) };
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
@@ -1138,12 +1204,15 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
                 continue;
             }
+            if keep.meshes && (matches!(c.kind, NodeKind::Mesh(_)) || c.is_distorted_image()) {
+                continue;
+            }
             if subtree_has_drawn_live(c) {
                 let hooks = hooks.members_of(n).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
                 let art = live_member_art(c, hooks).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
-                    expand_deep_drawing(c, hooks, keep_mounted)
+                    expand_deep_drawing(c, hooks, keep)
                 });
                 *c = Arc::new(art);
             }
@@ -1967,6 +2036,72 @@ mod tests {
                     assert!(mask.art.path_data() == want, "in a graph: {in_graph}");
                 });
                 assert_eq!(seen, 1);
+            }
+        }
+    }
+
+    /// The art an envelope draws for a live object or placed document in it has that object's
+    /// effects, after the ones a distorted Repeater's group has from its boundary. In a clipping
+    /// path it has none of the object's own.
+    #[test]
+    fn envelopes_keep_the_effects_of_the_live_objects_in_them() {
+        let square =
+            |id, size| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let effect = |id: &str| crate::Effect { id: id.into(), params: Default::default(), visible: true };
+        let warp = |content: Node| {
+            Node::new(
+                NodeId(20),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(content)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 35.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 50.0,
+                    options: EnvelopeOptions::NEW,
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            )
+        };
+        let mut repeater = crate::RepeatSpec::repeater(vec![square(1, 10.0)], square(2, 100.0));
+        let crate::RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![effect("distort.twist")] }));
+        let placed = crate::PlacedDocument {
+            link: crate::LinkInfo::new("/art/unread.vectorcraft"),
+            key: "unread".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let kinds: [(NodeKind, &[&str]); 6] = [
+            (NodeKind::Blend { children: vec![square(1, 10.0), square(2, 20.0)], spec: Default::default() }, &[]),
+            (warp((*square(1, 10.0)).clone()).kind, &[]),
+            (NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(1, 10.0)], 2.0, 2.0)), &[]),
+            (NodeKind::Repeat(repeater), &["distort.twist"]),
+            (NodeKind::Intertwine { children: vec![square(1, 10.0), square(2, 20.0)] }, &[]),
+            (NodeKind::PlacedDocument(Box::new(placed)), &[]),
+        ];
+        for (kind, boundary) in kinds {
+            let mut inner = Node::new(NodeId(10), kind);
+            inner.appearance.effects.push(effect("stylize.dropShadow"));
+            let name = format!("{:?}", inner.kind).chars().take(20).collect::<String>();
+            let envelope = warp(inner);
+            for clipping in [false, true] {
+                let art = expand_live_hooks(&envelope, Hooks { clipping, ..Default::default() });
+                assert_eq!(art.len(), 1, "{name}");
+                assert_eq!(art[0].id, NodeId(10), "{name}");
+                let ids: Vec<&str> = art[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
+                let own: &[&str] = if clipping { &[] } else { &["stylize.dropShadow"] };
+                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}");
             }
         }
     }

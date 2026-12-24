@@ -2110,6 +2110,26 @@ fn a_brushed_stroke_beside_a_fills_3d_effect_is_measured_with_its_brush() {
     }
 }
 
+/// Beside a fill's own 3D effect, an 8 pt stroke with a shadow of 20 pt reaches 24 pt past its path:
+/// Object › Rasterize takes no room for miters longer than the square's corners have.
+#[test]
+fn a_stroke_with_a_shadow_beside_a_fills_3d_effect_is_measured_as_drawn() {
+    let square = Rect::new(40.0, 40.0, 60.0, 60.0);
+    let mut d = doc_with(square, Color::BLACK, vec![]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects =
+        vec![Effect { id: "threeD.extrude".into(), params: json!({"depth": 20.0, "position": "isometricTop"}), visible: true }];
+    let solid = crate::drawn_bounds(&d, d.node(id).unwrap()).unwrap();
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 8.0);
+    stroke.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 20, "y": 0, "blur": 0}), visible: true });
+    d.node_mut(id).unwrap().appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    let shadowed = square.inflate(24.0, 24.0);
+    let drawn = crate::drawn_bounds(&d, d.node(id).unwrap()).unwrap();
+    assert!(drawn.inflate(1e-6, 1e-6).contains_rect(shadowed), "{drawn:?} holds the stroke's shadow {shadowed:?}");
+    let most = solid.union(shadowed).inflate(1.0, 1.0);
+    assert!(most.contains_rect(drawn), "{drawn:?} is no more than the solid and the stroke's shadow {most:?}");
+}
+
 /// The renderer measures a 3D object with Crop Marks as the free measure does: by the marks and
 /// the object, which paints its own shadow inside them, counted once.
 #[test]

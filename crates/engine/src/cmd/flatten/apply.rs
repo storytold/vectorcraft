@@ -220,15 +220,10 @@ fn plan_noting(
     // are rendered only once the plan stops changing.
     let mut draw = render;
     loop {
-        let (plan, backdrops) = plan_keeping(
-            src,
-            roots,
-            &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() },
-            draw,
-            regions,
-            note_regions,
-            preserve_source_order,
-        )?;
+        // A live object with a stroke that can't be outlined is left for the plan to report.
+        let options = FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() };
+        let (plan, backdrops) =
+            effects::keeping_failed_outlines(|| plan_keeping(src, roots, &options, draw, regions, note_regions, preserve_source_order))?;
         let before = kept_colorize.len();
         for (n, extent) in backdrops.iter().filter_map(|(id, extent)| src.node(*id).map(|n| (n, *extent))) {
             n.walk(&mut |c| {

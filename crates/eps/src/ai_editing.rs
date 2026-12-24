@@ -466,6 +466,7 @@ fn export_held_inner(
     let unbaked_blends = writer::unbaked_blends(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let baked = baked(doc);
+    let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -509,6 +510,8 @@ fn export_held_inner(
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
+    expanded.kinds.iter().for_each(|kind| w.warn(kind));
+    w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
         w.styled = styled;
@@ -623,9 +626,9 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 /// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
 /// sublayers are kept as the effects show them on the canvas, with the layers and groups in them baked
 /// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
-/// other art, and those in a blend, envelope or repeat, are left out. The template sublayers of symbols
-/// are put back by the places of the symbols, so `doc` has the copies of symbols that the pages show
-/// ([`Document::with_read_symbols_apart`]).
+/// other art, and those in a blend, envelope or repeat that stays live, are left out. The template
+/// sublayers of symbols are put back by the places of the symbols, so `doc` has the copies of symbols
+/// that the pages show ([`Document::with_read_symbols_apart`]).
 fn baked(doc: &Document) -> Option<Document> {
     let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
     let mut full = baked_whole(doc)?;
@@ -717,9 +720,10 @@ impl Templates<'_> {
     }
 
     /// Keep the template layers in `n`, also inside others, that have an id under `end`: baking
-    /// gives the copies an effect makes ids from there on.
+    /// gives the copies an effect makes ids from there on. The steps of a blend can share the id 0,
+    /// which names none of them.
     fn find(&mut self, n: &Arc<Node>, end: u64) {
-        if n.is_template() && n.id.0 < end {
+        if n.is_template() && n.id != NodeId(0) && n.id.0 < end {
             self.layers.entry(n.id).or_insert_with(|| n.clone());
         }
         if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } = &n.kind {
@@ -742,8 +746,8 @@ impl Templates<'_> {
 
     /// `n` with each emptied template layer in it replaced by the layer kept under its id, and
     /// without the others; `None` when it holds none. Another template layer keeps its art, which
-    /// can hold emptied ones. Those in a blend, envelope or repeat stay empty: with their art, the
-    /// object would place its steps and copies otherwise than the pages do.
+    /// can hold emptied ones. Those in a live blend, envelope or repeat stay empty: with their art,
+    /// the object would place its steps and copies otherwise than the pages do.
     fn put_back(&mut self, n: &Node) -> Option<Arc<Node>> {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children }) = &n.kind else {
             return None;
@@ -818,6 +822,58 @@ fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Docu
         }
     }
     full
+}
+
+/// The envelopes, blends and repeats of a document that baking replaces by the art they draw, as
+/// their contents have effects to bake.
+#[derive(Default)]
+struct ExpandedLive {
+    /// The warnings for them, by kind.
+    kinds: Vec<&'static str>,
+    /// The ids of the objects in them.
+    contents: HashSet<NodeId>,
+}
+
+impl ExpandedLive {
+    /// Those of `doc`, which bakes to `baked`.
+    fn of(doc: &Document, baked: &Document) -> Self {
+        fn walk(n: &Node, live: &HashMap<NodeId, bool>, inside: bool, out: &mut ExpandedLive) {
+            if let Some(mask) = n.extras().mask.as_deref() {
+                if inside {
+                    out.contents.insert(mask.art.id);
+                }
+                walk(&mask.art, live, inside, out);
+            }
+            let Some(children) = n.children() else { return };
+            let kind = match n.kind {
+                NodeKind::Envelope { .. } => Some(writer::ENVELOPES),
+                NodeKind::Blend { .. } => Some(writer::BLENDS),
+                NodeKind::Repeat(_) => Some(writer::LIVE),
+                _ => None,
+            };
+            let inside = inside || (kind.is_some() && live.get(&n.id) == Some(&false) && children.iter().any(|c| vectorcraft_effects::needs_bake(c)));
+            if let Some(kind) = kind.filter(|kind| inside && !out.kinds.contains(kind)) {
+                out.kinds.push(kind);
+            }
+            for c in children {
+                if inside {
+                    out.contents.insert(c.id);
+                }
+                walk(c, live, inside, out);
+            }
+        }
+        // Whether the object with each id is live. Copies that live objects make share the id 0.
+        let mut live = HashMap::new();
+        for root in baked.art_roots() {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                live.insert(n.id, vectorcraft_doc::live::is_live(n));
+            });
+        }
+        live.remove(&NodeId(0));
+        let mut out = Self::default();
+        doc.art_roots().for_each(|n| walk(n, &live, false, &mut out));
+        out
+    }
 }
 
 /// [`baked_whole`] for the layers, symbols and patterns, leaving opacity masks' art as it is.

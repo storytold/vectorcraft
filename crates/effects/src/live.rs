@@ -2,9 +2,10 @@
 //! every exporter, with what the pure evaluation in [`vectorcraft_doc::live`] can't do itself
 //! ([`Hooks`]): type inside an envelope distorts as its glyph outlines, run by run
 //! ([`outline_text`]); symbol instances as their symbol's art; with Distort Appearance strokes and
-//! geometry effects bend with the art ([`bake_appearance`]), except type's strokes, which paint
-//! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
-//! Pattern Fills the pattern tiles do.
+//! geometry effects bend with the art ([`bake_appearance`], and [`bake_container_appearance`] for
+//! groups and for the art of type, symbol instances, live objects and placed documents), except
+//! type's strokes, which paint along its bent outlines at their own weight
+//! ([`bake_type_appearance`], #6644); with Distort Pattern Fills the pattern tiles do.
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use vectorcraft_doc::placed_document::rebase_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::bake::bake_appearance_for_effects;
-use crate::{bake_appearance, bake_type_appearance, clipping_text_runs, outline_text, separate_clipping_text_paint};
+use crate::{bake_appearance, bake_container_appearance, bake_type_appearance, clipping_text_runs, outline_text, separate_clipping_text_paint};
 
 /// The text outliner live evaluation uses: type as its glyph outlines, one path per run in the
 /// run's paint ([`outline_text`]).
@@ -28,6 +29,12 @@ pub fn text_outliner() -> Outliner<'static> {
 /// Pathfinder operations the symbol instances among their members. The group around the art takes
 /// the instance's box angle, and the art's boxes turn with it, as Break Link turns them.
 pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    outline_placed(doc, n, true)
+}
+
+/// [`outline_object`], which clips the cells of 9-slice guides or, without `clip_slices`, places
+/// each object once by them ([`Document::place_symbol_art_unclipped`]).
+fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool) -> Option<Node> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
@@ -40,9 +47,17 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
                 return None;
             }
             let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-            let mut art = doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, |most| {
-                live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
-            })?;
+            let reserve = |most: u64| live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize);
+            let unclipped = if clip_slices { None } else { doc.symbol_slice_map(symbol, *xf) };
+            let mut art = match unclipped {
+                None => doc.place_symbol_art_reserving_for_angle(symbol, &art, *xf, n.bbox_angle, reserve)?,
+                Some(map) => {
+                    if !reserve(map.most_placed_unclipped(&art, doc)) {
+                        return None;
+                    }
+                    doc.place_symbol_art_unclipped(symbol, &art, *xf)?
+                }
+            };
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
             let mut out = Node::group(n.id, vec![Arc::new(art)]);
@@ -54,10 +69,13 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
 }
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
-/// its paints and clipping geometry.
+/// a path's paints and clipping geometry. A group or layer keeps its members, and type becomes the
+/// glyph outlines its effects reshape.
 pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
     match n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_) => {
+            crate::clip::with_clip_effects_applied(n)
+        }
         _ => None,
     }
 }
@@ -72,18 +90,24 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
+    with_hooks_for(doc, origin, false, f)
+}
+
+/// [`with_hooks`], with [`Hooks::visible_appearance_only`] set to `visible_only`.
+fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
     let outline = |n: &Node| {
-        let mut placed = outline_object(doc, n)?;
+        let mut placed = outline_placed(doc, n, crate::bake::clips_slices())?;
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             rebase_materialized_art(&mut placed, origin);
         }
         Some(placed)
     };
     let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
-    let appearance = |n: &Node| bake_appearance(doc, n);
-    let type_appearance = |n: &Node| bake_type_appearance(doc, n);
+    let container = |n: &Node| bake_container_appearance(doc, n, visible_only);
+    let appearance = |n: &Node| bake_appearance(doc, n).or_else(|| container(n));
+    let type_appearance = |n: &Node| bake_type_appearance(doc, n).or_else(|| container(n));
     f(Hooks {
         outline: Some(&outline),
         outline_clip: Some(&clipping_text_runs),
@@ -92,15 +116,22 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         clip_appearance: Some(&bake_clip_appearance),
         separate_clip: Some(&separate_type_paint),
         separate_clip_paint: Some(&crate::reshape::separate_clip),
+        visible_appearance_only: visible_only,
         pattern: Some(&tiles),
         symbols: doc,
         ..Default::default()
     })
 }
 
+/// Most objects that baking the appearance of one group in printed art may generate, the art of the
+/// live objects in it included, before that art is charged to the print's own limit.
+const MAX_CHARGED_GROUP_WORK: usize = 200_000;
+
 /// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
-/// that art: strokes, geometry effects and pattern tiles, as [`with_hooks`] gives them, except that
-/// a stroke with a gradient along or across it stays a stroke ([`bake_appearance_for_effects`]).
+/// that art: strokes, geometry effects, the fills and strokes of groups and pattern tiles, as
+/// [`with_hooks`] gives them, except that a stroke with a gradient along or across it stays a stroke
+/// ([`bake_appearance_for_effects`]). With `reserve`, a group whose baked appearance takes more than
+/// [`MAX_CHARGED_GROUP_WORK`] makes it refuse.
 /// What a clipping path paints is taken out of it first, so its region keeps its shape. `doc` gives
 /// the patterns and the swatches that live-effect plug-ins name (without one, pattern fills stay as
 /// they are).
@@ -116,8 +147,19 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
     vectorcraft_text::register_envelope_ink();
     let open = || !crate::reshape::PathShapes::on() && reserve.is_none_or(|reserve| reserve(0));
     let bake = |bake: &dyn Fn() -> Option<Node>| open().then(|| crate::HiddenArt::bake(bake)).flatten();
-    let appearance = |n: &Node| bake(&|| bake_appearance_for_effects(doc, n));
-    let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n));
+    let container = |n: &Node| {
+        let visible_only = crate::requires_complete_outlines();
+        let Some(reserve) = reserve else { return bake_container_appearance(doc, n, visible_only) };
+        let mut left = MAX_CHARGED_GROUP_WORK;
+        let baked = live::with_placement_work(&mut left, || (bake_container_appearance(doc, n, visible_only), 0));
+        if baked.is_none() {
+            // More than any caller has left, so it refuses the art.
+            reserve(usize::MAX);
+        }
+        baked.and_then(|(art, _)| art)
+    };
+    let appearance = |n: &Node| bake(&|| bake_appearance_for_effects(doc, n).or_else(|| container(n)));
+    let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n).or_else(|| container(n)));
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
     let tiles = |name: &str, xf: Affine, region: Rect| {
@@ -138,7 +180,7 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
 }
 
 fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
-    with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
+    with_hooks_for(doc, Vec2::ZERO, crate::requires_complete_outlines(), f)
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
@@ -166,16 +208,17 @@ pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut 
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
 }
 
-/// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
-/// that an envelope with Distort Appearance bends, retaining hidden members without expanding their art.
+/// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] and
+/// [`bake_container_appearance`] for the paths, groups and layers that an envelope with Distort
+/// Appearance bends, retaining hidden members without expanding their art.
 pub fn expanded_live_group_charged_with(
     doc: Option<&Document>,
     n: &Node,
     appearance: &dyn Fn(&Node) -> Option<Node>,
     left: &mut usize,
 ) -> Option<(Node, usize)> {
-    with_hooks(doc, Vec2::ZERO, |h| {
-        let hooks = Hooks { appearance: Some(appearance), visible_appearance_only: true, ..h };
+    with_hooks_for(doc, Vec2::ZERO, true, |h| {
+        let hooks = Hooks { appearance: Some(appearance), ..h };
         live::expanded_group_charged(n, hooks, left)
     })
 }
@@ -200,6 +243,14 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node) -> Node {
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
 pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
+}
+
+/// [`expand_live_deep`], with the group each live object in `n` becomes carrying the object's own
+/// effects, and with `keep_meshes` its gradient meshes and distorted images as they are
+/// ([`live::expand_deep_with_effects_hooks`]). With `visible_only`, objects that do not draw stay as
+/// they are ([`Hooks::visible_appearance_only`]).
+pub(crate) fn expand_live_deep_with_effects(doc: Option<&Document>, n: &Node, keep_meshes: bool, visible_only: bool) -> Node {
+    with_hooks_for(doc, Vec2::ZERO, visible_only, |h| live::expand_deep_with_effects_hooks(n, h, keep_meshes))
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.

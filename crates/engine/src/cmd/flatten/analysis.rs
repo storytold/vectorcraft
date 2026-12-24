@@ -430,10 +430,21 @@ impl Scratch {
         if brushed && clip.clip_paint().stroke.is_some() { effects::expand_clipping(n) } else { None }
     }
 
+    /// Clip group or clipping layer `n` with the glyph clip separate from the frame and run artwork,
+    /// before they are outlined, or with the brushed strokes its clipping path paints separate from
+    /// that path ([`Self::separate_brushed_clip`]) unless strokes are kept. `None` for any other, and
+    /// in a clipping path, where a clip group gives only its region.
+    fn separate_painted_clip(&self, n: &Node) -> Option<Node> {
+        if self.clipping {
+            return None;
+        }
+        effects::separate_type_clip(n).or_else(|| if self.preserve_strokes { None } else { self.separate_brushed_clip(n) })
+    }
+
     /// Live object `placed` evaluated into a group as the canvas draws it: an envelope bends the art of
     /// the symbol instances in it, and with its options the strokes, effects and pattern tiles.
-    /// Return the fresh ids of paths and compounds that could not be baked before bending,
-    /// so the caller can keep their strokes and report the failure. In a clipping path only the
+    /// Return the fresh ids of paths, compounds, groups and layers that could not be baked before
+    /// bending, so the caller can keep their strokes and report the failure. In a clipping path only the
     /// shapes count: strokes and symbol instances do not clip, and an envelope drops the opacity
     /// masks of its contents. The work counts toward the budget that symbol instances share. `None`
     /// past it.
@@ -493,8 +504,12 @@ impl Scratch {
             if failed_bakes.borrow().contains(&c.id) {
                 return None;
             }
-            let baked = effects::try_bake_appearance(Some(doc), c).or_else(|error| match crate::cmd::pathops::without_transparent_strokes(c) {
-                std::borrow::Cow::Owned(shown) => effects::try_bake_appearance(Some(doc), &shown),
+            let try_bake = |c: &Node| match effects::try_bake_appearance(Some(doc), c)? {
+                None => effects::try_live_outlines(|| effects::bake_container_appearance(Some(doc), c, true)),
+                baked => Ok(baked),
+            };
+            let baked = try_bake(c).or_else(|error| match crate::cmd::pathops::without_transparent_strokes(c) {
+                std::borrow::Cow::Owned(shown) => try_bake(&shown),
                 std::borrow::Cow::Borrowed(_) => Err(error),
             });
             match baked {
@@ -643,6 +658,18 @@ impl Scratch {
         bounds
     }
 
+    /// Report the art in the opacity mask of `n` that could not be baked ([`Self::failed_mask_bounds`]).
+    /// Masks do not change a clipping region.
+    fn report_failed_mask(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) {
+        if self.clipping {
+            return;
+        }
+        let failed = self.failed_mask_bounds(n);
+        if !failed.is_empty() {
+            self.report_in(n, Some(failed), output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+        }
+    }
+
     /// Where `n` shows art that could not be baked, inside its clip groups. Art at 0% opacity shows
     /// only in a knockout group (`parent_knockout`), where it removes the art below it.
     fn failed_bake_bounds(&self, n: &Node, parent_knockout: bool) -> Vec<Rect> {
@@ -666,17 +693,7 @@ impl Scratch {
     }
 
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
-        // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
-        // group in a clipping path gives only its region.
-        if !self.clipping
-            && let Some(group) = effects::separate_type_clip(n)
-        {
-            return self.plain_in(&group, output);
-        }
-        if !self.clipping
-            && !self.preserve_strokes
-            && let Some(group) = self.separate_brushed_clip(n)
-        {
+        if let Some(group) = self.separate_painted_clip(n) {
             return self.plain_in(&group, output);
         }
         if self.clipping {
@@ -689,12 +706,7 @@ impl Scratch {
                 }
             }
         }
-        if !self.clipping {
-            let failed = self.failed_mask_bounds(n);
-            if !failed.is_empty() {
-                self.report_in(n, Some(failed), output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
-            }
-        }
+        self.report_failed_mask(n, output);
         let mut failed_bakes = None;
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
@@ -790,6 +802,11 @@ impl Scratch {
                         }
                     }
                 }
+            }
+            // A group whose appearance could not be baked before an envelope bent it.
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !self.preserve_strokes && !self.preparing && self.failed_bakes.contains(&n.id) => {
+                self.report(n, output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
+                None
             }
             _ => None,
         };
@@ -4224,6 +4241,30 @@ mod tests {
         assert_eq!(drawn_paths(stroke), drawn_paths(stroked));
     }
 
+    /// The effect of a group in an envelope with Distort Appearance moves the art before the envelope
+    /// bends it, as on the canvas.
+    #[test]
+    fn plain_envelopes_bend_the_effects_of_groups_with_the_art() {
+        use vectorcraft_doc::live::EnvelopeOptions;
+
+        let mut d = Document::new(40.0, 40.0);
+        let square = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let unmoved = arched(&mut d, vec![group.clone()], options);
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true };
+        group.appearance.effects.push(effect);
+        let envelope = arched(&mut d, vec![group], options);
+        let canvas = effects::try_live_outlines(|| effects::expanded_live_group_for_drawing(Some(&d), &envelope)).unwrap();
+
+        let mut sc = Scratch::new(d, Default::default());
+        let plain = sc.plain(&envelope);
+
+        assert_eq!(drawn_paths(&plain), drawn_paths(&canvas), "the canvas draws the same paths");
+        assert_ne!(drawn_paths(&plain), drawn_paths(&sc.plain(&unmoved)), "the effect is in the paths");
+        plain.walk(&mut |n| assert!(n.appearance.effects.is_empty(), "no effect is left to apply again"));
+    }
+
     #[test]
     fn plain_envelopes_report_a_symbol_stroke_too_complex_to_outline() {
         use vectorcraft_color::Paint;
@@ -4295,6 +4336,25 @@ mod tests {
                 sc.plain(&over_mask);
                 let want = (!disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
                 assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), want, "the linked mask of {what}, disabled: {disabled}");
+            }
+
+            // The geometry effect of a group moves the envelope in a member's linked mask, whose
+            // stroke counts only when the mask shows.
+            for visible in [true, false] {
+                let dense = (*sc.doc.symbols[0].art).clone();
+                let bent = arched(&mut sc.doc, vec![dense], options);
+                let mut masked = black_square(&mut sc.doc, Rect::new(2.0, 2.0, 10.0, 10.0));
+                let mask = vectorcraft_doc::OpacityMask::new(bent, true);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..mask }));
+                masked.visible = visible;
+                let mut group = Node::group(sc.doc.alloc_id(), vec![Arc::new(shown.clone()), Arc::new(masked)]);
+                let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 6.0}), visible: true };
+                group.appearance.effects.push(effect);
+                let over_group = arched(&mut sc.doc, vec![group], options);
+                sc.plain(&over_group);
+                let want = (visible && !disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+                let error = sc.outline_error.take().map(|e| e.to_string());
+                assert_eq!(error.as_deref(), want, "the linked mask of a group's member, disabled: {disabled}, visible: {visible}");
             }
         }
 
