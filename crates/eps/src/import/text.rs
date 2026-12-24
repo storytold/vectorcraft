@@ -717,7 +717,7 @@ impl Interp<'_> {
         // and this dictionary against the memory.
         self.spend(300)?;
         self.spend_bytes(text.len())?;
-        // The names in it are copies of the font's, with spaces between the words.
+        // The names in it are copies of the font's.
         self.alloc((256 * std::mem::size_of::<Obj>() + 1024).saturating_add(text.len().saturating_mul(8)))?;
         font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         Ok(font)
