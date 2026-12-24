@@ -1594,9 +1594,10 @@ impl AppearanceSkip {
 }
 
 /// Expand the pieces of `m`, evaluated from the object of the same id. Expand its own fills
-/// and strokes, or every member when `all` is set. Expand repeated members with a random
-/// Transform effect before renumbering so they keep their seeds for evaluation. Return those
-/// members' expansion results by their new ids.
+/// and strokes, or every member when `all` is set. The clipping path around an image paints
+/// nothing and stays as it is: expanded, it would leave no region to clip to. Expand repeated
+/// members with a random Transform effect before renumbering so they keep their seeds for
+/// evaluation. Return those members' expansion results by their new ids.
 /// With `splits`, its own fill and stroke shadows and outer glows become images. Return an
 /// error when those pieces cannot finish expanding, or when a partially expanded member
 /// still holds a random Transform effect that renumbering would give a different seed.
@@ -1612,7 +1613,8 @@ fn expand_pieces(
     let id = m.id;
     let mut seen = std::collections::HashSet::from([id]);
     let mut expanded = std::collections::HashMap::new();
-    for c in m.children_mut().into_iter().flatten() {
+    let clip = usize::from(all && m.clips());
+    for (i, c) in m.children_mut().into_iter().flatten().enumerate() {
         // A layer's ruler guides are not art: they keep their ids and expand to nothing.
         if c.is_ruler_guide() {
             continue;
@@ -1622,7 +1624,9 @@ fn expand_pieces(
         let mut listed = None;
         let own = !all && c.id == id;
         if all || own {
-            effects::expand_art(d, c, stroke_art);
+            if i >= clip {
+                effects::expand_art(d, c, stroke_art);
+            }
         } else if has_seeded(c) && repeats_an_id(c, &seen) {
             let left = raster.left_counts();
             let expanded = expand_in_place(d, c, brushes, skip, raster);

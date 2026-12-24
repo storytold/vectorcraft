@@ -541,6 +541,25 @@ fn a_renamed_pattern_item_comes_in_under_its_new_name() {
     assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
 }
 
+/// A pattern item whose name is over 256 characters, as an imported file's second pattern of a
+/// 256-character name is, comes into the document under its whole name.
+#[test]
+fn a_library_pattern_with_a_long_name_keeps_it_in_the_document() {
+    let mut s = session();
+    let long = "n".repeat(256);
+    let id = renamed_dots(&mut s, &long);
+    let mut lib = s.libraries.get(&id).unwrap().clone();
+    lib.patterns.push(lib.patterns[0].clone());
+    let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone();
+    let second = format!("{long} 2");
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    for time in ["first", "second"] {
+        let r = run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": second}));
+        assert_eq!(r["pattern"], second, "{time}");
+        assert_eq!(pattern_names(&s), ["Checks", &second], "{time}");
+    }
+}
+
 /// A renamed pattern item without a thumbnail, or with one of the same size whose other bytes
 /// differ, as a library file can hold, is found when its pattern is added back.
 #[test]
@@ -1036,6 +1055,26 @@ fn run_size(s: &Session, id: &Value) -> f64 {
     match &s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind {
         vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
         _ => 0.0,
+    }
+}
+
+/// A style whose name is over 256 characters, as an imported file's second style of a 256-character
+/// name is, keeps it in the document, so using the style again finds it there.
+#[test]
+fn a_library_style_with_a_long_name_is_added_to_the_document_once() {
+    let mut s = session();
+    let long = "n".repeat(256);
+    let two = |a: Value, b: Value| json!([{"name": long, "attrs": a}, {"name": long, "attrs": b}]);
+    let char_styles = two(json!({"size": 31.0}), json!({"size": 32.0}));
+    let para_styles = two(json!({"left_indent": 4.0}), json!({"left_indent": 5.0}));
+    let data = json!({"name": "Long", "charStyles": char_styles, "paraStyles": para_styles});
+    run(&mut s, "library.import", json!({"data": data.to_string()}));
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body", "size": 9}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let second = format!("{long} 2");
+    for time in ["first", "second"] {
+        assert_eq!(run(&mut s, "library.use", json!({"kind": "paraStyle", "item": second}))["style"], second, "{time}");
+        assert_eq!(run(&mut s, "library.addToCharacterStyles", json!({"item": second}))["style"], second, "{time}");
     }
 }
 
@@ -1586,6 +1625,407 @@ fn a_library_of_one_repeated_name_imports_numbered() {
     let got = run(&mut s, "library.get", json!({}));
     let colors = got["colors"].as_array().unwrap();
     assert_eq!((colors.len(), colors[1]["name"].as_str(), colors[9_999]["name"].as_str()), (10_000, Some("Red 2"), Some("Red 10000")));
+}
+
+/// The full-strength color of the ink `Kiss-cut` that the color theme tests use.
+const KISS_CUT: vectorcraft_color::Color = vectorcraft_color::Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 };
+
+/// A session with library `Inks` holding the color theme `Job` of a document's color group: the spot
+/// swatch `Kiss-cut`, the global RGB swatch `Sky` and `Kiss-cut 40%`, a tint of the spot swatch.
+fn job_theme() -> Session {
+    let mut s = session();
+    run(&mut s, "library.create", json!({"name": "Inks"}));
+    run(&mut s, "swatch.new", json!({"name": "Kiss-cut", "color": KISS_CUT, "spot": true}));
+    run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#3366cc", "global": true}));
+    let group = json!({"name": "Job", "swatches": ["Kiss-cut", "Sky"], "colors": [{"swatch": "Kiss-cut", "tint": 40}]});
+    assert_eq!(run(&mut s, "swatch.newGroup", group)["swatches"], json!(["Kiss-cut", "Sky", "Kiss-cut 40%"]));
+    let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Job"}));
+    assert_eq!((&r["name"], &r["existing"], &r["kind"]), (&json!("Job"), &json!(false), &json!("colorTheme")));
+    s
+}
+
+/// Color group `name` of the document.
+fn color_group(s: &Session, name: &str) -> vectorcraft_color::SwatchGroup {
+    let groups = &s.doc().unwrap().doc.swatch_groups;
+    groups.iter().find(|g| g.name == name).unwrap_or_else(|| panic!("no color group {name}: {groups:?}")).clone()
+}
+
+/// The names of the document's spot swatches.
+fn spot_swatches(s: &Session) -> Vec<String> {
+    s.doc().unwrap().doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.clone()).collect()
+}
+
+/// A color group goes into a library as a color theme with its colors in order, each in its own
+/// model and a spot color with its ink and tint, and comes out in another document as a color group,
+/// in one undo step. Where the document has the ink, the group links to it and no second plate is
+/// made.
+#[test]
+fn a_color_group_is_kept_as_a_color_theme_and_added_to_another_document() {
+    let mut s = job_theme();
+    assert_eq!(run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Job", "name": "Again"}))["existing"], true, "the same colors");
+    let got = run(&mut s, "library.get", json!({}));
+    assert_eq!(got["colorThemes"].as_array().map(Vec::len), Some(1));
+    let theme = got["colorThemes"][0].clone();
+    assert_eq!(theme["name"], "Job");
+    let colors = theme["colors"].as_array().unwrap();
+    let read: Vec<(&str, Option<&str>)> = colors.iter().map(|c| (c["name"].as_str().unwrap(), c["spot"].as_str())).collect();
+    assert_eq!(read, [("Kiss-cut", Some("Kiss-cut")), ("Sky", None), ("Kiss-cut 40%", Some("Kiss-cut"))]);
+    assert_eq!((&colors[0]["color"], &colors[2]["color"]), (&json!(KISS_CUT), &json!(KISS_CUT)), "the ink at full strength");
+    assert!((colors[2]["tint"].as_f64().unwrap() - 0.4).abs() < 1e-4, "{}", colors[2]);
+
+    // A CMYK document that has none of the colors.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo(&s));
+    let r = run(&mut s, "library.addToSwatches", json!({"library": "Inks", "item": "Job"}));
+    assert_eq!(r, json!({"group": "Job", "swatches": ["Kiss-cut", "Sky", "Kiss-cut 40%"], "inks": []}));
+    assert_eq!(undo(&s), steps + 1, "one undo step");
+    let g = color_group(&s, "Job");
+    assert_eq!(g.swatches.len(), 3);
+    assert_eq!((g.swatches[0].spot, g.swatches[0].global, g.swatches[0].paint.color()), (true, true, Some(KISS_CUT)));
+    let sky = vectorcraft_color::Color::from_hex("#3366cc").unwrap();
+    let w = &g.swatches[1];
+    assert_eq!((w.spot, w.global, w.paint.color()), (false, false, Some(sky)), "an RGB color stays RGB, as a process swatch");
+    let (base, tint) = g.swatches[2].tint_of().unwrap();
+    assert!(base == "Kiss-cut" && (tint - 0.4).abs() < 1e-4, "{base} {tint}");
+    assert_eq!(spot_swatches(&s), ["Kiss-cut"]);
+
+    // Again: a new group whose colors link to the ink the document has.
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Job"}));
+    assert_eq!(r, json!({"group": "Job 2", "swatches": ["Kiss-cut 100%", "Sky 2", "Kiss-cut 40% 2"], "inks": []}));
+    let g = color_group(&s, "Job 2");
+    assert_eq!(g.swatches[0].tint_of().map(|(base, tint)| (base.to_string(), tint)), Some(("Kiss-cut".to_string(), 1.0)));
+    assert_eq!(spot_swatches(&s), ["Kiss-cut"], "no second plate");
+    let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Job 2"}));
+    assert_eq!((&r["name"], &r["existing"]), (&json!("Job"), &json!(true)), "the same colors under other swatch names");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let after = &s.doc().unwrap().doc;
+    assert_eq!((&after.swatches, &after.swatch_groups), (&before.swatches, &before.swatch_groups));
+}
+
+/// A theme that holds only a tint of an ink adds the ink's spot swatch ungrouped. An ink whose name
+/// the document gives another color comes in numbered, its tint named after the number, and is found
+/// again under that number.
+#[test]
+fn a_color_theme_of_tints_brings_its_ink() {
+    let mut s = session();
+    let tint = json!({"name": "Kiss-cut 40%", "color": KISS_CUT, "spot": "Kiss-cut", "tint": 0.4});
+    let data = json!({"name": "Tints", "colorThemes": [{"name": "Kiss-cut", "colors": [tint]}]});
+    run(&mut s, "library.import", json!({"data": data.to_string()}));
+    // The ink keeps its name, and the group with the same name is numbered.
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Kiss-cut"}));
+    assert_eq!(r, json!({"group": "Kiss-cut 2", "swatches": ["Kiss-cut 40%"], "inks": ["Kiss-cut"]}));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.swatches.iter().any(|w| w.name == "Kiss-cut" && w.spot && w.paint.color() == Some(KISS_CUT)), "ungrouped");
+    // A document whose Kiss-cut is another color.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "swatch.new", json!({"name": "Kiss-cut", "color": "#00ff00", "spot": true}));
+    for (group, swatch, inks) in [("Kiss-cut 3", "Kiss-cut 2 40%", json!(["Kiss-cut 2"])), ("Kiss-cut 4", "Kiss-cut 2 40% 2", json!([]))] {
+        let r = run(&mut s, "library.addToSwatches", json!({"item": "Kiss-cut"}));
+        assert_eq!(r, json!({"group": group, "swatches": [swatch], "inks": inks}));
+        assert_eq!(color_group(&s, group).swatches[0].tint_of().map(|(base, _)| base.to_string()), Some("Kiss-cut 2".to_string()));
+    }
+    assert_eq!(spot_swatches(&s), ["Kiss-cut", "Kiss-cut 2"]);
+}
+
+/// Inks with other names stay other inks, though one is named like a numbered copy of the other and
+/// has its color. A full-strength color with a name of its own keeps it, next to the swatch of its
+/// ink.
+#[test]
+fn a_color_theme_keeps_its_inks_apart() {
+    let mut s = session();
+    let ink = |name: &str, spot: &str, tint: f32| json!({"name": name, "color": KISS_CUT, "spot": spot, "tint": tint});
+    let other = json!({"name": "B", "color": {"model": "gray", "k": 0.5}, "spot": "Varnish", "tint": 0.4});
+    let data = json!({"name": "Coats", "colorThemes": [
+        {"name": "Full", "colors": [ink("Varnish", "Varnish", 1.0)]},
+        {"name": "Tints", "colors": [ink("A", "Varnish 2", 0.4), ink("B", "Varnish", 0.4)]},
+        {"name": "Swap", "colors": [ink("B", "Varnish", 0.4), ink("A", "Varnish 2", 0.4)]},
+        {"name": "Twice", "colors": [ink("A", "Varnish", 0.4), other, ink("C", "Varnish 2", 0.4)]},
+        {"name": "Coated", "colors": [ink("Varnish", "Varnish", 1.0), other]},
+        {"name": "Lines", "colors": [ink("Cut line", "Varnish", 1.0), ink("Varnish", "Varnish", 1.0)]}
+    ]});
+    run(&mut s, "library.import", json!({"data": data.to_string()}));
+    let base = |s: &Session, group: &str, i: usize| color_group(s, group).swatches[i].tint_of().map(|(base, _)| base.to_string());
+    // A document with Varnish 2 only.
+    run(&mut s, "swatch.new", json!({"name": "Varnish 2", "color": KISS_CUT, "spot": true}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Full"}));
+    assert_eq!(r, json!({"group": "Full", "swatches": ["Varnish"], "inks": []}));
+    assert_eq!(spot_swatches(&s), ["Varnish 2", "Varnish"]);
+    // A document with neither.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Tints"}));
+    assert_eq!(r, json!({"group": "Tints", "swatches": ["A", "B"], "inks": ["Varnish 2", "Varnish"]}));
+    assert_eq!((base(&s, "Tints", 0).as_deref(), base(&s, "Tints", 1).as_deref()), (Some("Varnish 2"), Some("Varnish")));
+    // A document whose Varnish is another color: the numbered ink does not take the other's name.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "swatch.new", json!({"name": "Varnish", "color": "#00ff00", "spot": true}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Swap"}));
+    assert_eq!(r, json!({"group": "Swap", "swatches": ["B", "A"], "inks": ["Varnish 2", "Varnish 3"]}));
+    assert_eq!((base(&s, "Swap", 0).as_deref(), base(&s, "Swap", 1).as_deref()), (Some("Varnish 3"), Some("Varnish 2")));
+    // A theme with one ink name in two colors: the second is numbered past the theme's own Varnish 2.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Twice"}));
+    assert_eq!(r, json!({"group": "Twice", "swatches": ["A", "B", "C"], "inks": ["Varnish", "Varnish 2", "Varnish 3"]}));
+    assert_eq!((base(&s, "Twice", 1).as_deref(), base(&s, "Twice", 2).as_deref()), (Some("Varnish 3"), Some("Varnish 2")));
+    // Its numbered ink is found again when the group with the other one is gone.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Coated"}));
+    assert_eq!(r, json!({"group": "Coated", "swatches": ["Varnish", "B"], "inks": ["Varnish 2"]}));
+    run(&mut s, "swatch.delete", json!({"name": "Coated"}));
+    assert_eq!(spot_swatches(&s), ["Varnish 2"]);
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Coated"}));
+    assert_eq!(r, json!({"group": "Coated", "swatches": ["Varnish", "B"], "inks": []}));
+    assert_eq!(base(&s, "Coated", 1).as_deref(), Some("Varnish 2"));
+    // The ink's swatch is the color named after it.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Lines"}));
+    assert_eq!(r, json!({"group": "Lines", "swatches": ["Cut line", "Varnish"], "inks": []}));
+    assert_eq!((base(&s, "Lines", 0).as_deref(), base(&s, "Lines", 1)), (Some("Varnish"), None));
+    assert_eq!(spot_swatches(&s), ["Varnish"]);
+}
+
+/// A tint of Registration stays one: it prints on every plate of the document it is added to.
+#[test]
+fn a_color_theme_keeps_a_tint_of_registration() {
+    let mut s = session();
+    run(&mut s, "swatch.newGroup", json!({"name": "Marks", "colors": [{"swatch": "[Registration]", "tint": 50}]}));
+    run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Marks"}));
+    let got = run(&mut s, "library.get", json!({}));
+    assert_eq!(got["colorThemes"][0]["colors"][0]["spot"], "[Registration]");
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Marks"}));
+    assert_eq!(r, json!({"group": "Marks", "swatches": ["[Registration] 50%"], "inks": []}));
+    assert_eq!(color_group(&s, "Marks").swatches[0].tint_of(), Some(("[Registration]", 0.5)));
+    assert!(spot_swatches(&s).is_empty());
+}
+
+/// A group with no color, with more than five or with a gradient, and a group that is not there, are
+/// refused, and no library is made for them. Using a theme names the command that adds it.
+#[test]
+fn a_color_theme_holds_one_to_five_solid_colors() {
+    let mut s = session();
+    let solid = |i: usize| vectorcraft_color::Swatch {
+        name: format!("Tone {i}"),
+        paint: vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(i as f32 / 10.0)),
+        global: false,
+        spot: false,
+    };
+    let gradient = vectorcraft_color::Swatch {
+        name: "Fade".into(),
+        paint: vectorcraft_color::Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default()))),
+        global: false,
+        spot: false,
+    };
+    let group = |name: &str, swatches| vectorcraft_color::SwatchGroup { name: name.into(), swatches };
+    s.edit("Groups", |d, _| {
+        d.swatch_groups.extend([group("Empty", vec![]), group("Faded", vec![gradient])]);
+        d.swatch_groups.extend([group("Five", (0..5).map(solid).collect()), group("Six", (5..11).map(solid).collect())]);
+        Ok(())
+    })
+    .unwrap();
+    let refused = |s: &mut Session, p: Value| {
+        let e = s.execute("library.add", &p).err().unwrap_or_else(|| panic!("{p} was added")).to_string();
+        assert!(s.libraries.all().is_empty(), "{p}: no library is made");
+        e
+    };
+    for (name, count) in [("Empty", "has 0"), ("Six", "has 6")] {
+        let e = refused(&mut s, json!({"kind": "colorTheme", "colorGroup": name}));
+        assert!(e.contains("1 to 5 colors") && e.contains(count), "{e}");
+    }
+    let e = refused(&mut s, json!({"kind": "colorTheme", "colorGroup": "Faded"}));
+    assert!(e.contains("`Fade` is not a solid color"), "{e}");
+    for bad in [json!({"kind": "colorTheme"}), json!({"kind": "colorTheme", "colorGroup": "Nope"}), json!({"kind": "colorTheme", "colorGroup": 3})] {
+        refused(&mut s, bad);
+    }
+    run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Five"}));
+    let e = s.execute("library.use", &json!({"kind": "colorTheme", "item": "Five"})).unwrap_err().to_string();
+    assert!(e.contains("library.addToSwatches"), "{e}");
+    // Bad calls of Add to Swatches change nothing.
+    let steps = s.doc().unwrap().history.undo.len();
+    let color = json!({"name": "Tone", "color": KISS_CUT});
+    for bad in [
+        json!({}),
+        json!({"item": "Nope"}),
+        json!({"library": "Nope", "item": "Five"}),
+        json!({"recorded": "damaged"}),
+        json!({"recorded": {"name": "None", "colors": []}}),
+        json!({"recorded": {"name": "Many", "colors": vec![color; 6]}}),
+    ] {
+        assert!(s.execute("library.addToSwatches", &bad).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{bad}");
+    }
+}
+
+/// The journal's step holds the theme, so a replay adds the same group without the library.
+#[test]
+fn adding_a_color_theme_to_the_swatches_replays_without_the_library() {
+    let mut s = job_theme();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "library.addToSwatches", json!({"item": "Job"}));
+    let step = s.journal_for_action(0).into_iter().rev().find(|(id, _)| id == "library.addToSwatches").map(|(_, p)| p).unwrap();
+    let mut t = session();
+    run(&mut t, "library.addToSwatches", step);
+    assert_eq!(color_group(&t, "Job"), color_group(&s, "Job"));
+}
+
+/// Color themes are renamed, grouped, moved, exported and removed as the library's other items are.
+#[test]
+fn color_themes_are_organized_like_other_items() {
+    let mut s = job_theme();
+    run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Brights"}));
+    let names = |s: &mut Session| {
+        let got = run(s, "library.get", json!({}));
+        got["colorThemes"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    run(&mut s, "library.createGroup", json!({"name": "Set", "items": [{"kind": "colorTheme", "item": "Job"}]}));
+    run(&mut s, "library.renameItem", json!({"kind": "colorTheme", "item": "Job", "name": "Order"}));
+    assert!(s.execute("library.renameItem", &json!({"kind": "colorTheme", "item": "Order", "name": "Brights"})).is_err(), "taken");
+    assert_eq!(groups(&mut s), [("Set".into(), refs(&[("colorTheme", "Order")]))], "the group keeps the renamed theme");
+    run(&mut s, "library.moveItem", json!({"kind": "colorTheme", "item": "Brights", "group": "Set", "before": "Order"}));
+    assert_eq!(names(&mut s), ["Brights", "Order"]);
+    // The file holds them.
+    let data = run(&mut s, "library.export", json!({}))["data"].clone();
+    let before = run(&mut s, "library.get", json!({}));
+    assert_eq!(run(&mut s, "library.import", json!({"data": data}))["colorThemes"], 2);
+    let after = run(&mut s, "library.get", json!({}));
+    assert_eq!((&after["colorThemes"], &after["groups"]), (&before["colorThemes"], &before["groups"]));
+    run(&mut s, "library.removeItem", json!({"kind": "colorTheme", "item": "Order"}));
+    assert_eq!(names(&mut s), ["Brights"]);
+    assert_eq!(groups(&mut s), [("Set".into(), refs(&[("colorTheme", "Brights")]))]);
+}
+
+/// A name longer than a library file keeps is cut when the theme is added, its number included, so
+/// the theme is in its group after the file is read again.
+#[test]
+fn a_long_theme_name_is_cut_when_the_theme_is_added() {
+    let mut s = job_theme();
+    run(&mut s, "swatch.newGroup", json!({"name": "Pale", "colors": [{"swatch": "Kiss-cut", "tint": 20}]}));
+    run(&mut s, "library.createGroup", json!({"name": "Set"}));
+    let kept = ["n".repeat(256), format!("{} 2", "n".repeat(254))];
+    for (from, name) in ["Brights", "Pale"].into_iter().zip(&kept) {
+        let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": from, "name": "n".repeat(300), "group": "Set"}));
+        assert_eq!((&r["name"], &r["existing"]), (&json!(name), &json!(false)), "{from}");
+    }
+    let data = run(&mut s, "library.export", json!({}))["data"].clone();
+    run(&mut s, "library.import", json!({"data": data}));
+    assert_eq!(groups(&mut s), [("Set".into(), refs(&[("colorTheme", &kept[0]), ("colorTheme", &kept[1])]))]);
+}
+
+/// Two themes with one name of 256 characters in an imported file are named apart within 256
+/// characters, so each keeps its name and its group when they are moved and the file is read again. A
+/// style's number follows its whole name, and its group still holds it then.
+#[test]
+fn imported_items_with_one_long_name_keep_their_group_when_reordered() {
+    let long = "n".repeat(256);
+    let color = |g: u8| json!([{"name": "Tone", "color": {"model": "rgb", "r": 0, "g": g, "b": 0}}]);
+    let data = json!({
+        "name": "Long",
+        "colorThemes": [{"name": long, "colors": color(0)}, {"name": long, "colors": color(1)}],
+        "charStyles": [{"name": long, "attrs": {"size": 31.0}}, {"name": long, "attrs": {"size": 32.0}}]
+    });
+    for (kind, list, second) in [("colorTheme", "colorThemes", format!("{} 2", "n".repeat(254))), ("charStyle", "charStyles", format!("{long} 2"))] {
+        let mut s = session();
+        run(&mut s, "library.import", json!({"data": data.to_string()}));
+        let item = run(&mut s, "library.get", json!({}))[list][1].clone();
+        assert_eq!(item["name"], second.as_str(), "{kind}");
+        run(&mut s, "library.createGroup", json!({"name": "Set", "items": [{"kind": kind, "item": second}]}));
+        run(&mut s, "library.moveItem", json!({"kind": kind, "item": second, "group": "Set", "before": long}));
+        let file = run(&mut s, "library.export", json!({}))["data"].clone();
+        run(&mut s, "library.import", json!({"data": file}));
+        let got = run(&mut s, "library.get", json!({}));
+        let held = got["groups"][0]["items"][0]["item"].clone();
+        let found = got[list].as_array().unwrap().iter().find(|i| i["name"] == held).unwrap_or_else(|| panic!("{kind}: {held}"));
+        let content = if kind == "colorTheme" { "colors" } else { "attrs" };
+        assert_eq!(found[content], item[content], "{kind}: the group holds the same item");
+        if kind == "colorTheme" {
+            assert_eq!(found["name"], item["name"], "a theme keeps its name");
+        }
+    }
+}
+
+/// A group of an imported file follows its item when the item's name is numbered because another
+/// item's number took it.
+#[test]
+fn a_group_follows_an_item_that_the_import_numbers() {
+    let mut s = session();
+    let red = |name: &str, r: f32| json!({"name": name, "color": {"model": "rgb", "r": r, "g": 0, "b": 0}});
+    let data = json!({
+        "name": "Reds",
+        "colors": [red("Red", 1.0), red("Red", 0.5), red("Red 2", 0.0)],
+        "groups": [{"name": "Dark", "items": [{"kind": "color", "item": "Red 2"}]}]
+    });
+    run(&mut s, "library.import", json!({"data": data.to_string()}));
+    assert_eq!(order(&mut s, "colors", "name"), ["Red", "Red 2", "Red 2 2"]);
+    assert_eq!(groups(&mut s), [("Dark".into(), refs(&[("color", "Red 2 2")]))]);
+}
+
+/// Inks whose names differ only after 256 characters stay two inks in a color theme and in a library
+/// color, and link to the document's own swatches when it has them.
+#[test]
+fn long_ink_names_stay_whole_in_a_library() {
+    let mut s = session();
+    let [gloss, matte] = ["gloss", "matte"].map(|end| format!("{} {end}", "v".repeat(256)));
+    for name in [&gloss, &matte] {
+        run(&mut s, "swatch.new", json!({"name": name, "color": KISS_CUT, "spot": true}));
+    }
+    run(&mut s, "swatch.newGroup", json!({"name": "Coats", "swatches": [gloss, matte]}));
+    run(&mut s, "library.create", json!({"name": "Inks"}));
+    run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Coats"}));
+    run(&mut s, "library.add", json!({"kind": "fillColor", "color": KISS_CUT, "swatch": matte}));
+    let file = run(&mut s, "library.export", json!({}))["data"].clone();
+    run(&mut s, "library.import", json!({"data": file}));
+    assert_eq!(run(&mut s, "library.get", json!({}))["colors"][0]["spot"], matte.as_str());
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Coats"}));
+    assert_eq!(r, json!({"group": "Coats 2", "swatches": [format!("{gloss} 100%"), format!("{matte} 100%")], "inks": []}));
+    assert_eq!(spot_swatches(&s), [gloss.clone(), matte.clone()], "no second plate");
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "library.addToSwatches", json!({"item": "Coats"}));
+    assert_eq!(r, json!({"group": "Coats", "swatches": [gloss, matte], "inks": []}));
+    assert_eq!(spot_swatches(&s), [gloss, matte]);
+}
+
+/// A theme that a full library holds is reported as there already; another one is refused.
+#[test]
+fn a_full_library_still_finds_the_theme_it_holds() {
+    let mut s = job_theme();
+    let theme = run(&mut s, "library.get", json!({}))["colorThemes"][0].clone();
+    let other = |i: usize| json!({"name": format!("T{i}"), "colors": [{"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}}]});
+    let themes: Vec<Value> = std::iter::once(theme).chain((1..10_000).map(other)).collect();
+    run(&mut s, "library.import", json!({"data": json!({"name": "Full", "colorThemes": themes}).to_string()}));
+    let r = run(&mut s, "library.add", json!({"kind": "colorTheme", "colorGroup": "Job"}));
+    assert_eq!((&r["name"], &r["existing"]), (&json!("Job"), &json!(true)));
+    let e = s.execute("library.add", &json!({"kind": "colorTheme", "colorGroup": "Brights"})).unwrap_err().to_string();
+    assert!(e.contains("10000 items"), "{e}");
+}
+
+/// A file written before color themes loads without any, and a library without themes writes no list
+/// of them. Themes with no color, more than five or an infinite component are dropped, repeated names
+/// are numbered, and a tint of a process color is full strength.
+#[test]
+fn imported_color_themes_are_made_consistent() {
+    let mut s = session();
+    let old = json!({"name": "Old", "colors": [{"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}}]});
+    assert_eq!(run(&mut s, "library.import", json!({"data": old.to_string()}))["colorThemes"], 0);
+    let text = run(&mut s, "library.export", json!({}))["data"].as_str().unwrap().to_string();
+    assert!(!text.contains("colorThemes"), "{text}");
+    let red = json!({"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}, "tint": 0.5});
+    let infinite = json!({"name": "Red", "color": {"model": "rgb", "r": 1e300, "g": 0, "b": 0}});
+    let messy = json!({"name": "Messy", "colorThemes": [
+        {"name": "None", "colors": []},
+        {"name": "Bare"},
+        {"name": "Six", "colors": vec![red.clone(); 6]},
+        {"name": "Infinite", "colors": [infinite]},
+        {"name": "Red", "colors": [red]},
+        {"name": "Red", "colors": [red, red]},
+        {"name": " ", "colors": [red]}
+    ]});
+    run(&mut s, "library.import", json!({"data": messy.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let read: Vec<(&str, usize)> =
+        got["colorThemes"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["colors"].as_array().unwrap().len())).collect();
+    assert_eq!(read, [("Red", 1), ("Red 2", 2), ("Color Theme", 1)]);
+    assert_eq!(got["colorThemes"][0]["colors"][0]["tint"], 1.0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
