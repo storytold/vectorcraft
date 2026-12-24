@@ -1299,6 +1299,35 @@ fn a_tiny_width_with_scaled_strokes_can_be_sized_back_far_from_the_origin() {
         s.execute("object.setBounds", &json!({"width": width, "strokes": true, "basis": "box"})).unwrap();
         assert!(path_width(&s, id) > least, "width {width}: {:?}", anchors(&s, id));
     }
+    // Scaling a path this narrow back up this far out rounds its edges to whole points.
+    let b = page_bounds(&s);
+    assert!((path_width(&s, id) - 10.0).abs() < 2.5 && (b.width() - 20.0).abs() < 2.5, "{b:?}: {:?}", anchors(&s, id));
+}
+
+/// A tiny width asked for together with a height that takes the ends of turned art far out still leaves the path a
+/// width there, and its box the angle to scale it back at.
+#[test]
+fn a_tiny_width_with_a_huge_height_can_be_sized_back_on_turned_art() {
+    for turn in [45.0, 30.0] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
+        let id = rect(&mut s, 100.0, 100.0, 10.0, 50.0);
+        sel(&mut s, &[id]);
+        s.execute("object.rotate", &json!({"angle": turn, "absolute": true})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        let width = |s: &Session| {
+            let a = anchors(s, id);
+            a[0].distance(a[1]).min(a[1].distance(a[2]))
+        };
+        s.execute("object.setBounds", &json!({"width": 0.0001, "height": 1e8, "strokes": true, "basis": "box"})).unwrap();
+        // Neighboring coordinates are up to 7.5e-9 pt apart at the ends of the art.
+        assert!(width(&s) > 1e-7, "turned {turn}: {:?}", anchors(&s, id));
+        assert_eq!(angle(&s, id), turn);
+        s.execute("object.setBounds", &json!({"width": 20, "height": 60, "strokes": true, "basis": "box"})).unwrap();
+        // The rounding of the narrow path is scaled up with it.
+        assert!((width(&s) - 10.0).abs() < 2.5, "turned {turn}: {:?}", anchors(&s, id));
+    }
 }
 
 /// With Use Preview Bounds and strokes that scale, a width of 0 narrows the stroke of pixel-aligned art whose path is
@@ -1339,6 +1368,22 @@ fn a_tiny_width_narrows_the_stroke_of_a_nearly_upright_line() {
     s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
     s.execute("object.setBounds", &json!({"width": 0.01, "strokes": true, "basis": "page"})).unwrap();
     assert!(page_bounds(&s).width() < 0.1, "{:?}", page_bounds(&s));
+}
+
+/// The stroke supplies nearly all the width of a line only a millionth of a point from upright, so the stroke takes the
+/// width asked for.
+#[test]
+fn a_smaller_width_narrows_the_stroke_of_an_almost_upright_line() {
+    let mut s = session();
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 100, "y1": 100, "x2": 100.000001, "y2": 200})).unwrap());
+    sel(&mut s, &[line]);
+    s.execute("stroke.set", &json!({"weight": 10, "cap": "butt"})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    for basis in ["page", "box"] {
+        s.execute("object.setBounds", &json!({"width": 5, "strokes": true, "basis": basis})).unwrap();
+        assert!((page_bounds(&s).width() - 5.0).abs() < 0.01, "{basis}: {:?}", page_bounds(&s));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// With Use Preview Bounds and strokes that scale, a tiny width leaves pixel-aligned art two edges to scale back from.

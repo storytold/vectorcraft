@@ -106,18 +106,23 @@ fn scale_floors(extent: [f64; 2], strokes: [bool; 2], linked: bool) -> [ScaleFlo
 /// `floors`, with lower ones for the sides in `lowered`, where a stroke that scales adds `margins`. The
 /// stroke can supply most of a side, so a size other than 0 can need a scale that leaves little of the
 /// art inside it. A side of the art itself (`geometric`) that has a length stays longer than [`FLAT`],
-/// so a smaller size narrows the stroke as far as that allows. It also stays long enough that its two
-/// ends keep different coordinates `far` points from the page's origin. A side that is only a rounding
-/// error long there counts as flat.
-fn floors_with_strokes(floors: [ScaleFloor; 2], geometric: [f64; 2], margins: [f64; 2], lowered: [bool; 2], far: f64) -> [ScaleFloor; 2] {
-    // Neighboring coordinates are up to `f64::EPSILON * far` apart.
-    let spacing = f64::EPSILON * far;
-    let (flat, shortest) = (FLAT.max(2.0 * spacing), (2.0 * FLAT).max(8.0 * spacing));
+/// so a smaller size narrows the stroke as far as that allows. It also stays longer than the rounding
+/// errors of its ends at the scales fitted to the size asked for (`sized`). A side that is only a
+/// rounding error long as it is (`stored`) counts as flat.
+fn floors_with_strokes(
+    floors: [ScaleFloor; 2],
+    geometric: [f64; 2],
+    margins: [f64; 2],
+    lowered: [bool; 2],
+    stored: [f64; 2],
+    sized: [f64; 2],
+) -> [ScaleFloor; 2] {
     std::array::from_fn(|axis| {
         let ScaleFloor { below, least } = floors[axis];
         if !lowered[axis] || margins[axis] <= FLAT {
             return floors[axis];
         }
+        let (flat, shortest) = (FLAT.max(2.0 * stored[axis]), (2.0 * FLAT).max(8.0 * sized[axis]));
         let thin = (COLLAPSED / margins[axis]).powi(2);
         let unflat = if geometric[axis] > flat { (shortest / geometric[axis]).min(1.0) } else { 0.0 };
         if unflat > thin { ScaleFloor { below: unflat, least: unflat } } else { ScaleFloor { below: below.min(thin), least } }
@@ -955,11 +960,6 @@ fn fitted_size(
     };
     let scales_strokes = strokes && !proportional && how.preview && !snaps();
     let past_fixed = |axis: usize| requested[axis] < 0.0 || requested[axis] > fixed_margins[axis].max(0.0);
-    let drawn_at = frame.to_doc().transform_rect_bbox(g);
-    let corners = [Point::new(drawn_at.x0, drawn_at.y0), Point::new(drawn_at.x1, drawn_at.y1)];
-    let far = corners.into_iter().chain([target]).chain(origin).fold(0.0, |far: f64, at| far.max(at.x.abs()).max(at.y.abs()));
-    let lowered = std::array::from_fn(|axis| scales_strokes && past_fixed(axis));
-    let floors = floors_with_strokes(floors, geometric_size, scaling_margins, lowered, far);
     let uniform_scale = |axis: usize| fit_uniform(requested[axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if proportional {
@@ -1134,6 +1134,19 @@ fn fitted_size(
             }
         }
     };
+    // The rounding error, along each sizing axis, of the coordinates `xf` gives the art. It grows with
+    // the terms that add up to a coordinate, which can be longer than the coordinate itself.
+    let rounding = |xf: Affine| {
+        let drawn_at = frame.to_doc().transform_rect_bbox(g);
+        let (x, y) = (drawn_at.x0.abs().max(drawn_at.x1.abs()), drawn_at.y0.abs().max(drawn_at.y1.abs()));
+        let [a, b, c, d, e, f] = xf.as_coeffs().map(f64::abs);
+        let (across, down) = (f64::EPSILON * (a * x + c * y + e), f64::EPSILON * (b * x + d * y + f));
+        let [a, b, c, d, ..] = to_local.as_coeffs().map(f64::abs);
+        [a * across + c * down, b * across + d * down]
+    };
+    let fitted = keep_origin(frame.conjugate(Affine::translate(to - new_rp) * about(rp, Affine::scale_non_uniform(sx, sy))));
+    let lowered = std::array::from_fn(|axis| scales_strokes && past_fixed(axis));
+    let floors = floors_with_strokes(floors, geometric_size, scaling_margins, lowered, rounding(Affine::IDENTITY), rounding(fitted));
     // Apply the minimum scales to both axes of a linked scale, even if one has no geometry.
     let keep = |s: f64, axis: usize| {
         if linked_axis.is_none() && !scalable_axis(axis) {

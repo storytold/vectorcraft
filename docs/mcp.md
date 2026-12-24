@@ -22310,18 +22310,20 @@ A `width` or `height` of 0 leaves art that has a length on that side 0.001 pt lo
 art back; the W and H fields then step up from it. With `proportional`, whichever side is given, the longer side ends
 0.001 pt long and the shorter side is shorter in proportion. The longer side of very thin art ends longer, where the
 shorter one is 0.00001 pt long. Art whose shorter side is already less than 0.00001 pt long has no such limit, so that
-side gets shorter still. The same applies to selected anchor points and to a size smaller than fixed preview margins,
-such as those of a stroke that does not scale.
+side gets shorter still. A side that is already 0.001 pt long or shorter keeps its length at a size of 0; with
+`proportional`, both sides do when the longer one is that short. The same applies to selected anchor points and to a
+size smaller than fixed preview margins, such as those of a stroke that does not scale.
 
 These lengths are those of the art without its preview margins. With Use Preview Bounds, a width of 0 or 5 for art with
 a 10 pt stroke that does not scale leaves the path 0.001 pt wide, and the art measures 10.001 pt wide. With `basis`
-`page`, when a stroke that scales gives a line all of its measured width, the stroke itself ends 0.001 pt thick. A
-small width other than 0 with a stroke that scales also keeps the path long enough to scale back; that length grows
-with the distance from the page's origin, where neighboring coordinates are farther apart.
+`page`, when a stroke that scales gives a line all of its measured width, a width of 0 leaves the stroke itself
+0.001 pt thick, and another width is the thickness it gets. A small width other than 0 with a stroke that scales also
+keeps the path long enough to scale back; that length grows with the distance of the art, before and after the edit,
+from the page's origin, where neighboring coordinates are farther apart.
 
-A positive size that would leave a side shorter than 0.000001 pt counts as 0. A size of 0 leaves art that is already
-this short as it is, without an undo step, unless the request also copies or moves the art. Art aligned to the pixel
-grid snaps after it is sized, which keeps its straight edges at least 1 pt apart. Repeating a size of 0 for such art
+A positive size that would leave a side shorter than 0.000001 pt counts as 0. A size of 0 that changes no length adds
+no undo step, unless the request also copies or moves the art. Art aligned to the pixel grid snaps after it is
+sized, which keeps its straight edges at least 1 pt apart. Repeating a size of 0 for such art
 changes nothing once its preview margins that scale add less than 1 pt: it adds no undo step and gives no pixel
 alignment warning. A request with `copy`, `x`, `y` or an `origin` the art can still move toward, or one made during
 Global Edit, runs as an edit. A negative size turns the art over; with Use Preview Bounds, twice any fixed margins are
