@@ -496,7 +496,8 @@ fn read_opened(
         }
         // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
         let ai = crate::pages::has_private_data(page);
-        let view = b.place_page(ab, ai.then(|| crate::pages::boxes(page, xf)));
+        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
+        let view = b.place_page(ab, shown, ai.then(|| crate::pages::boxes(page, xf)));
         // The first id of this page's art.
         let first_id = b.next;
         #[cfg(any(test, feature = "read-count"))]
@@ -554,7 +555,6 @@ fn read_opened(
         // The crop box is what viewers show, whichever box the artboard takes. Not in a
         // PDF-compatible `.ai`: its PDF part stands in for the editable document, whose art
         // crossing the artboard edge isn't clipped, so it opens whole (#646).
-        let shown = xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop));
         let page_box = shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE);
         if !ai && clip_past_page(&mut parts, &mut b, shown, page_box) {
             b.warn(PAST_PAGE_NOTE);
@@ -574,11 +574,8 @@ fn read_opened(
         only_text &= ai && is_only_text(&children);
         art_boxes |= crate::pages::states_art(page);
         let mut right = ab.x1;
-        // A clip group with an empty box shows none of its art.
-        let empty = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. }) && n.geometric_bounds().is_some_and(|b| b.area() <= 0.0);
-        let shown = || children.iter().filter(|n| !empty(n)).cloned().collect::<Vec<_>>();
         if opts.crop == CropTo::Bounding
-            && let Some(art) = vectorcraft_doc::live::nodes_bounds(&shown())
+            && let Some(art) = shown_bounds(&children)
         {
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
@@ -740,6 +737,17 @@ fn drop_page_fill(parts: &mut Vec<(Option<usize>, Vec<Arc<Node>>)>, page: Rect) 
             parts.remove(0);
         }
     }
+}
+
+/// Union of the geometric bounds of `nodes`, without the clip groups in them whose clip has no area,
+/// which show none of their art.
+fn shown_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
+    let bounds = nodes.iter().filter_map(|n| match &n.kind {
+        NodeKind::Group { children, clip: false } => shown_bounds(children),
+        NodeKind::Group { clip: true, .. } => n.geometric_bounds().filter(|b| b.area() > 0.0),
+        _ => n.geometric_bounds(),
+    });
+    bounds.reduce(|a, b| a.union(b))
 }
 
 /// Is this art text and nothing else (in groups and clips), with some text?
