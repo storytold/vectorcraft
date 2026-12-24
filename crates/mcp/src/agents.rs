@@ -133,6 +133,17 @@ impl Window {
         self.conn = Some(conn);
         Ok(())
     }
+
+    /// Whether a request can be sent now: false before the first connection, once the app closed it
+    /// (one left idle, a restart), and while it holds bytes no request asked for.
+    pub(crate) fn is_usable(&self) -> bool {
+        let Some((reader, stream)) = &self.conn else { return false };
+        if !reader.buffer().is_empty() || stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let probe = stream.peek(&mut [0]);
+        stream.set_nonblocking(false).is_ok() && probe.is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+    }
 }
 
 /// Sends one request and reads the reply with its `id` (lines for other ids are skipped): `Err`
@@ -192,7 +203,9 @@ fn read_line(reader: &mut BufReader<TcpStream>, deadline: Instant, cancellable: 
 
 impl Backend for Window {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        if self.conn.is_none() {
+        // Checked before anything is sent: a request written to a connection the app closed can't be
+        // told from one that ran.
+        if !self.is_usable() {
             self.connect().map_err(|e| format!("the VectorCraft window is not reachable: {e}; `{method}`: nothing was sent"))?;
         }
         let id = self.next_id;
