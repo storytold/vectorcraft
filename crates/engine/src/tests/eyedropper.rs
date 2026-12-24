@@ -1927,6 +1927,77 @@ fn a_copied_type_row_places_its_gradient_on_the_new_type() {
     assert!((from - to).hypot() < 1e-6, "{from:?} and {to:?}");
 }
 
+/// Where the gradient on the first characters of type starts, as fractions of the width and height of the text's box.
+fn character_gradient_start(n: &Node) -> (f64, f64) {
+    let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+    let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("not a gradient") };
+    let (start, b) = (g.geom.as_ref().unwrap().start, t.local_bounds());
+    ((start.x - b.x0) / b.width(), (start.y - b.y0) / b.height())
+}
+
+/// A placed gradient on the characters lands on the box the type has with the copied size and alignment, for a whole copy
+/// from type with and without rows, a copy of some attributes, one of the paragraph attributes only and one onto
+/// highlighted characters.
+#[test]
+fn a_copied_character_gradient_is_placed_on_the_resized_type() {
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+
+    let rows = [("#0000ff", None), ("#ffffff", Some(5.0))];
+    let cases = [
+        ("whole", &rows[..0], json!({}), false),
+        ("with rows", &rows[..], json!({}), false),
+        ("fill only", &rows[..0], json!({"appearance": {"stroke": false}}), false),
+        ("paragraph", &rows[..0], json!({"character": false}), false),
+        ("highlighted", &rows[..0], json!({}), true),
+    ];
+    for (case, rows, options, highlighted) in cases {
+        let mut s = session();
+        let src = type_with_rows(&mut s, 500.0, "#ff0000", rows, &[]);
+        s.execute("text.setStyle", &json!({"size": 72, "justify": "right"})).unwrap();
+        s.edit("Gradient", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(src).unwrap().kind else { panic!("not type") };
+            let b = t.local_bounds();
+            let at = |x: f64| Point::new(b.x0 + b.width() * x, b.y0 + b.height() * 0.5);
+            let mut g = GradientPaint::new(Gradient::default());
+            g.geom = Some(GradientGeom { start: at(0.25), end: at(0.75), aspect: 1.0, focal: None });
+            t.runs[0].style.fill = Paint::Gradient(Box::new(g));
+            Ok(())
+        })
+        .unwrap();
+        let dst = type_with_rows(&mut s, 200.0, "#000000", &[], &[]);
+        s.execute("text.setStyle", &json!({"size": 12, "justify": "left"})).unwrap();
+        let mut pick = json!({"source": src.0, "pickUp": options});
+        if highlighted {
+            s.select_tool("type", ViewInfo::default()).unwrap();
+            s.set_tool_option("textSelection", &json!({"id": dst.0, "start": 0, "end": 4}));
+            s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+        } else {
+            pick["ids"] = json!([dst.0]);
+        }
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        let (x, y) = character_gradient_start(&node(&s, dst));
+        assert!((x - 0.25).abs() < 1e-6 && (y - 0.5).abs() < 1e-6, "{case}: ({x}, {y})");
+        let undo = undo_len(&s);
+        s.execute("appearance.copyFrom", &pick).unwrap();
+        assert_eq!(undo_len(&s), undo, "{case}: the same copy again changes nothing");
+    }
+}
+
+/// Type without rows gives its object effects to other type, and none to a path, by a whole copy and by an append.
+#[test]
+fn type_without_rows_gives_its_effects_to_type_only() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    s.execute("effect.apply", &json!({"effect": "distort.roughen", "ids": [src.0]})).unwrap();
+    for append in [false, true] {
+        let path = rect(&mut s, 10.0);
+        let typed = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+        s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [path.0, typed.0], "append": append})).unwrap();
+        assert!(node(&s, path).appearance.effects.is_empty(), "path, append {append}");
+        assert_eq!(node(&s, typed).appearance.effects.len(), 1, "type, append {append}");
+    }
+}
+
 /// Give object `id` an SVG filter whose user space starts at (290, 280) in the document.
 fn add_svg_filter(s: &mut Session, id: NodeId) {
     use vectorcraft_doc::{Appearance, Effect};

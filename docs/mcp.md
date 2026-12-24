@@ -11749,7 +11749,10 @@ The Eyedropper: `appearance.copyFrom {source}` copies what the Eyedropper Option
 selection (`ids`); `reverse: true` copies the selection's attributes onto `source` (Alt-click), or with nothing selected
 what the last copy without `reverse` picked up (a copy made then, kept for the session), and `append: true` adds
 the source's fills, strokes and effects on top of each target's stack (Shift+Alt-click); from type to type, except onto a
-graph label, the rows below the source's Characters row go right below the target's Characters row. Here and in
+graph label, the rows below the source's Characters row go right below the target's Characters row. With or without
+`append`, type without rows of its own, as `source`, gives its object effects only to other type, not to a path or a
+graph label. A placed gradient on the source's characters lands on the target text's box as it is with the copied
+character and paragraph attributes. Here and in
 `appearance.transfer`, the start of an SVG filter's user space (its `origin`) stays as far from the top left corner of
 the target's bounds as it is from the source's. `defaultsOnly: true` copies the enabled
 fill, stroke and weight into paint defaults without changing selected art; it cannot be combined with `ids`, `reverse`
