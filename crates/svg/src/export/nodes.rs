@@ -621,6 +621,8 @@ fn glyph_stroke_plan(path: &PathData, rule: FillRule, stroke: &StrokeLayer, scal
         // The returned geometry is mapped back to the paint space for SVG serialization.
         let mut scaled = stroke.clone();
         scaled.width *= scale;
+        // Dashes too short to draw at their own size stay a solid line.
+        scaled.dash.take_if(|d| !d.is_drawn());
         if let Some(dash) = &mut scaled.dash {
             dash.scale(scale);
         }

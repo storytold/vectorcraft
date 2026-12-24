@@ -216,36 +216,39 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
 /// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
 /// ones placed directly.
 pub fn expand_live_deep_placed(doc: &Document, n: &Node, placed: Affine) -> Node {
-    for_page(placed, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
+    for_page(placed, 1, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { density, ..h })))
 }
 
 /// [`expand_live_deep_placed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
 pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) -> Node {
-    for_page(placed, |density| with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h })))
+    for_page(placed, 1, |density| {
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, density, ..h }))
+    })
 }
 
 /// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
-/// When that many pieces do not fit the budget of an evaluation, which then leaves art out, the
-/// images are cut as in art of its own size instead, where that leaves nothing out. A budget the
-/// caller set is then charged for that art only, and what the finer cut left out is not counted
-/// ([`live::generation_refusals`]).
-fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
+/// When that many pieces do not fit the budget of an evaluation, which then leaves art out, or the art
+/// takes more than one part in `share` of what is left of a budget the caller set, the images are cut
+/// as in art of its own size instead. That budget is then charged for that art only. Where it leaves
+/// nothing out, what the finer cut left out is not counted ([`live::generation_refusals`]).
+fn for_page(placed: Affine, share: usize, expand: impl Fn(Option<Density>) -> Node) -> Node {
     let density = Density::page_at(max_stretch(placed));
     let (before, left) = (live::generation_refusals(), live::generation_left());
     let art = expand(Some(density));
-    let refused = live::generation_refusals();
-    if refused == before || density.tolerance >= Density::PAGE.tolerance {
+    if density.tolerance >= Density::PAGE.tolerance {
         return art;
     }
-    let left_by_fine = live::generation_left();
+    let refused = live::generation_refusals();
+    let (all, after) = (left.unwrap_or(0), live::generation_left().unwrap_or(0));
+    if refused == before && after >= all - all / share {
+        return art;
+    }
     live::restore_generation(left);
     let coarse = expand(Some(Density::PAGE));
-    if live::generation_refusals() != refused {
-        live::restore_generation(left_by_fine);
-        return art;
+    if live::generation_refusals() == refused {
+        live::forget_generation_refusals(before);
     }
-    live::forget_generation_refusals(before);
     coarse
 }
 
@@ -255,9 +258,10 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`, under
-/// `placed` as [`expand_live_deep_placed`] does.
+/// `placed` as [`expand_live_deep_placed`] does. Images cut finely leave three quarters of the budget
+/// around the caller, which the writer charges for the mounted placements when it draws them.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2, placed: Affine) -> Node {
-    for_page(placed, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
+    for_page(placed, 4, |density| with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, Hooks { density, ..h })))
 }
 
 #[cfg(test)]
@@ -582,13 +586,13 @@ mod tests {
     }
 
     /// Images whose pieces do not all fit an evaluation at the size on the page are cut as in art
-    /// of its own size, unless that leaves art out too.
+    /// of its own size, which leaves no more art out.
     #[test]
     fn art_too_fine_for_one_evaluation_is_cut_coarser() {
         // Art of one object for each cut whose evaluation leaves art out, and of two for the others.
         let expanded = |scale: f64, refused: &dyn Fn(Density) -> bool| {
             let before = live::generation_refusals();
-            let art = for_page(Affine::scale(scale), |density| {
+            let cut = |density: Option<Density>| {
                 let density = density.unwrap();
                 let partial = refused(density);
                 if partial {
@@ -596,7 +600,8 @@ mod tests {
                 }
                 let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
                 Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
-            });
+            };
+            let art = for_page(Affine::scale(scale), 1, cut);
             let children = art.children().unwrap();
             assert_eq!(live::generation_refusals() == before, children.len() == 2, "only art that is left out counts, at {scale}");
             (children.len(), children[0].geometric_bounds().unwrap().height())
@@ -604,7 +609,7 @@ mod tests {
         let fine = |d: Density| d.tolerance < Density::PAGE.tolerance;
         assert_eq!(expanded(4.0, &|_| false), (2, 0.5), "cut for the page");
         assert_eq!(expanded(4.0, &fine), (2, 2.0), "cut as in art of its own size");
-        assert_eq!(expanded(4.0, &|_| true), (1, 0.5), "no cut fits");
+        assert_eq!(expanded(4.0, &|_| true), (1, 2.0), "no cut fits");
         assert_eq!(expanded(1.0, &|_| true), (1, 2.0), "no finer cut to give up");
     }
 
@@ -614,35 +619,35 @@ mod tests {
     fn the_coarser_cut_fits_the_budget_the_finer_one_used_up() {
         live::with_generation_budget(10, || {
             let made = |pieces: usize| {
-                let art = for_page(Affine::scale(4.0), |density| {
+                let cut = |density: Option<Density>| {
                     let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { 20 } else { pieces };
                     let kept = if live::charge_generated(pieces) { pieces } else { 1 };
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
-                });
-                art.children().unwrap().len()
+                };
+                for_page(Affine::scale(4.0), 1, cut).children().unwrap().len()
             };
             assert_eq!((made(6), live::generation_left()), (6, Some(4)));
             assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");
         });
     }
 
-    /// When neither cut fits a placement, the budget around them is charged for the finer one, whose
-    /// art is kept.
+    /// A finer cut that takes more than its share of the budget around it makes way for the coarser
+    /// one, so that what is charged after it has room.
     #[test]
-    fn the_finer_cut_kept_for_want_of_room_is_the_one_charged() {
-        live::with_generation_budget(10, || {
-            live::with_placement_work(&mut 4, || {
-                for_page(Affine::scale(4.0), |density| {
-                    let fine = density.unwrap().tolerance < Density::PAGE.tolerance;
-                    assert_eq!(live::charge_generated(2), fine, "only the finer cut finds room for two objects");
-                    assert!(!live::charge_generated(5), "the placement has no room for five more");
-                    Node::group(NodeId(1), vec![])
-                });
-                ((), 0)
+    fn the_finer_cut_takes_no_more_than_its_share_of_the_budget() {
+        for (share, fine, pieces) in [(1, 20, 20), (4, 5, 5), (4, 6, 2)] {
+            live::with_generation_budget(20, || {
+                let cut = |density: Option<Density>| {
+                    let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { fine } else { 2 };
+                    assert!(live::charge_generated(pieces));
+                    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+                    Node::group(NodeId(2), (0..pieces).map(|_| Arc::new(square.clone())).collect())
+                };
+                let art = for_page(Affine::scale(4.0), share, cut);
+                assert_eq!((art.children().unwrap().len(), live::generation_left()), (pieces, Some(20 - pieces)), "{fine} pieces of 1/{share}");
             });
-            assert_eq!(live::generation_left(), Some(8), "charged for the two objects of the finer cut");
-        });
+        }
     }
 
     /// An envelope of an instance draws its symbol's art whatever the visibility of the art's

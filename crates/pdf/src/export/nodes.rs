@@ -978,9 +978,10 @@ impl Exporter<'_> {
             {
                 let local_page = transform.inverse().transform_rect_bbox(page);
                 s.push_transform(&xf(transform));
-                let outer_origin = std::mem::replace(&mut self.mounted_origin, origin);
+                let outer = (self.mounted_origin, self.tile_placement);
+                (self.mounted_origin, self.tile_placement) = (origin, self.tile_placement * transform);
                 self.node(s, &art, local_page, false);
-                self.mounted_origin = outer_origin;
+                (self.mounted_origin, self.tile_placement) = outer;
                 s.pop();
             }
         });
@@ -1536,7 +1537,7 @@ impl Exporter<'_> {
         }
         match &w.shape {
             WrittenShape::Stroke { width } => {
-                let dash = st.dash.as_ref().filter(|d| d.is_dashed()).map(|d| {
+                let dash = st.dash.as_ref().filter(|d| d.is_drawn()).map(|d| {
                     let mut pat: Vec<f32> = d.pattern.iter().map(|v| *v as f32).collect();
                     if pat.len() % 2 == 1 {
                         pat.extend(pat.clone());
