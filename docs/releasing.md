@@ -190,8 +190,8 @@ to the target triple, so host build scripts aren't affected.
 AppStream metainfo, the MIME type for VectorCraft documents, the icons and the licence files.
 
 **Document types.** The desktop entry's `MimeType` lists every format File › Open reads but PSD,
-PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, CDR, CMX, PICT and
-`.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
+PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, CDR, CMX, PICT
+and `.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
 files are listed too.
 `ai.storyteller.vectorcraft.mime.xml` declares the types that shared-mime-info lacks: VectorCraft
 documents and templates, `.ait` templates, Affinity files (`application/x-affinity`), `.dws` and

@@ -1420,6 +1420,29 @@ fn a_pattern_drawn_again_leaves_the_saves_of_the_program_alone() {
     }
 }
 
+/// The colors between the stops of a gradient in two inks have a budget of their own, also in a
+/// pattern's cell that is drawn again: they don't make the cell too costly to draw again, and the
+/// gradient has as many stops in the second swatch as in the first.
+#[test]
+fn a_pattern_drawn_again_keeps_the_colors_between_the_stops_of_its_gradients() {
+    let r = read(
+        "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc { pop 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image \
+         << /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB { mul 0 0 }] /Coords [0 0 1 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill } >> def \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let stops = |art: &[Arc<Node>]| {
+        art.iter().find_map(|n| match fill(n) {
+            Some(Paint::Gradient(g)) => Some(g.gradient.stops.len()),
+            _ => None,
+        })
+    };
+    let stops: Vec<Option<usize>> = r.document.patterns.iter().map(|p| stops(&p.art)).collect();
+    assert!(matches!(stops[..], [Some(first), Some(again)] if first > 2 && first == again), "{stops:?}");
+}
+
 /// A graphics state made in a pattern's cell that is drawn again and not used still paints with
 /// the pattern or the spot ink it was made with, when the program sets it later. The art of that
 /// pattern still counts as drawn.
