@@ -61,9 +61,11 @@ impl RgbProfile {
         }
     }
 
-    /// The `iCCP` chunk that tags a PNG with this profile; `None` when its bytes aren't available.
+    /// The `iCCP` chunk that tags a PNG with this profile, at the size its header gives
+    /// ([`cms::icc::sized`]); `None` when its bytes aren't available.
     pub(super) fn png_chunk(&self) -> Option<Vec<u8>> {
-        let icc = cms::icc_bytes(&self.name).ok()?;
+        let bytes = cms::icc_bytes(&self.name).ok()?;
+        let icc = cms::icc::sized(&bytes);
         // The profile's name in the file, and compression method 0 (zlib).
         let mut data = b"iCCPdocument\0\0".to_vec();
         let mut zlib = flate2::write::ZlibEncoder::new(&mut data, flate2::Compression::default());
@@ -84,7 +86,8 @@ impl RgbProfile {
         use craft_image_codecs::{ChannelLayout, Image, SampleType};
         use image::DynamicImage;
 
-        let icc = cms::icc_bytes(&self.name).ok()?;
+        let bytes = cms::icc_bytes(&self.name).ok()?;
+        let icc = cms::icc::sized(&bytes);
         let img = craft_image_codecs::decode(&blob.bytes).ok()?;
         let ((w, h), layout) = (img.dimensions(), img.layout());
         let pixels = match (layout, img.sample_type()) {

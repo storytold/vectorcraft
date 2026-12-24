@@ -437,6 +437,22 @@ mod tests {
         }
     }
 
+    /// An image is converted from a profile with bytes past the size its header gives too.
+    #[test]
+    fn an_image_is_converted_to_srgb_from_a_padded_profile() {
+        let icc = icc(DISPLAY_P3);
+        let [before, _, after] = program(ColorMode::Rgb, &icc);
+        let padded = [&icc[..], &[0; 3]].concat();
+        let (opened, _) = open(&format!("{before}{}{after}", lines(&padded, &padded.len().to_string())));
+        let (mut doc, key) = with_image();
+        doc.color_profiles.rgb = opened.color_profiles.rgb;
+        let shown = RgbProfile::of(&doc).unwrap().image_in_srgb(&doc.images[&key]).unwrap();
+        let img = craft_image_codecs::decode(&shown.bytes).unwrap();
+        // Display P3's (200, 60, 40) in sRGB, worked out from the primaries of both.
+        assert_eq!(img.data().len(), 3);
+        assert!(img.data().iter().zip([217u8, 42, 23]).all(|(a, b)| a.abs_diff(b) <= 2), "{:?}", img.data());
+    }
+
     /// Past the limit, an image read with the numbers that another one takes in sRGB stays for that
     /// other one, though its own objects show it converted.
     #[test]

@@ -60,13 +60,13 @@ pub(crate) fn rgb_profile(pdf: &Pdf) -> Option<IccDigest> {
     }
 }
 
-/// A digest of the bytes of an ICC profile.
+/// A digest of the bytes of an ICC profile, at the size its header gives ([`cms::icc::sized`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IccDigest([u8; 32]);
 
 impl IccDigest {
     pub fn of(icc: &[u8]) -> Self {
-        Self(Sha256::digest(icc).into())
+        Self(Sha256::digest(cms::icc::sized(icc)).into())
     }
 }
 
