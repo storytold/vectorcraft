@@ -161,6 +161,28 @@ fn turning_the_preference_off_cancels_a_waiting_automatic_save() {
     assert!(dirty(&app), "the document keeps its unsaved changes");
 }
 
+/// Writing the document would end the typing, to lay its type out in the changed fonts.
+#[test]
+fn fonts_that_change_during_typing_cancel_a_waiting_automatic_save() {
+    let (d, path, before, mut app) = held_behind("typing-fonts");
+    let a = app.session.documents()[0].uid;
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.session.begin_interaction("Typing").unwrap();
+    app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    Session::new().execute("text.rescanFonts", &json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    io::save::pump(&mut app, &ctx);
+    autosave::frame(&mut app, 61.0);
+    let cancelled = !io::save::checking(&app, a);
+    background::wait_all(&mut app);
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(cancelled, "the waiting save is cancelled");
+    assert!(unwritten, "the file is not written");
+    assert!(app.session.typing_in_progress(), "the typing goes on");
+}
+
 /// Document `a.vectorcraft`'s automatic save compares its file while a new document comes to the
 /// front, so the save is held → the folder, the file's path, its bytes before and the app.
 fn held_behind(tag: &str) -> (std::path::PathBuf, String, Vec<u8>, VectorcraftApp) {

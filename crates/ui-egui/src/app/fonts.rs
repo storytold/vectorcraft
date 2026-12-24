@@ -47,7 +47,7 @@ impl VectorcraftApp {
             let (ready, failed) = (ctx.clone(), ctx.clone());
             let catalog = vectorcraft_text::FontDb::global().catalog();
             catalog.notify_when_ready(move || ready.request_repaint());
-            catalog.notify_scan_failure(move || failed.request_repaint());
+            after_failed_scans(catalog, FAILED_SCAN_RETRY, move |wait| failed.request_repaint_after(wait));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
@@ -83,11 +83,59 @@ impl VectorcraftApp {
     }
 }
 
+/// How long after the first font scan that failed the app draws the frame that starts another. Each
+/// failure after it doubles the time, up to [`FAILED_SCAN_RETRY_MAX`].
+#[cfg(not(target_arch = "wasm32"))]
+const FAILED_SCAN_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest an idle app waits after a font scan that failed.
+#[cfg(not(target_arch = "wasm32"))]
+const FAILED_SCAN_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Calls `wake` after each scan of `catalog` that fails, until one succeeds, with how long to wait
+/// before the next: `wait` after this one. The catalog tells of one failure for each time it is
+/// asked.
+#[cfg(not(target_arch = "wasm32"))]
+fn after_failed_scans(
+    catalog: &std::sync::Arc<craft::font_catalog::Catalog>,
+    wait: std::time::Duration,
+    wake: impl Fn(std::time::Duration) + Clone + Send + 'static,
+) {
+    // Held weakly: the catalog keeps this until a scan ends.
+    let next = std::sync::Arc::downgrade(catalog);
+    catalog.notify_scan_failure(move || {
+        if let Some(catalog) = next.upgrade() {
+            after_failed_scans(&catalog, wait.saturating_mul(2).min(FAILED_SCAN_RETRY_MAX), wake.clone());
+        }
+        wake(wait);
+    });
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    use super::{VectorcraftApp, json};
+    use craft::font_catalog::{Catalog, FontEnv, Os};
+
+    use super::{FAILED_SCAN_RETRY_MAX, VectorcraftApp, after_failed_scans, json};
+
+    /// An idle window draws no frame by itself, so each failed scan has to ask for one, later each
+    /// time.
+    #[test]
+    fn every_failed_font_scan_wakes_the_app() {
+        let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() })
+            .with_font_service(false)
+            .with_lister(Arc::new(|| -> Vec<std::path::PathBuf> { panic!("this scan fails, as the test wants") }));
+        let catalog = Arc::new(catalog);
+        let (woken, wakes) = std::sync::mpsc::channel();
+        after_failed_scans(&catalog, FAILED_SCAN_RETRY_MAX / 3, move |wait| woken.send(wait).unwrap());
+        for wait in [FAILED_SCAN_RETRY_MAX / 3, FAILED_SCAN_RETRY_MAX * 2 / 3, FAILED_SCAN_RETRY_MAX, FAILED_SCAN_RETRY_MAX] {
+            catalog.scan_in_background();
+            assert_eq!(wakes.recv(), Ok(wait));
+        }
+        assert!(!catalog.is_ready());
+    }
 
     #[test]
     fn fonts_found_during_a_script_are_taken_up_after_it() {

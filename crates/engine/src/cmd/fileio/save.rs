@@ -1066,6 +1066,8 @@ pub(crate) fn job_for(s: &Session, st: &DocState, plan: SavePlan) -> Result<Save
 fn job_for_stamped(s: &Session, st: &DocState, source: &Arc<Document>, plan: SavePlan, stamped: Option<i64>) -> Result<SaveJob> {
     let cmd = plan.mode.command();
     let mut own = doc_to_save(st, source, plan.format);
+    // An interaction can keep the document from taking its fonts' names ([`Session::finish_fonts`]).
+    Session::resolve_fonts_to_write(&mut own);
     let mut params = plan.options.clone();
     if is_svg(plan.format) {
         // A save keeps hidden layers (not displayed) unless told otherwise; exports leave them out.

@@ -1766,6 +1766,35 @@ fn a_background_save_keeps_a_document_with_an_unchanged_preview_clean() {
     assert!(std::sync::Arc::ptr_eq(&st.doc, &st.interaction.as_ref().unwrap().doc));
 }
 
+/// The snapshot a save writes under a dialog's preview is not the drawing on show, so font names
+/// still as the file gave them are looked up in it too. The preview stays.
+#[test]
+fn a_save_during_a_dialog_preview_writes_the_names_of_fonts_still_to_be_looked_up() {
+    const AS_IN_THE_FILE: &str = "SourceSans3-Regular";
+    let dir = vectorcraft_testkit::TempDir::new("preview-font-names");
+    let path = dir.join("type.vectorcraft");
+    let (family, _) = vectorcraft_text::FontDb::global().by_postscript_name(AS_IN_THE_FILE).expect("the bundled font");
+    assert_ne!(family, AS_IN_THE_FILE);
+    let mut s = session(200.0, 100.0, 1);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let style = vectorcraft_doc::CharStyle { font_family: AS_IN_THE_FILE.into(), ..Default::default() };
+    doc.unresolved_fonts = vec![(AS_IN_THE_FILE.into(), style.font_style.clone())];
+    let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+    let text = vectorcraft_doc::TextObject::point((20.0, 60.0).into(), "Words", style);
+    doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+
+    let params = json!({"path": path.to_string_lossy(), "pdfCompatible": false});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    save_job(&mut s, plan).unwrap().write(super::write_file).unwrap();
+
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    let Some(NodeKind::Text(text)) = written.node(id).map(|n| &n.kind) else { panic!("the type is written") };
+    assert_eq!(text.runs[0].style.font_family, family);
+    assert!(s.in_interaction());
+}
+
 /// #4284: a photo whose EXIF orientation says the camera was turned places upright: its pixels
 /// turned as the orientation says, its width and height swapped. One without keeps its own bytes.
 #[test]

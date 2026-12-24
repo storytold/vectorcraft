@@ -484,7 +484,10 @@ pub(crate) type Loaded = (Option<Arc<DocumentFonts>>, Option<Arc<CompletedSearch
 /// thread; open documents are laid out again at the next [`Session::poll_fonts`].
 /// Returns `None` when there is no available Fonts folder to search.
 pub(crate) fn load(d: &Document, beside: Option<&str>) -> Option<Loaded> {
-    let search = Search::new(d, fonts_folder(beside)?, None);
+    let folder = fonts_folder(beside)?;
+    // A font still being looked for among the installed ones is not lacking.
+    let _wait = vectorcraft_text::FontWait::current().waiting().enter();
+    let search = Search::new(d, folder, None);
     let found = search.read();
     let (mut held, mut notes) = (None, found.notes);
     hold(&mut held, found.faces);

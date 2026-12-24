@@ -19,6 +19,33 @@ fn session_in(store: &Arc<MemoryStore>) -> Session {
     s
 }
 
+/// A copy written before the installed fonts had been read has the names its file gave the fonts.
+#[test]
+fn a_restored_copy_looks_up_the_font_names_still_as_its_file_gave_them() {
+    const AS_IN_THE_FILE: &str = "SourceSans3-Regular";
+    let (family, _) = vectorcraft_text::FontDb::global().by_postscript_name(AS_IN_THE_FILE).expect("the bundled font");
+    let (mut s, store) = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let style = vectorcraft_doc::CharStyle { font_family: AS_IN_THE_FILE.into(), ..Default::default() };
+    let unresolved = json!([[AS_IN_THE_FILE, style.font_style]]);
+    let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+    let text = vectorcraft_doc::TextObject::point((20.0, 60.0).into(), "Words", style);
+    doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(text)))).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let details = store.list().unwrap().into_iter().find(|name| name.ends_with(".json")).unwrap();
+    let mut meta: serde_json::Value = serde_json::from_slice(&store.read(&details).unwrap()).unwrap();
+    meta["unresolved_fonts"] = unresolved;
+    store.write(&details, &serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let doc = &s.doc().unwrap().doc;
+    let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node(id).map(|n| &n.kind) else { panic!("the type is restored") };
+    assert_eq!(text.runs[0].style.font_family, family);
+    assert!(doc.unresolved_fonts.is_empty());
+}
+
 /// A session keeping its copies in memory (the store is returned to look inside), with one
 /// modified document.
 fn session() -> (Session, Arc<MemoryStore>) {

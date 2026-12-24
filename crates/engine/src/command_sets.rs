@@ -210,8 +210,8 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 }
 
 /// Journaled commands that go ahead while type is laid out without the installed fonts: they open,
-/// close or show a document, and store nothing of how type is laid out. So do `file.new…` and
-/// `select.…`.
+/// close or show a document, and store nothing of how type is laid out. So do `select.…` and
+/// `file.new…`, except `file.newProfiles.applyDefaults`, which edits the open document.
 const SKIPS_FONT_SCAN: &[&str] = &["document.open", "document.activate", "document.move", "file.close", "file.closeAll", "app.toast"];
 
 /// Queries that wait for the installed fonts: they run other commands, write what a document looks
@@ -233,10 +233,12 @@ const WAITS_FOR_FONT_SCAN: &[&str] = &[
     "script.startup.run",
     "text.addFontFiles",
     "text.compareFonts",
+    "text.documentFonts",
     "text.findFontFiles",
     "text.fonts",
     "text.missingFonts",
     "text.similarFonts",
+    "text.useDocumentFonts",
     "type.retypeFonts",
     "type.retypeSimilar",
     "webExport.optimizeToFileSize",
@@ -277,7 +279,7 @@ pub fn writes_artwork(id: &str) -> bool {
 pub fn waits_for_fonts(id: &str) -> bool {
     find_command(id).is_some_and(|spec| {
         if spec.journal {
-            !(SKIPS_FONT_SCAN.contains(&id) || id.starts_with("select.") || id.starts_with("file.new"))
+            !(SKIPS_FONT_SCAN.contains(&id) || id.starts_with("select.") || (id.starts_with("file.new") && id != "file.newProfiles.applyDefaults"))
         } else {
             WAITS_FOR_FONT_SCAN.contains(&id)
                 || ["clipboard.export", "clipboard.import"].iter().any(|start| id.starts_with(start))

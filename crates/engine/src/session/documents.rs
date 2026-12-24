@@ -513,18 +513,27 @@ impl Session {
     }
 
     /// Look up the font names that `doc`, a copy about to be written, still has as its file gave them
-    /// ([`Document::unresolved_fonts`]), once the installed fonts have been read, and measure its type
-    /// in those fonts. The open document and its interaction stay as they are.
+    /// ([`Document::unresolved_fonts`]), and measure its type in those fonts. The open document and
+    /// its interaction stay as they are. A save has waited for the installed fonts by now
+    /// ([`Session::finish_fonts`]); a recovery copy made without them, as the app closes, keeps the
+    /// names the file gave, and its details list them.
     pub(crate) fn resolve_fonts_to_write(doc: &mut Arc<Document>) {
-        if doc.unresolved_fonts.is_empty() {
-            return;
+        if !doc.unresolved_fonts.is_empty() && Self::resolve_fonts_if_read(Arc::make_mut(doc)) {
+            for note in Self::refresh_text_bounds_after_font_load(Arc::make_mut(doc), true) {
+                log::warn!("{note}");
+            }
         }
-        vectorcraft_text::FontDb::global().wait_for_installed();
-        let doc = Arc::make_mut(doc);
-        resolve_fonts(doc);
-        for note in Self::refresh_text_bounds_after_font_load(doc, true) {
-            log::warn!("{note}");
+    }
+
+    /// Look up the font names that `doc` still has as its file gave them
+    /// ([`Document::unresolved_fonts`]) → whether there were some and the installed fonts could be
+    /// looked in.
+    pub(crate) fn resolve_fonts_if_read(doc: &mut Document) -> bool {
+        let looks = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
+        if looks {
+            resolve_fonts(doc);
         }
+        looks
     }
 
     /// Text layout bounds are a cache (not saved): compute them after its fonts are registered, or

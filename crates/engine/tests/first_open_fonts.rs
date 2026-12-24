@@ -79,6 +79,10 @@ type Settle = Box<dyn FnOnce() + Send>;
 fn settled_by_the_installed_fonts(folder: &std::path::Path) -> Vec<(&'static str, Settle)> {
     std::fs::write(folder.join("Mobile.vectorcraft"), composite_file()).unwrap();
     let profiles = folder.to_path_buf();
+    let packaged = folder.join("Packaged");
+    std::fs::create_dir_all(packaged.join("Fonts")).unwrap();
+    let packaged = packaged.join("type.vectorcraft");
+    std::fs::write(&packaged, type_file()).unwrap();
     let placed = PlacedDocument {
         link: LinkInfo::new("/art/placed.vectorcraft"),
         key: "first-open-placed".into(),
@@ -108,6 +112,12 @@ fn settled_by_the_installed_fonts(folder: &std::path::Path) -> Vec<(&'static str
                 let mut s = Session::new();
                 s.attach_new_doc_profiles(profiles);
                 s.execute("file.new", &json!({"profile": "Mobile"})).unwrap();
+            }),
+        ),
+        (
+            "the fonts a document next to a Fonts folder lacks",
+            Box::new(move || {
+                Session::new().execute("document.open", &json!({"path": packaged, "loadDocumentFonts": true})).unwrap();
             }),
         ),
         ("a placed document", Box::new(move || drop(placed_document::read(&placed, &Arc::new(type_file()))))),
@@ -221,11 +231,14 @@ fn commands_that_edit_or_write_type_wait_for_the_installed_fonts() {
         "document.serialize",
         "clipboard.importSvg",
         "cut.preview",
+        "file.newProfiles.applyDefaults",
+        "text.documentFonts",
         "text.missingFonts",
+        "text.useDocumentFonts",
     ] {
         assert!(waits_for_fonts(id), "{id}");
     }
-    for id in ["document.open", "file.close", "select.all", "document.info"] {
+    for id in ["document.open", "file.new", "file.close", "select.all", "document.info"] {
         assert!(!waits_for_fonts(id), "{id}");
     }
 }

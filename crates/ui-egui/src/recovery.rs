@@ -30,6 +30,9 @@ pub struct Timer {
     beat: f64,
     /// The documents (by uid) whose copies another app removed, to write again.
     lost: Vec<u64>,
+    /// The documents (by uid) the last round left out while the installed fonts were still being
+    /// read, to copy before the next round.
+    left_out: Vec<u64>,
     /// The recovery folders that failure messages named, latest last, at most [`NAMED`]: replies to
     /// automation clients hide those outside their read roots.
     pub named: Vec<String>,
@@ -77,10 +80,14 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         let lost = recovery::heartbeat(&mut app.session);
         app.recovery.lost.extend(lost);
     }
-    if !app.recovery.lost.is_empty() && !holds_copies(app) {
-        let lost = std::mem::take(&mut app.recovery.lost);
-        if let Some(store) = recovery::store(&app.session) {
-            write(app, &store, |uid| lost.contains(&uid));
+    if !(app.recovery.lost.is_empty() && app.recovery.left_out.is_empty()) && !app.session.plugin_calls_open() {
+        let waiting = waiting_for_fonts(app);
+        let mut ready: Vec<u64> = app.recovery.lost.extract_if(.., |uid| !waiting.contains(uid)).collect();
+        ready.extend(app.recovery.left_out.extract_if(.., |uid| !waiting.contains(uid)));
+        if !ready.is_empty()
+            && let Some(store) = recovery::store(&app.session)
+        {
+            write(app, &store, |uid| ready.contains(&uid));
         }
     }
     let interval = f64::from(app.session.prefs.autosave_interval.max(1)) * 60.0;
@@ -125,18 +132,20 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
 /// Start a recovery copy of every document that needs one when the interval has passed since the
 /// last (the first call only starts the clock) → how many were started. While a plug-in run holds
 /// the documents ([`vectorcraft_engine::cmd::plugin::FilterRun::begin_calls`]) the round waits for
-/// it to end, since its edits are undone when it fails or is canceled. It also waits while type is
-/// laid out without the installed fonts ([`vectorcraft_engine::Session::awaits_fonts`]).
+/// it to end, since its edits are undone when it fails or is canceled. A document with type laid out
+/// while the installed fonts are still being read ([`recovery::waits_for_fonts`]) is copied once they
+/// have been ([`frame`]); the others don't wait for it.
 pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
     let prefs = &app.session.prefs;
     let Some(store) = recovery::store(&app.session).filter(|_| prefs.autosave_recovery) else {
         app.recovery.last = None;
+        app.recovery.left_out.clear();
         return 0;
     };
     let interval = f64::from(prefs.autosave_interval.max(1)) * 60.0;
     match app.recovery.last {
         Some(t) if now >= t && now - t < interval => return 0,
-        Some(t) if now >= t && holds_copies(app) => return 0,
+        Some(t) if now >= t && app.session.plugin_calls_open() => return 0,
         Some(t) if now >= t => app.recovery.last = Some(now),
         // First call, or a clock that went back: the interval starts now.
         _ => {
@@ -144,24 +153,25 @@ pub fn tick(app: &mut VectorcraftApp, now: f64) -> usize {
             return 0;
         }
     }
+    app.recovery.left_out = waiting_for_fonts(app);
     write(app, &store, |_| true)
 }
 
-/// Whether the documents are in a state no recovery copy is made of ([`tick`]).
-fn holds_copies(app: &VectorcraftApp) -> bool {
-    app.session.plugin_calls_open() || app.session.awaits_fonts()
+/// The documents (by uid) that need a copy and wait for the installed fonts to get it.
+fn waiting_for_fonts(app: &VectorcraftApp) -> Vec<u64> {
+    app.session.documents().iter().filter(|st| recovery::waits_for_fonts(&app.session, st)).map(|st| st.uid).collect()
 }
 
 /// Start a recovery copy of every document that needs one and `pick` picks (by uid) → how many
-/// were started. None while a copy has to wait ([`tick`]).
+/// were started. None while a plug-in run holds the documents ([`tick`]).
 fn write(app: &mut VectorcraftApp, store: &Arc<dyn RecoveryStore>, pick: impl Fn(u64) -> bool) -> usize {
-    if holds_copies(app) {
+    if app.session.plugin_calls_open() {
         return 0;
     }
     recovery::forget_clean(&mut app.session);
     // The folder `store` writes to, named in a failure even when the preference changes meanwhile.
     let place = recovery::folder(&app.session);
-    let jobs = match recovery::jobs(&mut app.session, store) {
+    let jobs = match recovery::round_jobs(&mut app.session, store) {
         // A document whose save or last copy is still being written waits for the next round. One whose save
         // is only queued does not: a dialog or a drag can hold that save back.
         Ok((jobs, _)) => jobs.into_iter().filter(|j| pick(j.uid) && !app.background.running_for(j.uid)).collect::<Vec<_>>(),

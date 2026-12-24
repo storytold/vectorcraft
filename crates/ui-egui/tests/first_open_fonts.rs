@@ -4,14 +4,18 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::Arc;
+
 use craft::ui::shell::embed;
 use egui::accesskit::Role;
 use egui::{Pos2, RawInput, Rect, vec2};
+use serde_json::json;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore as _, save_within};
 use vectorcraft_text::test_fonts::{hold_global_scan, named_copy};
 use vectorcraft_text::{FontDb, FontWait};
-use vectorcraft_ui_egui::{VectorcraftApp, opening, panels, ui_fonts};
+use vectorcraft_ui_egui::{Services, VectorcraftApp, opening, panels, recovery, ui_fonts};
 
 const FAMILY: &str = "Late Scan Sans";
 
@@ -57,6 +61,28 @@ fn open(app: &mut VectorcraftApp, path: &str, bytes: Vec<u8>) {
     assert!(app.session.documents().len() > open, "{path} did not open: {}", app.ui.status);
 }
 
+/// An app with two modified documents, one without type and one with type in [`FAMILY`], and the
+/// store of its recovery copies.
+fn with_modified_documents() -> (VectorcraftApp, Arc<MemoryStore>) {
+    let store = Arc::new(MemoryStore::default());
+    let services = Services { recovery_store: Some(store.clone()), ..Default::default() };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    app.session.prefs.autosave_interval = 2;
+    app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let typed = json!({"name": "typed.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&type_file(FAMILY))});
+    app.session.execute("document.open", &typed).unwrap();
+    for uid in app.session.documents().iter().map(|st| st.uid).collect::<Vec<_>>() {
+        let st = app.session.document_mut(uid).unwrap();
+        Arc::make_mut(&mut st.doc).metadata.modified = Some(1);
+    }
+    (app, store)
+}
+
+/// How many recovery copies `store` holds.
+fn copies(store: &MemoryStore) -> usize {
+    store.list().unwrap().iter().filter(|name| name.ends_with(".vectorcraft")).count()
+}
+
 #[test]
 fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() {
     let dir = vectorcraft_testkit::TempDir::new("first-open-frames");
@@ -80,8 +106,27 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     assert_eq!(app.ui.pending_fonts.len(), 2, "both documents are looked at when the scan ends");
     assert!(app.session.awaits_fonts());
 
+    // Data Recovery copies the documents without type now, and one with type after the scan.
+    let (mut edited, store) = with_modified_documents();
+    recovery::tick(&mut edited, 0.0);
+    assert_eq!(recovery::tick(&mut edited, 120.0), 1, "only the document with type waits");
+    assert_eq!(copies(&store), 1);
+    recovery::frame(&mut edited, 121.0);
+    assert_eq!(copies(&store), 1, "the document with type still waits");
+    // An app that closes now copies both: there is no later round.
+    let (mut closing, left) = with_modified_documents();
+    Arc::make_mut(&mut closing.session.doc_mut().unwrap().doc).unresolved_fonts = vec![(FAMILY.into(), "Regular".into())];
+    save_within(&mut closing.session, std::time::Duration::from_secs(120)).unwrap();
+    assert_eq!(copies(&left), 2);
+    let listed = |name: &String| name.ends_with(".json") && String::from_utf8_lossy(&left.read(name).unwrap()).contains("unresolved_fonts");
+    assert_eq!(left.list().unwrap().iter().filter(|name| listed(name)).count(), 1, "the names still to be looked up go with the copy");
+    assert!(!db.installed_fonts_ready(), "a recovery copy waited for the scan");
+
     drop(held);
     db.wait_for_installed();
+    edited.session.poll_fonts();
+    recovery::frame(&mut edited, 122.0);
+    assert_eq!(copies(&store), 2, "the document with type is copied before the next round");
     assert!((0..4).any(|_| frame(&mut app, &ctx)), "the font that is missing is asked about");
     assert!(app.ui.pending_fonts.is_empty(), "the document whose font is installed is not");
     assert!(!preflight_waits(&mut app, &ctx));

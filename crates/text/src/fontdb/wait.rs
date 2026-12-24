@@ -191,6 +191,25 @@ mod tests {
         });
     }
 
+    /// A font a document uses from a file of its own is there whether or not the installed ones are.
+    #[test]
+    fn lookups_that_do_not_wait_find_the_fonts_documents_use_from_their_own_files() {
+        const OWN: &str = "Heldscan Own Sans";
+        const OWN_POSTSCRIPT: &str = "HeldscanOwnSans-Regular";
+        let (db, _held) = held("documents");
+        let file = std::env::temp_dir().join(format!("vc-font-wait-{}-own.ttf", std::process::id()));
+        std::fs::write(&file, named_copy(true, (OWN, "Regular", "Version 1.000", OWN_POSTSCRIPT)).unwrap()).unwrap();
+        FontWait::default().not_waiting().run(|| {
+            assert!(!db.has_family(OWN));
+            assert!(db.use_document_fonts(1, db.read_unloaded_file(&file, u64::MAX).faces));
+            assert!(db.has_family(OWN));
+            assert_eq!(db.canonical(OWN_POSTSCRIPT, "Regular"), (OWN.to_string(), "Regular".to_string()));
+            assert_eq!(db.face(OWN, "Regular").unwrap().family, OWN);
+            assert!(db.answers_without_installed(), "a lookup waited for the scan");
+        });
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[test]
     fn a_lookup_that_waits_says_so_while_it_does() {
         let (db, held) = held("waits");
