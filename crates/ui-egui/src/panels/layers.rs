@@ -259,6 +259,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (Some(st), Some((_, _, kept))) = (app.session.active(), &app.ui.layers_ui.rows) else { return };
     let tree = DocLayers::of(st, kept);
     let source = thumbs::LayerThumbs::new(ui.ctx(), &st.doc, thumbs::layer_paper(st));
+    let source = crate::ink_retry::InkRetry::new(ui.ctx(), &source);
     let mut panel = LayersPanel::new(kept)
         .settings(&settings)
         .thumbnails(&thumbnails, &source)

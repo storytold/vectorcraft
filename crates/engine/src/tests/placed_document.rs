@@ -1232,7 +1232,48 @@ fn a_placed_file_has_no_preview_without_the_memory_for_an_images_inks() {
         (s.doc().unwrap().doc.images[&key].proxy.is_some(), r["warnings"].to_string().contains(warning))
     };
     assert_eq!(with_image_room(1, placed_now), (false, true), "(a preview, the warning)");
+    // The document that holds the file without a preview takes one when it is placed again.
+    let place_in = |s: &mut Session| s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap();
+    let mut s = session();
+    let r = with_image_room(1, || place_in(&mut s));
+    let key = placed(&s, NodeId(r["ids"][0].as_u64().unwrap())).key;
+    let has_preview = |s: &Session| s.doc().unwrap().doc.images[&key].proxy.is_some();
+    assert!(!has_preview(&s));
+    place_in(&mut s);
+    assert!(has_preview(&s), "the preview of the later read is kept");
     assert_eq!(placed_now(), (true, false), "(a preview, the warning)");
+}
+
+/// Update Links says that a changed file has no preview, when there isn't the memory for the inks of
+/// a CMYK image in it, and opening the document with links updated says it too.
+#[test]
+fn updating_a_placed_file_says_it_has_no_preview_without_the_memory_for_its_inks() {
+    use vectorcraft_doc::cmyk::{Inks, with_image_room};
+    let dir = Folder::new("placed-no-inks-update");
+    let src = dir.file("card.vectorcraft");
+    // Another width makes another file size, by which a changed file is told.
+    let write_card = |inks: [u8; 4], width: f64| {
+        let mut d = Document::new(width, 40.0);
+        d.images.insert("inks".into(), vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, inks.repeat(16)).unwrap()).unwrap());
+        let (id, layer, xf) = (d.alloc_id(), d.layers[0].id, craft_geom::Affine::scale(10.0));
+        let im =
+            vectorcraft_doc::ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+    };
+    let warning = format!("card.vectorcraft: {}", crate::cmd::place::document::NO_PREVIEW_INKS);
+    write_card([187, 0, 92, 21], 40.0);
+    let mut s = session();
+    place(&mut s, &src);
+    let doc_path = dir.file("poster.vectorcraft");
+    save(&mut s, &doc_path);
+    write_card([186, 0, 93, 200], 400.25);
+    let mut opened = session();
+    opened.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let r = with_image_room(1, || open(&mut opened, &doc_path));
+    assert!(r["warnings"].as_array().unwrap().contains(&json!(warning)), "{r}");
+    let r = with_image_room(1, || s.execute("links.update", &json!({}))).unwrap();
+    assert_eq!(r["warnings"], json!([warning]), "{r}");
 }
 
 #[test]

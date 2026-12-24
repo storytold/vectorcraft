@@ -276,6 +276,7 @@ fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<
                 let ctx = painter.painter.ctx();
                 let store = link_thumbnails(ctx);
                 let nodes = NodeThumbs::new(&doc, |id| (art.id == id).then(|| art.clone()));
+                let nodes = crate::ink_retry::InkRetry::new(ctx, &nodes);
                 let request = ThumbRequest::for_cell(rect.width().max(rect.height()), painter.pixels_per_point());
                 let state = store.state(ctx, &nodes, &NodeThumb { uid, node: art.id }, &request, Priority::VISIBLE);
                 store.paint(painter, rect, &state, &ThumbPaint::default());

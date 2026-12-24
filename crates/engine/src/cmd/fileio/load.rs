@@ -1748,7 +1748,7 @@ fn open_loaded(
     let Loaded {
         mut doc,
         format,
-        warnings,
+        mut warnings,
         restored,
         converted,
         native_pdf_compatible,
@@ -1776,6 +1776,8 @@ fn open_loaded(
         .cloned()
         .collect();
     let source_path = path.clone().filter(|_| !losses.is_empty());
+    // The linked files are whole: what is said of them is no loss of this file's content.
+    warnings.extend(links.warnings.iter().cloned());
     // A template (saved by Save as Template, or an .ait, .vctemplate, .cdt or .dwt file) opens as a
     // new untitled document.
     let template = as_template || doc.template || matches!(format.id, "ait" | "template" | "cdt" | "dwt");

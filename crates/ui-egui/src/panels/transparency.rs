@@ -178,6 +178,7 @@ fn mask_row(
 ) -> Vec<CollectionEvent<(), RowEvent>> {
     let Some(st) = app.session.active() else { return vec![] };
     let source = MaskThumbs { doc: &st.doc, revision: st.revision, trim: trim_key() };
+    let source = crate::ink_retry::InkRetry::new(ui.ctx(), &source);
     let store = Thumbnails::<MaskKey>::in_context(ui.ctx(), "vc-mask-thumbs", ThumbnailOptions::new());
     let request = mask_thumb_request(ui);
     let state_of = |ui: &Ui, node: NodeId, bg, own_mask| {

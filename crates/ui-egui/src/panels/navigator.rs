@@ -275,7 +275,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         thumbs.hold(busy);
         let source = NavThumbs::new(&doc, revision, region);
         let request = ThumbRequest::for_cell(fitted.width().max(fitted.height()), ctx.pixels_per_point());
-        let state = thumbs.state(ctx, &source, &key, &request, Priority::VISIBLE);
+        let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, &source), &key, &request, Priority::VISIBLE);
         thumbs.paint(cx, fitted, &state, &ThumbPaint::default().checker(false));
     });
     // PLAN: assumed `DRect::size()` is the `kurbo::Size` the panel takes

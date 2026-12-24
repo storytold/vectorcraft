@@ -875,9 +875,10 @@ fn matching_art<'a>(before: &'a [Arc<Node>], index: usize, id: NodeId, by_id: &m
     })
 }
 
-/// Rebuild only branches that need a new sample, including artwork stored in opacity masks. An error
-/// when there isn't enough memory for the inks of a CMYK image to sample: the edit is refused, so
-/// that the copies don't keep the colors of the earlier boundary.
+/// Rebuild only branches that need a new sample, including artwork stored in opacity masks. An edit
+/// of a boundary is refused when there isn't enough memory for the inks of a CMYK image to sample, so
+/// that the copies don't keep the colors of the earlier boundary. A Repeater the edit left alone
+/// keeps its sample then.
 fn refreshed_backdrop(
     sampler: &mut BackdropSampler<'_>,
     root: &Arc<Node>,
@@ -913,7 +914,16 @@ fn refreshed_backdrop(
                 || grid.backdrop.sample.is_none()
                 || sampler.inputs_affect(boundary))
         {
-            let sample = sampler.sample(boundary)?.map(Arc::new);
+            let edited =
+                changes.inputs.is_none() && (boundary_changed || (grid.backdrop.sample.is_none() && old.is_none_or(|node| !Arc::ptr_eq(node, root))));
+            let sample = match sampler.sample(boundary) {
+                Ok(sample) => sample.map(Arc::new),
+                Err(e) if edited => return Err(e),
+                Err(e) => {
+                    log::warn!("a Repeater keeps the colors it sampled before: {e}");
+                    grid.backdrop.sample.clone()
+                }
+            };
             if sample != grid.backdrop.sample {
                 let mut new = (**root).clone();
                 if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) = &mut new.kind {

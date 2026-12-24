@@ -460,7 +460,7 @@ pub(super) fn library_thumbnail(app: &VectorcraftApp, style: &LibStyle) -> Thumb
 fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, thumbs: &Thumbnails<StyleKey>, source: &dyn ThumbSource<StyleKey>, key: &StyleKey) {
     let ctx = cx.painter.ctx().clone();
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
-    let state = thumbs.state(&ctx, source, key, &request, Priority::VISIBLE);
+    let state = thumbs.state(&ctx, &crate::ink_retry::InkRetry::new(&ctx, source), key, &request, Priority::VISIBLE);
     if !thumbs.paint(cx, rect, &state, &ThumbPaint::default().checker(false)) {
         cx.with_draw(|draw| draw.data_fill(&PaintShape::Rect(rect, egui::CornerRadius::ZERO), DataColor::new(Color32::WHITE)));
     }

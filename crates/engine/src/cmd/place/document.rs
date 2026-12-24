@@ -551,9 +551,13 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
     }
 }
 
-/// `s` stored in `d` (objects showing the same thing share one blob).
+/// `s` stored in `d` (objects showing the same thing share one blob). A file stored without a
+/// preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has.
 pub(crate) fn store(d: &mut Document, s: &Source) {
-    d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+    let blob = d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+    if blob.proxy.is_none() {
+        blob.proxy.clone_from(&s.blob.proxy);
+    }
 }
 
 /// A new placed document of `d` showing `s` at 100%, where its art lies in the file.

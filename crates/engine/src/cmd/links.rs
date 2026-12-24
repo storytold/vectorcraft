@@ -2915,6 +2915,9 @@ pub struct Resolved {
     pub modified: Vec<Value>,
     /// Modified files read again (Update Links: Automatically).
     pub updated: Vec<Value>,
+    /// What to warn of in the files read: placed documents without a saved preview
+    /// ([`no_preview_note`]).
+    pub warnings: Vec<String>,
 }
 
 impl Resolved {
@@ -2987,10 +2990,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads)
-                    .and_then(Read::with_plate_names)
-                    .and_then(|read| install_read(d, &g.ids, read, force, Some(&g)))
-                {
+                match read_for(&mut f, &g, "document.open", &mut image_reads).and_then(Read::with_plate_names).and_then(|read| {
+                    out.warnings.extend(no_preview_note(&read));
+                    install_read(d, &g.ids, read, force, Some(&g))
+                }) {
                     Ok(()) if unread => {}
                     Ok(()) => out.updated.extend(row),
                     Err(_) => out.missing.extend(row),
@@ -3002,6 +3005,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 let read = if stale(d, &g) { Some(read_for(&mut f, &g, "document.open", &mut image_reads)) } else { None };
                 match read {
                     Some(Ok(read)) => {
+                        out.warnings.extend(no_preview_note(&read));
                         if install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(&g)).is_err() {
                             out.missing.extend(row);
                         }
@@ -3452,15 +3456,31 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>) -
     Ok(out)
 }
 
+/// `note` after the name of the file `link` names.
+fn named_note(link: &LinkInfo, note: &str) -> String {
+    let name = Path::new(&link.path).file_name().map_or_else(|| link.path.clone(), |n| n.to_string_lossy().into_owned());
+    format!("{name}: {note}")
+}
+
+/// The note of a placed document read without a saved preview, for want of memory
+/// ([`super::place::document::NO_PREVIEW_INKS`]).
+fn no_preview_note(read: &Read) -> Option<String> {
+    let Read::Document(link, src) = read else { return None };
+    let note = super::place::document::NO_PREVIEW_INKS;
+    src.warnings.iter().any(|w| w == note).then(|| named_note(link, note))
+}
+
 /// The notes of the images in `reads` that leave part of their file out ([`RasterImage::note`], a
-/// `.pcraft` document read as its reduced preview), each after its file's name, once per file.
+/// `.pcraft` document read as its reduced preview) and of the placed documents without a saved
+/// preview ([`no_preview_note`]), each after its file's name, once per file.
 fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
-        let Read::Image((link, img)) = read else { continue };
-        let Some(note) = &img.note else { continue };
-        let name = Path::new(&link.path).file_name().map_or_else(|| link.path.clone(), |n| n.to_string_lossy().into_owned());
-        let note = format!("{name}: {note}");
+        let note = match read {
+            Read::Image((link, img)) => img.note.as_ref().map(|note| named_note(link, note)),
+            Read::Document(..) => no_preview_note(read),
+        };
+        let Some(note) = note else { continue };
         if !out.contains(&note) {
             out.push(note);
         }

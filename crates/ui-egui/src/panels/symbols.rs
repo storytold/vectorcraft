@@ -115,7 +115,8 @@ fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &s
     let ctx = cx.painter.ctx();
     let thumbs = Thumbnails::<SymbolThumb>::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32));
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
-    let state = thumbs.state(ctx, &SymbolPictures { doc, name }, key, &request, Priority::VISIBLE);
+    let pictures = SymbolPictures { doc, name };
+    let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, &pictures), key, &request, Priority::VISIBLE);
     thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(Color32::WHITE)));
 }
 

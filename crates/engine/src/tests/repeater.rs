@@ -500,7 +500,21 @@ fn a_boundary_edit_is_refused_without_the_memory_for_an_images_inks() {
     assert!(!s.active().unwrap().doc.images.contains_key("inks"), "the document stays as it was");
     assert_eq!(backdrop_sample(&s, r), before);
     edit(&mut s).unwrap();
-    assert_ne!(backdrop_sample(&s, r), before, "the image is sampled");
+    let sampled = backdrop_sample(&s, r);
+    assert_ne!(sampled, before, "the image is sampled");
+
+    // An edit of something else that has it sampled again goes through, and the sample stays. The
+    // image's content is new, so its inks are decoded again.
+    let other = vectorcraft_doc::ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 214, 198, 11].repeat(16)).unwrap()).unwrap();
+    with_image_room(1, || {
+        s.edit("Resolution", |d, _| {
+            d.images.insert("inks".into(), other);
+            d.raster_effects_ppi += 1.0;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(backdrop_sample(&s, r), sampled, "the sample stays");
 }
 
 /// A boundary filled with a pattern of a filled layer is sampled without the shapes of the layer's

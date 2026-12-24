@@ -343,6 +343,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let thumbs = bookmark_thumbnails(ui.ctx());
     let pictures = BookmarkThumbs::of(&st.history);
+    let pictures = crate::ink_retry::InkRetry::new(ui.ctx(), &pictures);
     let document = st.uid;
     let current = st.history.undo.len();
     // The bookmark whose fields show under the list, while it is still the active document's.

@@ -68,6 +68,7 @@ pub mod hang_beacon;
 pub mod i18n;
 pub mod icon_data;
 pub mod icons;
+mod ink_retry;
 pub mod io;
 pub mod keymap;
 pub mod language_packs;

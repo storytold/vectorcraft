@@ -24,6 +24,7 @@ use super::raster::{
     backdrop, cache_key, font_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key, smooth_images, snapped_rect,
 };
 use crate::doc_windows::Win;
+use crate::ink_retry::InkRetry;
 use crate::state::View;
 use crate::{CacheKey, VectorcraftApp};
 
@@ -197,7 +198,7 @@ pub(super) fn pane_picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
     let space = space.view.rect;
     let request = ThumbRequest::for_cell(space.width().max(space.height()), ctx.pixels_per_point());
     let (key, placed) = (source.frame.key, source.frame.placed);
-    let state = thumbnails(&ctx).state(&ctx, &source, &key, &request, Priority::VISIBLE);
+    let state = thumbnails(&ctx).state(&ctx, &InkRetry::new(&ctx, &source), &key, &request, Priority::VISIBLE);
     if let Some(texture) = state.shown() {
         ui.painter_at(space).image(texture.id, placed, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
     }

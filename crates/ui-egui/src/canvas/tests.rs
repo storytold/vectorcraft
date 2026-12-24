@@ -11869,6 +11869,54 @@ fn a_frame_without_the_memory_for_an_images_inks_is_drawn_again() {
     assert_eq!(app.canvas.no_inks, None, "the image is drawn");
 }
 
+/// A picture of the document that isn't the canvas's gets a new revision, so it is made again, while
+/// it is shown without a CMYK image for want of memory for its inks. This holds for one made at once
+/// and for one a job makes.
+#[test]
+fn a_thumbnail_without_the_memory_for_an_images_inks_is_made_again() {
+    use craft::ui::primitives::textures::{LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource};
+    use vectorcraft_doc::cmyk::with_image_room;
+    struct Pictures(std::sync::Arc<vectorcraft_doc::Document>);
+    impl Pictures {
+        fn draw(doc: &vectorcraft_doc::Document) -> egui::ColorImage {
+            let view = craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0);
+            color_image_owned(vectorcraft_render::Renderer::new().render_region_with_words(doc, view, 0.25, &Default::default()))
+        }
+    }
+    impl ThumbSource<bool> for Pictures {
+        fn revision(&self, _: &bool, _: &ThumbRequest) -> Revision {
+            Revision::new(7)
+        }
+        fn render(&self, later: &bool, _: &ThumbRequest) -> ThumbRender {
+            let doc = self.0.clone();
+            if *later {
+                ThumbRender::Later(Box::new(move |_| Ok(LoadedPicture::Image(Self::draw(&doc)))))
+            } else {
+                ThumbRender::Ready(Self::draw(&doc))
+            }
+        }
+    }
+    let ctx = crate::testing::ui_context();
+    let request = ThumbRequest::for_cell(100.0, 1.0);
+    for (later, ink) in [(false, [0, 199, 23, 71]), (true, [0, 201, 29, 73])] {
+        let source = Pictures(std::sync::Arc::new(cmyk_image_doc(ink)));
+        let retried = crate::ink_retry::InkRetry::new(&ctx, &source);
+        let make = || {
+            if let ThumbRender::Later(job) = retried.render(&later, &request) {
+                assert!(job(&craft::host::queue::Cancel::new()).is_ok());
+            }
+        };
+        let at = |now: f64| retried.revision_at(&later, &request, now);
+        assert_eq!(at(0.0), Revision::new(7));
+        with_image_room(1, make);
+        assert_eq!(at(1.0), Revision::new(7), "shown without the image, later: {later}");
+        let again = at(100.0);
+        assert_ne!(again, Revision::new(7), "made again, later: {later}");
+        make();
+        assert_eq!(at(1000.0), again, "the picture with the image stays, later: {later}");
+    }
+}
+
 /// The worker keeps no frame that leaves out a CMYK image for want of memory for its inks, and copies
 /// no pixels when a pan exposes one; the canvas asks for the frame again after [`INKS_RETRY_SECS`].
 #[test]

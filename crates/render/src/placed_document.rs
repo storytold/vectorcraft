@@ -269,14 +269,15 @@ impl Bitmaps {
     }
 
     /// The nearest zoom step for the same file, image options and color context. Prefer the
-    /// requested trimming setting. An exact preview yields only if there is a cross-setting render.
+    /// requested trimming setting. An exact preview yields only if there is a cross-setting render,
+    /// and never to one that lacks an image for want of memory for its inks.
     fn nearest(&mut self, key: &BitmapKey, has_exact_preview: bool) -> Option<(Arc<Pixmap>, f64)> {
         let (name, step, images, colors, trim) = key;
         let step = f64::from_bits(*step);
-        let candidates = self
-            .map
-            .iter()
-            .filter(|((k, _, m, c, t), b)| k == name && m == images && c == colors && (b.inputs.trim.is_some() || (!has_exact_preview && t == trim)));
+        let candidates = self.map.iter().filter(|((k, _, m, c, t), b)| {
+            let suits = if has_exact_preview { b.inputs.trim.is_some() && !b.inputs.no_inks } else { b.inputs.trim.is_some() || t == trim };
+            k == name && m == images && c == colors && suits
+        });
         if has_exact_preview && !candidates.clone().any(|((_, _, _, _, t), _)| t != trim) {
             return None;
         }
@@ -308,11 +309,14 @@ impl Bitmaps {
     /// Keep bitmap `k`, drawn from its file, when the file can't be read to make it again: it
     /// records the plug-in revision, layout inputs and stroke trimming key read before the
     /// attempt where it recorded them before, so changes during the attempt still make it out of
-    /// date. Return its updated inputs, or `None` when there is no such bitmap, or it was itself
-    /// scaled from the preview.
-    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim): (u64, u64, u64)) -> Option<Inputs> {
-        let b = self.map.get_mut(k).filter(|b| !b.inputs.unread)?;
+    /// date. One without an image for want of memory for its inks counts as up to date, since the
+    /// image can't be drawn without the file. Return its updated inputs, or `None` when there is no
+    /// such bitmap, or it was itself scaled from the preview, or it lacks an image and there is a
+    /// `preview` to replace it.
+    fn keep_drawn(&mut self, k: &BitmapKey, (plugins, fonts, trim): (u64, u64, u64), preview: bool) -> Option<Inputs> {
+        let b = self.map.get_mut(k).filter(|b| !(b.inputs.unread || preview && b.inputs.no_inks))?;
         self.clock += 1;
+        b.inputs.no_inks = false;
         b.inputs.plugins = b.inputs.plugins.map(|_| plugins);
         b.inputs.fonts = b.inputs.fonts.map(|_| fonts);
         b.inputs.trim = b.inputs.trim.map(|_| trim);
@@ -599,7 +603,7 @@ fn run(r: &mut Renderer, mut job: Job) {
         for attempt in 0..4 {
             let inputs_before = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key());
             let bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
-            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before));
+            let kept = bitmap.as_ref().filter(|(_, inputs)| inputs.unread).and_then(|_| lock(&BITMAPS).keep_drawn(&job.key, inputs_before, true));
             let inputs = match (bitmap, kept) {
                 (_, Some(inputs)) => Some(inputs),
                 (Some(made_bitmap), None) => {
@@ -616,7 +620,7 @@ fn run(r: &mut Renderer, mut job: Job) {
                     Some(inputs)
                 }
                 (None, None) => {
-                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before);
+                    let kept = lock(&BITMAPS).keep_drawn(&job.key, inputs_before, false);
                     if kept.is_none() {
                         lock(&FAILED).insert(job.key.clone());
                     }
@@ -1313,6 +1317,26 @@ mod tests {
         });
     }
 
+    /// A bitmap without an image, for want of memory for its inks, gives way to the saved preview when
+    /// the file can't be read to draw the image. Without a preview it stays, up to date.
+    #[test]
+    fn an_unread_file_shows_its_preview_rather_than_a_bitmap_without_an_image() {
+        let mut b = Bitmaps::default();
+        let limits = (BUDGET, MAX_BYTES);
+        let key = |step: f64| ("a".into(), step.to_bits(), (false, true, true), 0, false);
+        let lacking = Inputs { trim: Some(trim_key()), no_inks: true, ..Inputs::default() };
+        assert!(b.insert(key(1.0), (Pixmap::new(10, 10), lacking), 1.0, 0, limits));
+        let unread = Inputs { unread: true, ..Inputs::default() };
+        assert!(b.insert(key(2.0), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
+        let (shown, stale) = b.for_display(&key(2.0)).unwrap();
+        assert_eq!((shown.width(), stale), (20, false), "the preview, not the other step's bitmap");
+        let now = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), trim_key());
+        assert!(b.keep_drawn(&key(1.0), now, true).is_none(), "the preview replaces it");
+        assert!(!b.map[&key(1.0)].inputs.current(), "nothing changed yet");
+        let kept = b.keep_drawn(&key(1.0), now, false).expect("there is nothing better to show");
+        assert!(kept.current() && !b.for_display(&key(1.0)).unwrap().1, "it is not made again for nothing");
+    }
+
     /// A bitmap drawn before the stroke trimming setting changed is out of date, even if the
     /// setting has since changed back. A bitmap scaled from the preview reads no such setting.
     #[test]
@@ -1331,12 +1355,12 @@ mod tests {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
         let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false);
-        assert!(b.keep_drawn(&k, (7, 9, 3)).is_none(), "there is no bitmap to keep");
+        assert!(b.keep_drawn(&k, (7, 9, 3), true).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), trim: Some(2), ..Inputs::default() };
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), out_of_date), 1.0, 0, limits));
         let unread = Inputs { unread: true, ..Inputs::default() };
-        let kept = b.keep_drawn(&k, (7, 9, 3)).expect("the bitmap drawn from the file stays");
+        let kept = b.keep_drawn(&k, (7, 9, 3), true).expect("the bitmap drawn from the file stays");
         assert_eq!(kept.fonts, Some(9), "the font inputs read before the attempt are stored");
         assert_eq!(kept.trim, Some(3), "and the stroke trimming key");
         assert_eq!(kept.plugins, None);
@@ -1348,7 +1372,7 @@ mod tests {
         b.map.clear();
         b.bytes = 0;
         assert!(b.insert(k.clone(), (Pixmap::new(4, 4), unread), 1.0, 0, limits));
-        assert!(b.keep_drawn(&k, (7, 9, 4)).is_none(), "the bitmap itself is unread");
+        assert!(b.keep_drawn(&k, (7, 9, 4), true).is_none(), "the bitmap itself is unread");
         assert!(b.insert(k.clone(), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
         assert_eq!(b.get(&k).map(|(pm, _)| pm.width()), Some(10), "drawn from the file in place of the preview");
         assert_eq!(b.bytes, 400);
