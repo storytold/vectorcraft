@@ -695,15 +695,131 @@ fn compressing_intents_keep_the_black_between_version_4_presses() {
 /// compensation, and the status says so.
 #[test]
 fn a_table_that_prints_every_gray_alike_has_no_black() {
-    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    (profile.version, profile.description) = ((2, 0x40), "Flat".into());
-    let full = craft_cms::Curve::Table(vec![1.0; 2]);
-    profile.b2a[0].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![full; 4]));
-    let press = IccProfile::from_profile(None, profile).unwrap();
     let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
-    let separate = |intent, bpc| srgb.to_cmyk_of_with_status(&press, &[0.2, 0.5, 0.7], intent, bpc).unwrap();
-    assert_eq!(separate(Intent::Perceptual, true), (separate(Intent::Perceptual, false).0, true));
-    assert!(!separate(Intent::Saturation, true).1, "the saturation table is as it was");
+    for (table, intent) in [(0, Intent::Perceptual), (1, Intent::RelativeColorimetric)] {
+        let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+        (profile.version, profile.description) = ((2, 0x40), "Flat".into());
+        let full = craft_cms::Curve::Table(vec![1.0; 2]);
+        profile.b2a[table].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![full; 4]));
+        let press = IccProfile::from_profile(None, profile).unwrap();
+        let separate = |intent, bpc| srgb.to_cmyk_of_with_status(&press, &[0.2, 0.5, 0.7], intent, bpc).unwrap();
+        assert_eq!(separate(intent, true), (separate(intent, false).0, true), "{intent:?}");
+        assert!(!separate(Intent::Saturation, true).1, "the saturation table is as it was");
+    }
+}
+
+/// With Relative Colorimetric, black becomes the black of the perceptual table, which the press is
+/// meant to print, and not the darker one that the colorimetric table goes on to. Those inks show as
+/// black again.
+#[test]
+fn relative_colorimetric_maps_black_to_the_black_of_the_perceptual_table() {
+    let rel = Intent::RelativeColorimetric;
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    profile.description = "Some Press".into();
+    // The L* of black that LittleCMS 2.20 finds in files with these tables. The colorimetric table's
+    // is 12.69.
+    for (version, black) in [((4, 0x30), 16.788f32), ((2, 0x40), 15.283)] {
+        profile.version = version;
+        let press = IccProfile::from_profile(None, profile.clone().with_encoded_bytes()).unwrap();
+        let [_, luminance, _] = lab::lab_to_xyz(lab::Lab::new(black, 0.0, 0.0));
+        let expected = press.from_srgb([lab::linear_to_srgb(luminance); 3], rel).unwrap();
+        for inks in [press.from_srgb_with_bpc([0.0; 3], rel, true).unwrap(), srgb.to_cmyk_of(&press, &[0.0; 3], rel, true).unwrap().to_vec()] {
+            assert_eq!((inks.len(), expected.len()), (4, 4));
+            assert!(inks.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 0.002), "{version:?}: {inks:?}, not {expected:?}");
+        }
+        for intent in [rel, Intent::Perceptual, Intent::Saturation] {
+            let shown = |bpc| lab::srgb_to_lab(press.to_rgb_of(&srgb, &expected, intent, bpc).unwrap()).l;
+            assert!(shown(true) < 1.0 && shown(false) > 10.0, "{version:?}, {intent:?}: with {}, without {}", shown(true), shown(false));
+        }
+        let (lab, skipped) = press.to_d50_lab(&expected, rel, true).unwrap();
+        assert!(lab.l < 1.0 && !skipped, "{version:?}: {lab:?}");
+        // Darker inks are no darker than black.
+        let (lab, _) = press.to_d50_lab(&press.from_srgb([0.0; 3], rel).unwrap(), rel, true).unwrap();
+        assert!(lab.l.abs() < 0.01, "{version:?}: {lab:?}");
+    }
+}
+
+/// The file of a built-in press has the black of that press, though its version 4 tables start at
+/// zero and not at the reference medium's black. So has one of an earlier version, with somewhat
+/// different tables.
+#[test]
+fn the_file_of_a_builtin_press_keeps_its_black() {
+    let rel = Intent::RelativeColorimetric;
+    let current = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    let mut earlier = current.clone();
+    let slightly = craft_cms::Curve::Gamma(1.001);
+    earlier.b2a[2].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![slightly; 4]));
+    for (file, profile, same) in [("current", current, true), ("earlier", earlier, false)] {
+        let press = IccProfile::from_profile(None, profile).unwrap();
+        assert_eq!(press.builtin_cmyk().is_some(), same, "{file}");
+        let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, rel).unwrap()).l;
+        let builtin = printed(&Cms::default().srgb_to_cmyk([0.0; 3], rel));
+        let own = printed(&press.from_srgb_with_bpc([0.0; 3], rel, true).unwrap());
+        assert!((own - builtin).abs() < 0.8, "{file}: L* {own}, built-in L* {builtin}");
+    }
+}
+
+/// A colorimetric table that lightens or darkens the midtones starts where a curve fitted to its
+/// shadows does, not at the black of the perceptual table.
+#[test]
+fn a_colorimetric_table_with_bent_midtones_has_its_own_black() {
+    let rel = Intent::RelativeColorimetric;
+    // The L* of black that LittleCMS 2.20 finds with L* raised to these powers before the table.
+    for (gamma, black) in [(0.8, 6.793f32), (1.3, 20.575)] {
+        let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+        profile.description = "Bent".into();
+        let [l, a, b] = [gamma, 1.0, 1.0].map(craft_cms::Curve::Gamma);
+        profile.b2a[1].as_mut().unwrap().stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![l, a, b]));
+        let press = IccProfile::from_profile(None, profile).unwrap();
+        let [_, luminance, _] = lab::lab_to_xyz(lab::Lab::new(black, 0.0, 0.0));
+        let expected = press.from_srgb([lab::linear_to_srgb(luminance); 3], rel).unwrap();
+        let inks = press.from_srgb_with_bpc([0.0; 3], rel, true).unwrap();
+        assert_eq!((inks.len(), expected.len()), (4, 4));
+        assert!(inks.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 0.003), "{gamma}: {inks:?}, not {expected:?}");
+    }
+}
+
+/// A colorimetric table with hardly any grays between black and white has no shadows to fit a curve
+/// to, and one that gives some gray no number has no ramp. Both keep the black of the perceptual table.
+#[test]
+fn a_colorimetric_table_without_a_ramp_keeps_compensation() {
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    let plain = || craft_cms::Curve::Gamma(1.0);
+    let step = craft_cms::Curve::Table((0..4096).map(|i| if i < 2048 { 0.0 } else { 1.0 }).collect());
+    // No number for black ink from 20 to 30%, which grays lighter than black take.
+    let gap = craft_cms::Curve::Table((0..=100).map(|i| if (20..30).contains(&i) { f32::NAN } else { i as f32 / 100.0 }).collect());
+    let mut posterized = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    let mut malformed = posterized.clone();
+    let table = posterized.b2a[1].as_mut().unwrap();
+    table.stages.insert(0, craft_cms::pipeline::Stage::Curves(vec![step, plain(), plain()]));
+    let table = malformed.b2a[1].as_mut().unwrap();
+    table.stages.push(craft_cms::pipeline::Stage::Curves(vec![plain(), plain(), plain(), gap]));
+    for (name, mut profile) in [("posterized", posterized), ("malformed", malformed)] {
+        profile.description = name.into();
+        let press = IccProfile::from_profile(None, profile).unwrap();
+        assert!(!srgb.to_cmyk_of_with_status(&press, &[0.0; 3], Intent::RelativeColorimetric, true).unwrap().1, "{name}");
+    }
+}
+
+/// Relative Colorimetric takes black from the colorimetric table when the perceptual one gives no
+/// number for it, or no ink.
+#[test]
+fn a_malformed_perceptual_table_leaves_the_colorimetric_black() {
+    let rel = Intent::RelativeColorimetric;
+    let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
+    for ink in [f32::NAN, 0.0] {
+        let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+        profile.description = "Malformed".into();
+        let all = craft_cms::Curve::Table(vec![ink; 2]);
+        profile.b2a[0].as_mut().unwrap().stages.push(craft_cms::pipeline::Stage::Curves(vec![all; 4]));
+        let press = IccProfile::from_profile(None, profile).unwrap();
+        let (inks, skipped) = srgb.to_cmyk_of_with_status(&press, &[0.0; 3], rel, true).unwrap();
+        assert!(!skipped, "{ink}");
+        let printed = |inks: &[f32]| lab::srgb_to_lab(press.to_srgb(inks, rel).unwrap()).l;
+        let darkest = printed(&press.from_srgb([0.0; 3], rel).unwrap());
+        assert!((printed(&inks) - darkest).abs() < 0.8, "{ink}: L* {}, darkest L* {darkest}", printed(&inks));
+    }
 }
 
 /// With black-point compensation, a CMYK profile's darkest ink converts into an ink as dark as a
