@@ -27,7 +27,7 @@
 //! - A stop's `color` takes a `SpotColor`, which links the stop to the spot at its tint, or a solid
 //!   color; an `RGBColor` in a CMYK document is stored as CMYK. `midPoint` is 13 to 87, and
 //!   `rampPoint` and `opacity` are 0 to 100; another value throws a `RangeError`. A midpoint past
-//!   that range, which a file can hold, moves into it when the gradient is changed.
+//!   that range, which a file can hold, moves into it when the gradient's type or stops change.
 //! - The `gradient` of a `GradientColor` read from a path or a swatch names the gradient swatch it
 //!   was painted with, and is null when the document does not have it; one read from text or from
 //!   the default colors of a document is always null. Assigning a `GradientColor` whose

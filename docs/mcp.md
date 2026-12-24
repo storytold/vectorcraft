@@ -5798,8 +5798,8 @@ through `$`:
   A `Gradient` is a gradient swatch and shares its name with the `Swatch`; a new one is linear, from white to black.
   Changing a `Gradient` changes its swatch, and art painted with it keeps the gradient it was given until it is
   assigned again. `type` reads `undefined` for a conic, diamond, freeform or contour gradient, and assigning it keeps
-  the stops. A change to the gradient, that of its `type` included, moves a `midPoint` from a file that is out of range
-  to the nearest value in it (5 becomes 13). `gradientStops` lists the stops by `rampPoint`; `add()` puts a stop halfway between the last two with the
+  the stops. A change to the gradient's `type` or stops moves a `midPoint` from a file that is out of range to the
+  nearest value in it (5 becomes 13); renaming the gradient leaves it as it is. `gradientStops` lists the stops by `rampPoint`; `add()` puts a stop halfway between the last two with the
   color and opacity the gradient has there. A gradient keeps at least two stops: removing one of two throws, and
   `gradientStops.removeAll()` keeps the first and the last. Stops have no names, so `getByName` throws `Not found`. A
   stop's `color` takes a solid color or a `SpotColor`, which links the stop to the spot at its `tint`. The stops of a
@@ -11286,7 +11286,8 @@ In pattern editing mode the tile edge (`pattern.options {showTileEdge}`) and the
 Layers panel menu) saves the tile art into the pattern and leaves the mode, as `object.pattern.done` does.
 
 `pattern.new {name?}` makes a pattern with no art, a 10 × 10 pt grid tile and a swatch, as one undo step, and returns its
-`name`. It draws nothing until `object.pattern.replaceArt` or `object.pattern.edit` gives it art.
+`name`. It draws nothing until `object.pattern.replaceArt` or `object.pattern.edit` gives it art. `object.pattern.edit`
+keeps the tile at the size its edge shows on the canvas, which `pattern.options` changes.
 
 `object.pattern.make {name?}`, `object.pattern.saveCopy {name?}`, `pattern.new {name?}` and `pattern.options {newName?}` trim the white space
 around the name they are given. The first three number a name that a pattern, a swatch or a color group has ("Dots 2"),
