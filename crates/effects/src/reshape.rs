@@ -2156,38 +2156,70 @@ fn live_member_art(
     art
 }
 
-/// Group or layer `n` with each hidden live object among its members that has visible effects of its
-/// own, at any depth of its groups and layers outside clipping paths, as the art it would draw with
-/// them ([`live_member_art`]), still hidden. Effects around it can then reshape that art and leave
-/// its raster effects on it. `None` when it has no such member.
-pub(crate) fn hidden_members_as_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    fn is_hidden(n: &Node) -> bool {
-        !n.visible && vectorcraft_doc::live::is_live(n) && n.appearance.effects.iter().any(|e| e.visible)
+/// Group or layer `n`, whose geometry effects an envelope bends with its art
+/// ([`crate::bake_container_appearance`]), with these live objects among its members, at any depth
+/// of its groups and layers outside clipping paths, as the art they draw with their own effects:
+/// - each envelope, whose art also bends the symbol instances in it and its strokes with a gradient
+///   along or across them, as [`crate::expand_live_deep`] gives it. Envelopes in a group that takes
+///   the shapes of its members ([`PathShapes`]) stay as they are, and all of them do while strokes
+///   are marked ([`MarkedStrokes`]).
+/// - without `visible_only`, each hidden live object with visible effects of its own, still hidden.
+///   The effects of `n` can then reshape it and leave its raster effects on it.
+///
+/// With `visible_only`, objects that do not draw stay as they are. `None` when `n` has no such
+/// member, and inside four of these calls: a symbol whose art holds an instance of
+/// itself in such an envelope would go on without end.
+pub(crate) fn container_members_as_art(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
+    /// Most calls inside one another.
+    const MAX_CONTAINERS: u32 = 4;
+    thread_local! {
+        /// How many calls are running, one inside another.
+        static CONTAINERS: Cell<u32> = const { Cell::new(0) };
     }
-    fn holds_hidden(n: &Node) -> bool {
-        matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-            && n.children().is_some_and(|ch| ch.iter().skip(usize::from(n.clips())).any(|c| is_hidden(c) || holds_hidden(c)))
+    struct Running(u32);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            CONTAINERS.set(self.0);
+        }
     }
-    fn expand(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
+    fn gives_art(n: &Node, visible_only: bool) -> bool {
+        if matches!(n.kind, NodeKind::Envelope { .. }) && !PathShapes::on() && !marks_strokes() {
+            return n.visible || !visible_only;
+        }
+        !visible_only && !n.visible && vectorcraft_doc::live::is_live(n) && n.appearance.effects.iter().any(|e| e.visible)
+    }
+    fn holds_any(n: &Node, visible_only: bool) -> bool {
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || (visible_only && (!n.visible || n.is_template())) {
+            return false;
+        }
+        let _shapes = PathShapes::for_members_of(n);
+        n.children().is_some_and(|ch| ch.iter().skip(usize::from(n.clips())).any(|c| gives_art(c, visible_only) || holds_any(c, visible_only)))
+    }
+    fn expand(doc: Option<&Document>, n: &mut Node, visible_only: bool, nodes: &SymbolNodes) {
+        let _shapes = PathShapes::for_members_of(n);
         // Their raster effects also follow the Transform effects of the groups around them.
         let _later = later_effects_of(n);
         let clip = usize::from(n.clips());
         for c in n.children_mut().into_iter().flatten().skip(clip) {
-            if is_hidden(c) {
-                if let Some(art) = live_member_art(doc, doc, c, &outline_text, nodes, &[], None) {
-                    *c = Arc::new(Node { visible: false, ..art });
+            let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
+            if gives_art(c, visible_only) {
+                let drawn = matches!(c.kind, NodeKind::Envelope { .. }).then(|| crate::live::expand_live_deep_showing(doc, c, visible_only));
+                if let Some(art) = art_with_own_effects(doc, doc, c, drawn.as_ref(), &outline_text, (nodes, &[], None)) {
+                    *c = Arc::new(Node { visible: c.visible, ..art });
                 }
-            } else if holds_hidden(c) {
-                expand(doc, Arc::make_mut(c), nodes);
+            } else if holds_any(c, visible_only) {
+                expand(doc, Arc::make_mut(c), visible_only, nodes);
             }
         }
     }
-    if !holds_hidden(n) {
+    let running = CONTAINERS.get();
+    if running >= MAX_CONTAINERS || !holds_any(n, visible_only) {
         return None;
     }
-    let _hidden = crate::HiddenArt::enter();
+    CONTAINERS.set(running + 1);
+    let _running = Running(running);
     let mut out = n.clone();
-    expand(doc, &mut out, &SymbolNodes::default());
+    expand(doc, &mut out, visible_only, &SymbolNodes::default());
     Some(out)
 }
 
@@ -2224,6 +2256,15 @@ fn art_with_own_effects(
 /// live objects draw flat with one.
 fn builds_solid(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Blend { .. }) && (crate::has_solid(n) || crate::has_revolve(n))
+}
+
+/// The effects of live object or placed document `n` that the art an envelope bends draws with
+/// ([`vectorcraft_doc::live::Hooks::live_effects`]), those that [`art_with_own_effects`] applies: no
+/// Pathfinder effects, 3D effects for a blend only, and no geometry effects for an Intertwine.
+pub(crate) fn live_effects(n: &Node) -> Vec<vectorcraft_doc::Effect> {
+    let (solid, takes_geometry) = (builds_solid(n), !matches!(n.kind, NodeKind::Intertwine { .. }));
+    let draws = |id: &str| !crate::is_pathfinder(id) && (solid || !crate::is_three_d(id)) && (takes_geometry || !is_geometry(id));
+    n.appearance.effects.iter().filter(|e| draws(&e.id)).cloned().collect()
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's

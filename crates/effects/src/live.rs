@@ -105,6 +105,7 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
         visible_appearance_only: visible_only,
+        live_effects: Some(&crate::reshape::live_effects),
         separate_clip: Some(&separate_type_paint),
         separate_clip_paint: Some(&crate::reshape::separate_clip),
         pattern: Some(&tiles),
@@ -161,6 +162,7 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
         clip_appearance: Some(&clip_appearance),
         separate_clip_paint: Some(&separate_clip_paint),
         pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
+        live_effects: Some(&crate::reshape::live_effects),
         enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
         ..Default::default()
     })
@@ -230,6 +232,12 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node) -> Node {
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
 pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
+}
+
+/// [`expand_live_deep`], leaving the objects that do not draw as they are with `visible_only`
+/// ([`Hooks::visible_appearance_only`]).
+pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible_only: bool) -> Node {
+    with_hooks_for(doc, Vec2::ZERO, visible_only, |h| live::expand_deep_hooks(n, h))
 }
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.

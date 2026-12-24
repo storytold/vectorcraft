@@ -875,6 +875,19 @@ fn an_effect_on_a_group_bends_and_leaves_the_strokes_of_its_type_at_their_weight
         .unwrap();
         g
     }
+    fn stored_in_symbol(s: &mut Session) -> NodeId {
+        let g = stored_outlines(s);
+        let instance = s
+            .edit("symbol", |d, _| {
+                let art = d.remove(g)?;
+                d.symbols.push(Symbol { dynamic: false, name: "Outlines".into(), art });
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Outlines".into(), xf: Affine::IDENTITY }))?;
+                Ok(id)
+            })
+            .unwrap();
+        group_of(s, instance)
+    }
     let width = |make: fn(&mut Session) -> NodeId| {
         let (mut s, e, middle) = squeezed(make, Stroked::No);
         let (moved, width) = moved_by_its_effect(&mut s, e, middle);
@@ -885,6 +898,8 @@ fn an_effect_on_a_group_bends_and_leaves_the_strokes_of_its_type_at_their_weight
     assert!((past - SQUEEZED_WEIGHT).abs() < 0.5, "type: the stroke reaches {past} pt past the squeezed stem");
     let past = width(stored_outlines) - squeezed_ink(rect, Stroked::No);
     assert!((past - SQUEEZED_WEIGHT / 2.0).abs() < 0.5, "stored outlines: the stroke reaches {past} pt past the squeezed rectangle");
+    let past = width(stored_in_symbol) - squeezed_ink(rect, Stroked::No);
+    assert!((past - SQUEEZED_WEIGHT / 2.0).abs() < 0.5, "in a symbol: the stroke reaches {past} pt past the squeezed rectangle");
 }
 
 /// A rectangle in an envelope that squeezes it to half its width, in a group: with `stroked` it has

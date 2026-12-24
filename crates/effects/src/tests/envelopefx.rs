@@ -130,6 +130,49 @@ fn an_effect_on_an_envelope_keeps_the_effects_of_a_group_in_it_bent() {
     assert_moved(&print, &canvas, 0.0, "print");
 }
 
+/// A Transform effect with its default settings on a group in an envelope leaves the art of an
+/// envelope in that group as it is without the effect: the symbol instance in it stays bent.
+#[test]
+fn an_effect_on_a_group_keeps_a_symbol_bent_by_an_envelope_in_it() {
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(stroked()) });
+    let instance = Node::new(NodeId(108), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let mut inner = squeezed(instance, bending());
+    let NodeKind::Envelope { kind, .. } = &mut inner.kind else { panic!("an envelope") };
+    **kind = EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let mut group = Node::group(NodeId(103), vec![Arc::new(inner)]);
+    let art = |group: &Node| expand_live_deep(Some(&doc), &squeezed(group.clone(), bending()));
+    let plain = art(&group);
+    assert_eq!(painted(&plain).len(), 2, "the fill and the outlined stroke");
+    group.appearance.effects.push(fx("distort.transform", json!({})));
+    assert_moved(&art(&group), &plain, 0.0, "a default Transform effect on the group");
+}
+
+/// A live object in an envelope draws with the effects it draws with outside one: no 3D effect but
+/// a blend's, no Pathfinder effect, and no geometry effect on an Intertwine.
+#[test]
+fn a_live_object_in_an_envelope_draws_the_effects_it_draws_outside_one() {
+    let children = || vec![Arc::new(stroked()), Arc::new(stroked())];
+    let kinds: [(&str, NodeKind, &[&str]); 3] = [
+        ("blend", NodeKind::Blend { children: children(), spec: Default::default() }, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
+        ("repeat", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 2.0, 2.0)), &["distort.transform", "stylize.dropShadow"]),
+        ("intertwine", NodeKind::Intertwine { children: children() }, &["stylize.dropShadow"]),
+    ];
+    for (name, kind, drawn) in kinds {
+        let mut live = Node::new(NodeId(110), kind);
+        for id in [crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"] {
+            live.appearance.effects.push(fx(id, json!({})));
+        }
+        // Without Distort Appearance the effects stay on the bent art.
+        let art = crate::expand_live(None, &squeezed(live, EnvelopeOptions::default()));
+        let mut ids = vec![];
+        for n in &art {
+            n.walk(&mut |c| ids.extend(c.appearance.effects.iter().map(|e| e.id.clone())));
+        }
+        assert_eq!(ids, drawn, "{name}");
+    }
+}
+
 /// The fill of a group and a compound shape or Pathfinder operation take the bent shape of an
 /// envelope's path, not the outline of its stroke.
 #[test]

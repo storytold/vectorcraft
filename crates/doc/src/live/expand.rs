@@ -33,6 +33,9 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
 
+/// The effects of its own that a live object draws with (see [`Hooks::live_effects`]).
+pub type LiveEffectsHook<'a> = &'a dyn Fn(&Node) -> Vec<crate::Effect>;
+
 /// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
 pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
 
@@ -104,6 +107,9 @@ pub struct Hooks<'a> {
     /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
     /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
+    /// The effects that a live object or placed document in the contents of an envelope draws with,
+    /// of those it has (without this hook, all of them).
+    pub live_effects: Option<LiveEffectsHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
     /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
@@ -320,15 +326,46 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     if !hooks.clipping && !n.appearance.effects.is_empty() {
-        group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+        let own = hooks.live_effects.map_or_else(|| n.appearance.effects.clone(), |h| h(n));
+        group.appearance.effects.extend(own);
     }
     group
 }
 
+/// The ids of the groups marked as type's glyph outlines in `n` and in the art of the symbols, from
+/// `symbols`, whose instances it holds (`stored`), and of the type there (`live`). `seen` has the
+/// names of the symbols already looked into.
+fn outline_marks<'a>(
+    n: &'a Node,
+    symbols: Option<&'a crate::Document>,
+    seen: &mut HashSet<&'a str>,
+    (stored, live): (&mut HashSet<NodeId>, &mut HashSet<NodeId>),
+) {
+    let mut placed: Vec<String> = vec![];
+    crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+        NodeKind::Text(_) => {
+            live.insert(c.id);
+        }
+        NodeKind::SymbolInstance { symbol, .. } => placed.push(symbol.clone()),
+        _ if c.extras().type_outlines => {
+            stored.insert(c.id);
+        }
+        _ => {}
+    });
+    for name in placed {
+        if let Some(symbol) = symbols.and_then(|doc| doc.symbols.iter().find(|s| s.name == name))
+            && seen.insert(&symbol.name)
+        {
+            outline_marks(&symbol.art, symbols, seen, (&mut *stored, &mut *live));
+        }
+    }
+}
+
 /// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
-/// `art`, made of group or layer `n`, whose ids marked groups in `n` have: an earlier Expand made
-/// those of type. The outlines that making `art` gave live type keep theirs.
-fn unmark_stored_outlines(n: &Node, art: &mut Node) {
+/// `art`, made of group, layer or symbol instance `n`, whose ids marked groups in `n` have, or in
+/// the art of the symbols it shows: an earlier Expand made those of type. The outlines that making
+/// `art` gave live type keep theirs.
+fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut Node) {
     fn unmark(art: &mut Node, stored: &HashSet<NodeId>) {
         if art.extras().type_outlines && stored.contains(&art.id) {
             art.extras_mut().type_outlines = false;
@@ -340,12 +377,9 @@ fn unmark_stored_outlines(n: &Node, art: &mut Node) {
             unmark(Arc::make_mut(c), stored);
         }
     }
-    let mut stored = HashSet::new();
-    crate::swatches::walk_with_masks(n, &mut |c| {
-        if c.extras().type_outlines {
-            stored.insert(c.id);
-        }
-    });
+    let (mut stored, mut live) = (HashSet::new(), HashSet::new());
+    outline_marks(n, symbols, &mut HashSet::new(), (&mut stored, &mut live));
+    stored.retain(|id| !live.contains(id));
     if !stored.is_empty() {
         unmark(art, &stored);
     }
@@ -406,7 +440,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         // Baking a group or layer outlines the type in it, whose strokes keep their own weight
         // (#6644). Outlines already in its members are plain art.
         if !d.type_outlines && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-            unmark_stored_outlines(n, &mut o);
+            unmark_stored_outlines(n, w.hooks.symbols, &mut o);
             return Warper { type_outlines: true, ..*d }.map_generated(&o, before);
         }
         return d.map_generated(&o, before);
@@ -437,8 +471,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
             if let Some(d) = deeper
-                && let Some(o) = w.hooks.outline_node(n)
+                && let Some(mut o) = w.hooks.outline_node(n)
             {
+                if d.type_outlines && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    unmark_stored_outlines(n, w.hooks.symbols, &mut o);
+                }
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
                 return d.map_generated(&carry_look(n, o), before);
             }

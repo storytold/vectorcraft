@@ -5,7 +5,7 @@ use super::{
     effects,
 };
 use vectorcraft_doc::symbol_overrides::dynamic_art;
-use vectorcraft_effects::glyphs_box;
+use vectorcraft_effects::{glyphs_box, past_box};
 
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
 const OUTPUT_PLACEMENTS: usize = 256;

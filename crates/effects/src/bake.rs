@@ -1600,9 +1600,10 @@ pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// art stay strokes, and [`bake_appearance`] then bakes them path by path. `None` for other objects,
 /// for a group or layer with none of these, and for the group of a distorted Repeater's copies in
 /// art marked for a writer that leaves the boundary's effects out
-/// ([`expand_with_undistorted_copies`]). Hidden live objects among the members keep the effects of
-/// their own ([`crate::reshape::hidden_members_as_art`]), except with `visible_only`, for art that is
-/// only drawn.
+/// ([`expand_with_undistorted_copies`]). Envelopes among the members bend what they bend on their
+/// own, and hidden live objects keep the effects of their own
+/// ([`crate::reshape::container_members_as_art`]). With `visible_only`, for art that is only drawn,
+/// what does not draw is left out of that.
 pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
     use vectorcraft_doc::live::reserve_placement_work;
 
@@ -1614,10 +1615,10 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only:
     if !reshaped && !has_pathfinder(n) && !has_own_paint(n) {
         return None;
     }
-    // The geometry effects of `n` reshape its hidden live members too, which then can't keep effects
-    // of their own as live objects.
-    let with_hidden = if reshaped && !visible_only { crate::reshape::hidden_members_as_art(doc, n) } else { None };
-    evaluate_container(doc, with_hidden.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
+    // The geometry effects of `n` reshape its live members, which are then no live objects that the
+    // envelope could bend with what they bend and draw themselves.
+    let members = if reshaped { crate::reshape::container_members_as_art(doc, n, visible_only) } else { None };
+    evaluate_container(doc, members.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
 }
 
 /// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.

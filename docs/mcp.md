@@ -24025,8 +24025,9 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
 and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of paths,
-groups, type, symbol instances, blends, envelopes, repeats, Intertwine objects and placed documents, and a group's own
-fills and strokes. Without Distort Appearance these effects, fills and strokes apply to the bent art, and so do the
+groups, type, symbol instances, blends, envelopes, repeats and placed documents, and a group's own fills and strokes.
+As outside an envelope, geometry effects do not change an Intertwine object, and of the live objects only a blend draws
+with a 3D effect. Without Distort Appearance these effects, fills and strokes apply to the bent art, and so do the
 effects of images and gradient meshes with it on. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
