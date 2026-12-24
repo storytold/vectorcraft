@@ -2460,7 +2460,7 @@ designs, pattern tiles, graphic styles and the art of brushes). A replacement co
 swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked). When an
 opened file has several swatches of one name, art is linked to the first: it stays linked when a color group that is
 deleted, edited (`swatch.editGroup`) or recolored (`recolor.apply`) holds only a later one, unless a row of
-`recolor.apply` changes the art's own color.
+`recolor.apply` changes the art's own color or links the art to another swatch.
 `swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
