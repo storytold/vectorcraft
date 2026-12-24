@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point, Rect};
+use craft_geom::{Affine, PathData, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AreaFit, Node, TextKind, TextObject};
@@ -811,6 +811,92 @@ fn set_anchors_takes_the_path_of_type() {
     }
     assert_eq!(undo_steps(&s), steps + 1);
     boxed(&s, id, Rect::new(10.0, 80.0, 90.0, 80.0));
+}
+
+/// The corners of `r` as the `subpaths` of `path.setAnchors`.
+fn rect_anchors(r: Rect) -> Value {
+    let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| json!({"x": x, "y": y}));
+    json!([{"anchors": corners, "closed": true}])
+}
+
+/// Places the type `id` by `xf` with its frame the rectangle `r` of the document.
+fn place_frame(s: &mut Session, id: NodeId, xf: Affine, r: Rect) {
+    change(s, id, |n| {
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.xf = xf;
+            t.kind = TextKind::Area { frame: PathData::from_bezpath(&r.to_path(0.1)).transformed(xf.inverse()) };
+        }
+    });
+}
+
+/// The canvas ends where the document's coordinates do, wherever the type itself is placed.
+#[test]
+fn a_frame_reaches_as_far_as_the_canvas_wherever_the_type_is_placed() {
+    let start = Rect::new(-3_999_000.0, 10.0, -3_998_880.0, 100.0);
+    for dx in [0.0, 100.0, -100.0] {
+        let mut s = new_doc();
+        let id = area_type(&mut s);
+        place_frame(&mut s, id, Affine::translate((dx, 0.0)), start);
+        s.execute("select.none", &json!({})).unwrap();
+        let near = Rect::new(-3_999_950.0, 10.0, -3_999_830.0, 100.0);
+        s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": rect_anchors(near)})).unwrap();
+        boxed(&s, id, near);
+        // 50 pt are left to the edge of the canvas.
+        let e = s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 0], [0, 3]], "dx": -60, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("past the canvas"), "{dx}: {e}");
+        boxed(&s, id, near);
+        s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 0], [0, 3]], "dx": -40, "dy": 0})).unwrap();
+        boxed(&s, id, Rect::new(-3_999_990.0, 10.0, -3_999_830.0, 100.0));
+    }
+}
+
+/// Auto Size has the room that is left to the edge of the canvas in the document.
+#[test]
+fn auto_size_fits_a_frame_near_the_edge_of_the_canvas() {
+    let start = Rect::new(10.0, 3_999_900.0, 130.0, 3_999_990.0);
+    let mut heights = Vec::new();
+    for dy in [0.0, -2000.0] {
+        let mut s = new_doc();
+        let id = area_type(&mut s);
+        place_frame(&mut s, id, Affine::translate((0.0, dy)), start);
+        s.execute("text.areaOptions", &json!({"ids": [id.0], "fit": "autoHeight"})).unwrap();
+        let b = outline(&s, id).bounds().unwrap();
+        assert!((b.y0 - start.y0).abs() < 1e-6 && b.height() < 30.0, "{dy}: one line is lower than the frame was: {b:?}");
+        heights.push(b.height());
+    }
+    assert!((heights[0] - heights[1]).abs() < 1e-6, "{heights:?}");
+}
+
+/// A placed gradient follows a type path that gets a million times smaller, and stays where it is
+/// when the path becomes a line, or nearly one, which has no scale to follow.
+#[test]
+fn a_placed_gradient_goes_with_a_path_that_gets_very_small() {
+    const LARGE: f64 = 1_048_576.0;
+    for area in [true, false] {
+        let mut s = new_doc();
+        let id = if area { area_type(&mut s) } else { path_type(&mut s) };
+        let set = |s: &mut Session, w: f64, h: f64| {
+            s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": rect_anchors(Rect::new(0.0, 0.0, w, h))})).unwrap();
+        };
+        let end = |s: &Session| {
+            let t = type_of(s, id);
+            let Paint::Gradient(g) = t.type_path_paint.as_deref().unwrap().fill_paint() else { panic!("a gradient fill") };
+            g.geom.unwrap().end
+        };
+        set(&mut s, LARGE, LARGE);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"stroke": false, "start": [0, 0], "end": [LARGE, LARGE]})).unwrap();
+        // Flat but for 0.0005 pt, and back.
+        for h in [5e-4, LARGE] {
+            set(&mut s, LARGE, h);
+            assert!(end(&s).distance(Point::new(LARGE, LARGE)) < 1e-6, "area {area}, {h} high: {:?}", end(&s));
+        }
+        set(&mut s, 1.0, 1.0);
+        assert!(end(&s).distance(Point::new(1.0, 1.0)) < 1e-6, "area {area}: {:?}", end(&s));
+        set(&mut s, 1.0, 0.0);
+        assert!(end(&s).distance(Point::new(1.0, 1.0)) < 1e-6, "area {area}, a line: {:?}", end(&s));
+    }
 }
 
 #[test]

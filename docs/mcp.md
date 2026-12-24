@@ -5905,7 +5905,7 @@ through `$`:
   `createOutline()` (Type › Create Outlines, giving the group of outlines, or `null` when the type has nothing to
   outline and the command removes it), `convertPointObjectToAreaObject()` and
   `convertAreaObjectToPointObject()`. Its layout reads and sets too, a value the frame already has running no command
-  (except an `endTValue` that adds a bracket):
+  (except an `endTValue` that adds a bracket, and a `startTValue` of 0 for type that starts before an open path's start):
   - `rowCount`, `columnCount` (whole numbers from 1 to 100), `rowGutter` and `columnGutter` (0 to 10000 pt) are the
     rows, columns and gutters of area type, set with `text.areaOptions`; setting one gutter leaves the other as it is.
   - `startTValue` and `endTValue` are where type on a path starts and ends, set with `type.pathOptions`. The value counts

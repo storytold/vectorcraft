@@ -474,7 +474,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
-    let tall = (crate::coord_limit() - b.y0).min(1.0e5);
+    let tall = room_below(b, t.xf).min(1.0e5);
     if tall <= 1.0 {
         return false;
     }
@@ -533,11 +533,20 @@ fn auto_height(t: &mut TextObject) -> bool {
     let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
     let mut next = frame.clone();
     next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::coord_limit())) {
+    if !next.transformed(t.xf).bounds().is_some_and(crate::sanity::rect_in_range) {
         return false;
     }
     *frame = next;
     true
+}
+
+/// How tall a frame with the top edge of `b`, in the space of type placed by `xf`, can get before it
+/// reaches past the active canvas's coordinate limit ([`crate::coord_limit`]) in document space.
+fn room_below(b: craft_geom::Rect, xf: Affine) -> f64 {
+    let limit = crate::coord_limit();
+    let [_, _, c, d, _, _] = xf.as_coeffs();
+    let room = |at: f64, step: f64| if step == 0.0 { f64::INFINITY } else { (limit - at * step.signum()) / step.abs() };
+    [b.x0, b.x1].map(|x| xf * craft_geom::Point::new(x, b.y0)).iter().flat_map(|p| [room(p.x, c), room(p.y, d)]).fold(f64::INFINITY, f64::min)
 }
 
 /// The bisection [`auto_height`] runs for text in columns, from `lo` (taken not to fit) and `hi`
@@ -1755,13 +1764,13 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 /// Reshape area type's frame with `f` ([`TextObject::transform_area`],
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
 /// `f` fails or the frame would reach past the active canvas's coordinate limit
-/// ([`crate::coord_limit`]). In the latter case, the text flows over its height.
+/// ([`crate::coord_limit`]) both in the type's own space and in the document
+/// ([`area_in_range`] asks for the document alone). In the latter case, the text flows over its
+/// height.
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
     let before = t.kind.clone();
     let within = |t: &TextObject| match &t.kind {
-        vectorcraft_doc::TextKind::Area { frame } => {
-            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        }
+        vectorcraft_doc::TextKind::Area { frame } => frame.bounds().is_some_and(crate::sanity::rect_in_range) || area_in_range(t),
         _ => false,
     };
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
@@ -1775,7 +1784,6 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         && let Some(a) = area_frame_affine(old, new)
             .map(|a| t.xf * a * t.xf.inverse())
             .or_else(|| area_frame_affine(&old.transformed(t.xf), &new.transformed(t.xf)))
-            .filter(|a| a.determinant().abs() > 1e-12)
     {
         let changed = std::mem::replace(&mut t.kind, before.clone());
         t.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
@@ -1791,6 +1799,12 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     true
 }
 
+/// Whether area type's frame lies within the active canvas's coordinate limit
+/// ([`crate::coord_limit`]) in the document. False for other type.
+fn area_in_range(t: &TextObject) -> bool {
+    t.area_frame().and_then(|f| f.bounds()).is_some_and(crate::sanity::rect_in_range)
+}
+
 /// Replace type on a path's path with `path`, given in document space. A path that is the old one
 /// moved or scaled along the page's axes takes the gradients of the type path's paint with it. A
 /// path that opens loses an end bracket at or before its start, where only a closed path has room
@@ -1798,7 +1812,7 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
 pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -> bool {
     let Some(old) = t.type_path_outline() else { return false };
     let mut changed = t.clone();
-    if let Some(a) = area_frame_affine(&old, path).filter(|a| a.determinant().abs() > 1e-12) {
+    if let Some(a) = area_frame_affine(&old, path) {
         changed.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
     }
     if !changed.set_type_path(path) {
@@ -1817,11 +1831,17 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
 }
 
 /// Recover an axis-aligned affine only when it maps every anchor and handle of a type path. A side
-/// with no length takes the other side's scale, so a gradient fitted to a line stays fitted.
+/// with no length takes the other side's scale, so a gradient fitted to a line stays fitted. None
+/// when a side loses its length: at most 1e-9 of the old one, or 1e-9 pt, is left of it, as rounding
+/// leaves of a frame flattened far from the origin. None as well when a side gets it back, so the
+/// gradient that stayed as it was fits again.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    let scale = |old: f64, new: f64| (old > 1e-9).then(|| new / old);
-    let (sx, sy) = (scale(a.width(), b.width()), scale(a.height(), b.height()));
+    let sides = [(a.width(), b.width()), (a.height(), b.height())];
+    if sides.iter().any(|&(old, new)| old > 1e-9 && (new <= 1e-9 * old.max(1.0) || old <= 1e-9 * new)) {
+        return None;
+    }
+    let [sx, sy] = sides.map(|(old, new)| (old > 1e-9).then(|| new / old));
     let xf = Affine::translate(b.origin().to_vec2())
         * Affine::scale_non_uniform(sx.or(sy).unwrap_or(1.0), sy.or(sx).unwrap_or(1.0))
         * Affine::translate(-a.origin().to_vec2());
@@ -2107,7 +2127,7 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
         edit_if_nodes_changed(s, "Reshape Type Area", &ids, |doc| {
             for ((id, refs), by) in items.iter().zip(&offsets) {
                 let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(*id)) };
-                if !reshape_area_with(t, |t| t.move_area_anchors(refs, *by)) {
+                if !(reshape_area_with(t, |t| t.move_area_anchors(refs, *by)) && area_in_range(t)) {
                     return Err(bad(C, "no such frame anchor, or the frame would reach past the canvas"));
                 }
             }

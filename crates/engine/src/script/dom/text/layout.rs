@@ -28,7 +28,8 @@
 //! - `matrix` is read-only and maps the type's own space to script coordinates. The Y axis of that
 //!   space runs the way `app.coordinateSystem`'s does, so upright type has the identity's `a` to
 //!   `d` in both coordinate systems.
-//! - A value the frame already has runs no command, except an `endTValue` that adds a bracket.
+//! - A value the frame already has runs no command, except an `endTValue` that adds a bracket and a
+//!   `startTValue` of 0 for type that starts before an open path's start.
 
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::path::measured_arclen;
