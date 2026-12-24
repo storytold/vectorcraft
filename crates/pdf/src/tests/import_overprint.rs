@@ -146,7 +146,7 @@ fn a_stroke_that_draws_nothing_leaves_the_overprint_of_the_paths_after_it() {
         assert!(about_overprint(&r).is_empty(), "{stroke}: {:?}", r.warnings);
     }
     // A form starts without the path begun before it, and leaves its own to the page.
-    for (before, form, strokes) in [("200 200 m 220 200 l", "q Q", 0),("", "200 200 m 220 200 l", 1)] {
+    for (before, form, strokes) in [("200 200 m 220 200 l", "q Q", 0), ("", "200 200 m 220 200 l", 1)] {
         let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", form);
         let r = open(
             &format!("0 0 1 rg /On gs {before} /X0 Do S 10 10 50 50 re f /Off gs 100 10 50 50 re f"),

@@ -762,8 +762,7 @@ impl<'p> Builder<'p> {
             // Each element takes a copy of the mask, whose objects count as the import's do, and so
             // do those of the masks in its art ([`Self::reid`] takes them all off).
             let room = mask.is_none_or(|m| {
-                objects_of_masks_in(&m.art)
-                    .is_some_and(|nested| m.art.count().saturating_add(nested).saturating_mul(art.len()) <= self.objects_left)
+                objects_of_masks_in(&m.art).is_some_and(|nested| m.art.count().saturating_add(nested).saturating_mul(art.len()) <= self.objects_left)
             });
             if !room {
                 out.push(n);
