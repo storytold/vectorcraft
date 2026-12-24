@@ -81,6 +81,7 @@ fn valid_stroke_width(s: &StrokeLayer) -> bool {
 fn scaled_stroke(st: &StrokeLayer, k: f64) -> StrokeLayer {
     let mut s = st.clone();
     s.width *= k;
+    s.dash.take_if(|d| !d.is_drawn());
     if let Some(dash) = &mut s.dash {
         dash.scale(k);
     }
@@ -1045,7 +1046,10 @@ impl<'a> Writer<'a> {
     /// rotated characters among them, which keeps their rotation). The node supplies the type
     /// path and excludes its paint when the text is attached to perspective.
     fn text(&mut self, n: &Node, t: &TextObject) {
-        if !invertible(t.xf) {
+        // Type too small for that in its own space is written in a tile whose placement enlarges it to
+        // a scale that the four decimals of a text object's matrix hold.
+        let enlarged = || t.xf.inverse().is_finite() && (self.to_art * t.xf).determinant().abs() > 1e-7;
+        if !(invertible(t.xf) || enlarged()) {
             return;
         }
         // Written as text or as outlines, the type keeps its drawn sizes but not the setting.

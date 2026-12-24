@@ -66,6 +66,24 @@ fn the_outline_of_an_enlarged_stroke_is_as_close_as_any_on_the_page() {
     }
 }
 
+/// Dashes too short to draw leave a line solid, also where a placement enlarges them to 1 pt.
+#[test]
+fn dashes_too_short_to_draw_stay_solid_when_enlarged() {
+    let outlined = |entry: Option<f64>| {
+        let st = stroke(1e-5, |st| {
+            st.dash = entry.map(|v| Dash { pattern: vec![v, v], offset: 0.0, align_corners: false });
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        });
+        let WrittenShape::Fill(fills) = for_writer_placed(&line(0.0, 9.5e-5), FillRule::NonZero, &st, kurbo::Affine::scale(1e6)).shape else {
+            panic!("an outline")
+        };
+        fills
+    };
+    let solid = outlined(None);
+    assert_eq!(outlined(Some(1e-6)), solid);
+    assert_ne!(outlined(Some(1e-5)), solid);
+}
+
 /// An arrowhead on a hairline has the least weight a head is drawn at, which a placement enlarges
 /// with the rest of the stroke.
 #[test]
