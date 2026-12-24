@@ -4,6 +4,7 @@ use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
     Rc, RefCell, Res, Shared, Space, find, matrix_of, process, ps_err,
 };
+use kurbo::Shape;
 
 /// Most bytes one filter or image reads.
 const MAX_DATA: usize = 1 << 28;
@@ -476,6 +477,8 @@ impl Interp<'_> {
             Stream::Pending { from: None, .. } => self.lex.data().len(),
             _ => return Ok(()),
         };
+        // It reads the program's file, so a function doesn't do it for a value either.
+        self.not_for_values()?;
         let r = self.decode_pending(f);
         // A decode that failed is over: the stream is empty from now on, and the work it did is
         // charged, so a program that catches the error can't have it run again and again.
@@ -1066,8 +1069,9 @@ impl Interp<'_> {
                 (planes, plane_bytes)
             }
         };
-        let colorize = self.mask_colorize(&s);
-        let px_bytes = if colorize.is_some() { 1 } else { 4 };
+        // An image mask comes in as a grayscale image of what it paints (black, the rest white).
+        let paint = s.stencil.map(|_| self.g.paint.clone());
+        let px_bytes = if paint.is_some() { 1 } else { 4 };
         self.alloc(ow * oh * px_bytes)?;
         if step > 1 {
             self.out.warn(REDUCED);
@@ -1093,7 +1097,6 @@ impl Interp<'_> {
         // The Decode array applies to a CMYK JPEG's samples as stored; gray and RGB JPEGs are read
         // with the default Decode array.
         let decode = if s.decode.len() >= 2 * n && jpeg.is_none_or(|c| c == 4) { s.decode.clone() } else { default_decode };
-        let paint = self.g.paint.color().map(|c| c.to_rgba8(1.0));
         let mut rgba = Vec::with_capacity(ow * oh * px_bytes);
         // CMYK samples keep their ink amounts, as the Decode array reads them.
         let mut inks = if matches!(space, Space::Cmyk) && s.stencil.is_none() {
@@ -1115,7 +1118,7 @@ impl Interp<'_> {
                 }
                 if let Some(paint_ones) = s.stencil {
                     let on = (raw.first().copied().unwrap_or(0) == 1) == paint_ones;
-                    push_stencil(&mut rgba, on, colorize.is_some(), paint);
+                    rgba.push(if on { 0 } else { 255 });
                     continue;
                 }
                 let masked = s.mask_color.as_ref().is_some_and(|m| masked(m, &raw));
@@ -1147,20 +1150,7 @@ impl Interp<'_> {
         self.unalloc(plane_bytes);
         // The reduced samples cover the image's area: image space scaled to them.
         let matrix = Affine::scale_non_uniform(ow as f64 / s.w as f64, oh as f64 / s.h as f64) * s.matrix;
-        Ok(Some(Pixels { w: ow as u32, h: oh as u32, rgba, inks, colorize, matrix }))
-    }
-
-    /// The color that colorizes image mask `s`. A mask painted in a solid color comes in as a
-    /// grayscale image of what it paints (black, the rest white) colorized by that color, as the
-    /// `.ai` reader opens one and the PDF reader opens a stencil mask: Fill and Recolor Artwork
-    /// reach the color and a spot color keeps its ink. `None` for an image, and for a mask
-    /// painted with a pattern (which isn't a color): its pixels stay black where it paints, clear
-    /// elsewhere.
-    fn mask_colorize(&self, s: &Spec) -> Option<Paint> {
-        s.stencil.and(match &self.g.paint {
-            p @ Paint::Solid { .. } => Some(p.clone()),
-            _ => None,
-        })
+        Ok(Some(Pixels { w: ow as u32, h: oh as u32, rgba, inks, paint, matrix }))
     }
 
     /// One pixel's colour in `space` as display RGB.
@@ -1197,11 +1187,34 @@ impl Interp<'_> {
             let mask = self.alpha_mask(&alpha, img.w, img.h, xf);
             return self.add_image(blob, img.w, img.h, xf, mask);
         }
-        if let Some(paint) = img.colorize {
+        if let Some(paint) = img.paint {
+            // What it paints with a gradient or a pattern is its area, seen through the mask: all of
+            // it needs no opacity mask, none of it leaves no object. An empty pattern paints nothing.
+            let solid = matches!(paint, Paint::Solid { .. });
+            if paint.is_none() && self.g.mesh.is_none() {
+                return Ok(());
+            }
+            let area = xf * kurbo::Rect::new(0.0, 0.0, f64::from(img.w), f64::from(img.h)).to_path(0.1);
+            if !solid && img.rgba.iter().all(|v| *v == 0) {
+                return self.fill_area(paint, area, None);
+            }
+            if !solid && img.rgba.iter().all(|v| *v == 255) {
+                return Ok(());
+            }
             let Some(png) = gray_png(img.w, img.h, img.rgba) else {
                 self.out.warn("an image that couldn't be read was left out");
                 return Ok(());
             };
+            // A mask painted in a solid color is colorized by it, as the `.ai` reader opens one and
+            // the PDF reader opens a stencil mask: Fill and Recolor Artwork reach the color and a
+            // spot color keeps its ink. The opacity mask of another paint is the same image in
+            // white, so both show the same pixels.
+            if !solid {
+                let mut art = self.image_node(ImageBlob::new("image/png", png), img.w, img.h, xf);
+                art.id = self.out.doc.alloc_id();
+                art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
+                return self.fill_area(paint, area, Some(OpacityMask::new(art, true)));
+            }
             // Not counted toward the document's color mode, as the PDF reader doesn't count
             // images: an image mask alone leaves it as the program's other art makes it.
             let overprint = self.g.overprint;
@@ -1260,18 +1273,6 @@ impl Interp<'_> {
         let im = ImageObject { key, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None };
         Some(OpacityMask::new(Node::new(self.out.doc.alloc_id(), NodeKind::Image(Box::new(im))), true))
     }
-}
-
-/// Add an image mask's pixel, painted (`on`) or not, to `pixels`: a gray byte for one a color
-/// colorizes (`colorized`, 0 where it paints and 255 elsewhere), else `paint` as RGBA (black when
-/// it isn't a color), opaque where it paints and clear elsewhere.
-fn push_stencil(pixels: &mut Vec<u8>, on: bool, colorized: bool, paint: Option<[u8; 4]>) {
-    if colorized {
-        pixels.push(if on { 0 } else { 255 });
-        return;
-    }
-    let [r, g, b, _] = paint.unwrap_or([0, 0, 0, 255]);
-    pixels.extend([r, g, b, if on { 255 } else { 0 }]);
 }
 
 /// `w` × `h` gray samples as a grayscale PNG, with the reader's fast compression.
