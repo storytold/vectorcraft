@@ -1,3 +1,4 @@
+use super::super::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use super::state::{GState, Space, process, tiling_hash};
 use super::{
     Affine, Arc, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key, LIMIT,
@@ -53,12 +54,19 @@ impl Interp<'_> {
                 _ => Space::Rgb,
             },
             "Separation" | "DeviceN" => {
-                let names: Vec<Rc<str>> = match arg(1)? {
+                let mut names: Vec<Rc<str>> = match arg(1)? {
                     Obj::Array { items, .. } => items.borrow().iter().filter_map(Obj::text).collect(),
                     o => o.text().into_iter().collect(),
                 };
                 if names.len() > MAX_INKS {
                     return ps_err("limitcheck", "DeviceN");
+                }
+                // As the editing data's swatches are named, which take the place of the page's.
+                for name in &mut names {
+                    if let Some(short) = short_swatch_name(name) {
+                        *name = short.into();
+                        self.out.warn(SWATCH_NAMES_SHORTENED);
+                    }
                 }
                 let alt = self.space_of(&arg(2)?, depth + 1)?;
                 Space::Inks { names, alt: Rc::new(alt), tint: arg(3)? }

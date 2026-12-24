@@ -7,6 +7,7 @@ use craft_geom::{Point, Rect};
 use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
 
+use crate::import::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use crate::import::data::{max_data, measured, with_data_limit};
 use crate::import::graphics::{GState, Out, tilings_compared};
 use crate::import::interp::{Interp, max_ops, with_ops_limit};
@@ -303,6 +304,29 @@ fn closepath_stops_at_the_path_limit() {
         assert_eq!(objects(&r.document).len(), 1, "{body}: {:?}", r.warnings);
         assert!(r.warnings[0].contains("a path has too many points"), "{body}: {:?}", r.warnings);
     }
+}
+
+/// The page's long ink names are shortened as those of the editing data are, so that the two name
+/// the same swatch, and inks whose names start alike stay apart.
+#[test]
+fn long_ink_names_are_shortened_with_a_warning() {
+    let long = |end: &str| format!("{}{end}", "x".repeat(1024));
+    let ink = |end: &str| format!("[/Separation ({}) /DeviceCMYK {{0 0 0}}] setcolorspace 1 setcolor 0 0 9 9 rectfill ", long(end));
+    let r = read(&(ink("a") + &ink("b")));
+    let short = ["a", "b"].map(|end| short_swatch_name(&long(end)).unwrap());
+    assert_ne!(short[0], short[1]);
+    let links: Vec<String> = objects(&r.document)
+        .iter()
+        .map(|n| match fill(n) {
+            Some(Paint::Solid { swatch: Some(name), .. }) => name.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(links, short);
+    for name in &short {
+        assert!(r.document.swatch(name).is_some_and(|s| s.spot), "{name}");
+    }
+    assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
 }
 
 #[test]

@@ -357,11 +357,15 @@ private editing data. VectorCraft:
   Its writing direction (`TV`) opens as vertical type. VectorCraft keeps one direction for each text object:
   type that mixes both opens vertical, with each horizontal block of up to eight half-width characters (a full-width
   character counts as two) as a Tate-chu-yoko run. A longer block, a paragraph of horizontal type alone, and the
-  blocks of a text object that would take the file past 65,536 or past 16 MiB of copied styles are not marked: the
-  text object then opens in the direction of its first visible character, with a warning. Horizontal type, in a Kumi
-  block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same warning. A
-  character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
-  blocks, ends no horizontal block. Font names are read up to 256 bytes. These limits are VectorCraft's own. Vertical
+  blocks of a text object that would take the file past 65,536 or past its total of type styles (below) are not
+  marked: the text object then opens in the direction of its first visible character, with a warning. Horizontal
+  type, in a Kumi block or not, whose only vertical characters are in Kumi blocks opens horizontal, with the same
+  warning. A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
+  blocks, ends no horizontal block. Font names are read up to 256 bytes, and the names of color swatches up to 1,024,
+  the end of a longer one replaced by a code of its own, with a warning. The font names, language, paints and dashes
+  in the styles of a file's runs of type hold at most 256 MiB, symbols and patterns included. Past it a run keeps
+  its characters, size and color, loses its swatch link, pattern and dashes, then its font and language, and a
+  kerning value that needs a run of its own is left out, with one warning. These limits are VectorCraft's own. Vertical
   point type starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
   blocks (`Ty`, and `TY` in horizontal type) open as Tate-chu-yoko runs, which is VectorCraft's own mapping. A `TY`
   block in vertical type opens unmarked, and two blocks with nothing between them open as one block. Its upright

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use craft_geom::AnchorKind;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveArclen};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Burasagari, CharStyle, FillLayer, Justify, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject, TextRun,
 };
@@ -74,8 +74,13 @@ const MASK_NOT_CLIPPED: &str = "type used as a mask in linked areas, wraparound 
 const MAX_HORIZONTAL_BLOCK: usize = 8;
 /// Most horizontal blocks opened as Tate-chu-yoko in one file: each one is a run of its own.
 const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
-/// Most bytes of character styles ([`style_bytes`]) copied into those runs in one file.
-const MAX_BLOCK_STYLES: usize = 16 << 20;
+/// Most bytes that the styles of the runs of type read in one file hold outside themselves
+/// ([`style_bytes`]), its symbols, patterns and masks included: 64 for each of [`MAX_CHARS`]
+/// characters, room for ordinary font and swatch names even when every character is a run of its own.
+/// VectorCraft's own limit.
+const MAX_STYLES: usize = MAX_CHARS * 64;
+/// The warning when [`MAX_STYLES`] leaves part of a run's style out ([`TypeTotals::kept`]).
+const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
 /// The warning when `TV` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
@@ -160,6 +165,8 @@ pub(super) struct LegacyText {
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
     /// before the next character, which starts the line.
     kern_before: Option<f64>,
+    /// [`MAX_STYLES`] left part of a run's style out.
+    styles_left_out: bool,
     /// The state when it began (lock, visibility), and whether it began on a `%_` line.
     gs: GState,
     hidden: bool,
@@ -213,24 +220,74 @@ impl HorizontalBlock {
 }
 
 /// How many horizontal blocks of a file were marked Tate-chu-yoko or unmarked ([`settle_direction`]),
-/// and the [`style_bytes`] copied into the runs they were cut into.
+/// and the [`style_bytes`] of the runs of type read in it.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(super) struct BlockTotals {
+pub(super) struct TypeTotals {
     blocks: usize,
     styles: usize,
 }
 
-impl BlockTotals {
+impl TypeTotals {
     /// These totals with `blocks` of the text object `runs` added; None past
-    /// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`].
+    /// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_STYLES`].
     fn with(self, runs: &[TextRun], blocks: &[HorizontalBlock]) -> Option<Self> {
         let count = self.blocks.saturating_add(blocks.len());
         if count > MAX_HORIZONTAL_BLOCKS {
             return None;
         }
-        let styles = self.styles.saturating_add(copied_styles(runs, blocks));
-        (styles <= MAX_BLOCK_STYLES).then_some(Self { blocks: count, styles })
+        let copied = copied_styles(runs, blocks);
+        let styles = self.styles.saturating_add(copied);
+        (copied == 0 || styles <= MAX_STYLES).then_some(Self { blocks: count, styles })
     }
+
+    /// Count one more run in `style`. False, with nothing counted, when it would take the file past
+    /// [`MAX_STYLES`].
+    fn count(&mut self, style: &CharStyle) -> bool {
+        let styles = self.styles.saturating_add(style_bytes(style));
+        let fits = styles <= MAX_STYLES;
+        if fits {
+            self.styles = styles;
+        }
+        fits
+    }
+
+    /// `style` for the characters after a run in the style `last`, counted unless it is that style:
+    /// they join the run. Past [`MAX_STYLES`] it is in plain colors without dashes ([`plain_paint`]),
+    /// and when that is still too much, in the default font and language too; `left_out` is then set.
+    /// The default font is counted past the limit as well: its name is short.
+    fn kept(&mut self, style: CharStyle, last: Option<&CharStyle>, left_out: &mut bool) -> CharStyle {
+        if last == Some(&style) || self.count(&style) {
+            return style;
+        }
+        *left_out = true;
+        let plain = CharStyle { fill: plain_paint(&style.fill), stroke: plain_paint(&style.stroke), stroke_dash: None, ..style };
+        if last == Some(&plain) || self.count(&plain) {
+            return plain;
+        }
+        let CharStyle { font_family, font_style, font_version, font_postscript, language, .. } = CharStyle::default();
+        let bare = CharStyle { font_family, font_style, font_version, font_postscript, language, ..plain };
+        if last != Some(&bare) {
+            self.styles = self.styles.saturating_add(style_bytes(&bare));
+        }
+        bare
+    }
+
+    /// Totals that leave room for `left` more bytes of styles.
+    #[cfg(test)]
+    pub(super) fn with_styles_left(left: usize) -> Self {
+        Self { blocks: 0, styles: MAX_STYLES - left }
+    }
+}
+
+/// `paint` as a color with no swatch: a gradient is the color of its first stop, and a pattern black.
+fn plain_paint(paint: &Paint) -> Paint {
+    let color = match paint {
+        Paint::None => return Paint::None,
+        Paint::Solid { color, .. } => Some(*color),
+        Paint::Gradient(g) => g.gradient.stops.first().map(|s| s.color),
+        Paint::Pattern { .. } => None,
+    };
+    Paint::solid(color.unwrap_or(Color::BLACK))
 }
 
 /// The [`style_bytes`] that cutting `runs` where `blocks`, which are in order, start and end copies:
@@ -302,12 +359,12 @@ fn half_widths(c: char) -> usize {
 ///
 /// A block longer than [`MAX_HORIZONTAL_BLOCK`], a block in a paragraph with no vertical character
 /// (a line of horizontal type) and the blocks of a text object that would take the file past
-/// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_BLOCK_STYLES`] aren't marked, and the type then keeps the
+/// [`MAX_HORIZONTAL_BLOCKS`] or [`MAX_STYLES`] aren't marked, and the type then keeps the
 /// direction of its first character that shows. When that is vertical, a line of horizontal type
 /// marked as a Kumi block loses its mark, within the same limits. Characters that don't show
 /// ([`shows`]) don't change the direction. A format control ends no block of characters without the
 /// Kumi mark, and parts a Kumi block from the block after it as a space does.
-fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], totals: &mut BlockTotals) -> (bool, bool) {
+fn settle_direction(runs: &mut Vec<TextRun>, directions: &[(bool, usize)], totals: &mut TypeTotals) -> (bool, bool) {
     let first = directions.first().is_some_and(|(vertical, _)| *vertical);
     if directions.len() < 2 {
         return (first, false);
@@ -453,11 +510,24 @@ fn push_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle) {
     }
 }
 
+/// [`push_run`], a new run's style counted in `totals`: past [`MAX_STYLES`] the run keeps part of it
+/// ([`TypeTotals::kept`]) and `left_out` is set. Characters that join the last run count nothing.
+fn add_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle, totals: &mut TypeTotals, left_out: &mut bool) {
+    if text.is_empty() {
+        return;
+    }
+    let last = runs.last().filter(|r| r.inline.is_none()).map(|r| &r.style);
+    let style = totals.kept(style, last, left_out);
+    push_run(runs, text, style);
+}
+
 /// Give the last character of `runs` (with the variation selector after it) the manual kerning
 /// `kerning` (None: automatic), in a run of its own unless its run has one character, which joins
-/// the run before it when their styles match. False when there is no character or the last one ends a paragraph: the kerning is at
-/// the start of a line.
-fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>) -> bool {
+/// the run before it when their styles match. False when there is no character or the last one ends a
+/// paragraph: the kerning is at the start of a line. A new run's style is counted in `totals`, and
+/// that of a run joined to another no longer is: past [`MAX_STYLES`] the character stays as it is,
+/// and `left_out` is set.
+fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>, totals: &mut TypeTotals, left_out: &mut bool) -> bool {
     let Some(last) = runs.last_mut().filter(|r| r.inline.is_none()) else { return false };
     let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n') else { return false };
     if last.style.kerning == kerning {
@@ -466,6 +536,10 @@ fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>) -> bool {
     let base = last.text.chars().rev().nth(1).filter(|&b| predefined_cmap::variation_selector(c) && b != '\n');
     let own = c.len_utf8() + base.map_or(0, char::len_utf8);
     if last.text.len() > own {
+        if !totals.count(&last.style) {
+            *left_out = true;
+            return true;
+        }
         let own = last.text.split_off(last.text.len() - own);
         let style = CharStyle { kerning, ..last.style.clone() };
         runs.push(TextRun::new(own, style));
@@ -473,7 +547,11 @@ fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>) -> bool {
     }
     last.style.kerning = kerning;
     if let Some(one) = runs.pop() {
+        let (before, bytes) = (runs.len(), style_bytes(&one.style));
         push_run(runs, one.text, one.style);
+        if runs.len() == before {
+            totals.styles = totals.styles.saturating_sub(bytes);
+        }
     }
     true
 }
@@ -555,9 +633,9 @@ pub(super) struct TypeState {
     /// Between `Xb` and `XB`: the tab stops of the tab definition read so far.
     tabs: Option<Vec<TabStop>>,
     chars: usize,
-    /// The horizontal blocks marked in the text objects read so far, those of the definitions the
-    /// file holds included ([`Reader::lend_budgets`]).
-    pub(super) horizontal_blocks: BlockTotals,
+    /// The horizontal blocks marked and the bytes of the styles in the text objects read so far,
+    /// those of the definitions the file holds included ([`Reader::lend_budgets`]).
+    pub(super) totals: TypeTotals,
 }
 
 impl Default for TypeState {
@@ -580,7 +658,7 @@ impl Default for TypeState {
             cmaps: vec![],
             tabs: None,
             chars: 0,
-            horizontal_blocks: BlockTotals::default(),
+            totals: TypeTotals::default(),
         }
     }
 }
@@ -1140,7 +1218,7 @@ impl Reader<'_> {
         let Some(auto) = flag(auto) else { return };
         let Some(t) = self.text.as_mut() else { return };
         let kerning = (!auto).then(|| value.clamp(KERNING_RANGE.0, KERNING_RANGE.1));
-        let line_start = t.pending_break.is_some() || !set_last_kerning(&mut t.runs, kerning);
+        let line_start = t.pending_break.is_some() || !set_last_kerning(&mut t.runs, kerning, &mut self.type_state.totals, &mut t.styles_left_out);
         if line_start {
             t.kern_before = kerning;
         }
@@ -1242,12 +1320,12 @@ impl Reader<'_> {
             let end = at + c.len_utf8() + selector.map_or(0, char::len_utf8);
             let (rest, after) = (text.split_off(end), CharStyle { kerning_before: k, ..style.clone() });
             let own = text.split_off(at);
-            push_run(&mut t.runs, text, style.clone());
-            push_run(&mut t.runs, own, after);
-            push_run(&mut t.runs, rest, style);
+            add_run(&mut t.runs, text, style.clone(), &mut st.totals, &mut t.styles_left_out);
+            add_run(&mut t.runs, own, after, &mut st.totals, &mut t.styles_left_out);
+            add_run(&mut t.runs, rest, style, &mut st.totals, &mut t.styles_left_out);
             return;
         }
-        push_run(&mut t.runs, text, style);
+        add_run(&mut t.runs, text, style, &mut st.totals, &mut t.styles_left_out);
     }
 
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
@@ -1285,7 +1363,7 @@ impl Reader<'_> {
         if t.kind == 1 && (t.past_limit || all_areas > placed.len()) {
             self.warn(LINKED_AREAS_LEFT_OUT);
         }
-        let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.horizontal_blocks);
+        let (vertical, direction_left_out) = settle_direction(&mut t.runs, &t.directions, &mut self.type_state.totals);
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
@@ -1303,13 +1381,14 @@ impl Reader<'_> {
             paras.push(ParaRun { style: self.type_state.para.clone(), count: 1, tabs_version: 0 });
         }
         let last_para = paras.last().map(|r| r.style.clone()).unwrap_or_default();
-        let last_style = t.runs.last().map(|r| r.style.clone()).unwrap_or_default();
+        // The frames after the first are in the style of the story's last run.
+        let last_style = t.runs.last().filter(|_| placed.len() > 1).map(|r| r.style.clone()).unwrap_or_default();
         let mut story = Some((std::mem::take(&mut t.runs), paras));
         // The tab stops copied into the paragraphs and frames.
         let mut copied = 0;
         let mut nodes = Vec::with_capacity(placed.len());
         for (m, kind, paint, unread) in placed {
-            let mut obj = TextObject::point(kurbo::Point::ZERO, "", last_style.clone());
+            let mut obj = TextObject::point(kurbo::Point::ZERO, "", CharStyle::default());
             // Point type has no type path to paint.
             obj.type_path_paint = paint.filter(|_| !matches!(kind, TextKind::Point)).map(Box::new);
             obj.kind = kind;
@@ -1324,12 +1403,19 @@ impl Reader<'_> {
                         Err(paras) => obj.set_paragraph_styles(each_paragraph(paras, &mut copied, &mut t.tabs_left_out)),
                     }
                 }
-                None => obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out)),
+                None => {
+                    let style = self.type_state.totals.kept(last_style.clone(), None, &mut t.styles_left_out);
+                    obj.runs = vec![TextRun::new("", style)];
+                    obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out));
+                }
             }
             nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
         }
         if t.tabs_left_out {
             self.warn(TABS_LEFT_OUT);
+        }
+        if t.styles_left_out {
+            self.warn(STYLES_LEFT_OUT);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. A
@@ -1439,7 +1525,7 @@ mod tests {
 
     /// Settle the direction of a text object in `style` with the characters `parts`, each set with
     /// `TV` its flag: its runs, and what [`settle_direction`] gives.
-    fn settled(parts: &[(&str, bool)], style: &CharStyle, totals: &mut BlockTotals) -> (Marks, (bool, bool)) {
+    fn settled(parts: &[(&str, bool)], style: &CharStyle, totals: &mut TypeTotals) -> (Marks, (bool, bool)) {
         let mut t = LegacyText::default();
         for (text, vertical) in parts {
             push_run(&mut t.runs, text.to_string(), style.clone());
@@ -1461,7 +1547,7 @@ mod tests {
     fn the_block_limit_adds_up_over_text_objects() {
         let (marked, unmarked) = mixed_runs();
         let style = CharStyle::default();
-        let mut totals = BlockTotals { blocks: MAX_HORIZONTAL_BLOCKS - 2, styles: 0 };
+        let mut totals = TypeTotals { blocks: MAX_HORIZONTAL_BLOCKS - 2, styles: 0 };
         for left in [1, 0] {
             assert_eq!(settled(&MIXED, &style, &mut totals), (marked.clone(), (true, false)), "{left}");
             assert_eq!(totals.blocks, MAX_HORIZONTAL_BLOCKS - left);
@@ -1483,27 +1569,27 @@ mod tests {
         let each = style_bytes(&style);
         assert!(each >= MAX_FONT_NAME, "{each}");
         // A block inside a run cuts it twice.
-        let mut totals = BlockTotals { blocks: 0, styles: MAX_BLOCK_STYLES - 2 * each };
+        let mut totals = TypeTotals { blocks: 0, styles: MAX_STYLES - 2 * each };
         assert_eq!(settled(&MIXED, &style, &mut totals), (marked, (true, false)));
-        assert_eq!(totals, BlockTotals { blocks: 1, styles: MAX_BLOCK_STYLES });
+        assert_eq!(totals, TypeTotals { blocks: 1, styles: MAX_STYLES });
         assert_eq!(settled(&MIXED, &style, &mut totals), (unmarked.clone(), (true, true)));
         // A block that is a whole run copies nothing.
         let mut runs = vec![TextRun::new("A", style.clone()), TextRun::new("1", CharStyle { size: 9.0, ..style.clone() })];
         assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1)], &mut totals), (true, false));
         assert_eq!(runs.iter().map(|r| r.style.tate_chu_yoko).collect::<Vec<_>>(), [false, true]);
-        assert_eq!(totals, BlockTotals { blocks: 2, styles: MAX_BLOCK_STYLES });
+        assert_eq!(totals, TypeTotals { blocks: 2, styles: MAX_STYLES });
         // Past the total, a line of horizontal type marked as a Kumi block loses its mark.
         let kumi = CharStyle { tate_chu_yoko: true, ..style.clone() };
         let mut runs = vec![TextRun::new("A1\n", style.clone()), TextRun::new("Phone", kumi)];
         assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1), (true, 1), (false, 5)], &mut totals), (true, true));
         assert_eq!(runs.iter().map(|r| (r.text.as_str(), r.style.tate_chu_yoko)).collect::<Vec<_>>(), [("A1\nPhone", false)]);
-        assert_eq!(totals, BlockTotals { blocks: 3, styles: MAX_BLOCK_STYLES });
-        // A long font name with many blocks, fewer than the block limit.
-        let many = "1\t".repeat(MAX_BLOCK_STYLES / each);
-        assert!(many.len() / 2 < MAX_HORIZONTAL_BLOCKS);
-        let mut totals = BlockTotals::default();
+        assert_eq!(totals, TypeTotals { blocks: 3, styles: MAX_STYLES });
+        // Many blocks with room for half of them: none is marked.
+        let many = "1\t".repeat(100);
+        let room = TypeTotals::with_styles_left(100 * each);
+        let mut totals = room;
         let (runs, direction) = settled(&[("A", true), (&many, false)], &style, &mut totals);
-        assert_eq!((runs.len(), direction, totals), (1, (true, true), BlockTotals::default()));
+        assert_eq!((runs.len(), direction, totals), (1, (true, true), room));
         // The paints and dashes count as well.
         let plain = style_bytes(&CharStyle::default());
         let stops = vec![GradientStop::new(0.5, Color::BLACK); 100];
@@ -1518,12 +1604,58 @@ mod tests {
         }
     }
 
+    /// Past the file's total a run keeps the part of its style there is room for: first its font with
+    /// plain colors, then the colors alone. What it gives up isn't counted.
+    #[test]
+    fn a_style_past_the_total_keeps_its_plain_part() {
+        let named = |name: &str| Paint::Solid { color: Color::gray(0.25), swatch: Some(name.repeat(100)), tint: 0.5 };
+        let style = CharStyle {
+            font_family: "x".repeat(MAX_FONT_NAME),
+            size: 9.0,
+            kerning: Some(20.0),
+            fill: named("f"),
+            stroke: named("s"),
+            stroke_dash: Some(Dash { pattern: vec![1.0; 10], ..Dash::default() }),
+            ..CharStyle::default()
+        };
+        let color = Paint::solid(Color::gray(0.25));
+        let plain = CharStyle { fill: color.clone(), stroke: color, stroke_dash: None, ..style.clone() };
+        let (all, some) = (style_bytes(&style), style_bytes(&plain));
+        assert!(all > some, "{all} {some}");
+        let bare = CharStyle { font_family: CharStyle::default().font_family, ..plain.clone() };
+        for (room, expected) in [(all, &style), (all - 1, &plain), (some, &plain), (some - 1, &bare)] {
+            // Characters that join the last run count nothing, whichever part of the style it kept.
+            let (mut runs, mut totals, mut left_out) = (vec![], TypeTotals::with_styles_left(room), false);
+            for c in ["a", "b", "c"] {
+                add_run(&mut runs, c.into(), style.clone(), &mut totals, &mut left_out);
+            }
+            assert_eq!(runs, [TextRun::new("abc", expected.clone())], "{room}");
+            assert_eq!((totals.styles, left_out), (MAX_STYLES - room + style_bytes(expected), room < all), "{room}");
+        }
+        // Nor does type kerned one character at a time, once each character has joined the last run.
+        let unkerned = CharStyle { kerning: None, ..style.clone() };
+        let (mut runs, mut totals, mut left_out) = (vec![], TypeTotals::with_styles_left(2 * all), false);
+        for c in ["a", "b", "c", "d"] {
+            add_run(&mut runs, c.into(), unkerned.clone(), &mut totals, &mut left_out);
+            assert!(set_last_kerning(&mut runs, Some(20.0), &mut totals, &mut left_out), "{c}");
+        }
+        assert_eq!(runs, [TextRun::new("abcd", style.clone())]);
+        assert_eq!((totals.styles, left_out), (MAX_STYLES - all, false));
+        // A gradient is its first stop's color, a pattern black, and no paint stays none.
+        let stops = vec![GradientStop::new(0.0, Color::gray(0.5)), GradientStop::new(1.0, Color::BLACK)];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        assert_eq!(plain_paint(&gradient), Paint::solid(Color::gray(0.5)));
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        assert_eq!(plain_paint(&pattern), Paint::solid(Color::BLACK));
+        assert_eq!(plain_paint(&Paint::None), Paint::None);
+    }
+
     /// Four characters that East Asian fonts draw full-width fit in a block, and five do not:
     /// supplementary Kana and symbols too. Of Latin, Greek and Cyrillic letters eight fit.
     #[test]
     fn a_full_width_character_counts_as_two() {
         for c in ['\u{3042}', '\u{1b000}', '\u{20000}', '※', '℃', '①', 'Ⅳ', '→', '■', '★', '—', '…'] {
-            let (style, mut totals) = (CharStyle::default(), BlockTotals::default());
+            let (style, mut totals) = (CharStyle::default(), TypeTotals::default());
             let (four, five) = (c.to_string().repeat(4), c.to_string().repeat(5));
             let fits = settled(&[("A", true), (&four, false)], &style, &mut totals);
             assert_eq!(fits, (vec![("A".to_string(), false), (four, true)], (true, false)), "{c}");
@@ -1532,7 +1664,7 @@ mod tests {
         }
         for c in ['a', '1', 'é', '°', 'Ω', 'Я', '\u{ff71}'] {
             let eight = c.to_string().repeat(8);
-            let fits = settled(&[("A", true), (&eight, false)], &CharStyle::default(), &mut BlockTotals::default());
+            let fits = settled(&[("A", true), (&eight, false)], &CharStyle::default(), &mut TypeTotals::default());
             assert_eq!(fits, (vec![("A".to_string(), false), (eight, true)], (true, false)), "{c}");
         }
     }
@@ -1544,13 +1676,13 @@ mod tests {
         for c in ['\u{180b}', '\u{180f}', '\u{fe00}', '\u{e0067}', '\u{e0100}'] {
             let selector = c.to_string();
             let parts = [("A", true), ("1", false), (selector.as_str(), true), ("B", true)];
-            let block = settled(&parts, &CharStyle::default(), &mut BlockTotals::default());
+            let block = settled(&parts, &CharStyle::default(), &mut TypeTotals::default());
             let runs = vec![("A".to_string(), false), (format!("1{c}"), true), ("B".to_string(), false)];
             assert_eq!(block, (runs, (true, false)), "{c:?}");
             // One without the mark after a Kumi block parts it from the digits after it.
             let kumi = CharStyle { tate_chu_yoko: true, ..CharStyle::default() };
             let mut runs = vec![TextRun::new("1234", kumi), TextRun::new(format!("{c}56789B"), CharStyle::default())];
-            let direction = settle_direction(&mut runs, &[(true, 5), (false, 5), (true, 1)], &mut BlockTotals::default());
+            let direction = settle_direction(&mut runs, &[(true, 5), (false, 5), (true, 1)], &mut TypeTotals::default());
             assert_eq!(direction, (true, false), "{c:?}");
             let runs: Marks = runs.into_iter().map(|r| (r.text, r.style.tate_chu_yoko)).collect();
             let marked = [("1234".to_string(), true), (c.to_string(), false), ("56789".to_string(), true), ("B".to_string(), false)];
@@ -1563,7 +1695,7 @@ mod tests {
     #[test]
     fn characters_with_no_width_set_no_direction() {
         for c in [SOFT_HYPHEN, '\u{34f}', '\u{61c}', '\u{200b}', '\u{fe00}', '\u{feff}', '\u{e0100}'] {
-            let (style, mut totals) = (CharStyle::default(), BlockTotals::default());
+            let (style, mut totals) = (CharStyle::default(), TypeTotals::default());
             let c = c.to_string();
             let alone = settled(&[("A", true), (&c, false), ("B", true)], &style, &mut totals);
             assert_eq!(alone, (vec![(format!("A{c}B"), false)], (true, false)));
@@ -1574,7 +1706,7 @@ mod tests {
             // The digits on both sides are one block, which is too long.
             let long = settled(&[("1234", false), (&c, true), ("56789", false), ("A", true)], &style, &mut totals);
             assert_eq!(long, (vec![(format!("1234{c}56789A"), false)], (false, true)));
-            assert_eq!(totals, BlockTotals::default());
+            assert_eq!(totals, TypeTotals::default());
             let eight = format!("12/3{c}1/98");
             let inside = settled(&[("A", true), (&eight, false)], &style, &mut totals);
             assert_eq!(inside, (vec![("A".to_string(), false), (eight, true)], (true, false)));

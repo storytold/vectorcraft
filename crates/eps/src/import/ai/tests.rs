@@ -6429,18 +6429,126 @@ fn legacy_type_keeps_its_first_direction_when_a_horizontal_block_does_not_fit() 
     assert_eq!(runs.len(), 1);
 }
 
-/// The horizontal blocks of all the text objects in a file share 16 MiB for the copies of their
-/// styles: past it a text object's blocks stay unmarked, with a warning, and an object with short
-/// names after it is still marked. Type in symbols counts as well.
+/// [`super::read`] of `body` with room for `left` bytes of the styles of legacy type.
+fn read_with_styles_left(body: &str, left: usize) -> Structure {
+    match super::read::read_with_styles_left(stream(body).as_bytes(), left) {
+        Ok(r) => *r,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A fill in a spot color with a name of 1,000 bytes, more than the font names of a run hold.
+fn long_spot() -> String {
+    format!("1 0 0 0 ({}) 0 x", "n".repeat(1000))
+}
+
+/// The runs of `t`: the characters, the size, whether the fill has a swatch, and the kerning.
+fn runs_of(t: &vectorcraft_doc::TextObject) -> Vec<(&str, f64, bool, Option<f64>)> {
+    let linked = |p: &Paint| matches!(p, Paint::Solid { swatch: Some(_), .. });
+    t.runs.iter().map(|r| (r.text.as_str(), r.style.size, linked(&r.style.fill), r.style.kerning)).collect()
+}
+
+/// The runs of type in a file share one total for the bytes of their styles: past it a run keeps its
+/// characters, size and color, and loses its swatch, with one warning. Characters that go on in the
+/// style before them count nothing, and what was read before the total was reached stays whole.
+#[test]
+fn legacy_type_past_the_total_of_styles_keeps_its_characters_in_plain_colors() {
+    let sizes = "(a) Tx\n(b) Tx\n/_Helvetica 9 Tf\n(c) Tx\n/_Helvetica 10 Tf\n(d) Tx\n/_Helvetica 11 Tf";
+    let body = layer(&(point_type(&format!("{}\n{sizes}", long_spot()), "e") + &point_type("", "f")));
+    let ordinary = read_ok(&body);
+    assert_eq!(ordinary.warnings, Vec::<String>::new());
+    let texts = art_texts(&ordinary.doc);
+    let whole = [("ab", 12.0, true, None), ("c", 9.0, true, None), ("d", 10.0, true, None), ("e", 11.0, true, None)];
+    assert_eq!(texts.len(), 2);
+    assert_eq!(runs_of(&texts[0]), whole);
+    // Room for two of the names.
+    let r = read_with_styles_left(&body, 2500);
+    assert_eq!(r.warnings, [STYLES_LEFT_OUT]);
+    let limited = art_texts(&r.doc);
+    assert_eq!(limited.len(), 2);
+    assert_eq!(runs_of(&limited[0]), [whole[0], whole[1], ("d", 10.0, false, None), ("e", 11.0, false, None)]);
+    let color = |t: &vectorcraft_doc::TextObject, run: usize| t.runs[run].style.fill.color();
+    assert_eq!((color(&limited[0], 2), color(&limited[0], 3)), (color(&texts[0], 2), color(&texts[0], 3)));
+    assert!(color(&limited[0], 2).is_some());
+    // Type after it with an ordinary paint still fits.
+    assert_eq!(limited[1].runs, texts[1].runs);
+}
+
+/// The type in a file's symbols counts toward the same total as that on its layers.
+#[test]
+fn legacy_type_in_symbols_shares_the_total_of_styles() {
+    let object = point_type(&long_spot(), "a");
+    let defs = symbols(&(symbol("One", &object, 5) + &symbol("Two", &object, 5)));
+    let r = read_with_styles_left(&(defs + &layer(&object)), 1500);
+    fn texts(n: &Node) -> Vec<&vectorcraft_doc::TextObject> {
+        match &n.kind {
+            NodeKind::Text(t) => vec![&**t],
+            _ => n.children().into_iter().flatten().flat_map(|c| texts(c)).collect(),
+        }
+    }
+    let on_page = art(&r.doc);
+    let runs: Vec<_> = r.doc.symbols.iter().map(|s| &s.art).chain(&on_page).flat_map(|n| texts(n)).flat_map(runs_of).collect();
+    assert_eq!(runs, [("a", 12.0, true, None), ("a", 12.0, false, None), ("a", 12.0, false, None)]);
+    assert_eq!(r.warnings, [STYLES_LEFT_OUT]);
+}
+
+/// Manual kerning puts a character in a run of its own, and the frames of linked areas after the
+/// first hold the story's last style: past the total of styles the kerning is left out, and the
+/// frames stay, in plain colors.
+#[test]
+fn legacy_kerning_and_linked_frames_count_toward_the_total_of_styles() {
+    let kerned = layer(&point_type(&format!("{}\n(AB) Tx\n0 100 Tk", long_spot()), "C"));
+    let split = [("A", 12.0, true, None), ("B", 12.0, true, Some(100.0)), ("C", 12.0, true, None)];
+    for (left, warnings, expected) in [(3500, &[][..], &split[..]), (1500, &[STYLES_LEFT_OUT][..], &[("ABC", 12.0, true, None)][..])] {
+        let r = read_with_styles_left(&kerned, left);
+        let texts = art_texts(&r.doc);
+        assert_eq!(texts.len(), 1, "{left}");
+        assert_eq!(runs_of(&texts[0]), expected, "{left}");
+        assert_eq!(r.warnings, warnings, "{left}");
+    }
+    let area = |x: f64| format!("1 0 0 1 {x} 0 0 Tp\n{}n\nTP\n", rect_path(x, 0.0, x + 50.0, 40.0));
+    let style = format!("0 Tr\n{}\n/_Helvetica 12 Tf", long_spot());
+    let linked = layer(&format!("1 To\n{}{}{}{style}\n(a) Tx\nTO\n", area(0.0), area(60.0), area(120.0)));
+    for (left, warnings, swatches) in [(3500, &[][..], [true, true, true]), (2500, &[STYLES_LEFT_OUT][..], [true, true, false])] {
+        let r = read_with_styles_left(&linked, left);
+        let frames = art_frames(&r.doc);
+        let threads: Vec<usize> = r.doc.text_threads.iter().map(Vec::len).collect();
+        assert_eq!((frames.len(), threads), (3, vec![3]), "{left}");
+        let runs: Vec<_> = frames.iter().map(|(_, t)| runs_of(t)).collect();
+        let expected = ["a", "", ""].iter().zip(swatches).map(|(c, s)| vec![(*c, 12.0, s, None)]);
+        assert_eq!(runs, expected.collect::<Vec<_>>(), "{left}");
+        assert_eq!(r.warnings, warnings, "{left}");
+    }
+}
+
+/// A file whose every character is a run of its own opens whole.
+#[test]
+fn legacy_type_with_many_runs_keeps_every_style() {
+    let sizes = [8.0, 9.5];
+    let chars: String = (0..2000).map(|i| format!("/_Helvetica {} Tf\n(a) Tx\n", sizes[i % 2])).collect();
+    let r = legacy_read(&point_type(&format!("0 1 1 0 (Brick Red) 0 x\n{chars}/_Helvetica 8 Tf"), "a"));
+    assert_eq!(r.warnings, Vec::<String>::new());
+    let texts = art_texts(&r.doc);
+    assert_eq!(texts.len(), 1);
+    let runs = runs_of(&texts[0]);
+    assert_eq!(runs.len(), 2001);
+    for (i, run) in runs.iter().enumerate() {
+        assert_eq!(*run, ("a", sizes[i % 2], true, None), "{i}");
+    }
+}
+
+/// The horizontal blocks of all the text objects in a file count the copies of their styles toward
+/// the file's total: past it a text object's blocks stay unmarked, with a warning, and an object with
+/// short names after it is still marked. Type in symbols counts as well.
 #[test]
 fn legacy_horizontal_blocks_share_a_total_of_copied_styles() {
     // Each of the 100 blocks cuts the run twice, and each cut copies the name of the fill's swatch.
-    let object = |name: usize| {
-        let fill = format!("1 0 0 0 ({}) 0 x", "n".repeat(name));
-        point_type(&format!("{fill}\n1 TV\n(A) Tx\n0 TV"), &"1\\t".repeat(100))
-    };
-    let defs = symbols(&(symbol("One", &object(1 << 16), 5) + &symbol("Two", &object(1 << 16), 5)));
-    let doc = read_ok(&(defs + &layer(&object(1 << 16)))).doc;
+    let object = |fill: &str| point_type(&format!("{fill}\n1 TV\n(A) Tx\n0 TV"), &"1\\t".repeat(100));
+    let long = object(&long_spot());
+    // Room for the blocks of one object with the long name, and of one with a short name after it.
+    let left = 350_000;
+    let defs = symbols(&(symbol("One", &long, 5) + &symbol("Two", &long, 5)));
+    let doc = read_with_styles_left(&(defs + &layer(&long)), left).doc;
     fn marked_in(n: &Node) -> usize {
         match &n.kind {
             NodeKind::Text(t) => t.runs.iter().filter(|r| r.style.tate_chu_yoko).count(),
@@ -6449,7 +6557,7 @@ fn legacy_horizontal_blocks_share_a_total_of_copied_styles() {
     }
     let marked: Vec<_> = doc.symbols.iter().map(|s| marked_in(&s.art)).chain(art(&doc).iter().map(|n| marked_in(n))).collect();
     assert_eq!(marked, [100, 0, 0], "the two symbols, then the page");
-    let r = legacy_read(&format!("{}{}{}", object(1 << 16), object(1 << 16), object(8)));
+    let r = read_with_styles_left(&layer(&format!("{long}{long}{}", object("1 0 0 0 (Short) 0 x"))), left);
     let texts = art_texts(&r.doc);
     assert_eq!(texts.iter().map(|t| t.vertical).collect::<Vec<_>>(), [true, true, true]);
     let marked = |t: &vectorcraft_doc::TextObject| t.runs.iter().filter(|r| r.style.tate_chu_yoko).count();
@@ -7176,6 +7284,7 @@ fn legacy_linked_area_frames_cap_their_copied_tab_stops() {
 
 /// The warning when linked areas are left out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
+const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links of type past VectorCraft's limits were left out";
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
 
 /// The frames of linked areas times the characters of their story are kept to the reader's

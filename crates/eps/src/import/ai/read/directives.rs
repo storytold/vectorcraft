@@ -363,6 +363,7 @@ impl<'a> Reader<'a> {
             _ => return,
         };
         let name = self.names.bytes(&name);
+        let name = self.names.swatch(name);
         if !name.trim().is_empty() && !self.custom_colors.iter().any(|n| n.name == name) {
             // A gradient or pattern defined after it does not take its swatch's name.
             self.global_names.reserve(&name);
@@ -977,10 +978,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
-    /// checking envelopes and aligned dashes, and cutting type into horizontal blocks
-    /// ([`Reader::take_back_budgets`] takes back what is left).
+    /// checking envelopes and aligned dashes, cutting type into horizontal blocks and the styles of
+    /// its runs ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
-        sub.type_state.horizontal_blocks = self.type_state.horizontal_blocks;
+        sub.type_state.totals = self.type_state.totals;
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
@@ -989,7 +990,7 @@ impl<'a> Reader<'a> {
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
-        self.type_state.horizontal_blocks = sub.type_state.horizontal_blocks;
+        self.type_state.totals = sub.type_state.totals;
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
