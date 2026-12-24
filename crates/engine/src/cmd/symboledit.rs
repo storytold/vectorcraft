@@ -693,7 +693,7 @@ pub(crate) fn sync_text_layout(
     if let Some(edit) = &mut d.symbol_edit {
         edit.changed = true;
     }
-    super::brushsym::derive_variants(d);
+    super::brushsym::derive_variants(d, wrap)?;
     Ok(true)
 }
 
@@ -847,7 +847,7 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         e.group = group;
     }
     // Before connectors, wrapped type and dimensions measure the instances of the symbol's variants.
-    super::brushsym::derive_variants(d);
+    super::brushsym::derive_variants(d, wrap)?;
     Ok(snapped)
 }
 

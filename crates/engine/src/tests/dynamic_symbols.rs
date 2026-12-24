@@ -2047,6 +2047,53 @@ fn a_cut_instance_with_a_replaced_nested_symbol_is_pasted_linked() {
     assert_eq!(s.doc().unwrap().doc.symbols.len(), 3);
 }
 
+/// A cut instance pasted after its replacement symbol was renamed to a numbered copy of its name, which
+/// the paste uses, stays linked with the renamed symbol as its replacement.
+#[test]
+fn a_cut_instance_is_pasted_linked_after_its_replacement_symbol_was_numbered() {
+    let mut s = session();
+    let (inst, _) = card(&mut s);
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [inst.0]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("symbol.options", &json!({"name": "Star", "newName": "Star 2"})).unwrap();
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    assert_eq!((pixel(&s, 30, 30), pixel(&s, 80, 30)), (RED, BLUE));
+    assert_eq!(listed(&mut s), (["Star 2", "Dot", "Card"].map(String::from).to_vec(), json!(2)));
+    let variants = s.doc().unwrap().doc.symbol_variants();
+    assert_eq!(variants.iter().map(|(_, v)| v.swaps[0].symbol.as_str()).collect::<Vec<_>>(), ["Star 2"]);
+}
+
+/// Area type in a dynamic symbol's art flows around the new symbol where a nested wrap object is
+/// replaced for one instance, also after a later edit of the symbols, and around the symbol's own
+/// nested one in the symbol. Type that already flows around its replacement is not laid out again.
+#[test]
+fn area_type_flows_around_a_replaced_nested_wrap_object() {
+    let mut s = session();
+    card(&mut s);
+    let area = json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 6, "area": {"width": 100, "height": 60}});
+    let text = id(&s.execute("text.create", &area).unwrap());
+    let dot = id(&s.execute("symbol.place", &json!({"name": "Dot", "x": 50, "y": 30})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [dot.0]})).unwrap();
+    let inst = id(&s.execute("symbol.new", &json!({"name": "Note", "ids": [text.0, dot.0], "type": "dynamic"})).unwrap());
+    s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [1]})).unwrap();
+    // The widths of what the type of a symbol's art keeps out of, in points.
+    let widths = |s: &Session, name: &str| {
+        let d = &s.doc().unwrap().doc;
+        let art = &d.symbols.iter().find(|y| y.name == name).unwrap().art;
+        let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("the area type") };
+        t.wrap.iter().map(|w| w.path.bounds().unwrap().width().round()).collect::<Vec<_>>()
+    };
+    assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![40.0], vec![20.0]));
+    // Compared with an empty document, every symbol is new.
+    let (empty, mut same) = (Document::new(1.0, 1.0), s.doc().unwrap().doc.clone());
+    crate::cmd::refresh_symbol_variants(&empty, &mut same, &mut crate::cmd::textwrap::WrapRefreshBudget::spent()).unwrap();
+    assert_eq!(same.symbols, s.doc().unwrap().doc.symbols);
+    let other = square(&mut s, 150.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [other.0]})).unwrap();
+    assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![40.0], vec![20.0]));
+}
+
 /// Pasting a cut instance after its symbol's art was put in another order keeps what the instance
 /// showed, as an instance of an ordinary symbol.
 #[test]
@@ -2190,6 +2237,35 @@ fn a_pasted_template_repeaters_source_keeps_its_own_name() {
             assert_eq!(spec.transforms(Some(doc)).len(), copies, "{what}");
         }
     }
+}
+
+/// Copied type is measured again after the fonts change. The unnamed source of a Template Repeater
+/// copied with it stays unnamed and linked, and the clipboard holds no other symbols than before.
+#[test]
+fn a_copied_template_source_stays_unnamed_when_copied_type_is_measured_again() {
+    let mut s = session();
+    let repeater = template_of_a_changed_instance(&mut s);
+    let (copies, _) = copies_and_source(&s, repeater);
+    let text = id(&s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ink"})).unwrap());
+    s.execute("select.set", &json!({"ids": [repeater.0, text.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let names = |s: &Session| s.clipboard.symbols.iter().map(|y| y.name.clone()).collect::<Vec<_>>();
+    let held = names(&s);
+    let copied = |s: &mut Session| match s.clipboard.nodes.iter_mut().find_map(|n| if let NodeKind::Text(t) = &mut n.kind { Some(t) } else { None }) {
+        Some(t) => t.cached_bounds.replace(Rect::new(0.0, 0.0, 1.0, 1.0)),
+        None => panic!("type was copied"),
+    };
+    let bounds = copied(&mut s);
+    s.clipboard.type_measured.set(u64::MAX);
+    assert!(!s.poll_fonts(), "nothing waits");
+    let widths = [bounds, copied(&mut s)].map(|b| b.expect("measured").width());
+    assert!((widths[0] - widths[1]).abs() < 1e-6, "the copied type was measured: {widths:?}");
+    assert_eq!(names(&s), held);
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let repeats = |id: &NodeId| matches!(node(&s, *id).kind, NodeKind::Repeat(_));
+    let pasted = s.doc().unwrap().selection.objects.iter().copied().find(repeats).unwrap();
+    let (count, source) = copies_and_source(&s, pasted);
+    assert_eq!((count, source.name), (copies, None));
 }
 
 /// Pasted after its symbol's objects moved, the source draws an ordinary symbol and takes the dynamic

@@ -1170,6 +1170,8 @@ impl<'a> Reader<'a> {
                 self.doc.set_symbol_variant(&named, Some(&v));
             }
         }
+        // A symbol made a variant after one that has it as a replacement can end that one's link.
+        self.doc.drop_broken_variants();
     }
 
     /// Drop the object just read when it is an envelope's own: a group on `%_` lines, before the

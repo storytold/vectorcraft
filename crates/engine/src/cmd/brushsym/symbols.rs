@@ -6,7 +6,7 @@ use super::{
     color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
     switch_or,
 };
-use crate::cmd::edit::roots_in_paint_order;
+use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::VariantBases;
 
 // ---------- symbols ----------
@@ -545,7 +545,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         {
             // A static symbol's instances drop their own appearance changes and replaced nested symbols.
             sym.dynamic = dynamic;
-            super::variants::derive_variants(d);
+            super::variants::derive_variants(d, &mut WrapRefreshBudget::new())?;
             fit_overrides(d, &instances_of(d, Some(&final_name)));
         }
         // Turning it on snaps the art and the instances at actual size when the edit ends
@@ -861,7 +861,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         // A nested symbol replaced for one instance stays replaced while the new art has it.
-        super::variants::derive_variants(d);
+        super::variants::derive_variants(d, &mut WrapRefreshBudget::new())?;
         // Each instance keeps its appearance changes to the objects the new art still has.
         fit_overrides(d, &instances);
         if keep_art {

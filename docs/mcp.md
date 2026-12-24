@@ -8533,17 +8533,19 @@ already walks Image Trace. Short agent entry points:
   ([VectorCraft follows the reference manual here](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=185)).
   The rest is VectorCraft's own rule. The new symbol is drawn at its own size where the nested one stood, with the same
   rotation, scale and shear, and without the nested instance's own changes to objects of the old symbol. The canvas,
-  every export, Expand, Break Link and the bounds use the replacement. The instance stays linked: an edit of the dynamic
-  symbol reshapes it and keeps each replacement whose path still names a symbol instance, and a renamed symbol is
-  followed. Deleting the replacement symbol, or replacing the nested instance by its own symbol, shows the symbol's own
-  art again. `path` reaches the instances in the symbol's art and its groups, not those in the symbols they show. It is
-  refused, and nothing changes, for a static symbol, for a `path` that names no symbol instance, and for a symbol that
-  is the dynamic symbol or holds an instance of it. `symbol.list` and the Symbols panel list the dynamic symbol alone,
-  counting such instances as its own. The Links panel and `links.list`, Find Font and Document Info count the links and
-  the type of the symbol's art once, and a change of one reaches those instances. An instance pasted
-  into another document, a symbol library whose symbols hold such an instance, and an `.ai` file opened in another app
-  show the replacement through an ordinary symbol of its own. In three cases an instance looks the same but is no longer
-  linked, so later edits of the dynamic symbol do not reach it.
+  every export, Expand, Break Link and the bounds use the replacement, and area type in the art flows around a replacement
+  that is a wrap object. The instance stays linked: an edit of the dynamic symbol reshapes it and keeps
+  each replacement whose path still names a symbol instance, and a renamed symbol is followed. Deleting the replacement
+  symbol, or replacing the nested instance by its own symbol, shows the symbol's own art again. `path` reaches
+  the instances in the symbol's art and its groups, not those in the symbols they show. It is refused, and nothing changes,
+  for a static symbol, for a `path` that names no symbol instance, and for a symbol that is the dynamic symbol or holds
+  an instance of it. `symbol.list` and the Symbols panel list the dynamic symbol alone, counting such instances as
+  its own. The Links panel and `links.list`, Find Font and Document Info count the links and the type of the symbol's art
+  once, and a change of one reaches those instances. An instance pasted into another document, a symbol library whose
+  symbols hold such an instance, and an `.ai` file opened in another app show the replacement through an ordinary
+  symbol of its own. An `.ai` file holds the instance as plain art instead when it cannot keep the instance as a symbol,
+  as with any symbol whose art is painted with a pattern. In three cases an instance looks the same but is no
+  longer linked, so later edits of the dynamic symbol do not reach it.
   First, when an `.ai` file is written from a symbol whose art has an empty path or an empty compound path before the
   replaced instance (or anywhere directly in that art when the instance is its only other object), or has the instance
   in a clipping group that the file cannot write with its objects in their places (its clipping object is not a path or

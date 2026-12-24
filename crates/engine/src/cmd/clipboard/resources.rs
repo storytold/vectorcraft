@@ -1710,10 +1710,14 @@ impl Clipboard {
                             o.give(d, &name);
                         }
                         // Its base symbol is this document's own, while the document still has it as a
-                        // dynamic symbol with the replaced objects in their places.
-                        let of = |v: &&vectorcraft_doc::SymbolVariant| same_doc && d.variant_holds(&def.art, v);
-                        if let Some(v) = self.symbol_variants.get(&def.name).filter(of) {
-                            d.set_symbol_variant(&name, Some(v));
+                        // dynamic symbol with the replaced objects in their places. The replacements
+                        // take the names their symbols, which are placed before it, have here.
+                        let linked = self.symbol_variants.get(&def.name).filter(|_| same_doc).cloned().map(|mut v| {
+                            v.swaps.iter_mut().for_each(|swap| swap.symbol = out.relink.renamed(Res::Symbol, &swap.symbol));
+                            v
+                        });
+                        if let Some(v) = linked.filter(|v| d.variant_holds(&def.art, v)) {
+                            d.set_symbol_variant(&name, Some(&v));
                         }
                         added_symbols.insert(name);
                     }

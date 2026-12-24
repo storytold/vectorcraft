@@ -684,7 +684,14 @@ fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRef
     Ok(updated.map(Arc::new))
 }
 
-fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+/// Resolve Text Wrap in stored art `art`, `before` with some of its objects changed. The art stays as
+/// it is when none of those is a wrap object or area type.
+pub(crate) fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    if same_stored_wrap_inputs(before, &art) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+}
+
+/// Does stored art `art` have the very wrap objects and area type that `before` has?
+pub(crate) fn same_stored_wrap_inputs(before: &Arc<Node>, art: &Arc<Node>) -> bool {
     fn roots(root: &Arc<Node>) -> &[Arc<Node>] {
         if matches!(root.kind, NodeKind::Group { clip: false, .. }) {
             root.children().map_or(&[][..], Vec::as_slice)
@@ -692,7 +699,7 @@ fn refresh_changed_stored_wrap(before: &Arc<Node>, art: Arc<Node>, wrap: &mut Wr
             std::slice::from_ref(root)
         }
     }
-    if vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(&art)) { Ok(art) } else { refresh_stored_wrap(art, wrap) }
+    vectorcraft_doc::text::same_wrap_inputs(roots(before), roots(art))
 }
 
 fn refresh_stored_backdrops(

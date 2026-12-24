@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::hash::{Hash as _, Hasher as _};
 
-use vectorcraft_doc::{SymbolSwap, SymbolVariant, symbol_overrides};
+use vectorcraft_doc::{SymbolSwap, SymbolVariant, TextKind, symbol_overrides};
 
 use super::symbols::{art_symbols, rename_everywhere, selected_instances};
 use super::{
@@ -14,6 +14,8 @@ use super::{
     json, named_ids, set_natural_size,
 };
 use crate::cmd::clipboard::{SymbolOptions, resources::same_but_ids};
+use crate::cmd::repeater::{refresh_changed_stored_wrap, same_stored_wrap_inputs};
+use crate::cmd::textwrap::WrapRefreshBudget;
 
 /// Instances, and the path of a nested instance in their symbol's art: `None` for the command's `path`.
 type NestedTarget = (Vec<NodeId>, Option<Vec<u32>>);
@@ -81,8 +83,9 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         plan.push((*id, base.to_string(), swaps));
     }
     crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
+        let mut wrap = WrapRefreshBudget::new();
         for (id, base, swaps) in &plan {
-            let to = if swaps.is_empty() { base.clone() } else { variant_for(d, base, swaps)? };
+            let to = if swaps.is_empty() { base.clone() } else { variant_for(d, base, swaps, &mut wrap)? };
             show_symbol(d, *id, &to);
         }
         Ok(((), plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id))))
@@ -116,15 +119,35 @@ fn variant_name(base: &str, swaps: &[SymbolSwap]) -> String {
     format!("{base} [{} replaced, {:016x}]", swaps.len(), hash.finish())
 }
 
+/// `art` without what a layout around wrap objects gives its area type: the wrap shapes, and the
+/// measured bounds of type that is no wrap object itself.
+fn without_wrap(art: &Arc<Node>) -> Arc<Node> {
+    fn strip(n: &mut Arc<Node>) {
+        let n = Arc::make_mut(n);
+        let measured = n.extras().wrap.is_some();
+        if let NodeKind::Text(t) = &mut n.kind
+            && matches!(t.kind, TextKind::Area { .. })
+        {
+            t.wrap.clear();
+            t.cached_bounds = t.cached_bounds.filter(|_| measured);
+        }
+        n.children_mut().into_iter().flatten().for_each(strip);
+    }
+    let mut art = art.clone();
+    strip(&mut art);
+    art
+}
+
 /// The variant of symbol `base` with exactly `swaps`: the document's, else a new one.
-fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap]) -> Result<String> {
+fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut WrapRefreshBudget) -> Result<String> {
     if let Some((name, _)) = d.symbol_variants().into_iter().find(|(_, v)| v.of == base && v.swaps == swaps) {
         return Ok(name);
     }
     let sym = d.symbols.iter().find(|s| s.name == base).ok_or_else(|| EngineError::Other(format!("no symbol named `{base}`")))?;
     let (art, dynamic) = (sym.art.clone(), sym.dynamic);
     let name = d.unique_symbol_name(&variant_name(base, swaps));
-    let art = d.art_with_swaps(&art, swaps);
+    // Its area type flows around the new symbols that are wrap objects, or are in one, as on the canvas.
+    let art = refresh_changed_stored_wrap(&art, d.art_with_swaps(&art, swaps), wrap)?;
     let art = Arc::new(d.reid_with_connectors(&art));
     d.symbols.push(Symbol { name: name.clone(), art, dynamic });
     SymbolOptions::of(d, base).give(d, &name);
@@ -144,23 +167,22 @@ const SETTINGS: [&str; 6] = [
 
 /// Work the variants out again after an edit of `before` that changed a symbol or a setting of one
 /// ([`derive_variants`]). A document without variants is left at once.
-pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>) {
+pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>, wrap: &mut WrapRefreshBudget) -> Result<()> {
     if !doc.unknown.contains_key(vectorcraft_doc::SYMBOL_VARIANTS) {
-        return;
+        return Ok(());
     }
     let same = before.symbols.len() == doc.symbols.len()
         && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
         && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k));
-    if !same {
-        derive_variants(Arc::make_mut(doc));
-    }
+    if same { Ok(()) } else { derive_variants(Arc::make_mut(doc), wrap) }
 }
 
 /// Give each variant its base symbol's art, with the variant's replacements in it, and its base's
 /// Symbol Options and type. A replacement goes, and the symbol's own nested symbol shows again, when
 /// its object is no longer a symbol instance, its symbol is gone, that symbol now holds the base, or
-/// the base became static. The instances of a variant left without replacements are the base's.
-pub(crate) fn derive_variants(d: &mut Document) {
+/// the base became static. The instances of a variant left without replacements are the base's. Fails
+/// when flowing area type around the replacements exceeds the limit of `wrap`.
+pub(crate) fn derive_variants(d: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<()> {
     let mut plain = vec![];
     for (name, mut v) in d.symbol_variants() {
         let Some(base) = d.symbols.iter().find(|s| s.name == v.of) else { continue };
@@ -177,7 +199,10 @@ pub(crate) fn derive_variants(d: &mut Document) {
         }
         SymbolOptions::of(d, &v.of).give(d, &name);
         let Some(own) = d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone()) else { continue };
-        let art = d.art_with_swaps(&art, &v.swaps);
+        // Type that already flows around the replacements is not laid out again.
+        let swapped = d.art_with_swaps(&art, &v.swaps);
+        let flows = !same_stored_wrap_inputs(&art, &swapped) && same_but_ids(&[without_wrap(&own)], &[without_wrap(&swapped)]);
+        let art = if flows { own.clone() } else { refresh_changed_stored_wrap(&art, swapped, wrap)? };
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
         let art = if same { own } else { Arc::new(d.reid_with_connectors(&art)) };
@@ -192,6 +217,7 @@ pub(crate) fn derive_variants(d: &mut Document) {
         show_everywhere(d, &plain);
         drop_unused_variants(d);
     }
+    Ok(())
 }
 
 /// Name the variants again after symbol `renamed` took that name ([`variant_name`]), those of it and

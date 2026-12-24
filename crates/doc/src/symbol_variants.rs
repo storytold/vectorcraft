@@ -87,7 +87,8 @@ fn has_unnamed_template_source<'b>(n: &Node, base: &dyn Fn(&str) -> Option<&'b s
         || n.children().into_iter().flatten().any(|c| has_unnamed_template_source(c, base))
 }
 
-/// The symbols that the instances in `n` (its opacity masks included) show.
+/// The symbols that the instances in `n` (its opacity masks included) show. An inline graphic of type
+/// is no instance: a symbol may show itself inline, as an empty slot ([`Document::inline_art_bounds`]).
 fn placed_symbols(n: &Node) -> Vec<&str> {
     let mut out = vec![];
     crate::swatches::walk_with_masks(n, &mut |c| {
@@ -159,12 +160,17 @@ impl Document {
     }
 
     /// Can a symbol with art `art` be the variant `v`? Its base symbol must be a dynamic symbol that no
-    /// replacement is or holds. The paths of `v` must still name the objects of the base symbol's art
-    /// that they name in `art`. The objects beside each one on the path must be of the same kinds. Those
-    /// that are not replaced must show the same symbols, and each replaced one must stand where its
-    /// replacement does. Two replacements of one object never hold.
+    /// replacement is or holds, and the document must have every replacement's symbol. The paths of `v`
+    /// must still name the objects of the base symbol's art that they name in `art`. The objects beside
+    /// each one on the path must be of the same kinds. Those that are not replaced must show the same
+    /// symbols, and each replaced one must stand where its replacement does. Two replacements of one
+    /// object never hold.
     pub fn variant_holds(&self, art: &Node, v: &SymbolVariant) -> bool {
         let Some(base) = self.symbols.iter().find(|s| s.name == v.of).filter(|s| s.dynamic) else { return false };
+        let named: HashSet<&str> = self.symbols.iter().map(|s| s.name.as_str()).collect();
+        if !v.swaps.iter().all(|swap| named.contains(swap.symbol.as_str())) {
+            return false;
+        }
         // The replaced objects by the path of the group they are in, as their places in it.
         let mut swapped: HashMap<&[u32], HashSet<usize>> = HashMap::new();
         for swap in &v.swaps {
@@ -211,6 +217,21 @@ impl Document {
                         && own.iter().zip(copy).enumerate().all(|(i, (own, copy))| here.is_some_and(|at| at.contains(&i)) || alike(own, copy))
                 })
         }) && !self.symbols_hold(v.swaps.iter().map(|swap| swap.symbol.as_str()), &v.of)
+    }
+
+    /// Make each stored variant that does not hold with all the others stored an ordinary symbol
+    /// ([`Self::variant_holds`]), its art as it is. One pass is enough: with fewer variants, no other
+    /// one stops holding.
+    pub fn drop_broken_variants(&mut self) {
+        let Some(stored) = self.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object()) else { return };
+        let holds = |name: &str| {
+            let (Some(v), Some(sym)) = (self.symbol_variant(name), self.symbols.iter().find(|s| s.name == name)) else { return false };
+            self.variant_holds(&sym.art, &v)
+        };
+        let broken: Vec<String> = stored.keys().filter(|name| !holds(name)).cloned().collect();
+        for name in broken {
+            self.set_symbol_variant(&name, None);
+        }
     }
 
     /// The document's variants with their names, in name order (empty for most documents).
@@ -426,6 +447,36 @@ mod tests {
         assert!(d.variant_holds(&art, &v));
         assert!(d.art_holds_symbol(&d.symbols[2].art, "Star"));
         assert!(!d.art_holds_symbol(&d.symbols[2].art, "Dot"));
+    }
+
+    /// A variant does not hold in a document without the symbol of one of its replacements.
+    #[test]
+    fn a_variant_with_a_missing_replacement_symbol_does_not_hold() {
+        let mut d = doc();
+        let v = d.symbol_variant("Card variant").unwrap();
+        let art = d.art_with_swaps(&d.symbols[0].art, &v.swaps);
+        assert!(d.variant_holds(&art, &v));
+        d.symbols[2].name = "Star 2".into();
+        assert!(!d.variant_holds(&art, &v));
+    }
+
+    /// A replacement that another stored variant makes an instance of the base symbol ends the first
+    /// one's link, whichever was stored first. The other one stays linked, and no art changes.
+    #[test]
+    fn a_variant_broken_by_another_one_becomes_an_ordinary_symbol() {
+        let mut d = doc();
+        let swap =
+            |symbol: &str| SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: symbol.into(), scale: [1.0, 1.0] }] };
+        let art = Arc::new(Node::group(NodeId(1), vec![instance(2, "Card variant")]));
+        d.symbols.push(Symbol { name: "Outer".into(), art: art.clone(), dynamic: true });
+        d.set_symbol_variant("Card variant", None);
+        assert!(d.variant_holds(&art, &swap("Card variant")), "the replacement is an ordinary symbol so far");
+        d.set_symbol_variant("Outer", Some(&swap("Card variant")));
+        d.set_symbol_variant("Card variant", Some(&swap("Star")));
+        let symbols = d.symbols.clone();
+        d.drop_broken_variants();
+        assert_eq!(d.symbol_variants(), [("Card variant".to_string(), swap("Star"))]);
+        assert_eq!(d.symbols, symbols);
     }
 
     /// A much larger replacement of a tiny nested instance holds when both matrices are rounded to ten
