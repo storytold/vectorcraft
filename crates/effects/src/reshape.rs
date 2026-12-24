@@ -7021,9 +7021,15 @@ impl WarpedImages {
     }
 
     /// Can `art` be measured by the pieces of the images under it that this table lists: does it have
-    /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])?
+    /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])? That limit
+    /// refuses the art when it does not: an effect placed by the bounds of the images unbent would
+    /// put the art elsewhere, also when a later effect leaves an image without pieces ([`image_cut`]).
     fn measures(&self, art: &Node) -> bool {
-        !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) && vectorcraft_doc::live::has_work_room(self.pieces(art))
+        if self.images.is_empty() || !self.fits(art, crate::distort::MAX_COPY_OBJECTS) {
+            return false;
+        }
+        let pieces = self.pieces(art);
+        vectorcraft_doc::live::has_work_room(pieces) || vectorcraft_doc::live::reserve_copy_work(pieces)
     }
 
     /// How many objects the pieces of the images under `n` that this table lists are. An image that
