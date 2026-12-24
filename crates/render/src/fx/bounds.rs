@@ -375,8 +375,21 @@ fn paints(item: &AppearanceItem) -> bool {
 /// spreading what it paints, [`item_bounds`]), with strokes measured as
 /// [`Node::visual_bounds_with`] measures them, without the reach of `n`'s own raster effects
 /// (symbol instances measured by their art from `symbols`): what Rasterize makes its image over.
+/// The marks that the copies of `n` carry count.
 pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    if let Some(art) = marked_path_art(symbols, n) {
+        return drawn_bounds(symbols, &art);
+    }
     drawn_bounds_ran(symbols, n, None)
+}
+
+/// The art of `n`, a path or compound path whose copies carry crop marks: a group of the copies and
+/// their marks with the effects around all of them. `None` for any other object: the art that other
+/// objects are measured by has their copies' marks in it.
+fn marked_path_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let marked = path && effects::has_crop_marks(n) && !effects::has_outer_crop_marks(n);
+    marked.then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
 }
 
 /// [`drawn_bounds`], with `ran`, [`ran`] of `n`, when the caller has it.
@@ -649,14 +662,17 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
 }
 
 /// [`drawn_bounds`] of `n` grown by how far its own raster effects paint past them. With Crop
-/// Marks, the [`drawn_bounds`] of its art: the marks and the object, which paints its own raster
-/// effects inside the art.
+/// Marks, the bounds of its art: the marks, around the whole object or each copy, and the object,
+/// which paints its own raster effects inside the art.
 pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if let Some(art) = effects::crop_marks_art(Some(symbols.document()), n) {
         return drawn_bounds(symbols, &art);
     }
     if let Some((stage, maps)) = rasterize_stage(symbols.document(), n) {
         return staged_reach(&maps, painted_reach(symbols, &stage)?);
+    }
+    if let Some(art) = marked_path_art(symbols, n) {
+        return painted_reach(symbols, &art);
     }
     let ran = ran(symbols.document(), n);
     let b = drawn_bounds_ran(symbols, n, Some(&ran))?;
@@ -675,13 +691,10 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
     if let Some(art) = effects::crop_marks_art(Some(doc), n) {
         return drawn_outline(symbols, art.children()?.first()?);
     }
-    // The marks that the object's copies carry are no part of its outline.
-    if effects::has_crop_marks(n) {
-        return drawn_outline(symbols, &effects::without_crop_marks(n));
-    }
     if has_object_fx(n) {
         let art = Renderer::new().fx_art(symbols, &Arc::new(n.clone()), false);
-        // Nor are those that the copies of its members carry.
+        // The marks that the object's copies and those of its members carry are no part of its
+        // outline.
         return effects::clip_outline(&effects::without_carried_marks(&art));
     }
     match &n.kind {
@@ -704,9 +717,6 @@ pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, le
             Some(object) => drawn_outlines(doc, symbols, object, left, out),
             None => Some(()),
         };
-    }
-    if effects::has_crop_marks(n) {
-        return drawn_outlines(doc, symbols, &effects::without_crop_marks(n), left, out);
     }
     if has_object_fx(n) {
         let makes_art = effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n);

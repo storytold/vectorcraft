@@ -1244,7 +1244,7 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
     }
     let moves = transform_moves(&geometry_effects(n))?;
     let marks = match crate::reshape::copied_raster_at(n) {
-        Some(t) => crate::marks::marks_apart(n, t, || reshape(Some(d), n, None))?,
+        Some(t) => crate::marks::marks_apart(d, n, t, || reshape(Some(d), n, None))?,
         None => vec![],
     };
     let mut plain = n.clone();
@@ -1283,8 +1283,8 @@ fn moved_type_group(d: &Document, n: &Node) -> Option<Node> {
 /// them. The crop marks that the copies carry go above them ([`crate::marks::marks_apart`]). `None`
 /// when no type stays type, and for a group or layer whose copies each carry the raster effects
 /// listed before their Transform effect ([`crate::outer_effects`]) or marks that the other copies'
-/// reach, and a clip group or clipping layer whose copies carry marks, which are baked as the canvas
-/// draws them ([`evaluate_container`]).
+/// marks or something in it that paints past its marks can reach, and a clip group or clipping layer
+/// whose copies carry marks, which are baked as the canvas draws them ([`evaluate_container`]).
 fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     fn keep(d: &Document, n: &mut Node, moves: &[serde_json::Value], clipping: bool, kept: &mut bool) {
         if !clipping {
@@ -1332,7 +1332,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     }
     let marks = match crate::reshape::copied_container_raster_at(n) {
         Some(_) if n.clips() => return None,
-        Some(t) => crate::marks::marks_apart(n, t, || evaluate_container(Some(d), n))?,
+        Some(t) => crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))?,
         None => vec![],
     };
     let mut m = crate::reshape::evaluated(Some(d), n);

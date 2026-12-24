@@ -56,9 +56,10 @@ use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
-    has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
-    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage,
-    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects, without_carried_marks, without_crop_marks,
+    has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_outer_crop_marks,
+    has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints,
+    raster_effects, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects, without_carried_marks,
+    without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -1543,11 +1544,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// geometry effects or potentially trimmed strokes is evaluated as the renderer evaluates it
     /// ([`expanded_live_group`]). Its evaluated art keeps those objects' geometry effects.
     /// The flag is set when trimming is the only reason to use the evaluated art.
-    /// The art is without the object's crop marks, those that its copies carry included.
+    /// The art is without the crop marks around the whole object. Those that its copies carry are in
+    /// it, as they count against the limits on copied art: callers take them out
+    /// ([`without_carried_marks`]).
     /// `None` when no evaluation is needed, and for a symbol instance past [`MAX_INSTANCES`].
     fn own_art(&self, n: &Node) -> Option<(Node, bool)> {
-        if has_crop_marks(n) {
-            return self.own_art(&without_crop_marks(n));
+        if has_outer_crop_marks(n) {
+            return self.own_art(&without_outer_crop_marks(n));
         }
         let doc = Some(self.symbols.document());
         // A symbol instance with a 3D effect of its own counts toward MAX_INSTANCES before its art is built.

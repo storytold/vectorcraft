@@ -966,13 +966,14 @@ fn hidden_paint_on_copies_past_the_budget_refuses_expanding() {
 }
 
 /// Expand Brush Strokes on such a shape whose brushed stroke draws nothing, for want of a paint, a
-/// width or painted art in its brush, keeps the shape editable with its shadow and its Transform effect.
+/// width or painted art above 0% opacity in its brush, keeps the shape editable with its shadow and
+/// its Transform effect.
 #[test]
 fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
     use vectorcraft_doc::Appearance;
 
-    for silent in ["width", "paint", "no art", "unpainted art"] {
+    for silent in ["width", "paint", "no art", "art at 0% opacity", "unpainted art"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         for (effect, params) in
@@ -995,6 +996,13 @@ fn expanding_a_silent_brush_keeps_the_effects_that_a_compounds_copies_carry() {
                     }
                     "no art" => {
                         let art = vectorcraft_doc::Node::path(NodeId(0), craft_geom::PathData::new(vec![]), black);
+                        Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
+                    }
+                    "art at 0% opacity" => {
+                        let tile = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0));
+                        let dot = vectorcraft_doc::Node::path(NodeId(0), tile, black);
+                        let mut art = vectorcraft_doc::Node::group(NodeId(0), vec![std::sync::Arc::new(dot)]);
+                        art.opacity = 0.0;
                         Some(BrushKind::Scatter(Scatter { art, ..Default::default() }))
                     }
                     _ => {

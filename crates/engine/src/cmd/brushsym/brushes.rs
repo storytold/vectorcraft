@@ -1106,9 +1106,22 @@ fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
 }
 
 /// Does a brushed stroke of `n`, a path or compound path, draw any brush art? One whose brush places
-/// no art along the path, or only art that paints nothing, does not.
+/// no art along the path, or only art that paints nothing, does not. The strokes' own opacity does
+/// not count.
 fn brush_draws(d: &Document, n: &Node) -> bool {
-    brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces))
+    if !brush::has_brush(n) {
+        return false;
+    }
+    // The pieces of a stroke with an opacity or a blend mode of its own would be in one group with
+    // that opacity.
+    let mut plain = n.clone();
+    for item in &mut plain.appearance.items {
+        if let AppearanceItem::Stroke(st) = item {
+            st.opacity = 1.0;
+            st.blend = Default::default();
+        }
+    }
+    brush::node_pieces(d, &plain).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces))
 }
 
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {

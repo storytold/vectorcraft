@@ -1554,6 +1554,57 @@ fn each_copy_of_a_transform_effect_draws_its_own_crop_marks() {
     }
 }
 
+/// The bounds that Object › Rasterize and a Rasterize effect make their image over take in the crop
+/// marks on the copies of a path or compound path, as they do for a group: a square 40..50 across
+/// and down has a copy 60 pt below it, whose marks end 27 pt past it. A shadow 40 pt to the right
+/// listed before the copies counts once: 40 pt on every side of each copy.
+#[test]
+fn rasterized_bounds_take_in_the_crop_marks_on_a_paths_copies() {
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = || Node::path(NodeId(900), shapes::rectangle(Rect::new(40.0, 40.0, 50.0, 50.0)), red.clone());
+    let shadow = fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100}));
+    let copies = fx("distort.transform", json!({"moveV": 60, "copies": 1}));
+    let rasterize = fx("rasterize", json!({"addAround": 0}));
+    let mut compound = Node::new(NodeId(901), NodeKind::Compound { children: vec![Arc::new(square())], rule: FillRule::NonZero });
+    compound.appearance = square().appearance;
+    for (kind, mut n) in [("path", square()), ("compound", compound), ("group", Node::group(NodeId(901), vec![Arc::new(square())]))] {
+        for (what, effects, reach) in [
+            ("marks", vec![fx("cropMarks", json!({})), copies.clone()], 27.0),
+            ("marks and a shadow", vec![fx("cropMarks", json!({})), shadow.clone(), copies.clone()], 40.0),
+        ] {
+            n.appearance.effects = effects;
+            let d = Document::new(300.0, 300.0);
+            let held = crate::drawn_bounds(&d, &n).unwrap();
+            n.appearance.effects.push(rasterize.clone());
+            let image = crate::fx::drawn_bounds(&d.symbol_boxes(), &n).unwrap();
+            for b in [held, image] {
+                let (low, right, bottom) = (40.0 - reach, 50.0 + reach, 110.0 + reach);
+                assert!((b.x0 - low).abs() < 1.0 && (b.y0 - low).abs() < 1.0, "{kind}, {what}: {b:?}");
+                assert!((b.x1 - right).abs() < 1.0 && (b.y1 - bottom).abs() < 1.0, "{kind}, {what}: {b:?}");
+            }
+        }
+    }
+}
+
+/// The outline that Rasterize clips to and the outlines a drag draws take in the copies that are
+/// drawn: the crop marks on copies count against the limit on copied art and are no part of the
+/// outline. A path of 1,000 corners has more copies without its marks.
+#[test]
+fn outlines_take_in_as_many_copies_with_crop_marks_as_are_drawn() {
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let corners = (0..1000).map(|i| craft_geom::Anchor::corner(Point::new(f64::from(i), if i % 2 == 0 { 0.0 } else { 20.0 }))).collect();
+    let mut n = Node::path(NodeId(902), craft_geom::PathData::single(craft_geom::SubPath::new(corners, true)), red);
+    n.appearance.effects = vec![fx("cropMarks", json!({})), fx("distort.transform", json!({"moveV": 50, "copies": 5000}))];
+    let d = Document::new(300.0, 300.0);
+    let art = effects::reshape(Some(&d), &n, None).unwrap();
+    let want = effects::without_carried_marks(&art).geometric_bounds().unwrap();
+    let marked = art.geometric_bounds().unwrap();
+    assert!(marked.y1 > want.y1 + 1.0, "{marked:?}, {want:?}");
+    let outlines = crate::drawn_outlines(&d, [&n], usize::MAX).unwrap();
+    let got = outlines.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)).unwrap();
+    assert!((got.y1 - want.y1).abs() < 1e-6 && (got.y0 - want.y0).abs() < 1e-6, "{got:?}, not {want:?}");
+}
+
 /// Fit to Artwork Bounds leaves out the crop marks that the copies of a layer with a Pathfinder
 /// effect carry: a square 40..50 across and down, with a copy 60 pt below it.
 #[test]

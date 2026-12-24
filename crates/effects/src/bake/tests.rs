@@ -1036,7 +1036,8 @@ fn type_with_its_own_transform_effect_copies_stays_type() {
 
 /// Type whose copies carry Crop Marks alone stays type in each place, with the marks where the canvas
 /// draws them. It is outlined when the marks of one copy reach those of another, when each copy
-/// carries a shadow as well, and in a clip group.
+/// carries a shadow as well, on the object or on a member of the group or its fill, and in a clip
+/// group.
 #[test]
 fn type_whose_copies_carry_crop_marks_stays_type() {
     if skip_without_craft_fonts() {
@@ -1063,7 +1064,18 @@ fn type_whose_copies_carry_crop_marks_stays_type() {
         n.appearance.effects = effects;
         n
     };
+    // The square's shadow, on it or on its fill, falls over the marks of the copy below.
+    let far = fx("stylize.dropShadow", json!({"x": 0, "y": 200, "blur": 0}));
+    let with_square = |change: &dyn Fn(&mut Node)| {
+        let mut n = type_group(marked(vec![], 200.0));
+        change(Arc::make_mut(n.children_mut().unwrap().last_mut().unwrap()));
+        n
+    };
+    let member = with_square(&|square| square.appearance.effects.push(far.clone()));
+    let member_fill = with_square(&|square| square.appearance.items[0].effects_mut().push(far.clone()));
     for (case, n, stays) in [
+        ("a group with a member's shadow", member, false),
+        ("a group with the shadow of a member's fill", member_fill, false),
         ("type", own(marked(vec![], 200.0)), true),
         ("a group", type_group(marked(vec![], 200.0)), true),
         ("type, marks that meet", own(marked(vec![], 50.0)), false),

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
-use vectorcraft_doc::{Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
 
 /// The effect id.
 pub const CROP_MARKS: &str = "cropMarks";
@@ -30,10 +30,14 @@ pub fn has_outer_crop_marks(n: &Node) -> bool {
     outer_marks(n).is_some()
 }
 
-/// `n` without its Crop Marks effects. The marks move nothing else that `n` draws.
-pub fn without_crop_marks(n: &Node) -> Node {
+/// `n` without the Crop Marks effects whose marks go around its whole art
+/// ([`has_outer_crop_marks`]). Those that its copies carry stay among its effects, as they count
+/// against the limits on copied art ([`without_carried_marks`] takes them out of the art).
+pub fn without_outer_crop_marks(n: &Node) -> Node {
+    let from = outer_marks(n).map_or(usize::MAX, |(_, from)| from);
     let mut object = n.clone();
-    object.appearance.effects.retain(|e| e.id != CROP_MARKS);
+    let mut listed = 0..;
+    object.appearance.effects.retain(|e| listed.next().is_some_and(|i| i < from) || e.id != CROP_MARKS);
     object
 }
 
@@ -220,12 +224,40 @@ pub(crate) fn raster_before(n: &Node, t: usize) -> bool {
     n.appearance.effects.iter().take(t).any(|e| e.visible && crate::is_raster(&e.id))
 }
 
+/// Can a fill or stroke of `n`, or an object in it, paint past the box that its crop marks go around
+/// ([`carried_marks`]), which leaves out raster effects, 3D art, Vector Halftone, the members' own
+/// crop marks and brush art: does one have such an effect or a stroke with a brush, does a symbol
+/// that an instance or type shows have effects or brushes in its art, or is that art changed for the
+/// instance? The path of type counts with its own fills and strokes. The object effects of `n`
+/// itself are not looked at.
+fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let reaches = |effects: &[Effect]| {
+        let past =
+            |e: &Effect| crate::is_raster(&e.id) || crate::is_three_d(&e.id) || e.id == CROP_MARKS || e.id == crate::addons::halftone::HALFTONE;
+        effects.iter().any(|e| e.visible && past(e))
+    };
+    let symbol_reaches = |name: &str| symbols.has_effects(name) || symbols.brush_width(name).is_some();
+    let shown = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbol_reaches(symbol) || !n.extras().symbol_overrides.is_empty(),
+        NodeKind::Text(t) => {
+            t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|a| symbol_reaches(&a.symbol))
+                || n.type_path_shape().is_some_and(|path| paints_past_marks(symbols, &path))
+        }
+        _ => false,
+    };
+    let item_reaches = |i: &AppearanceItem| reaches(i.effects()) || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    shown
+        || n.appearance.items.iter().any(|i| i.visible() && item_reaches(i))
+        || n.children().into_iter().flatten().any(|c| c.visible && (reaches(&c.appearance.effects) || paints_past_marks(symbols, c)))
+}
+
 /// The marks that the copies of `n` carry in the art it draws, which `art` gives, when they can be
 /// drawn above all the copies: when no raster effect is listed among the effects before the one that
-/// makes the copies, whose index is `t`, the art has every copy, and the marks around each copy are
-/// as large and clear of those around the others. `None` otherwise.
-pub(crate) fn marks_apart(n: &Node, t: usize, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Arc<Node>>> {
-    if raster_before(n, t) {
+/// makes the copies, whose index is `t`, nothing in `n` paints past what the marks go around
+/// ([`paints_past_marks`]), the art has every copy, and the marks around each copy are as large and
+/// clear of those around the others. The symbols of instances are found in `d`. `None` otherwise.
+pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Arc<Node>>> {
+    if raster_before(n, t) || paints_past_marks(&d.symbol_boxes(), n) {
         return None;
     }
     let art = art()?;
@@ -247,10 +279,8 @@ pub(crate) fn marks_apart(n: &Node, t: usize, art: impl FnOnce() -> Option<Node>
 /// instances are found in `doc`; without it, the marks go around the object itself. `None` without a
 /// visible Crop Marks effect around the whole object ([`has_outer_crop_marks`]).
 pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let (at, from) = outer_marks(n)?;
-    let mut object = n.clone();
-    let mut listed = 0..;
-    object.appearance.effects.retain(|e| listed.next().is_some_and(|i| i < from) || e.id != CROP_MARKS);
+    let (at, _) = outer_marks(n)?;
+    let mut object = without_outer_crop_marks(n);
     let before = n.appearance.effects.get(..at).unwrap_or_default();
     let copies = crate::geometry_makes_copies(before) && !crate::has_solid(n) && !crate::has_revolve(n);
     let drawn = doc.filter(|_| copies).and_then(|d| {

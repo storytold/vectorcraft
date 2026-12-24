@@ -13787,8 +13787,12 @@ it returns, a fill or stroke with geometry effects of its own, or a Rasterize or
 one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
 all the copies when it is listed after it. An object with a 3D effect has them around the object itself. In the copies
 that a Repeat or another live object makes, later effects and color adjustments can treat the marks as part of the art.
-SVG and PDF export keep type as type when its copies carry only Crop Marks and the marks of the copies do not overlap.
-These are VectorCraft's own rules.
+`object.rasterize` makes its image large enough for the marks around each copy.
+SVG and PDF export can keep type whose copies carry only Crop Marks as type when every Transform effect only moves the
+copies (none rotates, scales, reflects or moves them at random), the marks of the copies do not overlap, and nothing in
+the object could reach the marks of another copy: no member, fill, stroke or type path in it has a raster effect, a 3D
+effect, Vector Halftone, crop marks of its own, a brushed stroke or a symbol with effects or brushes. Otherwise the type
+is exported as outlines. These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"japaneseCropMarks","value":true}}}

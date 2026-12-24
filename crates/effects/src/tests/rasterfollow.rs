@@ -2314,6 +2314,38 @@ fn copies_past_the_budget_each_keep_their_crop_marks() {
     }
 }
 
+/// Clicks, Use Preview Bounds and the marks listed after the copies find the copies that are drawn:
+/// the marks on copies count against the limit on copied art there too. A path of 1,000 corners has
+/// more copies without its marks.
+#[test]
+fn copies_past_the_budget_are_measured_as_many_as_are_drawn() {
+    let corners = (0..1000).map(|i| Anchor::corner(Point::new(f64::from(i), if i % 2 == 0 { 0.0 } else { 20.0 }))).collect();
+    let teeth = PathData::single(SubPath::new(corners, true));
+    let effects = vec![crop_marks(), transform(json!({"moveV": 50, "copies": 5000}))];
+    let mut d = Document::new(800.0, 800.0);
+    let layer = d.layers[0].id;
+    for n in [path_node(335, teeth.clone(), effects.clone()), group(335, vec![path_node(336, teeth.clone(), vec![])], effects)] {
+        let drawn = crate::without_carried_marks(&evaluated(&n)).into_owned();
+        let want = drawn.visual_bounds().unwrap();
+        let mut unmarked = n.clone();
+        unmarked.appearance.effects.remove(0);
+        let more = crate::preview::drawn_art(&d.symbol_boxes(), &unmarked).unwrap().visual_bounds().unwrap();
+        assert!(more.y1 > want.y1 + 1.0, "the marks take copies from the limit: {more:?}, {want:?}");
+        assert!(paths_in(&drawn) > 1);
+        let clicked = crate::preview::drawn_art(&d.symbol_boxes(), &n).unwrap();
+        assert_eq!(paths_in(&clicked), paths_in(&drawn), "a click finds the copies that are drawn");
+        let mut framed_too = n.clone();
+        framed_too.appearance.effects.push(crop_marks());
+        let around = marks_in(&crate::crop_marks_art(Some(&d), &framed_too).unwrap());
+        assert!(rects_near(&around, &[framed(want, 1.0)]), "marks after the copies: {around:?}, not around {want:?}");
+        let id = n.id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let measured = crate::preview::bounds_of(&d, &[id], true).unwrap();
+        assert!(rects_near(&[measured], &[want]), "Use Preview Bounds measures {measured:?}, not {want:?}");
+        d.remove(id).unwrap();
+    }
+}
+
 /// The crop marks that copies carry do not move those copies: the effects listed after the copies,
 /// those of a group around them and that group's own fill are placed about the art without the
 /// marks, and clicks and Use Preview Bounds measure the art where it is drawn, without them. A
@@ -2462,10 +2494,65 @@ fn crop_marks_above_all_the_copies_need_every_copy() {
         let n = square(386, effects);
         let whole = evaluated(&n);
         assert_eq!(marks_in(&whole).len(), made);
-        assert_eq!(crate::marks::marks_apart(&n, t, || Some(whole.clone())).map(|m| m.len()), Some(made));
+        let d = Document::new(800.0, 800.0);
+        assert_eq!(crate::marks::marks_apart(&d, &n, t, || Some(whole.clone())).map(|m| m.len()), Some(made));
         let mut short = whole;
         short.children_mut().unwrap().remove(0);
-        assert!(crate::marks::marks_apart(&n, t, || Some(short)).is_none(), "a copy is missing: {t}");
+        assert!(crate::marks::marks_apart(&d, &n, t, || Some(short)).is_none(), "a copy is missing: {t}");
+    }
+}
+
+/// The marks on a group's copies are not drawn above all the copies when something in the group can
+/// paint past what the marks go around and reach another copy's marks: a member's shadow or 3D
+/// effect, the shadow of a fill or of a type path's fill, a brushed stroke, or a symbol with a shadow
+/// in its art, placed or inline in type. A hidden member's shadow paints nothing.
+#[test]
+fn crop_marks_stay_with_copies_whose_members_can_paint_over_other_marks() {
+    let far = || shadow(200.0, 0.0, 0.0);
+    let mut fill = square(391, vec![]);
+    fill.appearance.items[0].effects_mut().push(far());
+    let mut brushed = square(391, vec![]);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+    stroke.brush = Some("Dots".into());
+    brushed.appearance.items.push(AppearanceItem::Stroke(stroke));
+    let mut hidden = square(391, vec![far()]);
+    hidden.visible = false;
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(Symbol { name: "plain".into(), art: Arc::new(square(4, vec![])), dynamic: false });
+    d.symbols.push(Symbol { name: "shadowed".into(), art: Arc::new(square(4, vec![far()])), dynamic: false });
+    let instance = |symbol: &str| Node::new(NodeId(391), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let area = |shadowed_path: bool, symbol: Option<&str>| {
+        let mut n = type_node(391, vec![]);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+            let mut paint = square(4, vec![]).appearance.items[0].clone();
+            if shadowed_path {
+                paint.effects_mut().push(far());
+            }
+            t.type_path_paint = Some(Box::new(Appearance { items: vec![paint], ..Default::default() }));
+            t.runs[0].inline = symbol.map(vectorcraft_doc::InlineArt::new);
+        }
+        n
+    };
+    for (case, member, above) in [
+        ("type with a painted path", area(false, None), true),
+        ("the shadow of a type path's fill", area(true, None), false),
+        ("a plain symbol inline in type", area(false, Some("plain")), true),
+        ("a shadowed symbol inline in type", area(false, Some("shadowed")), false),
+        ("a member's 3D effect", square(391, vec![fx(crate::EXTRUDE, json!({"depth": 300}))]), false),
+        ("a plain square", square(391, vec![]), true),
+        ("a hidden member's shadow", hidden, true),
+        ("a plain symbol", instance("plain"), true),
+        ("a member's shadow", square(391, vec![far()]), false),
+        ("a shadow in a nested group", group(391, vec![square(392, vec![far()])], vec![]), false),
+        ("a fill's shadow", fill, false),
+        ("a brushed stroke", brushed, false),
+        ("a symbol's shadow", instance("shadowed"), false),
+    ] {
+        let n = group(390, vec![square(393, vec![]), member], vec![crop_marks(), transform(json!({"moveH": 200, "copies": 1}))]);
+        let art = crate::evaluate_container(Some(&d), &n);
+        assert_eq!(marks_in(art.as_ref().unwrap()).len(), 2, "{case}");
+        assert_eq!(crate::marks::marks_apart(&d, &n, 1, || art).is_some(), above, "{case}");
     }
 }
 
