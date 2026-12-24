@@ -3736,6 +3736,192 @@ fn editable_copies_of_a_placed_document_place_the_art_of_its_symbols() {
     assert_eq!(names, ["Inner", "Outer"]);
 }
 
+/// Expand and Embed keep the region that a turned placed document clips to: its frame, not the
+/// smaller shapes of its art, which the copy keeps. The document is placed at the bounds of its
+/// art, two 10 pt squares at opposite corners of a 40 pt box. The copy of one that is clipped stays
+/// a plain group.
+#[test]
+fn editable_copies_of_a_clipping_placed_document_clip_by_its_frame() {
+    use craft_geom::{Affine, Point, Shape};
+    let dir = Folder::new("placed-expand-clip-frame");
+    let src = dir.file("corners.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let layer = d.layers[0].id;
+    for (i, r) in [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(30.0, 30.0, 40.0, 40.0)].into_iter().enumerate() {
+        let id = d.alloc_id();
+        d.insert(Some(layer), i, Node::path(id, shapes::rectangle(r), look(RED))).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+    for command in ["object.expand", "links.embed"] {
+        for how in ["alone", "in a group", "of a layer"] {
+            let mut s = session();
+            let [clip, shown] = [(); 2].map(|()| {
+                let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
+                NodeId(r["ids"][0].as_u64().unwrap())
+            });
+            let holder = s
+                .edit("Clip", |d, sel| {
+                    let layer = d.layers[0].id;
+                    let mut turned = (*d.remove(clip)?).clone();
+                    turned.transform(Affine::rotate_about(0.4, Point::new(200.0, 150.0)), false);
+                    if how == "of a layer" {
+                        d.insert(Some(layer), 0, turned)?;
+                        d.node_mut(layer).unwrap().set_clips(true);
+                        sel.set([clip, shown]);
+                        return Ok(layer);
+                    }
+                    if how == "in a group" {
+                        turned = Node::group(d.alloc_id(), vec![turned.into()]);
+                    }
+                    let clipped = d.remove(shown)?;
+                    let mut group = Node::group(d.alloc_id(), vec![turned.into(), clipped]);
+                    group.set_clips(true);
+                    let id = d.insert(Some(layer), 0, group)?;
+                    sel.set([id]);
+                    Ok(id)
+                })
+                .unwrap();
+            let region = |s: &Session| {
+                let doc = &s.doc().unwrap().doc;
+                let path = &doc.node(holder).unwrap().children().unwrap()[0];
+                vectorcraft_render::effects::clip_outline(path).unwrap().0
+            };
+            let before = region(&s);
+            assert!((before.area().abs() - 1600.0).abs() < 1.0, "{command}, {how}: the frame clips, {}", before.area());
+            s.execute(command, &json!({"ids": [clip.0, shown.0]})).unwrap();
+            let after = region(&s);
+            assert!((after.area().abs() - 1600.0).abs() < 1.0, "{command}, {how}: {}", after.area());
+            let (a, b) = (before.bounding_box(), after.bounding_box());
+            assert!((a.origin() - b.origin()).hypot() < 0.01 && (a.size() - b.size()).to_vec2().hypot() < 0.01, "{command}, {how}: {a:?}, {b:?}");
+            let doc = &s.doc().unwrap().doc;
+            assert!(!doc.has_placed(), "{command}, {how}");
+            let squares = |id: NodeId| {
+                let mut n = 0;
+                doc.node(id)
+                    .unwrap()
+                    .walk(&mut |c| n += usize::from(c.path_data().is_some() && c.appearance.fill().is_some_and(|f| !f.paint.is_none())));
+                n
+            };
+            assert_eq!((squares(clip), squares(shown)), (2, 2), "{command}, {how}: the art stays editable");
+            assert!(doc.node(clip).unwrap().clips() && !doc.node(shown).unwrap().clips(), "{command}, {how}");
+        }
+    }
+}
+
+/// Expand Envelope keeps the region that an envelope of placed documents clips to: their bent
+/// frames, not the smaller shapes of their art, which the copy keeps. In an envelope that is clipped,
+/// the art gets no clip. Expand Compound Shape takes the frame of a placed document from the area.
+#[test]
+fn expanding_an_envelope_or_compound_shape_that_clips_keeps_the_frames_of_placed_documents() {
+    use craft_geom::{Affine, Point, Shape};
+    use vectorcraft_doc::live::EnvelopeKind;
+    let dir = Folder::new("placed-expand-live-clip-frame");
+    let src = dir.file("corners.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let layer = d.layers[0].id;
+    for (i, r) in [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(30.0, 30.0, 40.0, 40.0)].into_iter().enumerate() {
+        let id = d.alloc_id();
+        d.insert(Some(layer), i, Node::path(id, shapes::rectangle(r), look(RED))).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&d));
+    // Clips `shown` by `clip`, both made from a placed document at 180 to 220 by 130 to 170, and
+    // selects them. Gives the session, the clip group and the two objects.
+    let clipped = |clip: &dyn Fn(&mut Document, Node) -> Node, shown: &dyn Fn(&mut Document, Node) -> Node| {
+        let mut s = session();
+        let placed = [(); 2].map(|()| {
+            let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
+            NodeId(r["ids"][0].as_u64().unwrap())
+        });
+        let ids = s
+            .edit("Clip", |d, sel| {
+                let layer = d.layers[0].id;
+                let [a, b] = [(placed[0], clip), (placed[1], shown)].map(|(id, make)| {
+                    let n = (*d.remove(id).unwrap()).clone();
+                    make(d, n)
+                });
+                let made = [a.id, b.id];
+                let mut group = Node::group(d.alloc_id(), vec![a.into(), b.into()]);
+                group.set_clips(true);
+                let id = d.insert(Some(layer), 0, group)?;
+                sel.set(made);
+                Ok([id, made[0], made[1]])
+            })
+            .unwrap();
+        (s, ids)
+    };
+    let region = |s: &Session, holder: NodeId| {
+        let doc = &s.doc().unwrap().doc;
+        let path = &doc.node(holder).unwrap().children().unwrap()[0];
+        vectorcraft_render::effects::clip_outline(path).unwrap().0
+    };
+    let same = |a: &craft_geom::BezPath, b: &craft_geom::BezPath, what: &str| {
+        assert!((a.area().abs() - b.area().abs()).abs() < 2.0, "{what}: {}, {}", a.area(), b.area());
+        let (a, b) = (a.bounding_box(), b.bounding_box());
+        assert!((a.origin() - b.origin()).hypot() < 0.05 && (a.size() - b.size()).to_vec2().hypot() < 0.05, "{what}: {a:?}, {b:?}");
+    };
+    let envelope = |d: &mut Document, content: Node| {
+        let kind = NodeKind::Envelope {
+            content: vec![content.into()],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        Node::new(d.alloc_id(), kind)
+    };
+    // A blend of the document with a copy of it that is turned and moved.
+    let blend = |d: &mut Document, n: Node| {
+        let mut turned = d.reid(&n);
+        turned.transform(Affine::translate((100.0, 0.0)) * Affine::rotate_about(0.4, Point::new(200.0, 150.0)), false);
+        Node::new(d.alloc_id(), NodeKind::Blend { children: vec![n.into(), turned.into()], spec: Default::default() })
+    };
+    for (blended, effect) in [(false, false), (true, false), (false, true)] {
+        let what = match (blended, effect) {
+            (true, _) => "an envelope of a blend",
+            (_, true) => "an envelope of a document with an effect",
+            _ => "an envelope",
+        };
+        let clip = |d: &mut Document, mut n: Node| {
+            if effect {
+                let params = json!({"moveH": 30.0});
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            }
+            let content = if blended { blend(d, n) } else { n };
+            envelope(d, content)
+        };
+        let (mut s, [holder, clip, shown]) = clipped(&clip, &envelope);
+        let before = region(&s, holder);
+        assert!(before.area().abs() > 1200.0, "{what}: the bent frame clips, {}", before.area());
+        s.execute("object.envelope.expand", &json!({})).unwrap();
+        same(&region(&s, holder), &before, what);
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "{what}");
+        let count = |id: NodeId, is: fn(&Node) -> bool| {
+            let mut n = 0;
+            doc.node(id).unwrap().walk(&mut |c| n += usize::from(is(c)));
+            n
+        };
+        let red = |n: &Node| n.path_data().is_some() && n.appearance.fill().is_some_and(|f| !f.paint.is_none());
+        assert!(count(clip, red) >= if blended { 4 } else { 2 }, "{what}: the art stays");
+        assert_eq!((count(shown, red), count(shown, |n| n.clips())), (2, 0), "{what}: the clipped envelope");
+    }
+
+    // The placed document is taken from the left end of a rectangle, 200 to 300 by 130 to 170.
+    let compound = |d: &mut Document, mut n: Node| {
+        n.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let bar = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 130.0, 300.0, 170.0)), look(BLUE));
+        let mut shape = Node::group(d.alloc_id(), vec![bar.into(), n.into()]);
+        shape.extras_mut().compound_shape = true;
+        shape
+    };
+    let (mut s, [holder, clip, _]) = clipped(&compound, &|_, n| n);
+    let before = region(&s, holder);
+    assert!((before.area().abs() - 3200.0).abs() < 2.0, "a compound shape: {}", before.area());
+    s.execute("object.compoundShape.expand", &json!({"ids": [clip.0]})).unwrap();
+    same(&region(&s, holder), &before, "a compound shape");
+}
+
 /// The images, paths and placed documents of `doc`.
 fn counts(doc: &Document) -> (usize, usize, usize) {
     let (mut images, mut paths, mut placed) = (0, 0, 0);

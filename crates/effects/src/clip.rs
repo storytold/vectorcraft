@@ -432,7 +432,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     // placed document as its art, so those among the members are given as their frames first.
     if matches!(cur.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
         && !cur.clips_by_overlap()
-        && let Some(e) = crate::group::evaluate_container(None, cur.with_placed_frames(Some(&outline_text)).as_ref().unwrap_or(cur))
+        && let Some(e) =
+            crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
     {
         return Some(e);
     }

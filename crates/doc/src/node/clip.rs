@@ -1,5 +1,5 @@
 use super::kind::NodeKind;
-use super::{Appearance, Arc, BezPath, FillRule, Node, Outliner, Rect, shapes};
+use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, Outliner, Rect, shapes};
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
@@ -104,6 +104,38 @@ impl Node {
         frame.appearance.contents_index = None;
         frame.set_clipping_path(self.is_clipping_path());
         Some(frame)
+    }
+
+    /// This object, a clipping path or art in one, with each placed document in it as a clip group of
+    /// its art, clipped to its frame, so it clips by the frames and still holds the art. The placed
+    /// document's effects stay on it, in the clip group, so they do not reshape the frame: an envelope
+    /// clips by the shapes of the objects in it without their effects. Clip groups and live objects in
+    /// this object stay as they are. `None` when nothing changes.
+    pub(crate) fn with_framed_placed_art(&self) -> Option<Node> {
+        if let NodeKind::PlacedDocument(p) = &self.kind {
+            let mut frame = Node::path(NodeId(0), p.frame(), Appearance::default());
+            frame.set_clipping_path(true);
+            let children = vec![Arc::new(frame), Arc::new(self.clone())];
+            let mut framed = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
+            framed.visible = self.visible;
+            let mode = self.extras().shape_mode;
+            if mode != Default::default() {
+                framed.extras_mut().shape_mode = mode;
+            }
+            return Some(framed);
+        }
+        if self.clips() || !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return None;
+        }
+        let mut out: Option<Node> = None;
+        for (i, c) in self.children().into_iter().flatten().enumerate() {
+            if let Some(framed) = c.with_framed_placed_art()
+                && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+            {
+                *slot = Arc::new(framed);
+            }
+        }
+        out
     }
 
     /// This object, a clipping path or art in one, with each placed document that adds to its

@@ -71,9 +71,10 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are). While an export bakes a clipping
-/// path, the art gives the region the canvas clips to: type as its glyphs alone, strokes and pattern
-/// fills left as paint, placed documents as their frames, and symbol instances, which add nothing to
-/// it, as they are.
+/// path, the art gives the region the canvas clips to: type as its glyphs alone, with the width of
+/// its strokes for an Outline Stroke effect ([`crate::reshape::clipping_glyph_region`]), strokes and
+/// pattern fills left as paint, placed documents as their frames, and symbol instances, which add
+/// nothing to it, as they are.
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
@@ -102,8 +103,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     if !crate::bake::baking_clipping_path() {
         return f(hooks);
     }
-    let glyphs = |n: &Node| crate::clip::outline_clip_glyphs(n, None);
-    f(Hooks { outline_clip: Some(&glyphs), ..hooks.in_clipping_path(true) })
+    f(Hooks { outline_clip: Some(&crate::reshape::clipping_glyph_region), ..hooks.in_clipping_path(true) })
 }
 
 /// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
@@ -162,6 +162,12 @@ pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
 pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
+}
+
+/// [`expanded_live_group`] of an envelope in a clipping path, where a placed document clips by its
+/// frame: the art of each placed document in the envelope is clipped to its bent frame.
+pub fn expanded_framed_live_group(doc: Option<&Document>, n: &Node) -> Node {
+    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, Hooks { frame_placed: true, ..h }))
 }
 
 /// Expand for placement, charging generated copies and image pieces before allocating them.
@@ -705,6 +711,12 @@ mod tests {
             let nested = bounds(&bent(&doc, clipping(clipping(text.clone())), options).children().unwrap()[0]);
             let narrow = bounds(&bent(&doc, unpainted(text.clone()), options));
             assert!(nested.width() > narrow.width() + 2.0, "{nested:?} {narrow:?}");
+            // While an export bakes the clipping path that holds the envelope, the region is the same.
+            let exported = crate::bake::with_clipping_path(true, || bent(&doc, text.clone(), options));
+            exported.walk(&mut |n| assert!(!n.appearance.items.iter().any(crate::paints), "the exported region paints nothing: {n:?}"));
+            let exported = bounds(&exported);
+            assert!((exported.x0 - nested.x0).abs() < 0.01 && (exported.x1 - nested.x1).abs() < 0.01, "exported {exported:?}, want {nested:?}");
+            assert!((exported.y0 - nested.y0).abs() < 0.01 && (exported.y1 - nested.y1).abs() < 0.01, "exported {exported:?}, want {nested:?}");
 
             for (what, text) in [("the characters' paint", &text), ("a fill of the type", &filled)] {
                 let what = format!("{what}, Distort Appearance {distort_appearance}");

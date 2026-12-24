@@ -101,6 +101,10 @@ pub struct Hooks<'a> {
     pub in_knockout: Option<bool>,
     /// A placed document's art evaluated in its file's coordinates, then placed.
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
+    /// An envelope gives each placed document in it as a clip group of its art, clipped to its frame
+    /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
+    /// envelope clips adds nothing to the region, so it is given as elsewhere.
+    pub frame_placed: bool,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
     /// it draws with effects of its own (`None` when it has none). It is not asked for the object
     /// that call is given, whose effects stay with the caller, nor in a clipping path, nor for the
@@ -154,7 +158,7 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        let hooks = self.child().with_clipping(|_| false);
+        let hooks = Self { frame_placed: false, ..self.child().with_clipping(|_| false) };
         let Some((appearance, pattern, outline_clip)) = hooks.painted_hooks else { return hooks };
         Self { appearance, pattern, outline_clip, painted_hooks: None, ..hooks }
     }
@@ -350,6 +354,17 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             ..*w
         };
         &hidden
+    } else {
+        w
+    };
+    // Before the hooks below bake the effects of a group that holds placed documents.
+    let framed = if w.hooks.frame_placed { n.with_framed_placed_art() } else { None };
+    let n = framed.as_ref().unwrap_or(n);
+    // Only the clipping path of a clip group adds to a region, and it gives placed documents as frames.
+    let unframed;
+    let w = if w.hooks.frame_placed && n.clips() {
+        unframed = Warper { hooks: Hooks { frame_placed: false, ..w.hooks }, ..*w };
+        &unframed
     } else {
         w
     };

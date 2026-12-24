@@ -2466,6 +2466,20 @@ pub(crate) fn clipping_text_region(n: &Node) -> Option<Node> {
     Some(runs)
 }
 
+/// Type `n` as its glyphs alone ([`crate::clip::outline_clip_glyphs`]), for the region of evaluated
+/// art. When the type has an Outline Stroke effect, it is one path per run
+/// ([`crate::clip::glyph_runs`]) with the run's stroke as a [`hidden_stroke`], whose width the
+/// effect takes.
+pub(crate) fn clipping_glyph_region(n: &Node) -> Option<Node> {
+    if outlines_stroke(&n.appearance.effects)
+        && let Some(mut runs) = crate::clip::glyph_runs(n)
+    {
+        for_each_leaf(&mut runs, &mut hide_strokes);
+        return Some(runs);
+    }
+    crate::clip::outline_clip_glyphs(n, None)
+}
+
 /// The outlines clipping type `n` clips by, projected, laid out with the room its inline symbols
 /// take in `inline_bounds`, before its own geometry effects, which the caller keeps on the result.
 /// Type with geometry effects gives a group with one unpainted path per run, as its painted
