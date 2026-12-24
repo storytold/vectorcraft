@@ -99,6 +99,13 @@ fn midpoints_come_back() {
     assert_eq!(g.gradient.stops.len(), 2);
     assert!((g.gradient.stops[0].midpoint - 0.25).abs() < 1e-6);
     assert!((g.gradient.stops[1].midpoint - 0.5).abs() < 1e-6);
+
+    // A mark that is not a number names no midpoint: its stop is read as an ordinary one.
+    let marked = svg.replace("data-vc-midpoint=\"0.25\"", "data-vc-midpoint=\"NaN\"");
+    let read = imported_gradients(&marked);
+    assert_eq!(read.len(), 1, "{marked}");
+    let stops: Vec<(f32, f32)> = read[0].stops.iter().map(|s| (s.offset, s.midpoint)).collect();
+    assert_eq!(stops, [(0.0, 0.5), (0.25, 0.5), (1.0, 0.5)], "{marked}");
 }
 
 /// The gradient fills of every path `svg` imports to, in order.
@@ -351,4 +358,31 @@ fn a_linked_gradient_without_the_svg_namespace_takes_the_transform_over() {
     };
     assert_eq!(geom(""), geom(r#"gradientTransform="translate(0 100)""#));
     assert_ne!(geom(""), geom(r#"gradientTransform="scale(1)""#));
+}
+
+/// Custom properties are worked out before the transforms are taken over: rules that select by the
+/// attribute match what they match in the file with both, wherever the properties leave the rules.
+#[test]
+fn a_linked_gradient_takes_the_transform_over_beside_custom_properties() {
+    const LINE: &str = r#"gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="100""#;
+    let fill = |rules: &str, own: &str, stops: &str| {
+        first_fill(&format!(
+            r##"<style>:root{{--first:#ff0}}{rules}</style><linearGradient id="a" {LINE} gradientTransform="translate(0 100)"><stop stop-color="#ff0"/><stop offset="1" stop-color="#00f"/></linearGradient><linearGradient id="b" href="#a" {own}>{stops}</linearGradient><rect width="200" height="200" fill="url(#b)"/>"##
+        ))
+    };
+    let stops = r##"<stop stop-color="var(--first)"/><stop offset="1" style="stop-color:var(--none, #00f)"/>"##;
+    let moved = fill("", r#"gradientTransform="translate(0 100)""#, stops);
+    assert_ne!(fill("", r#"gradientTransform="scale(1)""#, stops), moved);
+    for rules in [
+        "",
+        "linearGradient[gradientTransform] stop{stop-color:red}",
+        // A rule on an attribute the properties are written in has the rules moved to the elements.
+        "linearGradient[gradientTransform] stop{stop-color:red} circle[style]{fill:red}",
+        // usvg reads no `:root`, so what this sets is moved too.
+        ":root linearGradient[gradientTransform] stop{stop-color:red}",
+    ] {
+        assert_eq!(fill(rules, "", stops), moved, "{rules}");
+        // Browsers read no `var()` in the attribute, so it counts as missing.
+        assert_eq!(fill(rules, r#"gradientTransform="var(--first)""#, "").eq(&moved), rules.is_empty(), "{rules}");
+    }
 }
