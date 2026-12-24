@@ -1636,6 +1636,29 @@ mod tests {
         assert!(piece.knockout_outline().is_none());
     }
 
+    /// The group of a mesh-warped image's pieces leaves out the image's visible Pathfinder effect,
+    /// which does nothing on an image, and keeps the hidden one.
+    #[test]
+    fn mesh_warp_image_leaves_out_the_images_pathfinder_effect() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 4,
+            height: 4,
+            xf: Affine::scale(10.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let kept = [effect("pathfinder.divide", false), effect("stylize.dropShadow", true)];
+        let mut n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        n.appearance.effects = vec![effect("pathfinder.add", true)];
+        n.appearance.effects.extend(kept.clone());
+        for masked in [false, true] {
+            assert_eq!(mesh_warp_image(&n, &im, &|p| p, 2, false, masked).appearance.effects, kept, "masked {masked}");
+        }
+    }
+
     /// Each piece of a mesh-warped colorized image keeps its color and whether it overprints.
     #[test]
     fn mesh_warp_image_pieces_keep_an_overprinting_color() {

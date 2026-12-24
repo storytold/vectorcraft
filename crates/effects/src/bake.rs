@@ -514,16 +514,16 @@ pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Distorted Repeater `n` as Expand makes it, baked: its copies in the group that carries the
-/// boundary's effects, followed by the Repeater's own, with its attributes, and the knockout
-/// between the copies off, as the canvas draws them. Writers expand a Repeater without the
-/// boundary's effects. `None` for other objects and inside an object the export leaves out
-/// ([`UNWRITTEN`]).
+/// boundary's effects, followed by the Repeater's own ([`vectorcraft_doc::Appearance::effects_as_group`]),
+/// with its attributes, and the knockout between the copies off, as the canvas draws them. Writers
+/// expand a Repeater without the boundary's effects. `None` for other objects and inside an object the
+/// export leaves out ([`UNWRITTEN`]).
 fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     if !is_distorted_repeater(n) || UNWRITTEN.with(std::cell::Cell::get) {
         return None;
     }
     let mut m = crate::expanded_live_group(Some(d), n);
-    m.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    m.appearance.effects.extend(n.appearance.effects_as_group());
     m.extras_mut().attrs = n.extras().attrs.clone();
     m.knockout = Knockout::Off;
     Some(bake_node(d, &m).unwrap_or(m))

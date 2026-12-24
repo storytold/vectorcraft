@@ -1768,6 +1768,30 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     assert!(matches!(background.kind, NodeKind::Path { .. }), "the frame alone, in no group");
 }
 
+/// The group that takes the place of one object leaves out its visible Pathfinder effects, unless a
+/// visible 3D effect, on the object or on a visible fill or stroke, gives them faces to combine.
+#[test]
+fn effects_as_group_leave_out_pathfinder_effects_without_a_3d_effect() {
+    let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
+    let (add, hidden) = (effect("pathfinder.add", true), effect("pathfinder.divide", false));
+    let with = |effects: &[crate::Effect]| Appearance { effects: effects.to_vec(), ..Default::default() }.effects_as_group();
+    let shadow = effect("stylize.dropShadow", true);
+    assert_eq!(with(&[add.clone(), hidden.clone(), shadow.clone()]), [hidden, shadow]);
+    let flat = effect("threeD.extrude", false);
+    assert_eq!(with(&[flat.clone(), add.clone()]), [flat]);
+    let solid = [effect("threeD.extrude", true), add.clone()];
+    assert_eq!(with(&solid), solid);
+
+    let mut look = Appearance::default_art();
+    look.effects = vec![add.clone()];
+    assert!(look.effects_as_group().is_empty());
+    look.items[0].effects_mut().push(effect("threeD.extrude", true));
+    assert_eq!(look.effects_as_group(), [add]);
+    let crate::AppearanceItem::Fill(fill) = &mut look.items[0] else { panic!("the fill") };
+    fill.visible = false;
+    assert!(look.effects_as_group().is_empty(), "a hidden fill has no faces");
+}
+
 /// A translucent frame stroke is detected while character paint is opaque and object rows are empty.
 #[test]
 fn type_path_frame_stroke_transparency_is_independent_of_characters() {

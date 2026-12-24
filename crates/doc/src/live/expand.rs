@@ -532,7 +532,8 @@ pub fn mesh_warp_cost(cells: usize) -> usize {
 /// triangle instead; with `pixelated`, drawn without smoothing). Each piece reaches a little past
 /// its edges (at most half a point) so neighbors overlap and no seams show. Each piece keeps the
 /// color `n` colorizes a grayscale image with, and `n`'s color mask. The result is a group with `n`'s id, name,
-/// transparency, opacity mask and appearance. It is a knockout group and each piece is a
+/// transparency, opacity mask, fills and strokes and the effects that go on its art
+/// ([`crate::Effect::goes_on_art`]). It is a knockout group and each piece is a
 /// [`crate::NodeExtras::warp_piece`], so where pieces overlap only the top one draws and a
 /// partly transparent image keeps its own alpha there. More cells than [`MAX_GENERATED`] objects
 /// allow make an empty group.
@@ -554,6 +555,7 @@ pub(crate) fn warp_image_pieces(
     let mut g = n.clone();
     g.kind = NodeKind::Group { children: vec![], clip: false };
     g.knockout = crate::Knockout::On;
+    g.appearance.effects = n.appearance.effects_on_art();
     if let Some(e) = g.extras_if_any() {
         e.colorize = None;
         e.colorize_overprint = false;

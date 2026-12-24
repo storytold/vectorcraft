@@ -1724,7 +1724,9 @@ pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
     !matches!(clips_by(d, id), Clips::Nothing)
 }
 
-/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
+/// `to` (art made from `from`, which is no group or layer) with `from`'s name, transparency, opacity
+/// mask and effects, without the visible Pathfinder effects, which do nothing on `from` and would
+/// combine its art ([`vectorcraft_doc::Appearance::effects_as_group`]).
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
@@ -1733,7 +1735,7 @@ pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.isolate = from.isolate;
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
-    to.appearance.effects = from.appearance.effects.clone();
+    to.appearance.effects = from.appearance.effects_as_group();
     to
 }
 
@@ -3046,6 +3048,34 @@ mod tests {
 
         let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look)
+    }
+
+    /// The group that stands for an instance leaves out the instance's visible Pathfinder effect and
+    /// keeps the hidden one. A group in the symbol keeps its own.
+    #[test]
+    fn the_art_of_an_instance_is_not_combined_by_the_instances_effect() {
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let effect = |id: &str, visible| Effect { id: id.into(), params: Default::default(), visible };
+        let mut d = Document::new(200.0, 200.0);
+        let squares = [0.0, 50.0].map(|x| Arc::new(black_square(&mut d, Rect::new(x, 0.0, x + 80.0, 80.0))));
+        let mut inner = Node::group(d.alloc_id(), squares.into());
+        inner.appearance.effects = vec![effect("pathfinder.add", true)];
+        let beside = black_square(&mut d, Rect::new(100.0, 0.0, 180.0, 80.0));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(beside)]);
+        d.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(art) });
+        let mut n = instance(&mut d, "S");
+        let combining = |art: &Node| {
+            let mut count = 0;
+            art.walk(&mut |c| count += usize::from(effects::has_pathfinder(c)));
+            count
+        };
+        let plain = combining(&instance_group(&d, &n).unwrap());
+        let hidden = effect("pathfinder.divide", false);
+        n.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+        let made = instance_group(&d, &n).unwrap();
+        assert_eq!(made.appearance.effects, [hidden]);
+        assert_eq!(combining(&made), plain, "only the symbol's own group combines its members");
     }
 
     fn drawn_paths(n: &Node) -> Vec<craft_geom::PathData> {
