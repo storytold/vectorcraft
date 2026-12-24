@@ -2537,7 +2537,12 @@ fn a_clipping_paths_moved_stroke_is_hit_where_it_is_drawn() {
     assert_eq!((hit(&pieces, 5.0), hit(&pieces, 195.0)), (Some(piece), None), "a piece");
     Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).locked = true;
     assert_eq!(hit(&pieces, 5.0), None, "a locked piece");
+    // With an effect of the group's own, its art is tested, where the piece keeps its lock.
+    pieces.appearance.effects.push(effect("test.shift"));
+    assert_eq!(hit(&pieces, 195.0), None, "a locked piece that the group's effect moves");
     Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).locked = false;
+    assert_eq!((hit(&pieces, 5.0), hit(&pieces, 195.0)), (None, Some(vec![])), "the same piece unlocked");
+    pieces.appearance.effects.clear();
     for item in &mut Arc::make_mut(&mut pieces.children_mut().unwrap()[0]).appearance.items {
         if let AppearanceItem::Stroke(stroke) = item {
             stroke.opacity = 0.0;
