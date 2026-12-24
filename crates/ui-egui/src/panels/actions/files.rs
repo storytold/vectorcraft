@@ -20,7 +20,7 @@
 //! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
 //! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
 //! and recorded batches. A Window menu step ([`crate::menus::plays_from_window_menu`]), whose params
-//! are an object or left out, uses version 12 in the same places. A file of version 11, which no build with
+//! are an object, null or left out, uses version 12 in the same places. A file of version 11, which no build with
 //! this reader writes, is refused as one of a later version.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.

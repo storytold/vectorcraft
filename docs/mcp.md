@@ -8930,7 +8930,7 @@ already walks Image Trace. Short agent entry points:
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 10 or 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object nor left out, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 10 or 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -9090,7 +9090,9 @@ already walks Image Trace. Short agent entry points:
   `window.workspace` or `window.toolbar.custom` step names its workspace or toolbar, and playback fails at the step when
   none has that name then. `window.workspace.reset` resets the workspace that is current when it plays.
   When a Window menu step shows the panels that Tab or Shift+Tab hid and another Window menu step follows, the steps
-  after it play once the window has drawn the panels, at Accelerated too, and `pending` counts them.
+  after it play once the window has drawn the panels, at Accelerated too. The command returns before they play:
+  `results` holds only the results so far, and `pending` counts the steps left. Their results are not returned. If one
+  of them fails, playback ends and the status bar shows the error, which names the step.
 - Actions: `ui.action.playAt {set, action}` plays the action at `action` in set `set` (0 is the top set) as
   `ui.action.play` plays it and returns what `ui.action.play` returns. A click on an action's button in Button Mode
   runs this. A missing index, or one that is not a whole number or is past the last set or action, is an error, and
@@ -9123,7 +9125,8 @@ already walks Image Trace. Short agent entry points:
   View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, and the show, hide and snap items), or a
   Window menu item that shows or hides a panel (`window.panel {panel, toggle: true}`), a bar or a toolbar, changes the
   toolbar's layout, switches to or resets a workspace, or opens a built-in library, without
-  opening a dialog first, outside the File and Help menus, and not New Window, a Window › Arrange item, a User Defined
+  opening a dialog first (its label does not end with `…`, except in the name of a saved workspace or toolbar),
+  outside the File and Help menus, and not New Window, a Window › Arrange item, a User Defined
   library, a plug-in's item, Undo, Redo, a Paste command, Object › Image
   Trace › Make or Make and Expand (the menu traces off the UI thread, with progress and Cancel), Object › Pattern ›
   Make or Edit Pattern (the menu also opens the Pattern Options panel), a preference

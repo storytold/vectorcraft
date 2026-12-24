@@ -209,7 +209,8 @@ pub fn app_step_label(lang: crate::i18n::Lang, id: &str, p: &Value) -> Option<St
 /// Whether the item labeled `label` in menu `title`, which runs command `id` with `p`, can be a step
 /// of an action. It can when it runs an engine command, which action playback runs as the menu
 /// does, or is a View or Window menu item that the app runs itself ([`plays_in_app`]); its label does not end
-/// with "…", the mark of an item that asks for values first; it is not in a menu of
+/// with "…", the mark of an item that asks for values first, unless it is the name of a saved
+/// workspace or toolbar; it is not in a menu of
 /// [`NOT_INSERTED_MENUS`]; and it is not Undo, Redo, a Paste, an item that stands for a saved
 /// selection, a saved view or a recent font, a plug-in's item, an action's own command or another
 /// item of [`MENU_ONLY_COMMANDS`]. An Object › Align item can be a step: inserting it adds the Align
