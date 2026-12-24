@@ -14,6 +14,9 @@ const SETUP: &str = "var DC = XMPConst.NS_DC, NS = 'http://example.com/ns/'; XMP
         ALIAS = XMPConst.SERIALIZE_WRITE_ALIAS_COMMENTS;
 ";
 
+/// The start of the element around a packet's `rdf:RDF`.
+const META: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"; // brand-ok: the XMP namespace the files use
+
 fn text(src: &str) -> String {
     string(&format!("{SETUP}{src}"))
 }
@@ -77,7 +80,7 @@ fn every_layout_reads_back_the_same_metadata() {
 fn indents_and_newlines_are_those_asked_for() {
     let start = "m.setProperty(DC, 'format', 'f'); m.appendArrayItem(DC, 'subject', 0, 'one', XMPConst.PROP_IS_ARRAY); ";
     let lines = [
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+        META,
         ">><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
         ">>>><rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">",
         ">>>>>><dc:format>f</dc:format>",
@@ -115,9 +118,11 @@ fn indents_and_newlines_are_those_asked_for() {
 #[test]
 fn a_compact_packet_writes_texts_as_attributes() {
     let out = text("m.setProperty(DC, 'format', 'a\\n\"b\" & c'); m.setProperty(NS, 'p', ''); m.serialize(OMIT | COMPACT, 0, '', '')");
-    let want = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
-                <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:ex=\"http://example.com/ns/\" \
-                dc:format=\"a&#10;&quot;b&quot; &amp; c\" ex:p=\"\"/></rdf:RDF></x:xmpmeta>";
+    let want = format!(
+        "{META}<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+         <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:ex=\"http://example.com/ns/\" \
+         dc:format=\"a&#10;&quot;b&quot; &amp; c\" ex:p=\"\"/></rdf:RDF></x:xmpmeta>"
+    );
     assert_eq!(out, want);
     assert!(text("m.serialize(OMIT | COMPACT)").contains("<rdf:Description rdf:about=\"\"/>"), "empty metadata");
 }
@@ -260,8 +265,10 @@ fn aliases_with_a_value_are_named_in_comments() {
 /// The spaces inside a structure stay as they were read, and one a script makes is on one line.
 #[test]
 fn the_inside_of_a_structure_keeps_its_spacing() {
-    let read = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description
-        rdf:about=\"\" xmlns:ex=\"http://example.com/ns/\"><ex:s rdf:parseType=\"Resource\">   <ex:a>1</ex:a> </ex:s></rdf:Description></rdf:RDF></x:xmpmeta>";
+    let read = format!(
+        "{META}<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description
+        rdf:about=\"\" xmlns:ex=\"http://example.com/ns/\"><ex:s rdf:parseType=\"Resource\">   <ex:a>1</ex:a> </ex:s></rdf:Description></rdf:RDF></x:xmpmeta>"
+    );
     let out = text(&format!("new XMPMeta({read:?}).serialize(OMIT, 0, '\\t', '')"));
     assert!(out.contains(">   <ex:a>1</ex:a> </ex:s>\t\t</rdf:Description>"), "{out}");
     let out = text("m.setStructField(NS, 's', NS, 'a', '1'); m.serialize(OMIT, 0, '\\t', '\\r\\n')");
