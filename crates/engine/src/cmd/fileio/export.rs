@@ -779,40 +779,37 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let bounds = crop_of(doc, &keep, &layers, vectorcraft_render::export_bounds).or_else(|| layout_crop(doc, &keep, &layers));
+    let bounds = crop_of(doc, &layers, vectorcraft_render::export_bounds).or_else(|| layout_crop(doc, &layers));
     (layers, bounds)
 }
 
-/// The bounds of `layers`, the objects `keep` of `doc` in the layers that hold them ([`enclosed`]),
-/// each layer measured by `measure`. A template layer that holds one of the objects shows it, so the
-/// crop empties template sublayers once the objects are in their layers. An instance whose art an
-/// appearance reads is measured by the copy of its symbol that the file draws
-/// ([`Document::with_read_symbols_apart`]).
+/// The bounds of `layers`, taken from `doc` ([`enclosed`]), each measured by `measure` as the file
+/// that holds only them draws it ([`Document::without_template_sublayers`]): the objects of `doc`
+/// that are left out decide nothing about the symbols that the exported ones show. A template layer
+/// that holds one of the objects shows it, so the crop empties template sublayers once the objects
+/// are in their layers.
 fn crop_of(
     doc: &Document,
-    keep: &HashSet<NodeId>,
     layers: &[Arc<Node>],
     measure: impl Fn(&vectorcraft_doc::SymbolBoxes, &Node) -> Option<craft_geom::Rect>,
 ) -> Option<craft_geom::Rect> {
-    let apart = doc.with_read_symbols_apart();
-    let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, keep, true) } else { layers.to_vec() };
-    Document::empty_template_sublayers(&mut drawn);
-    let filtered = apart.without_template_sublayers();
-    let symbols = filtered.symbol_boxes();
-    drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b))
+    let mut alone = doc.clone();
+    alone.layers = layers.to_vec();
+    let drawn = alone.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
+    drawn.layers.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b))
 }
 
 /// [`crop_of`] `layers` with type measured by its layout box ([`vectorcraft_render::effect_bounds`]).
-fn layout_crop(doc: &Document, keep: &HashSet<NodeId>, layers: &[Arc<Node>]) -> Option<craft_geom::Rect> {
-    crop_of(doc, keep, layers, vectorcraft_render::effect_bounds)
+fn layout_crop(doc: &Document, layers: &[Arc<Node>]) -> Option<craft_geom::Rect> {
+    crop_of(doc, layers, vectorcraft_render::effect_bounds)
 }
 
 /// [`isolated`] for a picture shown in an object's box ([`Node::visual_bounds`]), which holds type
 /// by its layout box: so does the crop.
 pub(crate) fn isolated_in_layout_box(doc: &Document, ids: &[NodeId], name: &str) -> Option<Document> {
-    let keep: HashSet<NodeId> = ids.iter().copied().collect();
-    let layers = enclosed(doc, &keep, true);
-    let mut d = single_artboard(doc, layout_crop(doc, &keep, &layers)?, name);
+    let layers = enclosed(doc, &ids.iter().copied().collect(), true);
+    let mut d = single_artboard(doc, layout_crop(doc, &layers)?, name);
     d.layers = layers;
     Some(d)
 }

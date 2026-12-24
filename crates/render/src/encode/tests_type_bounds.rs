@@ -293,6 +293,37 @@ fn rasterized_type_in_a_symbol_or_an_inline_graphic_keeps_the_box_of_its_image()
     }
 }
 
+/// Objects in the art of an inline graphic that the canvas leaves out, a guide and a hidden path,
+/// add nothing to the box of the type that shows it.
+#[test]
+fn guides_and_hidden_objects_in_an_inline_graphic_add_nothing() {
+    let _fonts = fonts_steady();
+    for what in ["a guide", "a hidden path"] {
+        let mut d = page();
+        let square = black_rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+        // Below and to the right of the square.
+        let mut left_out = black_rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0));
+        if what == "a guide" {
+            if let NodeKind::Path { guide, .. } = &mut left_out.kind {
+                *guide = true;
+            }
+        } else {
+            left_out.visible = false;
+        }
+        assert_eq!(left_out.is_guide(), what == "a guide");
+        let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(left_out)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+        let mut n = type_at(&mut d, 60.0, "H", CharStyle { size: 20.0, ..letters(None) });
+        if let NodeKind::Text(t) = &mut n.kind {
+            let style = t.runs[0].style.clone();
+            t.runs.push(TextRun::inline(InlineArt { scale: 3.0, ..InlineArt::new("Mark") }, style));
+        }
+        let mut d = holding(d, n);
+        d.resolve_inline_art();
+        ends_with_the_paint(&d, what);
+    }
+}
+
 #[test]
 fn culling_keeps_room_for_miters_after_an_export_measured_the_letters() {
     let _fonts = fonts_steady();

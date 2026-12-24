@@ -1197,6 +1197,9 @@ fn letters_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_
         return None;
     }
     let doc = symbols.document();
+    // The outlines of type hold the art of its inline graphics, whose hidden objects, guides and
+    // template layers the canvas leaves out.
+    let painted_results = painted_results || matches!(n.kind, NodeKind::Text(_));
     // Room for brush art is kept in groups and live objects; a brushed path is measured by its art.
     // One with effects keeps the room, since its effects also draw around the brush art.
     let piece = |c: &Node| {
