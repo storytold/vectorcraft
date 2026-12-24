@@ -171,8 +171,9 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// of the groups and objects it is in, `n` included, and their blend mode when one is not Normal. The
 /// fills and strokes of a group or layer take part only inside a nested Pathfinder effect. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc` ([`shape_art`]).
+/// instances add nothing, and an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]) fails. The swatches and patterns that live-effect plug-ins
+/// painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     member_leaves_in(doc, n, hook, &SymbolNodes::default())
 }
@@ -180,7 +181,7 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 /// [`member_leaves`], where the shapes that the Pathfinder effects of a compound shape leave have only
 /// the compound shape's own fills and strokes, without the stroke that Outline gives them, and an
 /// unplaced gradient in those stays unplaced. A compound shape in a group or layer with a Pathfinder
-/// effect takes part in that effect as it is drawn.
+/// effect takes part in that effect as it is drawn, also when the effect is past its budget.
 pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     member_leaves_in(doc, n, hook, &SymbolNodes::own_paint())
 }
@@ -188,6 +189,9 @@ pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option
 fn member_leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, nodes, None, &mut out);
+    if nodes.spent() {
+        crate::note_incomplete_effect();
+    }
     out.retain(|l| !is_empty_operand(l));
     out
 }
@@ -1416,10 +1420,11 @@ fn pathfinder_pieces(
     let past_budget = |shapes: Vec<Node>, members: Option<Vec<Node>>, nodes: &SymbolNodes| {
         crate::note_incomplete_effect();
         // The shapes of a mix are not for an operation around it that is none: that one takes them
-        // with their transparency on their own fills and strokes ([`add_group_paint`]).
+        // with their transparency on their own fills and strokes ([`add_group_paint`]). A compound
+        // shape among them is painted as it is drawn ([`member_leaves_in_own_paint`]).
         if shared.is_some() && MIXING.get() && !for_mix && !nodes.spent() && !group.is_compound_shape() {
             let _drawn = Mixing(MIXING.replace(false));
-            let nodes = if nodes.takes_own_paint() { SymbolNodes::own_paint() } else { SymbolNodes::default() };
+            let nodes = SymbolNodes::default();
             let (mut lv, paint) = (vec![], OwnPaint::default());
             for c in group.children().into_iter().flatten() {
                 leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
@@ -1713,7 +1718,7 @@ pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
 }
 
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?
-fn has_visible_fill(n: &Node) -> bool {
+pub(crate) fn has_visible_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))
 }
 

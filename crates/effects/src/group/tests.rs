@@ -3011,6 +3011,11 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
         leaves(None, &inner, Some(&hook), &nodes, None, &mut out);
         assert_eq!(calls.get(), expected_calls, "budget: {left}");
         assert_eq!(nodes.spent(), spent, "budget: {left}");
+        // The shapes of the operation alone are incomplete too when only the geometry check passes the budget.
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(left);
+        let shapes = crate::try_whole_effects(|| member_leaves_in(None, &inner, Some(&hook), &nodes).len());
+        assert_eq!(shapes, if spent { Err(crate::IncompleteEffect) } else { Ok(0) }, "whole effects, budget: {left}");
     }
 }
 
@@ -3623,23 +3628,6 @@ fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
         let normal = (upper, 0.5, BlendMode::Normal);
         assert_eq!(looks(isolated(true)), [whole, normal, outer], "isolated, with a visible effect on the fills {on:?}");
     }
-}
-
-/// [`add_own_paint`] compares a path only with those of the same key, so paths that share their number
-/// of anchors and their ends have different keys, also when only a handle differs. Equal ones have the
-/// same key, a negative zero included.
-#[test]
-fn different_paths_with_the_same_ends_have_different_shape_keys() {
-    let path = |y: f64, handle: f64| {
-        let mut anchors = [(0.0, 0.0), (5.0, y), (10.0, 0.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
-        anchors[1].h_out = Point::new(5.0, handle);
-        PathData::new(vec![SubPath::new(anchors.to_vec(), true)])
-    };
-    let keys: std::collections::HashSet<u64> = (0..200).map(|i| shape_key(&path(5.0, f64::from(i)))).collect();
-    assert_eq!(keys.len(), 200, "one key for each handle");
-    assert_ne!(shape_key(&path(5.0, 5.0)), shape_key(&path(6.0, 5.0)), "the middle anchor");
-    assert_eq!(path(5.0, 0.0), path(5.0, -0.0));
-    assert_eq!(shape_key(&path(5.0, 0.0)), shape_key(&path(5.0, -0.0)));
 }
 
 /// `n` at 50% opacity in Multiply.
@@ -4358,21 +4346,24 @@ fn a_nested_mix_past_its_budget_takes_part_as_its_members_as_drawn() {
     assert_eq!(look(member_leaves(None, &mix, None)), (own, plain));
 }
 
-/// A compound shape in a nested mix past the budget has only its own fill when the evaluation asks for
-/// that, without the stroke of its Outline effect.
+/// A compound shape in a nested operation past the budget is painted as it is drawn, with the stroke of
+/// its Outline effect, for a mix as for the other operations. This also holds in an evaluation that
+/// asks for the compound shape's own paint, which it gives outside such an operation.
 #[test]
-fn a_nested_mix_past_its_budget_keeps_the_own_paint_of_a_compound_shape() {
-    let mut mix = crossing_bars(130, "pathfinder.hardMix");
+fn a_nested_operation_past_its_budget_takes_a_compound_shape_as_it_is_drawn() {
     let mut shape = framed_shape("pathfinder.outline", serde_json::json!({}));
     shape.id = NodeId(1000);
-    mix.children_mut().unwrap().push(Arc::new(shape));
-    for (lv, strokes) in [(member_leaves(None, &mix, None), 1), (member_leaves_in_own_paint(None, &mix, None), 0)] {
-        let outlines: Vec<&Node> = lv.iter().filter(|l| l.id == NodeId(1000)).collect();
-        assert_eq!(outlines.len(), 2, "the outer outline and the hole's");
-        for l in outlines {
-            assert_eq!(l.appearance.items.iter().filter(|i| i.is_fill() && paints(i)).count(), 1, "the compound shape's fill");
-            assert_eq!(l.appearance.items.iter().filter(|i| !i.is_fill() && paints(i)).count(), strokes, "Outline's stroke");
-        }
+    // The fills and strokes on each of the outlines: the outer one and the hole's.
+    let rows = |lv: Vec<Node>| -> Vec<(usize, usize)> {
+        let count = |l: &Node, fill: bool| l.appearance.items.iter().filter(|i| i.is_fill() == fill && paints(i)).count();
+        lv.iter().filter(|l| l.id == NodeId(1000)).map(|l| (count(l, true), count(l, false))).collect()
+    };
+    assert_eq!(rows(member_leaves_in_own_paint(None, &shape, None)), [(1, 0); 2], "outside an operation");
+    for id in ["pathfinder.divide", "pathfinder.hardMix", "pathfinder.softMix"] {
+        let mut group = crossing_bars(130, id);
+        group.children_mut().unwrap().push(Arc::new(shape.clone()));
+        assert_eq!(rows(member_leaves(None, &group, None)), [(1, 1); 2], "{id}: as drawn");
+        assert_eq!(rows(member_leaves_in_own_paint(None, &group, None)), [(1, 1); 2], "{id}: in its own paint");
     }
 }
 
@@ -4609,6 +4600,23 @@ fn a_nested_groups_own_fill_is_below_or_above_all_its_members() {
             assert!((sum - want).abs() < 0.01, "{color:?}: {sum}, not {want}: {got:?}");
         }
     }
+}
+
+/// [`add_own_paint`] compares a path only with those of the same key, so paths that share their number
+/// of anchors and their ends have different keys, also when only a handle differs. Equal ones have the
+/// same key, a negative zero included.
+#[test]
+fn different_paths_with_the_same_ends_have_different_shape_keys() {
+    let path = |y: f64, handle: f64| {
+        let mut anchors = [(0.0, 0.0), (5.0, y), (10.0, 0.0)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+        anchors[1].h_out = Point::new(5.0, handle);
+        PathData::new(vec![SubPath::new(anchors.to_vec(), true)])
+    };
+    let keys: std::collections::HashSet<u64> = (0..200).map(|i| shape_key(&path(5.0, f64::from(i)))).collect();
+    assert_eq!(keys.len(), 200, "one key for each handle");
+    assert_ne!(shape_key(&path(5.0, 5.0)), shape_key(&path(6.0, 5.0)), "the middle anchor");
+    assert_eq!(path(5.0, 0.0), path(5.0, -0.0));
+    assert_eq!(shape_key(&path(5.0, 0.0)), shape_key(&path(5.0, -0.0)));
 }
 
 /// A group's own fill works out the compound shapes in the group once more, so nested ones count

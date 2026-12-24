@@ -324,7 +324,9 @@ fn clear_paint_beside_glyphs(n: &mut Node) {
 
 /// Clear the own fills and strokes of the groups and layers in `n`, at every depth: an operation gives
 /// them shapes beside what the members draw, which are no part of the region it clips to. Those of
-/// `n` itself and of compound shapes stay. Members without such a group stay shared.
+/// `n` itself and of compound shapes stay. A Divide effect of a group that had a visible fill keeps the
+/// pieces that this fill paints, with Remove Unpainted Artwork too. Members without such a group stay
+/// shared.
 fn clear_group_paint(n: &mut Node) {
     fn painted(n: &Node) -> bool {
         !n.is_compound_shape() && crate::group::has_own_paint(n)
@@ -337,6 +339,14 @@ fn clear_group_paint(n: &mut Node) {
     for c in ch.iter_mut().filter(|c| has_painted(c)) {
         let c = std::sync::Arc::make_mut(c);
         if painted(c) {
+            // With a fill of the group, Divide keeps every piece: the same as without the option.
+            if crate::group::has_visible_fill(c) {
+                for e in c.appearance.effects.iter_mut().filter(|e| e.id == "pathfinder.divide") {
+                    if let Some(params) = e.params.as_object_mut() {
+                        params.remove("removeUnpainted");
+                    }
+                }
+            }
             c.appearance.items.clear();
             c.appearance.contents_index = None;
         }
