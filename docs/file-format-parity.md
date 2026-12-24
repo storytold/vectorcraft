@@ -422,7 +422,7 @@ private editing data. VectorCraft:
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
   with a separate scale for each axis and those series on the right (a scatter graph's stays plain). One with every
   series on one axis has its value axis on that side, or on both sides when `useBothAxis` is 1 (printed p. 149),
-  which show the values of the axis with the series. Three rules here are VectorCraft's own: each axis keeps its own
+  where both axes show the values of the one with the series. Three rules here are VectorCraft's own: each axis keeps its own
   tick marks and text, the set values of an axis that isn't shown stay with the graph, and a graph that shows the right
   axis' values on both sides has separate scales with its series on the right, so that a series added to it is measured
   on the left. A graph stays plain when its series differ in another setting of the style. A paint style given to the
