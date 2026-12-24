@@ -4,7 +4,7 @@ use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::frame::FxArtWarnings;
 
-use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage, white_image_outline};
+use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, image_outline, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -28,7 +28,7 @@ thread_local! {
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
 
-/// The outline of the images on white in a group of placed images ([`Renderer::placed_reach`]).
+/// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
 /// Placements inside one another count through ([`Renderer::draw_staged`]), and each one has slots
@@ -735,31 +735,56 @@ impl Renderer {
 
     /// The reach and the [`drawn_bounds`] of `group` ([`effects::placed_image_group`]) without its
     /// own raster effects, brush art included in both, and with `outline` the outline of the images
-    /// on white in it. They are measured once while `group` is `kept` across frames, and once a frame
+    /// in it. They are measured once while `group` is `kept` across frames, and once a frame
     /// when it reads anything outside its own nodes, such as a brush.
     fn placed_reach(&mut self, symbols: &SymbolBoxes, group: &Arc<Node>, kept: bool, outline: bool) -> (Option<Rect>, Option<Rect>, PlacedOutline) {
         let key = Arc::as_ptr(group) as usize;
         let at = (doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
         let stamp = self.stamp;
         let found = self.fx_reach.remove(&key).filter(|e| Arc::ptr_eq(&e.group, group) && e.at == at && (e.own || e.stamp == stamp));
+        if found.is_none() {
+            // Kept with the measurements before these.
+            self.clips.remove(&key);
+        }
         let mut entry = found.unwrap_or_else(|| {
             #[cfg(test)]
             PLACED_MEASURES.set(PLACED_MEASURES.get() + 1);
             let member = group.children().and_then(|c| c.first());
             let bounds = drawn_bounds(symbols, group);
             let reach = craft_geom::union_opt(member.and_then(|c| cull_bounds(symbols, c)), bounds);
-            PlacedReach { group: group.clone(), at, own: !Reads::of(group).any(), reach, bounds, outline: None, stamp }
+            PlacedReach { group: group.clone(), at, own: !Reads::of(group).any(), reach, bounds, stamp }
         });
         entry.stamp = stamp;
-        if outline && entry.outline.is_none() {
-            let image = group.children().and_then(|c| c.first()).and_then(|c| white_image_outline(symbols, c));
-            entry.outline = Some(image.map(|image| Arc::new((image, FillRule::NonZero))));
-        }
-        let measured = (entry.reach, entry.bounds, entry.outline.clone().flatten());
+        let measured = (entry.reach, entry.bounds);
         if kept {
             self.fx_reach.insert(key, entry);
         }
-        measured
+        let outline = outline.then(|| self.placed_outline(symbols, group, kept)).flatten();
+        (measured.0, measured.1, outline)
+    }
+
+    /// The outline of the images in `group` ([`image_outline`]), kept with the clip regions
+    /// ([`Self::clip_of`]) and within their byte budget while `group` is `kept`: it can hold as many
+    /// anchors as geometry effects may make. [`Self::placed_reach`] drops it when it measures
+    /// `group` again.
+    fn placed_outline(&mut self, symbols: &SymbolBoxes, group: &Arc<Node>, kept: bool) -> PlacedOutline {
+        let key = Arc::as_ptr(group) as usize;
+        if let Some((node, region, fallback)) = self.clips.get(&key, self.stamp)
+            && Arc::ptr_eq(node, group)
+        {
+            if *fallback {
+                note_lobe_fallback();
+            }
+            return region.clone();
+        }
+        let image = group.children().and_then(|c| c.first())?;
+        let (outline, fallback) = with_lobe_fallback(|| image_outline(symbols, image));
+        let outline = Arc::new(outline?);
+        if kept {
+            let bytes = size_of::<crate::ClipEntry>() + crate::lru::path_bytes(&outline.0);
+            self.clips.insert(key, (group.clone(), Some(outline.clone()), fallback), bytes, self.stamp);
+        }
+        Some(outline)
     }
 
     /// [`Self::draw_shape_fx`] on the effected geometry `g`, with its geometry and bounds cache:
@@ -970,8 +995,8 @@ impl Renderer {
         let clipped = rfx
             .iter()
             .any(|x| matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask));
-        // Around the images on white that a [`effects::placed_image_group`] places, they clip to
-        // those images.
+        // Around the images that a [`effects::placed_image_group`] places, they clip to the outline
+        // of those images.
         let measured = placed.then(|| self.placed_reach(f.symbols, a, cache, clipped));
         let (reach, image) = match &measured {
             Some((reach, _, image)) => (*reach, image.clone()),

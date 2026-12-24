@@ -1318,27 +1318,29 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let g = if let Some(item) = item { apply_geometry_with(item.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(item)) } else { g };
             return Some(g.to_bezpath());
         }
-        // Images on white that a [`placed_image_group`], which has its member's id, places are the
-        // outline of the group.
-        if let Some(image) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.white_image_outline(c)) {
-            return Some(image);
+        // The images that a [`placed_image_group`], which has its member's id, places are the outline
+        // of the group.
+        if let Some((images, _)) = n.children().and_then(|c| c.first()).filter(|c| c.id == n.id).and_then(|c| self.image_outline(c)) {
+            return Some(images);
         }
         let art = self.drawn_art(n);
         crate::clip_outline(art.as_ref().unwrap_or(n)).map(|(g, _)| g)
     }
 
-    /// The outline that raster effects on `n`, a path or compound path, clip to when a Rasterize
-    /// effect on white drew it as an image: the box of the image in every place the Transform
-    /// effects after it put it. `None` when no such Rasterize effect is listed.
-    fn white_image_outline(&self, n: &Node) -> Option<BezPath> {
+    /// The outline, with its fill rule, that raster effects on `n`, a path or compound path, clip to
+    /// when a Rasterize effect drew it as an image: the box of an image on white, else the outline
+    /// of the art in the image, in every place the Transform effects after it put the image. `None`
+    /// when no Rasterize effect on white is listed and no Transform effect moves the image.
+    fn image_outline(&self, n: &Node) -> Option<(BezPath, FillRule)> {
         let ppi = self.symbols.document().raster_ppi();
-        let drawn = |n: &Node, before: Option<BezPath>| crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, before);
+        let drawn = |n: &Node, before| crate::white_image_outline(&n.appearance.effects, self.raster_extent(n), ppi, before);
         if let Some(group) = placed_image_group(n) {
-            let before = group.children().and_then(|c| c.first()).and_then(|image| self.white_image_outline(image));
+            let before = group.children().and_then(|c| c.first()).and_then(|image| self.image_outline(image));
             return drawn(&group, before);
         }
         if let Some((stage, maps)) = self.raster_stage(n) {
-            return self.white_image_outline(&stage).map(|outline| crate::placed_outline(&outline, &maps));
+            let outline = self.image_outline(&stage).or_else(|| crate::clip_outline(&stage))?;
+            return Some(crate::placed_outline(&outline, &maps));
         }
         drawn(n, None)
     }
@@ -1376,8 +1378,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let (path, _) = leaf_geometry(&stage)?;
         let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(&stage) };
-        let g = apply_geometry_with(&stage.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-        let mut maps = stage_maps(&n.appearance.effects, &at, &g)?;
+        let geometry = |fx: &[vectorcraft_doc::Effect]| apply_geometry_with(fx, &path, path.bounds().unwrap_or_default(), &ctx);
+        let mut maps = stage_maps(&n.appearance.effects, &at, &geometry)?;
         maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
         Some((stage, maps))
     }
@@ -1838,8 +1840,7 @@ mod tests {
     use super::*;
 
     /// The bounds of a 50 pt square with `effects`, given as ids with their params, with Use Preview
-    /// Bounds: the box, the placements measured for it, and the subpaths of the outline of its white
-    /// images.
+    /// Bounds: the box, the placements measured for it, and the subpaths of the outline of its images.
     fn measured_stages(effects: &[(&str, serde_json::Value)]) -> (Rect, usize, usize) {
         use craft_geom::shapes;
         use vectorcraft_doc::Effect;
@@ -1855,8 +1856,8 @@ mod tests {
         let bounds = bounds_of(&doc, &[id], true).unwrap();
         let measured = STAGED_PAINTS.get() - before;
         let symbols = doc.symbol_boxes();
-        let outline = Drawn::new(&symbols).white_image_outline(&n);
-        let subpaths = outline.map_or(0, |g| g.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count());
+        let outline = Drawn::new(&symbols).image_outline(&n);
+        let subpaths = outline.map_or(0, |(g, _)| g.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count());
         (bounds, measured, subpaths)
     }
 

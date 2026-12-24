@@ -730,17 +730,17 @@ fn raster_effects_after_the_transform_paint_around_a_group_of_the_image() {
 fn the_image_moves_by_each_transform_about_the_art_it_takes() {
     let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let effects = [fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 200, "scaleV": 200})), transform(json!({"moveH": 5}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1, 2], &|_| staged.clone()).unwrap();
     assert_eq!(maps.len(), 1);
     // Twice the size about the center (20, 20), then 5 pt to the right.
     let want = Affine::translate((5.0, 0.0)) * Affine::translate((20.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-20.0, -20.0));
     assert!(same_map(maps[0], want), "{maps:?}");
     // The second Transform effect turns about the center of what the first one made.
     let effects = [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 100})), transform(json!({"rotate": 90}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1, 2], &|_| staged.clone()).unwrap();
     let c = maps[0] * Point::new(20.0, 20.0);
     assert!((c.x - 120.0).abs() < 1e-9 && (c.y - 20.0).abs() < 1e-9, "{c:?}");
-    assert_eq!(crate::stage_maps(&effects, &[1, 2], &PathData::default()), None);
+    assert_eq!(crate::stage_maps(&effects, &[1, 2], &|_| PathData::default()), None);
 }
 
 /// Is `a` `b`, each coefficient within 1e-9?
@@ -762,29 +762,29 @@ fn each_copy_carries_the_image() {
     let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let rasterize = fx(crate::RASTERIZE, json!({}));
     let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2}))];
-    let maps = crate::stage_maps(&effects, &[1], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1], &|_| staged.clone()).unwrap();
     let want = [Affine::translate((200.0, 0.0)), Affine::translate((100.0, 0.0)), Affine::IDENTITY];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // Turned 90° about the center (20, 20) each time: copy 2 turns 180°.
     let effects = [rasterize.clone(), transform(json!({"rotate": 90, "copies": 2}))];
-    let maps = crate::stage_maps(&effects, &[1], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1], &|_| staged.clone()).unwrap();
     let turn = |deg: f64| Affine::translate((20.0, 20.0)) * Affine::rotate(-deg.to_radians()) * Affine::translate((-20.0, -20.0));
     let want = [turn(180.0), turn(90.0), Affine::IDENTITY];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // A scale after the copies doubles every placement about the center of all three, (120, 20).
     let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"scaleH": 200, "scaleV": 200}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1, 2], &|_| staged.clone()).unwrap();
     let scale = Affine::translate((120.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-120.0, -20.0));
     let want = [scale * Affine::translate((200.0, 0.0)), scale * Affine::translate((100.0, 0.0)), scale];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // A move before the copies moves the art they copy.
     let effects = [rasterize.clone(), transform(json!({"moveV": 5})), transform(json!({"moveH": 100, "copies": 1}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1, 2], &|_| staged.clone()).unwrap();
     let want = [Affine::translate((100.0, 5.0)), Affine::translate((0.0, 5.0))];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // Copies stop where the geometry pass stops them: none past its reach of 1e9 pt.
     let effects = [rasterize, transform(json!({"moveH": 1.0e7, "copies": 1000}))];
-    let maps = crate::stage_maps(&effects, &[1], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1], &|_| staged.clone()).unwrap();
     assert_eq!(maps.len(), 100, "{}", maps.len());
 }
 
@@ -795,15 +795,53 @@ fn copies_of_copies_carry_the_image() {
     let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let rasterize = fx(crate::RASTERIZE, json!({}));
     let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"moveV": 50, "copies": 1}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1, 2], &|_| staged.clone()).unwrap();
     let want = [(200.0, 50.0), (100.0, 50.0), (0.0, 50.0), (200.0, 0.0), (100.0, 0.0), (0.0, 0.0)].map(Affine::translate);
     assert!(same_maps(&maps, &want), "{maps:?}");
     // The two copies span 10..130 pt, so the second effect turns both about (70, 20).
     let effects = [rasterize, transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &staged).unwrap();
+    let maps = crate::stage_maps(&effects, &[1, 2], &|_| staged.clone()).unwrap();
     let turn = Affine::translate((70.0, 20.0)) * Affine::rotate(-90f64.to_radians()) * Affine::translate((-70.0, -20.0));
     let moved = Affine::translate((100.0, 0.0));
     assert!(same_maps(&maps, &[turn * moved, turn, moved, Affine::IDENTITY]), "{maps:?}");
+}
+
+/// A Transform effect copies the image as often as it asks to, however many anchors the art has: the
+/// copies of an image are not copies of the art. A Transform effect after them takes its reference
+/// point from all the places, also when they are inside the image of a later Rasterize effect. The
+/// copies still stop at the reach of 1e9 pt.
+#[test]
+fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
+    // A square over 10..30 pt with many anchors along its left side.
+    let side = (0..3000).map(|i| Point::new(10.0, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    let corners = [Point::new(30.0, 30.0), Point::new(30.0, 10.0)];
+    let staged = PathData::single(SubPath::polyline(&side.chain(corners).collect::<Vec<_>>(), true));
+    let geometry = |fx: &[Effect]| crate::apply_geometry(fx, &staged, staged.bounds().unwrap());
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let copies = || transform(json!({"moveH": 1, "copies": 1000}));
+    let grow = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    assert!(staged.anchor_count() * 1001 > crate::distort::MAX_COPY_ANCHORS);
+
+    let maps = crate::stage_maps(&[rasterize(), copies()], &[1], &geometry).unwrap();
+    assert_eq!(maps.len(), 1001);
+    assert!(same_map(maps[0], Affine::translate((1000.0, 0.0))) && same_map(maps[1000], Affine::IDENTITY), "{:?}", maps[0]);
+    // The places cover 10..1030 pt, so the art grows about (520, 20).
+    let grown = Affine::translate((520.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-520.0, -20.0));
+    let maps = crate::stage_maps(&[rasterize(), copies(), grow()], &[1, 2], &geometry).unwrap();
+    assert_eq!(maps.len(), 1001);
+    assert!(same_map(maps[1000], grown), "{:?}", maps[1000]);
+    let nested = [rasterize(), copies(), rasterize(), grow()];
+    assert_eq!(crate::rasterize_stage(&nested), Some(vec![3]));
+    let maps = crate::stage_maps(&nested, &[3], &geometry).unwrap();
+    assert!(same_maps(&maps, &[grown]), "{maps:?}");
+
+    let far = transform(json!({"moveH": 1.0e7, "copies": 1000}));
+    let evaluated = crate::try_whole_effects(|| {
+        let maps = crate::stage_maps(&[rasterize(), far], &[1], &geometry).unwrap();
+        assert_eq!(maps.len(), 100);
+    });
+    assert_eq!(evaluated, Err(crate::IncompleteEffect));
+    assert!(crate::try_whole_effects(|| crate::stage_maps(&nested, &[3], &geometry)).is_ok());
 }
 
 /// An SVG filter keeps its options: it paints in its own user space.

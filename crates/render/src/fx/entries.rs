@@ -108,8 +108,6 @@ pub(crate) struct PlacedReach {
     pub(super) reach: Option<Rect>,
     /// Its [`super::bounds::drawn_bounds`].
     pub(super) bounds: Option<Rect>,
-    /// The outline of the images on white in it, once an effect asks for it.
-    pub(super) outline: Option<Option<Arc<(BezPath, FillRule)>>>,
     pub(crate) stamp: u64,
 }
 

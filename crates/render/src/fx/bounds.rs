@@ -138,25 +138,28 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if has_object_fx(&stage) && effects::placed_image_group(&stage).is_none() {
         return None;
     }
-    let g = effected_path(doc, &stage, &node_bezpath(n)?);
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g))?;
+    let bp = node_bezpath(n)?;
+    let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(&stage) };
+    let geometry = |fx: &[Effect]| craft_geom::PathData::from_bezpath(&apply(fx, &bp, &ctx));
+    let maps = effects::stage_maps(&n.appearance.effects, &at, &geometry)?;
     Some((stage, maps))
 }
 
-/// The outline that raster effects on `n`, a path or compound path, clip to when a Rasterize effect
-/// on white drew it as an image: the box of the image in every place the Transform effects after it
-/// put it. `None` when no such Rasterize effect is listed, so that they clip to the path.
-pub(super) fn white_image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<BezPath> {
+/// The outline, with its fill rule, that raster effects on `n`, a path or compound path, clip to
+/// when a Rasterize effect drew it as an image: the box of an image on white, else the outline of
+/// the art in the image, in every place the Transform effects after it put the image. `None` when no
+/// Rasterize effect on white is listed and no Transform effect moves the image, so that they clip to
+/// the path.
+pub(super) fn image_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
     let doc = symbols.document();
-    let drawn = |n: &Node, before: Option<BezPath>| {
-        effects::white_image_outline(&n.appearance.effects, drawn_bounds(symbols, n), doc_raster_ppi(doc), before)
-    };
+    let drawn = |n: &Node, before| effects::white_image_outline(&n.appearance.effects, drawn_bounds(symbols, n), doc_raster_ppi(doc), before);
     if let Some(group) = effects::placed_image_group(n) {
-        let before = group.children().and_then(|c| c.first()).and_then(|image| white_image_outline(symbols, image));
+        let before = group.children().and_then(|c| c.first()).and_then(|image| image_outline(symbols, image));
         return drawn(&group, before);
     }
     if let Some((stage, maps)) = rasterize_stage(doc, n) {
-        return white_image_outline(symbols, &stage).map(|outline| effects::placed_outline(&outline, &maps));
+        let outline = image_outline(symbols, &stage).or_else(|| effects::clip_outline_for_output(&stage))?;
+        return Some(effects::placed_outline(&outline, &maps));
     }
     drawn(n, None)
 }
@@ -692,12 +695,19 @@ pub(crate) fn painted_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// The outline the renderer clips `n`'s Feather, Inner Glow and Rasterize with Create Clipping
 /// Mask to: a path's or compound path's geometry with its object-level geometry effects applied,
 /// the outline of the art [`Renderer::fx_art`] makes for an object with object effects, and with
-/// Crop Marks the object's own. For other objects it is [`effects::clip_outline`]. The symbols of
-/// instances are found in `symbols`.
+/// Crop Marks the object's own. Where Transform effects place the image of the object's Rasterize
+/// effect ([`rasterize_stage`]), it is the outline of the art in the places of the image. For other
+/// objects it is [`effects::clip_outline`]. The symbols of instances are found in `symbols`.
 pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath, FillRule)> {
     let doc = symbols.document();
     if let Some(art) = effects::crop_marks_art(n) {
         return drawn_outline(symbols, art.children()?.first()?);
+    }
+    if let Some(group) = effects::placed_image_group(n) {
+        return drawn_outline(symbols, group.children()?.first()?);
+    }
+    if let Some((stage, maps)) = rasterize_stage(doc, n) {
+        return Some(effects::placed_outline(&drawn_outline(symbols, &stage)?, &maps));
     }
     if has_object_fx(n) {
         let art = Renderer::new().fx_art(symbols, &Arc::new(n.clone()), false);
@@ -715,14 +725,18 @@ pub(crate) fn drawn_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath,
 /// a group, layer or intertwine (a Shaper group's without its source art) and the evaluated art of a
 /// blend, envelope, repeat, Pathfinder result or object with object effects. A gradient mesh adds its
 /// mesh lines and a symbol instance its bounds, as the selection highlight shows them; any other
-/// object, a clip group included, adds [`drawn_outline`]. Each outline's points and each evaluated
-/// object are taken from `left`; `None` when they do not fit in it.
+/// object, a clip group and a path whose Rasterize image is placed ([`rasterize_stage`]) included,
+/// adds [`drawn_outline`]. Each outline's points and each evaluated object are taken from `left`;
+/// `None` when they do not fit in it.
 pub(crate) fn drawn_outlines(doc: &Document, symbols: &SymbolBoxes, n: &Node, left: &mut usize, out: &mut Vec<BezPath>) -> Option<()> {
     if let Some(art) = effects::crop_marks_art(n) {
         return match art.children().and_then(|c| c.first()) {
             Some(object) => drawn_outlines(doc, symbols, object, left, out),
             None => Some(()),
         };
+    }
+    if effects::placed_image_group(n).is_some() || rasterize_stage(doc, n).is_some() {
+        return push_outline(drawn_outline(symbols, n).map(|(path, _)| path), left, out);
     }
     if has_object_fx(n) {
         let makes_art = effects::has_revolve(n) || effects::has_solid(n) || effects::addons::halftone::has_halftone(n);

@@ -7,9 +7,10 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
-use craft_geom::{Affine, BezPath, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 
 use crate::drawn::BrushArt;
+use crate::geometry::Budget;
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
 use crate::util::{flag, num, text};
@@ -976,31 +977,43 @@ pub(crate) fn placed_image_end(effects: &[Effect]) -> Option<usize> {
 /// Clipping Mask, makes of art with the bounds `bounds`, as a path: Feather, Inner Glow and
 /// Rasterize with Create Clipping Mask after it clip to that box, whatever other raster effects
 /// are listed in between. `before`, the same path for the art, when `effects` holds no such
-/// Rasterize effect. `ppi` is the document's raster effects resolution.
-pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, before: Option<BezPath>) -> Option<BezPath> {
+/// Rasterize effect. Each comes with its fill rule. `ppi` is the document's raster effects resolution.
+pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, before: Option<(BezPath, FillRule)>) -> Option<(BezPath, FillRule)> {
     let (mut area, mut outline) = (bounds, before);
     for fx in raster_effects(effects) {
         area = area.map(|b| fx.at_document_ppi(ppi).spread(b, 72.0 / ppi));
         if matches!(fx, RasterFx::Rasterize(Rasterize { white: true, clipping_mask: false, .. })) {
-            outline = area.map(|b| craft_geom::shapes::rectangle(b).to_bezpath());
+            outline = area.map(|b| (craft_geom::shapes::rectangle(b).to_bezpath(), FillRule::NonZero));
         }
     }
     outline
 }
 
 /// `outline` in each place `maps` put it ([`stage_maps`]), without those that flatten it, as one
-/// path to fill with the nonzero rule: a reflected place runs the other way round, so that places
-/// that overlap do not cancel out.
-pub fn placed_outline(outline: &BezPath, maps: &[Affine]) -> BezPath {
+/// path with its fill rule: a reflected place runs the other way round, so that places that overlap
+/// do not cancel out under the nonzero rule. The path takes the places from the top one, the last of
+/// `maps`, down and stops before it passes the anchors or the lines that geometry effects may make
+/// of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]).
+pub fn placed_outline((outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
     let mut out = BezPath::new();
-    for map in maps {
+    let mut spent: Option<Budget> = None;
+    for map in maps.iter().rev() {
         let det = map.determinant();
-        if det.is_finite() && det.abs() > 1e-12 {
-            let place = *map * outline.clone();
-            out.extend(if det < 0.0 { place.reverse_subpaths() } else { place });
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
         }
+        let place = *map * outline.clone();
+        let cost = Budget::of(&PathData::from_bezpath(&place));
+        let total = spent.map_or(cost, |s| s.plus(cost));
+        if spent.is_some() && !Budget::EFFECTS.fits(total) {
+            crate::note_incomplete_effect();
+            break;
+        }
+        spent = Some(total);
+        out.extend(if det < 0.0 { place.reverse_subpaths() } else { place });
     }
-    out
+    (out, *rule)
 }
 
 /// `effects` with the Transform effects at `at` hidden ([`rasterize_stage`]): what the image of
@@ -1016,19 +1029,83 @@ pub fn staged_effects(effects: &[Effect], at: &[usize]) -> Vec<Effect> {
 }
 
 /// The maps the Transform effects at `at` of `effects` ([`rasterize_stage`]) place the Rasterize
-/// image by, for `staged`, the geometry the effects before them make: each one's map about its
-/// reference point on the bounds of the geometry it takes, as the geometry pass applies it, the
-/// last one outermost. A Transform effect with copies places the image once more for each copy
-/// the geometry pass makes, copy `k` through its map `k` times, and one after another with copies
-/// repeats every place the earlier one made. The maps come in the order the images paint, the lowest
-/// first: the last copy lowest and the original on top, as copied objects stack. Fewer copies than
-/// an effect asks for fail an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]), as in the geometry pass. `None` when
-/// `staged` is empty or a map is not a number.
-pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathData) -> Option<Vec<Affine>> {
-    let mut cur = staged.clone();
-    let mut b = staged.bounds()?;
-    // The original's map first, then each copy's.
+/// image by. `geometry` gives what a list of effects makes of the object's path. Each effect's map
+/// is about its reference point on the bounds of the geometry it takes ([`StagedArt::bounds`]), the
+/// last one outermost. A Transform effect with copies places the image once more for each copy, copy
+/// `k` through its map `k` times, and one after another with copies repeats every place the earlier
+/// one made. The maps come in the order the images paint, the lowest first: the last copy lowest and
+/// the original on top, as copied objects stack. The copies stop before one reaches too far from the
+/// origin ([`crate::distort::within_reach`]), as in the geometry pass, and fewer copies than an
+/// effect asks for fail an evaluation that requires whole effects ([`crate::try_whole_effects`]).
+/// `None` when the geometry before those Transform effects is empty or a map is not a number.
+pub fn stage_maps(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> PathData) -> Option<Vec<Affine>> {
+    let (mut maps, _) = placed_art(effects, at, geometry)?;
+    maps.reverse();
+    maps.iter().all(|m| m.is_finite()).then_some(maps)
+}
+
+/// The geometry a Transform effect that moves a Rasterize image takes, to measure its reference
+/// point on: `path` in each of `places`. The copies are in `path`, with one place, while they hold
+/// no more anchors than a Transform effect copies ([`crate::distort::MAX_COPY_ANCHORS`]). Past that
+/// they are places of `path`: a place is a map, so it costs the same for any number of anchors.
+struct StagedArt {
+    path: PathData,
+    places: Vec<Affine>,
+}
+
+impl StagedArt {
+    /// What `effects` make of the path that `geometry` applies effects to. The Transform effects
+    /// that move an earlier image inside the one being placed copy its places ([`placed_art`]).
+    fn of(effects: &[Effect], geometry: &dyn Fn(&[Effect]) -> PathData) -> Option<Self> {
+        let inner = last_image_run(effects).filter(|run| run.tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image)));
+        match inner {
+            Some(run) => placed_art(effects, &run.at, geometry).map(|(_, art)| art),
+            None => Some(StagedArt { path: geometry(effects), places: vec![Affine::IDENTITY] }),
+        }
+    }
+
+    /// The bounds of the art: the box of the path with the copies in it, and past the limit on
+    /// anchors the boxes that the places take the box of the path to.
+    fn bounds(&self) -> Option<Rect> {
+        let b = self.path.bounds()?;
+        self.places.iter().map(|x| x.transform_rect_bbox(b)).reduce(|a, r| a.union(r))
+    }
+
+    /// Move the art by `m`.
+    fn transform(&mut self, m: Affine) {
+        match &mut self.places[..] {
+            [_] => self.path = self.path.transformed(m),
+            places => places.iter_mut().for_each(|x| *x = m * *x),
+        }
+    }
+
+    /// Copy the art `copies` times, copy `k` through `m` `k` times, as the Transform effect with
+    /// params `p` does for art with the bounds `b`. The number of copies made.
+    fn copy(&mut self, p: &Value, b: Rect, m: Affine, copies: usize) -> usize {
+        let anchors = self.path.anchor_count();
+        if self.places.len() == 1 && anchors.saturating_mul(copies.saturating_add(1)) <= crate::distort::MAX_COPY_ANCHORS {
+            self.path = crate::distort::transform(&self.path, b, p, 0);
+            return (self.path.anchor_count() / anchors.max(1)).saturating_sub(1);
+        }
+        let Some(one) = self.path.bounds() else { return 0 };
+        let placed = self.places.clone();
+        let mut xf = Affine::IDENTITY;
+        for made in 0..copies {
+            xf = m * xf;
+            if !placed.iter().all(|x| crate::distort::within_reach((xf * *x).transform_rect_bbox(one))) {
+                return made;
+            }
+            self.places.extend(placed.iter().map(|x| xf * *x));
+        }
+        copies
+    }
+}
+
+/// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
+/// Transform effects applied.
+fn placed_art(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> PathData) -> Option<(Vec<Affine>, StagedArt)> {
+    let mut art = StagedArt::of(&staged_effects(effects, at), geometry)?;
+    let mut b = art.bounds()?;
     let mut maps = vec![Affine::IDENTITY];
     for &i in at {
         let e = effects.get(i)?;
@@ -1036,11 +1113,9 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
         let (m, copies) = crate::distort::transform_map(b, &p, 0);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
-            cur = cur.transformed(m);
+            art.transform(m);
         } else {
-            // As many copies as the geometry pass makes: it stops early past its limits.
-            let next = crate::distort::transform(&cur, b, &p, 0);
-            let made = (next.anchor_count() / cur.anchor_count().max(1)).saturating_sub(1);
+            let made = art.copy(&p, b, m, copies);
             if made < copies {
                 crate::note_incomplete_effect();
             }
@@ -1050,12 +1125,10 @@ pub fn stage_maps(effects: &[Effect], at: &[usize], staged: &craft_geom::PathDat
                 xf = m * xf;
                 maps.extend(placed.iter().map(|x| xf * *x));
             }
-            cur = next;
         }
-        b = cur.bounds().unwrap_or(b);
+        b = art.bounds().unwrap_or(b);
     }
-    maps.reverse();
-    maps.iter().all(|m| m.is_finite()).then_some(maps)
+    Some((maps, art))
 }
 
 /// Does raster effect `id` follow the Transform effects listed after it ([`followed`])? An SVG

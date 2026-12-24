@@ -17291,10 +17291,15 @@ image an earlier one is inside, with each Rasterize after a Transform effect cou
 eight placed images are nested in the last one. When the images would pass 4,004 draws or that depth, the first
 Transform effects copy the art instead of an image, and the Rasterize after them makes its image of the copied art.
 As many of the later images as the limits allow stay nested. When the copied art can't be painted as one path, as
-with both a fill and a stroke, Rasterize makes one image of all the copies. PDF and SVG export keep the placed
-images and put shadows and outer glows under them, and make one image of the object when any other raster effect
-follows. Expand Appearance and `object.rasterize` make one image of the object. When a geometry effect such as
-Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.
+with both a fill and a stroke, Rasterize makes one image of all the copies. An image is placed as often as the
+Transform effects ask, however many anchors its art has. Copies of the art stop at 2,000,000 anchors in all, and the
+rest are left out. After a Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the
+outline of the art in the places of the images. That outline stops at 2,000,000 anchors or about 8,000,000 drawn
+lines, the original's place first, and the images past it are clipped away. Where the places of an image would need
+more than 2,000,000 anchors, a later Transform effect takes its reference point from the boxes of the places. PDF
+and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
+when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a
+geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels

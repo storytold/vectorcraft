@@ -2778,12 +2778,68 @@ fn the_outline_of_nested_placed_images_stays_within_the_limit() {
         .map(|(id, params)| Effect { id: id.into(), params, visible: true })
         .collect();
         d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
-        let outline = super::bounds::white_image_outline(&d.symbol_boxes(), &path).unwrap();
+        let (outline, _) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
         outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count()
     };
     assert_eq!(subpaths(10), 11 * 11);
     // 61 places of an image that holds 61 are 3721, drawn twice: 61 places of an image of 61 copies.
     assert_eq!(subpaths(60), 61);
+}
+
+/// The outline of placed images on a transparent background is the outline of the art in the places
+/// of the images, with its own fill rule. With many anchors in the art, it holds the top places that
+/// make 2,000,000 anchors, each where its image is.
+#[test]
+fn the_outline_of_placed_images_is_where_the_images_are() {
+    use craft_geom::{FillRule, PathData, SubPath};
+    use vectorcraft_doc::NodeKind;
+    let placed = |points: Vec<Point>, copies: u32| {
+        let mut d = Document::new(200.0, 200.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut path = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&points, true)), ap);
+        let NodeKind::Path { rule, .. } = &mut path.kind else { panic!("not a path") };
+        *rule = FillRule::EvenOdd;
+        path.appearance.effects = [
+            ("rasterize", json!({"background": "transparent"})),
+            ("distort.transform", json!({"moveH": 1, "copies": copies})),
+            ("distort.transform", json!({"scaleH": 200, "scaleV": 200})),
+        ]
+        .into_iter()
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+        d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+        let (_, maps) = super::bounds::rasterize_stage(&d, &path).unwrap();
+        let (outline, rule) = super::bounds::image_outline(&d.symbol_boxes(), &path).unwrap();
+        assert_eq!(rule, FillRule::EvenOdd);
+        let subpaths = outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count();
+        // The box of the art, 10..30 pt, in the lowest and the top place that the outline holds.
+        let art = Rect::new(10.0, 10.0, 30.0, 30.0);
+        let held = &maps[maps.len() - subpaths..];
+        let want = held[0].transform_rect_bbox(art).union(held[subpaths - 1].transform_rect_bbox(art));
+        let b = craft_geom::Shape::bounding_box(&outline);
+        assert!((b.x0 - want.x0).abs() < 1e-6 && (b.x1 - want.x1).abs() < 1e-6, "{b:?} {want:?}");
+        // Object > Rasterize clips to the same outline, also with a shadow around the images.
+        for shadow in [false, true] {
+            if shadow {
+                path.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            }
+            let (outline, rule) = super::bounds::drawn_outline(&d.symbol_boxes(), &path).unwrap();
+            let drawn = craft_geom::Shape::bounding_box(&outline);
+            assert_eq!(rule, FillRule::EvenOdd);
+            assert!((drawn.x0 - b.x0).abs() < 1e-6 && (drawn.x1 - b.x1).abs() < 1e-6, "{shadow}: {drawn:?} {b:?}");
+        }
+        (subpaths, b.x0)
+    };
+    let corners = [Point::new(30.0, 30.0), Point::new(30.0, 10.0)];
+    // Places over 10..40 pt, scaled about 25 pt: the original's left edge goes to -5 pt.
+    let (subpaths, left) = placed([Point::new(10.0, 10.0), Point::new(10.0, 30.0)].into_iter().chain(corners).collect(), 10);
+    assert_eq!(subpaths, 11);
+    assert!((left + 5.0).abs() < 1e-6, "{left}");
+    // Places over 10..1030 pt, scaled about 520 pt.
+    let side = (0..3000).map(|i| Point::new(10.0, 10.0 + 20.0 * f64::from(i) / 2999.0));
+    let (subpaths, left) = placed(side.chain(corners).collect(), 1000);
+    assert!((600..=667).contains(&subpaths), "{subpaths}");
+    assert!((left + 500.0).abs() < 1e-6, "{left}");
 }
 
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
