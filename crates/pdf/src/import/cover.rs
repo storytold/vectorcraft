@@ -6,7 +6,7 @@
 
 use kurbo::Point;
 
-use super::device::BOX_ROUNDING;
+use super::device::{BOX_ROUNDING, PAGE_ROUNDING, covers_page};
 use super::state::stroke_outline;
 use super::{
     Affine, AppearanceItem, BezPath, FillRule, LineCap, LineJoin, Node, NodeKind, PathEl, Rect, Shape, StrokeLayer, StrokeProps, closed_subpaths,
@@ -23,7 +23,8 @@ const ROUNDING_PART: f64 = 0.05;
 /// `art` paints under the clipping paths `clips`? The mask's path and each clip round it has to be a
 /// rectangle, in any turn, that holds the art, or have the shape of the art or of a clip on it. What
 /// paints as far as it can, as `sh` does, comes in as a rectangle that ends at `page`, or in a `.ai`
-/// at one of the page's `boxes`, whose clip isn't kept. So a side on one of those is taken to go on.
+/// at one of the page's `boxes` round `page`, whose clip isn't kept. So a side on one of those is
+/// taken to go on.
 pub(super) fn covers<'a>(mask: &Node, art: &Node, clips: impl Iterator<Item = &'a Node>, page: Rect, boxes: &[Rect]) -> bool {
     let (NodeKind::Path { path, rule, .. }, [item]) = (&art.kind, art.appearance.items.as_slice()) else { return false };
     let path = path.to_bezpath();
@@ -108,11 +109,15 @@ impl Art<'_> {
             return false;
         }
         let sides = |r: Rect| [-r.x0, -r.y0, r.x1, r.y1];
-        let mask = sides(shape.bounding_box());
-        let open: Vec<_> = std::iter::once((sides(self.page), self.rounding)).chain(self.boxes.iter().map(|b| (sides(*b), BOX_ROUNDING))).collect();
+        let (mask, page) = (sides(shape.bounding_box()), sides(self.page));
+        // The clips left out: those to a box, within its rounding, that cover the page. A clip to a
+        // box inside the page ends the mask there.
+        let left_out = |b: &&Rect| covers_page(&b.inflate(BOX_ROUNDING, BOX_ROUNDING).to_path(0.1), self.page);
+        let boxes: Vec<_> = self.boxes.iter().filter(left_out).map(|b| sides(*b)).collect();
         (0..4).all(|i| {
             let reaches = self.within.iter().map(|(area, _)| sides(area.bounding_box())[i]).fold(f64::INFINITY, f64::min);
-            reaches <= mask[i] + self.rounding || open.iter().any(|(side, tol)| (side[i] - mask[i]).abs() <= *tol)
+            let on_box = || mask[i] >= page[i] - PAGE_ROUNDING && boxes.iter().any(|b| (b[i] - mask[i]).abs() <= BOX_ROUNDING);
+            reaches <= mask[i] + self.rounding || (page[i] - mask[i]).abs() <= self.rounding || on_box()
         })
     }
 }
@@ -219,7 +224,7 @@ mod tests {
         let (color, gray) = (shading("DeviceRGB", "1 0 0", "0 0 1"), shading("DeviceGray", "1", "0.2"));
         let group = stream(
             &format!(
-                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                "/Type /XObject /Subtype /Form /BBox [-60 -60 160 160] /Group << /S /Transparency /CS /DeviceGray >> \
                  /Resources << /Shading << /G {gray} >> /Pattern << /G << /PatternType 2 /Shading {gray} >> >> >>"
             ),
             mask,
@@ -290,7 +295,7 @@ mod tests {
     /// there too.
     #[test]
     fn a_gradient_past_the_boxes_of_an_ai_page_takes_the_opacity_of_its_mask() {
-        let open = |clip: &str, mask: &str| {
+        let open = |crop: CropTo, clip: &str, mask: &str| {
             let page = PdfPage {
                 media: [-20.0, -20.0, 120.0, 120.0],
                 bleed: Some([-9.0, -9.0, 109.0, 109.0]),
@@ -298,16 +303,20 @@ mod tests {
                 entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
                 ..PdfPage::new(100.0, 100.0, &format!("{clip} re W n /S gs /Pattern cs /A scn -50 20 200 60 re f"))
             };
-            on_page(page, mask, &ImportOptions { crop: CropTo::Trim, ..Default::default() })
+            on_page(page, mask, &ImportOptions { crop, ..Default::default() })
         };
         for clip in ["-9 -9 118 118", "-20 -20 140 140", "-9.4 -9.4 118.8 118.8"] {
-            let d = open(clip, &format!("{clip} re W n /G sh"));
+            let d = open(CropTo::Trim, clip, &format!("{clip} re W n /G sh"));
             assert_eq!(gradients(&d), [(false, true)], "{clip}");
             assert!(d.art_bounds().unwrap().x1 > 140.0, "it opens whole: {clip}");
         }
         // Between the boxes, or short of one on one side, the mask ends there.
         for mask in ["-5 -5 110 110 re W n /G sh", "-9 -9 100 118 re W n /G sh"] {
-            assert_eq!(gradients(&open("-9 -9 118 118", mask)), [(true, false)], "{mask}");
+            assert_eq!(gradients(&open(CropTo::Trim, "-9 -9 118 118", mask)), [(true, false)], "{mask}");
+        }
+        // With the media box as the artboard, a clip to a smaller box ends the mask.
+        for mask in ["0 0 100 100 re W n /G sh", "-9 -9 118 118 re W n /G sh"] {
+            assert_eq!(gradients(&open(CropTo::Media, "-20 -20 140 140", mask)), [(true, false)], "{mask}");
         }
     }
 
