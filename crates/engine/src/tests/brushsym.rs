@@ -94,6 +94,89 @@ fn apply_and_remove_brush_with_undo() {
     assert!(s.execute("brush.apply", &json!({"name": "Nope"})).is_err());
 }
 
+/// #8552: removing the current brush from a stroke stops it being current, so the Paintbrush draws
+/// plain strokes again; removing another brush leaves the current one, and Undo restores it.
+#[test]
+fn removing_the_current_brush_stops_it_being_current() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let b = rect(&mut s, 100.0, 10.0, 50.0, 50.0);
+    s.execute("brush.apply", &json!({"name": "6 pt. Flat", "ids": [b.0]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    s.execute("brush.remove", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(current(&mut s), "Charcoal", "removing another brush keeps the current one");
+    s.execute("brush.remove", &json!({"ids": [a.0]})).unwrap();
+    assert!(current(&mut s).is_null());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(current(&mut s).is_null(), "Redo clears it again");
+}
+
+/// The Paintbrush draws with the brush applied last until Remove Brush Stroke takes that brush off,
+/// and then draws plain strokes.
+#[test]
+fn paintbrush_draws_plain_strokes_after_its_brush_is_removed() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let paint = |s: &mut Session, y: f64| {
+        s.select_tool("paintbrush", v).unwrap();
+        for (k, x) in [(PointerKind::Down, 10.0), (PointerKind::Drag, 50.0), (PointerKind::Drag, 90.0), (PointerKind::Up, 130.0)] {
+            s.pointer(&PointerEvent::new(k, x, y), v).unwrap();
+        }
+        s.doc().unwrap().selection.objects[0]
+    };
+    let a = paint(&mut s, 10.0);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    let b = paint(&mut s, 110.0);
+    assert_eq!(brush_of(&s, b).as_deref(), Some("Charcoal"));
+    select(&mut s, &[a, b]);
+    s.execute("brush.remove", &json!({})).unwrap();
+    let c = paint(&mut s, 210.0);
+    assert!(c != a && c != b, "a new path is drawn");
+    assert_eq!(brush_of(&s, c), None);
+}
+
+/// The current brush also stops being current when only a lower stroke row of the object had it.
+#[test]
+fn removing_the_current_brush_from_a_lower_stroke_stops_it_being_current() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    s.execute("appearance.addStroke", &json!({})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    assert_eq!(brush_of(&s, a).as_deref(), Some("Arrow"), "the top stroke has another brush");
+    s.execute("brush.remove", &json!({})).unwrap();
+    assert!(s.execute("brush.list", &json!({})).unwrap()["current"].is_null());
+}
+
+/// `brush.remove` on strokes without a brush changes neither the document, its revision nor its
+/// current brush, and records no undo step.
+#[test]
+fn brush_remove_that_changes_nothing_records_no_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let b = rect(&mut s, 80.0, 10.0, 50.0, 50.0);
+    s.execute("stroke.set", &json!({"ids": [b.0], "profile": "lens"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert!(node(&s, b).appearance.stroke().unwrap().brush_uses_width_profile, "a plain stroke with a width profile");
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    let r = s.execute("brush.remove", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(r["ids"], json!([b.0]));
+    assert_eq!(state(&s), before, "the stroke has no brush to remove");
+    s.execute("brush.remove", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(brush_of(&s, a), None);
+    assert_eq!(undo_steps(&s), before.2 + 1, "one stroke with a brush is one undo step");
+}
+
 /// The own brush settings of the first stroke of `id`.
 fn own_options(s: &Session, id: NodeId) -> Value {
     Value::Object(node(s, id).appearance.stroke().map(|st| st.brush_options.clone()).unwrap_or_default())
