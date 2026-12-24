@@ -152,11 +152,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // (command, params) for each edit of this pass; errors show in the status bar through `run`.
     let mut acts: Vec<(&'static str, Value)> = Vec::new();
     Row::new().show(ui, |ui, _| {
-        for (label, key, value) in
-            [(tl!("Overprint Fill"), "overprintFill", info.overprint_fill), (tl!("Overprint Stroke"), "overprintStroke", info.overprint_stroke)]
-        {
+        for (label, key, value, differs) in [
+            (tl!("Overprint Fill"), "overprintFill", info.overprint_fill, info.overprint_fill_differs),
+            (tl!("Overprint Stroke"), "overprintStroke", info.overprint_stroke, info.overprint_stroke_differs),
+        ] {
+            // Only values that differ show the dash: with nothing to overprint the box is unchecked.
+            let shown = if differs { Mixed::Mixed } else { Mixed::Same(value.unwrap_or(false)) };
             // A click on a mixed or unchecked box turns it on; on a checked box, off.
-            let edit = Checkbox::new(Bind::given(or_mixed(value))).label(label).enabled(own).show(ui);
+            let edit = Checkbox::new(Bind::given(shown)).label(label).enabled(own).show(ui);
             if let Some(on) = edit.events.committed() {
                 acts.push(("attributes.set", json!({ key: *on })));
             }
@@ -181,7 +184,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let name = side_name(tl!("Image Map:"));
         Field::new(name.clone()).show(ui, |ui, _| {
             Row::new().wrap(true).show(ui, |ui, _| {
-                let pick = Select::new(name.clone(), Bind::given(or_mixed(info.image_map)), &maps).enabled(has).show(ui);
+                // With nothing selected the menu shows None, as for an object without an image map.
+                let map = if has { info.image_map } else { Some(ImageMap::None) };
+                let pick = Select::new(name.clone(), Bind::given(or_mixed(map)), &maps).enabled(has).show(ui);
                 acts.extend(pick.events.committed().map(|m| ("attributes.set", json!({ "imageMap": m }))));
                 let browser = Button::new(tl!("Browser")).enabled(url.is_some()).tooltip(tl!("Open the URL in the web browser")).show(ui);
                 if browser.clicked() {
@@ -313,6 +318,39 @@ mod tests {
         assert!(open_url(&mut panel.app(), &json!({})).is_err());
     }
 
+    /// The Overprint boxes show a dash only where the selected objects differ. With nothing selected they are unchecked
+    /// and dimmed, so selecting an object that does not overprint leaves their mark alone, and the Image Map menu shows
+    /// None. A box whose object has nothing to overprint is unchecked.
+    #[test]
+    fn overprint_boxes_are_unchecked_with_nothing_to_overprint_and_mixed_only_where_objects_differ() {
+        let shown = |panel: &Panel| ["Overprint Fill", "Overprint Stroke"].map(|name| panel.toggled(name));
+        let (app, a, b) = twins();
+        let mut panel = Panel::new(app, show);
+        run(&mut panel.app(), "select.set", json!({"ids": []}));
+        panel.frame();
+        assert_eq!(shown(&panel), [Some(Mixed::Same(false)); 2], "nothing is selected");
+        assert!(!panel.enabled("Overprint Fill") && !panel.enabled("Overprint Stroke"));
+        assert_eq!(panel.value("Image Map").as_deref(), Some("None"));
+
+        run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        panel.frame();
+        assert_eq!(shown(&panel), [Some(Mixed::Same(false)); 2], "the object does not overprint");
+        assert!(panel.enabled("Overprint Fill") && panel.enabled("Overprint Stroke"));
+
+        run(&mut panel.app(), "attributes.set", json!({"overprintFill": true, "imageMap": "polygon", "ids": [a]}));
+        run(&mut panel.app(), "select.set", json!({"ids": [a, b]}));
+        panel.frame();
+        assert_eq!(shown(&panel), [Some(Mixed::Mixed), Some(Mixed::Same(false))], "only the fills differ");
+        assert_ne!(panel.value("Image Map").as_deref(), Some("None"), "the image maps differ");
+
+        run(&mut panel.app(), "select.set", json!({"ids": [a]}));
+        let items = panel.app().session.active().unwrap().doc.node(NodeId(a)).unwrap().appearance.items.clone();
+        let stroke = items.iter().position(|i| !i.is_fill()).unwrap();
+        run(&mut panel.app(), "appearance.removeItem", json!({"index": stroke, "ids": [a]}));
+        panel.frame();
+        assert_eq!(shown(&panel), [Some(Mixed::Same(true)), Some(Mixed::Same(false))], "the object has no stroke");
+    }
+
     /// With an object of a dynamic symbol instance's art selected, the Note, URL and Image Map fields show the
     /// instance's values and a note typed there changes the instance's note in one undo step. Overprint, Show Center,
     /// the path direction and the fill rule belong to the selected object and are dimmed.
@@ -349,6 +387,8 @@ mod tests {
         ];
         let enabled: Vec<&str> = dimmed.iter().filter(|(f, r)| panel.enabled_role(f, *r)).map(|(f, _)| *f).collect();
         assert_eq!(enabled, Vec::<&str>::new(), "the selected object's own attributes are dimmed");
+        let boxes = ["Overprint Fill", "Overprint Stroke"].map(|name| panel.toggled(name));
+        assert_eq!(boxes, [Some(Mixed::Same(false)); 2], "the dimmed overprint boxes show no dash");
 
         unfinished(&mut panel, "Note", "typed note");
         let at = below(&panel);
