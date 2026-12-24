@@ -123,7 +123,8 @@ pub(crate) struct Closing {
     /// That save has written its file ([`save_written`]).
     written: bool,
     /// The file-access scope and automation flag of the caller that gave the last answer, or asked to close before one
-    /// came: what goes on in a later frame ([`finish_save`]) runs under them.
+    /// came: what goes on in a later frame ([`finish_save`]) runs under them. The save it waits for narrows them
+    /// ([`save_goes_on`]).
     answered: (ScopeHandle, bool),
 }
 
@@ -591,6 +592,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     advance(app, closing, step);
     ctx.request_repaint();
+}
+
+/// Notes that document `uid` was saved under the file-access scope in force, `automated` for a control request, for the
+/// close that waits for its save: when a request saved it, or answered what its save asked, the documents the close goes
+/// on to keep to the request's file access as well. A save that was refused changes nothing.
+pub(crate) fn save_goes_on(app: &mut VectorcraftApp, uid: u64, automated: bool) {
+    if let Some(closing) = app.closing.as_mut().filter(|c| c.saving == Some(uid)) {
+        let (scope, was_automated) = &mut closing.answered;
+        *scope = scope.clone().within_current();
+        *was_automated |= automated;
+    }
 }
 
 /// Notes that a save of document `uid` to its own file is written, for the close that waits for it.

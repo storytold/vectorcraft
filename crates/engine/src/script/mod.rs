@@ -1331,9 +1331,16 @@ struct Job {
 
 impl Job {
     /// Holds the rest of the run to the file access of the caller that answers what the run waits at as well: a script
-    /// that a person started goes on inside the automation roots once a control request answers its dialog.
+    /// that a person started goes on inside the automation roots once a control request answers its dialog. The files it
+    /// has open are held to them too.
     fn answered(&mut self) {
         self.scope = self.scope.clone().within_current();
+        let written = self.scope.clone().run(|| {
+            let mut disk = self.host.disk.borrow_mut();
+            disk.hold_to_roots();
+            disk.take_written()
+        });
+        self.host.note_written(written);
     }
 }
 

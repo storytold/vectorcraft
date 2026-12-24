@@ -2116,6 +2116,67 @@ fn save_changes_for_all_keeps_the_later_documents_inside_the_write_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The person's Save with Apply to All goes on inside the write root once a request answers what the first save asks: the
+/// second document, outside the write root, is not written. When the person answers that question too, it is.
+#[test]
+fn a_request_that_answers_a_save_holds_the_documents_the_close_goes_on_to() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("confirm-save-all-question");
+        crate::io::save::use_inline_watch(&mut app);
+        let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
+        changed_document(&mut app, &first);
+        changed_document(&mut app, &second);
+        let before = std::fs::read(&second).unwrap();
+        std::fs::write(&first, "changed by another app").unwrap();
+        assert_eq!(app.run("file.closeAll", json!({})).unwrap()["pending"], crate::unsaved::KIND);
+        person_confirms(&mut app, &[("choice", json!("save")), ("applyToAll", json!(true))]);
+        assert_eq!(open_dialogs(&app).len(), 1, "the first save asks about the file that changed on disk");
+
+        if by_person {
+            person_confirms(&mut app, &[("choice", json!("proceed"))]);
+        } else {
+            let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "choice", "value": "proceed", "action": "confirm"}));
+            assert_eq!(r["ok"], true, "{r}");
+            later_frames(&mut app);
+        }
+        assert!(std::fs::read(&first).unwrap() != b"changed by another app", "the first document is saved");
+        assert_eq!(std::fs::read(&second).unwrap() != before, by_person, "only the person's answer saves the second document");
+        assert_eq!(app.session.documents().len(), usize::from(!by_person), "a document that was not saved stays open");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// While a close waits for a save that asks about its file, a `document.save` of that document by a request holds the
+/// documents after it to the write root; the person's does not.
+#[test]
+fn an_engine_save_by_a_request_holds_the_documents_the_close_goes_on_to() {
+    for by_person in [false, true] {
+        let (mut app, tx, base) = confined("engine-save-in-close");
+        crate::io::save::use_inline_watch(&mut app);
+        let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
+        changed_document(&mut app, &first);
+        changed_document(&mut app, &second);
+        let before = std::fs::read(&second).unwrap();
+        std::fs::write(&first, "changed by another app").unwrap();
+        app.run("file.closeAll", json!({})).unwrap();
+        person_confirms(&mut app, &[("choice", json!("save")), ("applyToAll", json!(true))]);
+        let question = open_dialogs(&app).pop().expect("the first save asks about the file that changed on disk").id;
+
+        app.session.set_active(0);
+        if by_person {
+            app.run("document.save", json!({})).unwrap();
+        } else {
+            let r = request(&mut app, &tx, "engine.execute", json!({"command": "document.save", "params": {}}));
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, question));
+        later_frames(&mut app);
+        assert_eq!(std::fs::read(&second).unwrap() != before, by_person, "only the person's save lets the close write the second document");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// The question about a file that changed on disk, asked by the person's own save, writes nothing outside the write root
 /// when a request answers Replace. The person's Replace writes the file.
 #[test]
@@ -2248,7 +2309,48 @@ fn a_held_ok_from_a_request_stays_confined_until_it_is_answered() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// The person's OK of one dialog, first seen after a request set a field of another, keeps the person's access. A write
+/// A dialog request that is refused leaves nothing for a pump, so what the person answers next keeps the person's access,
+/// also when the window drew no frame in between.
+#[test]
+fn a_refused_dialog_request_does_not_confine_the_persons_next_answer() {
+    let (mut app, tx, base) = confined("refused-request");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let copy = base.join("outside/copy.vectorcraft");
+    app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
+    crate::dialogs::confirm::ask(&mut app, "Save a copy?", "", "file.saveCopy", json!({"path": s(copy.clone())}));
+    for (method, params) in [
+        ("ui.dialog.set", json!({"field": "missing", "value": 1})),
+        ("ui.dialog.confirm", json!({"dialog": "missing"})),
+        ("ui.dialog.cancel", json!({"dialog": "missing"})),
+    ] {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        let r = reply.try_recv().expect("the request is answered at once");
+        assert_eq!(r["ok"], false, "{method}: {r}");
+    }
+    person_confirms(&mut app, &[]);
+    assert!(copy.is_file(), "the person's OK is not confined");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A dialog request that stops with a panic may have answered a dialog already, so the next pump is confined.
+#[test]
+fn a_dialog_request_that_panics_confines_the_next_pump() {
+    let (mut app, tx, base) = confined("panicked-dialog-request");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.testPanic", json!({}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().expect("the request is answered at once");
+    assert!(r["error"].as_str().is_some_and(|e| e.starts_with("internal error: ")), "{r}");
+    for (pump, confined) in [("next", true), ("one after", false)] {
+        app.with_dialog_origin(|_| assert_eq!(vectorcraft_engine::file_access::current().is_some(), confined, "the {pump} pump"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The person's OK of one dialog, first seen after a request answered another, keeps the person's access. A write
 /// that fails in the pump of a request's answer is told in a message, since the request may have its reply already.
 #[test]
 fn a_request_on_another_dialog_does_not_confine_the_persons_held_ok() {
@@ -2257,11 +2359,14 @@ fn a_request_on_another_dialog_does_not_confine_the_persons_held_ok() {
     let (mut app, tx, base) = confined("held-by-person");
     let ctx = app.ui_ctx.clone().unwrap();
     let host = app.dialogs().unwrap();
-    let dialog = HostedParamDialog::new(&ctx, KEY, DialogFields::new(), |_| ParamDialog::new(KEY, "Test dialog", vec![])).held_ok();
-    let id = host.with(|h| h.open(dialog));
-    let (req, _reply) = ControlRequest::new("ui.dialog.set", json!({"dialog": "missing", "field": "a", "value": 1}));
+    let dialog = |key: &'static str| HostedParamDialog::new(&ctx, key, DialogFields::new(), move |_| ParamDialog::new(key, "Test dialog", vec![]));
+    let other = host.with(|h| h.open(dialog("testAnsweredByARequest")));
+    let id = host.with(|h| h.open(dialog(KEY).held_ok()));
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({"dialog": other.value().to_string()}));
     tx.send(req).unwrap();
     app.run_control(&ctx);
+    let r = reply.try_recv().expect("the request is answered at once");
+    assert_eq!(r["ok"], true, "{r}");
     host.with(|h| h.confirm_by_id(&ctx, id));
     app.with_dialog_origin(|app| {
         assert!(vectorcraft_engine::file_access::current().is_some(), "the pump after a request is confined");

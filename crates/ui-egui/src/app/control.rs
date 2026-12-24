@@ -28,10 +28,23 @@ fn write_automation_file(
     })
 }
 
+/// Whether the `ui.dialog.*` request `req`, answered with `answer`, may have left something for the next dialog pump. A
+/// refused one changed no dialog, except a `ui.dialog.set` with an `action`: its fields may be set before its answer is
+/// refused. One that stopped with a panic may have changed any.
+fn leaves_dialog_work(req: &craft::automation::ControlRequest, answer: &Result<craft::automation::Reply, String>) -> bool {
+    match answer {
+        Ok(craft::automation::Reply::Done(reply)) if reply["ok"] == false => {
+            reply["error"].as_str().is_some_and(|error| error.starts_with(control::INTERNAL_ERROR))
+                || (req.method == "ui.dialog.set" && req.params.get("action").is_some_and(|action| !action.is_null()))
+        }
+        _ => true,
+    }
+}
+
 /// The work that control requests left to the dialog pumps ([`VectorcraftApp::with_dialog_origin`]).
 #[derive(Default)]
 pub(crate) struct DialogWork {
-    /// A `ui.dialog.*` request ran and no pump has taken what it left in the dialogs yet.
+    /// A `ui.dialog.*` request changed a dialog and no pump has taken what it left there yet.
     due: bool,
     /// A dialog pump, or what one left for later, runs as a control request, with no request waiting for what it tells.
     pumping: bool,
@@ -131,14 +144,14 @@ impl VectorcraftApp {
             let answer = self.with_control_origin(|app| control::handle(app, ctx, &req));
             handled += 1;
             if on_dialog {
-                self.dialog_work.due = true;
+                self.dialog_work.due |= leaves_dialog_work(&req, &answer);
                 self.note_held_oks(true);
             }
             let reply = match answer {
                 Ok(reply) => reply,
                 Err(msg) => {
                     self.session.set_replaying(false);
-                    control::err(format!("internal error: {msg} (please report this bug)"))
+                    control::panicked(&msg)
                 }
             };
             let document = self.document_identity();

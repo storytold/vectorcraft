@@ -435,8 +435,33 @@ impl Disk {
                 self.writes.remove(&g.path, g.folder);
             }
         }
-        let mut ids: Vec<u32> =
-            self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !self.writes.allows(t))).map(|(id, _)| *id).collect();
+        let ids = self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !self.writes.allows(t))).map(|(id, _)| *id).collect();
+        self.end_writes(ids);
+        // Objects that hold a file the run may no longer read give none of it.
+        for o in self.open.values_mut() {
+            if o.read_from.as_deref().is_some_and(|p| !self.scope.allows(p)) {
+                o.unreadable = true;
+            }
+        }
+    }
+
+    /// Holds the files the script has open to the automation roots in force now, which an answer to its dialog narrowed:
+    /// a file outside the write roots is written with what the script gave it before the answer and takes no more
+    /// writes, and one whose text was read from outside the read roots gives no more of it. Text that only the script
+    /// wrote (`w`) it can still read.
+    pub(crate) fn hold_to_roots(&mut self) {
+        let writable = |real: &Path| crate::file_access::check_write_unrecorded(&shown(real)).is_ok();
+        let ids = self.open.iter().filter(|(_, o)| o.target.as_deref().is_some_and(|t| !writable(t))).map(|(id, _)| *id).collect();
+        self.end_writes(ids);
+        for o in self.open.values_mut().filter(|o| o.loaded) {
+            if o.read_from.as_deref().is_some_and(|p| crate::file_access::check_read(&shown(p)).is_err()) {
+                o.unreadable = true;
+            }
+        }
+    }
+
+    /// Writes the open files `ids` as they are now; their objects take no more writes.
+    fn end_writes(&mut self, mut ids: Vec<u32>) {
         // In the order the files were opened, as `flush_all` writes them.
         ids.sort_unstable();
         for id in ids {
@@ -448,12 +473,6 @@ impl Disk {
                 if written {
                     o.target = None;
                 }
-            }
-        }
-        // Objects that hold a file the run may no longer read give none of it.
-        for o in self.open.values_mut() {
-            if o.read_from.as_deref().is_some_and(|p| !self.scope.allows(p)) {
-                o.unreadable = true;
             }
         }
     }
@@ -840,6 +859,7 @@ impl Disk {
             bytes
         };
         let mut file = Open::new(bytes, encoding).ok_or_else(|| HostError::Error(UNDECODABLE.to_string()))?;
+        file.loaded = mode != "w" && meta.is_some();
         if mode == "a" {
             file.pos = file.bytes.len();
         }
@@ -956,6 +976,7 @@ impl Disk {
         self.charge_read(&real, bytes.len())?;
         let mut file = Open::new(bytes, encoding).ok_or_else(|| HostError::Error(UNDECODABLE.to_string()))?;
         file.read_from = Some(real);
+        file.loaded = true;
         Ok(self.insert(file))
     }
 
@@ -1574,9 +1595,12 @@ struct Open {
     target: Option<std::path::PathBuf>,
     /// The real path of the file the object was opened on, whose bytes it holds.
     read_from: Option<std::path::PathBuf>,
+    /// The object holds bytes read from a file: it was opened with them, or a file was copied over the one it holds.
+    /// Otherwise it holds only what the script wrote to it.
+    loaded: bool,
     dirty: bool,
-    /// The grant the file was opened under was withdrawn while its changes could not be written:
-    /// they are written again when the run ends, and the object takes no more writes.
+    /// The run may no longer write the file ([`Disk::end_writes`]): the object takes no more writes. Changes that
+    /// could not be written then are written again when the run ends.
     withdrawn: bool,
     /// The run may no longer read the file the object holds: `read`, `readln`, `readch` and `seek`
     /// give [`ACCESS_DENIED`], and `eof` is true.
@@ -1610,6 +1634,7 @@ impl Open {
             name: encoding.name().to_string(),
             target: None,
             read_from: None,
+            loaded: false,
             dirty: false,
             withdrawn: false,
             unreadable: false,
@@ -1964,6 +1989,7 @@ fn copy(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         for file in disk.open.values_mut().filter(|o| o.holds(&target)) {
             file.bytes.clone_from(&copied);
             file.pos = file.pos.min(copied.len());
+            file.loaded = true;
             file.dirty = false;
         }
     }

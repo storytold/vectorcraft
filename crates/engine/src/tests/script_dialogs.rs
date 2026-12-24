@@ -219,6 +219,66 @@ fn a_run_goes_on_in_the_scope_of_the_caller_that_answers_its_dialog() {
     }
 }
 
+/// A file that the run has open outside the automation roots keeps what the script wrote before an answer given in them,
+/// and takes no more writes; one open for reading gives no more of its text. After a person's answer both go on.
+#[test]
+fn files_open_outside_the_roots_are_held_to_them_after_an_answer_in_them() {
+    let dir = vectorcraft_testkit::TempDir::new("script-open-roots");
+    let roots = crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap();
+    for confined in [true, false] {
+        let outside = vectorcraft_testkit::TempDir::new("script-open-outside");
+        std::fs::write(outside.join("in.txt"), "secret").unwrap();
+        let mut s = one_doc();
+        framed(
+            &mut s,
+            "var d = Folder.selectDialog('p').fsName, o = new File(d + '/out.txt'), i = new File(d + '/in.txt');\
+             o.open('w'); o.write('a'); i.open('r'); var c = i.readch(); confirm('Go?');\
+             var w = o.write('b'), e = o.error; vc.log([w, e, c, i.read()]);",
+        );
+        let paths = vec![outside.to_string_lossy().into_owned()];
+        assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+        assert!(pump(&mut s).is_none(), "the run waits at its confirm");
+        crate::file_access::confine(roots.as_ref().filter(|_| confined), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+        let r = pump(&mut s).expect("the run ends").unwrap();
+        let (log, text) = if confined {
+            (json!([[false, "Script file is not open for writing", "s", ""]]), "a")
+        } else {
+            (json!([[true, "", "s", "ecret"]]), "ab")
+        };
+        assert_eq!(r["log"], log, "confined: {confined}");
+        assert_eq!(std::fs::read_to_string(outside.join("out.txt")).unwrap(), text, "confined: {confined}");
+    }
+}
+
+/// A file that the run has open inside the write roots and outside the read roots gives no more of the text it had after
+/// an answer given in the roots, and can still be written, and one that a file was copied over gives none of the copy.
+/// What the script wrote to a new file it can still read.
+#[test]
+fn files_open_in_the_write_roots_alone_give_no_text_after_an_answer_in_the_roots() {
+    let read = vectorcraft_testkit::TempDir::new("script-open-read-root");
+    for confined in [true, false] {
+        let write = vectorcraft_testkit::TempDir::new("script-open-write-root");
+        std::fs::write(write.join("old.txt"), "secret").unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&read], &[&write]).unwrap();
+        let mut s = one_doc();
+        framed(
+            &mut s,
+            "var d = Folder.selectDialog('p').fsName, o = new File(d + '/old.txt'), n = new File(d + '/new.txt');\
+             var p = new File(d + '/copy.txt'); p.open('w'); o.copy(d + '/copy.txt');\
+             o.open('e'); var c = o.readch(); n.open('w'); n.write('own'); confirm('Go?');\
+             var t = o.read(), w = o.write('S'); n.seek(0); vc.log([c, t, w, n.read(), p.read()]);",
+        );
+        let paths = vec![write.to_string_lossy().into_owned()];
+        assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+        assert!(pump(&mut s).is_none(), "the run waits at its confirm");
+        crate::file_access::confine(roots.as_ref().filter(|_| confined), || assert!(s.script_answer(DialogAnswer::Confirm(true))));
+        let r = pump(&mut s).expect("the run ends").unwrap();
+        let (text, copied, old) = if confined { ("", "", "sScret") } else { ("ecret", "secret", "secretS") };
+        assert_eq!(r["log"], json!([["s", text, true, "own", copied]]), "confined: {confined}");
+        assert_eq!(std::fs::read_to_string(write.join("old.txt")).unwrap(), old, "confined: {confined}");
+    }
+}
+
 /// An event queued in the automation roots, which the run takes later and outside them, holds the run to them as well.
 #[test]
 fn an_event_queued_in_the_automation_roots_confines_the_run() {

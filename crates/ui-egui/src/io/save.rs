@@ -578,6 +578,9 @@ pub(crate) fn engine_saves(app: &mut VectorcraftApp) {
             continue;
         }
         crate::autosave::hand_over(app, saved.uid);
+        // A script's save is taken in after the slice that made it, outside the roots the script ran in.
+        let automated = app.automation_asked() || saved.scope.is_confined();
+        saved.scope.run(|| crate::unsaved::save_goes_on(app, saved.uid, automated));
         let (key, path, stamp) = (save_key(saved.uid), Path::new(&saved.path), Some(FileStamp::of(&saved.metadata)));
         if may_read(ScopeHandle::capture(), path) {
             app.saves.watch.known_as_digest(key, path, stamp, saved.digest);
@@ -2746,7 +2749,10 @@ fn write_plan(
         crate::autosave::save_written(app, uid, &path);
         if retargets {
             crate::unsaved::save_written(app, uid);
-            asked_scope.run(|| note_recent(app, &path));
+            asked_scope.run(|| {
+                crate::unsaved::save_goes_on(app, uid, by_control);
+                note_recent(app, &path);
+            });
             // The files written beside the document's file, which its next save replaces.
             let beside = ["files", "linked"].iter().flat_map(|k| r[*k].as_array().into_iter().flatten()).filter_map(Value::as_str);
             let beside: Vec<String> = beside.filter(|p| *p != path).map(str::to_string).collect();

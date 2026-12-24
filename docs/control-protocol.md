@@ -106,10 +106,17 @@ What is confined: the requests themselves, the frames that carry input they inje
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
 window captures, and what a dialog does once a request answers it (`ui.dialog.confirm`, or `ui.dialog.set` with
 `action: "confirm"`): Package, Batch, an answer to Save Changes and the documents it goes on to, a question the
-person's own command asked, and the rest of a running script whose dialog a request answered. The person at the
-keyboard is not: files opened from the command line, Finder or a file dialog, and everything done with the mouse and
-keyboard, work as usual, except that a dialog the person answers in the same frame as a `ui.dialog.*` request, or while
-the app still carries out a request's OK, is confined as the request is. The preferences that move
+person's own command asked, and the rest of a running script whose dialog a request answered. A file the script has
+open outside the write roots by then is written with what the script gave it before the answer, and takes no more
+writes; text it had read from a file outside the read roots can no longer be read from that file's object. When the
+person answers Save Changes with Save and Apply to All and a request answers what one of those saves asks, or a request
+or a script it runs saves that document itself, the documents after it are confined too. A confirm can reply with
+success before the work it starts is refused, for example the save after an answer to Save Changes: the refusal then
+shows in the status bar (`ui.inspect` → `ui.status`) or in a message dialog (`ui.inspect` → `dialogs`), so check both
+after such a confirm. The person at the keyboard is not confined: files opened from the command line, Finder or a file dialog, and everything done with the
+mouse and keyboard, work as usual, except that a dialog the person answers in the same frame as a `ui.dialog.*` request
+that was not refused, in the first frame drawn after one that a hidden window took, or while the app still carries out
+a request's OK, is confined as the request is. The preferences that move
 folders the app reads or writes on its own (Additional Fonts Folder, Additional Plug-ins Folder, Data
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
