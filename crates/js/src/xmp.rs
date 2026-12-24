@@ -12,14 +12,14 @@
 //! a value with qualifiers, an array of structures), which is kept as the XML it was written in and
 //! written back with the namespace declarations it uses; a value with qualifiers in the `rdf:value`
 //! form gives the text and the options of its `rdf:value`. [`tree`] reads and changes the parts of a
-//! value, [`path`] names them, and [`alias`] holds the names that stand for a property in another
-//! place. The namespaces of the property, element and
+//! value, [`path`] names them, [`alias`] holds the names that stand for a property in another
+//! place, and [`mod@write`] writes a packet. The namespaces of the property, element and
 //! attribute names under `rdf:Description` are added to the realm's [`Registry`] with the prefix the
 //! packet gives them, or a new prefix when that one is taken; a namespace the packet declares and no
 //! such name uses is not added.
 //!
-//! VectorCraft's own rules: a packet or a written packet holds at most [`MAX_BYTES`] bytes,
-//! elements nest at most 64 deep, and each holds at most 1,024 attributes and has at most 1,024
+//! VectorCraft's own rules: a packet or a written packet holds at most [`MAX_BYTES`] bytes and
+//! 1,048,576 elements and stretches of text, elements nest at most 64 deep, and each holds at most 1,024 attributes and has at most 1,024
 //! namespace declarations in scope, both as read and as written; a
 //! child of `rdf:RDF` other than `rdf:Description` and text beside the descriptions or their
 //! properties make the packet malformed, and a property given twice keeps its first value.
@@ -39,6 +39,7 @@ pub(crate) mod alias;
 pub(crate) mod path;
 pub(crate) mod tree;
 pub(crate) mod walk;
+pub(crate) mod write;
 
 pub(crate) use path::Step;
 
@@ -46,6 +47,8 @@ pub(crate) use path::Step;
 thread_local! {
     pub(crate) static ACCOUNTING_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ITEM_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bytes added to the packets being written.
+    pub(crate) static PACKET_BYTES_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The RDF namespace.
@@ -132,6 +135,8 @@ pub(crate) enum XmpError {
     NoPrefix,
     /// The metadata a packet gives is larger than the budget [`parse_within`] was given.
     Heap,
+    /// The packet takes this many bytes without padding, more than [`write::Padding::Fill`] allows.
+    Length(usize),
 }
 
 /// The kind of an array.
@@ -1137,6 +1142,8 @@ impl Out {
             return Err(XmpError::TooLarge);
         }
         self.0.push_str(s);
+        #[cfg(test)]
+        PACKET_BYTES_WRITTEN.with(|bytes| bytes.set(bytes.get() + s.len()));
         Ok(())
     }
 
@@ -1164,82 +1171,11 @@ fn push_escaped(text: &str, attribute: bool, mut push: impl FnMut(&str) -> Resul
     Ok(())
 }
 
-/// `meta` as an XMP packet: the `x:xmpmeta` element inside a writable packet wrapper, or alone
-/// without `wrapper`.
+/// Tests: `meta` as an XMP packet in the default layout, with a writable packet wrapper or without
+/// one ([`write::write`]).
+#[cfg(test)]
 pub(crate) fn serialize(meta: &Meta, registry: &Registry, wrapper: bool) -> Result<String, XmpError> {
-    let mut namespaces: Vec<(&str, &str)> = Vec::new();
-    let mut declared = HashSet::new();
-    for p in &meta.props {
-        // A kept value declares its own namespaces, but its property's must still be registered.
-        let prefix = registry.prefix_of(&p.ns).ok_or(XmpError::NoPrefix)?;
-        if matches!(p.value, Value::Other { .. }) || !declared.insert(&*p.ns) {
-            continue;
-        }
-        namespaces.push((prefix, &*p.ns));
-    }
-    // A read takes at most `MAX_ATTRS` declarations in scope at one element: those of `x:xmpmeta`
-    // and `rdf:RDF`, a declaration on `rdf:Description` for each namespace, and the declarations of a
-    // kept value.
-    let around = 2 + namespaces.len();
-    let kept = meta.props.iter().map(|p| if let Value::Other { decls, .. } = p.value { decls } else { 0 }).max().unwrap_or(0);
-    if around + kept > MAX_ATTRS {
-        return Err(XmpError::TooLarge);
-    }
-    let prefix = |ns: &str| registry.prefix_of(ns).ok_or(XmpError::NoPrefix);
-    let mut out = Out(String::new());
-    if wrapper {
-        out.push(&format!("<?xpacket begin=\"\u{FEFF}\" id=\"{WRAPPER_ID}\"?>\n"))?;
-    }
-    out.push(&format!("<x:xmpmeta xmlns:x=\"{X}\">\n <rdf:RDF xmlns:rdf=\"{RDF}\">\n  <rdf:Description rdf:about=\""))?;
-    out.attr(&meta.about)?;
-    out.push("\"")?;
-    for (p, uri) in &namespaces {
-        out.push(&format!(" xmlns:{p}=\""))?;
-        out.attr(uri)?;
-        out.push("\"")?;
-    }
-    out.push(">\n")?;
-    for p in &meta.props {
-        match &p.value {
-            Value::Simple { text, uri: false } => {
-                let name = format!("{}:{}", prefix(&p.ns)?, p.name);
-                out.push(&format!("   <{name}>"))?;
-                out.text(text)?;
-                out.push(&format!("</{name}>\n"))?;
-            }
-            Value::Simple { text, uri: true } => {
-                out.push(&format!("   <{}:{} rdf:resource=\"", prefix(&p.ns)?, p.name))?;
-                out.attr(text)?;
-                out.push("\"/>\n")?;
-            }
-            Value::Array { form, items } => {
-                let name = format!("{}:{}", prefix(&p.ns)?, p.name);
-                out.push(&format!("   <{name}>\n    <{}>\n", form.element()))?;
-                for item in items {
-                    out.push("     <rdf:li")?;
-                    if let Some(lang) = &item.lang {
-                        out.push(" xml:lang=\"")?;
-                        out.attr(lang)?;
-                        out.push("\"")?;
-                    }
-                    out.push(">")?;
-                    out.text(&item.text)?;
-                    out.push("</rdf:li>\n")?;
-                }
-                out.push(&format!("    </{}>\n   </{name}>\n", form.element()))?;
-            }
-            Value::Other { xml, .. } => {
-                out.push("   ")?;
-                out.push(xml)?;
-                out.push("\n")?;
-            }
-        }
-    }
-    out.push("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>")?;
-    if wrapper {
-        out.push("\n<?xpacket end=\"w\"?>")?;
-    }
-    Ok(out.0)
+    write::write(meta, registry, &alias::Aliases::default(), &write::Layout { wrapper, ..write::Layout::default() })
 }
 
 /// Where a packet lies in a file's bytes: from the start of its `<?xpacket begin=` to the end of

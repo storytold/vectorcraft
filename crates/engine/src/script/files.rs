@@ -2025,7 +2025,9 @@ fn xmp_open(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let number = |n: usize| Data::Number(n as f64);
     let (packet, offset, length, writeable, char_form) = if sidecar {
         let Some((text, form)) = sidecar_text(&bytes) else { return Ok(error(UNDECODABLE)) };
-        (Data::String(text), 0, bytes.len(), true, form)
+        // A sidecar without a packet wrapper has no mark that makes it read only.
+        let writeable = vectorcraft_js::find_xmp_packet(text.as_bytes()).is_none_or(|span| span.writeable);
+        (Data::String(text), 0, bytes.len(), writeable, form)
     } else {
         match vectorcraft_js::find_xmp_packet(&bytes) {
             Some(span) => match bytes.get(span.start..span.end).map(std::str::from_utf8) {

@@ -7063,8 +7063,8 @@ VectorCraft writes files by these rules of its own:
 name throws `ExternalObject: the library … is not available`, and no native library is loaded. VectorCraft's own
 rules for these objects:
 
-- `XMPMeta` reads a packet given as a string (`new XMPMeta(packet)`) and writes one with `serialize(options?)`, with
-  the packet wrapper unless `XMPConst.SERIALIZE_OMIT_PACKET_WRAPPER` is given. It has `getProperty`, `setProperty`,
+- `XMPMeta` reads a packet given as a string (`new XMPMeta(packet)`) and writes one with
+  `serialize(options?, padding?, indent?, newline?, baseIndent?)`, described below. It has `getProperty`, `setProperty`,
   `deleteProperty`, `doesPropertyExist`, `countArrayItems`, `getArrayItem`, `appendArrayItem`, `insertArrayItem`,
   `setArrayItem`, `deleteArrayItem`, `doesArrayItemExist`, `getLocalizedText` and `setLocalizedText`, and the
   functions `XMPMeta.registerNamespace`, `getNamespacePrefix` and `getNamespaceURI`. A path is a property name or
@@ -7124,9 +7124,32 @@ rules for these objects:
   simple items by value, and language alternatives by language with `x-default` first, also inside qualifiers. The
   qualifiers of a value keep their order. A value with more parts than can
   be reached keeps its order. `dumpObject()` gives the packet
-  without its wrapper, and `dumpNamespaces()` and `dumpAliases()` give one line for each entry. `serializeToArray(options?)`
-  gives the packet's bytes in UTF-8, and `new XMPMeta(bytes)`, `putXMP` and `canPutXMP` take an array of bytes in UTF-8 or
-  UTF-16.
+  without its wrapper, and `dumpNamespaces()` and `dumpAliases()` give one line for each entry. `serializeToArray` takes
+  the arguments of `serialize` and gives the packet's bytes in UTF-8, and `new XMPMeta(bytes)`, `putXMP` and `canPutXMP`
+  take an array of bytes in UTF-8 or UTF-16.
+- `serialize(options?, padding?, indent?, newline?, baseIndent?)` and `serializeToArray` write the elements two spaces deeper at
+  each level, with a line feed after each, unless `indent` and `newline` give other text. `''` gives no indents or no line
+  ends. Each holds at most 64 spaces, tabs, carriage returns and line feeds. `baseIndent`, a whole number from 0 to 1,000,
+  is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply to simple values and arrays of
+  simple texts, with no qualifier but the language of an item. Any other value, such as a structure or an array in an
+  array, keeps the spaces and the line ends between its elements as they were read, each line end as a line feed, and one
+  a script has set or changed is on one line. `padding` is the number of whitespace characters to add
+  before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
+  or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
+  An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and
+  comments count toward the script's fuel and heap limits before the packet is written. The packet holds at most 8 MiB and
+  1,048,576 elements and stretches of text, the indents and line ends between elements included, which is what a read takes.
+- The `XMPConst.SERIALIZE_…` options combine with `|`. `OMIT_PACKET_WRAPPER` gives `x:xmpmeta` alone. `READ_ONLY_PACKET` ends
+  the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
+  `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the
+  packet is read. `INCLUDE_THUMBNAIL_PAD` adds 10,000 characters to the padding when there is no `xmp:Thumbnails` or
+  `xmp:Thumbnail` property. `EXACT_PACKET_LENGTH` makes `padding` the length of the whole packet in UTF-8 bytes, and
+  throws `… the packet takes N bytes without padding` when that is more. `getPacketInfo().length` counts the bytes in the
+  file: all of a `.xmp` file, a byte order mark included, or the packet found in a scanned file. The two agree for a
+  `.xmp` file in UTF-8 that holds only the packet and no byte order mark, and differ for one in UTF-16.
+  `WRITE_ALIAS_COMMENTS` names each alias whose property has a value in an XML comment. `OMIT_PACKET_WRAPPER` with
+  padding, `READ_ONLY_PACKET`, `INCLUDE_THUMBNAIL_PAD` or `EXACT_PACKET_LENGTH`, and `INCLUDE_THUMBNAIL_PAD` with
+  `EXACT_PACKET_LENGTH`, throw. `USE_PLAIN_XMP` throws `… is not available yet`.
 - `XMPFile.getFormatInfo(format)` gives the `XMPConst.HANDLER_…` flags for `FILE_XML` and `FILE_TEXT`, and 0 for any other
   format. `getFileInfo().handlerFlags` gives the same flags for the open file: those of `FILE_XML` for a `.xmp` file and
   those of `FILE_TEXT` for a file that is scanned.
@@ -7149,7 +7172,9 @@ rules for these objects:
   name. With `XMPConst.CLOSE_UPDATE_SAFELY`, `closeFile()` writes only
   through a temporary file, and where the script may not make one it throws `Script file could not be written` and
   leaves the file as it is. A failed write throws and keeps the file open with its packet. While an open `File` of the same file holds changes it has not written, `closeFile()` throws
-  `Script file could not be written` and the `File` keeps its changes. `getXMP`, `getPacketInfo`, `getFileInfo` and `canPutXMP` are available. An `XMPFile` is open only in the
+  `Script file could not be written` and the `File` keeps its changes. `getXMP`, `getPacketInfo`, `getFileInfo` and `canPutXMP` are available.
+  `getPacketInfo().writeable` is false for a packet whose trailer has `end="r"`; a `.xmp` file with such a packet still takes
+  `putXMP`, since the whole file is replaced. An `XMPFile` is open only in the
   run that opened it. Its file state is native, and assigning script properties does not change that state.
   A successful close or the next script file run releases its packet buffers.
   After a successful update, an open `File` reader with a UTF-8 byte order mark or UTF-16 encoding
@@ -7176,9 +7201,8 @@ rules for these objects:
   A value is counted as deep as `serialize()` would write it, under `x:xmpmeta`, `rdf:RDF` and
   `rdf:Description`. A packet that would be written with more than 1,024 attributes on one element, or more than
   1,024 namespace declarations in scope at one element, throws
-  `… the XMP data is too large`, both from `serialize()` and when a packet with such a value is read. The padding, indent, newline and base
-  indent arguments of `serialize` and `serializeToArray`, and a flag, format or path form that is not handled yet, throw
-  `… is not available yet`.
+  `… the XMP data is too large`, both from `serialize()` and when a packet with such a value is read. A flag, format or
+  path form that is not handled yet throws `… is not available yet`.
 
 ```json
 {"name":"run_command","arguments":{"command":"script.run","params":{"source":"new ExternalObject('lib:AdobeXMPScript'); var m = new XMPMeta(); m.setProperty(XMPConst.NS_DC, 'format', 'image/svg+xml'); vc.log(m.serialize());"}}}

@@ -918,7 +918,6 @@ fn a_packet_is_written_and_read_as_bytes() {
     for bytes in ["[]", "[60, 0xC3, 40]", "[0xFE, 0xFF, 0]", "[0xFE, 0xFF, 0xD8, 0]"] {
         assert_eq!(error(&format!("new XMPMeta({bytes})")), "Error: XMPMeta: the XMP packet is not well-formed XMP", "{bytes}");
     }
-    assert_eq!(error("m.serializeToArray(0, 100)"), "Error: XMPMeta.serializeToArray padding is not available yet");
 }
 
 #[test]

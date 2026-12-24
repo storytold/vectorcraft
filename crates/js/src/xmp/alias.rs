@@ -91,6 +91,11 @@ impl Aliases {
         self.bytes
     }
 
+    /// How many aliases there are.
+    pub(crate) fn count(&self) -> usize {
+        self.len
+    }
+
     pub(crate) fn get(&self, ns: &str, name: &str) -> Option<&Alias> {
         self.by_ns.get(ns)?.get(name)
     }

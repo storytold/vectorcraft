@@ -27,6 +27,14 @@
 //! `OPEN_USE_PACKET_SCANNING`, is scanned for its first packet ([`crate::xmp::find_packet`]).
 //! `putXMP` keeps the packet and `closeFile` writes it.
 //!
+//! `serialize` and `serializeToArray` take the options, the padding, the indent, the newline and the
+//! base indent of a packet ([`crate::xmp::write`]). A padding of 0, the default, means the appropriate
+//! amount. VectorCraft's own rules for them: that amount is [`write::DEFAULT_PADDING`] characters in a
+//! writable packet, which `putXMP` of an `XMPMeta` writes too, and none in a read-only one; an
+//! argument of `null` is one left out; an argument of another type or out of range throws; and an
+//! exact length counts the bytes of the packet in UTF-8, as `getPacketInfo().length` gives them. The
+//! reference gives no numbers for the options.
+//!
 //! VectorCraft's own rules: only a `.xmp` file opened with `OPEN_FOR_UPDATE` takes `putXMP`;
 //! `closeFile` always replaces the file through a temporary one when the folder may hold one, and
 //! with `CLOSE_UPDATE_SAFELY` it writes no other way, throwing and keeping the packet instead; an
@@ -43,6 +51,7 @@ use crate::string_builtins::push_held;
 use crate::value::Value;
 use crate::xmp::alias::{AliasForm, Aliases};
 use crate::xmp::tree::{New, position};
+use crate::xmp::write::{self, Layout, Padding};
 use crate::xmp::{self, Form, Item, Meta, Registry, Step, XmpError, walk};
 
 mod aliases;
@@ -61,6 +70,32 @@ const OPEN_ONLY_XMP: u32 = 0x4;
 const OPEN_USE_PACKET_SCANNING: u32 = 0x40;
 const CLOSE_UPDATE_SAFELY: u32 = 0x1;
 const SERIALIZE_OMIT_PACKET_WRAPPER: u32 = 0x10;
+const SERIALIZE_READ_ONLY_PACKET: u32 = 0x20;
+const SERIALIZE_USE_COMPACT_FORMAT: u32 = 0x40;
+/// The reference names the option and does not support it.
+const SERIALIZE_USE_PLAIN_XMP: u32 = 0x80;
+const SERIALIZE_INCLUDE_THUMBNAIL_PAD: u32 = 0x100;
+const SERIALIZE_EXACT_PACKET_LENGTH: u32 = 0x200;
+const SERIALIZE_WRITE_ALIAS_COMMENTS: u32 = 0x400;
+
+/// The options of `XMPMeta.serialize`.
+const SERIALIZE_OPTIONS: [(&str, u32); 7] = [
+    ("SERIALIZE_OMIT_PACKET_WRAPPER", SERIALIZE_OMIT_PACKET_WRAPPER),
+    ("SERIALIZE_READ_ONLY_PACKET", SERIALIZE_READ_ONLY_PACKET),
+    ("SERIALIZE_USE_COMPACT_FORMAT", SERIALIZE_USE_COMPACT_FORMAT),
+    ("SERIALIZE_USE_PLAIN_XMP", SERIALIZE_USE_PLAIN_XMP),
+    ("SERIALIZE_INCLUDE_THUMBNAIL_PAD", SERIALIZE_INCLUDE_THUMBNAIL_PAD),
+    ("SERIALIZE_EXACT_PACKET_LENGTH", SERIALIZE_EXACT_PACKET_LENGTH),
+    ("SERIALIZE_WRITE_ALIAS_COMMENTS", SERIALIZE_WRITE_ALIAS_COMMENTS),
+];
+/// The options that contradict each other: the wrapper holds the read-only mark and the padding, and
+/// a set length leaves no padding to add.
+const SERIALIZE_CONFLICTS: [(u32, u32); 4] = [
+    (SERIALIZE_OMIT_PACKET_WRAPPER, SERIALIZE_READ_ONLY_PACKET),
+    (SERIALIZE_OMIT_PACKET_WRAPPER, SERIALIZE_INCLUDE_THUMBNAIL_PAD),
+    (SERIALIZE_OMIT_PACKET_WRAPPER, SERIALIZE_EXACT_PACKET_LENGTH),
+    (SERIALIZE_INCLUDE_THUMBNAIL_PAD, SERIALIZE_EXACT_PACKET_LENGTH),
+];
 
 /// What a format handler does, as `XMPFile.getFormatInfo` tells it.
 const HANDLERS: [(&str, u32); 13] = [
@@ -177,6 +212,7 @@ fn xmp_error(i: &mut Interp, what: &str, e: XmpError, name: &str) -> Abrupt {
         XmpError::NotYet => not_handled(i, what, &name),
         XmpError::NoPrefix => i.throw(ErrorType::Error, &format!("{what}: the metadata uses a namespace that is not registered")),
         XmpError::Heap => Abrupt::Limit(crate::LimitKind::Heap),
+        XmpError::Length(needed) => i.throw(ErrorType::Range, &format!("{what}: the packet takes {needed} bytes without padding")),
     }
 }
 
@@ -1149,10 +1185,8 @@ fn set_lang(items: &mut Vec<Item>, generic: &str, specific: &str, value: String)
     }
 }
 
-/// The packet `o` serializes to with the serialize options argument `v`.
-fn serialized(i: &mut Interp, o: ObjId, v: &Value, what: &str) -> JsResult<String> {
-    let options = flags(i, v, what)?;
-    only(i, options, SERIALIZE_OMIT_PACKET_WRAPPER, what)?;
+/// The packet `o` serializes to in `layout`.
+fn serialized(i: &mut Interp, o: ObjId, layout: &Layout, what: &str) -> JsResult<String> {
     let work = {
         let Some(classes) = i.xmp.as_ref() else { return Err(Abrupt::Internal("ExternalObject is not installed".into())) };
         let meta = meta_of(i, o)?;
@@ -1161,30 +1195,94 @@ fn serialized(i: &mut Interp, o: ObjId, v: &Value, what: &str) -> JsResult<Strin
             .iter()
             .filter(|property| !matches!(property.value, xmp::Value::Other { .. }))
             .fold(0usize, |bytes, property| bytes.saturating_add(classes.registry.prefix_of(&property.ns).map_or(0, str::len)));
-        meta.heap_bytes().saturating_mul(6).saturating_add(prefixes.saturating_mul(3))
+        let values = meta.heap_bytes().saturating_mul(6).saturating_add(prefixes.saturating_mul(3));
+        values.saturating_add(layout.bytes(meta, &classes.aliases))
     };
     spend(i, work)?;
     // A packet being added to can have room for twice its bytes.
     i.reserve_heap(work.min(xmp::MAX_BYTES).saturating_mul(2))?;
     let r = {
         let Some(c) = i.xmp.as_ref() else { return Err(Abrupt::Internal("ExternalObject is not installed".into())) };
-        xmp::serialize(meta_of(i, o)?, &c.registry, options & SERIALIZE_OMIT_PACKET_WRAPPER == 0)
+        write::write(meta_of(i, o)?, &c.registry, &c.aliases, layout)
     };
-    let s = r.map_err(|e| xmp_error(i, what, e, ""))?;
-    Ok(s)
+    r.map_err(|e| xmp_error(i, what, e, ""))
+}
+
+/// The number argument `v` called `name`: `undefined` and `null` are 0, any other value a whole
+/// number from 0 to `most`.
+fn count(i: &mut Interp, v: &Value, most: usize, what: &str, name: &str) -> JsResult<usize> {
+    match v {
+        Value::Undefined | Value::Null => Ok(0),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=most as f64).contains(n) => Ok(*n as usize),
+        Value::Number(_) => Err(i.throw(ErrorType::Range, &format!("{what}: {name} is a whole number from 0 to {most}"))),
+        _ => Err(i.type_error(&format!("{what}: {name} is not a number"))),
+    }
+}
+
+/// The string argument `v` called `name`, an indent or a newline: `None` for `undefined` and `null`.
+/// Any character but XML whitespace would be text beside the properties.
+fn spacing(i: &mut Interp, v: &Value, what: &str, name: &str) -> JsResult<Option<String>> {
+    let s = match v {
+        Value::Undefined | Value::Null => return Ok(None),
+        Value::String(s) => s,
+        _ => return Err(i.type_error(&format!("{what}: {name} is not a string"))),
+    };
+    if s.len() <= write::MAX_SPACING {
+        let s = s.to_rust_string();
+        if s.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            return Ok(Some(s));
+        }
+    }
+    let message = format!("{what}: {name} holds at most {} spaces, tabs, carriage returns and line feeds", write::MAX_SPACING);
+    Err(i.throw(ErrorType::Range, &message))
+}
+
+/// The layout the arguments of `serialize` or `serializeToArray` ask for.
+fn layout_of(i: &mut Interp, args: &[Value], what: &str) -> JsResult<Layout> {
+    let options = arg(args, 0);
+    if !matches!(options, Value::Undefined | Value::Null | Value::Number(_)) {
+        return Err(i.type_error(&format!("{what}: options is not a number")));
+    }
+    let options = flags(i, &options, what)?;
+    let known = SERIALIZE_OPTIONS.iter().fold(0, |all, (_, n)| all | n);
+    only(i, options, known & !SERIALIZE_USE_PLAIN_XMP, what)?;
+    for (a, b) in SERIALIZE_CONFLICTS {
+        if options & a != 0 && options & b != 0 {
+            let name = |bit| SERIALIZE_OPTIONS.iter().find(|(_, n)| *n == bit).map_or("", |(name, _)| *name);
+            return Err(i.throw(ErrorType::Error, &format!("{what}: {} and {} cannot be combined", name(a), name(b))));
+        }
+    }
+    let has = |bit| options & bit != 0;
+    let padding = count(i, &arg(args, 1), xmp::MAX_BYTES, what, "padding")?;
+    if has(SERIALIZE_OMIT_PACKET_WRAPPER) && padding != 0 {
+        return Err(i.throw(ErrorType::Error, &format!("{what}: padding needs a packet wrapper")));
+    }
+    let indent = spacing(i, &arg(args, 2), what, "indent")?;
+    let newline = spacing(i, &arg(args, 3), what, "newline")?;
+    let base_indent = count(i, &arg(args, 4), write::MAX_BASE_INDENT, what, "baseIndent")?;
+    let default = Layout::default();
+    Ok(Layout {
+        wrapper: !has(SERIALIZE_OMIT_PACKET_WRAPPER),
+        read_only: has(SERIALIZE_READ_ONLY_PACKET),
+        compact: has(SERIALIZE_USE_COMPACT_FORMAT),
+        thumbnail_pad: has(SERIALIZE_INCLUDE_THUMBNAIL_PAD),
+        alias_comments: has(SERIALIZE_WRITE_ALIAS_COMMENTS),
+        padding: match padding {
+            n if has(SERIALIZE_EXACT_PACKET_LENGTH) => Padding::Fill(n),
+            0 => Padding::Default,
+            n => Padding::Add(n),
+        },
+        indent: indent.unwrap_or(default.indent),
+        newline: newline.unwrap_or(default.newline),
+        base_indent,
+    })
 }
 
 /// The packet the arguments of `serialize` or `serializeToArray` ask for.
 fn packet_of(i: &mut Interp, this: &Value, args: &[Value], what: &str) -> JsResult<String> {
     let o = this_meta(i, this, what)?;
-    // Padding, indent, newline and base indent are not handled yet.
-    for (n, a) in args.iter().enumerate().skip(1) {
-        if !matches!(a, Value::Undefined) {
-            let name = ["", "padding", "indent", "newline", "baseIndent"].get(n).copied().unwrap_or("argument");
-            return Err(not_yet(i, &format!("{what} {name}")));
-        }
-    }
-    serialized(i, o, &arg(args, 0), what)
+    let layout = layout_of(i, args, what)?;
+    serialized(i, o, &layout, what)
 }
 
 fn serialize(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -1212,7 +1310,7 @@ fn serialize_to_array(i: &mut Interp, this: Value, args: &[Value], _: bool) -> J
 fn dump_object(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.dumpObject";
     let o = this_meta(i, &this, what)?;
-    let s = serialized(i, o, &Value::Number(f64::from(SERIALIZE_OMIT_PACKET_WRAPPER)), what)?;
+    let s = serialized(i, o, &Layout { wrapper: false, ..Layout::default() }, what)?;
     string_of(i, s)
 }
 
@@ -1409,7 +1507,7 @@ fn can_update(i: &Interp, o: ObjId) -> JsResult<bool> {
 /// wrapper, or a string or an array of bytes, which must be a packet that can be read.
 fn packet_arg(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
     if let Some(m) = is_meta(i, v) {
-        return serialized(i, m, &Value::Undefined, what);
+        return serialized(i, m, &Layout::default(), what);
     }
     let s = packet_text(i, v, what)?;
     if s.len() > xmp::MAX_BYTES {
@@ -1533,7 +1631,7 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
             let value = string(i, uri)?;
             constant(i, o, name, value)?;
         }
-        let numbers: [(&str, f64); 14] = [
+        let numbers: [(&str, f64); 13] = [
             ("FILE_UNKNOWN", f64::from(FILE_UNKNOWN)),
             ("FILE_TEXT", f64::from(FILE_TEXT)),
             ("FILE_XML", f64::from(FILE_XML)),
@@ -1542,7 +1640,6 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
             ("OPEN_ONLY_XMP", f64::from(OPEN_ONLY_XMP)),
             ("OPEN_USE_PACKET_SCANNING", f64::from(OPEN_USE_PACKET_SCANNING)),
             ("CLOSE_UPDATE_SAFELY", f64::from(CLOSE_UPDATE_SAFELY)),
-            ("SERIALIZE_OMIT_PACKET_WRAPPER", f64::from(SERIALIZE_OMIT_PACKET_WRAPPER)),
             ("PROP_IS_ARRAY", f64::from(xmp::PROP_IS_ARRAY)),
             ("PROP_IS_STRUCT", f64::from(xmp::PROP_IS_STRUCT)),
             ("ARRAY_IS_ORDERED", f64::from(xmp::ARRAY_IS_ORDERED)),
@@ -1560,7 +1657,7 @@ fn constants(i: &mut Interp) -> JsResult<ObjId> {
             ("ITERATOR_OMIT_QUALIFIERS", walk::OMIT_QUALIFIERS),
         ];
         let aliases = AliasForm::ALL.map(|(name, _, n)| (name, n));
-        for (name, n) in iterators.into_iter().chain(aliases).chain(HANDLERS) {
+        for (name, n) in iterators.into_iter().chain(aliases).chain(HANDLERS).chain(SERIALIZE_OPTIONS) {
             constant(i, o, name, Value::Number(f64::from(n)))?;
         }
         i.object_mut(o)?.extensible = false;
@@ -1854,7 +1951,7 @@ mod namespace_heap_tests {
         interp
             .rooted(&[value], |interp| {
                 interp.fuel = 10_000;
-                assert!(serialized(interp, object, &Value::Undefined, "serialize").is_ok());
+                assert!(serialized(interp, object, &Layout::default(), "serialize").is_ok());
                 Ok(())
             })
             .unwrap();
@@ -2020,7 +2117,7 @@ mod namespace_heap_tests {
         interp
             .rooted(&[value], |interp| {
                 interp.fuel = 100_000;
-                let result = serialized(interp, object, &Value::Undefined, "serialize");
+                let result = serialized(interp, object, &Layout::default(), "serialize");
                 assert!(matches!(result, Err(Abrupt::Throw(_))), "{result:?}");
                 assert!(interp.fuel < 100_000, "failed escaping left its work unpaid");
                 Ok(())
