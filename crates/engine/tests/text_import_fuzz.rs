@@ -82,6 +82,9 @@ proptest! {
         let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
         let wmf = vectorcraft_metafile::export(&vectorcraft_doc::Document::new(20.0, 10.0), page, vectorcraft_metafile::Kind::Wmf).unwrap().bytes;
         let bmp = bmp();
+        let mut wmz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        std::io::Write::write_all(&mut wmz, &wmf).unwrap();
+        let wmz = wmz.finish().unwrap();
         let files = [
             ("word/document.xml", document.as_bytes()),
             ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
@@ -89,6 +92,7 @@ proptest! {
             ("word/numbering.xml", numbering.as_bytes()),
             ("word/media/image1.bmp", bmp.as_slice()),
             ("word/media/image2.wmf", wmf.as_slice()),
+            ("word/media/image4.wmz", wmz.as_slice()),
         ];
         let mut data = vectorcraft_engine::cmd::fileio::zip::store(&files).unwrap();
         // A changed byte anywhere: in a header, a size, the directory, the XML or a picture.
@@ -509,18 +513,19 @@ fn arb_docx_paragraph() -> impl Strategy<Value = String> {
 /// A well-formed paragraph: properties and runs of empty elements and text.
 fn arb_docx_para() -> impl Strategy<Value = String> {
     let leaves = || prop::collection::vec(arb_docx_leaf(), 0..4);
-    let inside = prop_oneof![4 => arb_docx_leaf().prop_map(|t| format!("<w:t>{t}</w:t>")), 1 => arb_docx_picture()];
+    let inside = prop_oneof![4 => arb_docx_leaf().prop_map(|t| format!("<w:t>{t}</w:t>")), 1 => arb_docx_picture(), 1 => arb_docx_group()];
     (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
         let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
         format!("<w:p><w:pPr>{}</w:pPr>{runs}</w:p>", ppr.concat())
     })
 }
 
-/// The namespaces of the pictures [`arb_docx_picture`] makes.
-const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml""#;
+/// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
+const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
 
-/// The relationships those pictures name: an image, a metafile and a file outside the package.
-const DOCX_PICTURE_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="image" Target="media/image1.bmp"/><Relationship Id="rId2" Type="image" Target="media/image2.wmf"/><Relationship Id="rId3" Type="image" Target="file:///logo.png" TargetMode="External"/></Relationships>"#;
+/// The relationships those pictures name: an image, a metafile, a file outside the package and a
+/// compressed metafile.
+const DOCX_PICTURE_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="image" Target="media/image1.bmp"/><Relationship Id="rId2" Type="image" Target="media/image2.wmf"/><Relationship Id="rId3" Type="image" Target="file:///logo.png" TargetMode="External"/><Relationship Id="rId4" Type="image" Target="media/image4.wmz"/></Relationships>"#;
 
 /// A BMP image of 4 by 2 pixels.
 fn bmp() -> Vec<u8> {
@@ -590,10 +595,11 @@ fn arb_doc_picture() -> impl Strategy<Value = Vec<u8>> {
         })
 }
 
-/// A picture of the package's image parts or of another relationship: a drawing, a VML shape or
-/// both as alternate content, its size, crop, turn and flip in or out of range.
+/// A picture of the package's image parts or of another relationship: a drawing, a VML shape (a
+/// picture's or an embedded object's) or both as alternate content, its size, crop, turn and flip
+/// in or out of range.
 fn arb_docx_picture() -> impl Strategy<Value = String> {
-    let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "none", ""]);
+    let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "rId4", "none", ""]);
     let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
     let part = || prop::sample::select(vec!["0", "25000", "50%", "100000", "-900000", "99999999999", "x"]);
     let turn = prop::sample::select(vec!["0", "5400000", "123456", "-99999999999999", "1e999"]);
@@ -609,9 +615,10 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     );
     let side = || prop::sample::select(vec!["72pt", "1in", "96", "-3px", "1e999", "auto"]);
     let crop = prop::sample::select(vec!["0", "16384f", ".5", "120%", "-1e300", "x"]);
-    let vml = (id, side(), side(), crop, side()).prop_map(|(id, w, h, crop, turn)| {
+    let holder = prop::sample::select(vec!["pict", "object"]);
+    let vml = (id, side(), side(), crop, side(), holder).prop_map(|(id, w, h, crop, turn, holder)| {
         format!(
-            "<w:pict><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:pict>"
+            "<w:{holder}><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:{holder}>"
         )
     });
     prop_oneof![
@@ -623,9 +630,35 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     ]
 }
 
+/// Pictures and text boxes in up to four levels of DrawingML or VML groups, embedded objects or text
+/// boxes in the text of text boxes, the groups' sizes, units, turns and flips in or out of range.
+fn arb_docx_group() -> impl Strategy<Value = String> {
+    let leaves = (arb_docx_leaf(), arb_docx_leaf(), arb_docx_leaf());
+    let text = leaves.prop_map(|(ppr, rpr, t)| {
+        format!("<w:txbxContent><w:p><w:pPr>{ppr}</w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>{t}</w:t></w:r></w:p></w:txbxContent>")
+    });
+    prop_oneof![arb_docx_picture(), text].prop_recursive(4, 16, 3, |inside| {
+        let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
+        let turn = prop::sample::select(vec!["0", "5400000", "-99999999999999", "1e308"]);
+        let units = prop::sample::select(vec!["1000,1000", "21600", "0,-1", "1e-300,1e300", "x"]);
+        let shapes = prop::collection::vec(inside, 1..3).prop_map(|s| s.concat());
+        (0..4, (length(), length(), length(), length()), turn, any::<bool>(), units, shapes).prop_map(
+            |(kind, (cx, cy, across, down), turn, flip, units, shapes)| match kind {
+                0 => format!(
+                    "<w:drawing><wp:anchor><a:graphic><a:graphicData><wpg:wgp><wpg:grpSpPr><a:xfrm rot=\"{turn}\" flipV=\"{flip}\"><a:ext cx=\"{cx}\" cy=\"{cy}\"/>\
+                     <a:chExt cx=\"{across}\" cy=\"{down}\"/></a:xfrm></wpg:grpSpPr>{shapes}</wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing>"
+                ),
+                1 => format!("<w:pict><v:group style=\"width:{cx};height:{cy};rotation:{turn};flip:y\" coordsize=\"{units}\">{shapes}</v:group></w:pict>"),
+                2 => format!("<w:object>{shapes}</w:object>"),
+                _ => format!("<w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r>{shapes}</w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>"),
+            },
+        )
+    })
+}
+
 /// Elements the Word document reader knows that hold others, opened or closed by
 /// [`arb_docx_token`].
-const DOCX_TAGS: &str = "p r t pPr rPr tbl tr tc sdt sdtContent hyperlink del ins style docDefaults rPrDefault pPrDefault";
+const DOCX_TAGS: &str = "p r t pPr rPr tbl tr tc sdt sdtContent hyperlink del ins style docDefaults rPrDefault pPrDefault pict txbxContent";
 
 /// Empty elements the Word document reader knows.
 const DOCX_EMPTY: &str = "b i caps smallCaps strike dstrike vanish tab ptab br cr noBreakHyphen softHyphen bidi p";

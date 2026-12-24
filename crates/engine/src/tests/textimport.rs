@@ -883,6 +883,18 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
     assert_eq!(t.plain_text(), "1.\tx\n2.\tx\n3.\tx\n4.\tx");
 }
 
+/// A list goes on in the document's text boxes, whose text comes after its own.
+#[test]
+fn docx_lists_go_on_in_text_boxes() {
+    let boxed = |text: &str| format!("<w:r><w:pict><w:txbxContent>{}</w:txbxContent></w:pict></w:r>", list_para(1, 0, "", &word_run(text)));
+    let first = [word_run("one"), boxed("three"), boxed("four")].concat();
+    let body = [list_para(1, 0, "", &first), list_para(1, 0, "", &word_run("two"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "one\ntwo\nthree\nfour");
+    let markers: Vec<_> = list_markers(&t).into_iter().flatten().collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4."]);
+}
+
 #[test]
 fn docx_deleted_table_rows_and_cells_are_left_out_and_not_counted() {
     let numbered = format!("<w:tc>{}</w:tc>", list_para(1, 0, "", ""));
@@ -1057,6 +1069,36 @@ fn docx_whose_numbering_part_cannot_be_read_places_without_its_lists() {
             assert!(warnings.contains("were left out") && warnings.contains(why), "{warnings}");
         }
     });
+}
+
+/// A document whose relationships name parts that its package doesn't have is placed with a warning
+/// for each, and one without such parts or relationships is placed without warnings.
+#[test]
+fn docx_names_the_parts_its_package_does_not_have() {
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{}</w:body></w:document>"#, list_para(1, 0, "", &word_run("kept")));
+    let place = |rels: &str| {
+        let rels = format!("<Relationships>{rels}</Relationships>");
+        let files = [("word/document.xml", document.as_str()), ("word/_rels/document.xml.rels", rels.as_str())];
+        let zip = cmd::fileio::zip::store(&files).unwrap();
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"name": "a.docx", "dataBase64": vectorcraft_format::base64_encode(&zip)})).unwrap();
+        assert_eq!(placed(&s, &r).0, "kept");
+        r["warnings"].clone()
+    };
+    let rel = |kind: &str, target: &str| format!(r#"<Relationship Id="{kind}" Type="officeDocument/{kind}" Target="{target}"/>"#);
+    assert_eq!(place(""), json!([]));
+    let lists = |name: &str| format!("the Word document's list numbers, bullets and list indents were left out: its package has no `{name}`");
+    let all = [rel("theme", "theme/theme1.xml"), rel("numbering", "lists.xml"), rel("styles", "/word/styles.xml")].concat();
+    assert_eq!(
+        place(&all),
+        json!([
+            "the Word document's theme fonts were left out: its package has no `word/theme/theme1.xml`",
+            lists("word/lists.xml"),
+            "the Word document's styles were left out: its package has no `word/styles.xml`",
+        ])
+    );
+    // A long name is cut to 256 bytes.
+    assert_eq!(place(&rel("numbering", &"x".repeat(1000))), json!([lists(&format!("word/{}", "x".repeat(251)))]));
 }
 
 #[test]

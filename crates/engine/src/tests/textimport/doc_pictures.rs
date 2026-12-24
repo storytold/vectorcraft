@@ -88,7 +88,7 @@ pub(crate) fn record(instance: u16, kind: u16, body: &[u8]) -> Vec<u8> {
 
 /// The BLIP of an image file: two unique identifiers if `instance` is odd, else one, a tag, and the
 /// file.
-fn blip(instance: u16, kind: u16, file: &[u8]) -> Vec<u8> {
+pub(crate) fn blip(instance: u16, kind: u16, file: &[u8]) -> Vec<u8> {
     let ids = vec![0xAB; 16 + 16 * usize::from(instance & 1)];
     record(instance, kind, &[&ids[..], &[0xFF], file].concat())
 }

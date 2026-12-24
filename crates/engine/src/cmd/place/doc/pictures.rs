@@ -150,11 +150,12 @@ impl<'a> Inline<'a> {
         let name = format!("image{}", self.found.len() + 1);
         let files = &mut self.files;
         self.drawings.show(shape.picture, |drawings| {
-            let key = files.key(blip, drawings.limits.bytes);
+            let body = after_identifiers(blip).ok_or(LeftOut::Unreadable)?;
+            let key = files.key(blip.kind, body, drawings.limits.bytes);
             if let Some(art) = key.and_then(|key| files.art.get(&key)) {
                 return *art;
             }
-            let art = load(blip, &name, drawings).map(|source| drawings.keep(source));
+            let art = load(blip.kind, body, &name, drawings).map(|source| drawings.add_art(source));
             files.art.extend(key.map(|key| (key, art)));
             art
         })
@@ -305,10 +306,17 @@ fn embedded(file: Record<'_>) -> Option<Record<'_>> {
     record(&mut file.body.get(36 + name..)?).filter(|r| BLIPS.contains(&r.kind))
 }
 
+/// The bytes of `blip` after its unique identifiers of 16 bytes: one, or two when the instance is
+/// odd. Copies of one file can have different ones.
+fn after_identifiers(blip: Record<'_>) -> Option<&[u8]> {
+    blip.body.get(16 + 16 * usize::from(blip.instance & 1)..)
+}
+
 /// The files read, so that the copies of one that several pictures hold are read once.
 #[derive(Default)]
 struct Files {
-    /// The number of the art of each, or why it has none, by the BLIP's type, size and hash.
+    /// The number of the art of each, or why it has none, by the BLIP's type and the size and hash
+    /// of its bytes after its identifiers.
     art: HashMap<(u16, usize, u64), Result<usize, LeftOut>>,
     hasher: RandomState,
     /// The bytes hashed. Pictures can overlap, so they can be more than the stream has.
@@ -316,26 +324,25 @@ struct Files {
 }
 
 impl Files {
-    /// What `blip` is found by. None: more than `limit` bytes would be hashed.
-    fn key(&mut self, blip: Record<'_>, limit: u64) -> Option<(u16, usize, u64)> {
-        self.hashed = self.hashed.saturating_add(blip.body.len() as u64);
-        (self.hashed <= limit).then(|| (blip.kind, blip.body.len(), self.hasher.hash_one(blip.body)))
+    /// What the BLIP of type `kind` with `body` after its identifiers is found by. None: more than
+    /// `limit` bytes would be hashed.
+    fn key(&mut self, kind: u16, body: &[u8], limit: u64) -> Option<(u16, usize, u64)> {
+        self.hashed = self.hashed.saturating_add(body.len() as u64);
+        (self.hashed <= limit).then(|| (kind, body.len(), self.hasher.hash_one(body)))
     }
 }
 
-/// The picture in `blip`, called `name`.
-fn load(blip: Record<'_>, name: &str, drawings: &mut Drawings<'_>) -> Result<Source, LeftOut> {
+/// The picture in the BLIP of type `kind` with `body` after its identifiers, called `name`.
+fn load(kind: u16, body: &[u8], name: &str, drawings: &mut Drawings<'_>) -> Result<Source, LeftOut> {
     let broken = LeftOut::Unreadable;
     // The document isn't placed once Cancel is pressed.
     cancel::check().map_err(|_| broken)?;
-    // One unique identifier of 16 bytes, or two when the instance is odd.
-    let body = blip.body.get(16 + 16 * usize::from(blip.instance & 1)..).ok_or(broken)?;
-    let bytes = match blip.kind {
+    let bytes = match kind {
         EMF | WMF | PICT => metafile(body, drawings)?,
         JPEG | JPEG_CMYK | PNG | TIFF | DIB => {
             // After a tag of one byte.
             let bytes = stored(body.get(1..).ok_or(broken)?, drawings)?;
-            if blip.kind == DIB {
+            if kind == DIB {
                 let layout = craft_image_codecs::bmp_probe::dib_layout(bytes.to_vec());
                 Cow::Owned(craft_image_codecs::bmp_probe::dib_to_bmp(&layout).map_err(|_| broken)?)
             } else {
@@ -392,7 +399,7 @@ mod tests {
     use crate::tests_links::png;
     use crate::tests_textimport::compound_file;
     use crate::tests_textimport::doc_pictures::{
-        EMF as EMF_BLIP, PIB as PIB_PROPERTY, Stored, WMF as WMF_BLIP, metafile, metafile_blip, png_blip, record, zlib,
+        EMF as EMF_BLIP, PIB as PIB_PROPERTY, Stored, WMF as WMF_BLIP, blip, metafile, metafile_blip, png_blip, record, zlib,
     };
 
     const DAMAGED: &str = "1 picture in the Word document was left out: missing from the document or damaged";
@@ -471,6 +478,12 @@ mod tests {
         let taken = data.len() as u64 + file + 40 * 40 * 4;
         let (shown, files, spent, warnings) = placed(&data, Limits { bytes: taken, ..Limits::default() }, &at);
         assert_eq!((shown, files, spent, warnings), (vec![Some(0), Some(1), Some(0)], 1, taken, vec![]));
+        // So are copies whose BLIPs have one and two identifiers.
+        let red = png(40, 40, [200, 0, 0]);
+        let (data, at) = stream(&[0x6E0, 0x6E1].map(|instance| Stored::of(blip(instance, PNG, &red))));
+        let (shown, files, spent, warnings) = placed(&data, Limits::default(), &at);
+        let taken = (data.len() + red.len()) as u64 + 40 * 40 * 4;
+        assert_eq!((shown, files, spent, warnings), (vec![Some(0), Some(0)], 1, taken, vec![]));
         // So are the copies of one that can't be placed. This one is compressed to more bytes than
         // it has, which are the ones taken.
         let packed = zlib(b"");
@@ -508,6 +521,36 @@ mod tests {
             let (shown, _, spent, warnings) = placed(&data, Limits::default(), &[0]);
             assert_eq!((shown, spent, warnings), (vec![None], data.len() as u64, vec![DAMAGED.to_string()]), "{compression}");
         }
+    }
+
+    /// Gzip data in a BLIP is read as that of a `.docx` document is: only a metafile in it is placed,
+    /// and what it unpacks to counts.
+    #[test]
+    fn gzip_data_in_a_blip_is_read_only_as_a_metafile() {
+        let gzip = |bytes: &[u8]| {
+            let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+            std::io::Write::write_all(&mut out, bytes).unwrap();
+            out.finish().unwrap()
+        };
+        // What is placed of `file`, stored as it is, and the bytes taken after the stream's.
+        let read = |file: &[u8], limit: u64| {
+            let data = Stored::of(metafile_blip(EMF_BLIP, file.len(), 0xFE, file)).bytes();
+            let len = data.len() as u64;
+            let (shown, _, spent, warnings) = placed(&data, Limits { bytes: limit.saturating_add(len), ..Limits::default() }, &[0]);
+            (shown[0], spent - len, warnings)
+        };
+        let (emf, plenty) = (metafile(Kind::Emf), MAX_PICTURE as u64);
+        let packed = gzip(&emf);
+        let (shown, plain, _) = read(&emf, plenty);
+        assert_eq!(shown, Some(0));
+        assert_eq!(read(&packed, plenty), (Some(0), plain + packed.len() as u64, vec![]));
+        let (shown, spent, warnings) = read(&packed, (packed.len() + emf.len() - 1) as u64);
+        assert_eq!((shown, spent, warnings.len()), (None, packed.len() as u64, 1));
+        assert!(warnings[0].contains("past the limits for a Word document"), "{warnings:?}");
+        let image = gzip(&png(4, 4, [9, 9, 9]));
+        let (shown, spent, warnings) = read(&image, plenty);
+        assert_eq!((shown, spent, warnings.len()), (None, image.len() as u64, 1));
+        assert!(warnings[0].contains("in a format that isn't placed"), "{warnings:?}");
     }
 
     /// No more than [`MAX_RECORDS`] records of a shape are read, and none of those inside them.

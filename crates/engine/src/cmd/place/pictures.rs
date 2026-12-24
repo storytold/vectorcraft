@@ -10,11 +10,13 @@
 //!
 //! - A picture stands on the baseline of its line, and the line's leading makes room for it.
 //! - A picture larger than the frame leaves room for (its width less the paragraph's indents, which
-//!   a line's height must stay under as well, and its height) is scaled down to fit.
+//!   a line's height must stay under as well, and its height) is scaled down to fit, and so is one
+//!   taller than the largest leading makes room for.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Size;
 use vectorcraft_doc::text::{INLINE_MAX_SCALE, LEADING};
 use vectorcraft_doc::{CharPosition, CharStyle, DocSetup, InlineArt, ParaStyle, Symbol, TextRun};
 
@@ -27,6 +29,9 @@ const NAME: &str = "Picture";
 /// The part of the room for a picture that it takes at most: a line must have more room than it is
 /// tall.
 const FILL: f64 = 0.999;
+/// How far from a symbol's origin a picture's art may reach, what its crop hides included, in
+/// points: within the coordinates of a standard canvas, however the picture is turned.
+const MAX_REACH: f64 = crate::MAX_COORD / 4.0;
 
 /// How a picture shows its art.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,18 +80,26 @@ impl Pictures {
         let mut art = vec![];
         for Source { loaded, stored, .. } in self.art {
             let natural = stored.transform_rect_bbox(loaded.natural);
-            art.push((placed(build(d, loaded, None)?, stored), natural));
+            let node = placed(build(d, loaded, None)?, stored);
+            let (boxes, mut extent) = (d.symbol_boxes(), natural);
+            node.walk(&mut |n| {
+                if let Some(bounds) = n.geometric_bounds_with(&boxes) {
+                    extent = extent.union(bounds);
+                }
+            });
+            art.push((node, natural, extent));
         }
         let mut taken: HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
-        let (mut next, mut names) = (HashMap::new(), vec![]);
+        let (mut next, mut names, mut scales) = (HashMap::new(), vec![], vec![]);
         for picture in &self.pictures {
-            let Some((node, natural)) = art.get(picture.art) else { continue };
+            let Some((node, natural, extent)) = art.get(picture.art) else { continue };
             // A name the document keeps a natural size for would draw this symbol at that size.
             let name = unique_name_from(NAME, &mut next, |n| taken.contains(n) || d.symbol_natural_xf(n) != Affine::IDENTITY);
-            let drawn = picture.drawn(d, node, *natural);
+            let (drawn, reduced) = picture.drawn(d, node, *natural, *extent);
             d.symbols.push(Symbol { name: name.clone(), art: Arc::new(drawn), dynamic: false });
             taken.insert(name.clone());
             names.push(name);
+            scales.push(reduced);
         }
         let bounds = d.inline_art_bounds_for(names.iter().map(String::as_str));
         let descents = descents(runs, &d.setup);
@@ -97,13 +110,14 @@ impl Pictures {
                 continue;
             };
             let Some(i) = shown.next() else { break };
-            if let (Some(name), Some(&bounds)) = (names.get(i), bounds.get(i)) {
+            if let (Some(name), Some(&bounds), Some(&reduced)) = (names.get(i), bounds.get(i), scales.get(i)) {
                 inline.symbol.clone_from(name);
                 inline.bounds = bounds;
                 let indents = paras.get(para).map_or(0.0, indents);
                 let descent = |para: Option<usize>| para.and_then(|p| descents.get(p)).copied().unwrap_or_default();
                 let (own, before) = (descent(Some(para)), descent(para.checked_sub(1)));
-                stand_on_baseline(inline, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
+                let Some(size) = bounds.map(|b| b.size() / reduced) else { continue };
+                stand_on_baseline(inline, size, &mut run.style, (frame.width() - indents, frame.height()), (own, own.max(before)));
             }
         }
         Ok(())
@@ -152,19 +166,20 @@ fn indents(p: &ParaStyle) -> f64 {
     p.laid_out_left_indent().max(0.0) + p.right_indent.max(0.0) + p.first_line_indent.max(0.0)
 }
 
-/// Gives the inline graphic `art` the size of its symbol's art, scaled down to a line `room` wide in
-/// a frame `height` tall, its bottom on the baseline raised by `art.baseline_shift`, and `style` the
-/// size and leading that takes. `below` is how far the characters on its line reach below the
-/// baseline, and `before` that of its line and the line before it.
-fn stand_on_baseline(art: &mut InlineArt, style: &mut CharStyle, (room, height): (f64, f64), (below, before): (f64, f64)) {
-    let Some(b) = art.bounds else { return };
+/// Gives the inline graphic `art` the size `size`, scaled down to a line `room` wide in a frame
+/// `height` tall, its bottom on the baseline raised by `art.baseline_shift`, and `style` the size
+/// and leading that takes. `below` is how far the characters on its line reach below the baseline,
+/// and `before` that of its line and the line before it.
+fn stand_on_baseline(art: &mut InlineArt, size: Size, style: &mut CharStyle, (room, height): (f64, f64), (below, before): (f64, f64)) {
     let raise = art.baseline_shift;
     let above = |v: f64| (v - raise.max(0.0)).max(1.0);
     // A tall picture's own type size can be larger than it was.
     let below = below.max(-raise).max(height / INLINE_MAX_SCALE * descent_per_em(style));
     let tall = above(room).min(above(height - below));
-    let k = 1f64.min(FILL * room.max(1.0) / b.width().max(f64::MIN_POSITIVE)).min(FILL * tall / b.height());
-    let h = b.height() * k;
+    // No leading makes room for a picture taller than this.
+    let tall = tall.min((*LEADING.end() - raise - before).max(1.0));
+    let k = 1f64.min(FILL * room.max(1.0) / size.width.max(f64::MIN_POSITIVE)).min(FILL * tall / size.height);
+    let h = size.height * k;
     style.size = style.size.max(h / INLINE_MAX_SCALE);
     art.scale = h / style.size;
     let face = vectorcraft_text::FontDb::global().style_face(style);
@@ -177,8 +192,10 @@ fn stand_on_baseline(art: &mut InlineArt, style: &mut CharStyle, (room, height):
 
 impl Picture {
     /// The picture as one object of `d` centered on the origin: `art`, whose natural box is
-    /// `natural`, at the picture's size.
-    fn drawn(&self, d: &mut Document, art: &Node, natural: Rect) -> Node {
+    /// `natural` and whose objects, cropped ones included, reach over `extent`, at the picture's
+    /// size, and 1. Art that would reach past [`MAX_REACH`] is reduced to it, and the scale it is
+    /// at is returned: the inline graphic makes up for it.
+    fn drawn(&self, d: &mut Document, art: &Node, natural: Rect, extent: Rect) -> (Node, f64) {
         let [l, t, r, b] = self.crop;
         let (across, down) = (1.0 - l - r, 1.0 - t - b);
         let (w, h) = self.size.unwrap_or((natural.width() * across, natural.height() * down));
@@ -188,6 +205,10 @@ impl Picture {
         let fit = Affine::translate((-w / 2.0 - l * full_w, -h / 2.0 - t * full_h))
             * Affine::scale_non_uniform(scale(full_w, natural.width()), scale(full_h, natural.height()))
             * Affine::translate((-natural.x0, -natural.y0));
+        let all = fit.transform_rect_bbox(extent);
+        let reach = [all.x0, all.y0, all.x1, all.y1].into_iter().fold(0.0, |far: f64, v| far.max(v.abs()));
+        let k = if reach > MAX_REACH { MAX_REACH / reach } else { 1.0 };
+        let (w, h, fit) = (w * k, h * k, Affine::scale(k) * fit);
         let mut node = placed(d.reid(art), fit);
         let name = node.name.clone();
         if self.crop != [0.0; 4] {
@@ -200,6 +221,6 @@ impl Picture {
             node = placed(node, turn);
         }
         node.name = name;
-        node
+        (node, k)
     }
 }
