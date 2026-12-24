@@ -490,12 +490,14 @@ pub fn remembered_save_options(st: &DocState) -> Map<String, Value> {
 /// Resolve remembered artboard IDs in the drawing the caller will use.
 fn remembered_save_options_for(st: &DocState, source: &Document) -> Map<String, Value> {
     let mut options = st.save_options.clone();
-    // Version 6 adds only the infinite canvas. A remembered version on the other side of it from the
-    // canvas (below 6 for an infinite canvas, which it can't hold; 6 or later for a standard one,
-    // which version 5 apps then can't open) is left out, so the next save writes the version the
-    // canvas needs.
-    let since = u64::from(vectorcraft_format::INFINITE_CANVAS_SINCE);
-    if options.get("version").and_then(Value::as_u64).is_some_and(|v| (v >= since) != source.canvas.is_infinite()) {
+    // Versions 6 and 7 add only the infinite canvas and live hearts, arrows and gears. Of the
+    // versions a save writes by itself (5 and later), a remembered one other than the document
+    // needs now is left out: a lower one would make a figure drawn since a plain path, and a higher
+    // one keeps apps from opening it for nothing. So is any lower version than an infinite canvas
+    // needs. A version below 5 was chosen, and stays for a standard canvas.
+    let needed = u64::from(vectorcraft_format::version_for(source));
+    let own = u64::from(vectorcraft_format::LIVE_STAR_SINCE);
+    if options.get("version").and_then(Value::as_u64).is_some_and(|v| v != needed && (v >= own || source.canvas.is_infinite())) {
         options.remove("version");
     }
     let ids: Vec<u32> = source.artboards.iter().map(|a| a.id).collect();
@@ -1697,7 +1699,8 @@ fn format_options(s: &mut Session, p: &Value) -> Result<Value> {
                 o["value"] = json!(chosen);
             }
         }
-        // Unless a version was chosen, the document's canvas decides it (version 6 only for an infinite canvas).
+        // Unless a version was chosen, the document decides it (version 6 only for an infinite canvas, 7 only for
+        // live hearts, arrows and gears).
         if native
             && let Some(d) = st
             && let Some(version) = options.get_mut("version")

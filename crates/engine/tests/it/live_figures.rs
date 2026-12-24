@@ -108,3 +108,67 @@ fn a_rounded_tooth_keeps_its_corner_with_more_teeth() {
     assert_eq!(rounded(&s), vec![1], "the first tooth keeps its rounded corner");
     assert!(s.execute("object.setLiveShape", &json!({"id": gear.0, "teeth": 9, "radius": 2})).is_err());
 }
+
+/// A gear copied to the private clipboard flavour, as another running VectorCraft pastes it, keeps
+/// its teeth and depth.
+#[test]
+fn a_live_gear_keeps_its_numbers_through_the_private_clipboard() {
+    let figure = vectorcraft_doc::Figure::Gear { teeth: 9, depth: 0.3 };
+    let gear = vectorcraft_doc::LiveShape::Figure {
+        figure,
+        w: 60.0,
+        h: 60.0,
+        xf: craft_geom::Affine::translate((20.0, 20.0)),
+        radii: vec![],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let mut node = vectorcraft_doc::Node::path(vectorcraft_doc::NodeId(1), gear.to_path(), Default::default());
+    if let vectorcraft_doc::NodeKind::Path { live, .. } = &mut node.kind {
+        *live = Some(Box::new(gear));
+    }
+    let clip = vectorcraft_engine::Clipboard { nodes: vec![node], ..Default::default() };
+    let back = vectorcraft_engine::Clipboard::from_private(&clip.to_private()).unwrap();
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(back.nodes[0].live_shape().and_then(|l| l.figure()), Some(figure));
+}
+
+/// A heart, an arrow and a gear with their own numbers, each with a chamfered corner, a round one
+/// and the rest sharp.
+fn figures(s: &mut Session) -> Vec<NodeId> {
+    let boxed = |y: f64, extra: Value| {
+        let mut p = json!({"x": 40, "y": y, "width": 120, "height": 90});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let ids = vec![
+        draw(s, "shape.heart", boxed(10.0, json!({}))),
+        draw(s, "shape.arrow", boxed(110.0, json!({"shaft": 30, "head": 45}))),
+        draw(s, "shape.gear", boxed(210.0, json!({"teeth": 9, "depth": 30}))),
+    ];
+    for id in &ids {
+        let corners: Vec<usize> = LiveCorners::of(s.doc().unwrap().doc.node(*id).unwrap()).unwrap().all().into_iter().take(2).collect();
+        for (corner, radius, kind) in corners.iter().zip([(3, "chamfer"), (2, "round")]).map(|(c, (r, k))| (c, r, k)) {
+            s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [corner], "radius": radius, "kind": kind})).unwrap();
+        }
+        let LiveShape::Figure { radii, kinds, .. } = live(s, *id) else { panic!("a figure") };
+        assert!(radii.iter().any(|r| *r > 0.0) && kinds.iter().any(|k| *k != kinds[corners[0]]), "{radii:?} {kinds:?}");
+    }
+    ids
+}
+
+/// A native file and an EPS file, whose native data the same save writes, bring each figure back live: its numbers,
+/// corner radii and corner kinds.
+#[test]
+fn a_saved_figure_reopens_live_with_its_numbers_and_corners() {
+    let mut s = session();
+    let ids = figures(&mut s);
+    let drawn: Vec<LiveShape> = ids.iter().map(|id| live(&s, *id)).collect();
+    for format in ["vectorcraft", "eps"] {
+        let saved = s.execute("file.saveCopy", &json!({"format": format})).unwrap();
+        let mut t = Session::new();
+        t.execute("document.open", &json!({"name": format!("figures.{format}"), "dataBase64": saved["dataBase64"]})).unwrap();
+        let back: Vec<LiveShape> = t.doc().unwrap().doc.layers[0].children().unwrap().iter().filter_map(|n| n.live_shape().cloned()).collect();
+        assert_eq!(back, drawn, "{format}");
+    }
+}

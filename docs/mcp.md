@@ -1616,9 +1616,9 @@ change to `standard` is refused, and changes nothing, while objects, artboards, 
 or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
 in the same call count: type they take past the limit refuses the change too. Saving writes an infinite canvas only in files of version 6 and later, and a
 save as an older version is refused. A save in the document's current format that gives no option the format reads writes the version of the document's last save since it was opened or created,
-while that version goes with its canvas (6 for an infinite canvas, 5 or lower for a standard one). An option the format does not read gets a warning and leaves that choice as it is.
+while that version goes with the document: 7 when it holds a live heart, arrow or gear, else 6 for an infinite canvas and 5 for a standard one. A version below 5 stays for a standard canvas, and saves those figures as plain paths. An option the format does not read gets a warning and leaves that choice as it is.
 With no such version (a file reopened does not bring back the version it was saved in), in another format (a `.vctemplate` of a `.vectorcraft` document),
-with `useRememberedOptions: false`, or with other options the format reads but no `version`, it writes version 6 for an infinite canvas and version 5 for a standard one. `document.inspect` reports `canvas`.
+with `useRememberedOptions: false`, or with other options the format reads but no `version`, it writes version 7 for a document with live hearts, arrows or gears, else version 6 for an infinite canvas and version 5 for a standard one. `document.inspect` reports `canvas`.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value

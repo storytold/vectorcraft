@@ -361,10 +361,11 @@ fn older_versions_get_a_live_star_as_its_path() {
     }
 }
 
-/// No version reads live hearts, arrows and gears yet (#3865): every version saves one as the
-/// outline it draws, a plain path, also inside an opacity mask.
+/// Versions before live hearts, arrows and gears (#3865) get a live gear as its path, also inside
+/// an opacity mask; from [`vectorcraft_format::LIVE_FIGURE_SINCE`] on it stays live, and a save
+/// without a version asked for writes that version.
 #[test]
-fn every_version_gets_a_live_figure_as_its_path() {
+fn older_versions_get_a_live_figure_as_its_path() {
     let mut d = Document::new(100.0, 100.0);
     let gear = vectorcraft_doc::LiveShape::Figure {
         figure: vectorcraft_doc::Figure::gear(),
@@ -387,25 +388,32 @@ fn every_version_gets_a_live_figure_as_its_path() {
     node.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, node).unwrap();
-    assert!(d.has_live_figures());
-    let mut versions: Vec<_> = (1..=VERSION).map(Some).collect();
-    versions.push(None);
-    for version in versions {
-        let bytes = match version {
-            Some(v) => save_with(&d, &opts(v, false)).unwrap(),
-            None => save(&d, false),
-        };
-        assert!(!String::from_utf8(bytes.clone()).unwrap().contains("\"figure\""), "v{version:?} writes no live figure");
-        let back = load(&bytes).unwrap();
-        assert!(!back.has_live_figures(), "v{version:?}");
-        let mut anchors = vec![];
+    let shapes = |back: &Document| {
+        let mut found = vec![];
         vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
-            if let NodeKind::Path { path, .. } = &n.kind {
-                anchors.push(path.anchor_count());
+            if let NodeKind::Path { path, live, .. } = &n.kind {
+                found.push((path.anchor_count(), live.as_deref().cloned()));
             }
         });
-        assert_eq!(anchors, vec![gear.to_path().anchor_count(); 2], "v{version:?} keeps the gear's outline");
+        found
+    };
+    for version in 1..vectorcraft_format::LIVE_FIGURE_SINCE {
+        let bytes = save_with(&d, &opts(version, false)).unwrap();
+        assert!(!String::from_utf8(bytes.clone()).unwrap().contains("\"figure\""), "v{version} writes no live figure");
+        let found = shapes(&load(&bytes).unwrap());
+        assert_eq!(found.len(), 2, "v{version}: the gear and its mask");
+        assert!(found.iter().all(|(n, live)| *n == gear.to_path().anchor_count() && live.is_none()), "v{version} keeps the gear's outline");
     }
+    for version in vectorcraft_format::LIVE_FIGURE_SINCE..=VERSION {
+        let found = shapes(&load(&save_with(&d, &opts(version, false)).unwrap()).unwrap());
+        assert_eq!(found.len(), 2, "v{version}: the gear and its mask");
+        assert!(found.iter().all(|(_, live)| live.as_ref() == Some(&gear)), "v{version} keeps the live gear");
+    }
+    let (back, info) = vectorcraft_format::load_info(&save(&d, false)).unwrap();
+    assert_eq!(info.version, vectorcraft_format::LIVE_FIGURE_SINCE);
+    assert!(back.has_live_figures());
+    // Without a figure, a save stays at the version older apps open.
+    assert!(vectorcraft_format::version_for(&Document::new(100.0, 100.0)) < vectorcraft_format::LIVE_FIGURE_SINCE);
 }
 
 #[test]

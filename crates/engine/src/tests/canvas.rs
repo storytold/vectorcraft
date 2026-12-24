@@ -62,6 +62,38 @@ fn a_save_after_a_canvas_change_writes_the_version_the_canvas_needs() {
     assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 5);
 }
 
+/// A live heart, arrow or gear needs version 7: a document saved as version 5 before one was drawn saves as version 7,
+/// and as version 5 again once it is gone. A version below 5 was chosen and stays.
+#[test]
+fn a_save_after_a_live_figure_is_drawn_writes_the_version_it_needs() {
+    let dir = crate::tests_links::Folder::new("figure-version");
+    let path = dir.file("art.vectorcraft");
+    let mut s = new_doc("standard");
+    let next = |s: &mut Session| s.execute("file.formatOptions", &json!({})).unwrap()["options"]["version"]["value"].clone();
+    let save = |s: &mut Session| {
+        s.execute("document.save", &json!({})).unwrap();
+        vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    s.execute("file.saveAs", &json!({"path": path, "version": 5})).unwrap();
+    s.execute("shape.gear", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    assert_eq!(next(&mut s), json!(7));
+    let file = save(&mut s);
+    assert_eq!(file.info.version, 7);
+    assert!(file.doc.has_live_figures(), "the gear stays live");
+
+    s.execute("file.saveAs", &json!({"path": path, "version": 7})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(next(&mut s), json!(5));
+    assert_eq!(save(&mut s).info.version, 5);
+
+    s.execute("file.saveAs", &json!({"path": path, "version": 4})).unwrap();
+    s.execute("shape.heart", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    assert_eq!(next(&mut s), json!(4));
+    let file = save(&mut s);
+    assert_eq!(file.info.version, 4);
+    assert!(!file.doc.has_live_figures(), "version 4 holds the heart as a path");
+}
+
 /// A remembered option that is null stands for an option left out: `file.formatOptions` reports the
 /// version the canvas needs and the other options' defaults, as the next save writes them.
 #[test]
