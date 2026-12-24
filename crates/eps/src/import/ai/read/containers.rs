@@ -199,12 +199,12 @@ impl<'a> Reader<'a> {
                 // differently, the fills of the filled clipping ones are a compound path of their own, under what it clips.
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
                 if clipping && kids.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
-                    let fills: Vec<Node> = kids
+                    let fills: Result<Vec<Node>, String> = kids
                         .iter_mut()
                         .filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. }))
-                        .filter_map(|k| self.fill_apart(k))
+                        .filter_map(|k| self.fill_apart(k).transpose())
                         .collect();
-                    painted = self.compound(fills, &gs);
+                    painted = self.compound(fills?, &gs);
                 }
                 let Some(n) = self.compound(kids, &gs) else {
                     if gs.hidden || !self.shown() {
@@ -468,7 +468,7 @@ impl<'a> Reader<'a> {
     /// group or layer made of them is in the document.
     fn clip_first(&mut self, kids: Vec<Node>, clips: &[usize], union: bool, at: usize) -> Result<(Vec<Arc<Node>>, bool), String> {
         if union || clips.len() < 2 {
-            return Ok(self.clip_union(kids, clips));
+            return self.clip_union(kids, clips);
         }
         let clips: std::collections::HashSet<usize> = clips.iter().copied().collect();
         let (clip, rest): (Vec<Indexed>, Vec<Indexed>) = kids.into_iter().enumerate().partition(|(i, _)| clips.contains(i));
@@ -595,7 +595,7 @@ impl<'a> Reader<'a> {
 
     /// `kids` with the clipping paths among them (indexes `clips`) first, several as one compound
     /// path → the children and whether they clip.
-    fn clip_union(&mut self, kids: Vec<Node>, clips: &[usize]) -> (Vec<Arc<Node>>, bool) {
+    fn clip_union(&mut self, kids: Vec<Node>, clips: &[usize]) -> Result<(Vec<Arc<Node>>, bool), String> {
         let clips: std::collections::HashSet<usize> = clips.iter().copied().collect();
         let (mut clip, rest): (Vec<Indexed>, Vec<Indexed>) = kids.into_iter().enumerate().partition(|(i, _)| clips.contains(i));
         let mut fills = Vec::new();
@@ -608,7 +608,7 @@ impl<'a> Reader<'a> {
                 // compound path keeps the clipping paths' stroke, opacity and blend mode when they all have the same ones,
                 // and the knockout shape flag when they all have it: it has one appearance for all its paths.
                 for (_, n) in &mut clip {
-                    fills.extend(self.fill_apart(n));
+                    fills.extend(self.fill_apart(n)?);
                 }
                 let shape = clip.iter().all(|(_, n)| n.knockout_shape);
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
@@ -629,15 +629,20 @@ impl<'a> Reader<'a> {
         // A fill read apart paints under the art it clips.
         let (apart, rest): (Vec<Indexed>, Vec<Indexed>) = rest.into_iter().partition(|(_, n)| self.clip_fills.contains(&n.id));
         let children = clip_node.into_iter().chain(fills).chain(apart.into_iter().chain(rest).map(|(_, n)| n)).map(Arc::new).collect();
-        (children, clips)
+        Ok((children, clips))
     }
 
     /// Clipping path `n`'s fills as a path of their own, taken off `n`; `None` when it has no fill. The path keeps `n`'s
-    /// transparency, visibility, lock and opacity mask, and none of its other attributes.
-    pub(super) fn fill_apart(&mut self, n: &mut Node) -> Option<Node> {
+    /// transparency, visibility, lock and opacity mask, and none of its other attributes. An error when the objects read
+    /// and this copy ([`Self::copy_weight`]) are too many, before anything is copied.
+    pub(super) fn fill_apart(&mut self, n: &mut Node) -> Result<Option<Node>, String> {
         let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
         if !n.appearance.items.iter().any(is_fill) {
-            return None;
+            return Ok(None);
+        }
+        self.nodes = self.nodes.saturating_add(self.copy_weight(n));
+        if self.nodes > MAX_NODES {
+            return Err(format!("it has more than {MAX_NODES} objects"));
         }
         let mut kind = n.kind.clone();
         if let NodeKind::Path { clipping, .. } = &mut kind {
@@ -677,20 +682,32 @@ impl<'a> Reader<'a> {
         rest.items.retain(|i| !is_fill(i));
         fill.appearance = fills.into();
         n.appearance = rest.into();
-        // The new path, its subpaths and their points count toward the objects read, as a multi-layer mask's copies do.
-        let mut weight = fill.count_with_masks();
-        fill.walk(&mut |p| {
-            if let NodeKind::Path { path, .. } = &p.kind {
-                weight = weight.saturating_add(path.anchor_count());
-            }
+        Ok(Some(fill))
+    }
+
+    /// What a copy of `n` counts toward the objects read: its objects, their points and the text they hold, and what
+    /// [`Self::copy_slots`] copies for its text slots (the points of their frames and their names), all of it in the
+    /// art of its opacity masks too.
+    pub(super) fn copy_weight(&self, n: &Node) -> usize {
+        let mut weight = n.count_with_masks();
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            let held = match &n.kind {
+                NodeKind::Path { path, .. } => path.anchor_count(),
+                NodeKind::Mesh(m) => m.points.len(),
+                NodeKind::Text(t) => t.plain_text().len(),
+                _ => 0,
+            };
+            let frame = self.slot_frames.get(&n.id).and_then(Option::as_ref).map_or(0, |f| f.elements().len());
+            let painted = self.painted_frames.get(&n.id).and_then(|(f, _)| f.path_data()).map_or(0, PathData::anchor_count);
+            let name = self.slot_names.get(&n.id).map_or(0, String::len);
+            weight = [held, frame, painted, name].into_iter().fold(weight, usize::saturating_add);
         });
-        self.nodes = self.nodes.saturating_add(weight);
-        Some(fill)
+        weight
     }
 
     /// Gives the text slots of `copy`, a copy of `read` with ids of its own, the names, frames, paint
     /// and clipped groups that those of `read` have.
-    fn copy_slots(&mut self, read: &Node, copy: &Node) {
+    pub(super) fn copy_slots(&mut self, read: &Node, copy: &Node) {
         if !holds_text_slot(read, 0) && !masks_with_text_slot(read, 0) {
             return;
         }
@@ -1971,6 +1988,53 @@ mod tests {
                 assert!(!reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
             }
         }
+    }
+
+    /// The fill of a filled clipping path is a copy of it with its opacity mask. The points in the mask's art, and
+    /// those of the frames of its text slots, count toward the objects read, and a copy past the limit is refused before
+    /// it is made. Copies of copies count again.
+    #[test]
+    fn a_clipping_paths_fill_counts_the_frames_in_its_mask_before_it_is_copied() {
+        let points: Vec<_> = (0..500).map(|i| Point::new(f64::from(i), f64::from(i % 7))).collect();
+        let large = PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let filled = |id| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0).into();
+            n
+        };
+        let setup = || {
+            let mut reader = Reader::new(&[]);
+            let mut slot = Node::group(reader.doc.alloc_id(), vec![]);
+            slot.name = Some(format!("{}0:0", super::super::document::TEXT_SLOT));
+            reader.slot_frames.insert(slot.id, Some(large.to_bezpath()));
+            reader.painted_frames.insert(slot.id, (Node::path(NodeId(900), large.clone(), Default::default()), false));
+            let mut path = filled(901);
+            let mask = vectorcraft_doc::OpacityMask { art: Arc::new(slot), clip: true, invert: false, disabled: false, linked: true };
+            path.extras_mut().mask = Some(Box::new(mask));
+            (reader, path)
+        };
+        let (reader, path) = setup();
+        let one = reader.copy_weight(&path);
+        // The path and its 4 points, the slot, and the 500 points of its frame twice, as it is and painted.
+        assert!(one >= 1006, "{one}");
+        for (room, fits) in [(one, true), (one - 1, false)] {
+            let (mut reader, mut path) = setup();
+            reader.nodes = MAX_NODES - room;
+            let result = reader.fill_apart(&mut path);
+            assert_eq!(result.is_ok(), fits, "{room}");
+            let copies = usize::from(fits);
+            assert_eq!((reader.slot_frames.len(), reader.painted_frames.len()), (1 + copies, 1 + copies), "{room}");
+        }
+        // A mask that holds the path and its fill, on a filled path: its copy counts both frames.
+        let (mut reader, mut path) = setup();
+        let fill = reader.fill_apart(&mut path).unwrap().expect("a fill");
+        let mut outer = filled(902);
+        let art = Arc::new(Node::group(NodeId(903), vec![Arc::new(path), Arc::new(fill)]));
+        outer.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { art, clip: true, invert: false, disabled: false, linked: true }));
+        assert!(reader.copy_weight(&outer) >= 2 * one);
+        reader.nodes = MAX_NODES - one;
+        assert!(reader.fill_apart(&mut outer).is_err());
+        assert_eq!(reader.slot_frames.len(), 2);
     }
 
     #[test]

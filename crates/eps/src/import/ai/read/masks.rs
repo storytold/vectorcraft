@@ -78,10 +78,7 @@ impl Reader<'_> {
         }
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
         // among them, and the copies of the mask in each layer it covers have no fill.
-        if let Some(fill) = self.fill_apart(&mut mask) {
-            if self.nodes > MAX_NODES {
-                return Err(format!("it has more than {MAX_NODES} objects"));
-            }
+        if let Some(fill) = self.fill_apart(&mut mask)? {
             let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
             f.children.insert(at, fill);
             for i in &mut f.clips {
@@ -90,12 +87,7 @@ impl Reader<'_> {
                 }
             }
         }
-        let mut weight = mask.count_with_masks();
-        mask.walk(&mut |n| {
-            if let NodeKind::Path { path, .. } = &n.kind {
-                weight = weight.saturating_add(path.anchor_count());
-            }
-        });
+        let weight = self.copy_weight(&mask);
         if let Some(m) = self.multi_mask.as_mut() {
             m.weight = weight;
             m.mask = Some(mask);
@@ -184,7 +176,9 @@ impl Reader<'_> {
             if self.nodes > MAX_NODES {
                 return Err(format!("it has more than {MAX_NODES} objects"));
             }
+            let read = mask.clone();
             self.reid(&mut mask);
+            self.copy_slots(&read, &mask);
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
             if let Some(f) = self.frames.last_mut() {
