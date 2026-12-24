@@ -24048,7 +24048,9 @@ There is one exception to Distort Pattern Fills, in clipping paths and in other 
 art, for an instance that has geometry or raster effects on its fill or stroke. The canvas and the exports keep the
 pattern tiles there straight. A composite print that flattens transparency with `advanced.overprints` set to `simulate`
 bends them when the instance shows type with overprinting characters. An envelope around the instance bends its tiles
-on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions keeps straight tiles.
+on the canvas and in print. A pattern fill whose tiles would take more than 250,000 positions does not bend: it stays
+a pattern fill. EPS, version 7 `.ai`, EMF, WMF and PICT files leave a pattern fill out, in an envelope or not, when the
+part they write takes more than that many positions.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
