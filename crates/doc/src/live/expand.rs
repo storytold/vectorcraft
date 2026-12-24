@@ -1215,6 +1215,27 @@ std::thread_local! {
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How often [`Generating::charge`] has refused objects on this thread.
     static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many budgets have started on this thread.
+    static BUDGETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The number of the innermost budget running on this thread ([`budget_running`]).
+    static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of a budget that is running ([`budget_running`]). It holds the number of the budget
+/// around it and gives it back when it is dropped.
+struct BudgetNumber(u64);
+
+impl BudgetNumber {
+    fn start() -> Self {
+        BUDGETS.set(BUDGETS.get().wrapping_add(1));
+        Self(BUDGET.replace(BUDGETS.get()))
+    }
+}
+
+impl Drop for BudgetNumber {
+    fn drop(&mut self) {
+        BUDGET.set(self.0);
+    }
 }
 
 /// How often live evaluation on this thread has left art out because it would make more objects
@@ -1222,6 +1243,13 @@ std::thread_local! {
 /// whether the art is complete.
 pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
+}
+
+/// The budget that art evaluated on this thread now counts against: a number that differs for each
+/// evaluation or placement of live art, `None` while none is running. A budget keeps its number while
+/// others run inside it, and it only shrinks, so art it has refused stays refused under that number.
+pub(crate) fn budget_running() -> Option<u64> {
+    (GENERATED_LEFT.get().is_some() || PlacementBudget::active()).then(|| BUDGET.get())
 }
 
 /// Count a refusal ([`generation_refusals`]) for kept art that an evaluation left incomplete.
@@ -1241,11 +1269,15 @@ struct PlacementWork {
     work: bool,
 }
 
-struct PlacementBudget(Option<PlacementWork>);
+struct PlacementBudget {
+    outer: Option<PlacementWork>,
+    _number: BudgetNumber,
+}
 
 impl PlacementBudget {
     fn enter(limit: usize) -> Self {
-        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, work: false })))
+        let outer = PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, work: false }));
+        Self { outer, _number: BudgetNumber::start() }
     }
 
     fn count_work() {
@@ -1296,7 +1328,7 @@ impl PlacementBudget {
 
 impl Drop for PlacementBudget {
     fn drop(&mut self) {
-        PLACEMENT_BUDGET.set(self.0);
+        PLACEMENT_BUDGET.set(self.outer);
     }
 }
 
@@ -1319,8 +1351,9 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
     !counts_work() || PlacementBudget::reserve(subpaths)
 }
 
-/// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
-struct Generating(bool);
+/// A live evaluation on this thread. The outermost one starts [`GENERATED_LEFT`] and ends it, and
+/// only that one has a number.
+struct Generating(Option<BudgetNumber>);
 
 impl Generating {
     fn enter() -> Self {
@@ -1332,7 +1365,7 @@ impl Generating {
         if outermost {
             GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
         }
-        Self(outermost)
+        Self(outermost.then(BudgetNumber::start))
     }
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
@@ -1363,7 +1396,7 @@ impl Generating {
 
 impl Drop for Generating {
     fn drop(&mut self) {
-        if self.0 {
+        if self.0.is_some() {
             GENERATED_LEFT.set(None);
         }
     }

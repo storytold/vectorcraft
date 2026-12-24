@@ -741,6 +741,32 @@ fn a_kept_region_that_was_refused_counts_as_a_refusal() {
     }
 }
 
+/// The region and box of a clipping path that were refused inside another evaluation, whose budget
+/// can be spent on other art, are kept only until it ends, also when a placement limit runs inside it.
+#[test]
+fn a_region_refused_inside_another_evaluation_is_evaluated_again() {
+    set_clip_region(moved_clip_region);
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    let mut d = Document::new(300.0, 200.0);
+    let (mut mask, _) = half_clipped(&mut d);
+    mask.appearance.effects.push(crate::Effect { id: "test.refused".into(), params: serde_json::json!({}), visible: true });
+    let first = evaluated();
+    for evaluation in 1..3 {
+        crate::live::with_generation_budget(0, || {
+            for _ in 0..3 {
+                assert_eq!(reshaped_clip_box(&mask), None);
+                assert!(clip_region(&mask).is_some_and(|r| r.is_none()));
+                assert!(crate::live::with_placement_work(&mut 1, || ((), 0)).is_some());
+            }
+        });
+        assert_eq!(evaluated(), first + evaluation, "once in evaluation {evaluation}");
+    }
+    assert_eq!(reshaped_clip_box(&mask), None);
+    assert_eq!(evaluated(), first + 3, "the region refused inside another evaluation was kept");
+    crate::live::with_generation_budget(0, || assert!(clip_region(&mask).is_some_and(|r| r.is_none())));
+    assert_eq!(evaluated(), first + 3, "the region refused on its own is kept");
+}
+
 /// The region and box of a live clipping path that holds a placed document are evaluated again once
 /// the document's file has been read.
 #[test]

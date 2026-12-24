@@ -24897,11 +24897,13 @@ envelopes, graphs, symbols), are left out.
 `offArtboard` and `needlessClipGroups` measure an object by its own box and by the box of what its live effects draw. A
 clip group in it counts by the region it shows, with the effects on its clipping path, and type clips by its glyphs.
 Both leave an object alone when it holds a clip group whose clipping path has type, a blend, a compound shape or effects
-in it, inside a symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. They also leave it
-alone when its live art or the region that clips it is too large to evaluate. `needlessClipGroups` still removes a group
-whose clipping region evaluates to nothing, however large its clipped art is. `needlessClipGroups` and
-`needlessGroups` leave clipping paths and the objects in them alone, and `needlessCompounds` leaves empty compound
-paths there.
+in it, inside a symbol, a blend, envelope, repeat or intertwine, or a group with paint or effects. A clip group in the
+art that another clip group clips does not count for this: its art shows only in the outer region, so `offArtboard`
+removes the outer group when that region is off the artboards. They also leave an object alone when its live art or the
+region that clips it is too large to evaluate. `needlessClipGroups` still removes a group without paint, effects or
+transparency of its own whose unpainted clipping path has a region that evaluates to nothing, however large its clipped
+art is. `needlessClipGroups` and `needlessGroups` leave clipping paths and the objects in them alone, and
+`needlessCompounds` leaves empty compound paths there.
 
 `addon.cleanup.deepUngroup {includeClipGroups?, ids?}` takes apart every level of grouping in the selection. Clipping
 groups stay whole unless `includeClipGroups` is true; their clipping paths then become plain paths. Objects keep the
