@@ -62,6 +62,15 @@ fn an_emoji_in_two_forms_is_placed_once_in_its_font() {
     }
 }
 
+/// A form whose symbol can't be read gives no warning about the font table when the next form is placed.
+#[test]
+fn a_form_that_is_not_taken_gives_no_font_table_warning() {
+    let table: &[(&str, &[u8])] = &[("word/fontTable.xml", b"<w:fonts")];
+    let forms = alternate(&[choice("w16se", &sym_ex("Marks", "85")), fallback(&text("a"))]);
+    let (t, warnings) = placed(&paragraph(&run(&forms)), table);
+    assert_eq!((t.plain_text().as_str(), warnings), ("a", vec![]));
+}
+
 /// The character style and the fonts of a run can be in a form of its properties. Fonts that name none
 /// for Latin text leave the run's.
 #[test]
@@ -179,6 +188,12 @@ fn text_and_drawings_are_placed_from_one_form() {
         (alternate(&[choice("new", &alternate(&[choice("new", &[&ruby[..], &damaged].concat())])), fallback(&b)]), "B".to_string(), vec![]),
         // The mark of a note counts as text does.
         (alternate(&[choice("new", &["<w:footnoteRef/>", &picture].concat()), fallback(&b)]), "B".to_string(), vec![]),
+        // The forms in a form of drawings are read by their namespaces: an empty one that is read places
+        // nothing, and the next form of the outer one is tried.
+        (alternate(&[choice("new", &alternate(&[choice("wps", ""), fallback(&picture)])), fallback(&b)]), "B".to_string(), vec![]),
+        (alternate(&[choice("new", &alternate(&[choice("new", ""), fallback(&picture)])), fallback(&b)]), ART.to_string(), vec![]),
+        // A Choice whose `Requires` is no list of prefixes isn't taken for its drawings.
+        (alternate(&[choice("", &picture), fallback(&b)]), "B".to_string(), vec![]),
         // Text in a form of a form counts.
         (
             alternate(&[choice("new", &alternate(&[choice("wps", &[&a[..], &picture].concat())])), fallback(&[vml, &b[..]].concat())]),

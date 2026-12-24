@@ -5,13 +5,14 @@
 //!   whose namespaces are all read here, else the Fallback, and it stands in the place of the whole
 //!   element: nothing of the other forms is read. A form taken can be empty.
 //! - The namespaces read are those of [`NAMESPACES`] and [`SHAPES`]. A Choice that names no
-//!   namespace, or more than [`MAX_REQUIRED`] prefixes, isn't taken.
+//!   namespace, a prefix that isn't declared, or more than [`MAX_REQUIRED`] prefixes, is never taken.
 //!
 //! The rest is VectorCraft's own, for the forms of what is inside a run:
 //!
 //! - A form that holds only drawings or symbols none of which can be read isn't taken, so that the
 //!   next one can be. When none is taken, what is left out is that of the first such form.
-//! - A Choice of other namespaces that holds only drawings is taken when one of them can be read.
+//! - A Choice of other namespaces that holds only drawings is taken when one of them can be read. The
+//!   forms in it are read by these rules too.
 //! - Elements that aren't read, such as a page break, empty text or the mark of a comment, don't count
 //!   in either. Field characters and the marks of notes do.
 
@@ -31,20 +32,23 @@ const SHAPES: [&str; 3] = [
 const MAX_REQUIRED: usize = 16;
 /// What [`requires`] makes of a `Requires` whose namespaces are all read.
 const READ: &str = "read";
+/// What it makes of one with a namespace that isn't read.
+const OTHER: &str = "other";
 
-/// The value that a `Requires` is parsed to, while its prefixes are known: [`READ`], or nothing when a
-/// namespace isn't read. None: another attribute, which keeps its value.
+/// The value that a `Requires` is parsed to, while its prefixes are known: [`READ`], [`OTHER`], or
+/// nothing when it isn't a list of 1 to [`MAX_REQUIRED`] declared prefixes. None: another attribute,
+/// which keeps its value.
 pub(super) fn requires(element: &str, name: &str, value: &str, scope: &Scope) -> Option<String> {
     if (element, name) != ("mc:Choice", "Requires") {
         return None;
     }
-    let is_read = |prefix: &str| scope.uri(prefix).is_some_and(|uri| NAMESPACES.iter().any(|(_, u)| *u == uri) || SHAPES.contains(&uri));
-    let prefixes: Vec<&str> = value.split_whitespace().take(MAX_REQUIRED + 1).collect();
-    let read = (1..=MAX_REQUIRED).contains(&prefixes.len()) && prefixes.into_iter().all(is_read);
-    Some(if read { READ.to_string() } else { String::new() })
+    let is_read = |uri: &str| NAMESPACES.iter().any(|(_, u)| *u == uri) || SHAPES.contains(&uri);
+    let uris: Option<Vec<&str>> = value.split_whitespace().take(MAX_REQUIRED + 1).map(|prefix| scope.uri(prefix)).collect();
+    let list = uris.filter(|uris| (1..=MAX_REQUIRED).contains(&uris.len()));
+    Some(list.map_or("", |uris| if uris.into_iter().all(is_read) { READ } else { OTHER }).to_string())
 }
 
-fn is_alternate(n: &El) -> bool {
+pub(super) fn is_alternate(n: &El) -> bool {
     n.name == "mc:AlternateContent"
 }
 
@@ -54,8 +58,30 @@ pub(super) fn forms(n: &El) -> impl Iterator<Item = &El> {
 }
 
 /// Is `form` the Fallback, or a Choice whose namespaces are all read?
-fn is_read(form: &El) -> bool {
+pub(super) fn is_read(form: &El) -> bool {
     form.name == "mc:Fallback" || form.attr("Requires") == Some(READ)
+}
+
+/// Is `form`, a form of what is inside a run, a Choice of other namespaces that holds only drawings?
+fn is_drawn(form: &El) -> bool {
+    form.attr("Requires") == Some(OTHER) && drawings(form).is_some_and(|n| n > 0)
+}
+
+/// The forms of the alternate content `n` of a run that [`Reader::alternate`] can take. Which one it
+/// takes can depend on the drawings and symbols in them that can be read.
+pub(super) fn candidates(n: &El) -> impl Iterator<Item = &El> {
+    let (mut taken, mut tried) = (false, false);
+    forms(n).filter(move |form| {
+        let read = is_read(form);
+        if taken || !(read || is_drawn(form)) {
+            return false;
+        }
+        // One with something that is read whatever it holds is taken, and an empty one is when no form
+        // is tried before it.
+        taken = read && (form.elements().any(always_read) || !tried && drawings(form) == Some(0));
+        tried = true;
+        true
+    })
 }
 
 /// The child elements of `n`, with those of the form taken in the place of alternate content.
@@ -95,8 +121,9 @@ impl<'a> Reader<'a> {
         for form in forms(n) {
             let read = if is_read(form) {
                 self.run_content(form, chars)
-            } else if !self.skipped(&chars) && drawings(form).is_some_and(|n| n > 0) {
-                self.drawing(form, chars)
+            } else if !self.skipped(&chars) && is_drawn(form) {
+                // It isn't taken when the forms in it place nothing.
+                self.run_content(form, chars).max(Held::Unread)
             } else {
                 continue;
             };
@@ -133,12 +160,21 @@ fn drawings(form: &El) -> Option<usize> {
     form.elements().try_fold(0, |n, c| match c.name.as_str() {
         "w:drawing" | "w:pict" | "w:object" => Some(n + 1),
         "mc:AlternateContent" => forms(c).try_fold(n, |n, form| Some(n + drawings(form)?)),
-        "w:t" => c.text().is_empty().then_some(n),
-        "w:br" => (!matches!(attr(c, "type"), None | Some("textWrapping"))).then_some(n),
-        "w:tab" | "w:ptab" | "w:noBreakHyphen" | "w:softHyphen" | "w:sym" | "w16se:symEx" | "w:cr" | "w:fldChar" => None,
-        "w:footnoteReference" | "w:endnoteReference" | "w:footnoteRef" | "w:endnoteRef" => None,
-        _ => Some(n),
+        "w:sym" | "w16se:symEx" => None,
+        _ => (!always_read(c)).then_some(n),
     })
+}
+
+/// Is `c`, an element of a run, one that [`Reader::run_content`] reads whatever it holds, unlike a
+/// drawing or a symbol?
+fn always_read(c: &El) -> bool {
+    match c.name.as_str() {
+        "w:t" => !c.text().is_empty(),
+        "w:br" => matches!(attr(c, "type"), None | Some("textWrapping")),
+        "w:tab" | "w:ptab" | "w:noBreakHyphen" | "w:softHyphen" | "w:cr" | "w:fldChar" => true,
+        "w:footnoteReference" | "w:endnoteReference" | "w:footnoteRef" | "w:endnoteRef" => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -156,10 +192,28 @@ mod tests {
         parse(&xml, "part", "test").unwrap()
     }
 
+    /// Whether a Choice of a drawing with the attributes `attrs` is read, and whether it is one of other
+    /// namespaces.
+    fn drawn(attrs: &str) -> (bool, bool) {
+        let r = run(&format!("<mc:AlternateContent><mc:Choice {attrs}><w:pict/></mc:Choice></mc:AlternateContent>"));
+        (r.elements().flat_map(forms).any(is_read), r.elements().flat_map(forms).any(is_drawn))
+    }
+
     /// Whether a Choice with the attributes `attrs` is read.
     fn choice(attrs: &str) -> bool {
-        let r = run(&format!("<mc:AlternateContent><mc:Choice {attrs}/></mc:AlternateContent>"));
-        r.elements().flat_map(forms).any(is_read)
+        drawn(attrs).0
+    }
+
+    /// Only a list of 1 to [`MAX_REQUIRED`] declared prefixes makes a Choice one of other namespaces.
+    #[test]
+    fn a_choice_without_a_list_of_prefixes_is_not_taken_for_its_drawings() {
+        assert_eq!(drawn(r#"Requires="sx""#), (true, false));
+        assert_eq!(drawn(r#"Requires="sx new""#), (false, true));
+        assert_eq!(drawn(&format!(r#"Requires="{}""#, "new ".repeat(MAX_REQUIRED))), (false, true));
+        let many = format!(r#"Requires="{}""#, "sx ".repeat(MAX_REQUIRED + 1));
+        for attrs in ["", r#"Requires="""#, r#"Requires=" ""#, r#"Requires="undeclared""#, r#"Requires="new undeclared""#, &many] {
+            assert_eq!(drawn(attrs), (false, false), "{attrs:?}");
+        }
     }
 
     /// The namespaces count, whatever their prefixes are and wherever those are declared.
@@ -186,11 +240,12 @@ mod tests {
     /// text, and the text boxes of a form of drawings.
     #[test]
     fn nested_alternate_content_is_read_once() {
-        let nested = |levels: usize, choice: &str, inside: &str| {
-            let open = format!(r#"<mc:AlternateContent><mc:Choice Requires="sx">{choice}"#);
+        let nested_in = |prefix: &str, levels: usize, choice: &str, inside: &str| {
+            let open = format!(r#"<mc:AlternateContent><mc:Choice Requires="{prefix}">{choice}"#);
             let close = format!("</mc:Choice><mc:Fallback>{choice}</mc:Fallback></mc:AlternateContent>");
             run(&[open.repeat(levels), inside.to_string(), close.repeat(levels)].concat())
         };
+        let nested = |levels: usize, choice: &str, inside: &str| nested_in("sx", levels, choice, inside);
         // The run and the element inside the deepest form are the other two levels.
         let levels = (MAX_NESTING - 2) / 2;
         let text = nested(levels, "<w:t>a</w:t>", "<w:t>b</w:t>");
@@ -198,10 +253,12 @@ mod tests {
         assert_eq!(r.run_content(&text, Chars::default()), Held::Read);
         assert_eq!((r.len, r.spans.len()), (levels + 1, 1));
         let boxed = "<w:pict><v:shape><v:textbox><w:txbxContent/></v:textbox></v:shape></w:pict>";
-        let boxes = nested((MAX_NESTING - 5) / 2, "", boxed);
-        let mut r = Reader::default();
-        assert_eq!(r.run_content(&boxes, Chars::default()), Held::Read);
-        assert_eq!((r.box_count, r.boxes.len()), (1, 1));
+        for prefix in ["sx", "new"] {
+            let boxes = nested_in(prefix, (MAX_NESTING - 5) / 2, "", boxed);
+            let mut r = Reader::default();
+            assert_eq!(r.run_content(&boxes, Chars::default()), Held::Read, "{prefix}");
+            assert_eq!((r.box_count, r.boxes.len()), (1, 1), "{prefix}");
+        }
         // One that can't be read is left out once, though every level looks for another form.
         let damaged = nested((MAX_NESTING - 4) / 2, "", r#"<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"#);
         let mut r = Reader::default();

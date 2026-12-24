@@ -135,7 +135,9 @@ impl Space {
     /// A VML length without a unit is in pixels, 96 to an inch.
     const VML: Self = Self { scale: (0.75, 0.75), ..Self::DRAWING };
 
-    /// The space of the sides of a shape in this one with a `turn` and `flip` of its own.
+    /// The space of the sides of a shape in this one with a `turn` and `flip` of its own. A turned
+    /// shape in a stretched group is stretched along its own sides, not skewed (ECMA-376 Part 1
+    /// §L.4.7.5).
     fn turned(self, turn: f64, flip: (bool, bool)) -> Self {
         // A shape nearer to a quarter turn than to none has its width along the group's height.
         let quarter = (turn.rem_euclid(180.0) - 90.0).abs() < 45.0;
@@ -200,29 +202,13 @@ impl<'a> Drawings<'a> {
         self.targets = self.package.and_then(|zip| targets(zip, source, cmd).ok()).unwrap_or_default();
     }
 
-    /// What the drawing `n` (`w:drawing`, `w:pict` or `w:object`), or the drawings of the form `n`
-    /// (`mc:Choice`) of what is in a run, hold. The pictures that are left out are counted.
+    /// What the drawing `n` (`w:drawing`, `w:pict` or `w:object`) holds. The pictures that are left out
+    /// are counted.
     pub(super) fn read<'e>(&mut self, n: &'e El) -> Found<'e> {
         let mut found = Found::default();
-        if n.name == "mc:Choice" {
-            self.form(n, &mut found);
-        } else {
-            self.shape(n, Space::DRAWING, &mut found);
-        }
+        self.shape(n, Space::DRAWING, &mut found);
         add(&mut self.left_out, found.left_out);
         found
-    }
-
-    /// Adds what the drawings of `form`, a form of what is in a run, hold to `found`: those a run can
-    /// hold, not those inside its other elements.
-    fn form<'e>(&mut self, form: &'e El, found: &mut Found<'e>) {
-        for c in form.elements() {
-            match c.name.as_str() {
-                "w:drawing" | "w:pict" | "w:object" => self.shape(c, Space::DRAWING, found),
-                "mc:AlternateContent" => self.first(super::alternate::forms(c), |d, form, held| d.form(form, held), found),
-                _ => {}
-            }
-        }
     }
 
     /// Adds what the drawing, group, canvas or shape `n` in `space` holds to `found`. The text of a
