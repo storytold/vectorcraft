@@ -55,6 +55,9 @@ pub struct Hooks<'a> {
     pub clip_appearance: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
+    /// Leave the opacity mask of the live object itself and the masks of the art an envelope bends
+    /// out of the evaluation: only the region the art clips to is needed, which they do not change.
+    pub without_masks: bool,
     /// The art being evaluated is in a hidden object that [`Self::visible_appearance_only`] still
     /// evaluates for its geometry, such as a hidden clipping path: nothing in it paints.
     #[doc(hidden)]
@@ -117,9 +120,10 @@ impl Hooks<'_> {
         if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
     }
 
-    /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])?
+    /// Is `n` left unevaluated because it does not draw ([`Self::visible_appearance_only`])? The art
+    /// of a template layer in a clipping path does not draw, but it adds to the region.
     pub(super) fn skips(&self, n: &Node) -> bool {
-        self.visible_appearance_only && (!n.visible || n.is_template())
+        self.visible_appearance_only && (!n.visible || (n.is_template() && !self.clipping))
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
@@ -279,6 +283,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         return map_plain_node(n, w);
     }
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
+    // The art in a hidden clipping path that cannot clip stays unevaluated, as in a visible one.
     let hidden;
     let w = if w.hooks.skips(n) {
         hidden = Warper {
@@ -286,7 +291,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 appearance: w.hooks.appearance.filter(|_| w.hooks.clipping),
                 type_appearance: None,
                 painted_hooks: None,
-                visible_appearance_only: false,
+                visible_appearance_only: w.hooks.clipping,
                 geometry_only: true,
                 ..w.hooks
             },
@@ -386,6 +391,11 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         && let Some(b) = n.geometric_bounds()
     {
         out.appearance.warp_linear_gradients(b, &|p| affine_near(w.f, p, w.eps));
+    }
+    if w.hooks.without_masks
+        && let Some(extras) = out.extras_if_any()
+    {
+        extras.mask = None;
     }
     // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
     // masks; another unlinked one stays where it is.
@@ -961,7 +971,28 @@ pub fn charging_unreserved<T>(build: impl FnOnce() -> T, count: impl FnOnce(&T) 
 
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
+    let unmasked;
+    let n = if hooks.without_masks && n.extras().mask.is_some() {
+        unmasked = n.clone().with_mask(None);
+        &unmasked
+    } else {
+        n
+    };
     expanded_group_from(n, || expand_live_hooks(n, hooks))
+}
+
+/// [`expanded_group_hooks`] for a clipping path, counted against [`MAX_GENERATED`]. The placement
+/// budget pays once for each object: what the evaluation reserved is not charged again. `None`
+/// when either limit refuses it.
+pub(crate) fn expanded_clip_group(n: &Node, hooks: Hooks) -> Option<Node> {
+    let before = PlacementBudget::left();
+    let art = expanded_group_hooks(n, hooks);
+    let fits = !PlacementBudget::active() || {
+        let reserved = before - PlacementBudget::left();
+        let uncharged = art.count_with_masks().saturating_sub(reserved);
+        PlacementBudget::charge_generated(uncharged)
+    };
+    Generating::charge_after_placement(art.count(), fits).then_some(art)
 }
 
 fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
@@ -1218,7 +1249,12 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        if PlacementBudget::reserve(n) {
+        Self::charge_after_placement(n, PlacementBudget::reserve(n))
+    }
+
+    /// [`Self::charge`] for objects the placement budget has taken (`placed`) or refused already.
+    fn charge_after_placement(n: usize, placed: bool) -> bool {
+        if placed {
             return Self::charge_unplaced(n);
         }
         GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));

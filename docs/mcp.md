@@ -11419,25 +11419,40 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
+shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
+art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
+object that holds it. One that clips also keeps its type then, while `textToOutlines` outlines the type in one that does
+not clip. With `strokesToOutlines` off, a visible one in the clipping path of a group or layer that the next rule leaves
+out for its 0% opacity also stays live with its type, unless a fill or stroke of a group or layer around it paints its
+region. Flattening a group leaves out the hidden art in it.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
 reported, but not those in the opacity mask of an object that is at 0% opacity itself. The rule is the same when only
 an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
-repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks
-of a placed file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry
-effects and the objects that effects such as Transform make in the masks, those that a later effect takes away again
-and the copies inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's
-own. The mask of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound
-shape, or in a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an
-effect that changes shapes). In EPS, PDF and print output that flattens
-transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
-effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
-file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
-the file. In a blend, envelope or repeat of the file, the masks of the copies and steps in the exported area count, or
-all of its masks when the placed file itself has an effect. The linked masks that an envelope bends always count with
+repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
+changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". The objects the command
+flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
+after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
+paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
+object or a clip group in it that lies outside the exported area. Art that only a clipping path around it hides takes
+from the first limit. The live clipping path of a group or layer that shows no other art takes from the second limit and
+does not make the command fail; one that does not fit keeps its type when the command keeps the object that holds it. A
+hidden one takes nothing when all the other art there is hidden too. The symbol art in the opacity masks of a placed
+file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
+the objects that effects such as Transform make in the masks, those that a later effect takes away again and the copies
+inside one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. The mask
+of an object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound shape, or in
+a group with effects or with a fill or stroke of its own (for the clipping path of a clip group, only an effect that
+changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
+exported area count. Where the placed file or a group around it has an effect that does more than change colors or
+move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
+objects count. The same goes for the objects under such an effect inside the file. In a blend, envelope or
+repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks
+when the placed file itself has an effect. The linked masks that an envelope bends always count with
 the art it makes. When the art of the masks does not fit, the command fails without changes: "Flatten Transparency: the
 opacity masks in a placed file make too many objects", or with the first message for a mask on art in a blend, envelope
 or repeat.
@@ -20762,7 +20777,8 @@ type in a clipping path, or on the clipping group or layer itself, reshape the t
 of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
 outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
-editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
+editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full,
+or when the live object makes too many objects, alone or together with the others the command outlines.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
 Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
 hidden.
