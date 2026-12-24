@@ -1051,9 +1051,12 @@ fn lerp_stroke(
         o.profile_start = 0.0;
     }
     // A brushed key without a width profile counts as an even one beside a key whose brush follows
-    // its profile, so the brush widens gradually over the steps.
+    // its profile, so the brush widens gradually over the steps. One with pen samples doesn't, as its
+    // brush can take its size from them.
     let keys = [x, y];
-    if keys.iter().all(|s| s.brush.is_some() && (s.brush_uses_width_profile || s.profile.is_none())) {
+    let sampled = |s: &StrokeLayer| s.pressure.is_some() || s.tilt.is_some() || s.bearing.is_some() || s.rotation.is_some() || s.wheel.is_some();
+    let even = |s: &StrokeLayer| s.profile.is_none() && !sampled(s);
+    if keys.iter().all(|s| s.brush.is_some() && (s.brush_uses_width_profile || even(s))) {
         o.brush_uses_width_profile = o.profile.is_some() && keys.iter().any(|s| s.brush_uses_width_profile);
     }
     o.pressure = lerp_pressure(x.pressure.as_ref(), y.pressure.as_ref(), t, fractions);
@@ -10132,8 +10135,8 @@ mod tests {
     }
 
     /// Every step between a brushed stroke that follows its width profile and one without a profile
-    /// follows the profile it is given; beside a profile the brush leaves unused, each step does as the
-    /// nearer key.
+    /// follows the profile it is given; beside a profile the brush leaves unused, or a stroke with pen
+    /// samples, each step does as the nearer key.
     #[test]
     fn a_brushs_width_profile_fades_over_the_steps() {
         let mut wide = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
@@ -10141,6 +10144,7 @@ mod tests {
         let even = wide.clone();
         wide.set_width_profile(Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)] }));
         let unused = StrokeLayer { brush_uses_width_profile: false, ..wide.clone() };
+        let pressed = StrokeLayer { pressure: Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }), ..even.clone() };
         let step = |x: &StrokeLayer, y: &StrokeLayer, t: f64| {
             let mut o = if t < 0.5 { x } else { y }.clone();
             lerp_stroke(&mut o, x, y, t, (StrokeClosure::Open, StrokeClosure::Open), (None, None), None);
@@ -10150,7 +10154,9 @@ mod tests {
             let o = step(&wide, &even, t);
             assert!(o.brush_uses_width_profile, "the step at {t}");
             assert!((o.profile.as_ref().unwrap().at(0.5).0 - widest).abs() < 1e-9, "{:?}", o.profile);
-            assert_eq!(step(&wide, &unused, t).brush_uses_width_profile, t < 0.5, "beside an unused profile at {t}");
+            for (what, other) in [("an unused profile", &unused), ("pen samples", &pressed)] {
+                assert_eq!(step(&wide, other, t).brush_uses_width_profile, t < 0.5, "beside {what} at {t}");
+            }
         }
     }
 
