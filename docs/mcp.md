@@ -12823,7 +12823,11 @@ its y axis `[c, d]`, before `scale`; absent or `[1, 0, 0, 1]`, the document's ax
 back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to 1000 and `a·d - b·c` at least
 0.001 from 0, or the command refuses it), its object bounding box the drawn object's, and at the Document Raster Effects resolution when the view is finer. The
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
-deviation more than 512. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
+deviation more than 512. On pixels coarser than the view's, the result is cut to the filter region at the view's
+pixels, except for a filter that is cut at its own pixels: one with an `feImage`, with
+`primitiveUnits="objectBoundingBox"`, with an `feTurbulence` whose `stitchTiles` is `stitch`, with a primitive that
+has only one of `x` and `width` or of `y` and `height`, or whose region has a value with a space in it or, in the
+object's bounding box, a unit. With `axes`, the filter runs on pixels lined up with its own axes, so offsets, blurs and the
 region run along them, and the result is drawn onto the object's pixels through `axes`; those pixels are about as fine
 along each axis as the object's and coarser when there would be more than 4 times as many, or when a radius, kernel
 unit or standard deviation would span more than 32 or 512 of them. The object's box is then
