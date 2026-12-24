@@ -18,7 +18,22 @@ const MAX_PIXELS: u64 = 1 << 29;
 
 /// The most pixels drawn for the pictures of one 3D object, those of a picture equal to an earlier
 /// one included.
-const MAX_DRAWN_PIXELS: u64 = 4 * MAX_PIXELS;
+pub(super) const MAX_DRAWN_PIXELS: u64 = 4 * MAX_PIXELS;
+
+/// The pixels drawn so far for the pictures of one 3D object.
+#[derive(Default)]
+pub(super) struct Drawn(u64);
+
+impl Drawn {
+    /// Count `pixels` that are about to be drawn, or refuse them past [`MAX_DRAWN_PIXELS`].
+    pub fn reserve(&mut self, pixels: u64) -> Result<(), String> {
+        self.0 = self.0.saturating_add(pixels);
+        if self.0 > MAX_DRAWN_PIXELS {
+            return Err("The 3D asset's materials draw too many pixels: use smaller maps, or fewer colors or materials".into());
+        }
+        Ok(())
+    }
+}
 
 /// The distinct pictures of one 3D object, in order of first use.
 pub(super) struct Pictures {
@@ -27,14 +42,19 @@ pub(super) struct Pictures {
     bytes: usize,
     pixels: u64,
     limit: usize,
-    drawn_pixels: u64,
+    drawn_pixels: Drawn,
     drawn: HashMap<Use, Vec<usize>>,
 }
 
+/// The width and height a PNG file's header gives, 0 when it has none.
+fn png_size(png: &[u8]) -> [u32; 2] {
+    [16, 20].map(|at| png.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_be_bytes))
+}
+
 /// The pixels a PNG file's header gives, 0 when it has none.
-fn png_pixels(png: &[u8]) -> u64 {
-    let side = |at: usize| png.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, |b| u64::from(u32::from_be_bytes(b)));
-    side(16).saturating_mul(side(20))
+pub(super) fn png_pixels(png: &[u8]) -> u64 {
+    let [w, h] = png_size(png).map(u64::from);
+    w.saturating_mul(h)
 }
 
 /// What decides the pictures drawn for one use of a map: the first part with the map
@@ -56,19 +76,16 @@ impl Use {
 impl Pictures {
     /// No pictures yet, and at most `limit` bytes of them.
     pub fn new(limit: usize) -> Self {
-        Self { list: vec![], bytes: 0, pixels: 0, limit, drawn_pixels: 0, drawn: HashMap::new() }
+        Self { list: vec![], bytes: 0, pixels: 0, limit, drawn_pixels: Drawn::default(), drawn: HashMap::new() }
     }
 
-    /// The indices of the pictures `draw` makes for `of`, which are drawn once.
-    pub fn draw(&mut self, of: Use, draw: impl FnOnce() -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<usize>, String> {
+    /// The indices of the pictures `draw` makes for `of`, which are drawn once. `draw` reserves the
+    /// pixels of each picture before it decodes, changes or encodes it.
+    pub fn draw(&mut self, of: Use, draw: impl FnOnce(&mut Drawn) -> Result<Vec<Vec<u8>>, String>) -> Result<Vec<usize>, String> {
         if let Some(known) = self.drawn.get(&of) {
             return Ok(known.clone());
         }
-        let made = draw()?;
-        self.drawn_pixels = made.iter().fold(self.drawn_pixels, |sum, png| sum.saturating_add(png_pixels(png)));
-        if self.drawn_pixels > MAX_DRAWN_PIXELS {
-            return Err("The 3D asset's materials draw too many pixels: use smaller maps, or fewer colors or materials".into());
-        }
+        let made = draw(&mut self.drawn_pixels)?;
         let made = made.into_iter().map(|png| self.add(png)).collect::<Result<Vec<_>, _>>()?;
         self.drawn.insert(of, made.clone());
         Ok(made)
@@ -157,6 +174,21 @@ pub(super) fn scale_normals(image: &mut RgbaImage, scale: f32) {
     }
 }
 
+/// The most pixels a side of `length` keeps in a picture drawn with a mirror image, in a direction
+/// that has it (`twice`) or not.
+fn mirrored_side(length: u32, twice: bool) -> u32 {
+    length.min(if twice { MAX_MIRRORED_SIDE / 2 } else { MAX_MIRRORED_SIDE })
+}
+
+/// The pixels of the picture [`mirrored`] makes of `png` along `axes`.
+pub(super) fn mirrored_pixels(png: &[u8], axes: [bool; 2]) -> u64 {
+    if !axes.contains(&true) {
+        return png_pixels(png);
+    }
+    let size = png_size(png);
+    [0, 1].map(|k| u64::from(mirrored_side(size[k], axes[k])) * if axes[k] { 2 } else { 1 }).iter().product()
+}
+
 /// `image` followed by its mirror image along each of `axes`, so that repeating the result looks
 /// the same as mirroring the picture. A side longer than [`MAX_MIRRORED_SIDE`] allows is scaled down,
 /// which `warnings` reports.
@@ -168,8 +200,7 @@ pub(super) fn mirrored(
     warnings: &mut Vec<String>,
 ) -> Result<RgbaImage, String> {
     let Some(surface) = surface.filter(|_| axes.contains(&true)) else { return Ok(image) };
-    let side = |length: u32, twice: bool| length.min(if twice { MAX_MIRRORED_SIDE / 2 } else { MAX_MIRRORED_SIDE });
-    let (w, h) = (side(image.width(), axes[0]), side(image.height(), axes[1]));
+    let (w, h) = (mirrored_side(image.width(), axes[0]), mirrored_side(image.height(), axes[1]));
     if (w, h) != image.dimensions() {
         warnings.push("The MTL material's mirrored textures were scaled down to hold their mirror images.".into());
     }

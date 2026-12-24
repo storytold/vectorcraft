@@ -11,7 +11,7 @@ use craft_mesh::{AlphaMode, Wrap};
 use vectorcraft_doc::{MaterialMapRole as Role, SurfaceMaterial};
 
 use super::super::{num, texture_name};
-use super::pictures::{Pictures, Use, channel, cut, decode, encode, mirrored, scale_normals, split_alpha, tint};
+use super::pictures::{Pictures, Use, channel, cut, decode, encode, mirrored, mirrored_pixels, scale_normals, split_alpha, tint};
 use super::{Source, opacity};
 
 /// How far outside 0..1 a texture coordinate may be and still count as on the picture's edge.
@@ -110,7 +110,9 @@ pub(super) fn block(
             AlphaMode::Mask(cutoff) => usage("map_Kd", &[r, g, b, a, cutoff]),
             AlphaMode::Opaque | AlphaMode::Blend => usage("map_Kd", &[r, g, b]),
         };
-        let drawn = pictures.draw(of, || {
+        let drawn = pictures.draw(of, |drawn| {
+            let pixels = mirrored_pixels(png, twice);
+            drawn.reserve(pixels)?;
             if material.alpha_mode == AlphaMode::Opaque && !tinted && !doubled {
                 return Ok(vec![png.to_vec()]);
             }
@@ -122,6 +124,9 @@ pub(super) fn block(
                 cut(&mut image, a, cutoff);
             }
             let alpha = split_alpha(&mut image);
+            if alpha.is_some() {
+                drawn.reserve(pixels)?;
+            }
             let mut made = vec![encode(image)?];
             if let Some(alpha) = alpha {
                 made.push(encode(alpha)?);
@@ -137,7 +142,8 @@ pub(super) fn block(
         let channels: Vec<usize> = (0..2).filter(|k| mapped[*k]).collect();
         let png = source.png(map)?;
         let drawn_in: Vec<f32> = channels.iter().map(|&k| factors[k]).collect();
-        let drawn = pictures.draw(usage("map_Pr", &drawn_in), || {
+        let drawn = pictures.draw(usage("map_Pr", &drawn_in), |drawn| {
+            drawn.reserve(mirrored_pixels(png, twice).saturating_mul(channels.len() as u64))?;
             let image = mirrored(decode(png)?, twice, Role::Roughness, surface, warnings)?;
             channels.iter().map(|&k| encode(channel(&image, k + 1, factors[k]))).collect()
         })?;
@@ -154,7 +160,8 @@ pub(super) fn block(
         let share = material.emissive.map(|v| v / strength);
         if let Some(map) = material.emissive_texture {
             let png = source.png(map)?;
-            let drawn = pictures.draw(usage("map_Ke", &share), || {
+            let drawn = pictures.draw(usage("map_Ke", &share), |drawn| {
+                drawn.reserve(mirrored_pixels(png, twice))?;
                 if !doubled && share == [1.0; 3] {
                     return Ok(vec![png.to_vec()]);
                 }
@@ -169,7 +176,8 @@ pub(super) fn block(
     }
     if let Some(map) = material.normal_texture {
         let png = source.png(map)?;
-        let drawn = pictures.draw(usage("norm", &[material.normal_scale]), || {
+        let drawn = pictures.draw(usage("norm", &[material.normal_scale]), |drawn| {
+            drawn.reserve(mirrored_pixels(png, twice))?;
             if !doubled && material.normal_scale == 1.0 {
                 return Ok(vec![png.to_vec()]);
             }
