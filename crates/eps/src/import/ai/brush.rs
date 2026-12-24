@@ -563,6 +563,11 @@ pub(super) fn held(n: &Node) -> usize {
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => 0,
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::RulerGuide { .. } => 0,
     };
+    kind.saturating_add(held_extras(n))
+}
+
+/// The part of [`held`] that isn't in `n`'s kind: its object tags and its graph.
+pub(super) fn held_extras(n: &Node) -> usize {
     let extras = n.extras();
     let tags = extras.attrs.as_deref().map_or(0, |a| {
         let pairs = a.data.iter().chain(&a.events).fold(0usize, |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()));
@@ -572,7 +577,7 @@ pub(super) fn held(n: &Node) -> usize {
         .graph
         .as_deref()
         .map_or(0, |g| g.rows.iter().fold(g.series.len().saturating_add(g.categories.len()), |c, r| c.saturating_add(r.len())));
-    kind.saturating_add(tags).saturating_add(graph)
+    tags.saturating_add(graph)
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art.

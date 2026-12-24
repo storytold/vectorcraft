@@ -5,7 +5,7 @@
 
 use super::types::{Frame, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
-use crate::import::ai::brush::held;
+use crate::import::ai::brush::{held, held_extras};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::Appearance;
 
@@ -43,9 +43,10 @@ fn painted_stops(a: &Appearance) -> usize {
 /// What the fill of clipping path `n`, made a path of its own, adds to the objects read ([`Reader::fill_apart`]): what a copy
 /// of `n` holds ([`copy_weight`]), without the gradient stops in the fills and strokes of `n` and its subpaths. Those don't
 /// count where `n` itself is read either, and the writer of the editing data counts a clipping path's fill without them.
-/// The stops in the art of its opacity mask count.
+/// The stops in the art of its opacity mask count. The object tags of `n` itself don't, for the fill doesn't take them; those
+/// of its subpaths, which the fill's subpaths keep, do.
 pub(super) fn fill_weight(n: &Node) -> usize {
-    let mut own = 0usize;
+    let mut own = held_extras(n);
     n.walk(&mut |p| own = own.saturating_add(painted_stops(&p.appearance)));
     copy_weight(n, 1).saturating_sub(own)
 }
@@ -421,6 +422,38 @@ mod tests {
         let plain = counted(solid(), solid());
         assert_eq!(counted(gradient(), solid()), plain);
         assert_eq!(counted(solid(), gradient()), plain + 200);
+    }
+
+    /// A clipping path's fill counts without the object tags of the clipping path itself, which it doesn't take, and with
+    /// those of its subpaths, which its own subpaths keep.
+    #[test]
+    fn a_clipping_paths_fill_counts_only_the_object_tags_it_keeps() {
+        let path = || Node::path(NodeId(1), PathData::default(), Appearance::default_art());
+        // 6,400 bytes, which count as 100.
+        let tag = |n: &mut Node| n.edit_attrs(|a| a.data.push(("part".into(), "x".repeat(6396))));
+        let tags = |n: &Node| n.extras().attrs.as_ref().map_or(0, |a| a.data.len());
+        let read = |mut n: Node| {
+            let mut r = Reader::new(&[]);
+            let Ok(Some(fill)) = r.fill_apart(&mut n) else { panic!("a fill of its own") };
+            (r.nodes, tags(&fill), fill.children().map_or(0, |c| c.iter().map(|k| tags(k)).sum::<usize>()))
+        };
+        let compound = |on_path: bool, on_subpath: bool| {
+            let (mut n, mut subpath) = (path(), path());
+            if on_subpath {
+                tag(&mut subpath);
+            }
+            n.kind = NodeKind::Compound { children: vec![Arc::new(subpath)], rule: Default::default() };
+            if on_path {
+                tag(&mut n);
+            }
+            read(n)
+        };
+        let mut tagged = path();
+        tag(&mut tagged);
+        assert_eq!((read(path()), read(tagged)), ((1, 0, 0), (1, 0, 0)));
+        assert_eq!(compound(false, false), (2, 0, 0));
+        assert_eq!(compound(true, false), (2, 0, 0));
+        assert_eq!(compound(true, true), (102, 0, 1));
     }
 
     /// A count of copies past the limit of objects stays just past it, so that the objects after it are refused too.

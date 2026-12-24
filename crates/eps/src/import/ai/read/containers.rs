@@ -1816,13 +1816,7 @@ fn linked_type_frames(mut group: Node, ids: &mut HashMap<NodeId, NodeId>, copies
 /// Take apart the groups of linked type used as a mask in `n`, at depth `level`, whose frames are too deep for the
 /// document → whether there was one. What each clipped isn't clipped then. The art of their opacity masks doesn't count to
 /// the depth, as in [`deepest`]. `linked`: the frames of such type; `ids` and `copies`: as in [`linked_type_frames`].
-fn unclip_linked_type(
-    n: &mut Node,
-    level: usize,
-    linked: &HashMap<NodeId, NodeId>,
-    ids: &mut HashMap<NodeId, NodeId>,
-    copies: &mut usize,
-) -> bool {
+fn unclip_linked_type(n: &mut Node, level: usize, linked: &HashMap<NodeId, NodeId>, ids: &mut HashMap<NodeId, NodeId>, copies: &mut usize) -> bool {
     let is_linked = |n: &Node| n.children().and_then(|c| c.first()).is_some_and(|frame| linked.contains_key(&frame.id));
     let mut any = false;
     // The frames are two levels under what their group clips.
