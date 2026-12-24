@@ -45,6 +45,10 @@ fn script(s: &mut Session, source: &str) -> Value {
     s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap_or_else(|e| panic!("{source}: {e}"))
 }
 
+fn run(s: &mut Session, command: &str, params: Value) {
+    s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+}
+
 /// A square of `size` pt filled with `color`.
 fn square(s: &mut Session, size: f64, color: &str) -> u64 {
     let id = s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": size, "height": size})).unwrap()["id"].as_u64().unwrap();
@@ -92,9 +96,11 @@ struct Case {
     held: fn(&Document) -> bool,
     /// Is the type linked to it?
     used: fn(&TextObject) -> bool,
+    /// Takes the resource out of the active document.
+    delete: fn(&mut Session),
 }
 
-const CASES: [Case; 6] = [
+const CASES: [Case; 7] = [
     Case {
         kind: "symbol",
         source: |s| {
@@ -105,6 +111,7 @@ const CASES: [Case; 6] = [
         },
         held: |d| d.symbols.iter().any(|x| x.name == "Mark"),
         used: |t| t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|a| a.symbol == "Mark" && a.bounds.is_some()),
+        delete: |s| run(s, "symbol.delete", json!({"name": "Mark"})),
     },
     Case {
         kind: "pattern",
@@ -116,6 +123,7 @@ const CASES: [Case; 6] = [
         },
         held: |d| d.pattern("Dots").is_some(),
         used: |t| pattern_of(&first(t).fill) == Some("Dots"),
+        delete: |s| run(s, "pattern.delete", json!({"name": "Dots"})),
     },
     Case {
         kind: "global swatch",
@@ -127,12 +135,14 @@ const CASES: [Case; 6] = [
         },
         held: |d| d.swatch("Brand").is_some(),
         used: |t| matches!(&first(t).fill, Paint::Solid { swatch: Some(name), .. } if name == "Brand"),
+        delete: |s| run(s, "swatch.delete", json!({"name": "Brand"})),
     },
     Case {
         kind: "character style",
         source: |s| accented(s, 40),
         held: |d| d.char_styles.iter().any(|x| x.name == "Accent"),
         used: |t| first(t).style_name.as_deref() == Some("Accent"),
+        delete: |s| run(s, "charStyle.delete", json!({"name": "Accent"})),
     },
     Case {
         kind: "paragraph style",
@@ -144,6 +154,7 @@ const CASES: [Case; 6] = [
         },
         held: |d| d.para_styles.iter().any(|x| x.name == "Head"),
         used: |t| t.para_at(0).style_name.as_deref() == Some("Head"),
+        delete: |s| run(s, "paraStyle.delete", json!({"name": "Head"})),
     },
     Case {
         kind: "composite font",
@@ -156,6 +167,19 @@ const CASES: [Case; 6] = [
         },
         held: |d| CompositeFont::named(&d.composite_fonts, "CF Type Paste").is_some(),
         used: |t| first(t).font_family == "CF Type Paste",
+        delete: |s| run(s, "type.compositeFonts.set", json!({"fonts": []})),
+    },
+    Case {
+        kind: "Kinsoku set",
+        source: |s| {
+            run(s, "type.kinsokuSets.set", json!({"sets": [{"name": "Tight", "cannotStart": "あ"}]}));
+            let t = text(s, "Hi");
+            run(s, "text.setFormat", json!({"ids": [t.0], "kinsoku": "Tight"}));
+            t
+        },
+        held: |d| d.kinsoku_sets.iter().any(|x| x.name == "Tight"),
+        used: |t| t.para_at(0).kinsoku_set.as_ref().is_some_and(|x| x.name == "Tight"),
+        delete: |s| run(s, "type.kinsokuSets.set", json!({"sets": []})),
     },
 ];
 
@@ -164,7 +188,7 @@ const CASES: [Case; 6] = [
 /// and Redo brings both back.
 #[test]
 fn characters_from_another_document_bring_each_kind_of_resource() {
-    for Case { kind, source, held, used } in CASES {
+    for Case { kind, source, held, used, .. } in CASES {
         for scripted in [false, true] {
             let at = format!("{kind}, from a script: {scripted}");
             let mut s = Session::new();
@@ -309,6 +333,76 @@ fn the_document_the_characters_come_from_gets_only_what_it_lost() {
     paste_over(&mut s, into);
     assert!(doc(&s).char_styles.iter().any(|x| x.name == "Accent"));
     assert_eq!(first(&text_of(&s, into)).style_name.as_deref(), Some("Accent"));
+}
+
+/// Each kind of resource taken out of the document since the copy comes back with the characters
+/// that use it, in one undo step.
+#[test]
+fn each_resource_the_document_lost_since_the_copy_comes_back() {
+    for Case { kind, source, held, used, delete } in CASES {
+        let mut s = Session::new();
+        new_doc(&mut s);
+        let into = text(&mut s, "ab");
+        let from = source(&mut s);
+        let copied = text_of(&s, from).plain_text();
+        copy_type(&mut s, from);
+        assert!(!s.clipboard.type_brings_resources(s.doc().unwrap()), "{kind}: the document has it");
+        // Without the type it was copied from, no type in the document names the resource.
+        run(&mut s, "select.set", json!({"ids": [from.0]}));
+        run(&mut s, "edit.clear", json!({}));
+        delete(&mut s);
+        assert!(!held(doc(&s)) && !used(&text_of(&s, into)), "{kind}: the document starts without it");
+        run(&mut s, "select.none", json!({}));
+        let steps = undo_steps(&s);
+        script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.paste();");
+        let pasted = text_of(&s, into);
+        assert_eq!(pasted.plain_text(), copied, "{kind}");
+        assert!(held(doc(&s)), "{kind}: the document gets it back");
+        assert!(used(&pasted), "{kind}: the text is linked to it");
+        assert_eq!(undo_steps(&s), steps + 1, "{kind}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(text_of(&s, into).plain_text(), "ab", "{kind}");
+        assert!(!held(doc(&s)), "{kind}: Undo takes it back");
+    }
+}
+
+/// Characters pasted into their own document take the color a global swatch has now, and the
+/// characters a Kinsoku set has now, not those of the time of the copy, and add nothing.
+#[test]
+fn a_resource_changed_since_the_copy_stays_as_it_is_now() {
+    // Does the type have the resource as the document has it?
+    type Current = fn(&Document, &TextObject) -> bool;
+    let cases: [(&str, &str, Value, Current); 2] = [
+        ("global swatch", "swatch.edit", json!({"name": "Brand", "color": "#ff0000"}), |d, t| {
+            let Paint::Solid { color, .. } = &first(t).fill else { return false };
+            d.global_color("Brand") == Some(*color)
+        }),
+        ("Kinsoku set", "type.kinsokuSets.set", json!({"sets": [{"name": "Tight", "cannotStart": "い"}]}), |d, t| {
+            let own = t.para_at(0).kinsoku_set.clone();
+            own.is_some_and(|x| d.kinsoku_sets.contains(&x))
+        }),
+    ];
+    for (kind, command, params, current) in cases {
+        let Case { source, used, .. } = CASES.into_iter().find(|c| c.kind == kind).unwrap();
+        let mut s = Session::new();
+        new_doc(&mut s);
+        let into = text(&mut s, "ab");
+        let from = source(&mut s);
+        let copied = text_of(&s, from);
+        copy_type(&mut s, from);
+        assert!(!s.clipboard.type_brings_resources(s.doc().unwrap()), "{kind}: the document has it");
+        run(&mut s, "select.set", json!({"ids": [from.0]}));
+        run(&mut s, "edit.clear", json!({}));
+        run(&mut s, command, params);
+        assert!(!current(doc(&s), &copied), "{kind}: the copy has it as it was");
+        let had = (doc(&s).swatches.clone(), doc(&s).kinsoku_sets.clone());
+        run(&mut s, "select.none", json!({}));
+        script(&mut s, "app.activeDocument.textFrames[0].textRange.select(); app.paste();");
+        let pasted = text_of(&s, into);
+        assert_eq!(pasted.plain_text(), copied.plain_text(), "{kind}");
+        assert!(used(&pasted) && current(doc(&s), &pasted), "{kind}: the text takes it as it is now");
+        assert_eq!((doc(&s).swatches.clone(), doc(&s).kinsoku_sets.clone()), had, "{kind}: nothing is added");
+    }
 }
 
 /// A paragraph that joins text of the paragraph it is pasted into takes that paragraph's
