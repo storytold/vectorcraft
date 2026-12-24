@@ -2165,9 +2165,10 @@ mod tests {
     }
 
     /// Placed document `id`, `right` pt to the right of [`placed`]'s box (10, 10)–(90, 50), whose
-    /// file has been read: its 40×20 artboard shows only a 5 pt square, 10 pt wide as placed.
-    fn small_art(id: u64, right: f64) -> Node {
-        let mut p = placed("clip-frame-small-art");
+    /// file has been read: its 40×20 artboard shows only a 5 pt square, 10 pt wide as placed. The
+    /// read file is cached under `key`, which each test chooses for itself.
+    fn small_art(key: &str, id: u64, right: f64) -> Node {
+        let mut p = placed(key);
         p.xf = Affine::translate((right, 0.0)) * p.xf;
         let square = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 10.0, 10.0)), Appearance::default_art());
         let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(square)]), Rect::new(0.0, 0.0, 40.0, 20.0));
@@ -2199,10 +2200,11 @@ mod tests {
     /// evaluated for an export, and once placed documents become groups for older apps.
     #[test]
     fn a_placed_document_in_a_clipping_path_clips_by_its_frame() {
-        let blend = NodeKind::Blend { children: vec![Arc::new(small_art(2, 0.0)), Arc::new(small_art(3, 100.0))], spec: Default::default() };
+        let member = |id: u64, right: f64| small_art("clip-frame-region", id, right);
+        let blend = NodeKind::Blend { children: vec![Arc::new(member(2, 0.0)), Arc::new(member(3, 100.0))], spec: Default::default() };
         for (what, clip, right) in [
-            ("alone", small_art(2, 0.0), 90.0),
-            ("in a group", Node::group(NodeId(4), vec![Arc::new(small_art(2, 0.0))]), 90.0),
+            ("alone", member(2, 0.0), 90.0),
+            ("in a group", Node::group(NodeId(4), vec![Arc::new(member(2, 0.0))]), 90.0),
             ("in a blend", Node::new(NodeId(5), blend), 190.0),
         ] {
             let group = clipped_by(clip);
@@ -2225,7 +2227,8 @@ mod tests {
     /// the frame, and a placed document it clips becomes its art.
     #[test]
     fn a_clip_group_in_a_clipping_path_keeps_the_art_it_clips_for_older_apps() {
-        let mut inner = Node::group(NodeId(4), vec![Arc::new(small_art(2, 0.0)), Arc::new(small_art(3, 0.0))]);
+        let member = |id: u64| Arc::new(small_art("clip-frame-nested-group", id, 0.0));
+        let mut inner = Node::group(NodeId(4), vec![member(2), member(3)]);
         inner.set_clips(true);
         let group = clipped_by(inner);
         let want = region_box(&group).unwrap();
@@ -2249,7 +2252,7 @@ mod tests {
     fn a_blend_of_turned_placed_documents_keeps_its_region_for_older_apps() {
         // Both keys are centered at y 60 pt. The first is 40 pt high and the turned one 80 pt.
         let key = |id: u64, xf: Affine| {
-            let mut n = small_art(id, 0.0);
+            let mut n = small_art("clip-frame-turned-blend", id, 0.0);
             if let NodeKind::PlacedDocument(p) = &mut n.kind {
                 p.xf = xf;
             }
@@ -2316,14 +2319,16 @@ mod tests {
         let frame = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0));
         let want = region(Node::path(NodeId(2), frame, Appearance::default())).unwrap();
         assert!(want.width() > 60.0, "the bent frame is wider than the art: {want:?}");
-        assert_near(region(small_art(2, 0.0)), want, "the placed document's region, against a path of its frame");
+        let got = region(small_art("clip-frame-envelope", 2, 0.0));
+        assert_near(got, want, "the placed document's region, against a path of its frame");
     }
 
     /// The frame that stands for a placed document in a clipping path keeps the object's id,
     /// effects and clipping mark, and has none of its fills and strokes, which do not paint there.
     #[test]
     fn a_placed_frame_keeps_the_object_and_drops_its_paint() {
-        let mut n = small_art(2, 0.0);
+        let member = |id: u64, right: f64| small_art("clip-frame-paint", id, right);
+        let mut n = member(2, 0.0);
         n.appearance.set_fill(Paint::solid(Color::BLACK));
         n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
         n.set_clipping_path(true);
@@ -2338,8 +2343,7 @@ mod tests {
             n.walk(&mut |n| count += n.appearance.effects.len());
             count
         };
-        let mut blend =
-            Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(small_art(3, 100.0))], spec: Default::default() });
+        let mut blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(n), Arc::new(member(3, 100.0))], spec: Default::default() });
         blend.appearance.effects.push(frame.appearance.effects[0].clone());
         let grid = NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0));
         let repeat = Node::new(NodeId(6), grid);
