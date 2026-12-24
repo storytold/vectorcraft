@@ -54,7 +54,7 @@ fn codes(table: &'static str) -> impl Iterator<Item = Option<(&'static str, char
 }
 
 /// The table of the font of PostScript name `font`, when it is Symbol or ITC Zapf Dingbats.
-fn table(font: &str) -> Option<&'static str> {
+pub(super) fn table(font: &str) -> Option<&'static str> {
     // `SymbolMT,Italic`: a style after a comma, as TrueType fonts are named in PostScript.
     let name = bare_name(font).split(',').next()?;
     if name.to_ascii_lowercase().contains("zapfdingbats") {
@@ -117,4 +117,14 @@ pub(super) fn encoding(font: &str) -> Option<Obj> {
 pub(super) fn char_named(name: &str) -> Option<char> {
     static CHARS: LazyLock<HashMap<&str, char>> = LazyLock::new(|| codes(SYMBOL).chain(codes(ZAPF_DINGBATS)).flatten().collect());
     CHARS.get(name).copied()
+}
+
+/// The glyph names of both fonts.
+pub(super) fn names() -> impl Iterator<Item = &'static str> {
+    codes(SYMBOL).chain(codes(ZAPF_DINGBATS)).flatten().map(|(n, _)| n)
+}
+
+/// Does `table` have glyph `name`?
+pub(super) fn has_glyph(table: &'static str, name: &str) -> bool {
+    codes(table).flatten().any(|(n, _)| n == name)
 }

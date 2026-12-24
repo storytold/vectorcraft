@@ -289,6 +289,10 @@ fn fonts_only_named_list_the_glyphs_they_have() {
     for (font, glyph) in [("ListedFew-Regular", "Euro"), ("ListedFew-Regular", ".notdef"), ("ListedFew-Regular", "A")] {
         has(font, glyph);
     }
+    // Symbol lists its own names, where the installed font has their characters.
+    let greek = vectorcraft_text::test_fonts::limited_font("Symbol Listed", "Symbol,Listed", "αA").unwrap();
+    assert_eq!(FontDb::global().add_font(greek), 1);
+    check("/Symbol,Listed findfont /CharStrings get dup /alpha known exch dup /A known not exch /beta known not and and");
     // No glyph a name can't set type in.
     check("/SourceSans3-Regular findfont /CharStrings get /nosuchglyph known not");
     check(&format!(
@@ -317,6 +321,7 @@ fn glyphshow_sets_the_character_its_name_says() {
     };
     let set = "findfont 12 scalefont setfont 10 60 moveto";
     assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
+    assert_eq!(shown(&format!("/Symbol {set} /alpha glyphshow /perpendicular glyphshow")), ["α", "⊥"]);
     let (h, _) = super::tests_composite::glyph('H');
     let carried = super::tests_type42::font(&[h]);
     assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);

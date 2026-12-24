@@ -482,7 +482,7 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = (&*name != ".notdef").then(|| named_char(0, &name).unwrap_or('\u{2022}'));
+                        let ch = (&*name != ".notdef").then(|| any_char(&name).unwrap_or('\u{2022}'));
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap.
                         if let Some(mut named) = self.named_cid_font()? {
@@ -2086,48 +2086,44 @@ fn standard_name(code: u8, iso: bool) -> &'static str {
     }
 }
 
-/// The glyph names of the standard, Windows-1252 and Mac Roman encodings that type can be set by,
-/// with their characters ([`named_char`]).
+/// The glyph names of the standard, Windows-1252, Mac Roman, Symbol and ITC Zapf Dingbats encodings
+/// that type can be set by, with their characters.
 static READ_NAMES: std::sync::LazyLock<Vec<(&str, char)>> = std::sync::LazyLock::new(|| {
     use skrifa::raw::ps::encoding::PredefinedEncoding;
     let standard = (0x20u8..=0xff).map(|c| PredefinedEncoding::Standard.name(c));
-    let mut names: Vec<_> = standard.chain(crate::latin::names()).filter(|n| *n != ".notdef").collect();
+    let mut names: Vec<_> = standard.chain(crate::latin::names()).chain(super::symbol::names()).filter(|n| *n != ".notdef").collect();
     names.sort_unstable();
     names.dedup();
-    names.into_iter().filter_map(|n| Some((n, named_char(0, n)?))).collect()
+    names.into_iter().filter_map(|n| Some((n, any_char(n)?))).collect()
 });
 
-/// The names of [`READ_NAMES`] that the Symbol font has (PLRM 3rd ed., Appendix E).
-const SYMBOL_GLYPHS: &str = "space exclam numbersign percent ampersand parenleft parenright plus comma period slash zero one two three four five six \
-                             seven eight nine colon semicolon less equal greater question bracketleft bracketright underscore braceleft bar \
-                             braceright Euro lessequal fraction infinity florin degree plusminus greaterequal multiply partialdiff bullet divide \
-                             notequal approxequal ellipsis logicalnot product summation integral radical lozenge Omega Delta mu pi";
+/// The character glyph name `name` says ([`named_char`]), also one of Symbol or ITC Zapf Dingbats.
+fn any_char(name: &str) -> Option<char> {
+    named_char(0, name).or_else(|| super::symbol::char_named(name))
+}
 
 /// Which of [`READ_NAMES`] a font can have, by its name: Symbol and dingbats fonts have no Latin
-/// letters, whatever font stands in for them.
+/// letters, whatever font stands in for them. `Own` has the font's table in [`super::symbol`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum GlyphNames {
     Any,
-    Symbol,
+    Own(&'static str),
     Dingbats,
 }
 
 impl GlyphNames {
     fn of(font: &str) -> Self {
-        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
-        if family == "symbol" {
-            Self::Symbol
-        } else if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) {
-            Self::Dingbats
-        } else {
-            Self::Any
+        if let Some(table) = super::symbol::table(font) {
+            return Self::Own(table);
         }
+        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
+        if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) { Self::Dingbats } else { Self::Any }
     }
 
     fn has(self, glyph: &str) -> bool {
         match self {
             Self::Any => true,
-            Self::Symbol => SYMBOL_GLYPHS.split(' ').any(|n| n == glyph),
+            Self::Own(table) => super::symbol::has_glyph(table, glyph),
             Self::Dingbats => glyph == "space",
         }
     }
