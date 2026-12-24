@@ -520,19 +520,7 @@ impl<'a> Reader<'a> {
                 if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
                     self.blend_record = Some((len as usize, vec![]));
                 } else {
-                    // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
-                    let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
-                    let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
-                    if name == crate::import::ai::envelope::PLUGIN {
-                        self.end_envelope();
-                    } else if name == super::trace::PLUGIN {
-                        self.end_trace();
-                    } else if name == super::perspective::PLUGIN {
-                        self.end_perspective_group();
-                    }
-                    if ended {
-                        self.plugin_group_ended();
-                    }
+                    self.end_plugin_group(&name, look_ended);
                 }
             }
             "XD" => self.pen_samples_op(),
@@ -542,6 +530,23 @@ impl<'a> Reader<'a> {
             _ => self.note_unknown(w, hidden),
         }
         Ok(())
+    }
+
+    /// The `XP` of a group of the plug-in `name`, after the end of the look `look_ended`.
+    fn end_plugin_group(&mut self, name: &str, look_ended: Option<NodeId>) {
+        // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
+        let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
+        let ended = drawn.is_some_and(|n| look_ended == Some(n.id));
+        if name == crate::import::ai::envelope::PLUGIN {
+            self.end_envelope();
+        } else if name == super::trace::PLUGIN {
+            self.end_trace();
+        } else if name == super::perspective::PLUGIN {
+            self.end_perspective_group();
+        }
+        if ended {
+            self.plugin_group_ended();
+        }
     }
 
     /// `… Lb`: a layer's options, `visible preview unlocked printing dimmed`, then the colour index

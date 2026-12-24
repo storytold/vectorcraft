@@ -117,7 +117,7 @@ struct Grid {
 /// the point drawn at `at` is.
 fn along(from: f64, to: f64, at: f64, away: f64) -> Option<f64> {
     let k = (at - from) / (to - from);
-    (k.is_finite() && k < 1.0).then(|| k / (1.0 - k) * away)
+    (k.is_finite() && k < 1.0).then_some(k / (1.0 - k) * away)
 }
 
 impl Grid {
