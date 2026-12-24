@@ -1,7 +1,7 @@
 //! Blends: a live blend as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader, `blend.rs`
 //! and `read/containers.rs`' `end_blend`).
 //!
-//! The blend's own art on `%_` lines: `0 Ae`, a group of its key objects, each with an
+//! The blend's own art on `%_` lines: `0 Ae` (not in version 14 data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
 //! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
 //! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,
@@ -30,10 +30,10 @@ use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_step
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
 
-use super::{MAX_NEST, Writer, Xy, hide};
+use super::{MAX_NEST, Writer, Xy, clip_path, hide};
 use crate::import::{BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, blend_reads};
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, or Fill to Stroke as Rings, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than paths, compound paths and groups, of clipping groups, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, or Fill to Stroke as Rings, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than paths, compound paths and groups, of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -148,6 +148,12 @@ impl Writer<'_> {
         let ids: Vec<String> = IDS.iter().take(keys.len()).map(|c| char::from(*c).to_string()).collect();
         let record = self.record(keys, &written)?;
         let steps: Vec<Arc<Node>> = vectorcraft_effects::expand_live_deep(Some(self.doc), n).children().cloned().unwrap_or_default();
+        // Between a group and an object it doesn't blend with member by member (a clipping group and
+        // a path), a step can be a copy of the group painted with fills and strokes of its own. A
+        // group is written without them, so the steps drawn would lack that paint.
+        if steps.iter().any(|s| holds_painted_group(s)) {
+            return None;
+        }
         let drawn: Vec<Node> = steps.iter().map(|s| (**s).clone()).collect();
         // The spine part as written: the first subpath of the spine laid out.
         let part = written.spine.as_ref().and_then(|s| s.subpaths.first()).map(|sp| PathData::single(sp.clone()));
@@ -214,7 +220,7 @@ impl Writer<'_> {
         let assets = self.asset_order.len();
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
-        self.line("0 Ae");
+        self.blend_state();
         let opened = self.open_group("u");
         if opened {
             for (k, id) in b.keys.iter().zip(&b.ids) {
@@ -261,7 +267,7 @@ impl Writer<'_> {
             (self.state, self.gs, self.block_end, self.blend_budget) = (state, gs, usize::MAX, budget);
             return false;
         }
-        self.line("0 Ae");
+        self.blend_state();
         let hex: String = b.record.iter().map(|x| format!("{x:02X}")).collect();
         let _ = writeln!(self.body, "({BLEND_PLUGIN}) 1 0 {} XP", b.record.len());
         for chunk in hex.as_bytes().chunks(HEX_LINE) {
@@ -322,38 +328,49 @@ fn dash_read_back(s: &StrokeLayer) -> bool {
 /// Do the keys hold a fill or stroke that the editing copy leaves out (a fill of no paint; a stroke
 /// of no paint or of no width, as `visible_items` leaves them out) where another holds one of the
 /// same kind that it writes? The steps blend the width, paint and settings of the one left out, and
-/// the keys read back blend from no fill or stroke, so the steps would open otherwise.
+/// the keys read back blend from no fill or stroke, so the steps would open otherwise. The clipping
+/// paths of clipping groups are compared with each other and the other art with the other art: a
+/// clipping path blends only with a clipping path, as a clipping group blends member by member only
+/// with a clipping group of as many members.
 fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
-    // [fill, stroke]: is one left out somewhere, is one written somewhere.
-    let mut left_out = [false; 2];
-    let mut drawn = [false; 2];
-    for k in keys {
-        k.walk(&mut |n| {
-            for i in &n.appearance.items {
-                let (kind, out) = match i {
-                    AppearanceItem::Fill(f) => (0, f.paint.is_none()),
-                    AppearanceItem::Stroke(s) => (1, s.paint.is_none() || !(s.width > 0.0 && s.width.is_finite())),
-                };
-                if out {
-                    left_out[kind] = true;
-                } else {
-                    drawn[kind] = true;
-                }
-            }
-        });
+    /// Fills and strokes: is one left out somewhere, is one written somewhere.
+    type Seen = [[bool; 2]; 2];
+    fn tally(n: &Node, clipping: bool, art: &mut Seen, clips: &mut Seen) {
+        let seen = if clipping { &mut *clips } else { &mut *art };
+        for i in &n.appearance.items {
+            let (kind, out) = match i {
+                AppearanceItem::Fill(f) => (0, f.paint.is_none()),
+                AppearanceItem::Stroke(s) => (1, s.paint.is_none() || !(s.width > 0.0 && s.width.is_finite())),
+            };
+            seen[kind][usize::from(!out)] = true;
+        }
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            tally(c, clipping || (i == 0 && n.clips()), art, clips);
+        }
     }
-    (left_out[0] && drawn[0]) || (left_out[1] && drawn[1])
+    let (mut art, mut clips) = (Seen::default(), Seen::default());
+    for k in keys {
+        tally(k, false, &mut art, &mut clips);
+    }
+    art.iter().chain(&clips).any(|seen| *seen == [true, true])
+}
+
+/// Is `n`, or an object in it, a group that paints its members with fills or strokes of its own?
+fn holds_painted_group(n: &Node) -> bool {
+    n.children().is_some_and(|c| {
+        (matches!(n.kind, NodeKind::Group { .. }) && !c.is_empty() && n.appearance.paints_members()) || c.iter().any(|c| holds_painted_group(c))
+    })
 }
 
 /// Can `k` be a key object written live, as the reader reads it back: paths, compound paths and
-/// groups other than clipping groups (holding no blend), without effects or opacity masks, each with
-/// at most one fill and one plain stroke over it (a line the data draws as it is), each fill and
-/// stroke shown, in a color other than Lab or none, opaque in the normal blending mode? (A group's own fills and
-/// strokes are baked into art of their own, and such blends aren't [`unbaked_blends`].)
+/// groups (holding no blend), clipping groups among them when they clip by a shown path or compound
+/// path, without effects or opacity masks, each with at most one fill and one plain stroke over it
+/// (a line the data draws as it is), each fill and stroke shown, in a color other than Lab or none,
+/// opaque in the normal blending mode? (A group's own fills and strokes are baked into art of their
+/// own, and such blends aren't [`unbaked_blends`].)
 fn plain_key(k: &Node) -> bool {
     let mut plain = true;
     k.walk(&mut |n| {
-        // A clipping group may be written as its art cut to the clipping object.
         let kind = match &n.kind {
             // The writer leaves out a path with nothing to draw and subpaths without anchors, and
             // writes a path of several subpaths as a compound path.
@@ -365,6 +382,9 @@ fn plain_key(k: &Node) -> bool {
                     && children.iter().all(|c| matches!(&c.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.len() == 1))
             }
             NodeKind::Group { clip: false, .. } => true,
+            // A clipping group with another clipping object is written as its art cut to that object
+            // ([`Writer::clip_group`]).
+            NodeKind::Group { children, clip: true } => children.first().is_some_and(|c| c.visible && clip_path(c).is_some()),
             _ => false,
         };
         let items = &n.appearance.items;

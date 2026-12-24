@@ -29,7 +29,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, shapes};
+use craft_geom::{Affine, Anchor, CubicBez, FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
@@ -374,6 +374,14 @@ impl NineSliceMap {
         self.cell_local(i, j) * self.natural
     }
 
+    /// The affine maps of the cells that art with geometric box `art` in symbol space reaches:
+    /// those of the cells that may draw part of it.
+    pub fn cells_reached(&self, art: Rect) -> Vec<Affine> {
+        let b = self.natural.transform_rect_bbox(art);
+        let (cols, rows) = (self.x.cells(b.x0, b.x1), self.y.cells(b.y0, b.y1));
+        (rows[0]..=rows[1]).flat_map(|j| (cols[0]..=cols[1]).map(move |i| (i, j))).map(|(i, j)| self.cell_xf(i, j)).collect()
+    }
+
     /// The affine map of the cell that symbol-space point `p` lies in.
     pub fn cell_at(&self, p: Point) -> Affine {
         let q = self.natural * p;
@@ -398,6 +406,27 @@ impl NineSliceMap {
     pub(crate) fn max_stretch(&self) -> f64 {
         let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
         cells.fold(0.0, f64::max)
+    }
+
+    /// The linear maps from symbol space to document space that the nine cells use, each one once.
+    /// A cell squeezed to nothing is left out, as nothing in it has an area to draw. So is one squeezed
+    /// to next to nothing (at most a billionth of its size), whose art is too thin to show.
+    pub fn cell_scales(&self) -> Vec<Affine> {
+        // The cells of one axis with their own scale.
+        let distinct = |axis: &AxisMap| {
+            // A narrow middle cell can stretch without limit, so it does not decide what is nothing.
+            let least = SCALE_EPS * (0..3).map(|i| axis.linear(i).0).fold(0.0, f64::max).min(1.0);
+            let mut cells: Vec<(usize, f64)> = Vec::with_capacity(3);
+            for i in 0..3 {
+                let k = axis.linear(i).0;
+                if k > least && !cells.iter().any(|(_, other)| (k - other).abs() <= SCALE_EPS * k.max(*other)) {
+                    cells.push((i, k));
+                }
+            }
+            cells
+        };
+        let (cols, rows) = (distinct(&self.x), distinct(&self.y));
+        rows.iter().flat_map(|(j, _)| cols.iter().map(move |(i, _)| self.cell_xf(*i, *j).with_translation(Vec2::ZERO))).collect()
     }
 
     /// The guides in symbol space: the two x values and the two y values.
