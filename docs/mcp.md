@@ -6875,7 +6875,10 @@ rules for these objects:
 - `serialize(options?, padding?, indent?, newline?, baseIndent?)` and `serializeToArray` write the elements two spaces deeper at
   each level, with a line feed after each, unless `indent` and `newline` give other text. `''` gives no indents or no line
   ends. Each holds at most 64 spaces, tabs, carriage returns and line feeds. `baseIndent`, a whole number from 0 to 1,000,
-  is the level of `x:xmpmeta`; the packet wrapper is not indented. `padding` is the number of whitespace characters to add
+  is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply to simple values and arrays of
+  simple texts, with no qualifier but the language of an item. Any other value, such as a structure or an array in an
+  array, keeps the spaces and the line ends between its elements as they were read, each line end as a line feed, and one
+  a script has set or changed is on one line. `padding` is the number of whitespace characters to add
   before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
   or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
   An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and

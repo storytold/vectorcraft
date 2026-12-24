@@ -257,6 +257,17 @@ fn aliases_with_a_value_are_named_in_comments() {
     assert!(!text(&format!("{start} m.serialize()")).contains("<!--"));
 }
 
+/// The spaces inside a structure stay as they were read, and one a script makes is on one line.
+#[test]
+fn the_inside_of_a_structure_keeps_its_spacing() {
+    let read = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description
+        rdf:about=\"\" xmlns:ex=\"http://example.com/ns/\"><ex:s rdf:parseType=\"Resource\">   <ex:a>1</ex:a> </ex:s></rdf:Description></rdf:RDF></x:xmpmeta>";
+    let out = text(&format!("new XMPMeta({read:?}).serialize(OMIT, 0, '\\t', '')"));
+    assert!(out.contains(">   <ex:a>1</ex:a> </ex:s>\t\t</rdf:Description>"), "{out}");
+    let out = text("m.setStructField(NS, 's', NS, 'a', '1'); m.serialize(OMIT, 0, '\\t', '\\r\\n')");
+    assert!(out.contains("><ex:a>1</ex:a></ex:s>\r\n\t\t</rdf:Description>"), "{out}");
+}
+
 #[test]
 fn layout_arguments_that_cannot_be_met_are_refused() {
     let whole = |name: &str, most: usize| format!("RangeError: XMPMeta.serialize: {name} is a whole number from 0 to {most}");
