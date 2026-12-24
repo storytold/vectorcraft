@@ -657,13 +657,13 @@ fn a_stale_range_and_its_collections_have_no_typename() {
 #[test]
 fn members_not_built_yet_throw_after_the_stale_check() {
     let (mut s, id) = doc_with("abc");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].lines;");
-    assert!(e.contains("TextFrame.lines is not available yet"), "{e}");
-    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.lines;");
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textSelection;");
+    assert!(e.contains("TextFrame.textSelection is not available yet"), "{e}");
+    let e = failure(&mut s, "var t = app.activeDocument.textFrames[0]; t.remove(); t.textSelection;");
     assert!(e.contains("Stale page item"), "{e}");
-    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.lines;");
-    assert!(e.contains("TextRange.lines is not available yet"), "{e}");
-    for member in ["r.lines", "r.start = 1"] {
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.kerning;");
+    assert!(e.contains("TextRange.kerning is not available yet"), "{e}");
+    for member in ["r.kerning", "r.lines", "r.start = 1"] {
         let source =
             format!("var r = app.activeDocument.textFrames[0].textRange; vc.run('text.setText', {{id: {}, text: 'other'}}); {member};", id.0);
         let e = failure(&mut s, &source);
@@ -842,6 +842,9 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         ("t.paragraphs.add('end')", "one\ntwo", "one\ntwo\nend", "end"),
         ("t.paragraphs[0].paragraphs.add('mid')", "one\ntwo", "one\nmid\ntwo", "mid"),
         ("t.paragraphs.addBefore('top')", "one", "top\none", "top"),
+        // The break after "one" ends the paragraph added there, and an empty paragraph stays.
+        ("t.paragraphs.add('mid', t.words[0])", "one\ntwo", "one\nmid\ntwo", "mid"),
+        ("t.paragraphs[1].paragraphs.addBefore('mid')", "one\n\ntwo", "one\nmid\n\ntwo", "mid"),
     ];
     for (call, text, after, added) in cases {
         let (mut s, id) = doc_with(text);

@@ -17,7 +17,8 @@
 //! - `contents` gives each paragraph break as `\r` and each forced line break as `\u0003`; written
 //!   text may use `\r`, `\n` or `\r\n` for a paragraph break.
 //! - A word is a run of characters that are not white space. A paragraph ends after its break, and
-//!   a range's `words` and `paragraphs` are the whole words and paragraphs it touches.
+//!   a range's `words` and `paragraphs` are the whole words and paragraphs it touches. [`lists`]
+//!   has the rules of its lines, insertion points and text ranges.
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
@@ -57,6 +58,7 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+mod lists;
 pub(super) mod styles;
 pub(super) mod threads;
 
@@ -68,7 +70,8 @@ pub const STALE_RANGE: &str = "Stale text range";
 const MAX_EDITS: usize = 100_000;
 /// The most bytes the offset tables of the frames' indexes hold in a run. Past it the tables of
 /// the other frames are given up; their text, generations and edits stay, and each frame's tables
-/// are made again when it is next read.
+/// are made again when it is next read. The lines kept ([`lists`]) have the same limit of their
+/// own.
 const INDEX_BUDGET: usize = 64 << 20;
 
 /// A frame's text with the offsets of its characters, words and paragraphs, in UTF-16 units.
@@ -231,6 +234,8 @@ pub(in crate::script) struct TextState {
     resized: RefCell<HashMap<u64, (usize, usize, u64)>>,
     /// The bytes the offset tables of the frames' indexes hold ([`INDEX_BUDGET`]).
     table_bytes: Cell<usize>,
+    /// The lines of the texts whose lines the script read.
+    lines: RefCell<lists::LineState>,
     /// The styles the run's style objects name.
     styles: styles::StyleState,
 }
@@ -761,9 +766,19 @@ enum Part {
     Characters,
     Words,
     Paragraphs,
+    Lines,
+    InsertionPoints,
+    TextRanges,
 }
 
-const PARTS: [(&str, Part); 3] = [("Characters", Part::Characters), ("Words", Part::Words), ("Paragraphs", Part::Paragraphs)];
+const PARTS: [(&str, Part); 6] = [
+    ("Characters", Part::Characters),
+    ("Words", Part::Words),
+    ("Paragraphs", Part::Paragraphs),
+    ("Lines", Part::Lines),
+    ("InsertionPoints", Part::InsertionPoints),
+    ("TextRanges", Part::TextRanges),
+];
 
 fn part_of(d: &Data) -> Option<Part> {
     PARTS.iter().find(|(c, _)| handle_of(d, c).is_some()).map(|(_, p)| *p)
@@ -771,22 +786,14 @@ fn part_of(d: &Data) -> Option<Part> {
 
 fn this_part(h: &Host, a: &[Data]) -> std::result::Result<(Span, Part), HostError> {
     let part = part_of(arg(a, 0)).ok_or_else(|| HostError::Type("this is not a collection of text".into()))?;
-    Ok((span_of(h, arg(a, 0), &["Characters", "Words", "Paragraphs"])?, part))
-}
-
-/// The spans of a collection, as a range of item numbers and the spans to look them up in.
-fn part_spans(index: &Index, part: Part, s: usize, e: usize) -> (std::ops::Range<usize>, Option<&Spans>) {
-    match part {
-        Part::Characters => (index.chars_in(s, e), None),
-        Part::Words => (touched(&index.words, s, e), Some(&index.words)),
-        Part::Paragraphs => (touched(&index.paras, s, e), Some(&index.paras)),
-    }
+    Ok((span_of(h, arg(a, 0), &PARTS.map(|(c, _)| c))?, part))
 }
 
 fn part_length(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
     let (index, s, e, _) = resolve(h, r)?;
-    Ok(num(float(part_spans(&index, part, s, e).0.len() as u64)))
+    let (items, _) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
+    Ok(num(float(items.len() as u64)))
 }
 
 fn part_parent(h: &Host, a: &[Data]) -> Answer {
@@ -800,13 +807,26 @@ fn part_at(h: &Host, a: &[Data]) -> Answer {
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = usize_of(*n) else { return Ok(Data::Undefined) };
     let (index, s, e, stamp) = resolve(h, r)?;
-    let (items, spans) = part_spans(&index, part, s, e);
+    let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
     let Some(k) = items.start.checked_add(i).filter(|k| *k < items.end) else { return Ok(Data::Undefined) };
-    let span = match spans {
-        None => index.char_span(k),
-        Some(list) => list.get(k).copied(),
-    };
-    Ok(span.map_or(Data::Undefined, |(x, y)| range_ref(h, r.item, x, y, stamp, "TextRange")))
+    let class = if part == Part::InsertionPoints { "InsertionPoint" } else { "TextRange" };
+    Ok(list.span(&index, k).map_or(Data::Undefined, |(x, y)| range_ref(h, r.item, x, y, stamp, class)))
+}
+
+/// `index(itemKey)`.
+fn part_index(h: &Host, a: &[Data]) -> Answer {
+    lists::by_key(h, a, part_at)
+}
+
+/// `removeAll()`: deletes the text of every item, as one edit.
+fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
+    let (r, part) = this_part(h, a)?;
+    let (index, s, e, stamp) = resolve(h, r)?;
+    let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
+    match lists::removed(&index, &items, &list) {
+        Some((start, end)) => write_contents(h, Span { item: r.item, start, end, stamp }, &text("")),
+        None => Ok(Data::Undefined),
+    }
 }
 
 /// Where `add` puts its text: before or after the relative object.
@@ -819,41 +839,56 @@ fn text_placement(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
+/// The text `add`'s `relativeObject` names: a text range, or the whole text of a text frame.
+fn relative_span(h: &Host, rel: &Data) -> std::result::Result<Span, HostError> {
+    if handle_of(rel, "TextFrame").is_some() {
+        Ok(whole_span(h, item_of(h, rel)?)?.1)
+    } else if handle_of(rel, "TextRange").is_some() {
+        span_of(h, rel, &["TextRange"])
+    } else {
+        // A range of a removed frame keeps its own error.
+        span_of(h, rel, &["TextRange"]).map_err(|e| match e {
+            HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
+            _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
+        })
+    }
+}
+
+/// What goes before and after `contents`, added to a collection of `part` at byte `b` of `text`: a
+/// space on each side of a word that touches another character that is not white space, and a
+/// paragraph break on each side of a paragraph that touches another paragraph.
+fn kept_apart(part: Part, text: &str, b: usize, contents: &str) -> (&'static str, &'static str) {
+    let (prev, next) = (text[..b].chars().next_back(), text[b..].chars().next());
+    match part {
+        Part::Characters | Part::Lines | Part::InsertionPoints | Part::TextRanges => ("", ""),
+        Part::Words => {
+            let apart = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+            let lead = if apart(prev) && !contents.starts_with(char::is_whitespace) { " " } else { "" };
+            let trail = if apart(next) && !contents.ends_with(char::is_whitespace) { " " } else { "" };
+            (lead, trail)
+        }
+        Part::Paragraphs => (
+            if prev.is_some_and(|c| c != '\n') && !contents.starts_with('\n') { "\n" } else { "" },
+            // At the end of a paragraph's text, the break after that text ends the added paragraph.
+            if next.is_some() && !contents.ends_with('\n') && !(next == Some('\n') && prev.is_some_and(|c| c != '\n')) { "\n" } else { "" },
+        ),
+    }
+}
+
 /// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`:
 /// inserts `contents` after the collection's last item (`addBefore`: before its first item), or
 /// before or after `relativeObject`, a text range or text frame of the same frame, as one
-/// `text.editRange`. A word gets a space on each side that touches another character that is not
-/// white space; a paragraph gets a paragraph break on each side that touches another paragraph.
-/// → the range of `contents`.
+/// `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
 fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;
     let (index, s, e, _) = resolve(h, r)?;
     // The place, and whether it is the end of a range, which rounds up to a character boundary.
     let (at, after) = if before || matches!(arg(a, 2), Data::Undefined) {
-        let (items, spans) = part_spans(&index, part, s, e);
-        let span = |k: usize| match spans {
-            None => index.char_span(k),
-            Some(list) => list.get(k).copied(),
-        };
-        if before {
-            (items.clone().next().and_then(span).map_or(s, |(x, _)| x), false)
-        } else {
-            (items.clone().next_back().and_then(span).map_or(e, |(_, y)| y), true)
-        }
+        let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
+        lists::edge(&index, &items, &list, (s, e), before)
     } else {
-        let rel = arg(a, 2);
-        let target = if handle_of(rel, "TextFrame").is_some() {
-            whole_span(h, item_of(h, rel)?)?.1
-        } else if handle_of(rel, "TextRange").is_some() {
-            span_of(h, rel, &["TextRange"])?
-        } else {
-            // A range of a removed frame keeps its own error.
-            span_of(h, rel, &["TextRange"]).map_err(|e| match e {
-                HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
-                _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
-            })?
-        };
+        let target = relative_span(h, arg(a, 2))?;
         if target.item.doc.uid != r.item.doc.uid || target.item.id != r.item.id {
             return Err(HostError::Error("relativeObject must be text of the same text frame".into()));
         }
@@ -867,20 +902,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
         return Ok(range_ref(h, r.item, at, at, stamp, "TextRange"));
     }
-    let (prev, next) = (index.text[..b].chars().next_back(), index.text[b..].chars().next());
-    let (lead, trail) = match part {
-        Part::Characters => ("", ""),
-        Part::Words => {
-            let apart = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
-            let lead = if apart(prev) && !contents.starts_with(char::is_whitespace) { " " } else { "" };
-            let trail = if apart(next) && !contents.ends_with(char::is_whitespace) { " " } else { "" };
-            (lead, trail)
-        }
-        Part::Paragraphs => (
-            if prev.is_some_and(|c| c != '\n') && !contents.starts_with('\n') { "\n" } else { "" },
-            if next.is_some() && !contents.ends_with('\n') { "\n" } else { "" },
-        ),
-    };
+    let (lead, trail) = kept_apart(part, &index.text, b, &contents);
     let insert = format!("{lead}{contents}{trail}");
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
     record(h, r.item, &index, at, 0, &insert)?;
@@ -1871,11 +1893,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.extend(lists::members(l));
     frame.extend(
         [
-            "lines",
-            "insertionPoints",
-            "textRanges",
             "textPath",
             "anchor",
             "antialias",
@@ -1913,11 +1933,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     range.push(threads::range_member(l));
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
+    range.extend(lists::members(l));
     range.extend(
         [
-            "lines",
-            "insertionPoints",
-            "textRanges",
             "kerning",
             "textSelection",
             "changeCaseTo",
@@ -1931,19 +1949,19 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         .into_iter()
         .map(|m| super::later(l, "TextRange", m)),
     );
-    let part = |name: &'static str| {
-        class(
-            name,
-            None,
-            named(vec![
-                ("typename", get(l, part_typename), typed("string")),
-                ("length", get(l, part_length), typed("number")),
-                ("parent", get(l, part_parent), typed("TextRange")),
-                ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string"), ("relativeObject", "TextRange")])),
-                ("addBefore", method(l, part_add_before), returns("TextRange", &[("contents", "string")])),
-            ]),
-            Some(function(l, part_at)),
-        )
+    let part = |name: &'static str, remove_all: bool| {
+        let mut members = named(vec![
+            ("typename", get(l, part_typename), typed("string")),
+            ("length", get(l, part_length), typed("number")),
+            ("parent", get(l, part_parent), typed("TextRange")),
+            ("index", method(l, part_index), returns("TextRange", &[("itemKey", "*")])),
+            ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string"), ("relativeObject", "TextRange")])),
+            ("addBefore", method(l, part_add_before), returns("TextRange", &[("contents", "string")])),
+        ]);
+        if remove_all {
+            members.extend(named(vec![("removeAll", method(l, part_remove_all), returns("undefined", &[]))]));
+        }
+        class(name, None, members, Some(function(l, part_at)))
     };
     let mut chars = named(vec![("typename", get(l, char_attrs_typename), typed("string"))]);
     chars.extend(attr_members(l));
@@ -1953,9 +1971,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let mut out = vec![
         class("TextFrame", Some("PageItem"), frame, None),
         class("TextRange", None, range, None),
-        part("Characters"),
-        part("Words"),
-        part("Paragraphs"),
+        part("Characters", true),
+        part("Words", false),
+        part("Paragraphs", true),
         class("CharacterAttributes", None, chars, None),
         class("ParagraphAttributes", None, paras, None),
         class(
@@ -2017,6 +2035,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
         ),
     ];
+    out.extend(lists::classes(l));
     out.extend(styles::classes(l));
     out.extend(stories);
     out
