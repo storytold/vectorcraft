@@ -6,6 +6,10 @@
 //! - Its size is its extent (`wp:extent`, or the `a:ext` of a turned picture), or the width and
 //!   height of a VML shape's style. Its crop (`a:srcRect`, or `cropleft` and the like), turn and
 //!   flip are read. Its outline, effects and recoloring are not.
+//! - Its opacity is the fixed alpha of its image (`a:alphaModFix`, §20.1.8.6), or the `opacity` of
+//!   the VML fill it is, which is that of the shape when the fill has none. The other effects that
+//!   change an image's alpha, such as `a:alphaBiLevel` and `a:clrChange`, are not read. A picture at
+//!   an opacity of 0 is placed: it takes its room in the document too.
 //! - A drawing can hold any number of pictures and text boxes in groups and drawing canvases. A
 //!   picture in a group has the size, turn and flip that the groups around it give it (`a:xfrm`,
 //!   §20.1.7.5, or `coordsize`); where it is in its group is not read. Shapes are not placed.
@@ -443,15 +447,17 @@ impl<'a> Drawings<'a> {
         let Some(fill) = get(pic, "pic:blipFill") else { return Some(Err(LeftOut::Unreadable)) };
         let (sides, size) = sides(get(pic, "pic:spPr").and_then(|p| get(p, "a:xfrm")), space);
         let crop = offsets(get(fill, "a:srcRect"));
-        self.blip(fill, Ok(Picture { art: 0, size, crop, turn: sides.turn, flip: sides.flip }))
+        self.blip(fill, Ok(Picture { art: 0, size, crop, turn: sides.turn, flip: sides.flip, opacity: 1.0 }))
     }
 
-    /// The picture that `shown` makes of the image of `fill` (`a:blipFill`), or why it is left out.
+    /// The picture that `shown` makes of the image of `fill` (`a:blipFill`), at the image's opacity, or
+    /// why it is left out.
     fn blip(&mut self, fill: &El, shown: Shown) -> Option<std::result::Result<usize, LeftOut>> {
         // The image can be in several formats too.
         let forms = fill.elements().filter(|c| c.name == "mc:AlternateContent").flat_map(El::elements).flat_map(El::elements);
         let mut left_out = None;
         for blip in fill.elements().chain(forms).filter(|c| c.name == "a:blip") {
+            let shown = shown.map(|picture| Picture { opacity: fixed_alpha(blip), ..picture });
             let found = match blip.attr("r:embed").filter(|id| !id.is_empty()) {
                 Some(id) => self.shown(id, shown),
                 None if blip.attr("r:link").is_some() => linked(shown),
@@ -471,7 +477,7 @@ impl<'a> Drawings<'a> {
         let (turn, flip) = vml_orientation(shape);
         let sides = space.turned(turn, flip);
         let crop = ["cropleft", "croptop", "cropright", "cropbottom"].map(|name| data.attr(name).and_then(vml_fraction).unwrap_or_default());
-        self.vml_image(data, Ok(Picture { art: 0, size: vml_size(shape, sides.scale), crop, turn: sides.turn, flip: sides.flip }))
+        self.vml_image(data, Ok(Picture { art: 0, size: vml_size(shape, sides.scale), crop, turn: sides.turn, flip: sides.flip, opacity: 1.0 }))
     }
 
     /// The picture that `shown` makes of the image that `data` (`v:imagedata` or `v:fill`) names, or
@@ -871,7 +877,7 @@ fn stretched(fill: &El, sides: Space, size: Option<(f64, f64)>) -> Option<Shown>
     // A shape that shows less than a thousandth of the image isn't placed either.
     let crop = kept_crop([l, t, r, b]).filter(|_| turned);
     let Some(((w, h), crop)) = size.zip(crop) else { return Some(Err(LeftOut::Fitted)) };
-    Some(Ok(Picture { art: 0, size: Some((w * across, h * down)), crop, turn: sides.turn, flip: sides.flip }))
+    Some(Ok(Picture { art: 0, size: Some((w * across, h * down)), crop, turn: sides.turn, flip: sides.flip, opacity: 1.0 }))
 }
 
 /// How `fill` (`v:fill`) shows its image in the VML shape `shape` in `space`. None: the fill is off, or
@@ -899,7 +905,23 @@ fn vml_filled(shape: &El, fill: &El, space: Space) -> Option<Shown> {
     // The image turns with the shape only when the fill says so.
     let turned = sides.upright() || fill.attr("rotate").is_some_and(|v| !off(Some(v)));
     let size = vml_size(shape, sides.scale).filter(|_| whole && turned);
-    Some(size.map(|size| Picture { art: 0, size: Some(size), crop: [0.0; 4], turn: sides.turn, flip: sides.flip }).ok_or(LeftOut::Fitted))
+    // The shape's own opacity is that of a fill that has none.
+    let opacity = opacity([fill, shape].into_iter().find_map(|n| n.attr("opacity").and_then(vml_fraction)));
+    let picture = |size| Picture { art: 0, size: Some(size), crop: [0.0; 4], turn: sides.turn, flip: sides.flip, opacity };
+    Some(size.map(picture).ok_or(LeftOut::Fitted))
+}
+
+/// The opacity of the image `blip` (`a:blip`): the product of its fixed alphas (`a:alphaModFix`), each
+/// 100% when it gives no amount.
+///
+/// <https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.alphamodulationfixed>
+fn fixed_alpha(blip: &El) -> f32 {
+    blip.elements().filter(|c| c.name == "a:alphaModFix").map(|c| opacity(c.attr("amt").and_then(percentage))).product()
+}
+
+/// The opacity `v`, from 0 to 1. None: a picture that doesn't give one, which is opaque.
+fn opacity(v: Option<f64>) -> f32 {
+    v.map_or(1.0, |v| v.clamp(0.0, 1.0) as f32)
 }
 
 /// Is a DrawingML or VML attribute that can be on or off there, and off?
@@ -1146,7 +1168,7 @@ mod tests {
         let wmf = wmf();
         let zip = zip::store(&files(&[("a.wmf", &wmf)], &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
-        let picture = |crop: f64| Picture { art: 0, size: None, crop: [crop, 0.0, 0.0, 0.0], turn: 0.0, flip: (false, false) };
+        let picture = |crop: f64| Picture { art: 0, size: None, crop: [crop, 0.0, 0.0, 0.0], turn: 0.0, flip: (false, false), opacity: 1.0 };
         let within = |bytes: u64| Drawings::new(&archive, "word/document.xml", Limits { bytes, ..Limits::default() }, "file.place").unwrap();
         let mut d = within(MAX_RASTER_ALLOC);
         assert_eq!(d.picture("a.wmf", picture(0.0)), Some(Ok(0)));

@@ -1003,7 +1003,7 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A metafile of `kind`: a rectangle, 60 by 40 points.
-fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
+pub(super) fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
     vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes

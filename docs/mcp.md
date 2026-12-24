@@ -17462,13 +17462,16 @@ parts before it (the main text's, the notes', the document's settings and the ot
 Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
-crop, turn and flip; its outline, effects and recoloring are not read. Each picture in a group or a drawing canvas is an
+crop, turn and flip, and the transparency of the picture in the document (`a:alphaModFix`) is the opacity of the
+symbol's art: one below 0% or above 100% is read as 0% or 100%, and a picture at 0% is placed and takes its room. Its
+outline, its other effects, those on its transparency included, and its recoloring are not read. Each picture in a group or a drawing canvas is an
 inline graphic of its own, with the size, turn and flip its groups give it; where it is in its group is not read. The
 picture stands on the baseline, its line's leading makes room for it, and a picture larger than the frame, or the
 largest leading (5,000 pt), has room for is scaled down without a warning. A picture that fits a line of its own but not
 the rest of the line it is on, such as the line of a list marker, goes to the next line. Of a drawing with several
 frames, only the last one's pictures and text boxes are placed. A picture shown several times is one symbol, and
-pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
+pictures of one file share its image, also when their sizes or opacities differ.
+PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
 whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are
 left out, each kind with a warning: one linked to a file outside the document, which is never read; one in another
 format; and one that is missing or damaged. So are pictures past the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together
@@ -17480,7 +17483,7 @@ as they are stored.
 A picture that is stretched to fill a shape or a drawing canvas in a Word document places in the same way, with the
 shape's size, turn and flip, at the place in the text where the shape is anchored; the shape's own text follows with that
 of the other text boxes. The shape itself is not placed, and its outline doesn't cut the picture, whatever its geometry;
-its transparency is not read, as for the other pictures.
+its opacity is read as that of the other pictures is, and in VML it is the `opacity` of the fill, or else of the shape.
 The part of the picture that the shape shows is placed (`a:srcRect`, `a:fillRect`), and one with a margin around it has the
 size it covers. These have a warning instead: a picture repeated as tiles, one that a group shares among its shapes, one
 that doesn't turn with its shape, one behind another picture, one whose shape has no size or shows less than a thousandth of

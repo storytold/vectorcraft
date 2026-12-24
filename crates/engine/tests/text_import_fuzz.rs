@@ -605,17 +605,28 @@ fn bmp() -> Vec<u8> {
 
 /// A picture of the package's image parts or of another relationship: a drawing, a VML shape (a
 /// picture's or an embedded object's) or both as alternate content, its size, crop, turn and flip
-/// in or out of range, or the fill of a shape of either kind.
+/// in or out of range, or the fill of a shape of either kind, with an opacity or without.
 fn arb_docx_picture() -> impl Strategy<Value = String> {
+    let alpha = || {
+        prop::sample::select(vec![
+            "",
+            "<a:alphaModFix/>",
+            "<a:alphaModFix amt=\"35000\"/>",
+            "<a:alphaModFix amt=\"50%\"/><a:alphaModFix amt=\"-1e300\"/>",
+            "<a:alphaModFix amt=\"99999999999\"/>",
+            "<a:alphaModFix amt=\"NaN\"/>",
+        ])
+    };
     let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "rId4", "none", ""]);
     let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
     let part = || prop::sample::select(vec!["0", "25000", "50%", "100000", "-900000", "99999999999", "x"]);
     let turn = prop::sample::select(vec!["0", "5400000", "123456", "-99999999999999", "1e999"]);
-    let drawing = (id.clone(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn.clone(), any::<bool>()).prop_map(
-        |(id, anchored, (cx, cy), (l, t, r, b), turn, flip)| {
+    let image = || (id.clone(), alpha()).prop_map(|(id, alpha)| format!("<a:blip r:embed=\"{id}\">{alpha}</a:blip>"));
+    let drawing = (image(), any::<bool>(), (length(), length()), (part(), part(), part(), part()), turn.clone(), any::<bool>()).prop_map(
+        |(image, anchored, (cx, cy), (l, t, r, b), turn, flip)| {
             let kind = if anchored { "anchor" } else { "inline" };
             format!(
-                "<w:drawing><wp:{kind}><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed=\"{id}\"/>\
+                "<w:drawing><wp:{kind}><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><a:graphic><a:graphicData><pic:pic><pic:blipFill>{image}\
                  <a:srcRect l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\"/></pic:blipFill><pic:spPr><a:xfrm rot=\"{turn}\" flipH=\"{flip}\">\
                  <a:ext cx=\"{cy}\" cy=\"{cx}\"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:{kind}></w:drawing>"
             )
@@ -625,11 +636,11 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     // or that of the group around it.
     let mode = prop::sample::select(vec!["stretch", "tile", ""]);
     let rect = || (part(), part(), part(), part()).prop_map(|(l, t, r, b)| format!("l=\"{l}\" t=\"{t}\" r=\"{r}\" b=\"{b}\""));
-    let filled = (id.clone(), (length(), length()), rect(), rect(), mode, turn, any::<(bool, bool, bool)>()).prop_map(
-        |(id, (cx, cy), source, rect, mode, turn, (fixed, own, text))| {
+    let filled = (image(), (length(), length()), rect(), rect(), mode, turn, any::<(bool, bool, bool)>()).prop_map(
+        |(image, (cx, cy), source, rect, mode, turn, (fixed, own, text))| {
             let mode = if mode.is_empty() { String::new() } else { format!("<a:{mode}><a:fillRect {rect}/></a:{mode}>") };
             let fill = if own {
-                format!("<a:blipFill rotWithShape=\"{fixed}\"><a:blip r:embed=\"{id}\"/><a:srcRect {source}/>{mode}</a:blipFill>")
+                format!("<a:blipFill rotWithShape=\"{fixed}\">{image}<a:srcRect {source}/>{mode}</a:blipFill>")
             } else {
                 "<a:grpFill/>".to_string()
             };
@@ -645,11 +656,14 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     let crop = prop::sample::select(vec!["0", "16384f", ".5", "120%", "-1e300", "x"]);
     let holder = prop::sample::select(vec!["pict", "object"]);
     let kind = prop::sample::select(vec!["frame", "tile", "pattern", "solid"]);
-    let vml_filled = (id.clone(), side(), side(), kind, side(), crop.clone(), any::<bool>()).prop_map(|(id, w, h, kind, turn, size, rotate)| {
-        format!(
-            "<w:pict><v:oval style=\"width:{w};height:{h};rotation:{turn}\"><v:fill r:id=\"{id}\" type=\"{kind}\" size=\"0,{size}\" rotate=\"{rotate}\"/></v:oval></w:pict>"
-        )
-    });
+    let vml_filled = (id.clone(), side(), side(), kind, side(), (crop.clone(), crop.clone()), any::<bool>()).prop_map(
+        |(id, w, h, kind, turn, (size, opacity), rotate)| {
+            format!(
+                "<w:pict><v:oval style=\"width:{w};height:{h};rotation:{turn}\"><v:fill r:id=\"{id}\" type=\"{kind}\" size=\"0,{size}\" opacity=\"{opacity}\" \
+                 rotate=\"{rotate}\"/></v:oval></w:pict>"
+            )
+        },
+    );
     let vml = (id, side(), side(), crop, side(), holder).prop_map(|(id, w, h, crop, turn, holder)| {
         format!(
             "<w:{holder}><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:{holder}>"

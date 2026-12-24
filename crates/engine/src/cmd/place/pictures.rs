@@ -2,8 +2,9 @@
 //!
 //! Each picture is one character of the text ([`TextRun::inline`]) that shows a symbol of the
 //! document, named "Picture", "Picture 2" and so on. The symbol holds the picture at the size the
-//! file gives it, cropped, flipped and turned as the file says. The same picture shown several
-//! times is one symbol, and pictures of the same file share its art.
+//! file gives it, cropped, flipped and turned as the file says, and has the file's opacity as its
+//! object opacity. The same picture shown several times is one symbol, and pictures of the same
+//! file share its art.
 //!
 //! These placement rules are VectorCraft's own:
 //!
@@ -46,6 +47,8 @@ pub(super) struct Picture {
     pub(super) turn: f64,
     /// Mirrored left to right, and top to bottom.
     pub(super) flip: (bool, bool),
+    /// From 0, which shows nothing, to 1.
+    pub(super) opacity: f32,
 }
 
 /// A file that pictures show.
@@ -212,6 +215,7 @@ impl Picture {
             node = placed(node, turn);
         }
         node.name = name;
+        node.opacity *= self.opacity;
         (node, k)
     }
 }

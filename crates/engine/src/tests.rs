@@ -60,6 +60,7 @@ mod document_close;
 mod document_move;
 mod docx_headers;
 mod docx_notes;
+mod docx_picture_opacity;
 mod docx_pictures;
 mod docx_shape_fills;
 mod double_click_adds_anchor;

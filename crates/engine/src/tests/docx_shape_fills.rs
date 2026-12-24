@@ -24,7 +24,7 @@ fn left_out(n: usize, why: &str) -> String {
 }
 
 /// The fill of a shape with the picture `rId1`, with `inside` after its image.
-fn picture_fill(inside: &str) -> String {
+pub(super) fn picture_fill(inside: &str) -> String {
     format!(r#"<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="rId1"/>{inside}</a:blipFill>"#)
 }
 
@@ -40,25 +40,25 @@ fn shape_of(kind: &str, (w, h): (u32, u32), turn: &str, fill: &str, text: &str) 
 }
 
 /// A drawing of a rectangle `size` points with the fill `fill`.
-fn filled(size: (u32, u32), fill: &str) -> String {
+pub(super) fn filled(size: (u32, u32), fill: &str) -> String {
     frame("anchor", &shape_of("rect", size, "", fill, ""), size)
 }
 
 /// A VML rectangle with `attrs`, the fill `fill` and `text` in it.
-fn vml(attrs: &str, fill: &str, text: &str) -> String {
+pub(super) fn vml(attrs: &str, fill: &str, text: &str) -> String {
     let text =
         if text.is_empty() { String::new() } else { format!("<v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox>", paragraph(&words(text))) };
     format!("<w:pict><v:rect {attrs}><v:fill {fill}/>{text}</v:rect></w:pict>")
 }
 
 /// A VML rectangle 30 by 15 points with the fill `fill`.
-fn vml_filled(fill: &str) -> String {
+pub(super) fn vml_filled(fill: &str) -> String {
     vml(r#"style="width:30pt;height:15pt""#, fill, "")
 }
 
 /// A document of `body` with one red picture, `rId1`, 20 by 10 pixels, a damaged one, `rIdBad`, and
 /// one outside the package, `rIdOut`.
-fn document(body: &str) -> Vec<u8> {
+pub(super) fn document(body: &str) -> Vec<u8> {
     let rels = [("rId1", "media/image1.png"), ("rIdBad", "media/bad.png"), ("rIdOut", "https://example.com/logo.png")];
     let media: [(&str, &[u8]); 2] = [("word/media/image1.png", &png(20, 10, RED)), ("word/media/bad.png", b"\x89PNG\r\n\x1a\nnot a header")];
     package(&main_part(body), &rels, &media)
