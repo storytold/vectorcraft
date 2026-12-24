@@ -44,6 +44,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::NodeId;
+use vectorcraft_doc::SymbolPart;
 use vectorcraft_doc::inks::shown_gradient_paint;
 
 use super::{Live, active_paint, color_json, proxy_events, try_live_run};
@@ -723,26 +724,54 @@ fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase
 /// the sliders sets the color from the values they show.
 pub(crate) fn set_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) {
     app.ui.color_panel.mode = mode;
-    let selection = app.session.active().map(|st| (st.uid, st.selection.subjects().to_vec()));
+    let selection = app.session.active().map(|st| ViewSelection {
+        uid: st.uid,
+        subjects: st.selection.subjects().to_vec(),
+        symbol_part: st.selection.symbol_part.clone(),
+        on_path_member: st.selection.on_path_member,
+        type_paths: st.selection.is_type_paths(),
+    });
     app.ui.color_mode_view = tgt.color().map(|color| ModeView { colors: vec![(color, tgt.link())], selection });
 }
 
 /// The color a mode was picked for and the selection it had: the panel shows that color in the picked mode although its
 /// own model is another or it is a tint. Any other color shows as [`shown`] says, and so does this one after the
-/// selection changes ([`forget_passed_view`]). Invert and Complement add the color they give ([`recolor`]).
+/// selection changes ([`forget_passed_view`]). Another gradient stop, freeform point or proxy of the same selection that
+/// has this color shows it in the picked mode too. Invert and Complement add the color they give ([`recolor`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ModeView {
     /// The color, then the ones Invert and Complement gave, each with the swatch it is a tint of and the tint.
     colors: Vec<(Color, Option<(String, f32)>)>,
-    /// The front document's id and what its appearance edits act on; `None` with no document open.
-    selection: Option<(u64, Vec<NodeId>)>,
+    /// The selection in the front document; `None` with no document open.
+    selection: Option<ViewSelection>,
+}
+
+/// What a [`ModeView`] was picked with: the front document's id, what its appearance edits act on, the symbol instance
+/// object or Objects on Path member chosen in it, and whether the type paths of type objects are selected.
+#[derive(Clone, Debug, PartialEq, Hash)]
+struct ViewSelection {
+    uid: u64,
+    subjects: Vec<NodeId>,
+    symbol_part: Option<SymbolPart>,
+    on_path_member: Option<NodeId>,
+    type_paths: bool,
 }
 
 impl ModeView {
     /// Whether the selection is the one the mode was picked with.
     fn same_selection(&self, app: &VectorcraftApp) -> bool {
-        let picked = self.selection.as_ref().map(|(uid, ids)| (*uid, ids.as_slice()));
-        picked == app.session.active().map(|st| (st.uid, st.selection.subjects()))
+        match (&self.selection, app.session.active()) {
+            (Some(picked), Some(st)) => {
+                let now = &st.selection;
+                picked.uid == st.uid
+                    && picked.subjects == now.subjects()
+                    && picked.symbol_part == now.symbol_part
+                    && picked.on_path_member == now.on_path_member
+                    && picked.type_paths == now.is_type_paths()
+            }
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Whether the mode was picked for what `tgt` shows now.
@@ -763,7 +792,8 @@ impl MemoProps for ModeView {
 }
 
 /// Drop a [`ModeView`] once the selection is another one, so its color shows in its own model, or as a tint, when it is
-/// selected again. A changed color keeps it: undoing the change shows the same sliders.
+/// selected again. A changed color keeps it: undoing the change shows the same sliders. Runs in each window pass and
+/// after each command, so a selection left and made again between two passes counts as another one.
 pub(crate) fn forget_passed_view(app: &mut VectorcraftApp) {
     if app.ui.color_mode_view.as_ref().is_some_and(|view| !view.same_selection(app)) {
         app.ui.color_mode_view = None;

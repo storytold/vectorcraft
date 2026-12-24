@@ -1176,6 +1176,83 @@ fn a_shift_click_on_the_spectrum_picks_the_mode_after_the_shown_one() {
     assert_eq!((crate::panels::current_paints(&panel.app()), undo_len(&panel.app())), (paints, undo), "and edits nothing");
 }
 
+/// The picked mode lasts while the selection stays, also when what is selected is selected again, and ends once a
+/// command leaves another selection, also when no window pass runs before the objects are selected again. A batch that
+/// ends with the selection it began with keeps it.
+#[test]
+fn a_picked_mode_ends_when_the_selection_was_left_and_made_again() {
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    let object = app.session.active().unwrap().selection.objects[0];
+    let select = json!({"ids": [object.0]});
+    let pick = |app: &mut VectorcraftApp| assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+
+    pick(&mut app);
+    app.run("select.set", select.clone()).unwrap();
+    app.run("paint.setFill", json!({"color": "#cc3344", "keepModel": true})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "cmyk", "the selection stayed");
+    let steps = json!({"commands": [{"command": "select.none"}, {"command": "select.set", "params": select}]});
+    app.run("command.batch", steps).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "cmyk", "a batch that ends with the same selection");
+
+    app.run("select.none", json!({})).unwrap();
+    app.run("select.set", select).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects, [object]);
+    assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "rgb", "two commands");
+}
+
+/// Another object of the same dynamic symbol instance is another selection, although the instance stays selected.
+#[test]
+fn a_picked_mode_ends_at_another_object_of_a_symbol_instance() {
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    let instance = app.run("symbol.new", json!({"name": "Pair", "ids": [a, b], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    for path in [1, 0] {
+        app.run("symbol.instance.selectPart", json!({"id": instance, "path": [path]})).unwrap();
+        assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "rgb", "object {path}");
+    }
+}
+
+/// The type path of a type object is another selection than the type itself, although the object is the same.
+#[test]
+fn a_picked_mode_ends_when_the_type_path_is_selected_instead_of_the_type() {
+    let mut app = app();
+    let text = json!({"x": 10, "y": 80, "area": {"width": 80, "height": 60}, "text": "Hi"});
+    let object = json!({"ids": [app.run("text.create", text).unwrap()["id"]]});
+    for select in ["select.typePath", "select.set"] {
+        app.run(select, object.clone()).unwrap();
+        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    }
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    for select in ["select.typePath", "select.set"] {
+        app.run(select, object.clone()).unwrap();
+        assert_eq!(crate::panels::current_paints(&app).0.color().map(|c| c.to_hex()).as_deref(), Some("#336699"), "{select}");
+        assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], "rgb", "{select}");
+    }
+}
+
+/// The picked mode goes with the color: another stop of the gradient that has it shows the same sliders, and one with
+/// another color shows its own model.
+#[test]
+fn a_picked_mode_shows_on_every_stop_of_that_color() {
+    let mut app = app();
+    let stops = json!([{"offset": 0, "color": "#336699"}, {"offset": 0.5, "color": "#336699"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap();
+    for (index, mode) in [(1, ColorPanelMode::CmykSliders), (2, ColorPanelMode::RgbSliders), (0, ColorPanelMode::CmykSliders)] {
+        app.run("gradient.selectStop", json!({"index": index})).unwrap();
+        assert!(matches!(target_now(&app), Target::Stop { .. }));
+        assert_eq!(shown_mode(&app), Some(mode), "stop {index}");
+    }
+}
+
 /// A tint of a global swatch shows its values in the picked mode and keeps its link. The Tint row comes back when the
 /// object is selected again, and an edit in the sliders makes it a process color.
 #[test]
@@ -1191,7 +1268,6 @@ fn a_mode_pick_keeps_a_tints_swatch_link_until_an_edit() {
     assert_eq!((crate::panels::current_paints(&app), undo_len(&app)), (paints, undo), "the link and the tint stay");
 
     app.run("select.none", json!({})).unwrap();
-    forget_passed_view(&mut app);
     app.run("select.set", json!({"ids": [object]})).unwrap();
     assert!(matches!(shown(&app, &target_now(&app)), ColorPanelShown::Tint(_)), "selected again, it is a tint");
 
