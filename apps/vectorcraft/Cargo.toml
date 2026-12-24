@@ -17,6 +17,7 @@ accessibility = ["eframe/accesskit"]
 [dependencies]
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
 vectorcraft-ui-egui = { workspace = true }
+vectorcraft-format = { workspace = true }
 vectorcraft-overlay-gpu = { workspace = true, optional = true }
 vectorcraft-text = { workspace = true }
 # Shared across the Craft suite: the UI runtime and its eframe hooks, settings, control server, file dialogs, the window
@@ -133,7 +134,6 @@ x11rb = { version = "0.13", default-features = false }
 winresource = "0.1"
 
 [dev-dependencies]
-vectorcraft-format = { workspace = true }
 tempfile = "3"
 # `ui-testing` has the framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 # vectorcraft-ui-egui's tests turn on `screen-testing`; it is here for the reason given below.

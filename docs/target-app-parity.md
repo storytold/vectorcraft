@@ -1,6 +1,6 @@
 # Parity with Adobe Illustrator
 
-Native saves on Unix flush the destination directory after writing or replacing a file. If the directory cannot be flushed, the save returns an error stating that the file was written.
+Native saves on Unix flush the destination directory after writing or replacing a file. If the directory cannot be flushed, the save returns an error stating that the file was written. A flush that has not answered after two seconds does not hold the save, which is then reported as done although a power failure or system crash can still undo it; a later error from the flush is not reported. If the system cannot start a thread for the flush, the save waits for as long as the flush takes.
 
 > Status-bar snapping quick access (#8687, #8779): the bottom right offers Smart Guides, Snap to Point and Snap to Grid toggles plus the same live Snapping menu as the Control bar. Both use existing commands. Framework fit ranks omit the direct group first, then the dropdown, before the existing readouts or core status content narrow. The native buttons expose their current selected state. Scores and estimates are unchanged.
 > **Assessment last reviewed:** 2026-12-23 (feature areas; the other dimensions 2026-10-10) · [Progress notes](progress/) · [Feature revisions](#feature-revisions) · [Revision history](#revision-history)

@@ -2831,7 +2831,12 @@ content into the destination. The copy path keeps a flushed copy of any existing
 A failure during that copy reports the locations of the new content and any saved original.
 Only the images the document uses are written, and document keys written by a newer version are kept.
 On Unix, a save flushes the destination directory after writing or replacing the file. If that flush fails,
-the save reports an error stating that the file was written.
+the save reports an error stating that the file was written. A flush that has not answered after two seconds
+does not hold the save: the save is reported as done, and until the flush answers, further saves in that directory do not wait for one.
+The file is whole then, but a power failure or system crash can still undo the change, and a later error from the flush is not reported.
+When several saves at once have stopped waiting for their flushes, the first flush to answer is enough: a later save then flushes
+the directory again and waits up to two seconds for it, even if another flush has still not answered.
+If the system cannot start a thread for the flush, the save waits for as long as the flush takes.
 An uncompressed file is indented JSON when the document has at most 2,000 layers and objects and the indented
 document, as the chosen version writes it, is at most 1 MiB; otherwise the file is compact JSON.
 
@@ -7037,6 +7042,8 @@ rules for these objects:
 - On Unix, `closeFile()` flushes the destination folder after writing the packet. If that flush fails,
   it throws `Script file could not be written`, and the file already contains the replacement packet.
   Open readers use that packet, `written` names the file, and the `XMPFile` keeps its pending packet for retry.
+  A flush that has not answered after two seconds is not an error, and an error it gives later is not reported.
+  If the system cannot start a thread for the flush, `closeFile()` waits for as long as the flush takes.
 - Registered namespace storage and expanded XML values count toward the script's heap limit.
   `canPutXMP` checks string packets without retaining their expanded XML values.
   Pending packets count once toward that limit. Library installation checks its members before
