@@ -149,6 +149,24 @@ fn assigned_object_opacity_keys_set_the_selection_and_undo() {
     assert!(node.get("opacityPct").is_none());
 }
 
+/// The digit keys belong to the raw develop dialog's ratings and labels. With the dialog closed they do nothing, while
+/// the key of one of the app's own commands that can't run still says why.
+#[test]
+fn the_raw_develop_rating_keys_do_nothing_while_its_dialog_is_closed() {
+    let mut app = new_app();
+    let ctx = ready(&mut app);
+    let mut status_after = |key, mods| {
+        app.ui.status.clear();
+        key_frame(&mut app, &ctx, tap(key, mods));
+        key_frame(&mut app, &ctx, vec![]);
+        app.ui.status.clone()
+    };
+    for key in [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9] {
+        assert_eq!(status_after(key, Modifiers::NONE), "", "{key:?}");
+    }
+    assert_ne!(status_after(Key::G, cmd()), "", "Group with nothing selected says why it can't run");
+}
+
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
