@@ -1014,7 +1014,9 @@ impl<'a> Reader<'a> {
         {
             head.pattern_space = true;
         }
-        if let Some(text) = o.text(crate::ai_editing::OVERRIDES_KEY)
+        // Another app that changes an instance VectorCraft wrote may keep this entry as it was.
+        if o.get(super::dynamic::CHANGES).is_none()
+            && let Some(text) = o.text(crate::ai_editing::OVERRIDES_KEY)
             && let Some(bytes) = crate::ai_editing::hex_decode(&text)
             && let Ok(list) = serde_json::from_slice::<Vec<vectorcraft_doc::SymbolOverride>>(&bytes)
             && let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))

@@ -34,6 +34,7 @@ pub fn is_loss(note: &str) -> bool {
         || crate::import::is_graphic_style_tile_loss(note)
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
+        || note == ai::INSTANCE_CHANGES_LEFT_OUT
         || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
             .iter()
             .any(|n| note.starts_with(n))
