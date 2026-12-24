@@ -53,6 +53,17 @@ impl Parts {
         self.several |= self.paints;
         self.paints = true;
     }
+
+    /// What `look` adds, apart from what was found before. How it meets the art below counts here
+    /// too, but its paints don't.
+    fn inside(&mut self, look: impl FnOnce(&mut Self)) -> Self {
+        let mut inner = Self { paints: false, several: self.several, overprints: false, blends_inside: false, left: self.left, depth: self.depth };
+        look(&mut inner);
+        self.left = inner.left;
+        self.overprints |= inner.overprints;
+        self.blends_inside |= inner.blends_inside;
+        inner
+    }
 }
 
 impl Exporter<'_> {
@@ -90,7 +101,13 @@ impl Exporter<'_> {
         match &n.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.row_parts(n, parts),
-            NodeKind::Text(t) => self.text_parts(n, t, parts),
+            NodeKind::Text(t) => {
+                let text = parts.inside(|parts| self.text_parts(n, t, parts));
+                if text.paints {
+                    parts.paint();
+                }
+                parts.several |= text.several;
+            }
             NodeKind::Image(_) if !n.is_distorted_image() => {
                 parts.paint();
                 parts.overprints |= n.colorize_overprints();
@@ -177,6 +194,10 @@ impl Exporter<'_> {
         if isolates || n.opacity < 1.0 || n.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
             // A group already: one painting operation, whatever it holds.
             parts.paint();
+            // The group of an opacity mask alone doesn't isolate: what it holds meets the art below.
+            if !isolates && n.opacity >= 1.0 {
+                parts.inside(|parts| self.object_parts(n, parts));
+            }
             return;
         }
         self.object_parts(n, parts);
@@ -244,7 +265,11 @@ impl Exporter<'_> {
         // characters have them.
         if !parts.several {
             let (_, layout) = super::text_layout(self.doc, t);
-            parts.several = layout.glyphs.iter().any(|g| g.colour.is_some() || (g.image.is_some() && layout.glyphs.len() > 1));
+            // An image glyph counts with its run's fill. One in a run without a fill paints by itself.
+            if layout.glyphs.iter().any(|g| g.image.is_some() && t.runs.get(g.run).is_none_or(|r| r.style.fill.is_none())) {
+                parts.paint();
+            }
+            parts.several |= layout.glyphs.iter().any(|g| g.colour.is_some() || (g.image.is_some() && layout.glyphs.len() > 1));
         }
     }
 

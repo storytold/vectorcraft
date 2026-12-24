@@ -215,3 +215,44 @@ fn an_overprint_in_tiles_drawn_one_by_one_is_in_no_isolated_group() {
         assert_eq!((t.contains("/OPtrue"), t.contains("/Itrue")), (overprints, !overprints), "{t}");
     }
 }
+
+/// How many isolated groups the file of `n` in Difference over the page has.
+fn isolated_groups(d: Document, n: Node) -> usize {
+    text(&over_page(d, n, BlendMode::Difference)).matches("/Itrue").count()
+}
+
+/// An opacity mask doesn't isolate, so an overprint in a masked object of a symbol keeps the inks
+/// below the instance, as it does without the mask.
+#[test]
+fn an_overprint_behind_an_opacity_mask_is_in_no_isolated_group() {
+    let groups = [false, true].map(|overprints| {
+        let mut masked = square(solid(YELLOW), false);
+        if let Some(f) = masked.appearance.fill_mut() {
+            f.overprint = overprints;
+        }
+        let mask = vectorcraft_doc::OpacityMask::new(square(solid([255; 3]), false), true);
+        let mut d = page();
+        let n = instance(&mut d, vec![masked.with_mask(Some(Box::new(mask))), square(solid(BLUE), false)]);
+        isolated_groups(d, n)
+    });
+    assert_eq!(groups[0], groups[1] + 1, "the instance's group isolates only without the overprint");
+}
+
+/// Two type objects without a fill, each with one color bitmap glyph, paint twice: a symbol that
+/// holds both is a group, and one that holds one is not.
+#[test]
+fn bitmap_glyphs_in_separate_type_objects_paint_apart() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
+
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(true).unwrap());
+    let glyph = |x: f64| {
+        let style = CharStyle { font_family: colour_bitmap_family(true).into(), size: 40.0, fill: Paint::None, ..Default::default() };
+        Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 70.0), &COLOUR_CHAR.to_string(), style))))
+    };
+    let groups = [vec![glyph(20.0)], vec![glyph(20.0), glyph(40.0)]].map(|glyphs| {
+        let mut d = page();
+        let n = instance(&mut d, glyphs);
+        isolated_groups(d, n)
+    });
+    assert_eq!(groups[1], groups[0] + 1);
+}
