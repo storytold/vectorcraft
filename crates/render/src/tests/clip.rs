@@ -58,6 +58,45 @@ fn even_odd_star_clips_with_an_empty_centre() {
     assert_eq!(r.pixel(50, 12), BLACK, "a point");
 }
 
+/// A clipping path's 8 pt stroke that Scale Strokes & Effects draws at 16 pt reaches 8 pt outside
+/// the path in the live document and in the document an export writes.
+#[test]
+fn a_clipping_paths_stroke_scales_with_its_transform_as_an_export_draws_it() {
+    let square = || rect(Rect::new(30.0, 30.0, 70.0, 70.0));
+    for (compound, own) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut clip = Arc::unwrap_or_clone(path(&mut d, square(), FillRule::NonZero));
+        if compound {
+            clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(clip)], rule: FillRule::NonZero });
+        } else {
+            clip.set_clipping_path(true);
+        }
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+        let scale = vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"scaleH": 200, "scaleV": 200, "objects": false, "strokes": true}),
+            visible: true,
+        };
+        if own {
+            clip.appearance.effects.push(scale);
+        } else {
+            clip.appearance.stroke_mut().unwrap().effects.push(scale);
+        }
+        let art = path(&mut d, square(), FillRule::NonZero);
+        let g = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), art], clip: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, g).unwrap();
+        for (what, d) in [("canvas", &d), ("export", &vectorcraft_effects::bake_document(&d).unwrap())] {
+            let r = Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+            assert_eq!(r.pixel(24, 50), BLACK, "{what}, compound {compound}, own {own}: 6 pt outside the path");
+            assert_eq!(r.pixel(19, 50), CLEAR, "{what}, compound {compound}, own {own}: past the scaled stroke");
+        }
+        // A view that shows only the part of the stroke past its own 8 pt still draws it.
+        let r = Renderer::new().render(&d, 3, 10, Affine::translate((-22.0, -45.0)), &RenderOptions::default());
+        assert_eq!(r.pixel(1, 5), BLACK, "compound {compound}, own {own}: a view of the scaled stroke's edge");
+    }
+}
+
 #[test]
 fn group_clip_is_the_union_of_its_members() {
     let mut d = Document::new(100.0, 100.0);
