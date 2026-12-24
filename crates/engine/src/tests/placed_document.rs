@@ -3876,10 +3876,12 @@ fn expanding_an_envelope_or_compound_shape_that_clips_keeps_the_frames_of_placed
         turned.transform(Affine::translate((100.0, 0.0)) * Affine::rotate_about(0.4, Point::new(200.0, 150.0)), false);
         Node::new(d.alloc_id(), NodeKind::Blend { children: vec![n.into(), turned.into()], spec: Default::default() })
     };
-    for (blended, effect) in [(false, false), (true, false), (false, true)] {
-        let what = match (blended, effect) {
-            (true, _) => "an envelope of a blend",
-            (_, true) => "an envelope of a document with an effect",
+    // A symbol instance beside the document adds nothing to the region and stays an instance.
+    for (blended, effect, beside) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        let what = match (blended, effect, beside) {
+            (true, _, _) => "an envelope of a blend",
+            (_, true, _) => "an envelope of a document with an effect",
+            (_, _, true) => "an envelope of a document and an instance",
             _ => "an envelope",
         };
         let clip = |d: &mut Document, mut n: Node| {
@@ -3887,7 +3889,13 @@ fn expanding_an_envelope_or_compound_shape_that_clips_keeps_the_frames_of_placed
                 let params = json!({"moveH": 30.0});
                 n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
             }
-            let content = if blended { blend(d, n) } else { n };
+            let mut content = if blended { blend(d, n) } else { n };
+            if beside {
+                let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(BLUE));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: art.into() });
+                let mark = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((195.0, 145.0)) });
+                content = Node::group(d.alloc_id(), vec![content.into(), mark.into()]);
+            }
             envelope(d, content)
         };
         let (mut s, [holder, clip, shown]) = clipped(&clip, &envelope);
@@ -3904,6 +3912,8 @@ fn expanding_an_envelope_or_compound_shape_that_clips_keeps_the_frames_of_placed
         };
         let red = |n: &Node| n.path_data().is_some() && n.appearance.fill().is_some_and(|f| !f.paint.is_none());
         assert!(count(clip, red) >= if blended { 4 } else { 2 }, "{what}: the art stays");
+        let instances = count(clip, |n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        assert_eq!(instances, usize::from(beside), "{what}: the instance");
         assert_eq!((count(shown, red), count(shown, |n| n.clips())), (2, 0), "{what}: the clipped envelope");
     }
 

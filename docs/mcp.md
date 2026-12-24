@@ -12027,7 +12027,8 @@ Object › Expand lays out nested Repeats before turning their sampled symbol co
 Repeat Expand leaves nested Repeats live and keeps their placed samples through unrelated edits to other layer objects.
 If the edit's automatic Text Wrap passes exceed their shared work limit, the edit is refused and the previous artwork is restored.
 Symbol copies with sampled colors become editable artwork, including nested symbol art. Sampled copies in perspective
-or with visible effects on their own fills or strokes stay linked. Both commands return their IDs, including copies
+or with visible effects on their own fills or strokes stay linked, and so do those in a clipping path, where a symbol
+instance adds nothing to the region. Both commands return their IDs, including copies
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
 final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
@@ -13088,7 +13089,9 @@ art, or the instance's own, paint onto it.
 `object.expand {object?, fill?, stroke?, gradient?, steps?}` (Object → Expand…) turns the selection into plain art in
 one undo step. `object` (on by default) turns the symbol instances in the selection without effects (on the instance
 or on its fills and strokes) and not in perspective, those in a placed document's art included, into their art as `symbol.breakLink` places it (the instances
-that art holds stay instances; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
+that art holds stay instances; an instance that is a clipping path or in one, where it adds nothing to the region,
+stays an instance too: one in an envelope there stays undistorted, and a repeat's copies with sampled colors stay
+linked; a hidden or locked instance's art stays hidden or locked), outlines type, turns live shapes into paths, turns gradient meshes, those in blends, repeats and envelopes included,
 into groups of flat-colored pieces in their place in the stacking order (as `object.mesh.expand` does) and bakes effects.
 Blends become groups of their steps, and the blends inside those steps also become groups. Blends in the opacity mask
 art of an expanded object stay live. If these blends would exceed the shared generation limit, Expand returns an error and leaves the artwork as it was.
@@ -18337,8 +18340,9 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. In a clipping path the copy is clipped to the placed document's frame, by which
-the path keeps clipping. A tint or gradient swatch linked to a swatch that the document defines
+the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
+everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
+clipping path, by which the path keeps clipping. A tint or gradient swatch linked to a swatch that the document defines
 differently joins without that link. Another editable copy of the file uses the swatches, images, patterns and
 brushes that the first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
@@ -24733,6 +24737,9 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
+Both turn the symbol instances in an envelope into their distorted art, except in a clipping path, where an instance adds
+nothing to the region and stays an undistorted instance. That holds for an envelope that is a clipping path or in one,
+also inside another envelope, and for the clipping path of a clip group in an envelope.
 In a clipping path, `object.envelope.expand` clips the art of placed documents in the envelope to their distorted frames,
 by which the path keeps clipping. A clip group in the envelope keeps its own clipping path, and the art of the placed
 documents that it clips gets no clip group of its own.

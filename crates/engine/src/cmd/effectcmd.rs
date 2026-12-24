@@ -1569,6 +1569,9 @@ impl RasterBudget {
 struct AppearanceSkip {
     other: HashSet<NodeId>,
     sampled: HashSet<NodeId>,
+    /// Linked sampled symbols that add nothing to a clipping region. Only their ids are followed:
+    /// the clipping path that holds them expands, and they stay instances in it.
+    sampled_in_clip: HashSet<NodeId>,
     sampled_copies: Vec<NodeId>,
     /// Is this a trial of a clipping path's paint alone, which is undone?
     clip_trial: bool,
@@ -1586,6 +1589,9 @@ impl AppearanceSkip {
     fn copied(&mut self, old: NodeId, new: NodeId) {
         if self.sampled.contains(&old) {
             self.sampled.insert(new);
+            self.sampled_copies.push(new);
+        } else if self.sampled_in_clip.contains(&old) {
+            self.sampled_in_clip.insert(new);
             self.sampled_copies.push(new);
         } else if self.other.contains(&old) {
             self.other.insert(new);
@@ -2640,9 +2646,13 @@ pub(super) fn expand_appearance_except(s: &mut Session, p: &Value, linked: &mut 
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
-/// sampled copies `linked` lists linked.
+/// sampled copies `linked` lists linked. A clipping path that holds a copy linked only because it
+/// adds nothing to the region expands as it does with any other symbol instance in it.
 fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<NodeId>, select_paint: bool) -> Result<Value> {
-    let keep: HashSet<_> = linked.iter().copied().collect();
+    let doc = &s.doc()?.doc;
+    // Mask art is not in the document's node index.
+    let (keep, sampled_in_clip): (HashSet<_>, HashSet<_>) =
+        linked.iter().copied().partition(|id| doc.node(*id).is_none_or(super::brushsym::sampled_instance_stays_linked));
     // In Safe Mode a plug-in effect draws nothing: expanding it would drop the effect and keep the
     // geometry it hasn't changed.
     if vectorcraft_plugins::safe_mode::active() {
@@ -2684,8 +2694,12 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
         // art into that art, which draws it, so that art has no place to go back to.
-        let mut skip =
-            AppearanceSkip { other: super::appearance::design_art_in(d, &roots).into_iter().collect(), sampled: keep, ..Default::default() };
+        let mut skip = AppearanceSkip {
+            other: super::appearance::design_art_in(d, &roots).into_iter().collect(),
+            sampled: keep,
+            sampled_in_clip,
+            ..Default::default()
+        };
         // A dimension selected with the art it measures keeps its own lines and label: it is out
         // of the document while the art expands.
         let lifted = super::dimension::lift(d, &roots);

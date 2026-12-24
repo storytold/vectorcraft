@@ -52,9 +52,9 @@ use symbolism::symbol_set_density;
 pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
-    DEFAULT_SPRAY_DENSITY, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance, expand_instances_under,
-    expandable_instances, expands_as_drawn, instance_in_place, natural_size, normalize, place_xf, sampled_instance_stays_linked, set_natural_size,
-    set_symbol, store_symbol, stored_natural_size,
+    DEFAULT_SPRAY_DENSITY, InstanceClip, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance,
+    expand_instances_under, expandable_instances, expands_as_drawn, instance_in_place, natural_size, normalize, place_xf,
+    sampled_instance_stays_linked, set_natural_size, set_symbol, store_symbol, stored_natural_size,
 };
 use symbols::{
     symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,

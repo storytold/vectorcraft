@@ -105,6 +105,11 @@ pub struct Hooks<'a> {
     /// ([`Node::with_framed_placed_art`]): Expand in a clipping path. Art that a clip group in the
     /// envelope clips adds nothing to the region, so it is given as elsewhere.
     pub frame_placed: bool,
+    /// The art being evaluated is what a clip group clips, in Expand of an envelope that supplies a
+    /// clipping region: a placed document gives its painted art instead of its frame, and type keeps
+    /// its painted frame, also with [`Self::clipping`] set.
+    #[doc(hidden)]
+    pub clipped_art: bool,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
     /// it draws with effects of its own (`None` when it has none). It is not asked for the object
     /// that call is given, whose effects stay with the caller, nor in a clipping path, nor for the
@@ -146,7 +151,7 @@ impl Hooks<'_> {
     /// supply a region, so strokes stay strokes and pattern fills stay paint there.
     fn member(self, is_clip: bool) -> Self {
         let hooks = self.child().with_clipping(|clipping| clipping || is_clip);
-        if is_clip { hooks.keeping_paint() } else { hooks }
+        if is_clip { Self { clipped_art: false, ..hooks.keeping_paint() } } else { hooks }
     }
 
     /// The hooks of a clipping path in place of those of painted art, which
@@ -158,7 +163,12 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        let hooks = Self { frame_placed: false, ..self.child().with_clipping(|_| false) };
+        self.child().painted_art()
+    }
+
+    /// The hooks for painted art, in a clipping path too: those that [`Self::painted_hooks`] keeps.
+    fn painted_art(self) -> Self {
+        let hooks = Self { frame_placed: false, clipped_art: false, ..self.with_clipping(|_| false) };
         let Some((appearance, pattern, outline_clip)) = hooks.painted_hooks else { return hooks };
         Self { appearance, pattern, outline_clip, painted_hooks: None, ..hooks }
     }
@@ -184,7 +194,7 @@ impl Hooks<'_> {
         match self.outline_at_depth {
             Some(o) => (o.outline)(n, o.level, o.clipping),
             None => {
-                let clip = self.outline_clip.filter(|_| self.clipping && matches!(n.kind, NodeKind::Text(_)));
+                let clip = self.outline_clip.filter(|_| self.clipping && !self.clipped_art && matches!(n.kind, NodeKind::Text(_)));
                 clip.or(self.outline).and_then(|h| h(n))
             }
         }
@@ -363,7 +373,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // Only the clipping path of a clip group adds to a region, and it gives placed documents as frames.
     let unframed;
     let w = if w.hooks.frame_placed && n.clips() {
-        unframed = Warper { hooks: Hooks { frame_placed: false, ..w.hooks }, ..*w };
+        unframed = Warper { hooks: Hooks { frame_placed: false, clipped_art: true, ..w.hooks }, ..*w };
         &unframed
     } else {
         w
@@ -426,7 +436,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_group_hooks(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => {
+            let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
+            return Warper { hooks, ..*w }.map_generated(&expanded_group_hooks(n, hooks), before);
+        }
         _ => {}
     }
     map_plain_node(n, w)
