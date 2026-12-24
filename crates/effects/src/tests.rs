@@ -5,6 +5,7 @@ use vectorcraft_doc::Effect;
 use super::*;
 
 mod clipfx;
+mod envelopefx;
 mod imageoutline;
 mod loneanchor;
 mod maskart;

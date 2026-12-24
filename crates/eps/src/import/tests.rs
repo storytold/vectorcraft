@@ -241,6 +241,34 @@ pub(super) fn all(d: &Document) -> Vec<Arc<Node>> {
     out
 }
 
+/// A clip repeated at once with nothing drawn in it is an open path that nothing paints, which the
+/// writer holds that way. Two clips to one path in any other case clip.
+#[test]
+fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
+    const PATH: &str = "newpath 10 10 moveto 50 10 lineto 50 50 lineto";
+    const DRAW: &str = "newpath 0 0 60 60 rectfill";
+    let clip_groups = |body: &str| {
+        let clips = |n: &&Arc<Node>| matches!(n.kind, NodeKind::Group { clip: true, .. });
+        all(&read(body).document).iter().filter(clips).count()
+    };
+    let unpainted = read(&format!("gsave {PATH} clip {PATH} clip grestore"));
+    let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
+    let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
+    assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // A state saved and restored inside the clips does not end them: they hold what is drawn next.
+    let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
+    let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();
+    assert!(!all(&nested.document).iter().any(unpainted));
+    // The first clip is no longer in force.
+    for undone in ["save SET restore", "SET initclip", "clipsave SET cliprestore", "gsave gsave SET grestoreall"] {
+        let first = undone.replace("SET", &format!("{PATH} clip newpath"));
+        assert_eq!(clip_groups(&format!("{first} {PATH} clip {DRAW}")), 1, "{undone}");
+    }
+    // The even-odd clip can leave out areas the first one has.
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} eoclip {DRAW}")), 2);
+    assert_eq!(clip_groups(&format!("{PATH} clip {PATH} clip {DRAW}")), 1, "both clip to one area");
+}
+
 pub(super) fn fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().find_map(|i| match i {
         AppearanceItem::Fill(f) => Some(&f.paint),
