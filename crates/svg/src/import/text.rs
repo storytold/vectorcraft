@@ -21,6 +21,9 @@
 //! absolute `x` that moves down by at least half a line starts a new line (the leading becomes the
 //! line spacing), other vertical moves become baseline shift, horizontal moves become kerning (an
 //! absolute `x` is measured against the laid-out text), and rotations become character rotation.
+//! Type placed by another baseline than the alphabetic one (`dominant-baseline`,
+//! `alignment-baseline`) moves by the distance between them, and characters whose distance differs
+//! from their line's first take the difference as baseline shift.
 //! `<textPath>` becomes type on a path; vertical `writing-mode` becomes type on a vertical path.
 //!
 //! Type takes the size it draws at: the scale of the transforms and `viewBox` above a `<text>`
@@ -219,6 +222,24 @@ fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<
     Some((first.to_string(), None))
 }
 
+/// How far the baseline named `keyword` is above the alphabetic one, as shares of the font's ascent,
+/// descent and x-height: where Chromium and Firefox put it (SVG 1.1 §10.9.2,
+/// https://www.w3.org/TR/SVG11/text.html#BaselineAlignmentProperties, and CSS Inline 3 §4.2,
+/// https://www.w3.org/TR/css-inline-3/#dominant-baseline-property). `None` for the values that name
+/// no baseline of their own (`auto`, `baseline`) and those CSS ignores.
+fn baseline_height(keyword: &str) -> Option<[f64; 3]> {
+    Some(match keyword {
+        "alphabetic" => [0.0, 0.0, 0.0],
+        "middle" => [0.0, 0.0, 0.5],
+        "central" => [0.5, -0.5, 0.0],
+        "mathematical" => [0.5, 0.0, 0.0],
+        "hanging" => [0.8, 0.0, 0.0],
+        "text-before-edge" | "text-top" => [1.0, 0.0, 0.0],
+        "text-after-edge" | "text-bottom" | "ideographic" => [0.0, -1.0, 0.0],
+        _ => return None,
+    })
+}
+
 /// The axis settings of a `font-variation-settings` value (`"wght" 650, "wdth" 87.5`), by tag:
 /// none for `normal` and `initial`. `None` when an item isn't a quoted tag of four printable ASCII
 /// characters and a finite number, as CSS then ignores the declaration.
@@ -256,6 +277,9 @@ struct ElemStyle {
     stroke: Option<String>,
     /// Extra space after each space character (`word-spacing`).
     word_spacing: f64,
+    /// How far the alphabetic baseline is below the point the characters are placed at
+    /// ([`Ctx::drop`]); `None` where no baseline is asked for.
+    drop: Option<f64>,
     /// `paint-order` paints the stroke before the fill.
     stroke_first: bool,
     /// What its characters' Character Direction ([`Ctx::elem`]) leaves out of the file's
@@ -1205,9 +1229,56 @@ impl Ctx {
         let order = self.prop(n, "paint-order").and_then(|v| svgtypes::PaintOrder::from_str(&v).ok()).unwrap_or_default().order;
         let at = |k| order.iter().position(|o| *o == k);
         let stroke_first = at(svgtypes::PaintOrderKind::Stroke) < at(svgtypes::PaintOrderKind::Fill);
-        let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, stroke_first, bidi_notes });
+        let drop = self.drop(n, &st);
+        let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, drop, stroke_first, bidi_notes });
         self.elems.borrow_mut().insert(n.id(), e.clone());
         e
+    }
+
+    /// How far the alphabetic baseline of the characters of element `n`, in style `st`, is below the
+    /// point they are placed at: the height of the baseline its `alignment-baseline` or
+    /// `dominant-baseline` puts there ([`Self::baseline`]). `None` when they name none.
+    fn drop(&self, n: XNode, st: &CharStyle) -> Option<f64> {
+        let [ascent, descent, x_height] = self.baseline(n)?;
+        // Without the font, the proportions the layout gives its box.
+        let (a, d, x) = FontDb::global().style_face(st).map_or((0.8, 0.2, 0.5), |f| {
+            let ((a, d), em) = (f.vertical_metrics(), f.units_per_em());
+            (a / em, d / em, f.x_height() / em)
+        });
+        Some((ascent * a + descent * d + x_height * x) * st.size)
+    }
+
+    /// The baseline ([`baseline_height`]) of element `n` that sits where its characters are placed:
+    /// the one its own `alignment-baseline` names, else that of its `dominant-baseline`, which is
+    /// inherited. Each element's characters are placed by its own values, as Chromium does. `auto` is
+    /// the alphabetic baseline on the `<text>` and around it, and the parent's inside it.
+    fn baseline(&self, n: XNode) -> Option<[f64; 3]> {
+        // An attribute in another application's namespace (`x:dominant-baseline`) is none of these.
+        let attribute = |a: XNode, name: &str| a.attributes().find(|t| t.name() == name && t.namespace().is_none()).map(|t| t.value().to_string());
+        let own = |a: XNode, name: &str| {
+            let value = self.css.declared(a).get(name).cloned().or_else(|| attribute(a, name));
+            value.map(|v| v.trim().to_ascii_lowercase())
+        };
+        let aligned = self.lineage(n).map(|a| own(a, "alignment-baseline")).find(|v| v.as_deref() != Some("inherit")).flatten();
+        let aligned = match aligned.as_deref() {
+            // SVG 1.1's names for the edges of the line box.
+            Some("before-edge") => baseline_height("text-before-edge"),
+            Some("after-edge") => baseline_height("text-after-edge"),
+            v => v.and_then(baseline_height),
+        };
+        if aligned.is_some() {
+            return aligned;
+        }
+        let mut inside = true;
+        for a in self.lineage(n) {
+            inside &= a.tag_name().name() != "text";
+            let Some(v) = own(a, "dominant-baseline") else { continue };
+            let height = baseline_height(&v);
+            if height.is_some() || (!inside && matches!(v.as_str(), "auto" | "initial")) {
+                return height;
+            }
+        }
+        None
     }
 
     /// The computed `unicode-bidi` of element `n`, in lowercase. It is not inherited: `normal`
@@ -1660,6 +1731,16 @@ impl Ctx {
         }
         warnings.extend(bidi_notes.into_iter().map(|note| format!("{label}: {note}")));
         let under = stroke_under(&mut cells, label, warnings);
+        // How far each character's alphabetic baseline is below its place.
+        let mut drops: Vec<Option<f64>> = cs.chars.iter().map(|(_, el)| self.elem(*el).drop).collect();
+        // White space that asks for no baseline, as between two `<tspan>`s that do, goes with the
+        // character before it.
+        for i in 1..n {
+            if drops[i].is_none() && cs.chars[i].0.is_whitespace() {
+                drops[i] = drops[i - 1];
+            }
+        }
+        let drop: Vec<f64> = drops.iter().map(|d| d.unwrap_or(0.0)).collect();
 
         let path = cs.path.and_then(|tp| match self.text_path(xml, tp) {
             Some(p) => Some((tp, p)),
@@ -1714,7 +1795,7 @@ impl Ctx {
             let mut off = 0.0;
             for i in 0..n {
                 off -= dy[i];
-                cells[i].style.baseline_shift += off;
+                cells[i].style.baseline_shift += off - drop[i];
                 if i > 0 {
                     cells[i - 1].kern += dx[i];
                 }
@@ -1820,7 +1901,12 @@ impl Ctx {
             let width: f64 = lay.glyphs.iter().map(|g| g.advance).sum();
             // Glyphs turn 90° clockwise; centre the em box on the column (SVG's central baseline).
             let centre = lay.lines.first().map_or(0.0, |l| (l.ascent - l.descent) / 2.0);
-            let (x0, y0) = (finite(x[0].unwrap_or(0.0) - centre), finite(y[0].unwrap_or(0.0) + dy[0] - anchor * width));
+            // Unless another baseline is asked for: its characters then sit across from the first's.
+            let first = drops[0].unwrap_or(centre);
+            for (c, d) in cells.iter_mut().zip(&drops) {
+                c.style.baseline_shift += first - d.unwrap_or(centre);
+            }
+            let (x0, y0) = (finite(x[0].unwrap_or(0.0) - first), finite(y[0].unwrap_or(0.0) + dy[0] - anchor * width));
             let mut bp = BezPath::new();
             bp.move_to((x0, y0));
             bp.line_to((x0, y0 + width + 1.0));
@@ -1829,12 +1915,12 @@ impl Ctx {
         } else {
             let whole = cells.clone();
             let mut ys = vec![];
-            let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &anchor_of, &pin, &mut obj, &mut ys);
+            let (b, p, unplaced) = place(&mut cells, &x, &y, &dx, &dy, &drop, &anchor_of, &pin, &mut obj, &mut ys);
             (breaks, para_styles) = (b, p);
             if !unplaced.is_empty() {
                 // One object cannot put every absolutely placed character on its x: the text becomes
                 // several, the first of them `obj`.
-                let mut pieces = split(&whole, &x, &y, &dx, &dy, &ys, &anchor_of, &pin, unplaced).into_iter();
+                let mut pieces = split(&whole, &x, &y, &dx, &dy, &drop, &ys, &anchor_of, &pin, unplaced).into_iter();
                 if let Some(first) = pieces.next() {
                     (obj, cells, breaks, para_styles) = (first.obj, first.cells, first.breaks, first.paras);
                 }
@@ -1954,7 +2040,8 @@ fn leading_tolerance(spacing: f64) -> f64 {
 
 /// Point type `obj` of `cells` placed by the positioning lists ([`lines`]): sets its justification
 /// and transform, and returns its line breaks, its paragraph styles and the absolutely placed
-/// characters kerning cannot put on their x. `ys` takes each character's line baseline and y.
+/// characters kerning cannot put on their x. `drop` is how far each character's baseline is below its
+/// y ([`Ctx::drop`]). `ys` takes each character's line baseline and y, without it.
 #[allow(clippy::too_many_arguments)]
 fn place(
     cells: &mut [Cell],
@@ -1962,6 +2049,7 @@ fn place(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
     obj: &mut TextObject,
@@ -1970,9 +2058,9 @@ fn place(
     let mut breaks = vec![];
     let mut para_styles = vec![];
     let origin = Point::new(x[0].unwrap_or(0.0) + dx[0], y[0].unwrap_or(0.0) + dy[0]);
-    let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, anchor_of, pin, origin.x, &mut breaks, ys);
+    let (justify, left, starts, unplaced) = lines(cells, x, y, dx, dy, drop, anchor_of, pin, origin.x, &mut breaks, ys);
     obj.para.justify = justify;
-    obj.xf = Affine::translate((finite(left), finite(origin.y)));
+    obj.xf = Affine::translate((finite(left), finite(origin.y + drop[0])));
     // Lines anchored differently or at different x (paragraphs aligned or indented
     // differently): each line's paragraph takes its alignment, and indents that put it
     // where it was.
@@ -2032,6 +2120,7 @@ fn split(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     ys: &[(f64, f64)],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
@@ -2054,7 +2143,8 @@ fn split(
         let mut pdy = dy[r.clone()].to_vec();
         pdy[0] = 0.0;
         let mut obj = TextObject::point(Point::ZERO, "", CharStyle::default());
-        let (breaks, paras, unplaced) = place(&mut cells, &x[r.clone()], &py, &dx[r], &pdy, &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
+        let (breaks, paras, unplaced) =
+            place(&mut cells, &x[r.clone()], &py, &dx[r.clone()], &pdy, &drop[r], &|j| anchor_of(s + j), pin, &mut obj, &mut vec![]);
         (Piece { obj, cells, breaks, paras }, unplaced.into_iter().map(|j| s + j).collect::<Vec<_>>())
     };
     let mut done = vec![];
@@ -2090,7 +2180,8 @@ type LineStart = (usize, f64, f64);
 /// starting at a character sits on its anchor, and `pin` sets the paragraph directions of the
 /// text ([`pin_direction`]). When characters are placed on their own, every line is left-aligned
 /// and its anchor x is its left edge. Also returns the absolutely placed characters kerning cannot
-/// put on their x. `ys` takes each character's line baseline and y.
+/// put on their x. `drop` is how far each character's baseline is below its y ([`Ctx::drop`]). `ys`
+/// takes each character's line baseline and y, without it.
 #[allow(clippy::too_many_arguments)]
 fn lines(
     cells: &mut [Cell],
@@ -2098,6 +2189,7 @@ fn lines(
     y: &[Option<f64>],
     dx: &[f64],
     dy: &[f64],
+    drop: &[f64],
     anchor_of: &dyn Fn(usize) -> f64,
     pin: &dyn Fn(&mut TextObject),
     x0: f64,
@@ -2113,11 +2205,15 @@ fn lines(
     let mut lines = vec![(0, x0)];
     let mut targets: Vec<(usize, f64)> = vec![];
     let mut added = 0usize;
+    // The baseline of the line's first character is the line's.
+    let mut line_drop = drop[0];
     for i in 1..n {
         let ny = y[i].unwrap_or(cur) + dy[i];
         let lead = cells[i].style.effective_leading();
-        let gap = ny - base;
-        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > lead * 0.5) {
+        // From baseline to baseline. A character placed far enough below the line starts another,
+        // unless its baseline isn't below the line's, as a line can't have that leading.
+        let gap = ny - base + (drop[i] - line_drop);
+        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && ny - base > lead * 0.5) {
             // Whole multiples of the auto leading add blank lines (not without limit: a far-off y
             // mustn't ask for billions); other spacing is one break.
             let count = (gap / lead).round().clamp(1.0, MAX_LINE_GAP);
@@ -2127,6 +2223,7 @@ fn lines(
             breaks.push(Break { at: i, count: count as usize, leading: gap / count });
             lines.push((i, ax + dx[i]));
             (base, cur) = (ny, ny);
+            line_drop = drop[i];
             ys.push((base, cur));
             continue;
         }
@@ -2136,7 +2233,7 @@ fn lines(
             Some(ax) => targets.push((i, ax + dx[i])),
             None => cells[i - 1].kern += dx[i],
         }
-        cells[i].style.baseline_shift += base - cur;
+        cells[i].style.baseline_shift += base - cur - (drop[i] - line_drop);
     }
     // A line's characters take its spacing as leading unless it is their auto leading.
     for (k, b) in breaks.iter().enumerate() {

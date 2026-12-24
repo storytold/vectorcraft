@@ -300,6 +300,21 @@ impl Opened {
         streamed_private_data(&self.pdf, read).ok().flatten()
     }
 
+    /// Can the editing-data reader count bytes it consumes as bytes stored in the PDF?
+    /// Filters can expand a short input, and several keys can replay the same stored stream.
+    pub fn illustrator_data_has_distinct_raw_streams(&self) -> bool {
+        let Some((private, key)) = private_streams(&self.pdf) else { return false };
+        let mut seen = HashSet::new();
+        for n in 1..=MAX_PRIVATE_STREAMS {
+            let Some(stream) = private.get::<Stream<'_>>(format!("{key}{n}").as_bytes()) else { return n > 1 };
+            let id = stream.obj_id();
+            if id.obj_number == 0 || !seen.insert(id) || !matches!(stream_form(&stream), Ok(false)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Does the first page carry an editor's copy of the art, as [`has_illustrator_data`] says?
     pub fn has_illustrator_data(&self) -> bool {
         has_private_data_keys(&self.pdf)
