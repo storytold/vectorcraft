@@ -266,10 +266,12 @@ impl Contents<'_> {
     /// Scrolls the start of the message at `rect` to the top of the view, in place of the focused control. A view that
     /// shows the message and is not scrolling away from it stays. The view can still be scrolling to that control: egui
     /// ends a scroll without an alignment short of its target by the last step of the scroll in progress, and an aligned
-    /// one at the exact place.
+    /// one at the exact place. The view only scrolls up and down, so a message wider than the view, or one a fraction of
+    /// a point past its edge, is in sight too.
     fn scroll_to_message(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         let scrolling = self.s.reveal.take().is_some() || self.revealed;
-        if scrolling || !ui.clip_rect().contains_rect(rect) {
+        let view = ui.clip_rect().expand(0.5);
+        if scrolling || rect.top() < view.top() || rect.bottom() > view.bottom() {
             ui.scroll_to_rect(rect, Some(egui::Align::Min));
         }
     }
