@@ -362,8 +362,8 @@ fn a_pushed_in_line_leaves_the_gap_after_inline_art() {
     t.para.kinsoku_type = vectorcraft_doc::KinsokuShoriType::PushInFirst;
     t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 300.0, 200.0).to_path(0.1)) };
     let l = layout(FontDb::global(), &t);
-    if (l.glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if super::vertical::no_full_width_japanese_fonts(l.glyphs[0].advance) {
+        return;
     }
     assert!(l.glyphs[1].advance < 20.0 - 0.5, "the other gaps close up: {}", l.glyphs[1].advance);
     let art = inline_glyph(&l);
