@@ -384,9 +384,7 @@ fn color_value_of(command: &str, params: &serde_json::Value, doc: &Document) -> 
 /// swatches with no solid colour.
 fn swatch_color(doc: &Document, name: &str, tint: Option<f32>) -> Option<vectorcraft_color::Color> {
     let swatch = doc.swatch(name)?;
-    if swatch.paint.color().is_none() {
-        return None;
-    }
+    swatch.paint.color()?;
     let paint = match (doc.swatch_link(name), tint) {
         (Some((base, own)), _) => doc.tint_paint(&base, tint.unwrap_or(own))?,
         (None, None) => swatch.paint.clone(),
@@ -1912,7 +1910,7 @@ mod tests {
     fn hotkey_refuses_key_held_by_an_action() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
-        let mut action = craft::automation::actions::Action::new("Hold F9".into(), Vec::new());
+        let mut action = craft::automation::actions::Action::new("Hold F9", Vec::new());
         action.set = Some("Test".into());
         crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
         app.ui.actions.push(action).unwrap();
@@ -1930,7 +1928,7 @@ mod tests {
         run(&mut app, "actionStudio.setHotkey", json!({ "id": entry, "hotkey": "F9" }));
         // An action later claims F9: pressing F9 in the panel must not play the entry.
         crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
-        let mut action = craft::automation::actions::Action::new("Hold F9".into(), Vec::new());
+        let mut action = craft::automation::actions::Action::new("Hold F9", Vec::new());
         action.set = Some("Test".into());
         crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
         app.ui.actions.push(action).unwrap();
