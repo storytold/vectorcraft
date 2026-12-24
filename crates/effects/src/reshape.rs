@@ -189,7 +189,8 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// before it and every other visible effect before it is a geometry effect or such a raster effect.
 /// `None` otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
 /// Halftone, a live-effect plug-in that paints what it returns, a fill or stroke that paints with
-/// geometry effects of its own, or (type, images and symbol instances) a perspective.
+/// geometry effects of its own. Type and symbol instances in perspective are copied flat, and the
+/// copies are then projected onto their plane ([`project_onto_plane`]).
 pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     match n.kind {
         NodeKind::Path { guide: false, clipping: false, .. }
@@ -216,8 +217,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || has_painted_effects(n)
-        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
-        || n.projection().is_some();
+        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()));
     (carried && !excluded).then_some(t)
 }
 
@@ -1230,7 +1230,9 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 && geometry_effects(m).iter().any(|e| e.id != "distort.transform")
                 && !geometry_makes_copies(&m.appearance.effects)
                 && eager_symbol_depth(symbols, symbol, &shown.borrow(), 0, &mut HashMap::new(), &mut 0).is_some();
-            let place_first = !(transfers_rows && holds_nested_instance) && (holds_live_effects || resolve_nested) && copied_raster_at(m).is_none();
+            let place_first = !(transfers_rows && holds_nested_instance)
+                && (holds_live_effects || resolve_nested)
+                && (copied_raster_at(m).is_none() || m.projection().is_some());
             let own = SymbolNodes::with_drawn_instances();
             let member = |c: &Node| inline_member_art(symbols, c, &own, shown, frame);
             if !place_first {
@@ -1804,7 +1806,14 @@ fn outline_art_with(
         },
         NodeKind::SymbolInstance { symbol, xf } => {
             let mut a = match symbols {
-                Some(d) => d.place_symbol_art(symbol, symbol_art?, *xf)?,
+                Some(d) => {
+                    let source = symbol_art?;
+                    // The caller charges the art itself, and 9-slice guides can cut it into more.
+                    d.place_symbol_art_reserving(symbol, source, *xf, |most| {
+                        let most = usize::try_from(most).unwrap_or(usize::MAX);
+                        vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(source.count_with_masks()))
+                    })?
+                }
                 None => {
                     let mut a = symbol_art?.clone();
                     a.transform(*xf, false);
@@ -2542,9 +2551,10 @@ fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>)
 /// Appearance: [`reshape`]d when it has
 /// geometry effects, else type with fills or strokes of its own outlined, an image with fills or
 /// strokes of its own that paint a shape, or a symbol instance's art reshaped by the geometry
-/// effects of its active fill or stroke ([`has_item_geometry`]), in the same form. `None` when it
-/// has none of these or when inline artwork or its geometry effects are incomplete
-/// ([`INLINES_DROPPED`]): the object then stays as it is.
+/// effects of its active fill or stroke ([`has_item_geometry`]), in the same form, without the
+/// visible Pathfinder effects of `n`, which draw nothing. `None` when it has none of these or when inline
+/// artwork or its geometry effects are incomplete ([`INLINES_DROPPED`]): the object then stays as
+/// it is.
 pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| expanded_art(doc, n, symbol_art))
 }
@@ -2580,6 +2590,9 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
         }
         as_art(doc, n, symbol_art)?
     };
+    // A Pathfinder effect does nothing on an object that isn't a group or layer, but would combine
+    // the pieces of the group that takes its place.
+    art.appearance.effects.retain(|e| !(e.visible && crate::is_pathfinder(&e.id)));
     // The art becomes objects of the document, which does not save the mark.
     unmark_inlines(&mut art);
     Some(art)
@@ -2632,7 +2645,6 @@ pub(crate) fn as_art_with(
 /// [`as_art_with`]; with `apart`, a path's or compound path's Transform effects make each copy an
 /// object of its own ([`copy_leaf`]) rather than one path of every copy. With `complete`,
 /// report incomplete object geometry effects and return `None` when they are incomplete.
-/// Callers supply `complete` only when [`copied_raster_at`] returns `None` for `n`.
 fn as_art_opts(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -2644,8 +2656,33 @@ fn as_art_opts(
 ) -> Option<Node> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
-        let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
-        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
+        let checked = complete.is_some();
+        let (whole, mut copied) = (Cell::new(true), true);
+        let outlined = |s: &Node| {
+            let mut ok = true;
+            let art = as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, checked.then_some(&mut ok)));
+            whole.set(whole.get() && ok);
+            art
+        };
+        let check = checked.then_some((Budget::EFFECTS, &mut copied));
+        // Type and symbols in perspective: the copies are made flat, as Edit Text shows the type,
+        // then projected with the art. The attachment stays, since it hides type's own frame.
+        let flat = n.projection().map(|_| {
+            let mut flat = n.clone();
+            if let Some(plane) = flat.extras_mut().perspective.as_mut() {
+                plane.editing = true;
+            }
+            flat
+        });
+        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, true), &outlined, check);
+        if let Some(complete) = complete.filter(|_| !(copied && whole.get())) {
+            *complete = false;
+            return None;
+        }
+        return art.map(|mut art| {
+            project_onto_plane(&mut art, n, paint_doc);
+            with_attributes(dressed_keeping_effects(art, n), n)
+        });
     }
     let fx = geometry_effects(n);
     let mut art = match &n.kind {
@@ -2744,15 +2781,20 @@ fn as_art_opts(
         hoist_copies(&mut art);
     }
     transform_items(&mut art, paint_doc);
-    // Type and symbols in perspective: the art projected onto their plane.
-    if is_type || matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        project_instance_art(paint_doc, n, &mut art);
-    } else if let Some(h) = n.projection() {
-        project_leaves(&mut art, &h, paint_doc);
-    }
+    project_onto_plane(&mut art, n, paint_doc);
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
     Some(with_attributes(dressed(art, n), n))
+}
+
+/// Project `art`, the flat art made of type or symbol instance `n`, onto the plane `n` is on in
+/// perspective, the symbol instances in it included. The raster effects in the art keep their
+/// distances, as those of `n` do. Does nothing for an object that is not in perspective.
+pub(crate) fn project_onto_plane(art: &mut Node, n: &Node, doc: Option<&Document>) {
+    if let Some(h) = n.projection() {
+        project_leaves(art, &h, doc);
+        project_instances(art, &h, &|_| {});
+    }
 }
 
 /// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
@@ -3283,15 +3325,6 @@ fn projection_through(n: &Node, h: &craft_geom::Homography) -> Option<craft_geom
     match n.projection() {
         Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
         None => Some(*h),
-    }
-}
-
-/// Project `art`, the art of symbol instance `n`, onto the plane of `n` when it is in perspective, as
-/// [`reshape`] does after the effects of `n`: its paths, and the instances left in it.
-pub(crate) fn project_instance_art(doc: Option<&Document>, n: &Node, art: &mut Node) {
-    if let Some(h) = n.projection() {
-        project_leaves(art, &h, doc);
-        project_instances(art, &h, &|_| {});
     }
 }
 
@@ -4399,16 +4432,11 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext { seed, stage, ..GeomContext::of(leaf) };
-            let Some(out) = apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict) else {
+            let Some(out) = charging_members(|| apply_one(&e.id, params, &path, bounds, &ctx, room, self.strict)) else {
                 kept_ids.insert(leaf.id);
                 kept_leaves.insert(at);
                 return;
             };
-            if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
-                kept_ids.insert(leaf.id);
-                kept_leaves.insert(at);
-                return;
-            }
             took = true;
             // A Transform effect's copies of a path are subpaths of it, each with the path's anchors.
             if counts(leaf.id)
@@ -5188,6 +5216,8 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         if one > room.get() || !vectorcraft_doc::live::reserve_placement_work(|| one) {
             break;
         }
+        #[cfg(test)]
+        crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         let cost = copy_cost(&copy);
@@ -5316,6 +5346,8 @@ fn copy_leaf(
         }
         // A copy scaled up is drawn with more lines.
         let moved = shape.transformed(xf);
+        #[cfg(test)]
+        crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
         keep_listed(&mut copy, kept);
@@ -5672,10 +5704,20 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let room = limit.minus(*used);
         // The fill's or stroke's gradient follows the geometry effects before the Transform effect.
         let mut carry = crate::Carry::default();
-        let g = if crate::has_geometry(before) && !path.is_empty() {
-            crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
-        } else {
-            path.clone()
+        let reshaped = crate::has_geometry(before) && !path.is_empty();
+        // A limit on the work takes the copies in the geometry as they are made. The members it
+        // becomes are charged with them, not again below.
+        let charged = reshaped && vectorcraft_doc::live::counts_work();
+        let mut geometry = || {
+            if reshaped {
+                crate::geometry::apply_geometry_carrying_within(before, &path, bounds, &ctx.item(item), room, Some(&mut carry))
+            } else {
+                path.clone()
+            }
+        };
+        let Some(g) = (if charged { charging_members(|| Some(geometry())) } else { Some(geometry()) }) else {
+            *used = used_before;
+            return;
         };
         let Some(tb) = g.bounds() else { continue };
         let params = merged_params(&fx[at].id, &fx[at].params);
@@ -5741,7 +5783,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
                 built
             } else {
                 crate::note_incomplete_effect();
-                if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+                if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
                     *used = used_before;
                     return;
                 }
@@ -5755,7 +5797,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             pieces.push(Arc::new(p));
             continue;
         }
-        if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
+        if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
             *used = used_before;
             return;
         }
@@ -6187,10 +6229,9 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
     };
     let ctx = GeomContext { stroke, rule, seed: at.seed, appearance: Some(appearance), item: Some(index), doc: at.doc, stage: Some(at.stage) };
     let mut carry = crate::Carry::default();
-    let out = crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry));
-    if !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&out)) {
-        return None;
-    }
+    let out = charging_members(|| {
+        Some(crate::geometry::apply_geometry_carrying_within(std::slice::from_ref(e), &path, at.bounds, &ctx, room, Some(&mut carry)))
+    })?;
     let made = Budget::of(&out);
     // The fill's or stroke's gradient follows the effect as the object's does.
     if carry.moves(&leaf.appearance) {
@@ -6938,6 +6979,8 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
                 break;
             }
             xf *= m;
+            #[cfg(test)]
+            crate::distort::COPIES_MADE.with(|n| n.set(n.get() + 1));
             let copy = placed(xf);
             if !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
                 break;
@@ -7024,6 +7067,13 @@ pub(crate) fn leaf_geometry(n: &Node) -> Option<(PathData, FillRule)> {
 fn compound_members(path: &PathData) -> usize {
     let count = path.subpaths.len();
     if count > 1 { count } else { 0 }
+}
+
+/// The path a geometry effect makes in `make`, with the members of the compound path it becomes
+/// charged to the placement limit as far as making its copies did not reserve them. `None` as well
+/// when the limit refuses them.
+fn charging_members(make: impl FnOnce() -> Option<PathData>) -> Option<PathData> {
+    vectorcraft_doc::live::charging_unreserved(make, |out| out.as_ref().map_or(0, compound_members)).flatten()
 }
 
 /// Replace the geometry of path or compound `n` (a compound when `path` has several subpaths).
