@@ -964,6 +964,13 @@ impl WarpedType {
         self.envelopes.len()
     }
 
+    /// The art that goes into the layers only once the type is laid out: what the envelopes of type
+    /// are made of, and the saved looks of the type read with a Warp.
+    pub(crate) fn waiting_art(&mut self) -> impl Iterator<Item = &mut Node> {
+        let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
+        envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look))
+    }
+
     /// Make each envelope of type live where it draws as its drawn art, its contents' text slots
     /// holding their type: `type_of` gives, for a slot's id, the hidden text object it became in
     /// `doc` and the type the contents take in its place (the slot's visibility and lock are the

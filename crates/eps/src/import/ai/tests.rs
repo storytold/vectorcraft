@@ -13489,10 +13489,10 @@ fn drawn_steps_put_back_are_held_to_the_depth_cap() {
 
     // A document that already has the note for merged groups has it once.
     let mut noted = vec![vectorcraft_doc::depth::merged_note()];
-    crate::import::native::ready_blends(&mut s.doc.clone(), &mut s.typed_blends, &s.drawn_steps, 10.0, false, &mut noted);
+    crate::import::native::ready_blends(&mut s.doc.clone(), &mut s.typed_blends, std::iter::empty(), &s.drawn_steps, 10.0, false, &mut noted);
     assert_eq!(noted, [vectorcraft_doc::depth::merged_note(), super::blend::DRAWN.to_string()]);
 
-    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, 10.0, false, &mut s.warnings);
+    crate::import::native::ready_blends(&mut s.doc, &mut s.typed_blends, std::iter::empty(), &s.drawn_steps, 10.0, false, &mut s.warnings);
     assert!(!s.doc.too_deep(None), "{:?}", s.warnings);
     let back = art(&s.doc).into_iter().next().expect("an object");
     let steps = back.children().expect("the drawn steps");
@@ -13513,6 +13513,94 @@ fn blends_and_steps(n: &Node) -> (usize, usize) {
         _ => {}
     });
     found
+}
+
+/// Ready `s`'s blends for layers drawn `k` times as large, those of the art outside its layers too,
+/// as the import does: what [`blends_and_steps`] finds in that art, and how many notes say that a
+/// blend is its drawn steps.
+fn readied_outside_the_layers(s: &mut super::Structure, k: f64) -> ((usize, usize), usize) {
+    use crate::import::native::{ready_blends, waiting_art};
+    let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+    ready_blends(&mut s.doc, &mut s.typed_blends, waiting, &s.drawn_steps, k, false, &mut s.warnings);
+    let found = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn).map(|n| blends_and_steps(n));
+    let found = found.fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1));
+    (found, s.warnings.iter().filter(|w| *w == super::blend::DRAWN).count())
+}
+
+/// A blend in the contents of an envelope of type, in a group there or not, with Edit Contents on or
+/// off, is held to the size the layers are drawn at as those in the layers are, while the envelope
+/// waits for its type: the steps the file draws, with one note, where it would make more of them,
+/// and live where it makes as many.
+#[test]
+fn a_blend_in_an_envelope_of_type_is_live_where_its_steps_stay_as_many() {
+    let straight = "%_10 50 m\n%_110 50 L\n";
+    let spaced = blend_file(straight, [Some("A"), Some("B")], &blend_record_spaced(&['A', 'B'], 2, 25.0, 3));
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (mesh, _, drawn) = flat_mesh();
+    for (what, blend, same) in
+        [("as many steps", &spaced, true), ("more steps", &near, false), ("more steps in a group", &format!("u\n{near}U\n"), false)]
+    {
+        for (editing, k) in [(false, 1.0), (false, 10.0), (true, 1.0), (true, 10.0)] {
+            let what = format!("{what}, Edit Contents {editing}, {k} times as large");
+            let mut s = read_ok(&layer(&mesh_envelope(&mesh, editing, &format!("{}{blend}", slot_object(0)), &drawn)));
+            assert_eq!(s.warped_type.envelope_count(), 1, "{what}: {:?}", s.warnings);
+            let back = k != 1.0 && !same;
+            let want = if back { ((0, 1), 1) } else { ((1, 0), 0) };
+            assert_eq!(readied_outside_the_layers(&mut s, k), want, "{what}: {:?}", s.warnings);
+        }
+    }
+}
+
+/// The same holds for a blend in the saved look of type read with a Warp and for one in the drawn
+/// art that a live envelope took the place of: each takes its place in the layers only later. One
+/// note tells of them all.
+#[test]
+fn a_blend_in_art_that_can_take_its_place_in_the_layers_later_is_held_to_their_size() {
+    use vectorcraft_doc::NodeId;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    for (look, drawn) in [(true, false), (false, true), (true, true)] {
+        let mut s = read_ok(&layer(&near));
+        let blend = art(&s.doc).into_iter().next().expect("an object");
+        assert!(matches!(blend.kind, NodeKind::Blend { .. }), "{:?} {:?}", blend.kind, s.warnings);
+        Arc::make_mut(&mut s.doc.layers[0]).children_mut().expect("a layer's objects").clear();
+        if look {
+            s.warped_type.looks.push(super::envelope::WarpedLook { slot: NodeId(u64::MAX - 1), look: Node::clone(&blend), left_out: None });
+        }
+        if drawn {
+            s.envelopes_drawn.push((NodeId(u64::MAX - 2), Node::group(NodeId(u64::MAX - 3), vec![blend.clone()])));
+        }
+        let what = format!("in a look {look}, in drawn art {drawn}");
+        let blends = usize::from(look) + usize::from(drawn);
+        assert_eq!(readied_outside_the_layers(&mut s, 1.0), ((blends, 0), 0), "{what}, as large");
+        assert_eq!(readied_outside_the_layers(&mut s, 10.0), ((0, blends), 1), "{what}, ten times as large");
+        // Each is the same object still.
+        assert!(s.warped_type.looks.iter().all(|l| l.look.id == blend.id), "{what}");
+        for (id, group) in &s.envelopes_drawn {
+            let ids: Vec<NodeId> = group.children().into_iter().flatten().map(|n| n.id).collect();
+            assert_eq!((*id, group.id, ids), (NodeId(u64::MAX - 2), NodeId(u64::MAX - 3), vec![blend.id]), "{what}");
+        }
+    }
+}
+
+/// A file whose page is ten times the size of its artboard opens with the note that a blend in the
+/// contents of an envelope of type is its drawn steps, and one whose page is as large without it.
+#[test]
+fn a_blend_in_an_envelope_of_type_is_noted_only_where_its_page_is_larger() {
+    use crate::import::tests_native;
+    let smooth = blend_record_spaced(&['A', 'B'], 0, 4.0, 160);
+    let near = blend_file_apart("%_10 50 m\n%_30 50 L\n", [Some("A"), Some("B")], &smooth, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 20.0, 160);
+    let (mesh, _, drawn) = flat_mesh();
+    let envelope = mesh_envelope(&mesh, false, &format!("{}{near}", slot_object(0)), &drawn);
+    let text = tests_native::unsplit_text_document(&[("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let data = tests_native::private(&tests_native::native_with_text(&tests_native::layer("Art", true, &envelope), &text));
+    for (unit, noted) in [(10.0, 1), (1.0, 0)] {
+        let page = Document::new(100.0 * unit, 100.0 * unit);
+        let (_, notes, read) = crate::layered_ai(&data, page, vec![], false, true, unit).unwrap();
+        assert!(read, "a unit of {unit} points: {notes:?}");
+        assert_eq!(notes.iter().filter(|n| *n == super::blend::DRAWN).count(), noted, "a unit of {unit} points: {notes:?}");
+    }
 }
 
 /// A blend in a symbol's definition is live where it makes as many steps at the scale the file

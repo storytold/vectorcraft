@@ -135,7 +135,8 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     if let Some(k) = scale {
         let s = &mut *structure;
-        ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, k, own_size, &mut s.warnings);
+        let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+        ready_blends(&mut s.doc, &mut s.typed_blends, waiting, &s.drawn_steps, k, own_size, &mut s.warnings);
     }
     let (mut doc, mut notes) =
         build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
@@ -172,7 +173,8 @@ pub(super) fn build_without_page(
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     let s = &mut *structure;
-    ready_blends(&mut s.doc, &mut s.typed_blends, &s.drawn_steps, scale, own_size, &mut s.warnings);
+    let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
+    ready_blends(&mut s.doc, &mut s.typed_blends, waiting, &s.drawn_steps, scale, own_size, &mut s.warnings);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
         |(mut doc, mut notes)| {
             if scale != 1.0 {
@@ -500,7 +502,7 @@ pub(super) fn build_weighing(
         placed_elsewhere,
         placed_pages,
         placed_eps,
-        envelopes_drawn,
+        mut envelopes_drawn,
         styles_read,
         text_paints,
         page_widths,
@@ -512,7 +514,7 @@ pub(super) fn build_weighing(
         type_left_plain,
         bindings,
         bindings_skipped,
-        warped_type,
+        mut warped_type,
         mut typed_blends,
         drawn_steps,
         mixed_inks,
@@ -534,7 +536,8 @@ pub(super) fn build_weighing(
         scale_document(&mut v, 1.0 / unit, false);
         v
     });
-    ready_blends(&mut doc, &mut typed_blends, &drawn_steps, small.as_ref().map_or(1.0, |_| unit), symbols_own_size, &mut warnings);
+    let waiting = waiting_art(&mut warped_type, &mut envelopes_drawn);
+    ready_blends(&mut doc, &mut typed_blends, waiting, &drawn_steps, small.as_ref().map_or(1.0, |_| unit), symbols_own_size, &mut warnings);
     let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
@@ -914,16 +917,33 @@ pub(super) fn build_weighing(
 /// Ready the blends of `doc`'s layers, which are to be drawn `k` times as large once they are built
 /// ([`scale_read_document`]): the live ones that would then make another number of steps are their
 /// drawn steps `drawn` again, with a note, and those that wait for their type are held to the same.
+/// So are the live ones of the art `waiting` ([`waiting_art`]), which goes into the layers later and is
+/// drawn as large with them; the note is given whether or not it does, as the reader gives it for the
+/// blends of such art. That art is held to the depth caps with the layers, once it is in them.
 /// The reader brings a document with symbols within the depth caps before it is compared with the
 /// page, and steps that come back can nest deeper than the key objects they replace and hold
 /// instances those don't, so such a document is brought within them again
 /// ([`Document::limit_depth_noting`]). `own_size` is as in [`scale_read_document`].
-pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, drawn: &ai::DrawnSteps, k: f64, own_size: bool, notes: &mut Vec<String>) {
+pub(crate) fn ready_blends<'a>(
+    doc: &mut Document,
+    typed: &mut ai::TypedBlends,
+    waiting: impl Iterator<Item = &'a mut Node>,
+    drawn: &ai::DrawnSteps,
+    k: f64,
+    own_size: bool,
+    notes: &mut Vec<String>,
+) {
     if k == 1.0 {
         return;
     }
     typed.drawn_at(k);
-    if !drawn.put_back(&mut doc.layers, k, own_size) {
+    let mut back = drawn.put_back(&mut doc.layers, k, own_size);
+    for n in waiting {
+        let mut art = Arc::new(std::mem::replace(n, Node::group(n.id, vec![])));
+        back |= drawn.put_back([&mut art], k, own_size);
+        *n = Arc::unwrap_or_clone(art);
+    }
+    if !back {
         return;
     }
     doc.drop_lookup_cache();
@@ -936,6 +956,13 @@ pub(crate) fn ready_blends(doc: &mut Document, typed: &mut ai::TypedBlends, draw
         limited.retain(|n| !notes.contains(n));
         notes.append(&mut limited);
     }
+}
+
+/// The art read with the layers that is outside them until it is known which of two takes its place
+/// there: that of `warped` ([`ai::WarpedType::waiting_art`]), and the drawn art of the live envelopes
+/// ([`ai::Structure::envelopes_drawn`]).
+pub(crate) fn waiting_art<'a>(warped: &'a mut ai::WarpedType, envelopes_drawn: &'a mut [(NodeId, Node)]) -> impl Iterator<Item = &'a mut Node> {
+    warped.waiting_art().chain(envelopes_drawn.iter_mut().map(|(_, art)| art))
 }
 
 /// Make the blends of type of `doc` live where they come out as their drawn steps
