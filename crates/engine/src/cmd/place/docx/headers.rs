@@ -134,14 +134,14 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     // The ids that deleted section breaks give the next section, for the ones it has none of its own for.
     let mut carried: [Option<&str>; SLOTS] = [None; SLOTS];
     // The ids of the second references of a section for the same pages.
-    let mut second: Vec<&str> = vec![];
+    let mut second: HashSet<&str> = HashSet::new();
     for (section, deleted) in sections {
         let mut own: [Option<&str>; SLOTS] = [None; SLOTS];
         for n in section.into_iter().flat_map(El::elements) {
             let Some(own) = slot(n).and_then(|slot| own.get_mut(slot)) else { continue };
             let id = n.attr("r:id").unwrap_or_default();
             if *own.get_or_insert(id) != id {
-                second.push(id);
+                second.insert(id);
             }
         }
         let title_page = section.and_then(|section| child(section, "titlePg")).is_some_and(on);
@@ -205,7 +205,10 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
                 Err(_) => {}
             }
         }
-        if shown && second.iter().any(|id| !looked_at.contains(id)) {
+        // Is the part that `id` names none of those looked for, under this id or another one?
+        let other = |id: &&str| !looked_at.contains(id) && drawings.target(id).is_none_or(|name| !seen.contains(&name.to_ascii_lowercase()));
+        // The names of at most as many parts as a package can hold are compared.
+        if shown && (second.len() > MAX_FILES || second.iter().any(other)) {
             out.unread.get_or_insert_with(|| "a section refers to two for the same pages".to_string());
         }
     }

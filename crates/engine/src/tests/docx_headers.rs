@@ -256,6 +256,9 @@ fn headers_that_cannot_be_read_are_left_out() {
     assert_eq!(text, "Text\nGood");
     let twice = "some of the Word document's headers and footers were left out: a section refers to two for the same pages";
     assert_eq!(warnings, [HEADERS, twice]);
+    // Two references by different ids to one part leave nothing out.
+    let (text, warnings) = place(&both, &relationship("header", "bad", "x/../GOOD.xml"), &[]);
+    assert_eq!((text.as_str(), warnings), ("Text\nGood", vec![HEADERS.to_string()]));
     // The second one is not left out when another section shows it.
     let parts = [("h1", "One"), ("h2", "Two")];
     let both = [refers("header", "default", "h1"), refers("header", "default", "h2")].concat();
