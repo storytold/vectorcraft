@@ -21,6 +21,8 @@ pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
 pub mod flattener_preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fonts;
 pub mod glyphs;
 pub mod gradient;
 pub mod graphic_styles;
@@ -569,6 +571,9 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Fonts panel. The web build has no font store, so it has no such panel.
+pub(crate) const FONTS_ID: &str = "fonts";
+
 /// Number of selected objects.
 pub(crate) fn selection_len(app: &VectorcraftApp) -> usize {
     app.session.active().map(|d| d.selection.len()).unwrap_or(0)
@@ -613,6 +618,8 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "character" => character::show(app, ui),
         "paragraph" => paragraph::show(app, ui),
         "glyphs" => glyphs::show(app, ui),
+        #[cfg(not(target_arch = "wasm32"))]
+        FONTS_ID => fonts::show(app, ui),
         "navigator" => navigator::show(app, ui),
         "brushes" => brushes::show(app, ui),
         "symbols" => symbols::show(app, ui),

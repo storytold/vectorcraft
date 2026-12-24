@@ -357,6 +357,15 @@ line. A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) 
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
 with `focus: false`, so the active proxy stays as it was.
 
+Fonts panel (`window.panel {panel: "fonts"}`, desktop only): its Browse tab searches the online fonts of a list that
+ships with the app, and its Installed tab lists the installed ones. Type selected in the document is the preview text.
+Install downloads a family into the font store the Craft apps share, and the font is then in the font menus. Install also
+copies it into the operating system's font folder for other apps, unless its menu's choice for Craft apps only is
+picked. Apply runs `text.setStyle` (`text.setRangeStyle` while the Type tool edits text) as one undo step, or
+`text.newTypeStyle` when no type is selected. No font downloads until the person has allowed downloads, and opening and
+searching the panel makes no request unless the font store's settings name a preview service. A click the control channel
+injects cannot allow downloads, install fonts or remove them.
+
 Color Themes panel (`window.panel {panel: "colorThemes"}`): its Create tab makes a theme on a harmony wheel and its
 My Themes tab lists the saved themes; every action runs a command (`colorTheme.save`, `colorTheme.delete`,
 `colorTheme.addToSwatches`, `swatch.newGroup` for the theme being made), and `colorTheme.list` reads the library.
