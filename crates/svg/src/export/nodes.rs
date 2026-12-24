@@ -1318,7 +1318,7 @@ impl Writer<'_> {
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
         let grow = 18.0 / self.doc.raster_ppi();
         let reach = |effects: &[vectorcraft_doc::Effect]| -> f64 {
-            vectorcraft_effects::raster_effects(effects)
+            vectorcraft_effects::raster_effects_of(effects, n.id.0)
                 .iter()
                 .map(|f| f.outset(b) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 })
                 .sum()
