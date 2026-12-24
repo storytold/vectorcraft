@@ -933,6 +933,25 @@ mod tests {
         assert!(!question_open(&app));
     }
 
+    /// Closing and quitting start on Save: the first focus is not on the answer that throws the changes away.
+    #[test]
+    fn the_question_starts_on_save() {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        for command in ["file.close", "app.quit"] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            let mut panel = Panel::new(app, crate::tests_picks::dialogs);
+            panel.room(egui::vec2(800.0, 600.0));
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({ "pending": KIND }), "{command}");
+            for _ in 0..3 {
+                panel.frame();
+            }
+            assert!(panel.shows("Don't Save") && panel.shows("Cancel"), "{command}");
+            assert!(panel.focused("Save"), "{command}: Save has the focus first");
+        }
+    }
+
     #[test]
     fn closing_a_modified_document_asks_and_cancel_keeps_it() {
         let mut app = app();
