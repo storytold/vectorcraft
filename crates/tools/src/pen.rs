@@ -952,9 +952,9 @@ pub(crate) fn end_point(cx: &ToolContext, (id, si, at_first): (NodeId, usize, bo
 }
 
 /// Where the anchor that a press at `raw`, which the snap puts at `snapped`, takes is, within `tol`: a
-/// path end ([`end_under`]), with Alt an anchor the Anchor Point tool converts ([`alt_converts`]), or
-/// while no path is drawn (`active`) a point of a selected blend's spine ([`spine_click`]) or an
-/// anchor Auto Add/Delete deletes ([`auto_add_delete`]).
+/// path end ([`end_under`]), with Alt an anchor the Anchor Point tool converts ([`alt_converts`]),
+/// before the ends while no path is drawn (`active`), or while none is drawn a point of a selected
+/// blend's spine ([`spine_click`]) or an anchor Auto Add/Delete deletes ([`auto_add_delete`]).
 fn anchor_under(
     cx: &ToolContext,
     active: Option<(NodeId, usize, Point, Point, Point)>,
@@ -962,17 +962,16 @@ fn anchor_under(
     m: Mods,
     tol: f64,
 ) -> Option<Point> {
+    let at = |(id, si, ai)| crate::drawn::anchor(cx.doc, id, si, ai).map(|a| a.p);
+    let converted = m.alt.then(|| crate::draw2::anchor_in(cx, shown_anchor_owners(cx), raw, cx.point_tol())).flatten().and_then(at);
+    if active.is_none() && converted.is_some() {
+        return converted;
+    }
     if let Some(end) = [raw, snapped].into_iter().find_map(|at| end_under(cx, active, at, tol)) {
         return Some(end);
     }
-    let at = |(id, si, ai)| crate::drawn::anchor(cx.doc, id, si, ai).map(|a| a.p);
-    if m.alt
-        && let Some(hit) = crate::draw2::anchor_in(cx, shown_anchor_owners(cx), raw, cx.point_tol())
-    {
-        return at(hit);
-    }
     if active.is_some() {
-        return None;
+        return converted;
     }
     for (_, spine) in crate::direct::selected_spines(cx) {
         if let Some((_, _, a)) = spine.anchors().find(|(_, _, a)| a.p.distance(snapped) <= tol) {
@@ -985,10 +984,12 @@ fn anchor_under(
 
 /// Where the path end that a click at `p` takes is, within `tol`: an end of the path being drawn
 /// (`active`), or while none is drawn of the selected path, else an end of another open path
-/// ([`open_end_at`]).
+/// ([`open_end_at`]). Of two ends as near, the click closes the path being drawn at its first one and
+/// continues a selected path from its last one.
 fn end_under(cx: &ToolContext, active: Option<(NodeId, usize, Point, Point, Point)>, p: Point, tol: f64) -> Option<Point> {
+    let tie = if active.is_some() { Endpoint::First } else { Endpoint::Last };
     if let Some((_, _, first, last, _)) = active.or_else(|| active_path(cx))
-        && let Some(end) = pick_endpoint(Some(first), last, p, tol, Endpoint::First)
+        && let Some(end) = pick_endpoint(Some(first), last, p, tol, tie)
     {
         return Some(if end == Endpoint::First { first } else { last });
     }

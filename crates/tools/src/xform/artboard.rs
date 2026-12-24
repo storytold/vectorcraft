@@ -225,8 +225,8 @@ impl ArtboardTool {
         self.others = kept.into_iter().filter(|j| *j != self.active).collect();
     }
 
-    /// Gather Smart Guide targets before the first preview. A move or resize excludes art carried
-    /// by the artboards in `moving`. An Alt-drag copy keeps the originals as targets.
+    /// Gather Smart Guide targets before the first preview. A move or resize excludes the artboards in
+    /// `moving` and the art they carry. An Alt-drag copy keeps the originals as targets.
     fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool, is_move: bool) {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
@@ -264,10 +264,10 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx).with_whole_slices(cx))
+            ShownTargets::new(Targets::for_artboards(cx.doc, moving, &art).styled(cx).with_whole_slices(cx))
         });
-        // Nothing to skip: no artboard has this index. A copy leaves the slices' clip box as it is.
-        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx).with_all_slices(cx)));
+        // A copy leaves every artboard, and the slices' clip box, where it is.
+        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboards(cx.doc, &[], &[]).styled(cx).with_all_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or

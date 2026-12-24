@@ -372,6 +372,31 @@ fn an_artboard_on_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
     }
 }
 
+/// Artboards moved together leave each other's old places out of the Smart Guides targets, with Snap
+/// to Pixel on or off: the first one dragged to where the second one was neither snaps there nor shows
+/// its guides. A copy leaves both originals, so it does.
+#[test]
+fn artboards_moved_together_do_not_line_up_with_their_old_places() {
+    let mut d = two_boards();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    d.artboards[1].rect = Rect::new(300.0, 300.0, 400.0, 400.0);
+    let (s, p) = (Selection::default(), paint());
+    for (snap_to_pixel, by) in [(true, 300.2), (false, 302.0)] {
+        let c = ToolContext { snap_to_pixel, smart_guides: true, ..cx(&d, &s, &p) };
+        for copy in [false, true] {
+            let mods = Mods { alt: copy, ..Default::default() };
+            let mut t = ArtboardTool { active: 0, others: vec![1], ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 50.0, 50.0));
+            let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 50.0 + by, 50.0 + by).with_mods(mods)));
+            assert_eq!(v["indices"], json!([0, 1]), "{v}");
+            let to = if copy || snap_to_pixel { 300.0 } else { by };
+            let landed = |axis: &str| (v[axis].as_f64().unwrap() - to).abs() < 1e-9;
+            assert!(landed("dx") && landed("dy"), "snap_to_pixel={snap_to_pixel} copy={copy}: {v}");
+            assert_eq!(!t.guides.is_empty(), copy, "snap_to_pixel={snap_to_pixel} copy={copy}: {:?}", t.guides);
+        }
+    }
+}
+
 /// With snap targets taking priority over the grid, a drawn artboard still goes to the grid, inside
 /// an artboard (with Shift) and outside every one.
 #[test]

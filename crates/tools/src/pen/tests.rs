@@ -1792,6 +1792,29 @@ fn an_anchor_a_press_takes_is_labeled_with_snap_to_pixel() {
     }
 }
 
+/// Halfway between the ends of a short path, the label names the end that the press takes: the first
+/// one, which closes the path being drawn, and the last one, from which a selected path goes on. With
+/// Alt the press converts the first anchor of a selected path instead.
+#[test]
+fn an_end_as_near_as_the_other_is_labeled_where_the_press_takes_it() {
+    let ends = [Point::new(300.0, 300.0), Point::new(308.0, 300.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&ends, false));
+    let p = paint();
+    let c = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    for (drawing, alt, at) in [(true, false, ends[0]), (false, false, ends[1]), (false, true, ends[0])] {
+        let path = drawing.then_some(id);
+        let mut t = PenTool { drawing, path, subpath: path.map(|_| 0), ..PenTool::default() };
+        for kind in [PointerKind::Move, PointerKind::Down] {
+            let actions = t.pointer(&c, &PointerEvent::new(kind, 304.0, 300.0).with_mods(Mods { alt, ..Mods::default() }));
+            let guides = t.snap.guides();
+            assert!(matches!(guides, [Overlay::Label { p, text, .. }] if *p == at && text == "anchor"), "{kind:?} at {at:?}: {guides:?}");
+            // Going on from the first end would reverse the path, and closing it begins an edit.
+            assert_eq!(actions.is_empty(), kind == PointerKind::Move || !drawing, "{kind:?} at {at:?}: {actions:?}");
+        }
+        assert_eq!(t.convert.is_some(), alt, "with Alt the press converts the anchor");
+    }
+}
+
 /// A dropped press and switching tools clear the readout.
 #[test]
 fn info_readout_clears_on_a_dropped_press_and_deactivate() {

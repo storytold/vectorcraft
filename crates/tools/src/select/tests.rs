@@ -3207,7 +3207,8 @@ fn stroked_art_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
 
 /// With Measure Type by Glyph Bounds, Snap to Pixel puts the ink of moved point type on whole pixels,
 /// and Smart Guides show an edge the ink meets there, but nothing for one between pixels that the em
-/// box meets, with Use Preview Bounds on or off.
+/// box meets, with Use Preview Bounds on or off. An edge in reach of the ink alone does not pull the
+/// type off the whole pixel it goes to.
 #[test]
 fn type_measured_by_glyph_bounds_lines_up_on_whole_pixels_by_its_ink() {
     use vectorcraft_doc::{Appearance, CharStyle, Node, NodeKind, TextObject};
@@ -3231,13 +3232,17 @@ fn type_measured_by_glyph_bounds_lines_up_on_whole_pixels_by_its_ink() {
         d
     };
     let start = Point::new(120.0, 290.0);
-    for (edge, lines_up) in [(on_pixel, true), (between, false)] {
+    let beside = on_pixel + 3.0;
+    let reach = cx(&d, &s, &p).snap_tol();
+    assert!((beside - ink - 80.2).abs() < reach && (beside - em - 80.2).abs() > reach, "in reach of the ink alone: {beside}");
+    for (edge, lines_up) in [(on_pixel, true), (between, false), (beside, false)] {
         let d = with_edge_at(edge);
         for (preview_bounds, shift) in [(false, false), (false, true), (true, false), (true, true)] {
             let c = ToolContext { snap_to_pixel: true, glyph_bounds: true, preview_bounds, ..cx(&d, &s, &p) };
             let mut snap = MoveSnap::new(&c);
             let by = Vec2::new(80.2, 0.0);
-            let (_, guides) = if shift { snap.snap_along(&c, start, by, false) } else { snap.snap(&c, start, by, false) };
+            let (moved, guides) = if shift { snap.snap_along(&c, start, by, false) } else { snap.snap(&c, start, by, false) };
+            assert!((ink + moved.x - on_pixel).abs() < 1e-6, "edge {edge}, preview {preview_bounds}, shift {shift}: {moved:?}");
             let at = |p: &Point| (p.x - edge).abs() < 1e-6;
             let shown = guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a) && at(b)));
             assert_eq!(shown, lines_up, "edge {edge}, preview {preview_bounds}, shift {shift}: {guides:?}");

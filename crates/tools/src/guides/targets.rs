@@ -702,7 +702,7 @@ pub(super) fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
 
 impl Targets {
     pub fn collect<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>) -> Self {
-        Self::collect_inner(art.into(), exclude, None, visible, Gather::Bounds, HitOptions::default())
+        Self::collect_inner(art.into(), exclude, &[], visible, Gather::Bounds, HitOptions::default())
     }
 
     /// Targets for moving the selection of `cx`: [`Self::collect`]'s but `exclude` (the selection,
@@ -724,7 +724,7 @@ impl Targets {
     }
 
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
-        let mut t = Self::collect_inner(cx.snap_art(), exclude, None, None, gather, cx.hit_options()).styled(cx);
+        let mut t = Self::collect_inner(cx.snap_art(), exclude, &[], None, gather, cx.hit_options()).styled(cx);
         if cx.spacing_guides {
             (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &cx.selection.objects);
         }
@@ -781,7 +781,7 @@ impl Targets {
         hit_options: HitOptions,
     ) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, exclude, None, visible, Gather::Drawing, hit_options);
+        let mut t = Self::collect_inner(art, exclude, &[], visible, Gather::Drawing, hit_options);
         t.push_paths(art.doc, exclude, true);
         if let Some(o) = glyphs {
             t.push_glyphs(art, exclude, visible, o);
@@ -793,7 +793,7 @@ impl Targets {
     /// view changes while the tool preview moves or copies objects in the shown document.
     pub(crate) fn for_angle_guides(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         let fixed = SnapArt { doc: cx.interaction_doc.unwrap_or(cx.doc), ..cx.snap_art() };
-        Self::collect_inner(fixed, exclude, None, super::snap::visible(cx), Gather::AngleEdges, cx.hit_options()).styled(cx)
+        Self::collect_inner(fixed, exclude, &[], super::snap::visible(cx), Gather::AngleEdges, cx.hit_options()).styled(cx)
     }
 
     /// Mark the tested straight line and its nearest artwork edge with the same direction.
@@ -841,7 +841,7 @@ impl Targets {
     /// the Pen and moved objects.
     pub fn for_measure<'a>(art: impl Into<SnapArt<'a>>, visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, &[], None, None, Gather::Midpoints, HitOptions::default());
+        let mut t = Self::collect_inner(art, &[], &[], None, Gather::Midpoints, HitOptions::default());
         if let Some(o) = glyphs {
             t.push_glyphs(art, &[], visible, GlyphSnap { anchors: false, ..o });
         }
@@ -852,7 +852,7 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, &[id], None, None, Gather::Midpoints, HitOptions::default());
+        let mut t = Self::collect_inner(art, &[id], &[], None, Gather::Midpoints, HitOptions::default());
         t.push_paths(art.doc, &[id], false);
         t.index()
     }
@@ -1047,11 +1047,11 @@ impl Targets {
         self.style.labels.then(|| Overlay::Label { p, text: text.into(), color: self.style.color })
     }
 
-    /// Targets for dragging artboard `index`: everything except that artboard and `exclude` (the
-    /// art that moves along with it). The Snapping Scope preferences don't limit them: an artboard
-    /// lines up with the others.
-    pub fn for_artboard(doc: &Document, index: usize, exclude: &[NodeId]) -> Self {
-        Self::collect_inner(doc.into(), exclude, Some(index), None, Gather::Bounds, HitOptions::default())
+    /// Targets for dragging the artboards `moving`: everything except those artboards and `exclude`
+    /// (the art that moves along with them). The Snapping Scope preferences don't limit them: an
+    /// artboard lines up with the others.
+    pub fn for_artboards(doc: &Document, moving: &[usize], exclude: &[NodeId]) -> Self {
+        Self::collect_inner(doc.into(), exclude, moving, None, Gather::Bounds, HitOptions::default())
     }
 
     /// Targets for dragging the direct-selected anchors of `sel` (and its objects selected as a
@@ -1061,7 +1061,7 @@ impl Targets {
     pub fn for_anchor_drag<'a>(art: impl Into<SnapArt<'a>>, sel: &Selection) -> Self {
         let art = art.into();
         let doc = art.doc;
-        let mut t = Self::collect_inner(art, &sel.objects, None, None, Gather::Segments, HitOptions::default());
+        let mut t = Self::collect_inner(art, &sel.objects, &[], None, Gather::Segments, HitOptions::default());
         let (mut anchors, mut segments) = (BUDGET, BUDGET);
         // With several anchors moving, the one under the pointer is not known here, and the
         // others' extensions don't run through it.
@@ -1155,7 +1155,7 @@ impl Targets {
     }
 
     /// [`Self::with_slices`] for a copied artboard: all the slices as drawn, since the Snapping Scope
-    /// preferences don't limit a dragged artboard ([`Self::for_artboard`]).
+    /// preferences don't limit a dragged artboard ([`Self::for_artboards`]).
     pub(crate) fn with_all_slices(self, cx: &ToolContext) -> Self {
         self.with_slice_rects(cx, cx.doc.user_slices_laid_out().map(|(_, r)| r))
     }
@@ -1180,14 +1180,14 @@ impl Targets {
     fn collect_inner(
         art: SnapArt,
         exclude: &[NodeId],
-        skip_artboard: Option<usize>,
+        skip_artboards: &[usize],
         visible: Option<Rect>,
         gather: Gather,
         hit_options: HitOptions,
     ) -> Self {
         let doc = art.doc;
         let mut t = Targets::default();
-        for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| Some(*i) != skip_artboard && art.keeps_artboard(*i)) {
+        for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| !skip_artboards.contains(i) && art.keeps_artboard(*i)) {
             t.push_rect(ab.rect, Kind::Artboard);
             if doc.setup.has_bleed() {
                 t.push_rect(doc.setup.bleed_rect(ab.rect), Kind::Bleed);
@@ -1461,7 +1461,7 @@ impl Targets {
             let left_out = |n: &Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
             walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| hidden.extend(left_out(n).then_some(n.id)));
         }
-        Self::collect_inner(cx.snap_art(), &hidden, None, None, Gather::Segments, HitOptions::default()).with_rulers(cx)
+        Self::collect_inner(cx.snap_art(), &hidden, &[], None, Gather::Segments, HitOptions::default()).with_rulers(cx)
     }
 
     /// Anchors, box corners ([`box_corners`], turned or not) and centres of the visible leaves under

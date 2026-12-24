@@ -1190,6 +1190,7 @@ fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
         let pressed = scissors_labels(&tool, &c);
         if drawing {
             assert!(!labels.is_empty(), "the cut on a whole pixel says what it lies on");
+            assert!(!pressed.is_empty(), "the press still says what the cut lies on");
             for (text, p) in labels.iter().chain(&pressed) {
                 assert_eq!(*p, at, "{text}");
             }

@@ -354,10 +354,12 @@ fn distance_overlays(cx: &ToolContext, to: DistanceTo) -> Vec<Overlay> {
 pub(crate) struct MoveSnap {
     bounds: Option<Rect>,
     /// The selection's geometric bounds, which Smart Guides line up with the other art's geometric
-    /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436). With Snap
-    /// to Pixel, which puts the ink of point type on whole pixels while Measure Type by Glyph Bounds is
-    /// on, type lines up by that ink too ([`ToolContext::edges_measure`]).
+    /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436).
     edges: Option<Rect>,
+    /// The geometric bounds whose guides show once Snap to Pixel has put the move on whole pixels
+    /// ([`pixel_guides`]): as `edges`, but with Measure Type by Glyph Bounds on, point type by its ink,
+    /// which is what goes to whole pixels ([`ToolContext::edges_measure`]). They pull nothing.
+    pixel_edges: Option<Rect>,
     targets: Option<ShownTargets>,
     points: Option<ShownTargets>,
     /// The targets and points for a copy, gathered with the others before the previews move the
@@ -429,10 +431,12 @@ impl MoveSnap {
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
         let points =
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
-        let measure = if cx.snaps_to_pixel(PixelOp::Moving) { cx.edges_measure() } else { Measure::default() };
+        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, by)).flatten();
+        let edges = measured(Measure::default());
         Self {
             bounds: selection_bounds(cx),
-            edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, measure)).flatten(),
+            edges,
+            pixel_edges: if cx.glyph_bounds && cx.snaps_to_pixel(PixelOp::Moving) { measured(cx.edges_measure()) } else { edges },
             targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
             points: points(&cx.selection.objects),
             copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),
@@ -447,7 +451,18 @@ impl MoveSnap {
     /// box is `edges`: the grid lands an edge of the box on a gridline, and pixels put its top-left
     /// on whole pixels.
     pub(crate) fn grid_only(bounds: Option<Rect>, edges: Option<Rect>) -> Self {
-        Self { bounds, edges, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, grip: Grip::Point, moved: None }
+        Self {
+            bounds,
+            edges: None,
+            pixel_edges: edges,
+            targets: None,
+            points: None,
+            copy_targets: None,
+            copy_points: None,
+            rulers: None,
+            grip: Grip::Point,
+            moved: None,
+        }
     }
 
     /// A [`Self::grid_only`] move by `d` held at `start`, snapped (with `shift` along its line), and
@@ -458,7 +473,7 @@ impl MoveSnap {
         match self.bounds.filter(|_| cx.snaps_to_pixel(PixelOp::Moving)) {
             Some(b) => {
                 let targets = points.pixel_targets(cx);
-                (d, pixel_guides(targets.zip(self.edges.map(|e| e + d)), targets, b + d, start + d))
+                (d, pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), targets, b + d, start + d))
             }
             None => (d, guides),
         }
@@ -650,7 +665,7 @@ impl MoveSnap {
             && let Some(b) = self.bounds
         {
             d = Vec2::new((b.x0 + d.x).round() - b.x0, (b.y0 + d.y).round() - b.y0);
-            guides = pixel_guides(targets.zip(self.edges.map(|e| e + d)), rulers, b + d, start + d);
+            guides = pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), rulers, b + d, start + d);
         } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
@@ -767,7 +782,7 @@ impl MoveSnap {
         {
             let at = Point::new(b.x0, b.y0) + d;
             d += u * along(Vec2::new(at.x.round() - at.x, at.y.round() - at.y));
-            guides = pixel_guides(targets.zip(self.edges.map(|e| e + d)), rulers, b + d, start + d);
+            guides = pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), rulers, b + d, start + d);
         } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
