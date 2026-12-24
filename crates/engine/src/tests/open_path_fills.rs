@@ -285,7 +285,8 @@ fn drawings_and_plots_hold_the_open_path_as_lines() {
 fn metafiles_leave_an_unpainted_open_path_out_with_a_warning() {
     for format in ["emf", "wmf", "pict"] {
         let mut s = session();
-        filled(&mut s, BENT);
+        let id = filled(&mut s, BENT);
+        let want = path_of(&s, id);
         let warned = |s: &mut Session| {
             let r = run(s, "document.export", json!({"format": format}));
             r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("open paths left without")))
@@ -296,7 +297,40 @@ fn metafiles_leave_an_unpainted_open_path_out_with_a_warning() {
         let mut o = Session::new();
         let data = run(&mut s, "document.export", json!({"format": format}))["dataBase64"].clone();
         run(&mut o, "document.open", json!({"name": format!("art.{format}"), "dataBase64": data}));
-        assert!(paths(doc(&o)).iter().all(|(_, fill, _)| !fill), "{format}: nothing is filled");
+        let found = paths(doc(&o));
+        let left_out = |(path, fill, stroke): &(PathData, bool, bool)| !fill && !stroke && !same_open_path(path, &want, false);
+        assert!(found.iter().all(left_out), "{format}: {found:?}");
+    }
+}
+
+/// A path of an open and a closed subpath has the fill of the closed one alone in each vector format.
+#[test]
+fn vector_files_fill_only_the_closed_subpath_of_a_path() {
+    let formats = [
+        json!({"format": "svg", "preserveEditing": false}),
+        json!({"format": "pdf", "preserveEditing": false}),
+        json!({"format": "eps"}),
+        json!({"format": "ai", "aiVersion": "14"}),
+        json!({"format": "ai", "aiVersion": "7"}),
+    ];
+    for p in formats {
+        let mut s = session();
+        filled(&mut s, "M20 20 L80 20 L80 70 M10 80 L30 80 L30 95 Z");
+        // The widths and heights of what is filled.
+        let fills = |s: &mut Session| -> Vec<(f64, f64)> {
+            let mut out = vec![];
+            drawn(s, &p).walk(|n| {
+                if paints(n, true)
+                    && let Some(b) = n.geometric_bounds()
+                {
+                    out.push((b.width().round(), b.height().round()));
+                }
+            });
+            out
+        };
+        assert_eq!(fills(&mut s), [(70.0, 75.0)], "{p}: filled with the setting off");
+        set(&mut s, true);
+        assert_eq!(fills(&mut s), [(20.0, 15.0)], "{p}: the closed subpath");
     }
 }
 

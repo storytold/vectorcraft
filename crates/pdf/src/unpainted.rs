@@ -11,11 +11,13 @@ use kurbo::{BezPath, PathEl, Point, Rect};
 /// The path the clips are written with for `path`: `path` itself, or with a last subpath of no
 /// length beside it where a reader takes a clip to `path` alone for something else. That is a
 /// straight horizontal or vertical path, which a clip widens to a visible line, and a path of five
-/// elements, which can be a rectangle that clips nothing.
+/// elements, which can be a rectangle that clips nothing. A path whose own last subpath has no length
+/// gets one too: [`read`] takes away the added one, and the path keeps its own.
 pub(crate) fn written(path: &BezPath) -> Cow<'_, BezPath> {
     let b = path.control_box();
     let flat = |low: f64, high: f64| low as f32 == high as f32;
-    if !flat(b.x0, b.x1) && !flat(b.y0, b.y1) && path.elements().len() != 5 {
+    let ends_in_a_dot = matches!(path.elements(), [_, .., PathEl::MoveTo(a), PathEl::LineTo(b)] if flat(a.x, b.x) && flat(a.y, b.y));
+    if !flat(b.x0, b.x1) && !flat(b.y0, b.y1) && path.elements().len() != 5 && !ends_in_a_dot {
         return Cow::Borrowed(path);
     }
     let beside = |v: f64| v - 1.0 - v.abs() * 1e-6;
@@ -79,6 +81,11 @@ impl ClipPair {
         self.found = Some((read(path), rule, objects));
     }
 
+    /// Did the inner clip of a pair just end, with nothing drawn since that is an object of the art?
+    pub(crate) fn ended_empty(&self) -> bool {
+        self.found.is_some()
+    }
+
     /// A clip ends where the art holds `objects` objects: the unpainted path, when it is the outer
     /// one of a pair.
     pub(crate) fn closes(&mut self, objects: usize) -> Option<(BezPath, FillRule)> {
@@ -116,7 +123,11 @@ mod tests {
         let bent = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]);
         let level = line(&[(0.0, 5.0), (10.0, 5.0)]);
         let joined_ends = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
-        for path in [bent, level, joined_ends] {
+        // A box and, past it, a subpath of no length of its own.
+        let mut with_a_dot = line(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]);
+        with_a_dot.move_to((30.0, 30.0));
+        with_a_dot.line_to((30.0, 30.0));
+        for path in [bent, level, joined_ends, with_a_dot] {
             let clip = written(&path);
             let b = clip.control_box();
             assert!(b.width() > 0.0 && b.height() > 0.0 && clip.elements().len() != 5);

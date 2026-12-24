@@ -631,7 +631,9 @@ impl<'a> Device<'a> for Builder<'_> {
 
     fn pop_clip_path(&mut self) {
         let to_box = self.clips.pop().is_some_and(|(_, to_box)| to_box);
-        if !to_box {
+        // Text waiting since the inner clip of a pair ended is art of the outer one, which then holds
+        // no unpainted path.
+        if !to_box || self.clip_pair.ended_empty() {
             self.flush();
         }
         if !to_box && matches!(self.stack.last(), Some(Frame { kind: FrameKind::Repeated(_), .. })) {

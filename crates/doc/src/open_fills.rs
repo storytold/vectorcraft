@@ -406,8 +406,13 @@ fn holds_open(n: &Node) -> bool {
     }
 }
 
+/// Is `item` a fill that paints only closed subpaths ([`CLOSED_PARTS`])?
+pub fn fills_only_closed(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Fill(f) if f.effects.iter().any(|e| e.id == CLOSED_PARTS))
+}
+
 fn fills_closed_parts(ap: &Appearance) -> bool {
-    ap.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.effects.iter().any(|e| e.id == CLOSED_PARTS)))
+    ap.items.iter().any(fills_only_closed)
 }
 
 fn part_effect(id: &str) -> Effect {
@@ -423,14 +428,18 @@ fn close_parts(ap: &mut Appearance) {
     }
 }
 
+/// Does the geometry effect `id` leave open subpaths open and closed ones closed?
+pub fn keeps_ends(id: &str) -> bool {
+    id.starts_with("distort.") || id.starts_with("warp.") || matches!(id, "stylize.roundCorners" | "path.outlineObject")
+}
+
 /// Move the effects of the object itself that reshape it, from the first that can close an open
 /// subpath or open a closed one (Offset Path, Outline Stroke), to the start of each fill's and
 /// stroke's own: they draw the same there, and [`CLOSED_PARTS`] and [`OPEN_PARTS`] before them go by
 /// the subpaths as the object has them. Returns the effects moved.
 fn take_closing_effects(ap: &mut Appearance) -> Vec<Effect> {
-    let keeps = |id: &str| id.starts_with("distort.") || id.starts_with("warp.") || matches!(id, "stylize.roundCorners" | "path.outlineObject");
     let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id);
-    let Some(first) = ap.effects.iter().position(|e| reshapes(e) && !keeps(&e.id)) else { return vec![] };
+    let Some(first) = ap.effects.iter().position(|e| reshapes(e) && !keeps_ends(&e.id)) else { return vec![] };
     let (own, rest): (Vec<Effect>, Vec<Effect>) = ap.effects.split_off(first).into_iter().partition(reshapes);
     ap.effects.extend(rest);
     for i in &mut ap.items {

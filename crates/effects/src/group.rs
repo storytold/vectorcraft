@@ -22,6 +22,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
 use crate::reshape::SymbolNodes;
@@ -1019,6 +1020,65 @@ struct PreparedContainer {
     guides: Vec<Arc<Node>>,
     paint: bool,
     carry: crate::Carry,
+    /// The shapes that the own fills painting only closed subpaths paint, where the container's
+    /// geometry effects can close an open one: those of the subpaths that were closed before them.
+    closed: Option<Vec<(PathData, FillRule)>>,
+}
+
+/// Mark the open subpaths of the paths in `n`, for [`hide_open_parts`] to find them whatever shape an
+/// effect gives them. The mark is their name, which the group of an effect's copies or pieces takes
+/// too. A path of open and closed subpaths becomes a group of the two. A group that is a clipping
+/// path stays as it is: its members make one area together.
+fn mark_open_parts(n: &mut Node) {
+    let clip = n.clips();
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        if is_container(c) {
+            if !c.is_compound_shape() && !(clip && i == 0) {
+                mark_open_parts(Arc::make_mut(c));
+            }
+            continue;
+        }
+        if matches!(c.kind, NodeKind::Path { guide: true, .. }) {
+            continue;
+        }
+        let Some((path, rule)) = crate::reshape::leaf_geometry(c) else { continue };
+        let (Some(open), Some(closed)) = (open_fills::parts(open_fills::OPEN_PARTS, &path), open_fills::parts(open_fills::CLOSED_PARTS, &path))
+        else {
+            continue;
+        };
+        if open.subpaths.is_empty() {
+            continue;
+        }
+        let mark = Some(open_fills::OPEN_PARTS.to_string());
+        if closed.subpaths.is_empty() {
+            Arc::make_mut(c).name = mark;
+            continue;
+        }
+        let part = |path: PathData| {
+            let mut p = shape_node(c.id, path, rule, (*c.appearance).clone());
+            p.visible = c.visible;
+            p
+        };
+        let mut open = part(open);
+        open.name = mark;
+        *c = Arc::new(Node::group(c.id, vec![Arc::new(open), Arc::new(part(closed))]));
+    }
+}
+
+/// Hide the paths in `n` that [`mark_open_parts`] marked, and the clip groups whose clipping path is
+/// one. False when that is the clipping path of `n` itself.
+fn hide_open_parts(n: &mut Node) -> bool {
+    let clip = n.clips();
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        let marked = c.name.as_deref() == Some(open_fills::OPEN_PARTS);
+        if marked && clip && i == 0 {
+            return false;
+        }
+        if marked || (is_container(c) && !c.is_compound_shape() && !hide_open_parts(Arc::make_mut(c))) {
+            Arc::make_mut(c).visible = false;
+        }
+    }
+    true
 }
 
 /// The existing container pass up to its own rows becoming art. Keep its carried appearance for
@@ -1035,6 +1095,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
     }
     let mut m = n.clone();
     let mut carry = crate::Carry::default();
+    let mut closed = None;
     // Its ruler guides take no part: they go back above the evaluated art at the end. With effects
     // that replace or copy the art, so do its guides among the art and those in its sublayers and
     // groups, which would otherwise go with that art: they stay on `n`, in order, hidden and
@@ -1061,6 +1122,18 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
             let _later = crate::raster::LaterGroups::enter(&n.appearance.effects);
             members_as_drawn(doc, &mut m);
         }
+        // An effect that can close an open subpath runs on the members before the group's own fills
+        // paint them, so which subpaths those fills leave out is settled before the first such effect.
+        if n.appearance.items.iter().any(open_fills::fills_only_closed)
+            && let Some(first) = fx.iter().position(|e| !open_fills::keeps_ends(&e.id))
+        {
+            let (before, from) = fx.split_at(first);
+            let mut marked = m.clone();
+            crate::reshape::reshape_leaves_carrying(&mut marked, before, &n.appearance.effects, doc);
+            mark_open_parts(&mut marked);
+            crate::reshape::reshape_leaves_carrying(&mut marked, from, &n.appearance.effects, doc);
+            closed = Some(if hide_open_parts(&mut marked) { member_shapes(doc, &marked) } else { vec![] });
+        }
         carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
         // The group's own fills and strokes paint the members as a whole: their gradients follow
         // the effects as the members' do.
@@ -1070,7 +1143,7 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
     }
     m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
-    Some(PreparedContainer { m, guides, paint, carry })
+    Some(PreparedContainer { m, guides, paint, carry, closed })
 }
 
 /// `n`, a group or layer, as plain art: its Pathfinder effects evaluated, its geometry effects
@@ -1090,15 +1163,23 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t));
     }
-    let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n)?;
+    let PreparedContainer { mut m, guides, paint, closed, .. } = prepare_container(doc, n)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
         let (shapes, bounds) = (member_shapes(doc, &m), crate::reshape::clip_bounds(&m));
-        let art =
-            |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
+        let painted = |i: &AppearanceItem| match &closed {
+            Some(closed) if open_fills::fills_only_closed(i) => {
+                // Settled before the effects, which can open a closed subpath too (Dashes).
+                let mut i = i.clone();
+                i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
+                item_art(n.id, &i, closed, bounds)
+            }
+            _ => item_art(n.id, i, &shapes, bounds),
+        };
+        let art = |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(painted).map(Arc::new).collect() };
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
         let at = usize::from(wrapped || m.clips());
