@@ -737,8 +737,8 @@ fn trace_line(
     let width = widths.get(widths.len() / 2).copied().unwrap_or(coarse).clamp(0.25, max_width.max(1.0));
     let profiles: Vec<Option<profile::Profile>> = runs
         .iter()
-        .zip(&measured)
-        .map(|(r, measured)| {
+        .zip(measured.iter().zip(steps))
+        .map(|(r, (measured, steps))| {
             let ends = [(0, r.pts.first(), r.d.first()), (1, r.pts.last(), r.d.last())].map(|(k, tip, d)| {
                 let meets = r.ends[k].is_some_and(|e| meet.get(e).is_some_and(|&n| n > 1));
                 let cut = tip.zip(cut).is_some_and(|(&tip, cut)| g.near_cut(cut, tip, width / 2.0 + 1.5));
@@ -854,14 +854,18 @@ fn trace_line(
     Some(vec![Line { path: PathData::new(subs), width, widths: vec![], pixels, square }])
 }
 
+/// The fewest measurements that tell whether a run's own edges are anti-aliased.
+const LEAST_TOLD: usize = 20;
+
 /// The widths read along the runs of a line.
 struct Reading {
     /// Every width read.
     widths: Vec<f64>,
     /// Variable Width: the width at each point of each run, where it was read.
     measured: Vec<Vec<Option<f64>>>,
-    /// The widths `measured` go in steps of whole pixels: the shape's edges have no anti-aliasing.
-    steps: bool,
+    /// Whether each run's widths in `measured` go in steps of whole pixels: the shape's edges have
+    /// no anti-aliasing along that run.
+    steps: Vec<bool>,
     /// The ink's edges have no anti-aliasing.
     hard: bool,
 }
@@ -869,9 +873,9 @@ struct Reading {
 /// Moves the points of `runs` to the middle of the ink and reads its width there. `meet` is how
 /// many runs meet at each node. With `shape`, also reads the width of that shape at each point.
 fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option<&Shape>) -> Option<Reading> {
-    let (mut widths, mut measured, mut soft) = (vec![], vec![], 0usize);
-    let (mut told, mut own_soft) = (0usize, 0usize);
+    let (mut widths, mut measured, mut edges, mut soft) = (vec![], vec![], vec![], 0usize);
     for r in runs {
+        let (mut told, mut own_soft) = (0usize, 0usize);
         let n = r.pts.len();
         let old = r.pts.clone();
         let mut here = vec![None; shape.map_or(0, |_| n)];
@@ -912,9 +916,13 @@ fn read_ink(runs: &mut [graph::Branch], meet: &[usize], ink: &Ink, shape: Option
             }
         }
         measured.push(here);
+        edges.push((own_soft, told));
     }
     let hard = !widths.is_empty() && soft * 4 < widths.len();
-    Some(Reading { widths, measured, steps: own_soft * 4 < told, hard })
+    // A run of few measurements goes by those of all the runs.
+    let all = edges.iter().fold((0, 0), |all, run| (all.0 + run.0, all.1 + run.1));
+    let steps = edges.into_iter().map(|run| if run.1 < LEAST_TOLD { all } else { run }).map(|(soft, told)| soft * 4 < told).collect();
+    Some(Reading { widths, measured, steps, hard })
 }
 
 /// The pixels of a line, for its width at one point ([`Ink::across`] reads on through a colour
