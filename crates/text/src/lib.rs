@@ -365,6 +365,10 @@ impl PositionedGlyph {
 pub struct LineInfo {
     /// Automatically detected paragraph base direction.
     pub rtl: bool,
+    /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
+    /// false: the direction an Auto paragraph of point and area type is aligned by. For type on a
+    /// path it is the first paragraph's, and `rtl` aligns the line.
+    pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).
     pub x0: f64,
@@ -1154,7 +1158,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
 /// Does paragraph `text` run right to left: its `direction`, else (None) from its first strong
 /// character (numbers and punctuation don't count)?
 pub fn paragraph_is_rtl(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> bool {
-    layout::is_rtl(layout::para_bidi(text, direction).as_ref())
+    layout::is_rtl(layout::para_bidi(text, direction).as_ref(), direction)
 }
 
 /// Is the character at byte `at` of paragraph `text` set right to left: its bidi level is odd, with

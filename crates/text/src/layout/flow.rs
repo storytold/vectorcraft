@@ -313,7 +313,7 @@ fn prepare_paragraph<'a, 'text>(
     pen.model = para.leading_model;
     let text = cx.text;
     let bidi = para_bidi_with(text.get(pr.clone()).unwrap_or_default(), para.direction, &cx.char_directions(&pr));
-    let rtl = is_rtl(bidi.as_ref());
+    let rtl = is_rtl(bidi.as_ref(), para.direction);
     let mut sg = cx.shape_para(pr.clone(), bidi.as_ref(), para);
     // Thai, Lao, Khmer and Myanmar break lines between words, not at spaces.
     mark_word_ends(text.get(pr.clone()).unwrap_or_default(), pr.start, &mut sg);
@@ -1736,6 +1736,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     }
     cx.out.lines.push(LineInfo {
         rtl: paragraph.rtl && !cx.vertical,
+        para_rtl: paragraph.rtl,
         baseline: position.baseline,
         x0: start_x,
         x1: x_end,

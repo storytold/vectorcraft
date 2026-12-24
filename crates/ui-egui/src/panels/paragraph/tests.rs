@@ -736,10 +736,10 @@ fn paragraph_mixed_alignment_explicit_rtl_and_empty_controls() {
     // Auto with an explicit direction still needs the real, possibly split, paragraph text.
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "size": 24})).unwrap();
     for (start, end, expected) in [
-        (0, 5, Justify::Right),  // nonempty Latin with explicit RTL
-        (6, 10, Justify::Right), // nonempty Hebrew with explicit RTL
-        (11, 11, Justify::Left), // existing resolver's empty paragraph behavior
-        (12, 12, Justify::Left), // empty trailing paragraph
+        (0, 5, Justify::Right),   // nonempty Latin with explicit RTL
+        (6, 10, Justify::Right),  // nonempty Hebrew with explicit RTL
+        (11, 11, Justify::Right), // an empty paragraph runs in its set direction
+        (12, 12, Justify::Right), // empty trailing paragraph
     ] {
         select_range(&mut app, start, end);
         assert_eq!(selected(&app), [expected], "explicit RTL range {start}..{end}");
@@ -750,7 +750,7 @@ fn paragraph_mixed_alignment_explicit_rtl_and_empty_controls() {
     let (mut empty, id) = editing_text("");
     empty.run("text.setStyle", json!({"id": id, "justify": "auto"})).unwrap();
     empty.run("text.setFormat", json!({"id": id, "direction": "rightToLeft"})).unwrap();
-    assert_eq!(selected(&empty), [Justify::Left]);
+    assert_eq!(selected(&empty), [Justify::Right]);
 }
 
 fn type_of(app: &VectorcraftApp, id: &Value) -> vectorcraft_doc::TextObject {
