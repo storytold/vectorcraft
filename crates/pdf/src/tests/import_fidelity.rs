@@ -1374,6 +1374,37 @@ fn a_masked_form_round_one_group_replaces_the_art_of_a_knockout_group_below_it()
     }
 }
 
+/// The contents of a knockout group in another one blend with the page below both (ISO 32000-1, 11.4.6),
+/// also when they all have the same opacity, or their group has it. A clip cuts them or not.
+#[test]
+fn blended_objects_of_a_knockout_group_in_a_knockout_group_reach_the_page() {
+    let yellow = "1 1 0 rg 0 0 100 100 re f";
+    let blue_and_cyan = "0 0 1 rg 10 40 40 20 re f 0 1 1 rg 30 40 40 20 re f";
+    // Multiplied with the yellow (1, 1, 0), blue is (0, 0, 0) and cyan (0, 1, 0). At 50% on the yellow
+    // they are (0.5, 0.5, 0) and (0.5, 1, 0). The cyan has the blue below it knocked out.
+    let half = ([128, 128, 0], [128, 255, 0]);
+    let opaque = ([0, 0, 0], [0, 255, 0]);
+    for (other, beside) in [(UNDER, [0, 128, 0]), (BESIDE, [255, 255, 0]), ("", [255, 255, 0])] {
+        for (outer, inner, (blue, cyan)) in [("", "/HM", half), ("/H gs", "/M", half), ("", "/M", opaque)] {
+            for clip in ["", CORNERS_CUT] {
+                let outer = format!("{other} {outer} /X1 Do");
+                let d = forms_in_each_other(yellow, &[(true, 100, &outer), (true, 100, &format!("{clip} {inner} gs {blue_and_cyan}"))]);
+                let drawn = vectorcraft_testkit::raster::render_artboard(&d);
+                for (at, want) in [(7, beside), (20, blue), (40, cyan), (60, cyan), (80, beside)] {
+                    vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+                }
+            }
+        }
+        // Blue and green glyphs and a cyan rectangle beside them: green multiplied with the yellow is
+        // green, (0.5, 1, 0) at 50% on it.
+        let ops = "/H gs /M gs BT /T3 20 Tf 10 40 Td (ab) Tj ET 0 1 1 rg 60 40 20 20 re f";
+        let drawn = vectorcraft_testkit::raster::render_artboard(&glyphs_in_a_knockout_group(yellow, Round::Knockout(other), ops));
+        for (at, want) in [(5, beside), (20, half.0), (40, half.1), (55, beside), (70, half.1), (85, beside)] {
+            vectorcraft_testkit::raster::assert_rgb(&drawn, at, 50, want, 4);
+        }
+    }
+}
+
 /// A group with an opacity of its own in a knockout group does not knock out as that group does: its
 /// flag is its own (ISO 32000-1, 11.6.6), whether the knockout group's box cuts the art or not.
 #[test]

@@ -787,11 +787,12 @@ impl<'p> Builder<'p> {
     }
 
     /// The elements of a knockout group whose art is `children`: the contents of a knockout group
-    /// among them take its place when their opacities differ ([`Self::push_knockout`]), and so do
-    /// those of a clip group ([`Self::clip_elements`]). They replace each other either way, and an
-    /// opacity within an element lessens what it knocks out ([`lift_opacity`]). An opacity that all of
-    /// them have goes to their group instead. `depth`: the clip groups of the knockout group that
-    /// `children` are in.
+    /// among them take its place when their opacities differ ([`Self::push_knockout`]) or one of them
+    /// has a blend mode, and so do those of a clip group ([`Self::clip_elements`]). They replace each
+    /// other either way, an opacity within an element lessens what it knocks out ([`lift_opacity`]), and
+    /// a blend mode within one does not reach the art below this group. An opacity that all of them have
+    /// goes to their group instead. `depth`: the clip groups of the knockout group that `children` are
+    /// in.
     ///
     /// The contents of a plain neutral group, such as the glyphs of a Type 3 font, are elements too. In
     /// no clip group the renderer draws them so, and the group keeps them. In one, the neutral group
@@ -834,10 +835,12 @@ impl<'p> Builder<'p> {
                 }
             }
             let knocks_out = neutral || (n.knockout == Knockout::On && matches!(n.kind, NodeKind::Group { clip: false, .. }));
+            // From an isolated group no blend mode reaches the art below, nor from an element with a mask.
+            let blends = !n.isolate && n.extras().mask.is_none();
             if knocks_out {
                 let group = Arc::make_mut(&mut n);
                 if let Some(art) = group.children_mut() {
-                    if !neutral && art.iter().any(holds_opacity) {
+                    if !neutral && art.iter().any(|c| holds_opacity(c) || (blends && holds_blend(c))) {
                         *art = open_neutral_groups(std::mem::take(art));
                     }
                     let shared = take_shared_opacity(art);
@@ -847,9 +850,10 @@ impl<'p> Builder<'p> {
             let mask = n.extras().mask.as_deref();
             let art = n.children().filter(|_| knocks_out && !n.isolate).map_or(&[][..], Vec::as_slice);
             let differ = art.first().is_some_and(|a| art.iter().any(|c| c.opacity != a.opacity));
+            let apart = differ || (blends && art.iter().any(|c| c.blend != BlendMode::Normal));
             let free =
                 |c: &Arc<Node>| (n.blend == BlendMode::Normal || c.blend == BlendMode::Normal) && (mask.is_none() || c.extras().mask.is_none());
-            if !differ || !art.iter().all(free) {
+            if !apart || !art.iter().all(free) {
                 out.push(n);
                 continue;
             }
@@ -2706,6 +2710,11 @@ fn take_shared_opacity(art: &mut [Arc<Node>]) -> f32 {
 /// Does `n` have an opacity below 1, or an object in it if it is a plain neutral group?
 fn holds_opacity(n: &Arc<Node>) -> bool {
     n.opacity < 1.0 || (n.passes_knockout_through() && n.children().is_some_and(|c| c.iter().any(holds_opacity)))
+}
+
+/// Does `n` have a blend mode, or an object in it if it is a plain neutral group?
+fn holds_blend(n: &Arc<Node>) -> bool {
+    n.blend != BlendMode::Normal || (n.passes_knockout_through() && n.children().is_some_and(|c| c.iter().any(holds_blend)))
 }
 
 /// The art `art` of a knockout group with the plain neutral groups in it as elements: one whose objects
