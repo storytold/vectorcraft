@@ -720,6 +720,81 @@ fn text_clipped_to_a_rectangle_that_reaches_far_away_is_kept() {
     assert!(matches!(children[1].kind, NodeKind::Text(_)));
 }
 
+#[test]
+fn far_rectangles_around_the_picture_still_clip_art_past_it() {
+    // A rectangle from 1 km away to (52, 32) mm holds the whole picture (50 × 30 mm). The art under
+    // it starts in the rectangle and runs past its right side: a box, and type.
+    let far = 100_000_000;
+    let art = (43, le(&[4000, 0, 7000, 3000]));
+    // The records of a clip region, a clip path and a text record's own rectangle.
+    let records = |kind: &str, [l, t, r, b]: [i32; 4]| match kind {
+        "region" => vec![(30, le(&[l, t, r, b])), art.clone()],
+        "path" => vec![(59, vec![]), (43, le(&[l, t, r, b])), (60, vec![]), (67, le(&[5])), art.clone()],
+        _ => {
+            let mut text = vec![0; 16];
+            text.extend(le(&[1, 0, 0]));
+            text.extend(le(&[5100, 1500, 2, 76, 4, l, t, r, b, 0]));
+            text.extend("HH".encode_utf16().flat_map(u16::to_le_bytes));
+            vec![(18, le(&[1])), (82, arial()), (37, le(&[2])), (84, text)]
+        }
+    };
+    let mm = 72.0 / 25.4;
+    for kind in ["region", "path", "text"] {
+        let back = import(&hand_emf(5000, 3000, &records(kind, [-far, -far, 5200, 3200]))).unwrap();
+        assert!(back.warnings.is_empty(), "{kind}: {:?}", back.warnings);
+        let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else {
+            panic!("{kind}: a clipping group")
+        };
+        let own = children[0].geometric_bounds().unwrap();
+        assert!((own.x1 - 52.0 * mm).abs() < 0.1, "{kind}: {own:?}");
+        // One that holds the art as well clips nothing, whether its right side is near or far.
+        for right in [10_000, far] {
+            let back = import(&hand_emf(5000, 3000, &records(kind, [-far, -far, right, far]))).unwrap();
+            assert!(back.warnings.is_empty(), "{kind}: {:?}", back.warnings);
+            let layer = back.document.layers[0].children().unwrap();
+            assert!(layer.len() == 1 && !matches!(layer[0].kind, NodeKind::Group { .. }), "{kind}, {right}: {:?}", layer[0].kind);
+        }
+    }
+}
+
+#[test]
+fn a_far_rectangle_a_little_off_upright_keeps_its_art() {
+    // SETWORLDTRANSFORM of 100,000 times with a slight skew, a clip path of a rectangle from 1e14
+    // units away to (52, 1e12) mm, whose right side leans by 0.04 mm, and the transform reset. Then a
+    // box from 40 to 70 mm.
+    let world = |m: [f32; 6]| (35, le_f32(&m));
+    let far = 1_000_000_000;
+    let mut rect = le(&[0, 0, 0, 0, 4]);
+    rect.extend(le(&[0, -far, 0, far, -far, far, -far, -far]));
+    let records = vec![
+        (59, vec![]),
+        world([1e5, 0.0, 2e-9, 1e5, 5200.0, 0.0]),
+        (3, rect),
+        world([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        (60, vec![]),
+        (67, le(&[5])),
+        (43, le(&[4000, 0, 7000, 3000])),
+    ];
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    let NodeKind::Group { children, clip: true } = &back.document.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+    let own = children[0].geometric_bounds().unwrap();
+    assert!((own.x1 - 52.0 * 72.0 / 25.4).abs() < 0.1, "{own:?}");
+}
+
+#[test]
+fn a_clip_far_past_every_side_keeps_strokes_joined() {
+    // A line, SELECTCLIPPATH (RGN_COPY) of a rectangle that reaches 1 km each way, and a line from
+    // where the first one ends, with the stock black pen.
+    let far = 100_000_000;
+    let clip = [(59, vec![]), (43, le(&[-far, -far, far, far])), (60, vec![]), (67, le(&[5]))];
+    let line = |from: [i32; 2], to: [i32; 2]| [(27, le(&from)), (54, le(&to))];
+    let records = [&line([500, 500], [1500, 500])[..], &clip, &line([1500, 500], [1500, 1500])].concat();
+    let back = import(&hand_emf(5000, 3000, &records)).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    assert_eq!(paths(&back.document).len(), 1);
+}
+
 /// An EMR_BITBLT of the 100 × 100 box at the origin with `rop` and no source bitmap.
 fn bitblt(rop: u32) -> Vec<u8> {
     // Bounds; destination; the operation; the source origin, transform (identity) and background

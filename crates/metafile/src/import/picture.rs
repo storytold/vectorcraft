@@ -24,7 +24,8 @@
 //!   far as its advances reach.
 //! - Clip regions and clip paths become clipping groups around what they clip; a rectangle around
 //!   the whole picture clips nothing and is left out. A clip to the outside of a shape, and one
-//!   that reaches too far, is cut to the box of the picture and the art it clips.
+//!   that reaches too far, a rectangle around the picture included, is cut to the box of the
+//!   picture and the art it clips.
 //!
 //! A WMF without a placeable header is read at 1440 units an inch, and one whose placeable box is
 //! empty or inverted at the units an inch the header gives. Either one that draws in a metric map
@@ -212,10 +213,18 @@ impl Mapper {
         bp
     }
 
-    /// A clip of `path` (document space), or None when it clips nothing in the picture.
-    fn clip(&mut self, path: BezPath, rule: FillRule) -> Option<Arc<Clip>> {
+    /// A clip of `path` (document space), or None when it clips nothing in the picture. A rectangle
+    /// that reaches too far on some sides only is cut later ([`Mapper::cut_wide`]), as art past the
+    /// picture may be outside it.
+    fn clip(&mut self, mut path: BezPath, rule: FillRule) -> Option<Arc<Clip>> {
         if around(&path, self.frame) {
-            return None;
+            let b = path.bounding_box();
+            // One that reaches too far on every side holds all the art an import keeps.
+            if sane(b) || b.contains_rect(Rect::new(-LIMIT, -LIMIT, LIMIT, LIMIT)) {
+                return None;
+            }
+            // Its sides can be off upright by a rounding step of its far corners.
+            path = shapes::rectangle(b).to_bezpath();
         }
         self.next_clip += 1;
         if wide(&path, self.frame) {
