@@ -616,11 +616,7 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     app.session.finish_plugin_loads();
     let request = PickRequest {
         kind: PickKind::OpenMany,
-        ..open_request(
-            "document",
-            open_dialog_folder(app),
-            fileio::open_filters().chain(std::iter::once(("3D materials", &["zip", "mtlx", "gltf", "glb"][..]))),
-        )
+        ..open_request("document", open_dialog_folder(app), fileio::open_filters_with([("3D materials", &["zip", "mtlx", "gltf", "glb"][..])]))
     };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }

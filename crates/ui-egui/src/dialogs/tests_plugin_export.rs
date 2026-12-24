@@ -1,4 +1,4 @@
-//! Exporter plug-ins in File › Export › Export As: listed after the built-in formats, written
+//! Exporter plug-ins in File › Export › Export As: listed by name among the built-in formats, written
 //! whole (Use Artboards is not theirs to apply), and their parameters asked for once the file is
 //! picked. Each test installs exporters of its own and removes them: plug-ins are process-wide, and
 //! a format left installed would show in other tests' Export As.
@@ -20,17 +20,18 @@ fn install(app: &mut VectorcraftApp, src: &str) {
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
 }
 
-/// Export As lists an exporter after the built-in formats and writes its file of the whole
+/// Export As lists an exporter by name among the built-in formats and writes its file of the whole
 /// document (Use Artboards greyed out), with the exporter's warnings in the status bar.
 #[test]
 fn export_as_lists_exporters_and_writes_their_file_whole() {
     let (mut app, written) = app(2);
     install(&mut app, &tpl::returning(&tpl::exporter("test.ui.whole", r#"["tuw"]"#, "{}"), r#"{"dataBase64":"SGk=","warnings":["a note"]}"#));
-    // After the built-in formats, with the other exporters installed.
-    let listed: Vec<&str> = export_as::formats().iter().map(|f| f.id).collect();
-    let first = listed.iter().position(|id| id.starts_with("plugin.")).expect("an exporter listed");
-    let added = listed.get(first..).unwrap_or_default();
-    assert!(added.iter().all(|id| id.starts_with("plugin.")) && added.contains(&"plugin.test.ui.whole"), "{listed:?}");
+    // By name, ignoring letter case: "Test test.ui.whole" comes between Targa and TIFF.
+    let formats = export_as::formats();
+    let listed: Vec<&str> = formats.iter().map(|f| f.id).collect();
+    let at = |id: &str| listed.iter().position(|l| *l == id).unwrap_or_else(|| panic!("{id} is not listed: {listed:?}"));
+    assert!(at("tga") < at("plugin.test.ui.whole") && at("plugin.test.ui.whole") < at("tiff"), "{listed:?}");
+    assert!(formats.iter().map(|f| f.label.to_lowercase()).is_sorted(), "{listed:?}");
     // It isn't a filter: Object › Plug-ins' command says where it is.
     let e = app.run("plugin.dialog", json!({"id": "test.ui.whole"})).unwrap_err();
     assert!(e.contains("is an exporter (File › Export › Export As…)"), "{e}");

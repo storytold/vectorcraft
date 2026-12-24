@@ -1833,22 +1833,19 @@ fn place_reads_what_open_reads_and_text_files() {
     use cmd::fileio::{DOC_EXTS, DOCX_EXTS, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS};
     assert_eq!(PLACE_EXTS, [OPEN_EXTS, TEXT_EXTS, RTF_EXTS, DOCX_EXTS, DOC_EXTS].concat());
     let filters: Vec<_> = cmd::fileio::place_filters().collect();
-    let word: (&str, &[&str]) = ("Word", &["docx", "doc"]);
-    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", cmd::fileio::place_exts())), Some(&word)));
-    assert_eq!(filters.get(filters.len() - 3..), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    // File › Open lists them in "All readable files", after the formats it reads, and in filters
-    // of their own after the format filters; the documents File › Open reads (Batch's source files,
-    // `openExtensions`) leave them out.
+    assert_eq!(filters.first(), Some(&("All placeable files", cmd::fileio::place_exts())));
+    // File › Open lists them in "All readable files", after the formats it reads, and both dialogs
+    // in filters of their own, sorted among the format filters; the documents File › Open reads
+    // (Batch's source files, `openExtensions`) leave them out.
     let open: Vec<_> = cmd::fileio::open_filters().collect();
     assert_eq!(open[0].0, "All readable files");
     assert!(open[0].1.starts_with(cmd::fileio::place_exts()), "{:?}", open[0].1);
-    let text = open.iter().position(|f| f.0 == "Text").expect("File › Open has a Text filter");
-    assert_eq!(open.get(text..text + 3), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    assert_eq!(
-        open.get(text - 1).map(|f| f.0),
-        cmd::fileio::FORMATS.iter().rfind(|f| cmd::fileio::reads(f)).map(|f| f.label),
-        "after the format filters"
-    );
+    for filters in [&filters, &open] {
+        let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("no {label} filter: {filters:?}"));
+        assert_eq!((filters[at("Text")].1, filters[at("RTF")].1, filters[at("Word")].1), (TEXT_EXTS, RTF_EXTS, &["docx", "doc"][..]));
+        assert!(at("PSD") < at("RTF") && at("RTF") < at("SVG"), "{filters:?}");
+        assert!(at("Targa") < at("Text") && at("Text") < at("TIFF") && at("WMF") < at("Word"), "{filters:?}");
+    }
     assert!(!cmd::fileio::open_extensions().iter().any(|e| ["txt", "rtf", "docx", "doc"].contains(e)));
 }
 

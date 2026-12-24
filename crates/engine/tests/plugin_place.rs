@@ -326,6 +326,8 @@ fn the_place_dialog_lists_placing_importers() {
     install(&mut s, &tpl::returning(&tpl::importer("test.place.listopen", r#"["tpy"]"#, "{}"), ART));
     let filters: Vec<_> = fileio::place_dialog_filters().collect();
     assert!(filters.contains(&("Test test.place.list", &["tpl"][..])), "{filters:?}");
+    let at = |label: &str| filters.iter().position(|f| f.0 == label);
+    assert!(at("Targa") < at("Test test.place.list") && at("Test test.place.list") < at("TIFF"), "sorted among the formats: {filters:?}");
     let all = filters.first().unwrap();
     assert_eq!(all.0, "All placeable files");
     assert!(all.1.contains(&"tpl") && !all.1.contains(&"tpy"), "{all:?}");
