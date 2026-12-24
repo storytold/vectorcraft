@@ -23,8 +23,10 @@ thread_local! {
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
-    /// The regular definition and, when needed, one that retains clear bounds for live filters.
-    written: [Option<WrittenSymbol>; 2],
+    /// The regular definitions and, when needed, those that retain clear bounds for live filters.
+    /// Each list has one for every nesting of the patterns around an instance that the others don't
+    /// serve ([`PatternNesting::serves`]).
+    written: [Vec<WrittenSymbol>; 2],
 }
 
 struct WrittenSymbol {
@@ -2161,7 +2163,7 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: Default::default() });
         }
         let def = self.symbols.get(&key)?;
         if !def.reuse.allows(xf) {
@@ -2186,14 +2188,14 @@ impl Writer<'_> {
         }
         let active = self.filter_context.active;
         let variant = usize::from(active);
+        // A definition serves where the patterns in it nest as they would in the instance's own art.
+        let nest = self.pattern_nest;
+        let serves = |w: &&WrittenSymbol| w.nesting.serves(nest);
+        let own = def.written[variant].iter().find(serves);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+        if let Some(written) = own.or_else(|| def.written[1 - variant].iter().filter(|w| !w.filter_dependent).find(serves)) {
             let nodes = written.nodes;
-            // Nor does it show patterns that nest too deep in the tiles around the instance.
-            if !written.nesting.serves(self.pattern_nest) {
-                return None;
-            }
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
             }
@@ -2252,7 +2254,7 @@ impl Writer<'_> {
         self.defs.push_str(&art);
         self.def(1, "</symbol>");
         if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting });
+            def.written[variant].push(WrittenSymbol { id: id.clone(), filter_dependent, nodes, nesting });
         }
         Some(id)
     }

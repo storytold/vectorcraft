@@ -158,24 +158,35 @@ fn a_pattern_nested_too_deep_is_written_in_the_color_the_canvas_draws() {
 
 /// The definition of a pattern that nests four deep draws it on the page, and not in the tiles of
 /// another pattern, where the canvas draws the deepest one in one color. The outer pattern's tiles
-/// are written, since they make bricks.
+/// are written, since they make bricks. An instance in the tile that paints its symbol's art with the
+/// next pattern (`overridden`) counts as art painted with it.
 #[test]
 fn a_definition_in_editing_data_does_not_serve_where_its_patterns_nest_too_deep() {
-    let mut d = nested(4, false);
-    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
-    define(&mut d, "Outer", page, filled(page, pattern_paint("Level 1")));
-    d.pattern_mut("Outer").unwrap().tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
-    let right = path(&mut d, shapes::rectangle(Rect::new(20.0, 0.0, 40.0, 40.0)), pattern_paint("Outer"), Paint::None, 0.0);
-    let layer = d.layers[0].id;
-    d.insert(Some(layer), usize::MAX, right).unwrap();
-    let options = AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
-    let (data, _) = ai_private_data(&d, &options).unwrap();
-    let back = ai_alone(&data.data).unwrap().0;
-    assert!(back.pattern("Level 1").is_some(), "{:?}", back.patterns);
-    for (name, doc) in [("canvas", &d), ("editing data", &back)] {
-        let image = render_artboard(doc);
-        let row = [2, 7, 22, 27].map(|x| image.over_white(x, 25)[1] < 128);
-        assert_eq!(row, [true, false, true, true], "{name}");
+    for overridden in [false, true] {
+        let mut d = nested(4, false);
+        let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+        if overridden {
+            let art = Arc::new(filled(page, Paint::solid(Color::BLACK)));
+            d.symbols.push(Symbol { dynamic: true, name: "Sheet".into(), art });
+            let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY });
+            let fill = Some(pattern_paint("Level 2"));
+            n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill, ..Default::default() }];
+            d.pattern_mut("Level 1").unwrap().art = vec![Arc::new(n)];
+        }
+        define(&mut d, "Outer", page, filled(page, pattern_paint("Level 1")));
+        d.pattern_mut("Outer").unwrap().tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+        let right = path(&mut d, shapes::rectangle(Rect::new(20.0, 0.0, 40.0, 40.0)), pattern_paint("Outer"), Paint::None, 0.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, right).unwrap();
+        let options = AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() };
+        let (data, _) = ai_private_data(&d, &options).unwrap();
+        let back = ai_alone(&data.data).unwrap().0;
+        assert!(back.pattern("Level 1").is_some(), "{:?}", back.patterns);
+        for (name, doc) in [("canvas", &d), ("editing data", &back)] {
+            let image = render_artboard(doc);
+            let row = [2, 7, 22, 27].map(|x| image.over_white(x, 25)[1] < 128);
+            assert_eq!(row, [true, false, true, true], "{name}, overridden: {overridden}");
+        }
     }
 }
 

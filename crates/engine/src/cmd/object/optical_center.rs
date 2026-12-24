@@ -98,7 +98,10 @@ fn paint_can_draw(doc: &Document, paint: &Paint, pattern_depth: u32) -> bool {
     match paint {
         Paint::None => false,
         Paint::Solid { .. } => true,
-        Paint::Pattern { pattern, .. } => doc.pattern(pattern).is_none_or(|tile| {
+        Paint::Pattern { pattern, xf } => doc.pattern(pattern).is_none_or(|tile| {
+            if !xf.inverse().is_finite() {
+                return false;
+            }
             if pattern_depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH {
                 return tile.stand_in_draws();
             }

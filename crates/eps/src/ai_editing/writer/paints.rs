@@ -967,7 +967,7 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
 /// symbols and brushes its art uses included: at most one past [`MAX_TILE_DEPTH`], also for a
 /// pattern that holds itself.
 pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
-    #[derive(PartialEq, Eq, Hash)]
+    #[derive(Clone, PartialEq, Eq, Hash)]
     enum Used {
         Pattern(String),
         Symbol(String),
@@ -998,7 +998,13 @@ pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
                         used.extend(r.inline.as_ref().map(|art| Used::Symbol(art.symbol.clone())));
                     }
                 }
-                NodeKind::SymbolInstance { symbol, .. } => used.push(Used::Symbol(symbol.clone())),
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    used.push(Used::Symbol(symbol.clone()));
+                    // The instance can paint its symbol's art with patterns of its own.
+                    for o in &n.extras().symbol_overrides {
+                        o.fill.iter().chain(&o.stroke).for_each(|p| paint(p, used));
+                    }
+                }
                 _ => {}
             }
         });
@@ -1008,25 +1014,26 @@ pub(super) fn tile_levels(doc: &Document, name: &str) -> u32 {
     let mut seen = HashSet::new();
     let mut todo = vec![(Used::Pattern(name.to_string()), 0)];
     while let Some((next, mut depth)) = todo.pop() {
+        if matches!(next, Used::Pattern(_)) {
+            depth += 1;
+            levels = levels.max(depth);
+            if depth > MAX_TILE_DEPTH {
+                return depth;
+            }
+        }
+        if !seen.insert((next.clone(), depth)) {
+            continue;
+        }
         let mut used = vec![];
         match &next {
-            Used::Pattern(name) => {
-                depth += 1;
-                levels = levels.max(depth);
-                if depth > MAX_TILE_DEPTH {
-                    return depth;
-                }
-                doc.pattern(name).into_iter().flat_map(|d| &d.art).for_each(|a| uses(a, &mut used));
-            }
+            Used::Pattern(name) => doc.pattern(name).into_iter().flat_map(|d| &d.art).for_each(|a| uses(a, &mut used)),
             Used::Symbol(name) => doc.symbols.iter().filter(|s| &s.name == name).for_each(|s| uses(&s.art, &mut used)),
             Used::Brush(name) => {
                 let brushes: &Vec<vectorcraft_brush::Brush> = brushes.get_or_init(|| vectorcraft_brush::library(doc));
                 brushes.iter().filter(|b| &b.name == name).flat_map(|b| b.art()).for_each(|a| uses(a, &mut used));
             }
         }
-        if seen.insert((next, depth)) {
-            todo.extend(used.into_iter().map(|u| (u, depth)));
-        }
+        todo.extend(used.into_iter().map(|u| (u, depth)));
     }
     levels
 }

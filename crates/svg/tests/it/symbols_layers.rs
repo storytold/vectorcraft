@@ -1691,6 +1691,32 @@ fn a_definition_serves_only_where_its_patterns_nest_alike() {
     }
 }
 
+/// Instances on the page share a definition of their own when the first one is in a pattern's tile,
+/// where the patterns of the symbol's brush art nest too deep.
+#[test]
+fn a_symbol_first_drawn_in_a_tile_has_a_definition_for_the_page_too() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut d = Document::new(40.0, 40.0);
+    nest_patterns(&mut d, 4, 1.0);
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let stamp = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(pattern_paint("1"), Paint::None, 0.0));
+    let scatter = Scatter { art: stamp, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let line = shapes::line(craft_geom::Point::new(10.0, 10.0), craft_geom::Point::new(20.0, 10.0));
+    let art = Node::path(d.alloc_id(), line, look);
+    d.symbols.push(Symbol { dynamic: false, name: "Stamped".into(), art: Arc::new(art) });
+    let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamped".into(), xf: Affine::IDENTITY });
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Outer", vec![Arc::new(placed)]) });
+    patterned_square(&mut d, page, "Outer");
+    instance(&mut d, "Stamped", Affine::IDENTITY);
+    instance(&mut d, "Stamped", Affine::translate((0.0, 20.0)));
+    let svg = export(&d, &ExportOptions::default());
+    let (_, body) = svg.rsplit_once("</defs>").expect("definitions");
+    assert_eq!((svg.matches("<symbol ").count(), body.matches("<use ").count()), (2, 2), "{svg}");
+}
+
 /// A pattern stays on the page while an instance places the art it paints, and with it what stays
 /// put in the art of an instance in its tile: a pattern paint and an unlinked opacity mask.
 #[test]

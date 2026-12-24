@@ -969,8 +969,13 @@ fn optical_center_counts_pattern_paint() {
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     tile.id = doc.alloc_id();
     doc.patterns[0] = PatternDef::new("Test tile", vec![Arc::new(tile)]);
-    run(&mut s, "object.align", align);
+    run(&mut s, "object.align", align.clone());
     assert!(em(&s, member).center().distance(painted.center()) < 1e-6, "the tile has artwork");
+
+    let flat = vectorcraft_color::Paint::Pattern { pattern: "Test tile".into(), xf: craft_geom::Affine::scale(0.0) };
+    node_mut(&mut s, group).appearance.set_fill(flat);
+    run(&mut s, "object.align", align);
+    assert!(em(&s, member).center().distance(target) < 1e-6, "a pattern placed without an inverse draws nothing");
 }
 
 #[test]

@@ -123,6 +123,18 @@ fn a_pattern_nested_too_deep_draws_as_its_one_color() {
     }
 }
 
+/// A pattern placed by a transform without an inverse draws nothing, as on the canvas.
+#[test]
+fn a_pattern_placed_without_an_inverse_does_not_draw() {
+    let mut d = Document::new(100.0, 100.0);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(1, vec![]))]));
+    for (xf, draws) in [(Affine::IDENTITY, true), (Affine::scale(0.0), false)] {
+        let mut n = square(2, vec![]);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Tile".into(), xf };
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{xf:?}");
+    }
+}
+
 /// Art draws when a fill or stroke of it does, however deep it is in containers, clipping groups,
 /// symbols, patterns and live objects. Art at 0% opacity counts only for a file that holds it.
 #[test]

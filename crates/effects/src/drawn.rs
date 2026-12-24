@@ -247,6 +247,9 @@ impl<'a> Drawn<'a> {
             Paint::Pattern { pattern, xf } => {
                 let doc = self.doc;
                 doc.pattern(pattern).is_none_or(|def| {
+                    if !xf.inverse().is_finite() {
+                        return false;
+                    }
                     if def.nests_too_deep(*xf, self.pattern_depth) {
                         return def.stand_in_draws();
                     }
