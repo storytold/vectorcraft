@@ -924,6 +924,10 @@ impl PrintService for SavedPaperPrint {
         vec![Printer::new("Office").is_default(true), Printer::new("Card")]
     }
 
+    fn applies_paper(&self) -> bool {
+        true
+    }
+
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
         self.0.borrow_mut().push(job.paper.map(str::to_owned));
         Ok("Sent".into())
