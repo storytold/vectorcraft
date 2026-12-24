@@ -532,6 +532,26 @@ fn an_export_without_file_info_has_no_xmp_packet() {
     }
 }
 
+/// The XMP packet of a document with a file and only an Untitled-N title, from New or from File
+/// Info, holds the file's name as its title. A file named Untitled-N gives no title, and no packet.
+#[test]
+fn a_saved_untitled_documents_xmp_packet_is_titled_after_its_file() {
+    let dir = vectorcraft_testkit::TempDir::new("fileinfo-packet-title");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let titled = vectorcraft_pdf::FileInfo { title: Some("Document C".into()), ..Default::default() };
+    for (file, written) in [("Document C.vectorcraft", Some(titled)), ("Untitled-3.vectorcraft", None)] {
+        s.execute("document.save", &json!({"path": dir.join(file).to_str().unwrap()})).unwrap();
+        for title in ["Untitled-1", "Untitled-7"] {
+            s.execute("file.info", &json!({"title": title})).unwrap();
+            for format in ["jpg", "tiff", "webp"] {
+                let r = s.execute("document.export", &json!({"format": format})).unwrap();
+                assert_eq!(packet(&b64(&r)), written, "{file}, {title}: {format}");
+            }
+        }
+    }
+}
+
 /// File Info too long for a JPEG's packet leaves it out with a warning; a TIFF and a WebP hold it.
 #[test]
 fn file_info_too_long_for_a_jpeg_is_left_out_with_a_warning() {
