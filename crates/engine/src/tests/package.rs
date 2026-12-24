@@ -245,6 +245,48 @@ fn a_prepared_package_writes_what_file_package_writes() {
     assert!(e.contains("can't name a folder"), "{e}");
 }
 
+/// The artwork prepared before a Save As into another folder keeps the link found by name beside its file then.
+#[test]
+fn a_package_holding_earlier_artwork_finds_its_links_where_they_were() {
+    let dir = Folder::new("package-holding");
+    let mut s = poster(&dir);
+    std::fs::remove_file(dir.file("art/blue.png")).unwrap();
+    // Other pixels than the document holds, so the packaged file shows where it was read from.
+    let beside = png(60, 60, BLUE);
+    write(&dir.file("blue.png"), &beside);
+    let earlier = s.prepare_package(&json!({})).unwrap();
+    std::fs::create_dir_all(dir.0.join("other")).unwrap();
+    save(&mut s, &dir.file("other/flyer.vectorcraft"));
+    let now = s.prepare_package(&json!({})).unwrap();
+    let (r, _) = write_prepared(now.holding(earlier));
+    assert_eq!((r["links"].as_u64(), r["missingLinks"].clone()), (Some(2), json!([])), "{r}");
+    let zip = unzip(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap());
+    assert_eq!(zip["flyer Folder/Links/blue.png"], beside);
+}
+
+/// The file that the earlier artwork was read from with losses is still kept when the document no longer names it.
+#[test]
+fn a_package_holding_earlier_artwork_keeps_the_file_it_was_read_from() {
+    let dir = Folder::new("package-holding-lossy");
+    let mut s = poster(&dir);
+    let source = dir.file("handoff/poster.vectorcraft");
+    write(&source, b"the original");
+    let package = json!({"folder": dir.0, "name": "handoff"});
+    s.doc_mut().unwrap().imported_from = Some(source.clone());
+    s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+    let earlier = s.prepare_package(&package).unwrap();
+    s.doc_mut().unwrap().import_losses.clear();
+    let now = s.prepare_package(&package).unwrap();
+    let mut written = vec![];
+    let result = now.holding(earlier).write(&mut |path, _| {
+        written.push(path.to_string());
+        Ok(())
+    });
+    let e = result.unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert!(written.is_empty(), "{written:?}");
+}
+
 #[test]
 fn a_prepared_package_holds_the_document_as_it_was() {
     let dir = Folder::new("package-snapshot");
