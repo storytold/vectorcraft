@@ -171,6 +171,33 @@ pub(crate) fn same_steps_scaled(blend: &NodeKind, k: f64) -> bool {
     matches!(&scaled.kind, NodeKind::Blend { children, spec: at } if blend_steps(children, at) == blend_steps(keys, spec))
 }
 
+/// Make each live blend in `n` (opacity masks included) that would make another number of steps when
+/// it is drawn `k` times as large ([`same_steps_scaled`]) a group of the steps it makes now, each
+/// copied by `reid`. Whether there is one. Only the objects on the way to a blend are copied.
+pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, reid: &mut dyn FnMut(&Node) -> Node) -> bool {
+    let mut blends = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| blends |= matches!(c.kind, NodeKind::Blend { .. }));
+    if !blends || !(k.is_finite() && k > 0.0) {
+        return false;
+    }
+    let n = Arc::make_mut(n);
+    let steps = match &n.kind {
+        NodeKind::Blend { children, spec } if !same_steps_scaled(&n.kind, k) => Some(blend_expand(children, spec)),
+        _ => None,
+    };
+    let mut kept = steps.is_some();
+    if let Some(steps) = steps {
+        n.kind = NodeKind::Group { children: steps.iter().map(|s| Arc::new(reid(s))).collect(), clip: false };
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        kept |= keep_rescaled_steps(&mut mask.art, k, reid);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        kept |= keep_rescaled_steps(c, k, reid);
+    }
+    kept
+}
+
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
 fn record_ids(words: &[u32]) -> Option<Vec<String>> {
     let count = usize::try_from(*words.get(10)?).ok().filter(|c| (2..=MAX_KEYS).contains(c))?;
@@ -1224,7 +1251,7 @@ fn same_shape(a: &Node, b: &Node, look: LookShows, pairs: &Cell<usize>) -> bool 
             if (j != i && !spend(pairs, 1)) || used.get(j).copied().unwrap_or(true) {
                 return false;
             }
-            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, pairs))
+            t.get(j).is_some_and(|t| (j == i || spend(pairs, s.anchors.len().min(t.anchors.len()))) && same_subpath(s, t, look, pairs))
         });
         let Some(j) = found else { return false };
         if let Some(used) = used.get_mut(j) {
@@ -1284,12 +1311,15 @@ struct LookShows {
     start: bool,
     /// Those of no extent, as dots ([`draws_dots`]).
     dots: bool,
+    /// Where each ends, as a stroke does: with a cap, or with a join where a closed one closes.
+    ends: bool,
 }
 
 impl LookShows {
     /// What this look shows, or that of `n`, which is in the object that has this look.
     fn or_of(self, n: &Node) -> Self {
-        Self { start: self.start || start_shows(n), dots: self.dots || draws_dots(n) }
+        let stroked = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(_)) && i.visible() && !i.paint().is_none();
+        Self { start: self.start || start_shows(n), dots: self.dots || draws_dots(n), ends: self.ends || n.appearance.items.iter().any(stroked) }
     }
 }
 
@@ -1309,10 +1339,12 @@ fn same_segments(a: &SubPath, b: &SubPath) -> bool {
 
 /// Do two subpaths draw the same line within twice [`PLACE_TOLERANCE`], in either direction: segment by
 /// segment ([`same_segments`]), or, where their anchors differ, by their outline ([`same_outline`])
-/// within `pairs`?
-fn same_subpath(a: &SubPath, b: &SubPath, pairs: &Cell<usize>) -> bool {
+/// within `pairs`? For a look that shows where they end (`look.ends`), an open one isn't the same as a
+/// closed one.
+fn same_subpath(a: &SubPath, b: &SubPath, look: LookShows, pairs: &Cell<usize>) -> bool {
     same_segments(a, b)
-        || (spend(pairs, a.anchors.len().saturating_mul(b.anchors.len()))
+        || ((!look.ends || a.closed == b.closed)
+            && spend(pairs, a.anchors.len().saturating_mul(b.anchors.len()))
             && same_outline(&[(Fill::None, a.clone())], &[(Fill::None, b.clone())], 2.0 * PLACE_TOLERANCE))
 }
 
@@ -2249,6 +2281,36 @@ mod tests {
         let (laid, drawn) = (with_type(laid), with_type(drawn));
         let drawn: Vec<Drawn> = drawn.iter().map(|d| drawn_as(d).expect("bounds")).collect();
         how_far(&laid, &drawn, true).is_some()
+    }
+
+    /// In a blend with type, a closed path isn't the open path that comes back to where it started when
+    /// a stroke draws its caps there, its own or that of a group round it; filled alone, it is.
+    #[test]
+    fn steps_of_a_blend_with_type_are_compared_by_where_their_strokes_end() {
+        let square = |closed: bool, stroked: bool, grouped: bool| {
+            let mut corners = vec![(1_000.0, 40.0), (1_020.0, 40.0), (1_020.0, 60.0), (1_000.0, 60.0)];
+            if !closed {
+                corners.push((1_000.0, 40.0));
+            }
+            let points: Vec<Point> = corners.into_iter().map(Point::from).collect();
+            let path = PathData::single(SubPath::polyline(&points, closed));
+            let stroke = if stroked { Paint::solid(Color::BLACK) } else { Paint::None };
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), stroke, 4.0);
+            if !grouped {
+                return Node::path(NodeId(100), path, look);
+            }
+            let mut group = Node::group(NodeId(100), vec![Arc::new(Node::path(NodeId(101), path, Default::default()))]);
+            group.appearance = look.into();
+            group
+        };
+        for grouped in [false, true] {
+            for stroked in [false, true] {
+                let laid = [square(true, stroked, grouped)];
+                assert!(drawn_alike(&laid, &laid), "stroked {stroked}, grouped {grouped}");
+                let open = [square(false, stroked, grouped)];
+                assert_eq!(drawn_alike(&laid, &open), !stroked, "stroked {stroked}, grouped {grouped}");
+            }
+        }
     }
 
     /// In a blend with type, steps that overlap are the steps laid out only when they are painted in the

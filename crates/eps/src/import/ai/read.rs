@@ -697,8 +697,8 @@ struct Reader<'a> {
     /// the symbol's art; a blend of it is live only where it makes as many steps at both sizes. 1
     /// elsewhere.
     symbol_grown: f64,
-    /// A symbol read holds a blend that kept its drawn steps.
-    symbol_blends_drawn: bool,
+    /// The document's names of the symbols read that hold a blend that kept its drawn steps.
+    symbol_blends_drawn: std::collections::HashSet<String>,
     /// What was found out about the groups that blend records were read after.
     blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
@@ -1061,7 +1061,7 @@ impl<'a> Reader<'a> {
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
             symbol_grown: 1.0,
-            symbol_blends_drawn: false,
+            symbol_blends_drawn: Default::default(),
             blend_art: BlendArt::default(),
             envelope_art: None,
             envelope_blocks: Vec::new(),

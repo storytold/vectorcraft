@@ -931,10 +931,7 @@ fn use_symbols(
     if !doc.symbols.is_empty() {
         return;
     }
-    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size, blends_drawn }) = ai::symbols(data, doc, names) else { return };
-    if blends_drawn && !warnings.iter().any(|n| n == ai::BLEND_DRAWN) {
-        warnings.push(ai::BLEND_DRAWN.to_string());
-    }
+    let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size, mut blends_drawn }) = ai::symbols(data, doc, names) else { return };
     let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     let k = match page {
         _ if own_size => None,
@@ -942,7 +939,14 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     if let Some(k) = k {
+        for symbol in &mut symbols {
+            // The art takes new ids below.
+            blends_drawn |= ai::keep_rescaled_steps(&mut symbol.art, k, &mut Node::clone);
+        }
         scale_symbol_art(&mut symbols, k);
+    }
+    if blends_drawn && !warnings.iter().any(|n| n == ai::BLEND_DRAWN) {
+        warnings.push(ai::BLEND_DRAWN.to_string());
     }
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
