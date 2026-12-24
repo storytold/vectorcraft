@@ -432,9 +432,18 @@ impl Reader {
     /// Ends a group; false when it was the outermost one.
     fn close(&mut self) -> bool {
         self.skip = 0;
-        if self.group.dest == Dest::Fonts {
+        let in_fonts = self.group.dest == Dest::Fonts;
+        let open = self.leave_group();
+        // The last name of a font table needs no semicolon. A group that ends in the table can end
+        // inside a name.
+        if in_fonts && self.group.dest != Dest::Fonts {
             self.commit_font();
         }
+        open
+    }
+
+    /// Goes back to the state of the group around the one that ends; false when there is none.
+    fn leave_group(&mut self) -> bool {
         if self.overflow > 0 {
             if let Some((_, dest)) = self.overflow_dests.pop_if(|(group, _)| *group == self.overflow) {
                 self.group.dest = dest;
@@ -717,6 +726,8 @@ impl Reader {
             "mac" => self.mac = true,
             "ansicpg" => self.mac = v == 10000,
             "deff" => self.default_font = v,
+            // Destinations of a font that are not its name, also when no `\*` marks them.
+            "panose" | "falt" | "fname" | "fontemb" | "fontfile" if self.group.dest == Dest::Fonts => self.set_dest(Dest::Skip),
             "f" if self.group.dest == Dest::Fonts => {
                 self.commit_font();
                 self.font = v;
@@ -1142,13 +1153,20 @@ mod tests {
                 assert_eq!(wrapped(n, body), (text.to_string(), vec![]), "{body} in {n} groups");
             }
         }
-        // A destination in a font table ends in the table, and the last name needs no semicolon.
-        let fonts = r"{\fonttbl{\f0{\*\panose 0}One;}{\f1 Two}}\f0 a\f1 b";
-        for n in MAX_GROUPS - 4..MAX_GROUPS + 2 {
-            let deep = format!("{{\\rtf1 {}{fonts}{}}}", "{".repeat(n), "}".repeat(n));
-            let story = vectorcraft_testkit::with_stack(1 << 20, || read(&deep));
-            let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
-            assert_eq!(runs, [("a", "One"), ("b", "Two")], "in {n} groups");
+        // A destination in a font table ends in the table, a group in a name does not end the name,
+        // and a name needs no semicolon before the next font or the end of the table.
+        for (fonts, names) in [
+            (r"{\fonttbl{\f0{\*\panose 0}One;}{\f1 Two}}\f0 a\f1 b", ["One", "Two"]),
+            (r"{\fonttbl{\f0 Times {New} Roman;}{\f1 One {Two}}}\f0 a\f1 b", ["Times New Roman", "One Two"]),
+            (r"{\fonttbl{\f0 One{\*\falt Two} Three}{\f1 Four}}\f0 a\f1 b", ["One Three", "Four"]),
+            (r"{\fonttbl{\f0{\panose 0}One{\falt Two};}{\f1{\fontemb{\fontfile x}0}Three}}\f0 a\f1 b", ["One", "Three"]),
+        ] {
+            for n in (0..2).chain(MAX_GROUPS - 4..MAX_GROUPS + 2) {
+                let deep = format!("{{\\rtf1 {}{fonts}{}}}", "{".repeat(n), "}".repeat(n));
+                let story = vectorcraft_testkit::with_stack(1 << 20, || read(&deep));
+                let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
+                assert_eq!(runs, [("a", names[0]), ("b", names[1])], "{fonts} in {n} groups");
+            }
         }
         let left_out = vec!["the RTF file's notes in other notes or in groups nested more than 512 deep were left out".to_string()];
         // The outer note is the deepest group read, and the one in it is past the limit.
