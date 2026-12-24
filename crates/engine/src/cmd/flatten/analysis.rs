@@ -585,6 +585,15 @@ impl Scratch {
         bounds
     }
 
+    /// The knockout setting of `m`, the evaluated group of object `n`. The steps of a blend object
+    /// knock each other out as its setting and the group around it say; the pieces of any other
+    /// object never do. The object stays one element of the group around it, as on the canvas, so
+    /// `m` is never neutral.
+    fn pieces_knockout(&self, n: &Node, m: &Node) -> Knockout {
+        let blend = matches!(n.kind, NodeKind::Blend { .. });
+        if blend && m.knockout.resolve(self.parent_knockout) && vectorcraft_doc::blend::knockout_shows(m) { Knockout::On } else { Knockout::Off }
+    }
+
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
         // group in a clipping path gives only its region.
@@ -710,16 +719,9 @@ impl Scratch {
         };
         let placed_preparation = self.preparing && matches!(n.kind, NodeKind::PlacedDocument(_));
         let mut m = match made {
-            // The steps of a blend object knock each other out as its knockout setting and the
-            // group around it say. The blend stays one element of that group, as on the canvas, so
-            // its group is never neutral.
-            Some(m) if matches!(n.kind, NodeKind::Blend { .. }) => {
-                let knocks_out = m.knockout.resolve(self.parent_knockout) && vectorcraft_doc::blend::knockout_shows(&m);
-                Node { knockout: if knocks_out { Knockout::On } else { Knockout::Off }, ..m }
-            }
-            // The pieces of any other object never knock each other out. Coverage retains a
+            // The pieces of any object but a blend never knock each other out. Coverage retains a
             // placement's existing compositing boundary instead of creating a new one.
-            Some(m) if m.is_container() && !placed_preparation => Node { knockout: Knockout::Off, ..m },
+            Some(m) if m.is_container() && !placed_preparation => Node { knockout: self.pieces_knockout(n, &m), ..m },
             Some(m) => m,
             None => n.clone(),
         };
