@@ -222,9 +222,6 @@ fn home_keeps_the_keys_when_the_documents_get_their_windows() {
         ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
     });
     window.ctx.set_embed_viewports(false);
-    if !craft::ui::runtime::windows::WindowHost::of(&window.ctx).viewports_available() {
-        return;
-    }
     window.run("app.home", json!({})).unwrap();
     window.settle();
     window.run(FRAME, json!({ "on": false })).unwrap();
