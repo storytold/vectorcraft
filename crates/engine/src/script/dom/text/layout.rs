@@ -28,7 +28,8 @@
 //! - `matrix` is read-only and maps the type's own space to script coordinates. The Y axis of that
 //!   space runs the way `app.coordinateSystem`'s does, so upright type has the identity's `a` to
 //!   `d` in both coordinate systems.
-//! - A value the frame already has runs no command, except an `endTValue` that adds a bracket.
+//! - A value the frame already has runs no command, except an `endTValue` that adds a bracket and a
+//!   `startTValue` of 0 for type that starts before its path.
 
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::path::measured_arclen;
@@ -48,8 +49,11 @@ use crate::cmd::threads::with_threads;
 
 /// The most points between rows or columns.
 const MAX_GUTTER: f64 = 10_000.0;
-/// Two places on a path, as fractions of its length or as T values, are the same within this.
+/// Two places on a path, as fractions of its length or as T values, are the same within this at most.
 const SAME_PLACE: f64 = 1e-9;
+/// Type on a closed path whose end is less than this part of the path past its start goes all the
+/// way round ([`TextKind::path_span`]).
+const FULL_TURN: f64 = 1e-9;
 /// How closely the whole of a segment is measured, as laid-out type on a path measures it.
 const LENGTH_ACCURACY: f64 = 1e-4;
 /// How closely part of a segment is measured.
@@ -169,6 +173,7 @@ fn check_t(t: f64, count: f64, name: &str) -> Result<(), HostError> {
 struct Segments {
     parts: Vec<(PathSeg, f64, f64)>,
     len: f64,
+    closed: bool,
 }
 
 impl Segments {
@@ -188,11 +193,34 @@ impl Segments {
                 len += l;
             }
         }
-        Ok(Self { parts, len })
+        Ok(Self { parts, len, closed: path.is_closed() })
     }
 
     fn count(&self) -> f64 {
         float(self.parts.len() as u64)
+    }
+
+    /// The index of the last segment with a length that starts at or before `at` along the path.
+    fn segment_at(&self, at: f64) -> Option<usize> {
+        self.parts.iter().rposition(|(_, before, l)| *l > 0.0 && *before <= at)
+    }
+
+    /// How far apart two places along the path can be and still be the same, in a segment of length
+    /// `l`. It is a small part of the segment, so that no place moves over a short one of a long path.
+    fn rounding(&self, l: f64) -> f64 {
+        (self.len * SAME_PLACE).min((l * 1e-6).max(self.len * 1e-15))
+    }
+
+    /// Whether the fractions `a` and `b` of the path's length are the same place. The end of a closed
+    /// path is its start.
+    fn same_place(&self, a: f64, b: f64) -> bool {
+        let apart = (a - b).abs();
+        let apart = if self.closed { apart.min((1.0 - apart).abs()) } else { apart };
+        if self.len <= 0.0 {
+            return apart <= SAME_PLACE;
+        }
+        let lengths = [a, b].into_iter().filter_map(|f| self.parts.get(self.segment_at(f * self.len)?)).map(|(_, _, l)| *l);
+        apart * self.len <= self.rounding(lengths.fold(f64::INFINITY, f64::min))
     }
 
     /// The T value of the place at `fraction` of the path's length.
@@ -204,16 +232,16 @@ impl Segments {
             return self.count();
         }
         let at = fraction * self.len;
-        // A place this near the end of a segment is the start of the next.
-        let near = self.len * SAME_PLACE;
-        let Some((i, (seg, before, l))) = self.parts.iter().enumerate().rfind(|(_, (_, before, l))| *l > 0.0 && *before <= at + near) else {
-            return 0.0;
-        };
+        let Some(i) = self.segment_at(at) else { return 0.0 };
+        let Some((seg, before, l)) = self.parts.get(i) else { return 0.0 };
         let along = at - before;
+        let near = self.rounding(*l);
         let t = if along <= near {
             0.0
         } else if along >= l - near {
-            1.0
+            // The end of a segment is the start of the next one that has a length.
+            let next = self.parts.iter().skip(i + 1).position(|(_, _, l)| *l > 0.0);
+            float(next.unwrap_or_default() as u64) + 1.0
         } else {
             match seg {
                 PathSeg::Line(_) => along / l,
@@ -221,6 +249,20 @@ impl Segments {
             }
         };
         float(i as u64) + t
+    }
+
+    /// The T value the start of the type reads. One a rounding before a closed path's end is at its
+    /// start.
+    fn start_t(&self, b: &Brackets) -> f64 {
+        let t = self.t_at(b.start);
+        if self.closed && (t >= self.count() || self.same_place(b.start, 0.0)) { 0.0 } else { t }
+    }
+
+    /// The T value the end of the type reads. One a rounding after a closed path's start is at its
+    /// end.
+    fn end_t(&self, b: &Brackets) -> f64 {
+        let t = self.t_at(b.shown_end);
+        if self.closed && (t <= 0.0 || self.same_place(b.shown_end, 0.0)) { self.count() } else { t }
     }
 
     /// The fraction of the path's length at T value `t`, or the `RangeError` of `name` when `t` is
@@ -254,56 +296,63 @@ struct Brackets {
 }
 
 fn brackets(t: &TextObject, name: &str) -> Result<Brackets, HostError> {
-    let (TextKind::OnPath { path, start, end }, Some((_, span_end))) = (&t.kind, t.kind.path_span()) else {
+    let TextKind::OnPath { path, start, end } = &t.kind else {
         return Err(HostError::Error(format!("TextFrame.{name} is for type on a path only")));
     };
-    let shown_end = match end {
-        // Below its start, an open path's end bracket reads where it is.
-        Some(e) if !path.is_closed() && e.is_finite() => e.clamp(0.0, 1.0),
-        // Round a closed path the span can run on past the path's start.
-        _ if span_end > 1.0 + SAME_PLACE => span_end - 1.0,
-        _ => span_end,
-    };
+    let closed = path.is_closed();
     let start = match *start {
         s if !s.is_finite() => 0.0,
         // The end of a closed path is its start, and type on one does not start before it.
-        s if path.is_closed() && (s <= 0.0 || s >= 1.0 - SAME_PLACE) => 0.0,
+        s if closed && (s <= 0.0 || s >= 1.0) => 0.0,
         s => s.min(1.0),
+    };
+    let shown_end = match *end {
+        // An end bracket at a closed path's start is at its end.
+        Some(e) if closed && !(e.is_finite() && e > 0.0) => 1.0,
+        // One just after the start is a full turn, as with no bracket.
+        Some(e) if closed && start > 0.0 && (e.min(1.0) - start).rem_euclid(1.0) < FULL_TURN => start,
+        Some(e) if closed && start <= 0.0 && e < FULL_TURN => 1.0,
+        // Below its start, an open path's end bracket reads where it is.
+        Some(e) if e.is_finite() => e.clamp(0.0, 1.0),
+        Some(_) => start.max(0.0),
+        // Round a closed path the type runs on to its start.
+        None if closed && start > 0.0 => start,
+        None => 1.0,
     };
     Ok(Brackets { path: path.clone(), start, end: *end, shown_end })
 }
 
 fn start_t(h: &Host, a: &[Data]) -> Answer {
     let (_, b) = read(h, a, |t| brackets(t, "startTValue"))?;
-    Ok(num(Segments::of(h, &b.path)?.t_at(b.start)))
+    Ok(num(Segments::of(h, &b.path)?.start_t(&b)))
 }
 
 fn end_t(h: &Host, a: &[Data]) -> Answer {
     let (_, b) = read(h, a, |t| brackets(t, "endTValue"))?;
-    Ok(num(Segments::of(h, &b.path)?.t_at(b.shown_end)))
+    Ok(num(Segments::of(h, &b.path)?.end_t(&b)))
 }
 
-/// Whether `a` and `b` are the same place, or the same value.
+/// Whether `a` and `b` are the same T value.
 fn same(a: f64, b: f64) -> bool {
     (a - b).abs() <= SAME_PLACE
 }
 
 fn set_start_t(h: &Host, a: &[Data]) -> Answer {
     let (item, b) = read(h, a, |t| brackets(t, "startTValue"))?;
-    let t = number(arg(a, 1), "startTValue")?;
+    let mut t = number(arg(a, 1), "startTValue")?;
     let segments = Segments::of(h, &b.path)?;
     let mut to = segments.fraction_at(t, "startTValue")?;
-    if b.path.is_closed() {
+    if segments.closed {
         // A start read from the end bracket is exactly there, as in `set_end_t`.
-        if b.end.is_some() && same(t, segments.t_at(b.shown_end)) {
+        if b.end.is_some() && same(t, segments.end_t(&b)) {
             to = b.shown_end;
         }
         // The end of a closed path is its start.
-        if same(to, 1.0) {
-            to = 0.0;
+        if segments.same_place(to, 0.0) {
+            (to, t) = (0.0, 0.0);
         }
     }
-    if same(to, b.start) || (b.start >= 0.0 && same(t, segments.t_at(b.start))) {
+    if segments.same_place(to, b.start) || (b.start >= 0.0 && same(t, segments.start_t(&b))) {
         return Ok(Data::Undefined);
     }
     edit_text(h, item, "type.pathOptions", &json!({"ids": [item.id.0], "start": to}))?;
@@ -314,10 +363,14 @@ fn set_end_t(h: &Host, a: &[Data]) -> Answer {
     let (item, b) = read(h, a, |t| brackets(t, "endTValue"))?;
     let t = number(arg(a, 1), "endTValue")?;
     let segments = Segments::of(h, &b.path)?;
-    let to = segments.fraction_at(t, "endTValue")?;
-    let round = |x: f64| same(x.rem_euclid(1.0), 0.0) || same(x.rem_euclid(1.0), 1.0);
-    let closed = b.path.is_closed();
-    let shown = same(to, b.shown_end) || same(t, segments.t_at(b.shown_end)) || (closed && round(to - b.shown_end));
+    let mut to = segments.fraction_at(t, "endTValue")?;
+    let closed = segments.closed;
+    // An end just after the start is a full turn, so it is given exactly at the start.
+    let past = (to - b.start).rem_euclid(1.0);
+    if closed && past > 0.0 && past < FULL_TURN {
+        to = b.start;
+    }
+    let shown = segments.same_place(to, b.shown_end) || same(t, segments.end_t(&b));
     // With no bracket, the end of type on a closed path moves with its start. An end that is given
     // stays, so it is a bracket even where the end is already.
     if shown && (!closed || b.end.is_some()) {
@@ -327,13 +380,13 @@ fn set_end_t(h: &Host, a: &[Data]) -> Answer {
     // less than a rounding past the start would leave the type no room.
     let to = if shown {
         b.shown_end
-    } else if closed && same(t, segments.t_at(b.start)) {
+    } else if closed && same(t, segments.start_t(&b)) {
         b.start
     } else {
         to
     };
     // No bracket is the end of an open path.
-    let end = (closed || !same(to, 1.0)).then_some(to);
+    let end = (closed || !segments.same_place(to, 1.0)).then_some(to);
     edit_text(h, item, "type.pathOptions", &json!({"ids": [item.id.0], "end": end}))?;
     Ok(Data::Undefined)
 }

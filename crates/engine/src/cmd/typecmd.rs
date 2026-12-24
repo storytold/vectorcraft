@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once, and retains the type's hidden and locked states; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects of its own, by paths of its runs, letters and bars together, that paint nothing and keep the type's id and its effects live on non-projected type (in perspective and not outlined on its plane: by the region those effects make), what it paints (bars, strokes and frame included) becoming art of that group or layer. Clipping type stays editable when the geometry effects needed for its painted outlines cannot be applied in full; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; geometry effects on the clipping container still use the clipping region as their reference box after the frame or stroke is separated; and a live object in a clipping path that holds type becomes a path of the region it clips to if every consumed text has complete ruby layout (refused, left editable, when the live object makes too many objects); type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off, or when the art of an inline graphic they reshape cannot be made in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -452,7 +452,8 @@ pub(super) fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
         return None;
     }
     let b = frame.bounds()?;
-    let area = frame.to_bezpath().area().abs();
+    // Measured at the origin: the products of coordinates far from it carry too much rounding.
+    let area = frame.transformed(Affine::translate(-b.origin().to_vec2())).to_bezpath().area().abs();
     let finite = [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite());
     (finite && b.height() > 1e-6 && b.width() > 1e-6 && (area - b.area()).abs() <= b.area() * 1e-6).then_some(b)
 }
@@ -474,7 +475,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
-    let tall = (crate::coord_limit() - b.y0).min(1.0e5);
+    let tall = room_below(t.xf, b).min(1.0e5);
     if tall <= 1.0 {
         return false;
     }
@@ -530,14 +531,36 @@ fn auto_height(t: &mut TextObject) -> bool {
     }
     // Scale the frame about its top edge, keeping its anchors (and their order) as they are.
     let a = Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, h / b.height()) * Affine::translate((0.0, -b.y0));
+    let before = t.kind.clone();
     let vectorcraft_doc::TextKind::Area { frame } = &mut t.kind else { return false };
-    let mut next = frame.clone();
-    next.transform(a);
-    if next.bounds().is_none_or(|nb| ![nb.x0, nb.y0, nb.x1, nb.y1].iter().all(|v| v.is_finite() && v.abs() <= crate::coord_limit())) {
+    frame.transform(a);
+    if !type_path_in_reach(t) {
+        t.kind = before;
         return false;
     }
-    *frame = next;
     true
+}
+
+/// How far down from its top, along its own axis, a frame with bounds `b` in the space of type
+/// placed by `xf` can reach before a corner passes the active canvas's coordinate limit on the page
+/// or the bottom passes the range text layout takes ([`type_path_in_reach`]).
+fn room_below(xf: Affine, b: craft_geom::Rect) -> f64 {
+    let limit = crate::coord_limit();
+    let [_, _, c, d, _, _] = xf.as_coeffs();
+    let along = |at: f64, step: f64| if step == 0.0 { f64::INFINITY } else { (limit - at * step.signum()) / step.abs() };
+    let corners = [b.x0, b.x1].map(|x| xf * craft_geom::Point::new(x, b.y0));
+    corners.into_iter().map(|p| along(p.x, c).min(along(p.y, d))).fold(vectorcraft_doc::MAX_COORD_INFINITE - b.y0, f64::min)
+}
+
+/// Whether the frame of area type `t`, or the path of type on a path, is within the active canvas's
+/// coordinate limit ([`crate::coord_limit`]) on the page, and its points, in the type's own space,
+/// within the range text layout takes: a frame or path past it would show no text.
+fn type_path_in_reach(t: &TextObject) -> bool {
+    use vectorcraft_doc::TextKind;
+    let (TextKind::Area { frame: path } | TextKind::OnPath { path, .. }) = &t.kind else { return false };
+    let near = |p: craft_geom::Point| p.x.abs().max(p.y.abs()) <= vectorcraft_doc::MAX_COORD_INFINITE;
+    path.anchors().all(|(_, _, a)| near(a.p) && near(a.h_in) && near(a.h_out))
+        && path.transformed(t.xf).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
 }
 
 /// The bisection [`auto_height`] runs for text in columns, from `lo` (taken not to fit) and `hi`
@@ -675,10 +698,12 @@ fn require_complete_ruby_layout(layout: &vectorcraft_text::TextLayout) -> Result
 
 const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable";
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
+const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {
-    matches!(error, EngineError::Other(message) if message == RUBY_LAYOUT_OMITTED || message == INCOMPLETE_PLANE_OUTLINES || message == INCOMPLETE_CLIPPING_OUTLINES)
+    const REFUSALS: [&str; 4] = [RUBY_LAYOUT_OMITTED, INCOMPLETE_PLANE_OUTLINES, INCOMPLETE_CLIPPING_OUTLINES, TOO_MANY_CLIPPING_OBJECTS];
+    matches!(error, EngineError::Other(message) if REFUSALS.contains(&message.as_str()))
 }
 
 /// Text objects among `ids` and their descendants.
@@ -1064,15 +1089,17 @@ fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
 /// Replace live object `live`, in a clipping path that holds type `tid`, by the region it clips to,
 /// since outlines would lay out its copies anew. An error when the geometry effects of type on a
 /// perspective plane that shapes that region cannot be applied in full, and `None` when the live
-/// object gives no region. An omitted ruby layout also prevents replacing the live object.
-/// Otherwise this returns the id of the region.
-fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId) -> Result<Option<NodeId>> {
+/// object gives no region. An omitted ruby layout, or more objects than live evaluation makes, also
+/// prevents replacing the live object; `work` is what the edit may still evaluate. Otherwise this
+/// returns the id of the region.
+fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId, work: &mut super::flatten::LiveClipWork) -> Result<Option<NodeId>> {
     for id in text_ids_where(d, &[live], |t| !t.ruby.is_empty()) {
         let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
         require_complete_ruby_layout(&vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))?;
     }
     validate_live_clip_plane_outlines(d, live)?;
-    Ok(super::flatten::outline_text_in_place(d, tid, &|_| {}).map(|region| region.id))
+    let region = super::flatten::outline_text_in_place(d, tid, work, &|_| {}).map_err(|_| EngineError::Other(TOO_MANY_CLIPPING_OBJECTS.into()))?;
+    Ok(region.map(|region| region.id))
 }
 
 /// Replace clipping type `n`, which its own geometry effects do not reshape, by its run paths,
@@ -1265,6 +1292,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         let mut pieces: HashSet<NodeId> = HashSet::new();
         let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
+        let mut live_clips = super::flatten::LiveClipWork::default();
         while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
@@ -1275,8 +1303,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let clips = super::flatten::clips_by(d, tid);
             // Outlines would lay out the copies of a live object in a clipping path anew: the
             // region it clips to takes its place.
-            if let Clips::Part { live: Some(live) } = clips
-                && let Some(region) = outline_live_clip(d, tid, live)?
+            if let Clips::Part { live: Some(live), .. } = clips
+                && let Some(region) = outline_live_clip(d, tid, live, &mut live_clips)?
             {
                 let kept = new_sel.len();
                 new_sel.retain(|id| d.node(*id).is_some());
@@ -1754,19 +1782,13 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Reshape area type's frame with `f` ([`TextObject::transform_area`],
 /// [`TextObject::move_area_anchors`]) and lay its text out again. False, changing nothing, when
-/// `f` fails or the frame would reach past the active canvas's coordinate limit
-/// ([`crate::coord_limit`]). In the latter case, the text flows over its height.
+/// `f` fails or the frame would be out of reach ([`type_path_in_reach`]). In the latter case, the
+/// text flows over its height.
 pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObject) -> bool) -> bool {
     let before = t.kind.clone();
-    let within = |t: &TextObject| match &t.kind {
-        vectorcraft_doc::TextKind::Area { frame } => {
-            frame.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        }
-        _ => false,
-    };
     let height = |t: &TextObject| auto_height_frame(t).map(|b| b.height());
     let was = height(t);
-    if !(f(t) && within(t)) {
+    if !(f(t) && type_path_in_reach(t)) {
         t.kind = before;
         return false;
     }
@@ -1794,14 +1816,15 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
 /// Replace type on a path's path with `path`, given in document space. A path that is the old one
 /// moved or scaled along the page's axes takes the gradients of the type path's paint with it. A
 /// path that opens loses an end bracket at or before its start, where only a closed path has room
-/// for text. False, changing nothing, when the path cannot be replaced.
+/// for text. False, changing nothing, when the path cannot be replaced or would be out of reach
+/// ([`type_path_in_reach`]).
 pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -> bool {
     let Some(old) = t.type_path_outline() else { return false };
     let mut changed = t.clone();
     if let Some(a) = area_frame_affine(&old, path).filter(|a| a.determinant().abs() > 1e-12) {
         changed.transform_type_path_paint(a, &vectorcraft_doc::Scaling::default());
     }
-    if !changed.set_type_path(path) {
+    if !changed.set_type_path(path) || !type_path_in_reach(&changed) {
         return false;
     }
     if let vectorcraft_doc::TextKind::OnPath { path, start, end } = &mut changed.kind
@@ -1853,20 +1876,21 @@ fn area_size(t: &TextObject) -> Option<(f64, f64, craft_geom::Rect)> {
 }
 
 /// Size area type's frame to `w` × `h` points (None: keep that side) from its top-left corner,
-/// and lay its text out again. False when the frame doesn't change.
-fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> bool {
-    let Some((cw, ch, b)) = area_size(t) else { return false };
+/// and lay its text out again. False when the frame doesn't change. A frame that would be out of
+/// reach ([`type_path_in_reach`]) is an error of command `cmd`.
+fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>, cmd: &str) -> Result<bool> {
+    let Some((cw, ch, b)) = area_size(t).filter(|_| t.can_reshape_path()) else { return Ok(false) };
     let factor = |to: Option<f64>, cur: f64| match to {
         Some(to) if cur > 1e-9 && (to - cur).abs() > 1e-9 => to / cur,
         _ => 1.0,
     };
     let (sx, sy) = (factor(w, cw), factor(h, ch));
     if sx == 1.0 && sy == 1.0 {
-        return false;
+        return Ok(false);
     }
     let o = Affine::translate(b.origin().to_vec2());
     let a = t.xf * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * t.xf.inverse();
-    reshape_area_with(t, |t| t.transform_area(a))
+    if reshape_area_with(t, |t| t.transform_area(a)) { Ok(true) } else { Err(bad(cmd, "the frame would reach past the canvas")) }
 }
 
 /// A fit `p` asks for: the Area Type Options fit, and whether Dynamic Text's Block
@@ -2027,34 +2051,38 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         let frames = frames.join(", ");
         return Err(bad(C, format!("area type in a thread cannot use Dynamic Text: {frames}")));
     }
-    let apply = |t: &mut TextObject, (opts, block): &(vectorcraft_doc::AreaOptions, bool)| {
+    let apply = |t: &mut TextObject, (opts, block): &(vectorcraft_doc::AreaOptions, bool)| -> Result<()> {
         t.area = opts.clone();
         // Block off keeps the sizes it wrote into the characters.
         t.dynamic_text = *block;
         // Auto Size sets the height (Illustrator's dialog turns the Height field off).
         let h = if opts.fit == AreaFit::AutoHeight { None } else { h };
         // A resized frame has laid its text out again; otherwise the new options do here.
-        if !size_area(t, w, h) {
+        if !size_area(t, w, h, C)? {
             refresh_bounds(t);
         }
+        Ok(())
     };
     // Options that change nothing (the vertical alignment already set, `fitMinPercent` on frames
     // without Shrink Text) add no undo step and keep redo, frame sizes and Auto Size included.
-    let unchanged = planned.iter().all(|(id, opts)| match d.node(*id).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => {
+    let mut unchanged = true;
+    for (id, opts) in &planned {
+        if let Some(NodeKind::Text(t)) = d.node(*id).map(|n| &n.kind) {
             let mut after = t.clone();
-            apply(&mut after, opts);
-            after == *t
+            apply(&mut after, opts)?;
+            if after != *t {
+                unchanged = false;
+                break;
+            }
         }
-        _ => true,
-    });
+    }
     if unchanged {
         return options(s);
     }
     s.edit("Area Type Options", |d, _| {
         for (id, opts) in &planned {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                apply(t, opts);
+                apply(t, opts)?;
             }
         }
         Ok(())
@@ -2141,10 +2169,7 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
-        let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        };
-        if !(t.move_path_anchors(&refs, d) && within(t)) {
+        if !(t.move_path_anchors(&refs, d) && type_path_in_reach(t)) {
             t.kind = before;
             return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
         }
@@ -2182,15 +2207,12 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     // A handle moved to where it is is no undo step.
     edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
-        let within = |t: &TextObject| {
-            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()))
-        };
         let placed = if proportional {
             t.scale_path_handles((si, ai), out, pos)
         } else {
             t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)
         };
-        if placed && within(t) {
+        if placed && type_path_in_reach(t) {
             refresh_bounds(t);
             if crate::sanity::objects_in_range(doc, &[id]) {
                 return Ok(((), false));

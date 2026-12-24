@@ -35,16 +35,21 @@ pub(crate) fn names_type_paths(p: &Value) -> Result<bool> {
     super::switch_or(p, TYPE_PATHS, false, TYPE_PATHS)
 }
 
-/// The type objects in `p`'s `ids` or `id`, each area type or type on a path outside perspective.
+/// The type objects in `p`'s `ids` or `id`, each area type or type on a path outside perspective that
+/// can be edited: one that is hidden or locked, or on a locked artboard, is refused.
 pub(crate) fn named_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let mut ids = super::given_objects(s, p, TYPE_PATHS)?.filter(|ids| !ids.is_empty()).ok_or_else(|| super::bad(TYPE_PATHS, "needs ids or id"))?;
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(*id));
     let d = &s.doc()?.doc;
-    match ids.iter().find(|id| !d.node(**id).is_some_and(super::select::has_selectable_type_path)) {
-        Some(id) => Err(super::bad(TYPE_PATHS, format!("object {} is not area type or type on a path outside perspective", id.0))),
-        None => Ok(ids),
+    if let Some(id) = ids.iter().find(|id| !d.node(**id).is_some_and(super::select::has_selectable_type_path)) {
+        return Err(super::bad(TYPE_PATHS, format!("object {} is not area type or type on a path outside perspective", id.0)));
     }
+    let editable = d.editable();
+    if let Some(id) = ids.iter().find(|id| !editable(**id)) {
+        return Err(super::bad(TYPE_PATHS, format!("object {} is hidden or locked, or on a locked artboard", id.0)));
+    }
+    Ok(ids)
 }
 
 /// Resolve a recorded frame edit against a normal selection, using only the saved target marker.

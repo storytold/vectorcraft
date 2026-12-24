@@ -54,6 +54,21 @@ fn frame(s: &Session, id: NodeId) -> Rect {
     }
 }
 
+/// 12 pt area type of `story` in a 120 × 40 frame, all of it scaled by `by` about the page's origin.
+fn scaled_area(by: f64, story: &str) -> (Session, NodeId) {
+    let mut s = session();
+    let id = area(&mut s, 0.0, 0.0, 120.0, 40.0, story);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+    t.xf = Affine::scale(by);
+    (s, id)
+}
+
+/// The bounds of the frame on the page.
+fn page_frame(s: &Session, id: NodeId) -> Rect {
+    text(s, id).area_frame().unwrap().bounds().unwrap()
+}
+
 fn layout(s: &Session, id: NodeId) -> TextLayout {
     vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text(s, id))
 }
@@ -360,6 +375,69 @@ fn reshape_area_takes_untrusted_params() {
         assert!(layout(&s, id).overflow);
         s.execute("edit.undo", &json!({})).unwrap();
     }
+}
+
+/// The coordinate limit applies to a frame as it is on the page, not in the type's own space: a frame
+/// scaled down reaches 5000 pt in each of the commands that reshape it, and one scaled up is refused
+/// 5,000,000 pt out.
+#[test]
+fn a_scaled_frame_is_limited_on_the_page() {
+    let on_page = |s: &Session, id: NodeId, want: Rect| {
+        let got = page_frame(s, id);
+        assert!(near(got.origin(), want.origin()) && near(Point::new(got.x1, got.y1), Point::new(want.x1, want.y1)), "{got:?} {want:?}");
+    };
+    let all = [[0, 0], [0, 1], [0, 2], [0, 3]];
+
+    let (mut s, id) = scaled_area(0.001, "Area");
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": 5000, "dy": 0})).unwrap();
+    on_page(&s, id, Rect::new(5000.0, 0.0, 5000.12, 0.04));
+    // Widened as a bounding box: the frame takes the change, and the type keeps its size.
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 1, 0, 0], "typeAreas": true})).unwrap();
+    on_page(&s, id, Rect::new(10000.0, 0.0, 10000.24, 0.04));
+    assert_eq!(text(&s, id).xf, Affine::scale(0.001));
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "width": 6000})).unwrap();
+    on_page(&s, id, Rect::new(10000.0, 0.0, 16000.0, 0.04));
+
+    // A size that would take the frame past the limit is an error, and the options given with it are
+    // not set either.
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": 0, "dy": 9.5e5})).unwrap();
+    let (n, before) = (undo_len(&s), text(&s, id));
+    let e = s.execute("text.areaOptions", &json!({"ids": [id.0], "height": 100000, "inset": 2})).unwrap_err().to_string();
+    assert!(e.contains("would reach past the canvas"), "{e}");
+    assert_eq!((undo_len(&s), text(&s, id)), (n, before));
+
+    // 5,000,000 pt out on the page, and 2,000,000,000 pt out in the type's own space, where the
+    // layout holds no text.
+    for (by, dx) in [(1000.0, 5e6), (0.001, 2e6)] {
+        let (mut s, id) = scaled_area(by, "Area");
+        let (n, before) = (undo_len(&s), text(&s, id));
+        let e = s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": dx, "dy": 0})).unwrap_err().to_string();
+        assert!(e.contains("would reach past the canvas"), "{by}: {e}");
+        assert_eq!((undo_len(&s), text(&s, id)), (n, before), "{by}");
+    }
+}
+
+/// Auto Size fits a scaled frame wherever it is on the page, and stops at the page's coordinate limit.
+#[test]
+fn auto_size_of_a_scaled_frame_is_limited_on_the_page() {
+    let all = [[0, 0], [0, 1], [0, 2], [0, 3]];
+    let narrowed = |by: f64, dx: f64, dy: f64| {
+        let (mut s, id) = scaled_area(by, STORY);
+        s.execute("text.areaOptions", &json!({"ids": [id.0], "fit": "autoHeight"})).unwrap();
+        s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": all, "dx": dx, "dy": dy})).unwrap();
+        let before = page_frame(&s, id);
+        s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]], "dx": -60.0 * by, "dy": 0})).unwrap();
+        assert_eq!(text(&s, id).area.fit, vectorcraft_doc::AreaFit::AutoHeight, "{by}");
+        (before, page_frame(&s, id), layout(&s, id).overflow)
+    };
+    // At 999,950 pt, the frame is 50,000 units from the end of the range the layout takes. Far out on
+    // both axes, the frame still counts as a rectangle.
+    for (dx, dy) in [(0.0, 5000.0), (0.0, 999_950.0), (800_000.0, 800_000.0)] {
+        let (before, after, overflow) = narrowed(0.001, dx, dy);
+        assert!(after.height() > before.height() * 1.5 && !overflow, "{before:?} {after:?}");
+    }
+    let (before, after, overflow) = narrowed(1000.0, 0.0, 3.85e6);
+    assert!(after.height() >= before.height() && after.y1 <= vectorcraft_doc::MAX_COORD && overflow, "{before:?} {after:?}");
 }
 
 #[test]

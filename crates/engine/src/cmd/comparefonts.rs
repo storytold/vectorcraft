@@ -228,6 +228,8 @@ pub struct ComparedText {
 /// `protect`: Enable Missing Glyph Protection. `None` when `id` is no text object.
 pub fn text_in_font(d: &Document, id: NodeId, font: &FontChoice, protect: bool) -> Option<ComparedText> {
     text_of(d, id)?;
+    // The canvas calls this outside any command; Auto Size measures against the document's limit.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
     let _lent = FontDb::global().lend_document_composite_fonts(&d.composite_fonts);
     let mut copy = d.clone();
     let (mut missing, mut listed) = (Vec::new(), HashSet::new());
