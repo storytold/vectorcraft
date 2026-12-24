@@ -295,6 +295,18 @@ fn quit_follows_a_font_being_installed() {
     }
 }
 
+/// Quit Without Waiting does not apply the result of a font that was installed, which has no time limit.
+#[test]
+fn quit_without_waiting_drops_the_result_of_a_font() {
+    let mut app = app(Gate::default()).0;
+    let install = || -> background::Lookup { Box::new(|app: &mut VectorcraftApp| app.status("applied")) };
+    background::look_up_to_the_end(&mut app, "test-font-install", Box::new(|_| {}), install);
+    background::wait_awaited_within(&mut app, std::time::Duration::from_secs(60));
+    assert!(app.background.idle(), "the font was installed");
+    background::poll(&mut app);
+    assert_ne!(app.ui.status, "applied");
+}
+
 /// The prompt of a Quit that follows a file and a font names the font once the file is written.
 #[test]
 fn the_quit_prompt_names_the_font_once_the_file_is_written() {

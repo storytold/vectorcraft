@@ -961,19 +961,17 @@ pub(crate) fn wait_before_quit(app: &mut VectorcraftApp) {
 }
 
 /// Gives the work started with [`look_up_to_the_end`] `limit` to end before the app quits without waiting for it, so
-/// that a change to the font store that has begun is not cut short. What still runs after that goes on.
+/// that a change to the font store that has begun is not cut short. What still runs after that goes on. The results are
+/// dropped: applying one scans the fonts again, which has no limit, and nothing shows it any more.
 pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Duration) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::mpsc::RecvTimeoutError;
         let end = std::time::Instant::now() + limit;
-        for lookup in std::mem::take(&mut app.background.awaited) {
-            match lookup.rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
-                Ok(found) => found(app),
-                Err(RecvTimeoutError::Disconnected) => (lookup.lost)(app),
-                Err(RecvTimeoutError::Timeout) => app.background.awaited.push(lookup),
-            }
-        }
+        app.background.awaited.retain(|lookup| {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            matches!(lookup.rx.recv_timeout(left), Err(RecvTimeoutError::Timeout))
+        });
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (app, limit);
