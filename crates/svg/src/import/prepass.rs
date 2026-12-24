@@ -317,7 +317,7 @@ pub(super) fn prepass<'s>(
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if attribute_selectors && (!edits.ids.is_empty() || !found.mixing.is_empty()) {
+    if attribute_selectors && (!edits.ids.is_empty() || found.mixing.contains(UNCLIPPED)) {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
@@ -338,14 +338,14 @@ pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
 /// The ids of the clip paths of the groups export marked as not isolated
 /// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
 /// symbol's art, but keeps the clip path of each and its id. A marked group without one is given
-/// [`UNCLIPPED`].
+/// [`UNCLIPPED`]. (usvg renames one in units of the object's box where it is used again; export writes none.)
 fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
     let is = |n: &XNode, name: &str| n.is_element() && n.tag_name().name() == name;
     let clip_paths: HashSet<&str> = xml.descendants().filter(|n| is(n, "clipPath")).filter_map(|n| n.attribute("id")).collect();
     let css = css::Styles::new(xml);
     let mut ids = HashSet::new();
-    for g in xml.descendants().filter(|g| g.is_element() && g.has_attribute(crate::export::MIXES)) {
-        let own = css.own(g, "clip-path").and_then(|v| Some(svgtypes::FuncIRI::from_str(&v).ok()?.0.to_string()));
+    for g in xml.descendants().filter(|g| g.is_element() && g.has_attribute(crate::export::MIXES) && !is(g, "clipPath")) {
+        let own = css.own(g, "clip-path").and_then(|v| svgtypes::FuncIRI::from_str(&v).ok().map(|iri| iri.0.to_string()));
         ids.insert(own.filter(|id| clip_paths.contains(id.as_str())).unwrap_or_else(|| {
             edits.style(svg, g, &format!("clip-path:url(#{UNCLIPPED})"));
             UNCLIPPED.to_string()
@@ -358,7 +358,9 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
         // In the root's namespace, by its prefix.
         let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
         let q = name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
-        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\"><{q}path d=\"M0 0h1v1z\"/></{q}clipPath>"));
+        // Its own `style`, over any rule that matches it.
+        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"display:inline;clip-path:none\"/>");
+        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"clip-path:none\">{path}</{q}clipPath>"));
     }
     ids
 }
