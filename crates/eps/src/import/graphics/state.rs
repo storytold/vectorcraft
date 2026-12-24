@@ -88,7 +88,7 @@ pub(crate) struct GState {
     /// and pattern space → the document).
     pub mesh: Option<(DictRef, Affine)>,
     /// The colour is a shading pattern whose shading is a gradient (`paint`) that may stop at its
-    /// ends: the shading, and pattern space → the document.
+    /// ends: what tells them in the shading, and pattern space → the document.
     pub shading: Option<(DictRef, Affine)>,
 }
 

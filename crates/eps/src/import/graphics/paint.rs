@@ -209,7 +209,7 @@ impl Interp<'_> {
             (Some(2.0), Some(Obj::Dict(sh))) => {
                 let Some(mut g) = self.gradient(&sh, m)? else { return Ok(Paint::None) };
                 if !self.paint_background(&sh, &mut g)? {
-                    self.g.shading = Some((sh, m));
+                    self.g.shading = Some((ends_of(&sh), m));
                 }
                 Ok(Paint::Gradient(Box::new(g)))
             }
@@ -331,17 +331,11 @@ impl Interp<'_> {
         if comps.len() != space.n() {
             return Ok(false);
         }
-        let depth = self.stack.len();
-        let (color, swatch, tint) = match self.paint_of(&space, &comps) {
-            Ok(Paint::Solid { color, swatch, tint }) => (color, swatch, tint),
-            Ok(_) => return Ok(false),
-            Err(PsError::Ps(..)) => {
-                // What a tint transform left when it failed.
-                self.stack.truncate(depth);
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
+        // Nothing a tint transform does for it stays, whether it gives a color or fails.
+        let mut spare = self.out.curve_budget;
+        let paint = self.on_spare(&mut spare, |it| it.paint_of(&space, &comps));
+        self.out.curve_budget = spare;
+        let Some(Paint::Solid { color, swatch, tint }) = paint else { return Ok(false) };
         let stop = |offset: f32| GradientStop { swatch: swatch.clone(), tint, ..GradientStop::new(offset, color) };
         // The gradient runs on past those ends in the background, a hard color change at each.
         let lead = if before && !radial { PAST } else { 0.0 };
@@ -675,8 +669,16 @@ fn clip_half(poly: &[Point], f: impl Fn(Point) -> f64) -> Vec<Point> {
 /// The `ShadingType`, `Coords` and `Extend` of a shading.
 pub(crate) type EndsKey = (Option<f64>, [Option<f64>; 6], [bool; 2]);
 
-/// What tells the ends of axial or radial shading `sh`. A program can change the entries of a
-/// dictionary it has painted with.
+/// The entries [`shading_extent`] reads of shading `sh`, copied: a program can change them in the
+/// dictionary while the gradient made of it is still the color, or is in a saved graphics state.
+fn ends_of(sh: &DictRef) -> DictRef {
+    let d = sh.borrow();
+    let first = |k: &str, n: usize| d.get(&Key::name(k)).and_then(Obj::items).map(|v| Obj::array(v.borrow().iter().take(n).cloned().collect()));
+    let entries = [("ShadingType", d.get(&Key::name("ShadingType")).cloned()), ("Coords", first("Coords", 6)), ("Extend", first("Extend", 2))];
+    DictRef::new(entries.into_iter().filter_map(|(k, v)| Some((Key::name(k), v?))).collect())
+}
+
+/// What tells the ends of axial or radial shading `sh`.
 pub(super) fn ends_key(sh: &DictRef) -> EndsKey {
     let d = sh.borrow();
     let item = |k: &str, i: usize| d.get(&Key::name(k)).and_then(|o| o.items().and_then(|v| v.get(i)));

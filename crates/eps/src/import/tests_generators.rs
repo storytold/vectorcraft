@@ -1607,6 +1607,19 @@ fn a_changed_shading_cuts_at_its_new_ends() {
         assert!((clip.x0 - from).abs() < 1e-6, "{clip:?} from {from}");
         assert!(to.map_or(clip.x1 > 95.0, |to| (clip.x1 - to).abs() < 1e-6), "{clip:?} to {to:?}");
     }
+    // The gradient `grestore` brings back has the ends it was set with.
+    for change in ["s /Coords [60 0 80 0] put", "s /Coords get dup 0 60 put 2 80 put"] {
+        let r = read(&format!(
+            "/s << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [10 0 30 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> def \
+             /p {{ << /PatternType 2 /Shading s >> matrix makepattern setpattern }} def \
+             p gsave {change} p 5 10 90 10 rectfill grestore 5 30 90 10 rectfill"
+        ));
+        let (clips, _) = clips_and_art(&r);
+        let [new, old] = clips.as_slice() else { panic!("{change}: {clips:?}") };
+        assert!((new.x0 - 60.0).abs() < 1e-6 && (new.x1 - 80.0).abs() < 1e-6, "{change}: {new:?}");
+        assert!((old.x0 - 10.0).abs() < 1e-6 && (old.x1 - 30.0).abs() < 1e-6, "{change}: {old:?}");
+    }
 }
 
 /// Art painted with a shading pattern in a row shares the clip at its ends: a fill and a stroke of
@@ -1679,6 +1692,17 @@ fn a_shading_pattern_with_a_wrong_background_opens_without_it() {
         let (clips, art) = clips_and_art(&r);
         assert_eq!((clips.len(), art.len()), (1, 1), "{background}");
     }
+    // One whose tint transform takes the program's own operands and fails leaves them, and the next
+    // error is told as its own.
+    let r = read(
+        "10 10 80 80 << /PatternType 2 /Shading << /ShadingType 2 /Coords [30 0 60 0] /Background [1 1] \
+         /ColorSpace [/DeviceN [/A /B] /DeviceRGB { dup 0.9 gt { pop pop pop pop (x) 1 add } { 0 } ifelse }] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0] /C1 [0.5 0.5] /N 1 >> >> >> matrix makepattern setpattern rectfill 1 0 div",
+    );
+    let (clips, art) = clips_and_art(&r);
+    assert_eq!((clips.len(), art.len()), (1, 1));
+    assert!(near(bounds(&art[0]), Rect::new(10.0, 10.0, 90.0, 90.0)), "{:?}", art[0]);
+    assert!(r.warnings.iter().any(|w| w.contains("undefinedresult in `div`")), "{:?}", r.warnings);
 }
 
 /// A sampled function of one input in an axial shading: interpolated linearly, its gradient has a
