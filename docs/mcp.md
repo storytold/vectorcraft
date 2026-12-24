@@ -17904,7 +17904,8 @@ Table cells are separated by tabs and each row is a paragraph; hidden text, dele
 are left out.
 The footnotes and then the endnotes follow the text, each from a new paragraph. Automatic numbers are placed as text at
 the reference and in the note, 1, 2, 3 for footnotes and i, ii, iii for endnotes, counted through the document; a note
-without an automatic number keeps the mark its text has. `warnings` says when notes in hidden or deleted text, in other
+without an automatic number keeps the mark its text has. The footnotes in headers and footers follow the other
+footnotes, and their endnotes the other endnotes. `warnings` says when notes in hidden or deleted text, in other
 notes or in groups nested more than 512 deep were left out, and when the file numbers its notes in another way. The
 headers and footers come last, each from a new paragraph and once, not once for each page: for each section its headers
 and then its footers, those of the first page, of odd pages (every page, when even pages have none of their own) and of

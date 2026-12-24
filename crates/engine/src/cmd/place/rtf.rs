@@ -30,10 +30,10 @@
 //!   ([`headers`]) is placed once after the notes, each from a new paragraph and starting in the
 //!   default formatting: section after section, first the headers and then the footers, of the first
 //!   page, of odd pages (every page, when even pages have none of their own) and of even pages. One
-//!   with the same text and formatting as an earlier one is not placed again. Their notes follow
-//!   those of the document's text. The order and which ones are placed are VectorCraft's own. Those
-//!   that no page shows, and those in notes or in other headers and footers, are left out with a
-//!   warning.
+//!   with the same text and formatting as an earlier one is not placed again. Their footnotes follow
+//!   the footnotes of the document's text, and their endnotes its endnotes. The order and which ones
+//!   are placed are VectorCraft's own. Those that no page shows, and those in notes or in other
+//!   headers and footers, are left out with a warning.
 //! - Tracked changes: deleted text (`\deleted`) is left out with its notes and inserted text
 //!   (`\revised`) is kept, with a warning. The number or bullet of a list item (`\listtext`,
 //!   `\pntext`) is left out with an item whose text and paragraph mark are hidden or deleted, and so
@@ -374,8 +374,9 @@ struct Note {
     reference: Option<(usize, usize)>,
     /// Its automatic number, once it is counted.
     number: Option<String>,
-    /// The document's text before it.
+    /// The document's text before it, and its [`Reader::joined`].
     main: Flow,
+    joined: bool,
 }
 
 #[derive(Default)]
@@ -731,8 +732,14 @@ impl Reader {
         self.group.para = Para::default();
         self.group.marker = false;
         self.marker = None;
-        self.joined = false;
-        self.note = Some(Note { depth: self.stack.len(), kind: 0, reference, number: None, main: std::mem::take(&mut self.flow) });
+        self.note = Some(Note {
+            depth: self.stack.len(),
+            kind: 0,
+            reference,
+            number: None,
+            main: std::mem::take(&mut self.flow),
+            joined: std::mem::take(&mut self.joined),
+        });
     }
 
     /// `\chftn`: the place of a note's automatic number, in the note or in the document's text
@@ -788,7 +795,7 @@ impl Reader {
         }
         let Some(note) = self.note.take() else { return };
         self.marker = None;
-        self.joined = false;
+        self.joined = note.joined;
         let mut text = std::mem::replace(&mut self.flow, note.main);
         if text.end() {
             return;
@@ -1209,6 +1216,9 @@ mod tests {
             (r"{\listtext 1.\tab}{\footnote x{\deleted\par}y}{\deleted\par}a", "1.\ta\nxy", vec![accepted]),
             // The next item goes on in the line of one whose mark is deleted.
             (r"{\listtext 1.\tab}b{\deleted\par}{\listtext 2.\tab}c", "1.\tbc", vec![accepted]),
+            // Also past a note, whose own marks don't change that.
+            (r"{\listtext 1.\tab}b{\deleted\par}{\footnote x\par y}{\listtext 2.\tab}c", "1.\tbc\nx\ny", vec![accepted]),
+            (r"b{\footnote x{\deleted\par}}{\listtext 2.\tab}c", "b2.\tc\nx", vec![accepted]),
             // The notes in it are not counted.
             (r"a{\deleted\chftn{\footnote\chftn  x}}b\chftn{\footnote\chftn  y}", "ab1\n1 y", vec![accepted, notes]),
             (

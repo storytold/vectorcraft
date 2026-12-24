@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use super::{Chars, Flow, Group, Para, Reader};
+use super::{CharStyle, Chars, Flow, Group, Para, Reader};
 
 /// The control words of a section's headers and footers, in the order they are placed in.
 const WORDS: [&str; 2 * KINDS] = ["headerf", "headerr", "header", "headerl", "footerf", "footerr", "footer", "footerl"];
@@ -134,6 +134,38 @@ impl Content {
     }
 }
 
+/// The font and color numbers that stand for all those that set text the same, by which headers and
+/// footers are compared: a font can have several numbers, and no number is the default font's or color's.
+struct Numbers {
+    default_font: i32,
+    fonts: HashMap<i32, i32>,
+    colors: HashMap<i32, i32>,
+    /// Those of a font and a color that the file's tables don't give, which set text as the
+    /// default formatting ([`CharStyle::default`]) does.
+    no_font: i32,
+    no_color: i32,
+}
+
+impl Numbers {
+    /// Those of the tables of `r`, which has read the whole file.
+    fn new(r: &Reader) -> Self {
+        let no_font = (i32::MIN..0).find(|n| !r.fonts.contains_key(n)).unwrap_or_default();
+        let no_color = -1;
+        let mut names = HashMap::from([(CharStyle::default().font_family, no_font)]);
+        let fonts = r.fonts.iter().map(|(n, name)| (*n, *names.entry(name.clone()).or_insert(*n))).collect();
+        // The default color is black.
+        let mut values = HashMap::from([([0; 3], no_color)]);
+        let colors = (0..).zip(&r.colors).filter_map(|(n, rgb)| rgb.map(|rgb| (n, *values.entry(rgb).or_insert(n)))).collect();
+        Self { default_font: r.default_font, fonts, colors, no_font, no_color }
+    }
+
+    /// Formatting `c` with these numbers.
+    fn of(&self, c: Chars) -> Chars {
+        let font = self.fonts.get(&c.font.unwrap_or(self.default_font)).unwrap_or(&self.no_font);
+        Chars { font: Some(*font), color: *self.colors.get(&c.color).unwrap_or(&self.no_color), ..c }
+    }
+}
+
 /// Adds `item` to `items` with its place in the order they come in and what `with` gives, unless they
 /// hold an equal one.
 fn add_once<T: Eq + Hash, U>(items: &mut HashMap<T, (usize, U)>, item: T, with: impl FnOnce() -> U) {
@@ -150,6 +182,7 @@ impl Reader {
         // when it has numbered notes.
         let mut placed: HashMap<Content, (usize, Option<Content>)> = HashMap::new();
         let mut left_out = vec![];
+        let same = Numbers::new(self);
         for (h, shown) in std::mem::take(&mut self.headers).shown() {
             if shown != Shown::Yes {
                 left_out.push((h, shown));
@@ -169,12 +202,12 @@ impl Reader {
                 return out;
             }
             let numbered = r.counts != NO_NOTES.0;
-            add_once(&mut placed, r.content(), || {
+            add_once(&mut placed, r.content(&same), || {
                 numbered.then(|| {
                     let r = Self::header(bytes, &h, (self.counts, self.numbers));
                     (self.counts, self.numbers) = (r.counts, r.numbers);
                     self.full |= r.full;
-                    r.content()
+                    r.content(&same)
                 })
             });
             if self.full {
@@ -187,7 +220,7 @@ impl Reader {
                 continue;
             }
             // One that is blank, or the same as a placed one, is not missed.
-            let content = Self::header(bytes, &h, NO_NOTES).content();
+            let content = Self::header(bytes, &h, NO_NOTES).content(&same);
             if !content.is_empty() && !placed.contains_key(&content) {
                 *(if shown == Shown::Unused { &mut self.unused_headers } else { &mut self.replaced_headers }) = true;
             }
@@ -222,8 +255,9 @@ impl Reader {
         r
     }
 
-    /// What was read, without blank paragraphs at the end of the text; a blank text is empty.
-    fn content(mut self) -> Content {
+    /// What was read, without blank paragraphs at the end of the text; a blank text is empty. Fonts
+    /// and colors have the numbers that `same` gives for them.
+    fn content(mut self, same: &Numbers) -> Content {
         if self.flow.end() {
             self.flow = Flow::default();
         }
@@ -231,6 +265,7 @@ impl Reader {
         Content([self.flow, footnotes, endnotes].map(|mut flow| {
             // Runs that hold no text, and runs split by them, don't make two texts different.
             flow.spans.retain(|(s, _)| !s.is_empty());
+            flow.spans.iter_mut().for_each(|(_, chars)| *chars = same.of(*chars));
             flow.spans.dedup_by(|next, last| {
                 let same = next.1 == last.1;
                 if same {
@@ -248,7 +283,7 @@ mod tests {
     use std::cell::Cell;
     use std::hash::Hasher;
 
-    use super::super::{MAX_PARAGRAPHS, MAX_RUNS, import, text};
+    use super::super::{MAX_PARAGRAPHS, MAX_RUNS, Paint, import, text};
     use super::*;
 
     const PLACED: &str = "the RTF file's headers and footers were placed after its text, each one once";
@@ -343,6 +378,43 @@ mod tests {
     }
 
     #[test]
+    fn headers_in_the_same_font_and_color_are_the_same_whatever_their_numbers() {
+        // Fonts 0 and 1 are one font, colors 1 and 2 one color, and color 3 is the default one.
+        let tables = concat!(
+            r"\deff0{\fonttbl{\f0 Arial;}{\f1 Arial;}{\f2 Bodoni;}{\f3 Source Sans 3;}}",
+            r"{\colortbl;\red9\green9\blue9;\red9\green9\blue9;\red0\green0\blue0;\red8\green8\blue8;}"
+        );
+        for (header, footer, same) in [
+            ("hi", r"\f0 hi", true),
+            ("hi", r"\f1 hi", true),
+            ("hi", r"h{\f0 i}", true),
+            ("hi", r"\f2 hi", false),
+            // Numbers that the tables don't give.
+            (r"\f7 hi", r"\f8 hi", true),
+            (r"\f7 hi", r"\f3 hi", true),
+            ("hi", r"\f7 hi", false),
+            (r"\cf1 hi", r"\cf2 hi", true),
+            (r"\cf1 hi", r"\cf4 hi", false),
+            ("hi", r"\cf1 hi", false),
+            ("hi", r"\cf3 hi", true),
+            ("hi", r"\cf9 hi", true),
+        ] {
+            let text = if same { "a\nhi" } else { "a\nhi\nhi" };
+            check(&format!("{tables}{{\\header {header}}}{{\\footer {footer}}}a"), text, &[PLACED]);
+            // One that no page shows is not missed when it is the same as a placed one.
+            let warnings: &[&str] = if same { &[PLACED] } else { &[PLACED, UNUSED] };
+            check(&format!("{tables}{{\\header {header}}}{{\\headerf {footer}}}a"), "a\nhi", warnings);
+        }
+        // The formatting is that of the file, and in its notes too.
+        let body = r"{\header\f1\cf2 h{\footnote\f2 n}}{\footer\f0\cf1 h{\footnote\f2 n}}a";
+        let (story, _) = import(format!("{{\\rtf1{tables}{body}}}").as_bytes(), "file.place").unwrap();
+        let runs: Vec<_> = story.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str())).collect();
+        assert_eq!(runs, [("a\n", "Arial"), ("n\n", "Bodoni"), ("h", "Arial")]);
+        let gray = Paint::solid(vectorcraft_color::Color::rgb8(9, 9, 9));
+        assert_eq!(story.runs.last().map(|r| &r.style.fill), Some(&gray));
+    }
+
+    #[test]
     fn headers_are_read_as_the_text_is() {
         check(r"{\header\trowd l\cell r\cell\row{\field{\*\fldinst PAGE}{\fldrslt 7}}{\v x}{\*\zz y}{\b{\i z}}\par}a", "a\nl\tr\n7z", &[PLACED]);
         // `\u` then 26085: the first character of "日本", with two fallback characters outside.
@@ -400,6 +472,8 @@ mod tests {
             "a\ne\nh",
             &["the RTF file's notes in hidden or deleted text were left out", PLACED],
         );
+        // Those of each kind stay together: the footnotes of the text and of the header, then the endnotes.
+        check(r"{\header h{\footnote\ftnalt e}{\footnote f}}a{\footnote\ftnalt d}{\footnote x}", "a\nx\nf\nd\ne\nh", &[PLACED]);
         // The notes of a header that is left out, or of one that is there already, are too.
         check(r"{\headerf h\chftn{\footnote y}}a\chftn{\footnote x}", "a1\nx", &[UNUSED]);
         check(r"{\header h{\footnote y}}a\sect{\header h{\footnote y}}b", "a\nb\ny\nh", &[PLACED]);
