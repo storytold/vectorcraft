@@ -15819,6 +15819,17 @@ are VectorCraft's own rules. A tap in Presentation Mode runs nothing. Under Vect
 while a modal dialog is open runs nothing, and fingers already down when it opens make no tap when they lift, during
 the dialog or after it closes.
 
+With the same setting on, holding a finger or a pen still on the canvas for 0.8 seconds opens the canvas context menu
+there. In the Touch workspace, holding an object selects it and opens the Context widget
+([the help page](https://helpx.adobe.com/illustrator/using/illustrator-touch-workspace.html)): a floating bar with Cut,
+Copy, Paste, Duplicate, Bring to Front, Send to Back, Group, Ungroup, Lock, Delete and More Options, which opens the
+context menu. The tool drops the press, so a hold draws and moves nothing and adds no undo step. The actions in the
+bar, the length of the hold, and the context menu for the Artboard and Intertwine tools and while type is edited are
+VectorCraft's own rules. A tool at work keeps the press, and nothing opens: Twirl, Pucker and Bloat, the Zoom tool with
+Animated Zoom on, a tool that goes on from an earlier press, such as the Pen with a path it draws, and one whose press
+has already made an edit, such as Delete Anchor Point. Nothing opens for a finger once a pen has been seen, in
+Presentation Mode or under a dialog either.
+
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
 **Snap Keyboard Nudges to Grid** (`snapKeyboardNudgesToGrid`, off by default) makes plain arrow keys step to

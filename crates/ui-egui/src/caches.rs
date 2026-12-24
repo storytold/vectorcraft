@@ -249,6 +249,8 @@ pub struct CanvasCache {
     /// The Type tool's editor the last canvas pass showed ([`crate::type_editing::show`]), `None` while no type is
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
+    /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
+    pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,

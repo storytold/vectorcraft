@@ -197,6 +197,7 @@ impl VectorcraftApp {
                 keys_at: None,
                 type_keys_at: None,
                 type_editor: None,
+                touch_hold: Default::default(),
                 host_caps_lock: None,
                 theme_handle_side: None,
                 scroll_bar_strips: (0.0, 0.0),
