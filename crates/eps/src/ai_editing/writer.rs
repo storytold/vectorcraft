@@ -39,7 +39,7 @@ pub(super) use envelopes::ENVELOPES;
 pub(super) use meshes::MESHES;
 pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
-pub(super) use styles::{PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
+pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
 pub(super) use texts::wraps_held;
 
 #[cfg(test)]
@@ -53,8 +53,8 @@ pub(super) use images::{
 };
 #[cfg(test)]
 pub(super) use paints::{
-    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
-    SWATCH_PLACEMENT, free_gradient_name, written_name,
+    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
+    SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
@@ -1070,12 +1070,11 @@ impl<'a> Writer<'a> {
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
     /// graph, and without an art style anywhere in it but on type and on objects whose style only
-    /// holds their fills and strokes with their own transparency ([`styles::only_translucent`]):
-    /// both are written without one there ([`Self::with_style`]). `None` when it is written as its
-    /// art.
+    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
+    /// ([`Self::with_style`]). `None` when it is written as its art.
     fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_translucent(orig))
+            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
                 || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
@@ -2022,7 +2021,7 @@ impl<'a> Writer<'a> {
                 self.warn(LIVE);
                 let mut art_node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                art_node.transform(t.xf * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                doc.inline_placement(&art.symbol, t.xf * ig.xf).place(&mut art_node);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;

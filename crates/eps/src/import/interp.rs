@@ -1748,11 +1748,7 @@ impl<'a> Interp<'a> {
             Obj::Dict(d) => {
                 let from = self.pop_dict()?;
                 self.spend_entries(&from)?;
-                // (`alloc` refuses 0 bytes too once the memory is used up.)
-                match self.table_on_spare(&from) {
-                    0 => {}
-                    table => self.alloc(table)?,
-                }
+                self.alloc(self.table_on_spare(&from))?;
                 let from = from.borrow().clone();
                 for (k, v) in from {
                     // `d` reads all of a name to find its place.

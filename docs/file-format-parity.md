@@ -201,7 +201,7 @@ private editing data. VectorCraft:
   stroke changes to type, which the copy holds as outlines, are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
-  itself and the style it names, for a fill and a stroke at most in solid colors or the object's gradient (a stroke
+  itself and the style it names, for fills and strokes in solid colors and at most one gradient fill (a stroke
   with its variable-width profile), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
   [Pathfinder effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/combine-objects-using-pathfinder-effects.html)
@@ -297,9 +297,11 @@ private editing data. VectorCraft:
   256), and gradient stops linked to global process colors as their colors, each with a warning. Opacity masks on
   layers, the placement of pattern swatches that
   move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
-  effects, are left out. A path or compound path keeps the opacity and blending mode of each of its fills and strokes in
+  effects, are left out. A path or compound path keeps several fills or strokes, opaque or not, and the opacity and
+  blending mode of each of its fills and strokes, in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
-  effects of their own, filled by the non-zero rule and with object effects that leave its outline in place. Other
+  effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
+  stack with a gradient fill also needs an outline that the object's effects don't leave empty. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and

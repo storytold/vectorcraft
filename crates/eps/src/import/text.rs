@@ -753,6 +753,13 @@ impl Interp<'_> {
         d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
+        // Finding the font is counted as laying out type in it is (`set_text_in`), and this
+        // dictionary against the memory (the encoding is counted above).
+        self.spend(300)?;
+        self.spend_bytes(text.len())?;
+        // The names in it are copies of the font's.
+        self.alloc(text.len().saturating_mul(8).saturating_add(1024))?;
+        font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         Ok(font)
     }
 
@@ -972,7 +979,7 @@ impl Interp<'_> {
         {
             return self.show_type42_outlines(data, glyphs, s, spacing, at, f1);
         }
-        // Type in a font the file carries whose family isn't available is drawn in a font made of
+        // Type in a font the file carries whose family isn't installed is drawn in a font made of
         // the file's glyphs (see `file_fonts`), spaced by their own advances. A character whose
         // glyph differs from the one that font has for it keeps the string as outlines.
         let kept = match &plain {
@@ -992,7 +999,7 @@ impl Interp<'_> {
     }
 
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
-    /// font kept from the file for their family and style, when that family isn't available and
+    /// font kept from the file for their family and style, when that family isn't installed and
     /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
     /// one that font has for it, `None` not kept (the family is available, the type draws nothing
     /// or is drawn apart, or a glyph can't be read).
@@ -1002,7 +1009,8 @@ impl Interp<'_> {
         }
         let (name, _) = self.font()?;
         let (family, style) = family_style(&name);
-        if family.is_empty() || vectorcraft_text::FontDb::global().find_family(&family).is_some() {
+        let db = vectorcraft_text::FontDb::global();
+        if family.is_empty() || db.find_family(&family).is_some_and(|name| db.has_installed_family(&name) || db.composite_font(&name).is_some()) {
             return Ok(None);
         }
         let mut file = Vec::with_capacity(glyphs.len());
@@ -1126,8 +1134,7 @@ impl Interp<'_> {
                         }
                         // `kshow`'s procedure can have changed the paint.
                         self.keep(paint_of_run(&t))?;
-                        let clips = self.g.clips.clone();
-                        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips);
+                        self.push_type(t);
                     }
                 }
                 pen += *d;
@@ -1195,8 +1202,7 @@ impl Interp<'_> {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                let clips = self.g.clips.clone();
-                if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
+                if self.push_type(t)
                     && let Some(after) = self.out.drawn.get_mut(start..)
                 {
                     after.rotate_right(1);
@@ -1205,6 +1211,19 @@ impl Interp<'_> {
         }
         self.g.cur = Some(self.xf() * (at + total));
         Ok(())
+    }
+
+    /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
+    /// characters are placed in the type's own space. Whether it was added.
+    fn push_type(&mut self, mut t: TextObject) -> bool {
+        let to_type = t.xf.inverse();
+        if to_type.is_finite() {
+            for run in &mut t.runs {
+                run.style.transform_placed_paints(to_type);
+            }
+        }
+        let clips = self.g.clips.clone();
+        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).

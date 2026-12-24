@@ -254,55 +254,77 @@ const OUTLINE_TABLES: [&[u8; 4]; 6] = [b"glyf", b"CFF ", b"CFF2", b"VARC", b"sbi
 pub(super) fn cataloged_face_names(catalog: &Catalog, face: &FaceInfo) -> Vec<FaceStyle> {
     if face.path.as_deref().is_some_and(crate::suitcase::is_suitcase) {
         return match catalog.load(face) {
-            Ok(data) => reader_face_names_within(std::io::Cursor::new(data.bytes), MAX_FACES, u64::MAX, true),
+            Ok(data) => reader_face_names_within(std::io::Cursor::new(data.bytes), MAX_FACES, u64::MAX, true, &mut 0),
             Err(_) => vec![],
         };
     }
     match face.open_file() {
-        Ok(file) => reader_face_names_within(file, MAX_FACES, u64::MAX, true),
+        Ok(file) => reader_face_names_within(file, MAX_FACES, u64::MAX, true, &mut 0),
         Err(_) => vec![],
     }
+}
+
+/// The styles [`file_face_names_counted`] finds within the limits.
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
+    file_face_names_counted(path, max_faces, max_read).0
 }
 
 /// The styles of the faces in the font file at `path`, a file the user picked rather than one the
 /// scan cataloged ([`cataloged_face_names`]), reading at most `max_faces` faces and `max_read`
-/// bytes of the file in all, and no `cmap` table: a face's [`FontTraits::thai`] is false. A suitcase
-/// font's resource fork is read whole when it is at most `max_read` bytes long, and the limits then
-/// apply to each of its fonts; a longer fork gives none.
+/// bytes of the file in all, with the bytes read. No `cmap` table is read: a face's
+/// [`FontTraits::thai`] is false. For a suitcase font, skips a resource fork whose length exceeds
+/// `max_read`, returning no styles, zero bytes, and true. Otherwise, reads the fork with a one-byte
+/// check for growth past the limit and applies the limits to each font in a fork that fits.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
+pub(super) fn file_face_names_counted(path: &Path, max_faces: u32, max_read: u64) -> (Vec<FaceStyle>, u64, bool) {
     if crate::suitcase::is_suitcase(path) {
         if crate::suitcase::fork_len(path) > max_read {
-            return vec![];
+            return (vec![], 0, true);
         }
-        return crate::suitcase::read_fonts(path)
-            .into_iter()
-            .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, false))
-            .collect();
+        return fork_face_names(crate::suitcase::read_fonts_within(path, max_read), max_faces, max_read);
     }
-    match std::fs::File::open(path) {
-        Ok(file) => reader_face_names_within(file, max_faces, max_read, false),
+    let mut read = 0;
+    let faces = match std::fs::File::open(path) {
+        Ok(file) => reader_face_names_within(file, max_faces, max_read, false, &mut read),
         Err(_) => vec![],
-    }
+    };
+    (faces, read, false)
 }
 
-/// [`file_face_names_within`] for an open file.
+/// [`file_face_names_counted`] for an open file.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn opened_face_names(font: &super::OpenedFont, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
-    let Some(fork) = &font.fork else { return reader_face_names_within(&font.file, max_faces, max_read, false) };
-    if fork.metadata().is_ok_and(|m| m.len() > max_read) {
-        return vec![];
+pub(super) fn opened_face_names(font: &super::OpenedFont, max_faces: u32, max_read: u64) -> (Vec<FaceStyle>, u64, bool) {
+    if let Some(fork) = &font.fork {
+        if fork.metadata().is_ok_and(|m| m.len() > max_read) {
+            return (vec![], 0, true);
+        }
+        return fork_face_names(crate::suitcase::fonts_within(fork, max_read), max_faces, max_read);
     }
-    crate::suitcase::fonts_within(fork, max_read)
-        .into_iter()
-        .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, false))
-        .collect()
+    let mut read = 0;
+    let faces = reader_face_names_within(&font.file, max_faces, max_read, false, &mut read);
+    (faces, read, false)
+}
+
+/// The styles of the `fonts` read from a resource fork, with the bytes read and whether the fork is
+/// too long, as [`file_face_names_counted`] gives them.
+#[cfg(not(target_arch = "wasm32"))]
+fn fork_face_names((fonts, bytes, too_long): (Vec<Vec<u8>>, u64, bool), max_faces: u32, max_read: u64) -> (Vec<FaceStyle>, u64, bool) {
+    let names = |font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, false, &mut 0);
+    (fonts.into_iter().flat_map(names).collect(), bytes, too_long)
 }
 
 /// The styles of at most `max_faces` faces in the font file `file` reads, reading at most
 /// `max_read` bytes of it, and the `cmap` table of a face that may set Thai when `read_cmap` is true.
+/// `read`, 0 at first, becomes the bytes read.
 #[cfg(not(target_arch = "wasm32"))]
-fn reader_face_names_within(mut file: impl std::io::Read + std::io::Seek, max_faces: u32, max_read: u64, read_cmap: bool) -> Vec<FaceStyle> {
+fn reader_face_names_within(
+    mut file: impl std::io::Read + std::io::Seek,
+    max_faces: u32,
+    max_read: u64,
+    read_cmap: bool,
+    read: &mut u64,
+) -> Vec<FaceStyle> {
     use std::io::SeekFrom;
     /// The largest table read from a (possibly damaged) file, other than `cmap`.
     const MAX_NAME_TABLE: u32 = 1 << 20;
@@ -310,9 +332,8 @@ fn reader_face_names_within(mut file: impl std::io::Read + std::io::Seek, max_fa
     const MAX_CMAP_TABLE: u32 = 16 << 20;
     /// The `post` table's header: version, italic angle, underline and fixed-pitch fields.
     const POST_HEADER: u32 = 32;
-    let mut read = 0u64;
     let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
-        read = read.checked_add(u64::try_from(len).ok()?).filter(|r| *r <= max_read)?;
+        *read = read.checked_add(u64::try_from(len).ok()?).filter(|r| *r <= max_read)?;
         let mut buf = vec![0; len];
         file.seek(SeekFrom::Start(offset)).ok()?;
         file.read_exact(&mut buf).ok()?;

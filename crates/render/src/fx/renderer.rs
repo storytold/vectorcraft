@@ -6,12 +6,12 @@ use crate::frame::FxArtWarnings;
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
-use super::pixels::FilterReach;
+use super::pixels::{FilterReach, crop_budget};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, transparent_bitmap,
+    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -617,7 +617,7 @@ impl Renderer {
     /// (then `true` in the third place: the stage is kept, and so are its caches).
     fn rasterize_stage_of(&mut self, f: &Frame, n: &Node, owner: Option<Arc<Node>>) -> Option<(Arc<Node>, Arc<[Affine]>, bool)> {
         // Checked first: this runs for every path with effects drawn.
-        effects::rasterize_stage(&n.appearance.effects)?;
+        effects::rasterize_stage(&n.appearance.effects, n.id.0)?;
         let Some(owner) = owner else {
             return rasterize_stage(f.symbols.document(), n).map(|(stage, maps)| (Arc::new(stage), maps.into(), false));
         };
@@ -694,7 +694,7 @@ impl Renderer {
         }
         let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
         // `paints` hides the Transform effects that did not move `g`.
-        let rfx = effects::raster_effects(&paints.appearance.effects);
+        let rfx = effects::raster_effects_of(&paints.appearance.effects, paints.id.0);
         // Document-space reach of the painted geometry (strokes, arrowheads…).
         let outset = n.appearance.outset();
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
@@ -860,7 +860,7 @@ impl Renderer {
         let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
-            effects::raster_effects(effects::outer_effects(a))
+            effects::raster_effects_of(effects::outer_effects(a), a.id.0)
         };
         match cull_bounds(f.symbols, art) {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
@@ -1280,10 +1280,8 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
-                    w.inflate(o, o)
-                });
+                let size = (f64::from(ctx.width()), f64::from(ctx.height()));
+                let window = split_window(f.visible, reach, after, line, f.own_px(), size, crop_budget(f.opts.dragging));
                 let frame = last_over.then_some((f.view, f.px, f.coarser));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.

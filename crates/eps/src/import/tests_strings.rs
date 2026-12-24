@@ -370,7 +370,8 @@ fn string_keys_count_against_the_memory_budget_only_when_kept() {
         ("mark s 1 s 2", Op::DictEnd, 1),
         ("s 1 def s", Op::Load, 0),
         ("1 dict s", Op::Known, 0),
-        ("s", Op::FindFont, 1),
+        // The font's name, and eight for the names in the `FontInfo` made for it.
+        ("s", Op::FindFont, 9),
         ("s findfont pop s", Op::FindFont, 0),
         // The composite font's name, and its descendant's without the CMap's.
         ("70000 string dup 69985 (-UniJIS-UTF16-H) putinterval", Op::FindFont, 2),
