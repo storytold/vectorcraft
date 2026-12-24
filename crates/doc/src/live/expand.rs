@@ -1454,6 +1454,12 @@ pub fn reserve_copy_work(subpaths: usize) -> bool {
     !counts_work() || PlacementBudget::reserve(subpaths)
 }
 
+/// Does the placement limit running here have room for `count` more objects, when it limits the work
+/// ([`counts_work`])? Takes nothing from it, and does not make it refuse art.
+pub fn has_work_room(count: usize) -> bool {
+    !counts_work() || PlacementBudget::left() >= count && !PlacementBudget::refused()
+}
+
 /// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
 struct Generating(bool);
 
@@ -1723,6 +1729,15 @@ mod placement_tests {
         assert_eq!(left, 10, "a limit on the objects of the result");
         assert!(with_inner_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
         assert_eq!(left, 6, "a limit on the work");
+    }
+
+    #[test]
+    fn asking_for_work_room_takes_nothing_and_refuses_nothing() {
+        let mut left = 10;
+        assert!(with_placement_work(&mut left, || (assert!(has_work_room(11)), 0)).is_some(), "a limit on the objects of the result");
+        assert!(with_inner_placement_work(&mut left, || (assert!(!has_work_room(11) && has_work_room(10)), 0)).is_some());
+        assert_eq!(left, 10, "nothing is taken");
+        assert!(with_inner_placement_work(&mut left, || (assert!(!reserve_copy_work(11) && !has_work_room(1)), 0)).is_none());
     }
 
     #[test]
