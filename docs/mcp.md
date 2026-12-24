@@ -18898,8 +18898,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   opening the file installs them where they are missing (a warning names one that can't be used). In a `.ai` or `.ait`
   file, the editing copy for other apps also carries the profile assigned for the document's color mode, a built-in one
   too. A document without one gets none, and a profile that isn't available or whose color space isn't the document's is
-  left out with a warning. The pixels of embedded RGB images are converted to an assigned RGB profile there, and images
-  of 16 bits a channel are written at 8 bits a channel, with a warning.
+  left out with a warning. The pixels of embedded RGB images are converted to an RGB profile carried there, except in an
+  image whose pixels are all gray and in a colorized one, which is written in the color, by how dark its own pixels are.
+  Images of 16 bits a channel are written at 8 bits a channel, with a warning.
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
   larger and adds PDF rendering work. Set it to false to leave the PDF out; Save remembers that choice. `.ai` files
   (default true) with false write blank pages around the native document (smaller; other apps show empty pages).

@@ -1262,7 +1262,7 @@ fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
 
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
 /// `old` with new ids ([`vectorcraft_doc::Document::reid`]).
-fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
+pub(super) fn pair_ids(old: &Node, new: &Node, ids: &mut HashMap<NodeId, NodeId>, depth: usize) {
     ids.insert(old.id, new.id);
     if depth > MAX_DEPTH {
         return;

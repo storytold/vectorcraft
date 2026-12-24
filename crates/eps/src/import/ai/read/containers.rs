@@ -1,3 +1,4 @@
+use super::directives::pair_ids;
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule, take_attributes};
@@ -667,8 +668,10 @@ impl<'a> Reader<'a> {
             let mut art = self.doc.reid(&mask.art);
             self.reid_masks(&mut art, 0);
             if !self.foreign_groups.is_empty() {
-                let foreign = self.foreign_groups.clone();
-                self.keep_foreign_groups([(&*mask.art, &art)], &foreign);
+                let mut ids = HashMap::new();
+                pair_ids(&mask.art, &art, &mut ids, 0);
+                let copied: Vec<_> = ids.iter().filter_map(|(id, copy)| Some((*copy, self.foreign_groups.get(id)?.clone()))).collect();
+                self.foreign_groups.extend(copied);
             }
             mask.art = Arc::new(art);
             fill.extras_mut().mask = Some(mask);
