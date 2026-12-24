@@ -1851,13 +1851,20 @@ pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effect
     fx.iter().enumerate().map(|(i, one)| one.carries_on(effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
 }
 
+/// What the raster effects of `n` itself run on, `bounds` being its visual bounds: also what the
+/// effects of its members and those of its fills and strokes paint past them. Those of a fill or
+/// stroke run on `bounds`.
+pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, bounds: Rect) -> Rect {
+    vectorcraft_render::effect_source_bounds(symbols, n).filter(finite).map_or(bounds, |b| bounds.union(b))
+}
+
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
-/// `shown`. `bounds` is where `n` paints without its effects. A shadow is also cast by the effects
-/// before it in the list, and the effects of `n` apply to what its fills and strokes paint with
-/// theirs. `n` is drawn on `grid`.
-pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect, grid: effects::PixelGrid) -> Rect {
-    let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), bounds, grid);
-    let before = |shown: Rect, fx: &[Effect], grid: effects::PixelGrid| {
+/// `shown`. `bounds` is where `n` paints without its effects, and `whole` what its own effects run
+/// on ([`effects_bounds`]). A shadow is also cast by the effects before it in the list, and the
+/// effects of `n` apply to what its fills and strokes paint with theirs. `n` is drawn on `grid`.
+pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect), grid: effects::PixelGrid) -> Rect {
+    let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), whole, grid);
+    let before = |shown: Rect, fx: &[Effect], bounds: Rect, grid: effects::PixelGrid| {
         let fx = effects::raster_effects_of(fx, n.id.0);
         let carries = effects_carry(&fx, bounds, grid);
         fx.iter().zip(carries).rev().fold(shown, |shown, (fx, carries)| {
@@ -1867,9 +1874,9 @@ pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect, grid: effects:
             })
         })
     };
-    let shown = before(shown, &n.appearance.effects, grid);
+    let shown = before(shown, &n.appearance.effects, whole, grid);
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-    rows.map(|i| before(shown, i.effects(), own)).fold(shown, |a, b| a.union(b))
+    rows.map(|i| before(shown, i.effects(), bounds, own)).fold(shown, |a, b| a.union(b))
 }
 
 /// Where `n` can paint: where it paints ([`painted`]) and a margin of 1 pt for antialiasing,
@@ -2272,16 +2279,44 @@ mod tests {
         let page = Rect::new(0.0, 0.0, 10.0, 10.0);
         let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
         n.appearance.effects = vec![Effect { id: "distort.glass".into(), params: serde_json::json!({"distortion": 20}), visible: true }];
-        let source = effects_source(&n, page, page, effects::PixelGrid { px: 0.0, line: 1.0 });
+        let source = effects_source(&n, page, (page, page), effects::PixelGrid { px: 0.0, line: 1.0 });
         // Its pixels are too small to add a hundredth of a point.
         assert!((60.0..60.01).contains(&-source.x0) && (70.0..70.01).contains(&source.y1), "{source:?}");
         // A thin line in pixels 3 pt across reads the whole pixel beside it, which art may cover in
         // part, and the coverage up to 2.5 pixels each way from there.
         n.appearance.effects =
             vec![Effect { id: "stylize.glowingEdges".into(), params: serde_json::json!({"edgeWidth": 1, "smoothness": 1}), visible: true }];
-        let source = effects_source(&n, page, page, effects::PixelGrid { px: 3.0, line: 1.0 });
+        let source = effects_source(&n, page, (page, page), effects::PixelGrid { px: 3.0, line: 1.0 });
         let far = 7.0 + 7.5 * std::f64::consts::SQRT_2;
         assert!((source.x0 + far).abs() < 1e-9 && (source.y1 - 10.0 - far).abs() < 1e-9, "{source:?}");
+    }
+
+    /// The renderer filters what a member's blurs and a fill's paint past the object too, so the
+    /// object's own effects run on the larger pixels of that raster.
+    #[test]
+    fn effects_run_on_what_the_effects_inside_the_object_paint() {
+        let blur = |radius: f64| Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": radius}), visible: true };
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 2800.0, 2800.0));
+        let black = Appearance::basic(vectorcraft_color::Paint::solid(Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+        let member = Node::path(NodeId(1), square, black.clone());
+        let mut blurred = member.clone();
+        blurred.appearance.effects = vec![blur(900.0), blur(200.0)];
+        let on_member = Node::group(NodeId(2), vec![Arc::new(blurred)]);
+        let mut on_fill = Node::group(NodeId(2), vec![Arc::new(member)]);
+        on_fill.appearance = black.into();
+        if let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut on_fill.appearance.items[0] {
+            fill.effects = vec![blur(900.0), blur(200.0)];
+        }
+        let glass = effects::raster_effects(&[Effect { id: "distort.glass".into(), params: serde_json::json!({}), visible: true }]);
+        let (doc, grid) = (Document::new(0.0, 0.0), effects::PixelGrid { px: 1.0, line: 1.0 });
+        for (at, n) in [("a member", on_member), ("a fill", on_fill)] {
+            let bounds = n.visual_bounds().unwrap();
+            assert!((bounds.width() - 2800.0).abs() < 1.0, "{at}: {bounds:?}");
+            assert_eq!(effects_pixels(&glass, bounds, grid).px, 1.0, "{at}: the object alone fits");
+            let whole = effects_bounds(&doc.symbol_boxes(), &n, bounds);
+            assert!(whole.width() >= 2800.0 + 2.0 * 1650.0 - 1.0, "blurs on {at}: {whole:?}");
+            assert!(effects_pixels(&glass, whole, grid).px > 2.0, "blurs on {at}");
+        }
     }
 
     /// A zoomed Radial Blur of 100 paints half the diagonal of what it runs on past it, so each one

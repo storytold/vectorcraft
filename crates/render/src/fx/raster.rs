@@ -47,8 +47,10 @@ pub(crate) const PIXEL_BUDGET: f64 = 8.4e6;
 /// pixels `px` across: larger ones where theirs would be too many ([`PIXEL_BUDGET`],
 /// [`crate::MAX_RASTER_SIDE`]).
 pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
-    let (w, h) = (rect.width(), rect.height());
-    px.max((w * h / PIXEL_BUDGET).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
+    // The raster ([`Renderer::pixel_content`]) goes two pixels past the art on each side, and its
+    // origin lies on a whole pixel, up to one farther.
+    let (w, h) = (rect.width() + 5.0 * px, rect.height() + 5.0 * px);
+    px.max((w * h / super::pixels::pixel_content_budget()).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
 }
 
 /// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each

@@ -4,7 +4,7 @@ use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
-use super::analysis::{draws_image, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
+use super::analysis::{draws_image, effects_bounds, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
 };
@@ -109,10 +109,12 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
         return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
     }
     let Some(children) = n.children() else { return vec![] };
-    let bounds = n.visual_bounds();
+    let bounds = n.visual_bounds().filter(|_| has_effects(n));
+    // Symbol instances are placed as art already.
+    let whole = bounds.map(|bounds| effects_bounds(&super::Document::new(0.0, 0.0).symbol_boxes(), n, bounds));
     let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
-    let own_carry = bounds.map_or(0.0, |bounds| effects_carry(&own, bounds, grid).iter().sum::<f64>());
-    let grid = bounds.map_or(grid, |bounds| effects_grid(&own, bounds, grid));
+    let own_carry = whole.map_or(0.0, |whole| effects_carry(&own, whole, grid).iter().sum::<f64>());
+    let grid = whole.map_or(grid, |whole| effects_grid(&own, whole, grid));
     let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
     if n.clips() {
         let Some(first) = children.first() else { return vec![] };

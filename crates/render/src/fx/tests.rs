@@ -5437,6 +5437,27 @@ fn a_fractional_pan_filters_again_when_the_whole_object_fits_at_full_resolution(
     assert!(pixels == expected, "the full-resolution pixels match a fresh renderer's");
 }
 
+/// The largest pixel found for art over the budget counts the two pixels the raster takes in past
+/// each side of the art and the rounding of its origin.
+#[test]
+fn the_largest_effect_pixel_is_as_wide_as_the_rasters_with_its_padding() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let square = Rect::new(10.9, 10.9, 100.9, 100.9);
+    let d = doc_with(square, Color::rgb(0.9, 0.4, 0.1), vec![("artistic.cutout", json!({}))]);
+    let budget = PIXEL_CONTENT_BUDGET.replace(5_000.0);
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 110, 110, Affine::IDENTITY, &RenderOptions::default());
+    let largest = super::effect_pixel(square, 1.0);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    let drawn = 1.0 / r.pixel_fx.values().next().unwrap().k;
+    assert!(drawn > 1.3, "the raster is over the budget: {drawn}");
+    assert!(largest >= drawn && largest < drawn + 0.01, "{largest} for pixels {drawn} pt wide");
+    // One that the padding alone takes past the widest raster.
+    let side = f64::from(crate::MAX_RASTER_SIDE);
+    assert!(super::effect_pixel(Rect::new(0.0, 0.0, side - 2.0, 1.0), 1.0) > 1.0);
+    assert_eq!(super::effect_pixel(Rect::new(0.0, 0.0, side - 5.0, 1.0), 1.0), 1.0);
+}
+
 /// Raw CMYK ink output filters whole-object rasters after fractional region pans even with image
 /// mips enabled and screen quality options, and matches a fresh renderer's ink amounts.
 #[test]
