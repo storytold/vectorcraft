@@ -134,6 +134,51 @@ fn a_paragraph_styles_font_drops_the_old_fonts_settings() {
     assert_eq!((st.style_name, st.kerning_before), (None, cur.kerning_before));
 }
 
+/// The Variable Font settings of `[Normal Paragraph Style]` are for the font under it, also when
+/// `[Normal Character Style]` is the one that names it: a paragraph style that names the same font
+/// keeps them, and one that names another font does not.
+#[test]
+fn a_paragraph_style_that_repeats_the_normal_font_keeps_its_settings() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"font_family": "Lead", "font_style": "Bold"}))));
+    let styles = [
+        (NORMAL_PARA, json!({"fontAxes": {"wght": 500.0}})),
+        ("Same", json!({"font_family": "Lead", "font_style": "Bold"})),
+        ("Other", json!({"font_family": "Lead", "font_style": "Light"})),
+    ];
+    for (name, chars) in styles {
+        d.para_styles.push(TextStyleDef { char_attrs: attrs(chars), ..TextStyleDef::new(name, Default::default()) });
+    }
+    let styles = TypeStyles::of(&d);
+    let axes = |para| styles.base(Some(para)).font_axes.get("wght").copied();
+    assert_eq!(axes("Same"), Some(500.0));
+    assert_eq!(axes("Other"), None);
+}
+
+/// A character style that names the font of `[Normal Character Style]` has that font's settings
+/// except under a paragraph style in another font, so a change of paragraph style brings them back
+/// and drops them again though neither paragraph style sets any.
+#[test]
+fn a_change_of_paragraph_font_brings_back_the_normal_fonts_settings() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    d.char_styles.push(TextStyleDef::new(NORMAL_CHAR, attrs(json!({"font_family": "Lead", "fontAxes": {"wght": 300.0}}))));
+    d.char_styles.push(TextStyleDef::new("Word", attrs(json!({"font_family": "Lead"}))));
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(json!({"font_family": "Other"})), ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+    let mut word = styles.layered(Some("Body"), Some("Word"));
+    word.style_name = Some("Word".into());
+    assert_eq!((word.font_family.as_str(), word.font_axes.len()), ("Lead", 0));
+    let plain = changes.follow(Some("Body"), None, &word).unwrap();
+    assert_eq!((plain.font_family.as_str(), plain.font_axes.get("wght")), ("Lead", Some(&300.0)));
+    assert_eq!(changes.follow(None, Some("Body"), &plain).map(|st| st.font_axes.len()), Some(0));
+    // Settings set on the character stay.
+    let own = CharStyle { font_axes: [("wght".to_string(), 700.0)].into_iter().collect(), ..plain };
+    assert_eq!(changes.follow(None, Some("Body"), &own), None);
+}
+
 /// A paragraph style's version and Variable Font settings are for its own font: a character set in
 /// another font gets neither, and one that goes back to the font under the style gets that font's.
 #[test]

@@ -21,7 +21,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_doc::text::{CharStyle, TypeStyles};
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
-use super::character::{end_typing, shared, text_editing, text_style};
+use super::character::{end_typing, shared_in_type, text_editing, text_style};
 use super::memo::Memo;
 use super::paragraph::shared_para;
 use super::selection_len;
@@ -211,7 +211,7 @@ thread_local! {
 /// `None` when they differ or no type is selected.
 fn current(app: &VectorcraftApp, kind: Kind) -> Option<Option<String>> {
     match kind {
-        Kind::Char => shared(app, |s| s.style_name.clone()),
+        Kind::Char => shared_in_type(app, |s| s.style_name.clone()),
         Kind::Para => shared_para(app, |p| p.style_name.clone()),
     }
 }
@@ -232,7 +232,8 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
     let styles = app.session.active().map(|st| TypeStyles::of(&st.doc)).filter(TypeStyles::holds_chars);
     if let Some(styles) = &styles {
         // The looks, with the attributes of them to compare, by the paragraph style and the character
-        // style. A paragraph style has those of the Normal one under its own.
+        // style. A paragraph style has those of the Normal one under its own, and the Normal character
+        // style those the paragraph's style lays over it too.
         type Look = (Vec<String>, Map<String, Value>);
         let mut looks: HashMap<[Option<String>; 2], Look> = HashMap::new();
         super::character::each_style(app, |_, para, cur, _| {
@@ -241,7 +242,10 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
             }
             let (keys, look) = looks.entry([para.style_name.clone(), cur.style_name.clone()]).or_insert_with(|| {
                 let (para, name) = (para.style_name.as_deref(), cur.style_name.as_deref());
-                let keys = if kind == Kind::Para { styles.para_attrs(para).keys().cloned().collect() } else { attrs.keys().cloned().collect() };
+                let mut keys: Vec<String> = styles.para_attrs(para).keys().cloned().collect();
+                if kind == Kind::Char {
+                    keys.extend(attrs.keys().cloned());
+                }
                 (keys, textstyles::char_run_attrs(&styles.layered(para, name)))
             });
             if keys.is_empty() {
@@ -255,7 +259,7 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, style: &textstyles::StyleAttr
     // and one differing style is enough for the override indicator.
     let same = match kind {
         Kind::Char => {
-            shared(app, |s| found.get() || (!attrs.is_empty() && !(styles.is_some() && layered(s)) && differs(textstyles::char_run_attrs(s))))
+            shared_in_type(app, |s| found.get() || (!attrs.is_empty() && !(styles.is_some() && layered(s)) && differs(textstyles::char_run_attrs(s))))
         }
         Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };

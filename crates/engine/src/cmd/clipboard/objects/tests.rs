@@ -342,6 +342,29 @@ fn the_sample_payload_pastes() {
     assert_eq!((item.runs[0].style.size, item.runs[0].style.fill.clone()), (10.0, Paint::solid(Color::rgb(1.0, 1.0, 1.0))));
 }
 
+/// A copied style is written with what the document's Normal styles give type in it, also after the
+/// copy went through the private flavour, and the Normal styles themselves are not pasted. Without
+/// [`super::super::NormalType`] the tracking is 0.
+#[test]
+fn a_copied_paragraph_style_keeps_what_the_normal_styles_give_it() {
+    let mut s = crate::Session::new();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("file.new", json!({"width": 200, "height": 200}));
+    let id = run("text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].as_u64().unwrap();
+    run("charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"baseline_shift": 3.0}}));
+    run("paraStyle.setAttrs", json!({"name": "[Normal Paragraph Style]", "charAttrs": {"tracking": 40.0}}));
+    run("paraStyle.new", json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}}));
+    run("paraStyle.apply", json!({"name": "Body", "id": id}));
+    let doc = &s.doc().unwrap().doc;
+    let clip = Clipboard::gather(doc, vec![doc.node(NodeId(id)).unwrap().clone()]);
+    assert_eq!(clip.para_styles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Body"]);
+    for clip in [Clipboard::from_private(&clip.to_private()).unwrap(), clip] {
+        let payload = to_objects(&clip);
+        let chars = payload.para_styles.iter().find(|p| p.name == "Body").and_then(|p| p.char.as_ref()).unwrap();
+        assert_eq!((chars.size, chars.tracking, chars.baseline_shift), (24.0, 40.0, 3.0));
+    }
+}
+
 fn styled(size: f64, color: Color) -> CharStyle {
     CharStyle { size, fill: Paint::solid(color), ..CharStyle::default() }
 }

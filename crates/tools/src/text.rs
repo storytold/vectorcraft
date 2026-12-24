@@ -600,7 +600,7 @@ impl TypeTool {
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
         let around = edit::ParagraphEdit::of(&after, a, b);
-        let plain = styled.is_none();
+        let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
@@ -1168,6 +1168,9 @@ impl TypeTool {
             if on_path {
                 params["flip"] = json!(Self::side_of(cx, pid, start).is_some_and(|s| s.flip));
             }
+            if let Some(attrs) = cx.new_type_attrs {
+                params["attrs"] = json!(attrs);
+            }
             out.push(Action::Exec("text.createInPath".into(), params));
             out.push(Action::Notify("text.editNew".into()));
             return out;
@@ -1184,6 +1187,9 @@ impl TypeTool {
         }
         params["vertical"] = json!(vertical);
         params["placeholder"] = json!(cx.placeholder_text);
+        if let Some(attrs) = cx.new_type_attrs {
+            params["attrs"] = json!(attrs);
+        }
         out.push(Action::Exec("text.create".into(), params));
         out.push(Action::Notify("text.editNew".into()));
         out

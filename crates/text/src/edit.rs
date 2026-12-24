@@ -420,7 +420,8 @@ impl ParagraphEdit {
 
     /// After the edit, which left the caret at `caret`: the characters before it, after it and, with
     /// `plain`, the inserted ones (their look came from the text around them, not with them) follow
-    /// the style of the paragraph they are in now. Their character styles and overrides stay.
+    /// the style of the paragraph they are in now. Their character styles and overrides stay. Text
+    /// that `plain` leaves empty keeps the look that type typed in it takes, which follows too.
     /// Without character attributes in a paragraph style of `styles`, nothing changes.
     pub fn follow(self, t: &mut TextObject, caret: usize, plain: bool, styles: &TypeStyles) {
         if !styles.holds_chars() {
@@ -431,10 +432,10 @@ impl ParagraphEdit {
         let first = text.get(..start).and_then(|s| s.rfind('\n')).map_or(0, |i| i + 1);
         let last = text.get(caret..).and_then(|s| s.find('\n')).map_or(text.len(), |i| caret + i + 1);
         let mut changes = TypeChanges::new(styles.clone(), styles.clone());
-        let inserted = (start, if plain { caret } else { start }, self.sampled);
+        let inserted = (start, if plain { caret } else { start }, self.sampled, plain && text.is_empty());
         let TextObject { runs, para, paras, .. } = t;
-        for (a, b, from) in [(first, start, self.head), inserted, (caret, last, self.tail)] {
-            if a >= b {
+        for (a, b, from, empty) in [(first, start, self.head, false), inserted, (caret, last, self.tail, false)] {
+            if a >= b && !empty {
                 continue;
             }
             let from = from.as_deref();
