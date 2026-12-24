@@ -11207,7 +11207,9 @@ stroke that effect takes its settings from (the topmost painted stroke). If the 
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
-An outline failure in art that the clipping paths around it hide completely does not stop the command.
+An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
+is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
+itself hides the art, as in a corner of the box around a circle.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
@@ -11219,8 +11221,8 @@ and repeats make too many objects". The symbol art in the opacity masks
 of a placed file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry
 effects and the objects that effects such as Transform add to the masks. The mask of an
 object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
-(for the clipping path of a clip group, an effect that changes shapes). Nor does the mask of an object that the
-clipping paths around it hide completely. In EPS, PDF and print output that flattens
+(for the clipping path of a clip group, an effect that changes shapes). Nor does the mask of an object that a
+clipping path around it hides by its bounding box, as for an outline failure. In EPS, PDF and print output that flattens
 transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
 effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
 file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
