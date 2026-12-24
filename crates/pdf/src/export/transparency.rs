@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Vec2};
 use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain};
+use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, stain};
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef};
 
 use super::exporter::address;
@@ -87,6 +87,22 @@ fn draws_art(n: &Node) -> bool {
             | NodeKind::Text(_)
     );
     by_kind || n.appearance.items.iter().any(|i| pattern(i.paint()) || matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some()))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The objects this thread has checked with [`Search::outgrows_box`] (tests).
+    static BOX_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `instance` paints a brushed stroke that has no paint in its symbol's art `art`. Of the
+/// changes an instance makes, only the stroke paint of an override adds brush art. A clip keeps its
+/// members' brush art inside its path.
+fn paints_brushed_stroke(art: &Node, instance: &Node) -> bool {
+    instance.extras().symbol_overrides.iter().filter(|o| o.stroke.as_ref().is_some_and(|paint| !paint.is_none())).any(|o| {
+        let clipped = || (0..o.path.len()).any(|at| o.path[at] != 0 && part(art, &o.path[..at]).is_some_and(Node::clips));
+        part(art, &o.path).and_then(|n| n.appearance.stroke()).is_some_and(|stroke| stroke.visible && stroke.brush.is_some()) && !clipped()
+    })
 }
 
 fn transparent_gradient(p: &Paint) -> bool {
@@ -403,6 +419,8 @@ impl<'s, 'a> Search<'s, 'a> {
     /// images. It only estimates how far brush art reaches, and it can leave out type past its frame
     /// or path, the steps of a blend and the art of a placed file.
     fn outgrows_box(&mut self, n: &Node) -> bool {
+        #[cfg(test)]
+        BOX_CHECKS.with(|checks| checks.set(checks.get() + 1));
         if vectorcraft_brush::reach(n) > 0.0 {
             return true;
         }
@@ -413,30 +431,24 @@ impl<'s, 'a> Search<'s, 'a> {
                 children.iter().take(if *clip { 1 } else { usize::MAX }).any(|c| self.outgrows_box(c))
             }
             NodeKind::SymbolInstance { symbol, .. } => {
-                self.symbol_outgrows_box(symbol, None) || (Self::changes_symbol(n) && self.symbol_outgrows_box(symbol, Some(n)))
+                self.symbol_outgrows_box(symbol) || self.ex.symbols.symbol(symbol).is_some_and(|sym| paints_brushed_stroke(&sym.art, n))
             }
             _ => true,
         }
     }
 
-    /// [`Self::outgrows_box`] for the art of the symbol `name`, or for the art with the changes
-    /// `instance` makes to it, whose answer is not kept.
-    fn symbol_outgrows_box(&mut self, name: &str, instance: Option<&Node>) -> bool {
+    /// [`Self::outgrows_box`] for the art of the symbol `name`.
+    fn symbol_outgrows_box(&mut self, name: &str) -> bool {
         let ex = self.ex;
         let Some(sym) = ex.symbols.symbol(name) else { return false };
         let address = std::ptr::from_ref(sym).addr();
-        if instance.is_none()
-            && let Some(outgrows) = self.outgrown.get(&address)
-        {
+        if let Some(outgrows) = self.outgrown.get(&address) {
             return *outgrows;
         }
         // A symbol that draws itself has no box that bounds it.
-        let stored = self.outgrown.insert(address, true);
-        let outgrows = match instance {
-            Some(n) => self.outgrows_box(&Self::shown_art(&sym.art, n)),
-            None => self.outgrows_box(&sym.art),
-        };
-        self.outgrown.insert(address, stored.unwrap_or(outgrows));
+        self.outgrown.insert(address, true);
+        let outgrows = self.outgrows_box(&sym.art);
+        self.outgrown.insert(address, outgrows);
         outgrows
     }
 
@@ -446,8 +458,7 @@ impl<'s, 'a> Search<'s, 'a> {
         // How far brush art reaches past the type is an estimate, so a cropped page counts it by the
         // page's area.
         let estimated = self.cropped
-            && (vectorcraft_brush::reach(n) > 0.0
-                || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol_outgrows_box(&g.symbol, None)));
+            && (vectorcraft_brush::reach(n) > 0.0 || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| self.symbol_outgrows_box(&g.symbol)));
         let page = if estimated { at.area.unwrap_or(TILE_PAGE) } else { page };
         let meets = |bounds: Rect| {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
@@ -1357,6 +1368,88 @@ mod tests {
             assert_eq!(search.left, left, "{name}: another use as deep is not searched again");
             assert!(search.node(&instance, None, At::default()), "{name}: the square is within the depth limit");
         }
+    }
+
+    /// Every level of these symbols holds two instances of the next one with a color of their own.
+    /// Their art is checked once per symbol, where checking it for each instance doubles the work at
+    /// every level.
+    #[test]
+    fn nested_symbols_are_checked_against_their_boxes_once() {
+        const LEVELS: usize = 8;
+        let instance = |level: usize| {
+            let mut n = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: format!("Level {level}"), xf: Affine::IDENTITY });
+            n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+            n
+        };
+        let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut d = Document::new(200.0, 200.0);
+        for level in 0..=LEVELS {
+            let art = if level == LEVELS {
+                square.clone()
+            } else {
+                Node::group(NodeId(0), vec![Arc::new(instance(level + 1)), Arc::new(instance(level + 1))])
+            };
+            d.symbols.push(Symbol { dynamic: false, name: format!("Level {level}"), art: Arc::new(art) });
+        }
+        let mut t = TextObject::point(craft_geom::Point::new(50.0, 50.0), "\u{FFFC}", vectorcraft_doc::CharStyle::default());
+        t.runs[0].inline = Some(vectorcraft_doc::InlineArt::new("Level 0"));
+        let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t.clone())));
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        // The type is in the page's area, left of the part that shows.
+        let (area, shown) = (Rect::new(0.0, 0.0, 200.0, 200.0), Rect::new(120.0, 0.0, 200.0, 200.0));
+        let at = At { area: Some(area), ..At::default() };
+        let checked = |check: &dyn Fn(&mut Search) -> bool| {
+            let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+            search.cropped = true;
+            BOX_CHECKS.with(|checks| checks.set(0));
+            (check(&mut search), BOX_CHECKS.with(std::cell::Cell::get))
+        };
+        // A group and two instances at every level, and the square.
+        let definitions = 3 * LEVELS + 1;
+        assert_eq!(checked(&|search| search.outgrows_box(&instance(0))), (false, 1 + definitions), "an instance");
+        assert_eq!(checked(&|search| search.text_reaches(&text, &t, shown, at)), (false, definitions), "an inline graphic");
+    }
+
+    /// An instance adds brush art to its symbol's only where it paints a brushed stroke outside a clip.
+    #[test]
+    fn an_instance_outgrows_its_box_where_it_paints_a_brushed_stroke() {
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+
+        let black = || Paint::solid(Color::BLACK);
+        let line = |brush: Option<&str>, visible: bool| {
+            let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
+            let stroke = look.stroke_mut().unwrap();
+            (stroke.brush, stroke.visible) = (brush.map(Into::into), visible);
+            Arc::new(Node::path(NodeId(0), shapes::line((0.0, 0.0).into(), (40.0, 0.0).into()), look))
+        };
+        let clip_group = Node::new(NodeId(0), NodeKind::Group { children: vec![line(Some("Brush"), true), line(Some("Brush"), true)], clip: true });
+        let art = Node::group(NodeId(0), vec![line(Some("Brush"), true), line(None, true), line(Some("Brush"), false), Arc::new(clip_group)]);
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { dynamic: true, name: "Art".into(), art: Arc::new(art) });
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        let outgrows = |n: &Node| Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES).outgrows_box(n);
+        for (name, path, fill, stroke, expected) in [
+            ("a stroke paint on the brushed line", vec![0], None, Some(black()), true),
+            ("no stroke paint on the brushed line", vec![0], None, Some(Paint::None), false),
+            ("a fill on the brushed line", vec![0], Some(black()), None, false),
+            ("a stroke paint on the line without a brush", vec![1], None, Some(black()), false),
+            ("a stroke paint on the hidden brushed stroke", vec![2], None, Some(black()), false),
+            ("a stroke paint on the clipping path", vec![3, 0], None, Some(black()), true),
+            ("a stroke paint on the clipped line", vec![3, 1], None, Some(black()), false),
+            ("a stroke paint on no object", vec![9], None, Some(black()), false),
+        ] {
+            let mut n = instance();
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path, fill, stroke, ..Default::default() }];
+            assert_eq!(outgrows(&n), expected, "{name}");
+        }
+        // A stain and a color of its own only change paints that the art has.
+        let mut changed = instance();
+        changed.appearance.set_fill(black());
+        changed.extras_mut().repeater_color = Some(Box::new(black()));
+        assert!(!outgrows(&changed), "a stain and a color");
     }
 
     #[test]
