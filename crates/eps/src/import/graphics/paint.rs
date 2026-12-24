@@ -330,6 +330,10 @@ impl Interp<'_> {
         // of which only the start `c0` is read here.
         let (r0, r1) = (c(2).max(0.0), c(5).max(0.0));
         let (c0, c1) = (Point::new(c(0), c(1)), Point::new(c(3), c(4)));
+        // Circles on a narrow cone whose tip the shading paints: a linear gradient along it.
+        let extend = |i: usize| matches!(get("Extend").as_ref().and_then(Obj::items).and_then(|e| e.get(i)), Some(Obj::Bool(true)));
+        let cone = if radial { GradientGeom::along_cone((c0, r0), (c1, r1), [extend(0), extend(1)]) } else { None };
+        let radial = radial && cone.is_none();
         let decreasing = radial && r0 > r1;
         let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
         let outer_r_safe = outer_r.max(1e-6);
@@ -369,6 +373,9 @@ impl Interp<'_> {
             geom.set_focal(Some(apex));
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
+        } else if let Some(mut geom) = cone {
+            geom.transform(m, GradientKind::Linear);
+            (GradientKind::Linear, geom)
         } else {
             (GradientKind::Linear, GradientGeom { start: m * c0, end: m * Point::new(c(2), c(3)), aspect: 1.0, focal: None })
         };

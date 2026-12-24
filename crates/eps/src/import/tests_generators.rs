@@ -5,7 +5,7 @@
 //! PostScript constructs only.
 
 use craft_geom::{FillRule, Point, Rect};
-use vectorcraft_color::{Color, GradientPaint, Paint};
+use vectorcraft_color::{Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 use super::tests::{all, bounds, fill, near, objects, read, stroke};
@@ -1432,4 +1432,39 @@ fn a_radial_shading_reads_the_same_from_either_circle() {
     let (g, _) = shade("60 50 10", "50 50 40", outwards);
     let focal = g.geom.expect("a placed gradient").focal_point();
     assert!(focal.distance(Point::new(60.0 + 10.0 / 3.0, 50.0)) < 1e-6, "{focal:?}");
+}
+
+/// A radial shading that extends past the smaller of two circles that don't hold each other colors
+/// the tip of their cone like that circle: it runs along the cone, between the trailing edges of
+/// the start and the end circle. It stays radial when it doesn't extend past its end circle, or
+/// when the smaller circle is inside the larger one but for its rim.
+#[test]
+fn a_radial_shading_extended_to_the_tip_of_its_cone_runs_along_it() {
+    let shade = |coords: &str, extend: &str| {
+        let (g, _) = shaded(&format!(
+            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{coords}] /Extend [{extend}] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill"
+        ));
+        g
+    };
+    for (coords, extend, start, end) in [("30 50 20 60 50 10", "false true", 10.0, 50.0), ("60 50 10 30 50 20", "true true", 70.0, 50.0)] {
+        let g = shade(coords, extend);
+        assert_eq!(g.gradient.kind, GradientKind::Linear, "{coords}");
+        let geom = g.geom.expect("a placed gradient");
+        assert!(geom.start.distance(Point::new(start, 50.0)) < 1e-6 && geom.end.distance(Point::new(end, 50.0)) < 1e-6, "{coords}: {geom:?}");
+        let blue: Vec<(f32, bool)> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated()[2] > 0.99)).collect();
+        assert_eq!(blue, [(0.0, false), (1.0, true)], "{coords}");
+    }
+    for (coords, extend) in [("30 50 20 60 50 10", "true false"), ("60 50 10 30 50 20", "true false"), ("30 50 20 49.1 50 1", "false true")] {
+        assert_eq!(shade(coords, extend).gradient.kind, GradientKind::Radial, "{coords} {extend}");
+    }
+    // Its colors stay in the bands the matrix maps them to: here the cone runs up at 45 degrees
+    // and is flattened, and the gradient's vector is square to the flattened bands.
+    let (g, _) = shaded(
+        "[1 0 0 0.5 0 0] concat << /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 30 20 60 60 10] /Extend [false true] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let geom = g.geom.expect("a placed gradient");
+    let (along, band) = (geom.end - geom.start, craft_geom::Vec2::new(1.0, 0.5));
+    assert!(along.hypot() > 1.0 && along.dot(band).abs() < 1e-6, "{geom:?}");
 }
