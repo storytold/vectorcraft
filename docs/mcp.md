@@ -11176,7 +11176,9 @@ style is one undo step. With either command, a character style's color linked to
 swatch of the document keeps the color it shows without the link. A character or paragraph style is kept with the
 patterns its characters are painted with and what their art uses. Either command adds the patterns the document lacks in
 the same undo step, and a pattern whose name the document gives another one gets a number. A reused style that gets back
-a pattern the document lost is a step too. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
+a pattern the document lost is a step too. A style an older version saved in a library names its patterns without their
+art, so neither command adds them. Adding the same style again from type painted with the patterns stores the art in the
+library's style. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
 panel's right-click menu runs it on every kind of item but a color. A right-click on a
@@ -22623,10 +22625,11 @@ back to `[Normal Character Style]` with the `charAttrs` of `[Normal Paragraph St
 `start`, `end`, `story`, `keepLineGap`, `fill`, `stroke`, `keepModel`, `strokeWidth`, `strokeOptions`, `kerningBefore` and
 `glyphAlternate` are refused, naming the key.
 
-It returns `{attrs, warning?}`: `attrs` holds the settings chosen, by the names `charStyle.new` takes, without those that
-those two styles gave when a setting was last chosen. A setting chosen stays in it when one of the styles later gives the
-same value. `warning` names a font or style that is not available. Each document keeps its own settings
-until it closes. They are not saved and record no undo step. A plug-in may not call the command.
+It returns `{attrs, warning?}`: `attrs` holds the settings chosen, by the names `charStyle.new` takes, without a value that
+those two styles gave already when it was chosen. A setting in it stays when one of the styles later gives the same value
+and other settings are chosen, until another value is chosen for it or `reset` clears it. `warning` names a font or style
+that is not available. Each document keeps its own settings until it closes. They are not saved and record no undo step.
+A plug-in may not call the command.
 
 `text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
 `font`, `style` and `color` win over it. The Type tools fill it with the settings chosen. Without `attrs`, the two
