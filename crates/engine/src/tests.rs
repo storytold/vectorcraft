@@ -144,6 +144,7 @@ mod objects_on_path;
 mod objexpand;
 mod offset_groups;
 mod opacitymask;
+mod open_path_fills;
 mod outlineobject;
 pub(super) mod outlinestroke;
 mod outside_align;
@@ -1483,6 +1484,9 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
         }
         if id == "object.rotate" {
             recorded["pivot"] = json!("shape");
+        }
+        if id == "object.shear" {
+            recorded["keepBoxAngle"] = json!(true);
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
