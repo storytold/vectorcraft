@@ -109,7 +109,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
             // bar. Language and number format changes can resize their reserved rooms.
             lang,
             readout_format(app).generation(),
-            super::control_bar::SnapChecks::of(app),
+            (super::control_bar::SnapChecks::of(app), app.session.prefs.hide_status_bar_snapping),
             app.ui.status_bar_show,
             info_text(app, &held).0,
             app.session.script_running(),
@@ -198,6 +198,10 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
             let _ = timings_room().reserve(ui, |ui| timings_content(shown, &format, ui));
         });
+        // Preferences › User Interface › Hide Snapping Controls in the Status Bar.
+        if shown.session.prefs.hide_status_bar_snapping {
+            return;
+        }
         Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
             let toggles = Snapping { checks, lang, picked: Outbox::new(&mut snapping) };
             let _ = MemoView::new("status-bar-snap-toggles", toggles, show_snap_toggles).show(ui);
@@ -947,6 +951,36 @@ mod tests {
         panel.click("Snapping");
         panel.click_role("Snap to Tangent", Role::MENU_ITEM_CHECK_BOX);
         assert_eq!(panel.app().session.prefs.snap_tangent, tangent, "the menu's row flips the preference it shows");
+    }
+
+    /// Hide Snapping Controls in the Status Bar takes the three snapping buttons and the Snapping menu out of the
+    /// bar in the next frames and leaves the rest of the bar and the snapping itself as they were. Turned off, it brings
+    /// them back. Hide Snap Options in the Properties Panel leaves the bar alone.
+    #[test]
+    fn hiding_the_snapping_controls_removes_only_them_from_the_bar() {
+        const SNAPPING: [&str; 4] = ["Smart Guides", "Snap to Point", "Snap to Grid", "Snapping"];
+        let mut panel = settled_status_bar();
+        let set = |panel: &mut Panel, key: &str, value: bool| {
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            panel.frame();
+            panel.frame();
+        };
+        let snaps = |panel: &Panel| crate::chrome::control_bar::SnapChecks::of(&panel.app());
+        let (shown, before) = (bar_read_out(&panel), snaps(&panel));
+        for name in SNAPPING {
+            assert!(panel.shows(name), "the bar shows {name} by default");
+        }
+        set(&mut panel, "hidePropertiesSnapOptions", true);
+        assert_eq!(bar_read_out(&panel), shown, "the Properties panel's setting leaves the bar alone");
+
+        set(&mut panel, "hideStatusBarSnapping", true);
+        let rest: Vec<String> = shown.iter().filter(|entry| !SNAPPING.iter().any(|name| entry.ends_with(&format!(" {name}")))).cloned().collect();
+        assert_eq!(rest.len() + SNAPPING.len(), shown.len(), "each snapping control is one entry of the bar");
+        assert_eq!(bar_read_out(&panel), rest, "only the snapping controls leave the bar");
+        assert!(snaps(&panel) == before, "hiding the controls changes no snapping");
+
+        set(&mut panel, "hideStatusBarSnapping", false);
+        assert_eq!(bar_read_out(&panel), shown, "the controls come back");
     }
 
     /// Frames that change nothing the zoom and navigation controls show replay them instead of laying them out again;

@@ -325,6 +325,10 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
         }
         return;
     }
+    // Compare Fonts, whose copies hold the focus, ends before the tool gets the key.
+    if crate::canvas::font_comparison::cancel(app) {
+        return;
+    }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
     let view = app.view_info();
     if app.session.tool_claims_key(ToolKey::Escape, view) {
@@ -427,10 +431,90 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
+        } else if mods.is_none()
+            && let Some(delta) = keyboard_grid_delta(app, direction)
+        {
+            params["gridDelta"] = json!([delta.x, delta.y]);
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
+}
+
+/// The directional displacement from the selected anchors or the Transform panel's reference
+/// point. Special nudge modes keep their existing keyboard increment and coordinate behavior.
+fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Option<craft_geom::Vec2> {
+    let prefs = &app.session.prefs;
+    if !prefs.snap_keyboard_nudges_to_grid || !prefs.allow_snapping || !app.ui.view.snap_to_grid || prefs.constrain_angle != 0.0 {
+        return None;
+    }
+    let st = app.session.active()?;
+    let selection = &st.selection;
+    if !selection.guides.is_empty() || !selection.segments.is_empty() || selection.objects.is_empty() {
+        return None;
+    }
+    let step = st.doc.grid.spacing / f64::from(st.doc.grid.subdivisions.max(1));
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    let point = if !selection.anchors.is_empty() {
+        selection.drawn_anchors_box(&st.doc)?.center()
+    } else {
+        let bounds = app.selection_page_box()?;
+        crate::panels::transform::panel_reference(app, &bounds).point
+    };
+    // The displacement to the next gridline, or `past` gridlines farther.
+    let offset = |value: f64, sign: f32, past: u32| {
+        let grid = value / step;
+        let line = grid.round();
+        let tolerance = (f64::EPSILON * grid.abs()).clamp(1e-9, 0.25);
+        let on_line = (grid - line).abs() <= tolerance;
+        let target = if sign == 0.0 {
+            return 0.0;
+        } else if on_line {
+            line + f64::from(sign.signum())
+        } else if sign > 0.0 {
+            grid.ceil()
+        } else {
+            grid.floor()
+        };
+        (target + f64::from(sign) * f64::from(past)) * step - value
+    };
+    let delta = |past: u32| craft_geom::Vec2::new(offset(point.x, direction.x, past), offset(point.y, direction.y, past));
+    let next = delta(0);
+    if !(next.x.is_finite() && next.y.is_finite()) {
+        return None;
+    }
+    let held = |past: u32| app.session.pixel_grid_holds_nudge(delta(past));
+    if !held(0) {
+        return Some(next);
+    }
+    // Pixel-aligned art goes back where it was after a short move, so it takes the first gridline it can leave for.
+    // That is about half a point away, or farther for art of a symbol edited at a larger size. Art that would not
+    // leave for a gridline within the canvas's 16384 points takes the keyboard increment.
+    let farthest = (16384.0 / step) as u32;
+    let mut stays = 0;
+    let mut leaves = (((0.5 - next.hypot()) / step).ceil() as u32).max(1).min(farthest);
+    let mut stride = 1_u32;
+    while held(leaves) {
+        if leaves == farthest {
+            return None;
+        }
+        stays = leaves;
+        leaves = leaves.saturating_add(stride).min(farthest);
+        stride = stride.saturating_mul(2);
+    }
+    // The gridline before the one found is usually too near; otherwise the first is between the two.
+    let mut middle = leaves.saturating_sub(1);
+    while leaves - stays > 1 {
+        if held(middle) {
+            stays = middle;
+        } else {
+            leaves = middle;
+        }
+        middle = stays + (leaves - stays) / 2;
+    }
+    Some(delta(leaves))
 }
 
 /// Whether the selection is only type, and then whether all of it is vertical.

@@ -369,6 +369,13 @@ fn extract(
     Ok(result)
 }
 
+/// Exact squared distances (in pixels²) from each pixel of a `w` × `h` grid to the nearest `seeds`
+/// pixel, a very large value everywhere when there is none. `None` for a grid under 3 × 3 or over
+/// [`crate::MAX_PIXELS`].
+pub fn squared_distances(seeds: &[bool], w: usize, h: usize) -> Option<Vec<f32>> {
+    distance::to_seeds(seeds, w, h)
+}
+
 /// Branches that share a node are in one component. A branch with no nodes is a component of its own.
 fn branch_component_count(graph: &graph::Graph) -> Option<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> Option<usize> {

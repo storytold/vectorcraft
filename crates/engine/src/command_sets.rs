@@ -35,11 +35,12 @@ pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.p
 
 /// Drawing commands for Arc, Three-Point Arc, Spiral, Rectangular Grid, Polar Grid, Flare, Pencil,
 /// Paintbrush, Blob Brush, Smart Connector and their drawing dialogs. They also cover the Circle
-/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, and the Ellipse
-/// tool's three Shift-clicks. Like [`DRAWS_SHAPE`], these commands take `select: false` to restore the
-/// prior selection in the same undo step. Quick Pen, Smart Pen, Parametric Shape, 3D Box and the
-/// graph tools still select what they draw when Select Newly Drawn Objects is off.
-pub const DRAWS_NEW_ART: [&str; 12] = [
+/// Tool, the Tangent Circle Tool and its radius dialog, the Curvature Circle Tool, the Ellipse
+/// tool's three Shift-clicks, and the tools of plug-ins. Like [`DRAWS_SHAPE`], these commands take
+/// `select: false` to restore the prior selection in the same undo step. Quick Pen, Smart Pen,
+/// Parametric Shape, 3D Box and the graph tools still select what they draw when Select Newly Drawn
+/// Objects is off.
+pub const DRAWS_NEW_ART: [&str; 13] = [
     "shape.arc",
     "shape.threePointArc",
     "shape.spiral",
@@ -52,6 +53,7 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
     "connector.create",
     "shape.circleThroughPoints",
     "shape.curvatureCircle",
+    vectorcraft_tools::plugin_tool::COMMAND,
 ];
 
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run

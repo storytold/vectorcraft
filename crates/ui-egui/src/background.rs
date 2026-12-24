@@ -68,9 +68,18 @@ pub(crate) struct Lane {
 impl Lane {
     /// Queues `task`; when no job drains the lane, spawns one named `name`.
     pub(crate) fn push(&self, jobs: &dyn craft::host::Jobs, name: &'static str, task: Task) {
+        self.queue(jobs, name, |queue| queue.push_back(task));
+    }
+
+    /// [`Self::push`] before the tasks that wait: `task` runs after the one that runs now.
+    pub(crate) fn push_first(&self, jobs: &dyn craft::host::Jobs, name: &'static str, task: Task) {
+        self.queue(jobs, name, |queue| queue.push_front(task));
+    }
+
+    fn queue(&self, jobs: &dyn craft::host::Jobs, name: &'static str, add: impl FnOnce(&mut VecDeque<Task>)) {
         let spawn = {
             let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.queue.push_back(task);
+            add(&mut state.queue);
             !std::mem::replace(&mut state.running, true)
         };
         if spawn {

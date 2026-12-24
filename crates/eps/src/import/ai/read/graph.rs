@@ -19,6 +19,7 @@ use vectorcraft_doc::{
     TickLength,
 };
 
+use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{band_outline, square};
@@ -647,9 +648,9 @@ impl<'a> Reader<'a> {
         let live = g.live.filter(|r| whole && r.stage == Stage::Done && depth == g.frames);
         let spec = live.as_ref().and_then(|r| r.finish(&mut self.names).zip(r.series_tags()));
         let attached = spec.is_some_and(|(mut spec, tags)| {
-            let Some(art) = self.frames.last_mut().filter(|f| f.children.len() == g.siblings + 1).and_then(|f| f.children.last_mut()) else {
-                return false;
-            };
+            let Some(f) = self.frames.last_mut() else { return false };
+            let at = only_kept(&f.children, g.siblings, &self.legacy_left_out);
+            let Some(art) = at.and_then(|at| f.children.get_mut(at)) else { return false };
             if !matches!(art.kind, NodeKind::Group { clip: false, .. }) || !tags_groups(art, &tags) || !draws_axes(art, spec.rect) {
                 return false;
             }

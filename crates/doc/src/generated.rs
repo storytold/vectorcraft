@@ -103,7 +103,7 @@ impl GeneratedArt {
             }
         }
         if sc.patterns {
-            self.pattern_transform = a * self.pattern_transform;
+            self.pattern_transform = sc.pattern_motion(a) * self.pattern_transform;
         }
     }
 

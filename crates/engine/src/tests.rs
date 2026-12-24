@@ -20,6 +20,7 @@ pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendpaint;
 mod blendspine;
+mod bristle_strokes;
 mod brushlib;
 mod brushsym;
 mod build;
@@ -42,6 +43,7 @@ pub(super) mod colormgmt;
 mod colorthemes;
 mod colourfonts;
 mod compare;
+mod compound_path_holes;
 mod compound_shape;
 mod compoundpaint;
 mod constrain_new;
@@ -127,6 +129,8 @@ mod liquify;
 mod live;
 mod live_ellipse_anchors;
 mod livecorners;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
@@ -135,8 +139,10 @@ mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
+mod newtype;
 mod objects_on_path;
 mod objexpand;
+mod offset_groups;
 mod opacitymask;
 mod outlineobject;
 pub(super) mod outlinestroke;
@@ -155,6 +161,7 @@ mod params;
 mod params_cache;
 mod path_menu_enabled;
 mod pathfinder_clip;
+mod pathfinder_effects;
 mod pathlength;
 mod pathops;
 mod pathtype;
@@ -171,7 +178,11 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_archives;
 mod plugin_events;
+mod plugin_files;
+mod plugin_tools;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -219,6 +230,7 @@ mod script_include;
 mod script_io;
 mod script_modules;
 mod script_palettes;
+mod script_plugins;
 mod script_print;
 mod script_raster_capture;
 mod script_run;
@@ -2815,18 +2827,21 @@ fn joined_compound_paths_keep_their_holes() {
         s.execute("select.set", &json!({"ids": [outer.0, inner.0]})).unwrap();
         rings.push(made(&mut s, "object.compoundPath.make"));
     }
+    let turns = |s: &Session, id: u64| -> Vec<f64> {
+        let d = &s.doc().unwrap().doc;
+        d.node(NodeId(id)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect()
+    };
+    let drawn: Vec<f64> = rings.iter().flat_map(|&r| turns(&s, r)).collect();
     s.execute("select.set", &json!({"ids": rings})).unwrap();
     made(&mut s, "object.group");
     let c = made(&mut s, "object.compoundPath.make");
-    let d = &s.doc().unwrap().doc;
-    let turns: Vec<f64> =
-        d.node(NodeId(c)).unwrap().children().unwrap().iter().map(|p| p.path_data().unwrap().subpaths[0].signed_area().signum()).collect();
+    let turns = turns(&s, c);
     assert_eq!(turns.len(), 6);
     for ring in turns.chunks(2) {
         assert_eq!(ring[0], -ring[1], "a hole runs against its outline: {turns:?}");
     }
-    // The rings in front run against the backmost one (#1197).
-    assert_eq!((turns[2], turns[4]), (-turns[0], -turns[0]), "{turns:?}");
+    // The rings are apart, so each runs the way it did.
+    assert_eq!(turns, drawn, "each contour keeps its direction");
 }
 /// `document.node {summary: true}` answers the `document.inspect` shape for one node:
 /// the same fields the full-tree summary carries, without serializing the whole tree.
@@ -4720,8 +4735,7 @@ pub(crate) fn prophoto_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> 
     let pixels = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)));
     let mut png = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-    // Use the exact working-space ICC identity, before export-specific labeling.
-    encoder.set_icc_profile(cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap()).unwrap();
+    encoder.set_icc_profile(cms::icc_bytes(cms::PROPHOTO_RGB).unwrap().to_vec()).unwrap();
     image::DynamicImage::ImageRgba8(pixels).write_with_encoder(encoder).unwrap();
     png
 }
@@ -4732,7 +4746,7 @@ pub(crate) fn tagged_working_display(blob: &vectorcraft_doc::ImageBlob) -> [f32;
     let (_, bytes, kind) = blob.grid_samples_with_profile(1, 1).unwrap();
     assert_eq!(kind, ProfileKind::Rgb);
     let bytes = bytes.expect("placement retained the ICC profile");
-    assert_eq!(bytes, cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap());
+    assert_eq!(bytes[..], cms::icc_bytes(cms::PROPHOTO_RGB).unwrap()[..]);
     assert!(vectorcraft_doc::cmyk::valid_icc(&bytes, *b"RGB "));
     let source = IccProfile::from_bytes(None, &bytes).unwrap();
     assert_eq!(cms::active().uses_rgb_icc(&source), cms::active_settings().rgb == cms::PROPHOTO_RGB);

@@ -359,7 +359,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("swatches", "Swatches", "swatch-book"),
     (crate::panels::swatch_strip::ID, "Swatch Strip", "swatch-book"),
     ("brushes", "Brushes", "paintbrush"),
-    ("symbols", "Symbols", "spray-can"),
+    ("symbols", "Symbols", crate::panels::symbols::ICON),
     ("patternOptions", "Pattern Options", "grid-3x3"),
     (crate::panels::repeater::ID, "Repeater", "layout-grid"),
     ("stroke", "Stroke", "dc-stroke"),
@@ -375,7 +375,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::blend::ID, "Blend", "dc-blend"),
     ("character", "Character", "type"),
     ("paragraph", "Paragraph", "pilcrow"),
-    ("glyphs", "Glyphs", "text-cursor-input"),
+    ("glyphs", "Glyphs", "dc-glyphs-panel"),
     ("charStyles", "Character Styles", "type"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
@@ -1075,6 +1075,9 @@ pub struct UiState {
     /// values ([`crate::panels::plugin_panel`]). Not saved: a panel asks its plug-in again.
     #[serde(skip)]
     pub plugin_panels: std::collections::BTreeMap<String, crate::panels::plugin_panel::PluginPanel>,
+    /// Named parameters saved by the user in VectorCraft's hosted plug-in dialogs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plugin_presets: crate::dialogs::plugin::SavedPresets,
     /// Flattener Preview panel: highlight, overprints, preset and options (`ui.flattenerPreview`).
     #[serde(default)]
     pub flattener_preview: crate::panels::flattener_preview::Settings,
@@ -1898,6 +1901,7 @@ impl Default for UiState {
             color_guide: Default::default(),
             library_panels: vec![],
             plugin_panels: Default::default(),
+            plugin_presets: Default::default(),
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),

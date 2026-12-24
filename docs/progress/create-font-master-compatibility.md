@@ -1,0 +1,1 @@
+Create Font shows a Master Compatibility view for a glyph with weight masters. It draws the regular outline and one chosen master at the same scale, connects matching contour starts and the selected point, and reports a point or outline that the other drawing lacks. The view does not change the drawing.

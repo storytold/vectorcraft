@@ -80,11 +80,13 @@ impl Session {
             unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
             caps_lock_set: false,
+            can_invert_text_selection: false,
             artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
             repeater_geometry_clipboard: None,
+            repeater_last: None,
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
@@ -170,6 +172,9 @@ impl Session {
             proof_setup_saves: 0,
             script_data_dir: None,
             plugin_output: None,
+            plugin_files: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            own_dirs: Vec::new(),
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
@@ -202,6 +207,7 @@ impl Session {
             place_queue_loads: 0,
             image_hand_off: None,
             trace_hand_off: None,
+            centerline_hand_off: None,
             concept: Default::default(),
             retype_hand_off: None,
             place_cursor_requests: false,
@@ -228,6 +234,7 @@ impl Session {
             sampled_preview: None,
             tool_drag: None,
             ended_gesture: false,
+            press_drag: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
@@ -442,7 +449,8 @@ impl Session {
     /// through, in place of the working spaces (with no document open, or none assigned: the working
     /// spaces), after a switch, an open, a close, a revert or a restored document brought another
     /// document or another assignment to the front. The open documents redraw when the active color
-    /// settings change. New art is left no paint of a pattern that document lacks
+    /// settings change. New art is left no paint of a pattern that document lacks, and its untouched
+    /// default paints take the color mode of a document that came to the front
     /// ([`Session::settle_new_art_patterns`]).
     pub(crate) fn sync_front_profiles(&mut self) {
         if self.prefs.dimension_options_per_document {
@@ -736,7 +744,8 @@ impl Session {
     }
 
     /// Replace the document in tab `index` (File → Revert): new content, cleared history and
-    /// selection, saved state. The tab keeps its place, path, format and view.
+    /// selection, saved state. The tab keeps its place, path, format, view and character settings for
+    /// new type.
     /// Replacing the current document ends Draw Inside.
     pub fn replace_document(&mut self, index: usize, mut doc: Document) -> bool {
         if index >= self.docs.len() {
@@ -765,6 +774,7 @@ impl Session {
             // Pending tool work (typing, a drag) belongs to the content being thrown away.
             self.reset_tool_for_doc_switch();
         }
+        cmd::repeater::last::refresh(self);
         let old = &self.docs[index];
         let mut st = DocState::new(doc, old.path.clone());
         st.history.limit = old.history.limit;
@@ -794,6 +804,7 @@ impl Session {
         st.imported_from = old.imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.view = old.view.clone();
+        st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
@@ -804,6 +815,8 @@ impl Session {
         } else {
             self.sync_opened_composite_fonts(index);
             self.sync_front_profiles();
+            // The document in front is the same one, so settling new art does not look at its mode.
+            self.paint.follow_color_mode(self.docs[index].doc.color_mode);
         }
         self.evaluate_plugin_art(index);
         true
@@ -866,6 +879,7 @@ impl Session {
         if front.is_none() {
             self.reset_tool_for_doc_switch();
         }
+        cmd::repeater::last::refresh(self);
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
         self.preflight_print_art.forget_document(uid);

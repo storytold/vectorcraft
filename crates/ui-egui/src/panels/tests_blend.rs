@@ -1,8 +1,8 @@
 //! The Blend panel drawn headless: its controls do nothing until the selection allows them. Make
 //! needs two or more objects, Spacing and Orientation need a blend or two or more objects, and the
 //! other buttons need a blend. Make blends the selection, Create Spine sets whether new blends get a
-//! spine, and Spacing, Orientation, Type, Ramp and Shift edit the selected blend through
-//! `object.blend.options`.
+//! spine, and Spacing, Orientation, Type, Ramp, Shift and Fill to Stroke as Rings edit the selected
+//! blend through `object.blend.options`.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing};
@@ -220,6 +220,20 @@ fn spacing_and_orientation_edit_the_selected_blend() {
     assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(10.0), "Orientation keeps the spacing");
     p.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(spec(&p.app(), id).orientation, BlendOrientation::AlignToPage);
+}
+
+#[test]
+fn fill_to_stroke_as_rings_toggles_the_selected_blend_in_one_undo_step() {
+    let (app, id) = blended();
+    let depth = undo_depth(&app);
+    let mut p = Panel::new(app, show);
+    assert!(!spec(&p.app(), id).rings, "off by default");
+    p.click("Fill to Stroke as Rings");
+    assert!(spec(&p.app(), id).rings);
+    assert_eq!(info(&p)["rings"], json!(true));
+    assert_eq!(undo_depth(&p.app()), depth + 1, "one undo step");
+    p.click("Fill to Stroke as Rings");
+    assert!(!spec(&p.app(), id).rings, "a second click turns it off");
 }
 
 #[test]

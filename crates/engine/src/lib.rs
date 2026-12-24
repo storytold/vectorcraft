@@ -122,6 +122,9 @@ pub struct Session {
     /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
     /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
     pub caps_lock_set: bool,
+    /// Whether the window that shows this session can invert the colors under selected text
+    /// ([`Prefs::invert_text_selection`]), as the UI reports it; false without a window.
+    pub can_invert_text_selection: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
@@ -131,6 +134,9 @@ pub struct Session {
     pub clipboard: Clipboard,
     /// The geometry that Copy Repeater Geometry copied last, for Paste Repeater Geometry.
     pub(crate) repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
+    /// The Repeater made, changed or released last, whose settings a new Repeater starts from
+    /// with [`Prefs::repeater_last_settings`] on; not saved.
+    pub(crate) repeater_last: Option<cmd::repeater::last::LastRepeater>,
     /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
@@ -357,6 +363,13 @@ pub struct Session {
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// The files a person picked for the plug-in run that starts next
+    /// ([`Session::hand_plugin_files`]); that run spends them, whatever it does.
+    plugin_files: Option<cmd::plugin_files::Handed>,
+    /// Folders of the app's own data, whose files no plug-in is given
+    /// ([`Session::keep_from_plugins`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    own_dirs: Vec<std::path::PathBuf>,
     /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
     /// `state` it last returned, handed back with its next event, with the plug-in's
     /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
@@ -460,6 +473,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
+    /// ([`cmd::CenterlineFound::hand_in`]).
+    pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
@@ -601,6 +617,9 @@ pub struct Session {
     /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
     /// press ends.
     pub(crate) ended_gesture: bool,
+    /// The press under way, from its press to its release, also after a move that shows the button
+    /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
+    pub(crate) press_drag: Option<tooling::PressDrag>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -724,7 +743,9 @@ pub use history::{
 };
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
+pub use prefs::{
+    CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
+};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;

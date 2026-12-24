@@ -1,14 +1,23 @@
 //! Raster effects listed before a Transform effect follow it: the Transform effect transforms
 //! what they paint.
 
-use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, shapes};
+use std::sync::Arc;
+
+use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::repeater::BackdropMode;
+use vectorcraft_doc::{
+    Appearance, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef,
+    RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
 use crate::pixel::{Light, StrokeDirection};
-use crate::{Carry, GeomContext, PixelFx, RasterFx, apply_geometry_carrying, bake_document, expand_outlined, raster_effects};
+use crate::{
+    Carry, GeomContext, MAX_LOOKED_AT, PixelFx, RasterFx, apply_geometry_carrying, art_draws, bake_document, expand_outlined, raster_effects,
+    raster_effects_draw,
+};
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -43,6 +52,385 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
     );
     n.appearance.effects = effects;
     n
+}
+
+/// Where the art draws nothing, or the fill the effects are on is at 0% opacity, a white Rasterize
+/// background still draws, and a blur does not.
+#[test]
+fn raster_effects_draw_without_art_only_for_a_white_background() {
+    let blur = || fx("blur.gaussian", json!({}));
+    let white = || fx("rasterize", json!({"background": "white"}));
+    let d = Document::new(100.0, 100.0);
+    let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(&d, n, drawn, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+    for (effect, alone) in [(blur(), false), (white(), true)] {
+        let on_object = square(1, vec![effect.clone()]);
+        assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
+        assert_eq!(raster_effects_draw(&on_object, false), alone, "{}", effect.id);
+        let mut on_fill = square(2, vec![]);
+        on_fill.appearance.fill_mut().unwrap().effects = vec![effect.clone()];
+        assert!(raster_effects_draw(&on_fill, true), "{}", effect.id);
+        assert_eq!(raster_effects_draw(&on_fill, false), alone, "{}", effect.id);
+        on_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+        assert_eq!(raster_effects_draw(&on_fill, true), alone, "{}, fill at 0% opacity", effect.id);
+    }
+}
+
+/// A stroke painted with a gradient with only clear stops draws nothing, so its blur doesn't,
+/// unless its brush draws art of its own. At 0% opacity that art draws nothing either. A brush that
+/// places no art draws nothing, whatever the stroke's paint.
+#[test]
+fn a_brushed_strokes_blur_draws_with_the_art_of_its_brush() {
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    let d = Document::new(100.0, 100.0);
+    let mut clear_art = square(3, vec![]);
+    clear_art.opacity = 0.0;
+    for (paint, solid) in [(gradient, false), (Paint::solid(Color::BLACK), true)] {
+        for opacity in [0.0, 1.0] {
+            let what = format!("solid {solid}, opacity {opacity}");
+            let mut n = square(1, vec![]);
+            *n.appearance = Appearance::basic(Paint::None, paint.clone(), 2.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = Some("Brush".into());
+            stroke.effects = vec![fx("blur.gaussian", json!({}))];
+            stroke.opacity = opacity;
+            let draws = |art: Option<Vec<Node>>| raster_effects_draw(&d, &n, true, &mut { MAX_LOOKED_AT }, &mut |_, _, _| art.clone());
+            assert_eq!(draws(None), solid && opacity > 0.0, "{what}, the document lacks the brush");
+            assert_eq!(draws(Some(vec![square(2, vec![])])), opacity > 0.0, "{what}, brush art");
+            assert!(!draws(Some(vec![])), "{what}, no copy fits the path");
+            assert!(!draws(Some(vec![clear_art.clone()])), "{what}, brush art at 0% opacity");
+        }
+    }
+}
+
+/// Art draws when a fill or stroke of it does, however deep it is in containers, clipping groups,
+/// symbols, patterns and live objects. Art at 0% opacity counts only for a file that holds it.
+#[test]
+fn art_draws_when_a_fill_or_stroke_in_it_does() {
+    let mut d = Document::new(100.0, 100.0);
+    let faded = |opacity: f32| {
+        let mut n = square(1, vec![]);
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n
+    };
+    for (name, opacity) in [("shown", 1.0), ("clear", 0.0)] {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(faded(opacity)), dynamic: false });
+        d.patterns.push(PatternDef::new(name, vec![Arc::new(faded(opacity))]));
+    }
+    let instance = |symbol: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let clipped = |n: Node| {
+        let mut clip = square(5, vec![]);
+        *clip.appearance = Appearance::default();
+        Node::new(NodeId(6), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })
+    };
+    let patterned = |pattern: &str| {
+        let mut n = square(7, vec![]);
+        n.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: pattern.into(), xf: Affine::IDENTITY };
+        n
+    };
+    let blend = |n: &Node| Node::new(NodeId(12), NodeKind::Blend { children: vec![Arc::new(n.clone())], spec: Default::default() });
+    let cases = |name: &str, n: Node| {
+        [
+            ("blend", blend(&n)),
+            ("path", n.clone()),
+            ("group", Node::group(NodeId(8), vec![Arc::new(n.clone())])),
+            ("clipping group", clipped(n)),
+            ("symbol instance", instance(name)),
+            ("pattern", patterned(name)),
+        ]
+    };
+    for (name, opacity) in [("shown", 1.0), ("clear", 0.0)] {
+        for (what, n) in cases(name, faded(opacity)) {
+            let draws = |clear_counts| art_draws(&d, &n, clear_counts, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+            assert_eq!(draws(false), opacity > 0.0, "{what}, opacity {opacity}");
+            assert!(draws(true), "{what}, opacity {opacity}, in a file that holds it");
+        }
+    }
+    let draws = |n: &Node, left: &mut usize| art_draws(&d, n, true, left, &mut |_, _, _| None);
+    let mut hidden = square(9, vec![]);
+    hidden.visible = false;
+    assert!(!draws(&Node::group(NodeId(10), vec![Arc::new(hidden)]), &mut { MAX_LOOKED_AT }), "hidden art");
+    let mut unpainted = square(11, vec![]);
+    *unpainted.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    assert!(!draws(&unpainted, &mut { MAX_LOOKED_AT }), "no paint and a stroke without a weight");
+    // The group's own fill paints the shape of its unpainted member.
+    let mut painted = Node::group(NodeId(13), vec![Arc::new(unpainted.clone())]);
+    assert!(!draws(&painted, &mut { MAX_LOOKED_AT }), "a group of unpainted art");
+    *painted.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    assert!(draws(&painted, &mut { MAX_LOOKED_AT }), "a group with a fill of its own");
+    // Calls share what is left to look at, and art past it counts as drawing.
+    let mut left = 2;
+    assert_eq!([(); 3].map(|()| draws(&unpainted, &mut left)), [false, false, true], "two objects to look at");
+}
+
+/// A brushed stroke draws when its path is long enough for a copy of the brush's art: in a symbol, the
+/// path as the instance places it. In a pattern it counts as drawing, as each tile places the
+/// copies at random. The pieces along the path aren't asked for when the brush's art is clear.
+#[test]
+fn a_brushed_stroke_draws_when_its_placed_path_fits_a_copy() {
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "brushed".into(), art: Arc::new(brushed.clone()), dynamic: false });
+    d.patterns.push(PatternDef::new("brushed", vec![Arc::new(brushed.clone())]));
+    let mut clear_art = square(5, vec![]);
+    clear_art.opacity = 0.0;
+    for (scale, fits) in [(1.0, false), (2.0, true)] {
+        let xf = Affine::scale(scale);
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "brushed".into(), xf });
+        let mut patterned = square(3, vec![]);
+        patterned.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "brushed".into(), xf };
+        for (what, n, draws) in [("symbol", instance, fits), ("pattern", patterned, true)] {
+            // On a shorter path the brush places nothing, or only a tile that is clear.
+            for short in [vec![], vec![clear_art.clone()]] {
+                let mut art = |path: Option<&BezPath>, _: &StrokeLayer, _: &mut usize| {
+                    let is_short = path.is_some_and(|p| p.bounding_box().width() < 75.0);
+                    Some(if is_short { short.clone() } else { vec![square(4, vec![])] })
+                };
+                let looked = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut art);
+                assert_eq!(looked, draws, "{what} at scale {scale}, {} pieces on a short path", short.len());
+            }
+        }
+    }
+    let mut along_paths = 0;
+    let draws = art_draws(&d, &brushed, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| {
+        along_paths += usize::from(path.is_some());
+        Some(vec![clear_art.clone()])
+    });
+    assert_eq!((draws, along_paths), (false, 0), "clear brush art");
+}
+
+/// The brushed keys of a blend without a spine are drawn where they are, so a brush that places
+/// nothing on them doesn't draw. The blend's steps, and keys that it places along a spine, count as
+/// drawing.
+#[test]
+fn a_brushed_blend_key_draws_when_its_path_fits_a_copy() {
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let mut moved = brushed.clone();
+    moved.transform(Affine::translate((60.0, 0.0)), true);
+    let d = Document::new(200.0, 200.0);
+    let (far, page, path) = (BlendSpacing::Distance(1000.0), BlendOrientation::AlignToPage, BlendOrientation::AlignToPath);
+    let spine = PathData::single(SubPath::polyline(&[Point::new(25.0, 25.0), Point::new(85.0, 25.0)], false));
+    for (what, spacing, orientation, spine, no_spine, expected) in [
+        ("no steps", far, page, None, false, false),
+        ("one step", BlendSpacing::Steps(1), page, None, false, true),
+        ("turned along the path", far, path, None, false, true),
+        ("a spine of its own", far, page, Some(spine.clone()), false, true),
+        ("a spine it was made without", far, page, Some(spine), true, false),
+    ] {
+        let spec = Box::new(BlendSpec { spacing, orientation, spine, no_spine, ..Default::default() });
+        let keys = vec![Arc::new(brushed.clone()), Arc::new(moved.clone())];
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys, spec });
+        // The brush has art, and places none of it on the keys' paths.
+        let draws =
+            art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |path, _, _| Some(if path.is_some() { vec![] } else { vec![square(3, vec![])] }));
+        assert_eq!(draws, expected, "{what}");
+    }
+}
+
+/// Placing a brush's pieces measures all of its art, so the art comes off what may be looked at
+/// first: a brush whose art holds more objects or anchors than are left counts as drawing, and its
+/// pieces aren't asked for.
+#[test]
+fn a_brushs_whole_art_comes_off_what_is_left_to_look_at() {
+    let d = Document::new(100.0, 100.0);
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    // The first member draws, so the rest of the group isn't looked at.
+    let members = (0..200).map(|i| Arc::new(square(10 + i, vec![]))).collect();
+    let mut masked = square(4, vec![]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(path_node(5, wavy(200), vec![]), true)));
+    let arts = [("200 objects", Node::group(NodeId(2), members)), ("200 anchors", path_node(3, wavy(200), vec![])), ("a mask's anchors", masked)];
+    for (what, art) in arts {
+        for (limit, expected) in [(100, (true, 0)), (MAX_LOOKED_AT, (false, 1))] {
+            let mut along_paths = 0;
+            let draws = art_draws(&d, &brushed, false, &mut { limit }, &mut |path, _, _| {
+                along_paths += usize::from(path.is_some());
+                Some(if path.is_some() { vec![] } else { vec![art.clone()] })
+            });
+            assert_eq!((draws, along_paths), expected, "{what}, {limit} to look at");
+        }
+    }
+}
+
+/// The steps of a blend draw where its keys don't: between hidden keys, and between a painted key at
+/// 0% opacity and an unpainted one at 100%. They draw nothing between clear keys. Steps past what may
+/// be looked at count as drawing.
+#[test]
+fn a_blend_draws_when_its_steps_do() {
+    let d = Document::new(100.0, 100.0);
+    let key = |visible: bool, opacity: f32, painted: bool| {
+        let mut n = square(1, vec![]);
+        (n.visible, n.opacity) = (visible, opacity);
+        if !painted {
+            *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        }
+        Arc::new(n)
+    };
+    // The second key is 30 pt to the right of the first.
+    let blend = |spacing, mut keys: [Arc<Node>; 2]| {
+        Arc::make_mut(&mut keys[1]).transform(Affine::translate((30.0, 0.0)), true);
+        let spec = Box::new(BlendSpec { spacing, ..Default::default() });
+        Node::new(NodeId(2), NodeKind::Blend { children: keys.to_vec(), spec })
+    };
+    let draws = |n: &Node, left: &mut usize| art_draws(&d, n, false, left, &mut |_, _, _| None);
+    for (what, keys, expected) in [
+        ("hidden keys", [key(false, 1.0, true), key(false, 1.0, true)], true),
+        ("hidden keys at 0% opacity", [key(false, 0.0, true), key(false, 0.0, true)], false),
+        ("hidden keys without paint", [key(false, 1.0, false), key(false, 1.0, false)], false),
+        ("a clear key and an unpainted one", [key(true, 0.0, true), key(true, 1.0, false)], true),
+    ] {
+        let spacings = [
+            // As few as one step.
+            BlendSpacing::Steps(0),
+            BlendSpacing::Steps(1),
+            BlendSpacing::Steps(1000),
+            BlendSpacing::Distance(1.0),
+            BlendSpacing::SmoothColor,
+        ];
+        for spacing in spacings {
+            let n = blend(spacing, keys.clone());
+            assert_eq!(draws(&n, &mut { MAX_LOOKED_AT }), expected, "{what}, {spacing:?}");
+        }
+        let without_steps = blend(BlendSpacing::Distance(1000.0), keys);
+        assert!(!draws(&without_steps, &mut { MAX_LOOKED_AT }), "{what}, nearer than the distance between steps");
+    }
+    let clear = blend(BlendSpacing::Steps(1000), [key(false, 0.0, true), key(false, 0.0, true)]);
+    let mut left = MAX_LOOKED_AT;
+    assert!(!draws(&clear, &mut left), "clear steps");
+    let looked_at = MAX_LOOKED_AT - left;
+    assert!((16..100).contains(&looked_at), "four steps of the eight anchors are looked at, not 1,000: {looked_at}");
+    assert!(draws(&clear, &mut 2), "steps past what may be looked at");
+    // A single step takes a pattern from the nearer key by the color shift.
+    let mut d = Document::new(100.0, 100.0);
+    d.patterns.push(PatternDef::new("Dots", vec![Arc::new(square(3, vec![]))]));
+    let mut patterned = Node::clone(&key(false, 1.0, true));
+    patterned.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    let keys = vec![Arc::new(patterned), key(false, 1.0, false)];
+    let [behind, middle, ahead] = [-50.0, 0.0, 50.0].map(|color_shift| {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), color_shift, ..Default::default() });
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys.clone(), spec });
+        art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None)
+    });
+    assert!(!middle, "the middle step takes the unpainted key's paint");
+    assert_ne!(behind, ahead, "the color shift moves the step to the patterned key one way only");
+    // At -100% the colors of up to 15 steps are all nearer the second key, the unpainted one.
+    for (steps, color_shift, expected) in
+        [(2, 0.0, true), (2, 100.0, true), (2, -100.0, false), (14, -100.0, false), (16, -100.0, true), (1000, -100.0, true)]
+    {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), color_shift, ..Default::default() });
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: keys.clone(), spec });
+        let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(draws, expected, "{steps} steps, color shift {color_shift}");
+    }
+    // The easing chooses the key that a step is a copy of. Ease In puts both steps nearer the first
+    // key, the unpainted one, and does nothing between keys in one place, which have no line.
+    d.symbols.push(Symbol { name: "shown".into(), art: Arc::new(square(4, vec![])), dynamic: false });
+    let center = |n: &Node| n.geometric_bounds().unwrap().center();
+    for (ramp, x, expected) in [(0.0, 60.0, true), (1.0, 60.0, false), (1.0, 0.0, true)] {
+        let mut instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "shown".into(), xf: Affine::IDENTITY });
+        instance.transform(Affine::translate(center(&keys[1]) - center(&instance) + Vec2::new(x, 0.0)), true);
+        instance.visible = false;
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(2),
+            orientation: BlendOrientation::AlignToPath,
+            ease: BlendEase { kind: BlendEaseType::In, ramp },
+            ..Default::default()
+        };
+        let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![keys[1].clone(), Arc::new(instance)], spec: Box::new(spec) });
+        let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+        assert_eq!(draws, expected, "ramp {ramp}, {x} pt apart");
+    }
+    // Blended to a copy twice its size, a blend of hidden keys 10 pt apart has them 16 pt apart at
+    // 3/5 of the way and 18 pt apart at 4/5. At a distance of 11.5 pt it makes a step from 17.25 pt.
+    let inner = |scale: f64| {
+        let side = |x: f64| {
+            let mut n = Node::clone(&key(false, 1.0, true));
+            n.transform(Affine::translate((x, 0.0)), true);
+            Arc::new(n)
+        };
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(11.5), ..Default::default() });
+        let mut n = Node::new(NodeId(6), NodeKind::Blend { children: vec![side(0.0), side(10.0)], spec });
+        n.transform(Affine::scale(scale), true);
+        n.visible = false;
+        Arc::new(n)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(4), ..Default::default() });
+    let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![inner(1.0), inner(2.0)], spec });
+    assert!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), "the last copy of the inner blend");
+    // Each pair of keys has its own count: the patterned key is too near the next one for a step, and
+    // the many steps after that are between unpainted keys.
+    let unpainted = |x: f64| {
+        let mut n = Node::clone(&keys[1]);
+        n.transform(Affine::translate((x, 0.0)), true);
+        Arc::new(n)
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Distance(1.0), ..Default::default() });
+    let n = Node::new(NodeId(2), NodeKind::Blend { children: vec![keys[0].clone(), keys[1].clone(), unpainted(500.0)], spec });
+    let mut left = MAX_LOOKED_AT;
+    assert!(!art_draws(&d, &n, false, &mut left, &mut |_, _, _| None), "no step takes the pattern");
+    let looked_at = MAX_LOOKED_AT - left;
+    assert!((16..200).contains(&looked_at), "not all of the 499 steps are looked at: {looked_at}");
+}
+
+/// A Repeater whose copies take a color from its backdrop draws source art with only a clear
+/// gradient, but not art at 0% opacity or without paint. The boundary draws nothing itself.
+#[test]
+fn a_repeater_draws_the_color_its_copies_sample() {
+    let d = Document::new(100.0, 100.0);
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (what, paint, opacity, sampled) in [
+        ("clear gradient", gradient.clone(), 1.0, true),
+        ("clear gradient at 0% opacity", gradient, 0.0, false),
+        ("no paint", Paint::None, 1.0, false),
+    ] {
+        let mut source = square(1, vec![]);
+        *source.appearance = Appearance::basic(paint, Paint::None, 0.0);
+        source.opacity = opacity;
+        for samples in [false, true] {
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], Arc::new(square(2, vec![])));
+            if samples && let RepeatKind::Repeater(grid) = &mut spec.kind {
+                grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            }
+            let n = Node::new(NodeId(3), NodeKind::Repeat(spec));
+            let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+            assert_eq!(draws, samples && sampled, "{what}, sampled colors {samples}");
+        }
+    }
+}
+
+/// The brushed strokes of an export share what is left to look at: once the pieces of one have used
+/// it, no more are made, and the strokes after it count as drawing.
+#[test]
+fn brushed_strokes_share_what_is_left_to_look_at() {
+    let d = Document::new(100.0, 100.0);
+    let mut brushed = square(1, vec![]);
+    *brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = brushed.appearance.stroke_mut().unwrap();
+    stroke.brush = Some("Brush".into());
+    stroke.effects = vec![fx("blur.gaussian", json!({}))];
+    let mut clear_piece = square(2, vec![]);
+    clear_piece.opacity = 0.0;
+    let (mut left, mut made) = (100, 0);
+    for i in 0..10 {
+        // Brush art that draws, whose 80 pieces along the path don't.
+        let draws = raster_effects_draw(&d, &brushed, true, &mut left, &mut |path, _, left| {
+            if path.is_none() {
+                return Some(vec![square(3, vec![])]);
+            }
+            let pieces = (*left).min(80);
+            *left -= pieces;
+            made += pieces;
+            Some(vec![clear_piece.clone(); pieces])
+        });
+        assert_eq!(draws, i > 0, "stroke {i}");
+    }
+    assert!(made <= 100, "the strokes made {made} pieces for 100 objects to look at");
 }
 
 #[test]
@@ -304,6 +692,7 @@ fn a_fills_shadow_follows_the_fills_own_transform() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = baked.node(NodeId(11)).unwrap();
@@ -363,6 +752,7 @@ fn a_fills_own_transform_leaves_the_shadow_after_it() {
         assert!(!expanded.is_empty() && near(&expanded, &vec![(10.0, 0.0); expanded.len()]), "{effects:?}: expanded {expanded:?}");
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let b = shadows_in(baked.node(NodeId(18)).unwrap());
@@ -681,6 +1071,7 @@ fn nested_and_baked_directions_match_canvas() {
     // Baked for export: the Transform effect is applied and the filter keeps the turned light.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(36, vec![relief(), turn()])).unwrap();
     d.insert(Some(layer), 1, g).unwrap();
     let baked = bake_document(&d).unwrap();
@@ -704,6 +1095,7 @@ fn nested_group_turns_round_the_light_once() {
     assert_eq!(lights_in(&art), vec![Light::TopLeft; 2]);
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, outer).unwrap();
     let baked = bake_document(&d).unwrap();
     for id in [42, 43] {
@@ -763,6 +1155,7 @@ fn expanded_and_exported_objects_keep_the_shadow_the_canvas_draws() {
     // A path and a group, baked for export.
     let mut d = Document::new(800.0, 800.0);
     let layer = d.layers[0].id;
+    d.raise_next_id(10_000);
     d.insert(Some(layer), 0, square(8, effects.clone())).unwrap();
     let mut g = Node::group(NodeId(9), vec![std::sync::Arc::new(square(10, vec![]))]);
     g.appearance.effects = effects.clone();
@@ -825,6 +1218,7 @@ fn a_groups_transform_moves_its_members_shadows() {
         assert!(near(&shadows_in(&art), &[want; 3]), "{params}: drawn {:?}", shadows_in(&art));
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, g).unwrap();
         let baked = bake_document(&d).unwrap();
         for id in [21, 22, 23] {
@@ -1091,6 +1485,7 @@ fn an_objects_transform_moves_its_fills_shadows() {
         }
         let mut d = Document::new(800.0, 800.0);
         let layer = d.layers[0].id;
+        d.raise_next_id(10_000);
         d.insert(Some(layer), 0, n).unwrap();
         let baked = bake_document(&d).unwrap();
         let drawn = shadows_in(baked.node(NodeId(40)).unwrap());

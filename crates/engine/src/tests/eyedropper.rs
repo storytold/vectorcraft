@@ -1612,7 +1612,7 @@ fn eyedropper_shift_color_preserves_other_characters_and_clears_on_deselect() {
     assert_eq!(t.runs[2].style, before.first_style());
     assert_eq!(t.runs[1].style.fill.color().unwrap().to_hex(), "#00ff00");
     assert_eq!(t.runs[1].style.size, before.first_style().size);
-    assert!(s.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Highlight { .. })), "the highlighted range remains visible");
+    assert!(s.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::TextSelection { .. })), "the highlighted range remains visible");
     s.execute("select.none", &json!({})).unwrap();
     assert!(s.tool_options().get("editing").is_none_or(Value::is_null));
     s.execute("select.set", &json!({"ids": [dst.0]})).unwrap();
@@ -1736,6 +1736,7 @@ fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
+    // test-lint: allow unlisted-param the command has no `item`, and one given changes nothing
     s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [dst.0], "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#00ff00".into(), "#ff0000".into()));
@@ -1753,7 +1754,7 @@ fn a_pick_onto_a_path_writes_its_active_fill_row() {
     s.execute("appearance.addFill", &json!({})).unwrap(); // [Fill, Stroke, Fill]
     s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
     s.execute("eyedropper.setOptions", &json!({"pickUp": {"appearance": {"stroke": {"weight": false}}}})).unwrap();
-    // The command has no `item` param: a stroke row named there changes nothing.
+    // test-lint: allow unlisted-param the command has no `item`: a stroke row named there changes nothing
     s.execute("appearance.copyFrom", &json!({"source": src.0, "item": 1})).unwrap();
     let n = node(&s, dst);
     assert_eq!((fill_hex(&n, Some(0)), fill_hex(&n, Some(2))), ("#ff0000".into(), "#00ff00".into()));

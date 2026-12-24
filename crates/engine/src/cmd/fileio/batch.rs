@@ -212,6 +212,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
+    let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
@@ -283,6 +284,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             s.prefs.repeater_presets = repeater_presets;
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
@@ -336,6 +338,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         if discarded {
             s.batch_steps = None;
+            s.repeater_last = repeater_last;
             // The live preview's swatch edits were taken back without reaching the frontends.
             s.swatch_renames = swatch_renames;
             s.paint.clone_from(&saved.0);
@@ -370,6 +373,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 st.active_layer = before.active_layer;
                 st.layer_rows.clone_from(&before.layer_rows);
                 st.variables_highlight.clone_from(&before.variables_highlight);
+                st.new_type_attrs.clone_from(&before.new_type_attrs);
                 st.isolation = before.isolation;
                 st.isolation_changes = before.isolation_changes;
                 st.revision += 1;
@@ -472,6 +476,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
     let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
@@ -544,6 +549,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;

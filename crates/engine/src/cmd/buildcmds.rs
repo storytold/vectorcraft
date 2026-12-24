@@ -699,7 +699,7 @@ fn fit_to_edge(row: &mut AppearanceItem, run: Option<(f64, bool, bool, bool)>) {
         s.profile = None;
         s.profile_start = 0.0;
         s.brush = None;
-        s.brush_options.clear();
+        s.clear_brush_options();
     }
     if !starts {
         s.start_arrow = None;

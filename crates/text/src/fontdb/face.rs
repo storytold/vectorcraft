@@ -230,6 +230,16 @@ pub(super) enum FontBytes {
     Shared(Arc<[u8]>),
 }
 
+impl FontBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(b) => b,
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(b) => b,
+        }
+    }
+}
+
 /// One loaded font face.
 pub struct FontFace {
     /// Every name the face answers to (normalized), in every language its name table has.
@@ -252,6 +262,9 @@ pub struct FontFace {
     pub italic: bool,
     pub(super) bytes: FontBytes,
     pub(super) index: u32,
+    /// The copy of [`Self::bytes`] the face is shaped from when its `kern` table's pairs are out of
+    /// order. Everything else (outlines, embedding, packaging) reads the font's own bytes.
+    pub(super) sorted_kern: Option<Arc<super::kern_order::SortedKern>>,
     /// The file the face was read from (cataloged system fonts); `None` for the bundled fonts and
     /// fonts added as bytes.
     pub(super) path: Option<std::path::PathBuf>,
@@ -260,6 +273,10 @@ pub struct FontFace {
     /// whose file now has another stamp, or whose metadata can no longer be read, and a face
     /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
     pub(super) file_stamp: Option<FileStamp>,
+    /// The TrueType programs of a font whose glyphs need them, read once ([`FontDb::outline`]). A face that a document
+    /// carries ([`FontDb::keep_file_font`]) has none and draws its stored points: the instructions of a hostile font can
+    /// take seconds for each glyph.
+    pub(super) programs: std::sync::OnceLock<craft::font_instructions::FontPrograms>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -357,17 +374,16 @@ impl std::fmt::Debug for FontFace {
 
 impl FontFace {
     pub(crate) fn data(&self) -> &[u8] {
-        match &self.bytes {
-            FontBytes::Static(b) => b,
-            FontBytes::Owned(v) => v.as_slice(),
-            FontBytes::Shared(b) => b,
-        }
+        self.bytes.as_slice()
     }
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
     }
+    /// The face as the shaper reads it: from [`Self::sorted_kern`] when it has one, as
+    /// [`Self::shaper`] and the shaping plans were made.
     pub(crate) fn hb(&self) -> Option<harfrust::FontRef<'_>> {
-        harfrust::FontRef::from_index(self.data(), self.index).ok()
+        let data = self.sorted_kern.as_ref().map_or_else(|| self.data(), |copy| copy.data());
+        harfrust::FontRef::from_index(data, self.index).ok()
     }
     /// The shaping plan for a buffer of `direction`, `script` and `language` shaped with
     /// `features` by `shaper` (made from this face at [`Self::instance`]): the plan made earlier for

@@ -39,7 +39,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
 
 /// The selection must contain an outline the matcher collects or a readable root image. Stop at the first eligible shape,
 /// without constructing paths or running a font search as the menus and panel ask this each frame.
-fn has_searchable_text(s: &Session) -> std::result::Result<(), String> {
+pub(super) fn has_searchable_text(s: &Session) -> std::result::Result<(), String> {
     let roots = super::selected_roots(s).map_err(|e| e.to_string())?;
     let doc = &s.doc().map_err(|e| e.to_string())?.doc;
     if roots

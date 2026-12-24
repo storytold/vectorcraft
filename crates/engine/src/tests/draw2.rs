@@ -2072,10 +2072,19 @@ fn scissors_cut_width_profile_preserves_global_edit_peer_profile() {
         .unwrap();
     s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": taper.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
         .unwrap();
+    // The cut path keeps its brush's own size, and its peer follows its points.
+    let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 5})).unwrap()["id"].clone();
+    s.execute("brush.new", &json!({"type": "art", "name": "Band", "ids": [art]})).unwrap();
+    s.execute("brush.apply", &json!({"ids": [a.0, b.0], "name": "Band"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "useWidthProfile": false})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [b.0], "useWidthProfile": true})).unwrap();
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("select.globalEdit", &json!({})).unwrap();
     s.execute("path.split", &json!({"id": a.0, "segment": 0, "t": 0.5, "cutWidthProfile": true})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, taper);
+    let doc = &s.doc().unwrap().doc;
+    let peer = doc.node(b).unwrap().appearance.stroke().unwrap();
+    assert_eq!(peer.profile.as_ref().unwrap().points, taper);
+    assert!(peer.brush_uses_width_profile, "the peer keeps following its own points");
 }
 
 #[test]

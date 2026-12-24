@@ -953,7 +953,7 @@ fn image_mesh_samples(
     if let Some(grid) = ink_grid {
         let warning = embedded_profile.then(|| blob.cmyk_icc_profile()).flatten().and_then(|profile| {
             let cms = doc_cms(d);
-            let same = cms.cmyk_icc_bytes().is_ok_and(|document| document.as_ref() == profile.as_slice());
+            let same = cms.cmyk_icc_bytes().is_ok_and(|document| vectorcraft_color::cms::same_cmyk_profile(&profile, &document));
             (!same && cms.with_cmyk_icc(&profile).is_ok())
                 .then_some("The mesh uses the document's CMYK profile. Keeping the image's inks may change how its colors look.")
         });

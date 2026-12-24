@@ -237,7 +237,7 @@ impl RetypeIndex {
     }
 
     /// Index the outline glyphs of `face`, a face read for one search and not loaded
-    /// ([`FontDb::read_unloaded_file`]), as [`Self::build_near`] indexes a loaded face's: those
+    /// ([`FontDb::read_unloaded_faces`]), as [`Self::build_near`] indexes a loaded face's: those
     /// whose [`shape_key`] is in `keys`, and for near matching those that could near match a shape
     /// with one of the [`near_key`]s in `near`. The face's keys are not kept for a later search, so
     /// the keys of loaded faces stay kept. Each of its encoded glyphs ([`encoded_glyphs`]) is drawn

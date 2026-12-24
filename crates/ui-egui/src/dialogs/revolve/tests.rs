@@ -1494,3 +1494,51 @@ fn isometric_presets_keep_their_exact_tilt_and_their_name() {
     h.ok();
     assert_eq!(stored(&h, EXTRUDE), applied, "an untouched dialog keeps the exact angles");
 }
+
+/// Resets Intensity with Delete on its focused slider. A dialog's stacked slider rows have no reset dot; the 3D and
+/// Materials panel's rows do.
+fn reset_intensity(h: &mut ThreeD) {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let slider = {
+        let tree = h.fixture.tree();
+        let sliders = h.fixture.by_role(Role::SLIDER);
+        sliders.into_iter().find(|target| tree.name_of(target.node) == Some("Intensity")).expect("the light's Intensity slider")
+    };
+    h.fixture.access(AccessActionKind::Focus, &slider);
+    h.settle();
+    assert_eq!(h.fixture.tree().focused_key(), slider.node, "the Intensity slider has the focus");
+    h.fixture.key(Key::Delete, Modifiers::NONE);
+    h.settle();
+}
+
+/// A reset of the selected light's Intensity in the dialog gives 80 in the 3D effects and in every light list, and 100
+/// for the single light of the classic effects. The other lights of a list stay as they are.
+#[test]
+fn intensity_reset_restores_the_selected_lights_effect_default() {
+    for (effect, single_light) in [(REVOLVE, 80.0), (CLASSIC_REVOLVE, 100.0)] {
+        let mut h = drawn(SQUARE, effect);
+        h.set("__page", json!("lighting"));
+        h.set("lightIntensity", json!(35.0));
+        assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(35.0), "the selected light was edited");
+        reset_intensity(&mut h);
+        assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(single_light), "the effect's single-light default");
+        assert!(h.json("lights").is_null());
+        h.set("lightIntensity", json!(35.0));
+        h.press("Add Light");
+        h.settle();
+        assert_eq!(h.json("lights")[1]["intensity"], json!(80.0), "a new light starts at the default of a light in a list");
+        h.set("lightIntensity", json!(45.0));
+        let before = h.json("lights");
+        assert_eq!(before.as_array().map(Vec::len), Some(2));
+        assert_eq!(before[0]["intensity"], json!(35.0));
+        assert_eq!(before[1]["intensity"], json!(45.0));
+        reset_intensity(&mut h);
+        let after = h.json("lights");
+        assert_eq!(after.as_array().map(Vec::len), Some(2));
+        assert_eq!(after[0], before[0], "reset changes only the selected light");
+        assert_eq!(after[1]["intensity"], json!(80.0), "explicit lights share the rendered default");
+        h.cancel();
+    }
+}

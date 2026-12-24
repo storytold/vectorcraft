@@ -5,10 +5,11 @@ use std::borrow::Cow;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
-use vectorcraft_doc::{AppearanceItem, Effect, Node, RasterColorModel};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use crate::drawn::BrushArt;
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
 use crate::util::{flag, num, text};
@@ -511,6 +512,36 @@ pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
             })
         })
         .collect()
+}
+
+/// Has `n`, or a fill or stroke of it, a visible raster effect?
+pub fn has_raster_effects(n: &Node) -> bool {
+    let raster = |effects: &[Effect]| effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
+    raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
+}
+
+/// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
+/// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
+/// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
+/// SVG filter can. `brush_art` gives the art of a stroke's brush, which draws under a gradient with
+/// only clear stops too, and may place no copy. It is asked only about brushed strokes with raster
+/// effects. What is looked at comes off `left`, as in [`crate::art_draws`].
+pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usize, brush_art: BrushArt<'_>) -> bool {
+    let draw = |effects: &[Effect], drawn: bool| {
+        if drawn {
+            return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
+        }
+        raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
+    };
+    let mut item_draws = |i: &AppearanceItem| {
+        // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
+        // whatever their paint.
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            return i.opacity() > 0.0 && draw(i.effects(), drawn);
+        }
+        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
+    };
+    draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))
 }
 
 /// `effects` with each raster effect following the visible Transform effects listed after it

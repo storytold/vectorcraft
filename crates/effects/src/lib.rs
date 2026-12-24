@@ -41,6 +41,7 @@ mod bake;
 mod clip;
 pub mod contour;
 mod distort;
+mod drawn;
 mod group;
 mod lighting;
 mod lighting_presets;
@@ -84,6 +85,7 @@ pub use clip::{
     geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
 };
 pub use distort::transform_move;
+pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,
@@ -92,7 +94,8 @@ pub use group::{
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
     expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_for_drawing, expanded_live_group,
-    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_for_drawing, outline_object, text_outliner,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object,
+    text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
@@ -100,8 +103,8 @@ pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
 pub use placed::{draw_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
-    RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, item_effects_in, outset, raster_effects, rasterize_stage, stage_maps,
-    staged_effects, without_geometry,
+    RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects, item_effects_in, outset, raster_effects,
+    raster_effects_draw, rasterize_stage, stage_maps, staged_effects, without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,
@@ -109,7 +112,8 @@ pub use reshape::{
     has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art,
     has_transform_copies, has_transform_options, image_paint, instance_as_art, needs_outline, outer_effects, outline_art, outline_text,
     outline_text_with_inlines, paint_type_piece, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
-    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving,
+    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
+    try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -119,16 +123,16 @@ pub use solids::rendered::{rendered_warning, three_d_bounds_art_in};
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,
     MeshGraphics, RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, ROTATE, ROTATE_SURFACES, ROTATION_PRESETS,
-    RenderSettings, SHADING_COLORS, SOLIDS, SolidMesh, THREE_D_TYPES, classic_extrude_options, classic_shading, extrude_options, graphic_bounds,
-    graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_three_d, mapped_graphics, mesh_graphics_art,
-    mesh_graphics_read, missing_symbol, names_graphic_symbol, rename_graphic_symbol, rename_graphic_symbol_in, render_settings, rendered,
-    renders_image, renders_wireframe, solid_art, solid_art_draft_in, solid_art_drawn_in, solid_art_in, takes_graphics, three_d_meshes,
-    three_d_meshes_in, three_d_meshes_of, three_d_meshes_of_in, three_d_params_as, three_d_wireframe_in, validate_solid, validate_solid_in,
-    validate_three_d, validate_three_d_at, validate_three_d_at_in, validate_three_d_in, validate_three_d_params, view_options, with_graphic,
+    RenderSettings, SHADING_COLORS, SOLIDS, SolidMesh, THREE_D_TYPES, WireStrokes, classic_extrude_options, classic_shading, extrude_options,
+    graphic_bounds, graphic_frame, graphic_symbols, has_solid, inflate_options, is_classic_three_d, is_three_d, mapped_graphics, mesh_graphics_art,
+    mesh_graphics_read, missing_symbol, render_settings, rendered, renders_image, renders_wireframe, solid_art, solid_art_draft_in,
+    solid_art_drawn_in, solid_art_in, takes_graphics, three_d_meshes, three_d_meshes_in, three_d_meshes_of, three_d_meshes_of_in, three_d_params_as,
+    three_d_wireframe_in, three_d_wireframe_with, validate_solid, validate_solid_in, validate_three_d, validate_three_d_at, validate_three_d_at_in,
+    validate_three_d_in, validate_three_d_params, view_options, with_graphic, with_symbol_renamed,
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
-    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol,
+    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MapSurface, SurfaceKind, SurfaceMap, map_surfaces_at,
@@ -148,13 +152,14 @@ mod params;
 
 pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, plugin_effects, raster_px_range,
+    texture_surface_range,
 };
 pub use distort::transform_translation;
 pub(crate) use geometry::{Budget, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
-    apply_geometry_carrying, apply_geometry_with, live_outlines_failed, measuring_effects, requires_complete_outlines, try_live_outlines,
-    try_whole_effects,
+    apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, requires_complete_outlines,
+    try_live_outlines, try_whole_effects,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

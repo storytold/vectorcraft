@@ -428,8 +428,10 @@ impl<'a> Trial<'a> {
 /// With `corners` false, absolute radii stay and relative radii scale with the shape.
 /// With `copy`, even an already-matching length makes copies and adds an undo step.
 /// A path with all its points picked scales and becomes selected as a whole object.
+/// A Repeater scales whole, whatever `repeaterResizeChangesCount` is: a resize of its boundary alone
+/// would leave the paths it repeats as long as they were.
 pub(super) fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
-    for key in ["objects", "typeAreas"] {
+    for key in ["objects", "typeAreas", "repeaterExtent"] {
         if p.get(key).is_some() {
             return Err(bad(C, format!("unknown parameter `{key}`")));
         }
@@ -480,7 +482,9 @@ fn scale_to_length(s: &mut Session, p: &Value, ids: Vec<NodeId>, current: f64, w
         measured.set(length);
         Ok(())
     };
-    let mut reply = apply_checked_transform(s, "Set Length", ids, about(origin, Affine::scale(scale)), p, &check)?;
+    let mut whole = p.clone();
+    whole["repeaterExtent"] = json!(false);
+    let mut reply = apply_checked_transform(s, "Set Length", ids, about(origin, Affine::scale(scale)), &whole, &check)?;
     reply["length"] = json!(measured.get());
     Ok(reply)
 }

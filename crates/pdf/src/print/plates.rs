@@ -1948,6 +1948,41 @@ mod mask_tests {
         }
     }
 
+    /// With Fill to Stroke as Rings, the first pair of keys changes only in the opacity between its
+    /// fill and its stroke, and the second changes more in cyan than in opacity. The steps between
+    /// each pair are rings, so every plate counts both changes from the composite's rows.
+    #[test]
+    fn smooth_color_plate_counts_the_color_and_opacity_changes_of_rings() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::blend::blend_steps;
+        use vectorcraft_doc::{Appearance, BlendSpec};
+
+        let mut doc = Document::new(300.0, 100.0);
+        let mut key = |x, appearance| {
+            let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+            Arc::new(Node::path(doc.alloc_id(), path, appearance))
+        };
+        let cyan = |c| Paint::solid(Color::cmyk(c, 0.0, 0.0, 0.0));
+        let filled = |c, opacity| {
+            let mut appearance = Appearance::basic(cyan(c), Paint::None, 0.0);
+            appearance.fill_mut().unwrap().opacity = opacity;
+            appearance
+        };
+        let mut stroked = Appearance::basic(Paint::None, cyan(1.0), 4.0);
+        stroked.stroke_mut().unwrap().opacity = 0.5;
+        let children = vec![key(20.0, filled(1.0, 1.0)), key(120.0, stroked), key(240.0, filled(0.0, 0.25))];
+        let spec = Box::new(BlendSpec { no_spine: true, rings: true, ..Default::default() });
+        assert_eq!(blend_steps(&children, &spec), vec![127, 254], "composite");
+        let id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec })).unwrap();
+
+        for ink in ["Cyan", "Magenta", "Black"] {
+            let plate = crate::print::plate_document(&doc, &process_plate(ink), ink);
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            assert_eq!(blend_steps(children, spec), vec![127, 254], "{ink} plate");
+        }
+    }
+
     #[test]
     fn smooth_color_plate_measures_composite_overprint_strokes_after_scaling() {
         use craft_geom::{Affine, Rect, shapes};
@@ -2794,8 +2829,9 @@ mod mask_tests {
                 ..Default::default()
             }),
         };
-        let placed =
-            place_brush_file(&mut doc, "translated-scatter-mask", craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
+        // Read files are kept by key for every test of the process: each document has a key of its own.
+        let key = if repeated { "repeated-scatter-mask" } else { "translated-scatter-mask" };
+        let placed = place_brush_file(&mut doc, key, craft_geom::Affine::translate((31.0, 13.0)), linked_brush_art(brush, true));
         let mask = if repeated {
             let grid = vectorcraft_doc::RepeatKind::Grid {
                 h_spacing: 10.0,

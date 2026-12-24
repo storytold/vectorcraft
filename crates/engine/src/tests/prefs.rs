@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{
-    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_with_tab_title_face, list_with_tab_title_face, set_with_tab_title_face, validate,
-};
+use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_for_build, list_for_build, set_for_build, validate};
 use crate::*;
 
 #[test]
@@ -22,6 +20,42 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(saved.to_json()[key], json!(true));
     s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
+
+/// The Convert to Artboards Offset is 0 in new and older saved preferences, takes a length on either side of 0 and is
+/// saved. A value out of range or that is no length is refused.
+#[test]
+fn convert_to_artboards_offset_defaults_to_zero_and_is_saved() {
+    let key = "convertToArtboardsOffset";
+    let older: Prefs = serde_json::from_value(json!({"artboardUpdateWhileDragging": false})).unwrap();
+    assert_eq!(older.convert_to_artboards_offset, 0.0);
+
+    let mut s = Session::new();
+    set_pref(&mut s, key, json!("-0.5 in"));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(saved.convert_to_artboards_offset, -36.0);
+    let (least, most) = CONVERT_TO_ARTBOARDS_OFFSET_RANGE;
+    for bad in [json!(least - 1.0), json!(most + 1.0), json!("wide"), json!(null)] {
+        assert!(s.execute("prefs.set", &json!({"key": key, "value": bad})).is_err(), "{bad}");
+        assert_eq!(s.prefs.convert_to_artboards_offset, -36.0, "{bad}");
+    }
+    s.execute("prefs.reset", &json!({"category": "General"})).unwrap();
+    assert_eq!(s.prefs.convert_to_artboards_offset, 0.0);
+}
+
+/// The two settings that hide snapping controls are off in new and older saved preferences. Each is set on its own,
+/// and saved preferences keep it.
+#[test]
+fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
+    let (bar, properties) = ("hideStatusBarSnapping", "hidePropertiesSnapOptions");
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!((&legacy.to_json()[bar], &legacy.to_json()[properties]), (&json!(false), &json!(false)));
+    for (on, off) in [(bar, properties), (properties, bar)] {
+        let mut s = Session::new();
+        set_pref(&mut s, on, json!(true));
+        let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+        assert_eq!((&saved.to_json()[on], &saved.to_json()[off]), (&json!(true), &json!(false)), "only {on} is saved as on");
+    }
 }
 
 #[test]
@@ -104,7 +138,7 @@ fn set_reports_when_tab_title_width_cannot_take_effect() {
     let key = "regularWidthTabTitles";
     for value in [true, false] {
         let params = json!({"values": {"regularWidthTabTitles": value, "showToolTips": false}});
-        let result = set_with_tab_title_face(&mut s, &params, false).unwrap();
+        let result = set_for_build(&mut s, &params, false, false).unwrap();
         let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
         assert_eq!(warnings.len(), 1, "one warning without the face: {result}");
         assert!(warnings[0].as_str().is_some_and(|w| w.contains(key)), "the warning names the preference: {result}");
@@ -112,15 +146,15 @@ fn set_reports_when_tab_title_width_cannot_take_effect() {
         assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false, "warnings": warnings}));
         assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value), "the value is stored all the same");
 
-        let result = set_with_tab_title_face(&mut s, &params, true).unwrap();
+        let result = set_for_build(&mut s, &params, true, false).unwrap();
         assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false}), "no warning with the face");
     }
-    let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
+    let other = set_for_build(&mut s, &json!({"key": "showToolTips", "value": true}), false, false).unwrap();
     assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
     let before = s.prefs.to_json();
     // The valid change sorts before the invalid key, so applying entries one at a time would leak it.
     let invalid = json!({"values": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "on"}});
-    assert!(set_with_tab_title_face(&mut s, &invalid, false).is_err());
+    assert!(set_for_build(&mut s, &invalid, false, false).is_err());
     assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
 }
 
@@ -129,13 +163,13 @@ fn list_reports_when_tab_title_width_cannot_take_effect() {
     let mut s = Session::new();
     s.prefs.regular_width_tab_titles = true;
     let params = json!({});
-    let reply = list_with_tab_title_face(&mut s, &params, false).unwrap();
+    let reply = list_for_build(&mut s, &params, false, false).unwrap();
     let warned: Vec<_> = reply.as_array().unwrap().iter().filter(|row| row.get("warnings").is_some()).collect();
     assert_eq!(warned.len(), 1);
     assert_eq!(warned[0]["key"], json!("regularWidthTabTitles"));
     assert_eq!(warned[0]["value"], json!(true));
 
-    let reply = list_with_tab_title_face(&mut s, &params, true).unwrap();
+    let reply = list_for_build(&mut s, &params, true, false).unwrap();
     let rows = reply.as_array().cloned().unwrap_or_default();
     assert_eq!(rows.len(), PREF_SPECS.len(), "every preference is listed with the face");
     assert!(rows.iter().all(|row| row.get("warnings").is_none()), "no row warns with the face");
@@ -146,27 +180,48 @@ fn import_reports_when_tab_title_width_cannot_take_effect() {
     let mut s = Session::new();
     let key = "regularWidthTabTitles";
     let set_params = json!({"key": key, "value": true});
-    let set_reply = set_with_tab_title_face(&mut Session::new(), &set_params, false).unwrap();
+    let set_reply = set_for_build(&mut Session::new(), &set_params, false, false).unwrap();
     for value in [true, false] {
         let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"regularWidthTabTitles": value}}).to_string();
         let params = json!({"data": file});
         for face_embedded in [false, true] {
-            let reply = import_with_tab_title_face(&mut s, &params, face_embedded).unwrap();
+            let reply = import_for_build(&mut s, &params, face_embedded, false).unwrap();
             let expected = if value && !face_embedded { json!({"imported": 1, "warnings": set_reply["warnings"]}) } else { json!({"imported": 1}) };
             assert_eq!(reply, expected, "value={value}, face_embedded={face_embedded}");
             assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value));
         }
     }
-    set_with_tab_title_face(&mut s, &set_params, false).unwrap();
+    set_for_build(&mut s, &set_params, false, false).unwrap();
     let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"showToolTips": false}}).to_string();
-    let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
+    let reply = import_for_build(&mut s, &json!({"data": file}), false, false).unwrap();
     assert_eq!(reply, json!({"imported": 1}));
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
 
     let before = s.prefs.to_json();
     let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "off"}}).to_string();
-    assert!(import_with_tab_title_face(&mut s, &json!({"data": file}), false).is_err());
+    assert!(import_for_build(&mut s, &json!({"data": file}), false, false).is_err());
     assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
+}
+
+/// The web build stores the archive preference and explains why it has no effect.
+#[test]
+fn plugin_zip_archives_warns_only_on_the_web_build() {
+    let key = "pluginZipArchives";
+    let warning = "pluginZipArchives is stored but has no effect: the web build does not read .zip archives.";
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"pluginZipArchives": false}}).to_string();
+    for web_build in [true, false] {
+        let mut s = Session::new();
+        let set = set_for_build(&mut s, &json!({"key": key, "value": true}), true, web_build).unwrap();
+        let rows = list_for_build(&mut s, &json!({}), true, web_build).unwrap();
+        let row = rows.as_array().unwrap().iter().find(|row| row["key"] == key).unwrap();
+        let import = import_for_build(&mut s, &json!({"data": file}), true, web_build).unwrap();
+        let expected = web_build.then(|| json!([warning]));
+        for reply in [&set, row, &import] {
+            assert_eq!(reply.get("warnings"), expected.as_ref());
+        }
+        assert_eq!(row["value"], json!(true));
+        assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    }
 }
 
 #[test]
@@ -1247,6 +1302,18 @@ fn gesture(s: &mut Session, v: ViewInfo, events: &[(vectorcraft_tools::PointerKi
     }
 }
 
+/// Where the transform tool draws its reference point: the centre of its crosshair, a level and
+/// an upright line crossing at their midpoints.
+fn reference_point(s: &mut Session, v: ViewInfo) -> (f64, f64) {
+    use vectorcraft_tools::Overlay;
+    let lines: Vec<_> =
+        s.overlays(v).into_iter().filter_map(|o| if let Overlay::Line { a, b, dashed: false, .. } = o { Some((a, b)) } else { None }).collect();
+    let mid = |(a, b): &(craft_geom::Point, craft_geom::Point)| ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let level = lines.iter().filter(|(a, b)| a.y == b.y).map(mid);
+    let upright: Vec<_> = lines.iter().filter(|(a, b)| a.x == b.x).map(mid).collect();
+    level.into_iter().find(|p| upright.contains(p)).unwrap()
+}
+
 fn top_left(s: &Session, id: NodeId) -> (f64, f64) {
     let b = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
     (b.x0, b.y0)
@@ -1280,6 +1347,43 @@ fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
     set_pref(&mut s, "allowSnapping", json!(true));
     s.execute("select.clearSizeReference", &json!({})).unwrap();
     assert_eq!(resize(&mut s), 62.0);
+}
+
+/// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
+/// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count), and with
+/// Snap Only to the Active Artboard on, only while the slice touches that artboard.
+#[test]
+fn a_move_lines_up_with_a_slice_only_with_snap_to_slices_on() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let id = square(&mut s, 100.0, 300.0);
+    s.execute("object.slice.create", &json!({"x": 260, "y": 20, "width": 30, "height": 60})).unwrap();
+    s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    let on = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", on).unwrap();
+    // Grabbed by its center, clear of the corner widgets. The right edge, dragged to 257, is 3 pt left of the slice.
+    let moved = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 125.0, 325.0), (Drag, 190.0, 325.0), (Drag, 232.0, 325.0), (Up, 232.0, 325.0)]);
+        let x = top_left(s, id).0;
+        s.execute("edit.undo", &json!({})).unwrap();
+        x
+    };
+    assert_eq!(moved(&mut s, on), 207.0, "off by default");
+    set_pref(&mut s, "snapToSlices", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0);
+    assert_eq!(moved(&mut s, ViewInfo { smart_guides: false, ..on }), 207.0, "Smart Guides off");
+    s.execute("view.slices.lock", &json!({"locked": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 210.0, "a locked slice is still shown");
+    s.execute("view.slices.hide", &json!({"hidden": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 207.0, "hidden slices");
+    s.execute("view.slices.hide", &json!({"hidden": false})).unwrap();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0, "the slice lies on the active artboard");
+    assert_eq!(moved(&mut s, ViewInfo { artboard: 1, ..on }), 207.0, "the other artboard is the active one");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(moved(&mut s, on), 207.0, "snapping suspended");
 }
 
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
@@ -1396,6 +1500,224 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     let refused = s.execute("prefs.set", &json!({"key": "snapToLastLocation", "value": "yes"}));
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
+}
+
+/// Smart Guides › Snap Moved Objects by Nearest Point (on by default): a square dragged from inside
+/// it lands the corner nearest a slanted path on that path; with the option or View › Smart Guides
+/// off, it lands where it is dragged. Preferences saved without the option get it on. A value that is not a boolean is refused.
+#[test]
+fn snap_moved_nearest_lands_a_dragged_squares_corner_on_a_path() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    let slope = json!({"anchors": [{"x": 210, "y": 390}, {"x": 390, "y": 300}], "closed": false});
+    s.execute("path.create", &slope).unwrap();
+    let m = square(&mut s, 100.0, 100.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The bottom right corner is dropped at (315, 335.5), 2 pt above the path. No edge or center of
+    // the square is in line with the path's or the artboard's.
+    let drag = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 115.0, 135.0), (Drag, 200.0, 250.0), (Drag, 280.0, 320.5), (Up, 280.0, 320.5)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    let on = drag(&mut s, v);
+    assert!(near(on, (265.8, 287.1)), "on by default, the corner on the path at (315.8, 337.1): {on:?}");
+    let no_guides = drag(&mut s, ViewInfo { smart_guides: false, ..v });
+    assert!(near(no_guides, (265.0, 285.5)), "View › Smart Guides off: {no_guides:?}");
+    set_pref(&mut s, "snapMovedNearest", json!(false));
+    let off = drag(&mut s, v);
+    assert!(near(off, (265.0, 285.5)), "the option off: {off:?}");
+    let refused = s.execute("prefs.set", &json!({"key": "snapMovedNearest", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "snapMovedNearest"})).unwrap(), json!(false), "unchanged");
+
+    let mut saved = s.prefs.to_json();
+    let kept: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!kept.snap_moved_nearest, "a saved choice is kept");
+    assert_eq!(saved.as_object_mut().unwrap().remove("snapMovedNearest"), Some(json!(false)));
+    let older: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(older.snap_moved_nearest, "preferences saved without it");
+}
+
+/// Snap Moved Objects by Nearest Point: a guide object dragged with a square lands by its anchor. While
+/// Lock Guides is on during the drag it stays where it was and does not land, and once the guides are
+/// unlocked it moves and lands again.
+#[test]
+fn a_guide_unlocked_during_a_drag_moves_and_lands_again() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("path.create", &json!({"anchors": [{"x": 371, "y": 259}, {"x": 600, "y": 259}], "closed": false})).unwrap();
+    let m = square(&mut s, 100.0, 100.0);
+    let made = s.execute("path.create", &json!({"anchors": [{"x": 130, "y": 130}, {"x": 142, "y": 140}], "closed": false})).unwrap();
+    let guide = NodeId(made["id"].as_u64().unwrap());
+    s.execute("view.guides.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0, guide.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The guide's end (130, 130) is dragged to 1 pt left of and above the start of the level path.
+    gesture(&mut s, v, &[(Down, 115.0, 135.0), (Drag, 200.0, 250.0), (Drag, 355.0, 263.0)]);
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    let at = |s: &Session| (top_left(s, m), top_left(s, guide));
+    let (landed, moved) = at(&s);
+    assert!(near(landed, (341.0, 229.0)) && near(moved, (371.0, 259.0)), "{landed:?}, {moved:?}");
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    gesture(&mut s, v, &[(Drag, 355.0, 263.0)]);
+    let (dragged, left) = at(&s);
+    assert!(near(dragged, (340.0, 228.0)) && near(left, (130.0, 130.0)), "locked: {dragged:?}, {left:?}");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    gesture(&mut s, v, &[(Drag, 355.0, 263.0), (Up, 355.0, 263.0)]);
+    let (landed, moved) = at(&s);
+    assert!(near(landed, (341.0, 229.0)) && near(moved, (371.0, 259.0)), "unlocked: {landed:?}, {moved:?}");
+}
+
+/// Smart Guides › Snap Moved Objects Tangent to Paths (on by default): a circle dragged beside another
+/// one lands where they touch; with the option, Snap to Tangent or View › Smart Guides off, it lands
+/// where it is dragged. Preferences saved without the option get it on. A value that is not a boolean
+/// is refused.
+#[test]
+fn snap_moved_tangent_lands_a_dragged_circle_against_another() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("shape.ellipse", &json!({"x": 280, "y": 300, "width": 120, "height": 120})).unwrap();
+    let made = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    let m = NodeId(made["id"].as_u64().unwrap());
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The circles, 2 pt apart, touch with the top left of the dragged one's box at (247, 284).
+    let drag = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 115.0, 130.0), (Drag, 200.0, 250.0), (Drag, 260.4, 312.8), (Up, 260.4, 312.8)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1;
+    let (touching, dragged) = ((247.0, 284.0), (245.4, 282.8));
+    let on = drag(&mut s, v);
+    assert!(near(on, touching), "on by default: {on:?}");
+    let no_guides = drag(&mut s, ViewInfo { smart_guides: false, ..v });
+    assert!(near(no_guides, dragged), "View › Smart Guides off: {no_guides:?}");
+    set_pref(&mut s, "snapTangent", json!(false));
+    let no_tangent = drag(&mut s, v);
+    assert!(near(no_tangent, dragged), "Snap to Tangent off: {no_tangent:?}");
+    set_pref(&mut s, "snapTangent", json!(true));
+    set_pref(&mut s, "snapMovedTangent", json!(false));
+    let off = drag(&mut s, v);
+    assert!(near(off, dragged), "the option off: {off:?}");
+    let refused = s.execute("prefs.set", &json!({"key": "snapMovedTangent", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "snapMovedTangent"})).unwrap(), json!(false), "unchanged");
+
+    let mut saved = s.prefs.to_json();
+    let kept: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!kept.snap_moved_tangent, "a saved choice is kept");
+    assert_eq!(saved.as_object_mut().unwrap().remove("snapMovedTangent"), Some(json!(false)));
+    let older: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(older.snap_moved_tangent, "preferences saved without it");
+}
+
+/// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
+/// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
+/// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
+/// drawn rectangle and the Rotate tool's dragged reference point are left out the same way. A
+/// value that is not a boolean is refused.
+#[test]
+fn snap_only_to_the_active_artboard_leaves_out_art_on_the_others() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    // Its edges run at y 110, 135 and 160, out of reach of both artboards' (0, 200 and 400).
+    square(&mut s, 600.0, 110.0);
+    let m = square(&mut s, 100.0, 250.0);
+    let first = ViewInfo::default();
+    let second = ViewInfo { artboard: 1, ..first };
+    set_pref(&mut s, "snappingTolerance", json!(10));
+    // The square's top edge dragged to y 112.
+    let drag = |s: &mut Session, v: ViewInfo| {
+        s.select_tool("selection", v).unwrap();
+        gesture(s, v, &[(Down, 125.0, 275.0), (Drag, 125.0, 200.0), (Drag, 125.0, 137.0), (Up, 125.0, 137.0)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at.1
+    };
+    // A rectangle drawn from (300, 112) on the first artboard: where its top lands.
+    let draw = |s: &mut Session, v: ViewInfo| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 300.0, 112.0), (Drag, 330.0, 150.0), (Drag, 350.0, 180.0), (Up, 350.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        top
+    };
+    // The Rotate tool's reference point, dragged from where it is to y 112: where it lands.
+    let pivot = |s: &mut Session, v: ViewInfo| {
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("rotate", v).unwrap();
+        let at = reference_point(s, v);
+        gesture(s, v, &[(Down, at.0, at.1), (Drag, 125.0, 200.0), (Drag, 125.0, 112.0), (Up, 125.0, 112.0)]);
+        let y = reference_point(s, v).1;
+        s.select_tool("selection", v).unwrap();
+        y
+    };
+    assert_eq!(drag(&mut s, first), 110.0, "off by default: lined up with the other artboard's square");
+    assert_eq!(draw(&mut s, first), 110.0, "off by default: drawn in line with it");
+    assert_eq!(pivot(&mut s, first), 110.0, "off by default: the reference point lands in line with it");
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(drag(&mut s, first), 112.0, "on: the other artboard's square gives no guide");
+    assert_eq!(draw(&mut s, first), 112.0, "on: nor to a drawn point");
+    assert_eq!(pivot(&mut s, first), 112.0, "on: nor to the reference point");
+    assert_eq!(drag(&mut s, second), 110.0, "on, with that artboard active");
+    let refused = s.execute("prefs.set", &json!({"key": "snapActiveArtboardOnly", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+/// Smart Guides › Snap Only Inside the Isolated Group (off by default): in an isolated group, a
+/// square dragged with its edges 2 pt from those of a square outside the group lines up with it;
+/// with the option on it doesn't, nor with the artboard's edge, and it still lines up with a square inside the group. A corner
+/// of a rectangle drawn in the group is left out the same way.
+#[test]
+fn snap_only_inside_the_isolated_group_leaves_out_the_art_outside() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    // Outside the group, edges at y 110, 135 and 160; inside it, at 320, 345 and 370.
+    square(&mut s, 300.0, 110.0);
+    let m = square(&mut s, 100.0, 220.0);
+    let inside = square(&mut s, 300.0, 320.0);
+    let g = NodeId(s.execute("object.group", &json!({"ids": [m.0, inside.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    set_pref(&mut s, "snappingTolerance", json!(10));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The square's top edge dragged to `top`.
+    let drag = |s: &mut Session, top: f64| {
+        let y = top + 25.0;
+        gesture(s, v, &[(Down, 125.0, 245.0), (Drag, 125.0, (245.0 + y) / 2.0), (Drag, 125.0, y), (Up, 125.0, y)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at.1
+    };
+    // A rectangle drawn from (200, 112) in the group: where its top lands.
+    let draw = |s: &mut Session| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 200.0, 112.0), (Drag, 220.0, 150.0), (Drag, 240.0, 180.0), (Up, 240.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        top
+    };
+    assert_eq!(drag(&mut s, 112.0), 110.0, "off by default: lined up with the square outside");
+    assert_eq!(draw(&mut s), 110.0, "off by default: drawn in line with it");
+    assert_eq!(drag(&mut s, 2.0), 0.0, "off by default: lined up with the artboard's top edge");
+    set_pref(&mut s, "snapIsolatedGroupOnly", json!(true));
+    assert_eq!(drag(&mut s, 2.0), 2.0, "on: the artboard, outside the group, gives no guide");
+    assert_eq!(drag(&mut s, 112.0), 112.0, "on: the square outside gives no guide");
+    assert_eq!(draw(&mut s), 112.0, "on: nor to a drawn point");
+    assert_eq!(drag(&mut s, 322.0), 320.0, "on: the square inside still does");
 }
 
 /// Smart Guides › Angle Ticks While Rotating (off by default, #12272) reaches the tools' context,
@@ -2297,9 +2619,7 @@ fn missing_glyph_protection_keeps_the_variable_font_settings_of_the_font_kept() 
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(two_axis_font().unwrap());
-    if !db.face(FROM, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    assert!(db.face(FROM, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2322,10 +2642,9 @@ fn missing_glyph_protection_keeps_the_version_of_the_font_kept() {
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(twin_font(false).unwrap());
-    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0]));
-    if !older.is_some_and(|f| f.version == TWIN_VERSIONS[0] && f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0])).unwrap();
+    assert_eq!(older.version, TWIN_VERSIONS[0]);
+    assert!(older.covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).map(|n| &mut n.kind) {
@@ -2345,10 +2664,8 @@ fn missing_glyph_protection_leaves_the_font_kept_out_of_the_warning() {
     let (from, to, c) = ("No Such Font Family", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     // The unavailable family is drawn in the fallback font, which has the character; the new font is installed and lacks it.
-    let installed = db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-    if !installed || !db.face(from, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // The fonts installed here cover other characters.
-    }
+    assert!(db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact), "{to} is bundled");
+    assert!(db.face(from, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": from})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2511,6 +2828,48 @@ fn highlight_substituted_fonts_preference_is_on_by_default_and_saved() {
     // Preferences saved before the key existed read it as on.
     let old: Prefs = serde_json::from_value(json!({"highlightAlternateGlyphs": true})).unwrap();
     assert!(old.highlight_substituted_fonts);
+}
+
+/// Preferences › Type › Invert Colors Under Selected Text: off by default and in preferences saved without it, listed in
+/// the Type category, saved with the other preferences, and only ever a boolean.
+#[test]
+fn invert_text_selection_preference_is_off_by_default_and_saved() {
+    let mut s = Session::new();
+    assert!(!s.prefs.invert_text_selection, "off by default");
+    let spec = crate::cmd::prefscmds::PREF_SPECS.iter().find(|p| p.key == "invertTextSelection").expect("listed");
+    assert_eq!((spec.category, spec.label), ("Type", "Invert Colors Under Selected Text"));
+    assert!(s.execute("prefs.set", &json!({"key": "invertTextSelection", "value": "yes"})).is_err());
+    assert!(!s.prefs.invert_text_selection, "a refused value changes nothing");
+    set_pref(&mut s, "invertTextSelection", json!(true));
+    let saved: Prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    assert!(saved.invert_text_selection);
+    let old: Prefs = serde_json::from_value(json!({"highlightAlternateGlyphs": true})).unwrap();
+    assert!(!old.invert_text_selection);
+}
+
+/// Turned on without a window that can invert colors, Invert Colors Under Selected Text is stored, and `prefs.set`,
+/// `prefs.list` and `prefs.import` say that it is inactive. Turned off, or with such a window, nothing warns.
+#[test]
+fn inverted_text_selection_warns_without_a_window_that_can_invert() {
+    let key = "invertTextSelection";
+    for (value, can_invert) in [(true, false), (true, true), (false, false)] {
+        let mut s = Session::new();
+        s.can_invert_text_selection = can_invert;
+        let warned = |reply: &Value| reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains(key)));
+        let expected = value && !can_invert;
+        let set = s.execute("prefs.set", &json!({"key": key, "value": value})).unwrap();
+        assert_eq!((&set[key], warned(&set)), (&json!(value), expected), "{set}");
+        let list = s.execute("prefs.list", &json!({})).unwrap();
+        let row = list.as_array().unwrap().iter().find(|row| row["key"] == key).unwrap();
+        assert_eq!(warned(row), expected, "{row}");
+        for imported_value in [json!(value), json!(value.to_string())] {
+            s.prefs.invert_text_selection = !value;
+            let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {key: imported_value}}).to_string();
+            let import = s.execute("prefs.import", &json!({"data": file})).unwrap();
+            assert_eq!((&import["imported"], warned(&import)), (&json!(1), expected), "{import}");
+            assert_eq!(s.prefs.invert_text_selection, value);
+        }
+    }
 }
 
 /// Preferences › Performance › Real-time Drawing and Editing (#394): off, the document isn't
@@ -3161,13 +3520,10 @@ fn low_res_proxy_eps_preference_does_not_swap_full_resolution_pixels() {
 /// and bumps open documents so type reflows. Parsing of the list is covered in `vectorcraft-text`.
 #[test]
 fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The exceptions are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::hyphenation_exceptions_preference_reaches_the_hyphenator") {
+        return;
     }
-    let _clear = Clear;
     let mut s = Session::new();
     set_pref(&mut s, "hyphenationExceptions", json!(""));
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
@@ -3486,6 +3842,33 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// User Interface › Tool Icon Size is Regular by default and in preferences saved before it existed. A larger size, once
+/// set, is saved and read back by a new session. The English name shown in Preferences sets a size too, in any letter
+/// case; a value that is no size is refused and changes nothing.
+#[test]
+fn tool_icon_size_defaults_to_regular_and_a_larger_one_survives_a_restart() {
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.tool_icon_size, "regular");
+
+    let mut first = Session::new();
+    for (size, shown) in [("large", "LARGE"), ("extraLarge", "extra large")] {
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": "regular"})).unwrap();
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": shown})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size, "the shown name in another letter case is accepted");
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": size})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size);
+        for bad in [json!("huge"), json!("extra"), json!(""), json!(true), json!(150)] {
+            assert!(first.execute("prefs.set", &json!({"key": "toolIconSize", "value": bad})).is_err(), "{bad}");
+            assert_eq!(first.prefs.tool_icon_size, size, "{bad} left the preference as it was");
+        }
+        let mut restarted = Session::new();
+        restarted.apply_prefs(serde_json::from_value(first.prefs.to_json()).unwrap());
+        assert_eq!(restarted.execute("prefs.get", &json!({"key": "toolIconSize"})).unwrap(), json!(size));
+        restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+        assert_eq!(restarted.prefs.tool_icon_size, "regular");
+    }
 }
 
 /// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key

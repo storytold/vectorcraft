@@ -10,7 +10,7 @@ use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
-use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
+use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
 pub const SYMBOL_SIZES: &str = "symbolSizes";
@@ -113,6 +113,13 @@ impl Document {
     pub fn resolve_text_inline(&self, t: &mut TextObject) -> bool {
         let bounds = self.inline_bounds();
         resolve_runs(t, &|name| bounds.bounds(name))
+    }
+
+    /// Fill in the art bounds of the inline graphics in `runs` ([`Self::inline_art_bounds`]), such
+    /// as copied type read from JSON, which holds none; returns whether any changed.
+    pub fn resolve_runs_inline(&self, runs: &mut [TextRun]) -> bool {
+        let bounds = self.inline_bounds();
+        fill_bounds(runs, &|name| bounds.bounds(name))
     }
 
     /// Resolve the inline graphics of every text object in the document (after opening a document
@@ -262,18 +269,25 @@ fn stale_by(t: &TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
 /// Gives `t`'s inline graphics the bounds `bounds` gives their symbols; returns whether any changed
 /// (the text's cached layout is then cleared).
 fn resolve_runs(t: &mut TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
+    let changed = fill_bounds(&mut t.runs, bounds);
+    if changed {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+        t.cached_ink = None;
+    }
+    changed
+}
+
+/// Gives the inline graphics in `runs` the bounds `bounds` gives their symbols; returns whether any
+/// changed.
+fn fill_bounds(runs: &mut [TextRun], bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
     let mut changed = false;
-    for a in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+    for a in runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
         let b = bounds(&a.symbol);
         if a.bounds != b {
             a.bounds = b;
             changed = true;
         }
-    }
-    if changed {
-        t.cached_bounds = None;
-        t.cached_baselines.clear();
-        t.cached_ink = None;
     }
     changed
 }

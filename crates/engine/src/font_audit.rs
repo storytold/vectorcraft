@@ -53,6 +53,26 @@ pub struct NamedOutlineIssue {
     pub message: String,
     pub detail: String,
 }
+
+/// A prepared outline in the selected weight master family. An unavailable drawing is left empty.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterOutline {
+    pub character: char,
+    pub index: Option<usize>,
+    pub outline: Option<BezPath>,
+}
+
+/// The selected pair of prepared master outlines, with the other sources available for comparison.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterCompatibility {
+    pub base: char,
+    pub sources: Vec<char>,
+    pub regular: MasterOutline,
+    pub comparison: MasterOutline,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutlineAudit {
@@ -211,12 +231,38 @@ pub fn outline_audit(
     margin: u16,
     features: &Features,
 ) -> Result<OutlineAudit, String> {
+    outline_audit_with_master(doc, sequence, baseline, auto_space, margin, features, None).map(|(audit, _)| audit)
+}
+
+struct MasterFamily {
+    base: char,
+    sources: Vec<char>,
+    comparison: char,
+}
+
+fn requested_master_family(features: &Features, base: char, source: Option<char>) -> Result<MasterFamily, String> {
+    let sources = features.metric_masters()?.remove(&base).ok_or("Choose a regular glyph with weight masters.")?;
+    let comparison =
+        source.or_else(|| sources.first().copied()).filter(|source| sources.contains(source)).ok_or("Choose a source of the regular glyph.")?;
+    Ok(MasterFamily { base, sources, comparison })
+}
+
+fn outline_audit_with_master(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    margin: u16,
+    features: &Features,
+    master: Option<(char, Option<char>)>,
+) -> Result<(OutlineAudit, Option<MasterCompatibility>), String> {
     if baseline > 1000 {
         return Err("Use an integer baseline from 0 to 1,000.".into());
     }
     if margin > 500 {
         return Err("Use an integer margin from 0 to 500.".into());
     }
+    let master_family = master.map(|(base, source)| requested_master_family(features, base, source)).transpose()?;
     let doc = &*doc.without_edit_modes();
     let mapped = glyph_artboards(doc, sequence)?;
     let named = named_glyph_artboards(doc)?;
@@ -334,13 +380,18 @@ pub fn outline_audit(
         }
     }
     component_error = component_error.or(metric_error);
-    if weight_error.is_none() {
+    let master_view = if weight_error.is_none() {
         // Every glyph of a weight rule has an artboard once the rules read without an error.
         for ch in features.composed_metric_masters(&composed, features.weight_master_families()) {
             issues.add_error(ch, &format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}"));
         }
+        // Capture only the requested pair before the export comparison removes unavailable sources.
+        let view = master_family.map(|family| master_compatibility(family, &letters, &components, &issues, &indices));
         compare_masters(&mut letters, &components, &mut issues);
-    }
+        view
+    } else {
+        None
+    };
     if let Some(mut unbuilt) = unbuilt {
         let exports = weight_error.is_none() && component_error.is_none() && issues.0.iter().all(|(_, message, _)| NON_BLOCKING.contains(message));
         // The bearing of a usable glyph is checked whatever the other glyphs report.
@@ -362,7 +413,7 @@ pub fn outline_audit(
         .map(|(character, message, detail)| OutlineIssue { character, index: indices[&character], message: message.into(), detail })
         .collect();
     issues.sort_by(|a, b| (a.index, &a.message, &a.detail).cmp(&(b.index, &b.message, &b.detail)));
-    Ok(OutlineAudit { issues, named_issues, variation_error, weight_error, component_error })
+    Ok((OutlineAudit { issues, named_issues, variation_error, weight_error, component_error }, master_view))
 }
 
 /// Audit named and nominal artwork with the same source traversal, then return the nominal data for
@@ -811,20 +862,34 @@ fn uses_unknown_bearing(components: &str, target: char, bearings: &Bearings) -> 
         && sources.iter().any(|&source| source != target && bearings.unknown.contains(&source))
 }
 
+/// Whether the existing export comparison can use this prepared outline.
+fn usable_master(ch: char, path: &BezPath, components: &Components, issues: &Issues) -> bool {
+    !issues.blocks(ch)
+        && !components.skipped.contains(&ch)
+        && !components.metric.contains(&ch)
+        && !path.is_empty()
+        && path.subpaths().all(|contour| has_extent(contour.bounding_box()))
+}
+
+fn master_compatibility(
+    family: MasterFamily,
+    letters: &Letters,
+    components: &Components,
+    issues: &Issues,
+    indices: &BTreeMap<char, usize>,
+) -> MasterCompatibility {
+    let outline = |character| MasterOutline {
+        character,
+        index: indices.get(&character).copied(),
+        outline: letters.glyphs.get(&character).filter(|(path, _)| usable_master(character, path, components, issues)).map(|(path, _)| path.clone()),
+    };
+    MasterCompatibility { base: family.base, sources: family.sources, regular: outline(family.base), comparison: outline(family.comparison) }
+}
+
 /// Compares each usable glyph with its usable weight masters and lists the masters left out.
 fn compare_masters(letters: &mut Letters, components: &Components, issues: &mut Issues) {
-    let usable: BTreeSet<char> = letters
-        .glyphs
-        .iter()
-        .filter(|&(&ch, (path, _))| {
-            !issues.blocks(ch)
-                && !components.skipped.contains(&ch)
-                && !components.metric.contains(&ch)
-                && !path.is_empty()
-                && path.subpaths().all(|contour| has_extent(contour.bounding_box()))
-        })
-        .map(|(&ch, _)| ch)
-        .collect();
+    let usable: BTreeSet<char> =
+        letters.glyphs.iter().filter(|&(&ch, (path, _))| usable_master(ch, path, components, issues)).map(|(&ch, _)| ch).collect();
     let usable = |ch: char| usable.contains(&ch);
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
@@ -898,9 +963,24 @@ const TEXT_FEATURES: [(&str, &str); 4] = [
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     const CMD: &str = "document.auditFontOutlines";
     let options = p.as_object().ok_or_else(|| bad(CMD, "Specify font audit options."))?;
-    if options.keys().any(|key| !matches!(key.as_str(), "sequence" | "baseline" | "autoSpace" | "margin" | "features")) {
+    if options
+        .keys()
+        .any(|key| !matches!(key.as_str(), "sequence" | "baseline" | "autoSpace" | "margin" | "features" | "masterCharacter" | "masterSource"))
+    {
         return Err(bad(CMD, "Unknown font audit option."));
     }
+    let master = p
+        .get("masterCharacter")
+        .map(|value| value.as_str().and_then(single_char).ok_or_else(|| bad(CMD, "Choose a regular glyph with weight masters.")))
+        .transpose()?;
+    let source = p
+        .get("masterSource")
+        .map(|value| value.as_str().and_then(single_char).ok_or_else(|| bad(CMD, "Choose a source of the regular glyph.")))
+        .transpose()?;
+    if source.is_some() && master.is_none() {
+        return Err(bad(CMD, "Choose a regular glyph with weight masters."));
+    }
+    let master = master.map(|base| (base, source));
     let explicit = match p.get("features") {
         None => None,
         Some(Value::Object(features)) => {
@@ -970,8 +1050,13 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
             Some(_) => return Err(bad(CMD, "trueTypeBearings must be a boolean.")),
         };
     }
-    let audit = outline_audit(doc, sequence.unwrap_or_default(), baseline, auto_space, margin, &features).map_err(|error| bad(CMD, error))?;
-    Ok(json!(audit))
+    let (audit, master_view) = outline_audit_with_master(doc, sequence.unwrap_or_default(), baseline, auto_space, margin, &features, master)
+        .map_err(|error| bad(CMD, error))?;
+    let mut result = json!(audit);
+    if let Some(view) = master_view {
+        result["masterCompatibility"] = json!(view);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1015,6 +1100,51 @@ mod tests {
 
     fn audit(doc: &Document, auto_space: bool, features: &Features) -> crate::Result<OutlineAudit> {
         outline_audit(doc, "", 800, auto_space, 50, features).map_err(|error| bad("audit", error))
+    }
+
+    #[test]
+    fn master_view_uses_the_same_prepared_outlines_and_audit() -> crate::Result<()> {
+        let doc = glyph_doc(
+            &["A", "B", "C"],
+            vec![shapes::rectangle(Rect::new(100., 100., 300., 300.)), polygon(&[(740., 100.), (960., 100.), (960., 340.)])],
+        )?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"weightMasters": "A=B", "intermediateMasters": {"600": "A=C"}});
+        let report = session.execute("document.auditFontOutlines", &json!({"features": features}))?;
+        assert!(report.get("masterCompatibility").is_none());
+        let mut compared =
+            session.execute("document.auditFontOutlines", &json!({"features": features, "masterCharacter": "A", "masterSource": "B"}))?;
+        let view: MasterCompatibility =
+            serde_json::from_value(compared["masterCompatibility"].clone()).map_err(|error| bad("audit", error.to_string()))?;
+        assert_eq!(view.base, 'A');
+        assert_eq!(view.regular.index, Some(0));
+        assert_eq!(view.comparison.character, 'B');
+        assert_eq!(view.comparison.index, Some(1));
+        let (Some(regular), Some(master)) = (&view.regular.outline, &view.comparison.outline) else {
+            return Err(bad("audit", "Expected both prepared drawings."));
+        };
+        assert_ne!(regular.elements().len(), master.elements().len(), "the unmatched outlines remain visible");
+        compared.as_object_mut().ok_or_else(|| bad("audit", "Expected a report."))?.remove("masterCompatibility");
+        assert_eq!(compared, report, "the ordinary audit result is unchanged");
+        let missing = session.execute("document.auditFontOutlines", &json!({"features": features, "masterCharacter": "A", "masterSource": "C"}))?;
+        let view: MasterCompatibility =
+            serde_json::from_value(missing["masterCompatibility"].clone()).map_err(|error| bad("audit", error.to_string()))?;
+        assert_eq!(view.comparison.character, 'C');
+        assert_eq!(view.comparison.index, Some(2));
+        assert!(view.comparison.outline.is_none(), "an empty master must not invent a contour");
+        assert!(session.execute("document.auditFontOutlines", &json!({"features": features, "masterCharacter": "A", "masterSource": "Z"})).is_err());
+        assert!(session.execute("document.auditFontOutlines", &json!({"features": features, "masterCharacter": "Z"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn master_view_identifies_families_with_a_reused_source() {
+        let features = Features { weight_masters: "A=B,C=B".into(), ..Default::default() };
+        let first = requested_master_family(&features, 'A', None).unwrap();
+        let second = requested_master_family(&features, 'C', Some('B')).unwrap();
+        assert_eq!((first.base, first.comparison), ('A', 'B'));
+        assert_eq!((second.base, second.comparison), ('C', 'B'));
     }
 
     #[test]

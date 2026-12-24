@@ -125,10 +125,13 @@ fn png_options_resolution_background_interlace_and_anti_aliasing() {
         json!({"ppi": "high"}),
         json!({"ppi": 0}),
         json!({"ppi": -72}),
+        json!({"scale": 0}),
+        json!({"scale": -2}),
     ] {
         let mut p = bad.clone();
         p["format"] = json!("png");
         assert!(s.execute("document.export", &p).is_err(), "{bad}");
+        assert!(s.execute("document.serialize", &p).is_err(), "serialize {bad}");
     }
 }
 
@@ -401,7 +404,7 @@ fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
 }
 
 /// PDF 1.3 export flattens a large transparent Bitmap Rasterize on the image's own pixels: the
-/// 40% black art is white on the page and the opaque art stays black.
+/// cleared 40% black art is left open and the opaque art stays black.
 #[test]
 fn pdf_1_3_flattening_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
     let mut s = large_transparent_bitmap(false);
@@ -414,7 +417,7 @@ fn pdf_1_3_flattening_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
         .unwrap();
     s.execute("document.open", &json!({"name": "large.pdf", "dataBase64": pdf["dataBase64"]})).unwrap();
     let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
-    assert_eq!(png.get_pixel(50, 50).0, [255; 4], "PDF 1.3 fills the cleared art with opaque white inside the flattened region");
+    assert_eq!(png.get_pixel(50, 50).0, [0; 4], "PDF 1.3 leaves the cleared art open");
     assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "PDF 1.3 keeps the opaque black art");
 }
 
@@ -1393,7 +1396,7 @@ fn black_output_rich_covers_ink_plane_documents_and_leaves_cmyk_exports_alone() 
     s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 30, "y": 0, "width": 10, "height": 20})).unwrap();
-    s.execute("transparency.set", &json!({"blendMode": "multiply"})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
     let png =
         |s: &mut Session| rgba(&b64(&s.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap())).get_pixel(10, 10).0;
     let cmyk = |s: &mut Session, format: &str| b64(&s.execute("document.export", &json!({"format": format, "colorModel": "cmyk"})).unwrap());
@@ -1634,6 +1637,31 @@ fn raster_pixel_size_clamping_reports_the_requested_and_written_size() {
             let note = format!("{axis} {requested} px needs {limit} pixels per point: artboard 1 was written {written} px {direction}");
             assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
         }
+    }
+}
+
+#[test]
+fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
+    let mut s = session(8.0, 4.0, 1);
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 8, "height": 4})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for command in ["document.export", "document.serialize", "document.exportSelection"] {
+        for (extra, key, requested) in
+            [(json!({"ppi": 10000}), "ppi", 10000), (json!({"scale": 100}), "scale", 100), (json!({"ppi": 10000, "scale": 1}), "ppi", 10000)]
+        {
+            let mut p = json!({"format": "png"});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute(command, &p).unwrap();
+            assert_eq!(rgba(&b64(&r)).dimensions(), (512, 256), "{command} {p}");
+            let note = format!("{key} {requested} needs more than 64 pixels per point: artboard 1 was written 512 × 256 px");
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{command} {p}: {r}");
+        }
+    }
+    // At the limit, or when `width` wins over them, nothing is said about `ppi` or `scale`.
+    for p in [json!({"format": "png", "scale": 64}), json!({"format": "png", "ppi": 4608}), json!({"format": "png", "width": 16, "ppi": 10000})] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
     }
 }
 

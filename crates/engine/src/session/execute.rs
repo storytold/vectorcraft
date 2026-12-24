@@ -220,6 +220,8 @@ impl Session {
         let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
+        // The Repeater new Repeaters start from keeps the settings it has before the command.
+        cmd::repeater::last::refresh(self);
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
@@ -418,6 +420,10 @@ impl Session {
             && let Some(gesture) = gesture
         {
             self.drop_gesture_after_history(gesture);
+        }
+        // An edit from outside a plug-in's tool ends the tool's gesture at once.
+        if self.depth == 0 && self.plugin_tool_gesture_outdated() {
+            self.drop_plugin_tool_gesture();
         }
         if self.depth == 0 {
             self.plugin_events_after_command();
@@ -640,7 +646,7 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = unchanged_font_settings(id, &r);
+        let unchanged_settings = unchanged_font_settings(id, &r) || (id == cmd::newtype::ID && cmd::newtype::only_reads(params));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
@@ -730,7 +736,8 @@ impl Session {
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
-    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
+    /// `data` in `object.repeater.make`, reads as
     /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
     /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -866,10 +873,15 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params).
+            // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
+            // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
                 for (k, v) in m {
+                    if k == "keep" && note.contains_key(k) {
+                        continue;
+                    }
                     if let (Some(Value::Object(resolved)), Value::Object(given)) = (note.get_mut(k), v) {
                         for (gk, gv) in given {
                             if !gv.is_null() || !resolved.contains_key(gk) {
@@ -917,10 +929,12 @@ impl Session {
         let active = self.active().map(|d| d.uid);
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
+        let repeater_last = self.repeater_last.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
                 self.swatch_renames = swatch_renames;
+                self.repeater_last = repeater_last;
                 self.depth = 0;
                 self.journal_note.clear();
                 self.batch_step_prefix = None;

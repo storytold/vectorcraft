@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, 
 
 use super::super::brushsym::{natural_size, place_xf};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, id_param, str_param};
-use super::{layouts_valid, repeaters, replacing, validate_containing, validate_template_sources};
+use super::{fit_hex_cell, layouts_valid, repeaters, replacing, validate_containing, validate_template_sources};
 
 const LIST: &str = "object.repeater.sources";
 const EDIT: &str = "object.repeater.editSources";
@@ -134,17 +134,28 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     if proposal == original {
         return Ok(source_list(id, &original));
     }
-    if let RepeatKind::Repeater(grid) = &proposal.kind {
-        validate_template_sources(&proposal, grid, doc, EDIT)?;
+    if let Some(index) = added {
+        Arc::make_mut(&mut proposal.source[index]).id = NodeId(doc.peek_next_id());
     }
-    let staged = replacing(doc, id, &proposal);
+    let mut staged = replacing(doc, id, &proposal);
+    if added.is_some() {
+        staged.alloc_id();
+    }
+    if let RepeatKind::Repeater(grid) = &proposal.kind {
+        let mut grid = grid.clone();
+        fit_hex_cell(&proposal, &mut grid, &staged, EDIT)?;
+        proposal.kind = RepeatKind::Repeater(grid);
+        validate_template_sources(&proposal, &staged, EDIT)?;
+        let node = staged.node_mut(id).ok_or_else(|| bad(EDIT, "the Repeater no longer exists"))?;
+        node.kind = NodeKind::Repeat(proposal.clone());
+    }
     validate_containing(doc, &staged, &[id], EDIT)?;
     if !layouts_valid(&staged, &[id]) {
         return Err(bad(EDIT, "the source list exceeds the Repeater layout limits"));
     }
     s.edit("Edit Repeater Sources", |doc, _| {
-        if let Some(index) = added {
-            Arc::make_mut(&mut proposal.source[index]).id = doc.alloc_id();
+        if added.is_some() {
+            doc.alloc_id();
         }
         let answer = source_list(id, &proposal);
         let node = doc.node_mut(id).ok_or_else(|| bad(EDIT, "the Repeater no longer exists"))?;

@@ -341,6 +341,216 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// A clip group whose clipping path lies away from its art is needless though the clipping path
+/// also holds a symbol instance over the art, which adds nothing to the region. So is one whose
+/// clipping path is that instance alone.
+#[test]
+fn a_clip_group_is_needless_when_only_an_instance_in_its_clipping_path_meets_the_art() {
+    for square in [true, false] {
+        let mut s = session();
+        let art = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+        s.edit("t", |d, _| {
+            let away = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+            let xf = craft_geom::Affine::translate((225.0, 225.0));
+            let over = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+            let members = [square.then_some(away), Some(over)].into_iter().flatten().map(std::sync::Arc::new).collect();
+            let mask = Node::group(d.alloc_id(), members);
+            let clip = d.alloc_id();
+            d.wrap(&[art], |c| {
+                let children = std::iter::once(std::sync::Arc::new(mask)).chain(c).collect();
+                Node::new(clip, NodeKind::Group { children, clip: true })
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), 1, "a square beside the instance: {square}");
+    }
+}
+
+/// Clipped art is measured where its live effects draw it: a clip group shows art that a Transform
+/// effect moves into its clipping path, and hides part of art that one moves out of it.
+#[test]
+fn a_clip_group_is_kept_when_an_effect_moves_its_art_across_the_clipping_path() {
+    // The last art is drawn past the clipping path, off its other side.
+    for (x, move_h, needless) in [(200.0, -190.0, 0), (5.0, 20.0, 0), (200.0, -400.0, 1)] {
+        let mut s = session();
+        let mask = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+        change(&mut s, mask, |n| *n.appearance = Appearance::default());
+        let art = rect(&mut s, x, 10.0, 10.0, 10.0);
+        let clip = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), 1, "art at {x} without an effect");
+        s.execute("effect.apply", &json!({"ids": [art.0], "effect": "distort.transform", "item": null, "params": {"moveH": move_h}})).unwrap();
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), needless, "art at {x} moved by {move_h}");
+        s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+        assert_eq!(node(&s, clip).is_some(), needless == 0, "art at {x} moved by {move_h}");
+    }
+}
+
+/// An object beside the artboard that a Transform effect draws on it is not off the artboards.
+#[test]
+fn an_object_an_effect_moves_onto_the_artboard_is_not_off_it() {
+    // Moved onto the artboard, then past it.
+    for (move_h, off) in [(-500, 0), (-800, 1)] {
+        let mut s = session();
+        let art = rect(&mut s, 600.0, 10.0, 10.0, 10.0);
+        assert_eq!(found(&mut s, "offArtboard", "document"), 1);
+        s.execute("effect.apply", &json!({"ids": [art.0], "effect": "distort.transform", "item": null, "params": {"moveH": move_h}})).unwrap();
+        assert_eq!(found(&mut s, "offArtboard", "document"), off, "moved by {move_h}");
+    }
+}
+
+/// Move what `id` draws right by `by` with a Transform effect.
+fn move_by_effect(s: &mut Session, id: NodeId, by: f64) {
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "item": null, "params": {"moveH": by}})).unwrap();
+}
+
+/// An unpainted 20 pt square at (`x`, 0) that clips a 10 pt square at (10, 5) → (the clipping
+/// path, the clip group).
+fn clipped_square(s: &mut Session, x: f64) -> (NodeId, NodeId) {
+    let mask = rect(s, x, 0.0, 20.0, 20.0);
+    change(s, mask, |n| *n.appearance = Appearance::default());
+    let art = rect(s, 10.0, 5.0, 10.0, 10.0);
+    (mask, wrap_all(s, &[mask, art], |children| NodeKind::Group { children, clip: true }))
+}
+
+/// Put `art` in a clip group whose clipping path is an unpainted rectangle at (0, 0), 30 pt wide and
+/// high.
+fn clip_at_origin(s: &mut Session, art: NodeId) -> NodeId {
+    let outer = rect(s, 0.0, 0.0, 30.0, 30.0);
+    change(s, outer, |n| *n.appearance = Appearance::default());
+    wrap_all(s, &[outer, art], |children| NodeKind::Group { children, clip: true })
+}
+
+/// A nested clip group is measured by the region it shows once a Transform effect has moved its
+/// clipping path, on its own or in a group: Fix keeps the clip group around it, and a clip group
+/// whose clipping path starts off the artboard.
+#[test]
+fn art_shown_by_a_clipping_path_an_effect_moves_is_kept() {
+    for grouped in [false, true] {
+        for (moved, needless) in [(false, 1), (true, 0)] {
+            let mut s = session();
+            let (mask, inner) = clipped_square(&mut s, 200.0);
+            let art = if grouped { wrap(&mut s, inner, plain_group) } else { inner };
+            let outer = clip_at_origin(&mut s, art);
+            if moved {
+                move_by_effect(&mut s, mask, -190.0);
+            }
+            let what = format!("in a group: {grouped}, moved: {moved}");
+            assert_eq!(found(&mut s, "needlessClipGroups", "document"), needless, "{what}");
+            s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+            assert_eq!(node(&s, outer).is_some(), moved, "{what}");
+        }
+    }
+    let mut s = session();
+    let (mask, _) = clipped_square(&mut s, 600.0);
+    assert_eq!(found(&mut s, "offArtboard", "document"), 1);
+    move_by_effect(&mut s, mask, -590.0);
+    assert_eq!(found(&mut s, "offArtboard", "document"), 0, "the clipping path moved onto the artboard");
+
+    // What a hidden member's effect would draw on the artboard does not show.
+    let mut s = session();
+    let ids = [rect(&mut s, 600.0, 0.0, 20.0, 20.0), rect(&mut s, 600.0, 40.0, 20.0, 20.0)];
+    move_by_effect(&mut s, ids[0], -590.0);
+    change(&mut s, ids[0], |n| n.visible = false);
+    wrap_all(&mut s, &ids, plain_group);
+    assert_eq!(found(&mut s, "offArtboard", "document"), 1, "hidden");
+}
+
+/// Art is kept when the region a clip group in a live object or a symbol shows is not known: type
+/// with a Transform effect clips there.
+#[test]
+fn art_with_a_clip_that_cannot_be_measured_is_kept() {
+    for in_symbol in [false, true] {
+        for typed in [false, true] {
+            let mut s = session();
+            let mask = if typed {
+                id_of(&s.execute("text.create", &json!({"x": 600, "y": 20, "text": "H", "size": 20})).unwrap())
+            } else {
+                rect(&mut s, 600.0, 0.0, 20.0, 20.0)
+            };
+            let art = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+            let clip = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
+            if typed {
+                move_by_effect(&mut s, mask, -590.0);
+            }
+            let live = wrap(&mut s, clip, |children| NodeKind::Intertwine { children });
+            if in_symbol {
+                s.edit("t", |d, _| {
+                    let art = std::sync::Arc::new(d.node(live).unwrap().clone());
+                    let art = std::sync::Arc::new(Node::group(d.alloc_id(), vec![art]));
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art, dynamic: false });
+                    d.node_mut(live).unwrap().kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let off = usize::from(!typed);
+            assert_eq!(found(&mut s, "offArtboard", "document"), off, "in a symbol: {in_symbol}, type: {typed}");
+            clip_at_origin(&mut s, live);
+            assert_eq!(found(&mut s, "needlessClipGroups", "document"), off, "in a symbol: {in_symbol}, type: {typed}");
+        }
+    }
+}
+
+/// Type on a path clips by its glyphs, which stand above the path: art over the glyphs that does
+/// not touch the path is shown, and art above them is not.
+#[test]
+fn a_clip_group_is_kept_when_only_the_glyphs_of_type_on_a_path_meet_the_art() {
+    for (y, needless) in [(180.0, 0), (20.0, 1)] {
+        let mut s = session();
+        let art = rect(&mut s, 20.0, y, 300.0, 5.0);
+        let base = line(&mut s, &[(20.0, 200.0), (320.0, 200.0)]);
+        let made = s.execute("text.createInPath", &json!({"path": base.0, "mode": "onPath", "text": "HHHHHH", "size": 60})).unwrap();
+        let text = id_of(&made);
+        select(&mut s, &[art, text]);
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), needless, "art at {y}");
+    }
+}
+
+/// The clipping path of a clip group stays, though on its own it is a clip group that hides its art,
+/// an empty group or an empty compound path: without it the next object would clip.
+#[test]
+fn a_clipping_path_is_not_removed_as_a_needless_container() {
+    let empty = [
+        ("needlessClipGroups", NodeKind::Group { children: vec![], clip: true }),
+        ("needlessGroups", NodeKind::Group { children: vec![], clip: false }),
+        ("needlessCompounds", NodeKind::Compound { children: vec![], rule: FillRule::NonZero }),
+    ];
+    for (kind, container) in empty {
+        for clips in [false, true] {
+            let mut s = session();
+            let first = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+            change(&mut s, first, |n| *n = Node::new(n.id, container.clone()));
+            let art = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+            if clips {
+                wrap_all(&mut s, &[first, art], |children| NodeKind::Group { children, clip: true });
+            }
+            assert_eq!(found(&mut s, kind, "document"), usize::from(!clips || kind == "needlessClipGroups"), "{kind}, clips: {clips}");
+        }
+    }
+
+    // A nested clip group clips by its own clipping path, whatever it clips itself.
+    let mut s = session();
+    let shown = rect(&mut s, 195.0, 0.0, 30.0, 30.0);
+    let (_, inner) = clipped_square(&mut s, 200.0);
+    let outer = wrap_all(&mut s, &[inner, shown], |children| NodeKind::Group { children, clip: true });
+    s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+    assert_eq!(node(&s, outer).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [inner, shown]);
+}
+
+/// A compound path draws its paths shown or hidden, so the one path that takes its place is shown.
+#[test]
+fn the_path_of_a_needless_compound_path_is_shown() {
+    let mut s = session();
+    make_issue(&mut s, "needlessCompounds");
+    let path = s.doc().unwrap().doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    change(&mut s, path, |n| n.visible = false);
+    select(&mut s, &[]);
+    s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessCompounds"], "scope": "document"})).unwrap();
+    assert!(node(&s, path).unwrap().visible);
+}
+
 /// The pixel at (100, 100) of the document drawn on white.
 fn pixel(s: &Session) -> [u8; 4] {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };

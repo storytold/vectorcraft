@@ -107,6 +107,32 @@ pub struct Appearance {
     pub contents_index: Option<usize>,
 }
 
+/// Give `g` the exact vector and freeform points of `o` where each is within rounding (1e-6 pt) of
+/// them. A radial, conic or diamond gradient's extent across its vector (the vector's length times
+/// the aspect) has to be that near too. Aspects of opposite signs, which turn a conic gradient
+/// opposite ways, are never that near.
+pub(crate) fn snap_gradient(g: &mut vectorcraft_color::GradientPaint, o: &vectorcraft_color::GradientPaint) {
+    use vectorcraft_color::GradientKind::{Conic, Diamond, Radial};
+    let has_extent = matches!(g.gradient.kind, Radial | Conic | Diamond);
+    let across = |geom: &vectorcraft_color::GradientGeom| (geom.end - geom.start) * geom.aspect;
+    if let (Some(ga), Some(go)) = (&mut g.geom, &o.geom)
+        && ga.start.distance(go.start) <= 1e-6
+        && ga.end.distance(go.end) <= 1e-6
+        && (ga.aspect - go.aspect).abs() <= 1e-6
+        && (!has_extent || (across(ga) - across(go)).hypot() <= 1e-6)
+        && ga.aspect.is_sign_negative() == go.aspect.is_sign_negative()
+        && ga.focal_point().distance(go.focal_point()) <= 1e-6
+    {
+        *ga = *go;
+    }
+    if let (Some(fa), Some(fo)) = (&mut g.freeform, &o.freeform)
+        && fa.points.len() == fo.points.len()
+        && fa.points.iter().zip(&fo.points).all(|(p, q)| p.at.distance(q.at) <= 1e-6)
+    {
+        fa.points.iter_mut().zip(&fo.points).for_each(|(p, q)| p.at = q.at);
+    }
+}
+
 impl Appearance {
     /// Illustrator's "basic appearance": one fill below one stroke.
     pub fn basic(fill: Paint, stroke: Paint, width: f64) -> Self {
@@ -420,20 +446,7 @@ impl Appearance {
         }
         let mut a = self.clone();
         for (g, o) in a.gradients_mut().zip(other.gradients()) {
-            if let (Some(ga), Some(go)) = (&mut g.geom, &o.geom)
-                && ga.start.distance(go.start) <= 1e-6
-                && ga.end.distance(go.end) <= 1e-6
-                && (ga.aspect - go.aspect).abs() <= 1e-6
-                && ga.focal_point().distance(go.focal_point()) <= 1e-6
-            {
-                *ga = *go;
-            }
-            if let (Some(fa), Some(fo)) = (&mut g.freeform, &o.freeform)
-                && fa.points.len() == fo.points.len()
-                && fa.points.iter().zip(&fo.points).all(|(p, q)| p.at.distance(q.at) <= 1e-6)
-            {
-                fa.points.iter_mut().zip(&fo.points).for_each(|(p, q)| p.at = q.at);
-            }
+            snap_gradient(g, o);
         }
         a == *other
     }

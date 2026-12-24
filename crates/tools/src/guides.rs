@@ -1,5 +1,6 @@
-//! Smart Guides: snapping to anchors, path segments (for dragged anchors, drawn points and a
-//! transform tool's reference point), object bounds (edges/centres), artboards, with the magenta
+//! Smart Guides: snapping to anchors, path segments and their middles (for dragged anchors, drawn
+//! points and a transform tool's reference point), the corners and the middles of the sides of
+//! turned images, placed files, type and symbol instances, object bounds (edges/centres), artboards, with the magenta
 //! construction lines and labels Illustrator users expect. Preferences › Smart Guides sets their
 //! colour, which of them show ([`GuideStyle`]), how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
 //! guides drawn points land on (`ToolContext::construction_angles`).
@@ -49,18 +50,21 @@ impl HandleHover {
 
 mod bitangent;
 pub(crate) mod level;
+mod moved;
 mod snap;
 mod targets;
 pub(crate) mod ticks;
+mod touch;
 
 pub(crate) use bitangent::TangentLine;
+pub(crate) use moved::{Landing, MovedArt, Search};
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
 pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
 use targets::Kind;
-pub use targets::Targets;
 pub(crate) use targets::{ArtWithoutGuides, ShownTargets};
+pub use targets::{SnapArt, SnapScope, Targets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};
 
@@ -72,6 +76,7 @@ pub(crate) struct RotationEdges {
     selected: NodeId,
     visible: Option<Rect>,
     trim: u64,
+    scope: SnapScope,
     targets: Option<Targets>,
     /// The original remains a target when Alt rotates a copy.
     copy_targets: Option<Targets>,
@@ -100,7 +105,15 @@ impl RotationEdges {
         if original.is_empty() {
             return None;
         }
-        Some(Self { original, selected: id, visible: None, trim: vectorcraft_effects::stroke::trim_key(), targets: None, copy_targets: None })
+        Some(Self {
+            original,
+            selected: id,
+            visible: None,
+            trim: vectorcraft_effects::stroke::trim_key(),
+            scope: SnapScope::default(),
+            targets: None,
+            copy_targets: None,
+        })
     }
 
     pub(crate) fn overlays(&mut self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
@@ -109,9 +122,10 @@ impl RotationEdges {
         }
         let visible = snap::visible(cx);
         let trim = vectorcraft_effects::stroke::trim_key();
-        if self.visible != visible || self.trim != trim {
+        if self.visible != visible || self.trim != trim || self.scope != cx.snap_scope {
             self.visible = visible;
             self.trim = trim;
+            self.scope = cx.snap_scope;
             self.targets = None;
             self.copy_targets = None;
         }
@@ -135,7 +149,7 @@ pub struct GuideStyle {
     pub color: [u8; 3],
     /// Alignment Guides: the lines along the edges and centres the art lines up with.
     pub lines: bool,
-    /// Anchor/Path Labels: "anchor", "center", "path", "align"…
+    /// Anchor/Path Labels: "anchor", "center", "corner", "midpoint", "path", "align"…
     pub labels: bool,
 }
 

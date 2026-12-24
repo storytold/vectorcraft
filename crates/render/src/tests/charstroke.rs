@@ -318,3 +318,285 @@ fn cached_character_strokes_draw_what_uncached_ones_draw() {
         assert!(plain.iter().any(|&c| c < 128), "{zoom}×: the strokes show");
     }
 }
+
+/// A mitered character stroke can paint past its type's visual bounds. The bounds that culling and
+/// offscreen images use leave room for it in symbols, live objects and clip groups, as they do for
+/// the type itself. Bounds of the drawn art, and type that stays in its box, get no such room.
+#[test]
+fn cull_bounds_leave_room_for_the_miters_of_type_inside_other_objects() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let _fonts = fonts_steady();
+    let mitered = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    for (style, spikes) in [(mitered, true), (CharStyle::default(), false)] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut type_at = |x: f64| {
+            let mut t = TextObject::point(Point::new(x, 100.0), "V", CharStyle { size: 40.0, ..style.clone() });
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+            Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))
+        };
+        let (first, second) = (type_at(40.0), type_at(200.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: first.clone() });
+        let instance =
+            |d: &mut Document, symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let placed = instance(&mut d, "Type");
+        d.symbols.push(Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(placed.clone()) });
+        let nested = instance(&mut d, "Nested");
+        let mut clip = Node::group(d.alloc_id(), vec![first.clone(), second.clone()]);
+        clip.set_clips(true);
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: vec![first.clone()],
+            kind: Box::new(warp),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let blend = NodeKind::Blend { children: vec![first.clone(), second], spec: Default::default() };
+        let repeat = NodeKind::Repeat(RepeatSpec::radial(vec![first.clone()], 4, Some(40.0)));
+        let of_instances = NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(placed.clone())], 4, Some(40.0)));
+        let mut objects = vec![("symbol", placed), ("nested symbol", nested), ("clip group", clip)];
+        for (name, kind) in [("envelope", envelope), ("blend", blend), ("repeat", repeat), ("repeat of a symbol", of_instances)] {
+            objects.push((name, Node::new(d.alloc_id(), kind)));
+        }
+
+        let symbols = d.symbol_boxes();
+        let visual = first.visual_bounds_with(&symbols).unwrap();
+        let room = visual.x0 - crate::fx::cull_bounds(&symbols, &first).unwrap().x0;
+        assert_eq!(room > 30.0, spikes, "the type's own bounds leave {room} pt past the stroke's half weight");
+        for (name, n) in &objects {
+            let visual = n.visual_bounds_with(&symbols).unwrap();
+            let culled = crate::fx::cull_bounds(&symbols, n).unwrap();
+            if spikes {
+                let grown = visual.inflate(room - 1e-6, room - 1e-6);
+                assert!(culled.contains_rect(grown), "{name}: {culled:?} leaves the type's {room} pt past {visual:?}");
+            } else if matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Group { .. } | NodeKind::Envelope { .. }) {
+                assert_eq!(culled, visual, "{name}: type that stays in its box adds no room");
+            }
+            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                assert_eq!(crate::bounds::drawn_bounds_with(&symbols, n), Some(visual), "{name}: the drawn art is measured without the room");
+            }
+        }
+    }
+}
+
+/// Symbol cull bounds hold the miters of type in preserved 9-slice corners and dynamic overrides.
+#[test]
+fn cull_bounds_hold_the_miters_of_sliced_and_overridden_symbol_type() {
+    use vectorcraft_doc::{Appearance, Symbol, SymbolNineSlice, SymbolOverride, symbol_overrides::dynamic_art};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(400.0, 400.0);
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "V", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone()))));
+    let path = PathData::from_bezpath(&Rect::new(200.0, 200.0, 300.0, 300.0).to_path(0.1));
+    let path = Arc::new(Node::path(d.alloc_id(), path, Appearance::default_art()));
+    let art = Arc::new(Node::group(d.alloc_id(), vec![text, path]));
+    d.symbols.push(Symbol { dynamic: false, name: "Sliced".into(), art: art.clone() });
+    d.set_symbol_nine_slice("Sliced", Some(SymbolNineSlice::default()));
+    let xf = Affine::scale(0.6);
+    let sliced = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+    let placed = d.place_symbol_art("Sliced", &art, xf).unwrap();
+
+    for run in &mut t.runs {
+        run.style.stroke = Paint::None;
+    }
+    let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    d.symbols.push(Symbol { dynamic: true, name: "Dynamic".into(), art: art.clone() });
+    let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dynamic".into(), xf: Affine::IDENTITY });
+    let mut overridden = Node::new(d.alloc_id(), plain.kind.clone());
+    overridden.extras_mut().symbol_overrides.push(SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+    let shown = dynamic_art(&art, &overridden);
+
+    let symbols = d.symbol_boxes();
+    let plain_bounds = plain.visual_bounds_with(&symbols);
+    assert_eq!(crate::fx::cull_bounds(&symbols, &plain), plain_bounds);
+    for (name, instance, art) in [("9-slice", sliced, placed), ("dynamic", overridden, shown)] {
+        let culled = crate::fx::cull_bounds(&symbols, &instance).unwrap();
+        let placed = crate::fx::cull_bounds(&symbols, &art).unwrap();
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(placed), "{name}: {culled:?} holds the placed art's {placed:?}");
+    }
+    assert_eq!(crate::fx::cull_bounds(&symbols, &plain), plain_bounds);
+}
+
+#[test]
+fn branching_overridden_symbols_share_type_reach_measurements() {
+    use vectorcraft_doc::{Symbol, SymbolOverride};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(400.0, 400.0);
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "V", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    let mut name = "Type".to_string();
+    d.symbols.push(Symbol { dynamic: true, name: name.clone(), art });
+    for level in 0..20 {
+        let children = [0.0, 1.0]
+            .into_iter()
+            .map(|x| {
+                let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf: Affine::translate((x, 0.0)) });
+                instance.extras_mut().symbol_overrides.push(SymbolOverride { opacity: Some(0.5), ..Default::default() });
+                Arc::new(instance)
+            })
+            .collect();
+        let art = Arc::new(Node::group(d.alloc_id(), children));
+        name = format!("Level {level}");
+        d.symbols.push(Symbol { dynamic: true, name: name.clone(), art });
+    }
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+    let symbols = d.symbol_boxes();
+    let visual = instance.visual_bounds_with(&symbols).unwrap();
+    let culled = crate::fx::cull_bounds(&symbols, &instance).unwrap();
+    assert!(culled.x0 < visual.x0, "cull bounds leave room for the character stroke: {culled:?}");
+    assert!(symbols.art_measured() < 2_000, "branching placements share bounded work: {} measurements", symbols.art_measured());
+}
+
+/// A Repeater that scales its copies scales the miters of the type in them, and its cull bounds hold
+/// every copy as Expand makes it.
+#[test]
+fn cull_bounds_hold_the_miters_of_a_repeaters_scaled_type() {
+    use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(400.0, 400.0);
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "V", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY }));
+    let type_bounds = text.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+    let mut appearance = Appearance::default_art();
+    appearance.items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 90.0)));
+    let path = PathData::from_bezpath(&type_bounds.to_path(0.1));
+    let path = Arc::new(Node::path(d.alloc_id(), path, appearance));
+    let art = Arc::new(Node::group(d.alloc_id(), vec![text.clone(), path]));
+    d.symbols.push(Symbol { dynamic: false, name: "Type with stroke".into(), art });
+    let with_stroke = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type with stroke".into(), xf: Affine::IDENTITY }));
+    {
+        let symbols = d.symbol_boxes();
+        assert!(with_stroke.visual_bounds_with(&symbols).unwrap().contains_rect(crate::fx::cull_bounds(&symbols, &text).unwrap()));
+    }
+    let boundary = PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1));
+    let boundary = Arc::new(Node::path(d.alloc_id(), boundary, Appearance::default_art()));
+    for (name, source) in [("type", text), ("a symbol", instance), ("a symbol with a thick stroke", with_stroke)] {
+        let mut spec = RepeatSpec::repeater(vec![source], boundary.clone());
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        grid.content = 300.0;
+        let copies: Vec<_> = spec.expand(Some(&d)).into_iter().map(Arc::new).collect();
+        assert!(!copies.is_empty(), "{name}: the Repeater places copies");
+        let expanded = Node::group(d.alloc_id(), copies);
+        let live = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let symbols = d.symbol_boxes();
+        let (culled, copies) = (crate::fx::cull_bounds(&symbols, &live).unwrap(), crate::fx::cull_bounds(&symbols, &expanded).unwrap());
+        let visual = live.visual_bounds_with(&symbols).unwrap();
+        if name != "a symbol with a thick stroke" {
+            assert!(copies.x0 < visual.x0 - 40.0, "{name}: the scaled miters reach past the visual bounds: {copies:?}, {visual:?}");
+        }
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(copies), "{name}: {culled:?} holds the copies' {copies:?}");
+    }
+}
+
+/// Blend steps can combine stroke weights and type scales to reach farther than either key.
+#[test]
+fn cull_bounds_hold_the_miters_of_a_blends_scaled_type() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, blend::blend_expand};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(400.0, 400.0);
+    let mut type_at = |x: f64, scale: f64, width: f64| {
+        let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: width, stroke_miter_limit: 10.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(x, 100.0), "V", style);
+        t.xf *= Affine::scale(scale);
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))
+    };
+    let keys = vec![type_at(40.0, 8.0, 1.0), type_at(300.0, 1.0, 8.0)];
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let steps = blend_expand(&keys, &spec);
+    assert!(steps.len() > keys.len());
+    let live = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.clone(), spec: Box::new(spec) });
+    let symbols = d.symbol_boxes();
+    let reach = |n: &Node| {
+        let visual = n.visual_bounds_with(&symbols).unwrap();
+        let culled = crate::fx::cull_bounds(&symbols, n).unwrap();
+        [visual.x0 - culled.x0, visual.y0 - culled.y0, culled.x1 - visual.x1, culled.y1 - visual.y1].into_iter().fold(0.0, f64::max)
+    };
+    let key_reach = keys.iter().map(|key| reach(key)).fold(0.0, f64::max);
+    assert!(steps.iter().any(|step| reach(step) > key_reach), "a step's miters reach farther than either key's");
+    let culled = crate::fx::cull_bounds(&symbols, &live).unwrap();
+    for step in &steps {
+        let bounds = crate::fx::cull_bounds(&symbols, step).unwrap();
+        assert!(culled.inflate(1e-6, 1e-6).contains_rect(bounds), "{culled:?} holds the step's {bounds:?}");
+    }
+}
+
+/// The miter spike of a character stroke in a symbol is drawn when only the spike is in view, and
+/// when the symbol is in a group that is drawn into an image of its own size.
+#[test]
+fn a_symbols_character_stroke_keeps_its_miter_spike_in_views_and_groups() {
+    use vectorcraft_doc::Symbol;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    // A wedge that points right. Its tip ends the glyph's advance, 10 pt above the baseline at 100 pt.
+    let mut outline = BezPath::new();
+    outline.move_to((0.0, 0.0));
+    outline.line_to((700.0, 100.0));
+    outline.line_to((0.0, 200.0));
+    outline.close_path();
+    let family = "Miter Spike Test";
+    let info = FileFontInfo {
+        family: family.into(),
+        style: "Regular".into(),
+        postscript: "MiterSpikeTest-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        ..Default::default()
+    };
+    let font = build_file_font(&info, &[FileGlyph { ch: 'V', outline, advance: 700.0 }]).unwrap();
+    let _adding = crate::tests_fontchange::adding_fonts();
+    assert!(FontDb::global().add_font(font) > 0);
+
+    let style = CharStyle {
+        font_family: family.into(),
+        size: 100.0,
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 8.0,
+        stroke_miter_limit: 10.0,
+        ..Default::default()
+    };
+    let mut t = TextObject::point(Point::new(40.0, 100.0), "V", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(FontDb::global(), &t).bounds);
+    let mut d = Document::new(f64::from(SIZE), f64::from(SIZE));
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+    // The tip is at x 110 and the spike's point at about x 138.
+    let visual = instance.visual_bounds_with(&d.symbol_boxes()).unwrap();
+    assert!(visual.x1 < 120.0, "the spike is outside the symbol's visual bounds: {visual:?}");
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let layer = d.layers[0].id;
+    let mut alone = d.clone();
+    alone.insert(Some(layer), 0, instance.clone()).unwrap();
+    let whole = Renderer::new().render(&alone, SIZE, SIZE, Affine::IDENTITY, &opts);
+    assert!(dark(&whole, 125, 90), "the spike is drawn");
+    let view = Renderer::new().render(&alone, 20, SIZE, Affine::translate((-120.0, 0.0)), &opts);
+    assert!(dark(&view, 5, 90), "a view that holds only the spike draws it");
+
+    let mut multiplied = instance;
+    multiplied.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(multiplied)]);
+    group.opacity = 0.5;
+    d.insert(Some(layer), 0, group).unwrap();
+    let grouped = Renderer::new().render(&d, SIZE, SIZE, Affine::IDENTITY, &opts);
+    let (body, spike) = (grouped.pixel(60, 90), grouped.pixel(125, 90));
+    assert!(body[0] < 200, "the group draws the wedge at half strength: {body:?}");
+    assert_eq!(spike, body, "the group keeps the spike");
+}

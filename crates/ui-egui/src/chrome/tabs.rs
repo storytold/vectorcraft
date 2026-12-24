@@ -6,6 +6,7 @@ use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Row;
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
 use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
 
@@ -93,6 +94,69 @@ fn tab_close(ui: &Ui) -> TabClose {
     })
 }
 
+/// A command picked from the room beside the document tabs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabCommand {
+    Consolidate,
+    Close(Win),
+    CloseAll,
+    New,
+    Open,
+}
+
+impl TabCommand {
+    pub(crate) fn run(self, app: &mut VectorcraftApp) {
+        let command = match self {
+            Self::Consolidate => "window.arrange.consolidateAllWindows",
+            Self::Close(window) => {
+                if let Err(error) = doc_windows::close_window(app, window) {
+                    app.status(error);
+                }
+                return;
+            }
+            Self::CloseAll => "file.closeAll",
+            Self::New => "file.newDialog",
+            Self::Open => "file.open",
+        };
+        run_reporting(app, command, json!({}));
+    }
+}
+
+/// Secondary clicks on the tabs themselves leave the strip's context menu closed. The place of the release decides,
+/// also when the pointer moves on or off a tab, or onto the strip, later in the same pass.
+fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::DocumentTabsOutput<Win>, window: Option<Win>) -> Option<TabCommand> {
+    use craft::ui::contract::overlay::Opener;
+
+    let anchor = &out.response;
+    if out.empty_context_release.is_none() && Opener::context_key_at(anchor).is_none() {
+        let on_tab = Opener::context_release_at(anchor).is_some();
+        // The strip asks for its menu when the pointer ends the pass over it, wherever the button came up.
+        let moved_on = anchor.hovered() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
+        if on_tab || moved_on {
+            return None;
+        }
+    }
+    let can_consolidate = app.ui.tiled || !doc_windows::floating_windows(app).is_empty();
+    let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
+    let consolidate = if window.is_some() { tl!("Consolidate All into Main Window") } else { tl!("Consolidate All to Here") };
+    let any = !app.session.documents().is_empty();
+    let menu = Menu::context(tl!("Documents"), anchor).show(ui, |ui, _| {
+        [
+            (can_consolidate.then_some(TabCommand::Consolidate), consolidate),
+            (shown.map(TabCommand::Close), tl!("Close")),
+            (any.then_some(TabCommand::CloseAll), tl!("Close All")),
+            (Some(TabCommand::New), tl!("New Document")),
+            (Some(TabCommand::Open), tl!("Open Document")),
+        ]
+        .into_iter()
+        .fold(None, |picked, (command, label)| {
+            let selected = MenuItem::new(label).enabled(command.is_some()).show(ui).ran;
+            picked.or(command.filter(|_| selected))
+        })
+    });
+    menu.inner.flatten()
+}
+
 /// Document tab strip: the current window's tab shows "Name @ 66.67 % (RGB/Preview)", each other
 /// tab "Name" alone with the whole title as its tooltip (#8582), and the tab of a document with
 /// unsaved changes the strip's modified mark. Each view Window › New Window
@@ -131,7 +195,12 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.canvas.carry_target = None;
     }
     let held = !carrying && ui.input(|i| i.pointer.primary_down());
-    for event in strip.show(ui).events {
+    let output = strip.show(ui);
+    if let Some(command) = empty_tab_menu(app, ui, &output, None) {
+        command.run(app);
+        return;
+    }
+    for event in output.events {
         if matches!(event, DocumentTabsEvent::Reordered { .. } | DocumentTabsEvent::TornOff { .. } | DocumentTabsEvent::DroppedInto { .. }) {
             ui.data_mut(|d| d.remove::<Win>(pressed));
         }
@@ -176,7 +245,8 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
                     run_reporting(app, "window.arrange.consolidateAllWindows", json!({"index": index, "view": view}));
                 }
             }
-            // This strip has no context menu, activation, OS file drop or empty-room double click.
+            // Only the room beside the tabs opens a menu. Tab activation, file drops and
+            // double clicks on the room have no separate document action here.
             _ => {}
         }
     }
@@ -194,15 +264,17 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. With
 /// `in_title_bar`, the strip sits in the title bar the app draws for the window, and a drag that starts on the
 /// strip's room past the tab moves the window as the rest of the bar does. → whether the tab's × or a middle click
-/// asked to close the window or all documents.
-pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> Option<TabClose> {
+/// asked to close the window or all documents, and any command chosen beside the tab.
+pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> (Option<TabClose>, Option<TabCommand>) {
     let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
     let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
     let out = strip.show(ui);
     if in_title_bar {
         move_by_empty_room(ui, &out.response, out.hovered.is_some());
     }
-    out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w)).then(|| tab_close(ui))
+    let command = empty_tab_menu(app, ui, &out, Some(w));
+    let close = out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w)).then(|| tab_close(ui));
+    (close, command)
 }
 
 /// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the

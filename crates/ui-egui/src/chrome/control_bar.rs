@@ -210,10 +210,16 @@ pub(super) struct SnapChecks {
     snap_to_glyph: bool,
     /// The Alignment Guides preference.
     alignment_guides: bool,
+    /// The Snap Moved Objects by Nearest Point preference.
+    snap_moved_nearest: bool,
     /// The Snap to Tangent preference.
     snap_tangent: bool,
+    /// The Snap Moved Objects Tangent to Paths preference.
+    snap_moved_tangent: bool,
     /// The Snap to Perpendicular preference.
     snap_perpendicular: bool,
+    /// The Snap to Slices preference.
+    snap_to_slices: bool,
 }
 
 impl SnapChecks {
@@ -229,8 +235,11 @@ impl SnapChecks {
             snap_to_pixel: view.snap_to_pixel,
             snap_to_glyph: view.snap_to_glyph,
             alignment_guides: prefs.alignment_guides,
+            snap_moved_nearest: prefs.snap_moved_nearest,
             snap_tangent: prefs.snap_tangent,
+            snap_moved_tangent: prefs.snap_moved_tangent,
             snap_perpendicular: prefs.snap_perpendicular,
+            snap_to_slices: prefs.snap_to_slices,
         }
     }
 }
@@ -252,8 +261,11 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
         ],
         vec![
             preference(tl!("Alignment Guides"), "alignmentGuides", checks.alignment_guides),
+            preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
+            preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
+            preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
         ],
         vec![
             preference(tl!("Snap to Size Reference"), "snapToSizeReference", checks.snap_to_size_reference),
@@ -653,7 +665,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let (character, paragraph) = (group_on(app, "character"), group_on(app, "paragraph"));
     let typed = (character || paragraph) && crate::panels::character::text_style(app).is_some();
-    if typed && character {
+    // With a Type tool and no type selected, the Character group shows the settings new type gets.
+    let type_tool = crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id());
+    let new_type = character && !typed && type_tool && crate::panels::character::sets_new_type(app);
+    if (typed && character) || new_type {
         ranked(ui, rank::TYPE, |ui| {
             crate::panels::character::control_bar(app, ui);
         });
@@ -674,9 +689,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         return;
     }
+    let type_groups = typed || new_type || vertical;
     if group_on(app, "alignDistribute") {
         // After the type groups, the Align buttons take their rank and, coming last, leave first.
-        let rank = if typed || vertical { rank::TYPE } else { rank::GROUP };
+        let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
     if transform {
@@ -689,8 +705,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             position.position = true;
             size.size = true;
             // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
-            let [reference_rank, position_rank, size_rank] =
-                if typed || vertical { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
+            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
             let groups = [
                 ("transform-reference", reference_rank, reference),
                 ("transform-position", position_rank, position),

@@ -976,7 +976,7 @@ fn an_empty_password_keeps_a_place_linked() {
     import_pdf::place_with_preferred_text_as(&app, &mut p);
     assert_eq!(p, json!({"path": path, "password": "", "textAsDefault": "outlines"}));
     let error = crate::place::run_for_user(&mut app, &json!({"path": path, "password": null})).unwrap_err();
-    assert!(error.contains("password"), "{error}");
+    assert!(error.contains("`password`"), "{error}");
     for password in [json!(""), json!(null)] {
         let mut params = json!({"path": path});
         if !password.is_null() {

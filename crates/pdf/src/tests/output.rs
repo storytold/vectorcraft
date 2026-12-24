@@ -321,6 +321,19 @@ fn gold_stop(offset: f32, tint: f32) -> GradientStop {
     s
 }
 
+/// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it, in a shading of
+/// one ink and in one of two.
+#[test]
+fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
+    for (midpoint, bounds) in [(0.0, "/Bounds[0.01]"), (1.0, "/Bounds[0.99]")] {
+        let gold = GradientStop { midpoint, ..gold_stop(0.0, 0.8) };
+        let one = gold_gradient_pdf(vec![gold.clone(), gold_stop(1.0, 0.4)], false);
+        assert!(one.contains("[/Separation/Gold/") && one.contains(bounds), "midpoint {midpoint}, one ink: {one}");
+        let two = gold_gradient_pdf(vec![gold, GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0))], false);
+        assert!(two.contains("[/DeviceN[/Cyan/Gold]") && two.contains(bounds), "midpoint {midpoint}, two inks: {two}");
+    }
+}
+
 #[test]
 fn perceptual_spot_gradient_stops_keep_their_own_tints() {
     let paper = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));

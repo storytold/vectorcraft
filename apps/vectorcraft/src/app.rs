@@ -1,7 +1,7 @@
 #[cfg(all(target_os = "macos", feature = "accessibility", feature = "wgpu"))]
 use super::gpu;
 use super::nightly_session;
-use super::prefs::{flush, save_tick};
+use super::prefs::{save_at_exit, save_tick};
 #[cfg(not(target_os = "macos"))]
 use super::single_instance;
 use super::{App, VectorcraftApp, file_access};
@@ -155,7 +155,12 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
+        // A graphics failure in the first frames ends the window here and starts the app again.
+        #[cfg(feature = "wgpu")]
+        let started_up = self.frames >= super::gpu::STARTUP_FRAMES;
+        #[cfg(not(feature = "wgpu"))]
+        let started_up = true;
+        file_access::unconfined(|| save_at_exit(&self.ctx, started_up, &self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();

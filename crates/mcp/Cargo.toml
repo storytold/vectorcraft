@@ -32,9 +32,11 @@ image = { workspace = true }
 craft-image-codecs = { workspace = true }
 
 [dev-dependencies]
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-testkit = { workspace = true }
 proptest = { workspace = true }
 socket2 = { workspace = true }
+wat = { workspace = true }
 
 # The files of other crates that this crate's tests compile, for CI's test selection.
 [package.metadata.craft]

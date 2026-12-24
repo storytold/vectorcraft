@@ -108,6 +108,32 @@ fn a_new_guide_snaps_to_the_art_and_the_artboard() {
     assert_eq!(drag(true, 320.0), (320.0, None), "nothing within reach");
 }
 
+/// A guide dragged out of a ruler, or one moved, lands on a user slice's edge, labeled, with Snap
+/// to Slices on.
+#[test]
+fn a_guide_snaps_to_slices_with_snap_to_slices_on() {
+    let mut d = guides_doc();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: craft_geom::Rect::new(320.0, 300.0, 380.0, 340.0), options: Default::default() });
+    let mut s = Selection::default();
+    s.set_guides([gid(&d, 0)]);
+    let p = paint();
+    for (on, at) in [(false, 323.0), (true, 320.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        let mut g = NewGuide::new(&c, true, None);
+        let a = g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, Mods::default()), true);
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v["pos"], at);
+        assert_eq!(g.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "slice")), on);
+        // The guide at x = 300, moved.
+        let mut g = GuideEdit::default();
+        g.press(&c, &ev(PointerKind::Down, 300.0, 50.0, Mods::default()));
+        let a = g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, Mods::default())).unwrap();
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v["dx"], at - 300.0);
+    }
+}
+
 /// A guide dragged out of a ruler lands on a guide object's edge until the guides are hidden, with
 /// Smart Guides or Snap to Point.
 #[test]
@@ -739,6 +765,20 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let (moved, _, held, _) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
     assert!(held);
     assert_eq!(p + moved, q);
+}
+
+/// The crossing of two ruler guides is told from a point beside it at any zoom, also where Snapping
+/// Tolerance is a hundredth of a point.
+#[test]
+fn a_point_where_two_ruler_guides_cross_is_known_at_any_zoom() {
+    let (d, s, p) = (guides_doc(), Selection::default(), paint());
+    let t = Targets::rulers(&cx(&d, &s, &p));
+    for tol in [4.0, 0.01] {
+        let at = Point::new(300.0, 400.0);
+        assert!(t.is_crossing(at, tol) && t.is_crossing_or_midpoint(at, tol, Some(&t)), "within {tol}");
+        let beside = at + Vec2::new(0.1 * tol, 0.0);
+        assert!(!t.is_crossing(beside, tol) && !t.is_crossing_or_midpoint(beside, tol, Some(&t)), "within {tol}");
+    }
 }
 
 #[test]

@@ -511,6 +511,124 @@ fn a_paste_of_the_apps_own_copy_keeps_a_gradient_mesh() {
     }
 }
 
+/// A square that another Craft app copied, filled with `color` through the global swatch Brand in a
+/// document assigned `profiles` → its objects and the numbers of its fill.
+fn objects_copied_in(profiles: &Value, color: Value) -> (Flavor, vectorcraft_color::Color) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("edit.assignProfile", profiles).unwrap();
+    s.execute("swatch.new", &json!({"name": "Brand", "color": color, "global": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Brand"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let fill = s.clipboard.nodes[0].appearance.fill_paint().color().unwrap();
+    (Flavor::new(vectorcraft_engine::cmd::clipboard::OBJECTS, s.clipboard.to_objects_bundle().unwrap()), fill)
+}
+
+/// The fill of the one object that is selected.
+fn selected_fill(app: &VectorcraftApp) -> Option<vectorcraft_color::Color> {
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.len(), 1, "{}", app.ui.status);
+    st.doc.node(st.selection.objects[0]).unwrap().appearance.fill_paint().color()
+}
+
+/// Waits for the one paste being read and runs it, after its copy is decoded again when it has to be.
+fn settled(app: &mut VectorcraftApp) {
+    for _ in 0..2 {
+        wait(app);
+        poll(app);
+    }
+    assert!(app.placing.pending.is_empty(), "the paste runs: {}", app.ui.status);
+}
+
+/// The document is assigned another profile after a paste of another Craft app's objects was decoded
+/// and before it runs. The document then has the profile the objects were copied with, so their colors
+/// keep the numbers they were copied with. A conversion through the document's earlier profile changes them.
+#[test]
+fn a_decoded_paste_takes_the_color_profiles_the_document_has_when_it_runs() {
+    use vectorcraft_color::cms;
+
+    if !crate::testing::in_own_process("placing::tests::a_decoded_paste_takes_the_color_profiles_the_document_has_when_it_runs") {
+        return;
+    }
+    let ink = json!({"c": 80, "m": 10, "y": 90, "k": 5});
+    for (profiles, color) in [(json!({"rgb": cms::WIDE_GAMUT_RGB}), json!("#20e030")), (json!({"cmyk": cms::FOGRA51_CMYK}), ink)] {
+        let (objects, copied) = objects_copied_in(&profiles, color);
+        let (mut app, board) = board_app();
+        *board.lock().unwrap() = vec![objects];
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        assert_eq!(app.placing.pending.len(), 1);
+        wait(&mut app);
+        app.run("edit.assignProfile", profiles.clone()).unwrap();
+        settled(&mut app);
+        assert_eq!(selected_fill(&app), Some(copied), "{profiles}");
+        assert!(app.placing.chains.is_empty(), "no paste waits");
+    }
+}
+
+/// The same while the paste waits for its Swatch Conflict question, which can be asked again about the
+/// colors converted for the document's new profiles.
+#[test]
+fn a_paste_waiting_on_its_question_takes_the_color_profiles_the_document_has_when_it_runs() {
+    if !crate::testing::in_own_process("placing::tests::a_paste_waiting_on_its_question_takes_the_color_profiles_the_document_has_when_it_runs") {
+        return;
+    }
+    let profiles = json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB});
+    let (objects, copied) = objects_copied_in(&profiles, json!("#20e030"));
+    let (mut app, board) = board_app();
+    app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+    *board.lock().unwrap() = vec![objects];
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    placed(&mut app);
+    assert!(swatches_asked(&app));
+    app.run("edit.assignProfile", profiles).unwrap();
+    answer_swatches(&mut app, true);
+    settled(&mut app);
+    if swatches_asked(&app) {
+        answer_swatches(&mut app, true);
+    }
+    assert!(open_dialogs(&app).is_empty() && app.placing.swatch_paste.is_none());
+    assert_eq!(selected_fill(&app), Some(copied));
+}
+
+/// A paste whose copy is decoded again after its question leaves the new copy on the internal clipboard,
+/// for a later Paste that finds nothing on the system clipboard. Art put on the internal clipboard while
+/// the question was open stays there.
+#[test]
+fn an_answered_paste_leaves_the_copy_it_decoded_again_on_the_internal_clipboard() {
+    if !crate::testing::in_own_process("placing::tests::an_answered_paste_leaves_the_copy_it_decoded_again_on_the_internal_clipboard") {
+        return;
+    }
+    let profiles = json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB});
+    for newer in [false, true] {
+        let (objects, copied) = objects_copied_in(&profiles, json!("#20e030"));
+        let (mut app, board) = board_app();
+        app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+        *board.lock().unwrap() = vec![objects];
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        placed(&mut app);
+        assert!(swatches_asked(&app));
+        if newer {
+            app.run("clipboard.importSvg", json!({"svg": RED_SQUARE})).unwrap();
+        }
+        let before = app.session.clipboard.clone();
+        app.run("edit.assignProfile", profiles.clone()).unwrap();
+        answer_swatches(&mut app, true);
+        settled(&mut app);
+        if swatches_asked(&app) {
+            answer_swatches(&mut app, true);
+        }
+        assert!(open_dialogs(&app).is_empty() && app.placing.swatch_paste.is_none());
+        assert_eq!(selected_fill(&app), Some(copied), "newer: {newer}");
+        if newer {
+            assert_eq!(app.session.clipboard, before, "the newer art stays");
+        } else {
+            assert_eq!(app.session.clipboard.nodes[0].appearance.fill_paint().color(), Some(copied), "the copy decoded again stays");
+        }
+    }
+}
+
 /// Another app's copy: a red square.
 const RED_SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
 

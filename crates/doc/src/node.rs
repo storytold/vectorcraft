@@ -39,7 +39,7 @@ pub use ids::{LAYER_COLORS, LayerColor, NodeId};
 pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_budget};
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
 pub use live_shape::{LiveShape, Scaling, ellipse_arc_with_anchors};
-pub use opacity::{Knockout, OpacityMask, whiten};
+pub use opacity::{Knockout, MaskId, OpacityMask, whiten};
 pub use ops::{flattens, keeps_gradient_fit};
 pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
@@ -90,6 +90,8 @@ pub struct Node {
 thread_local! {
     /// How many nodes `==` read the fields of on this thread.
     pub(crate) static NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes [`Node::transform`] transformed on this thread, descendants included.
+    pub(crate) static NODES_TRANSFORMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A node equals itself without its fields being read, so comparing two copies of a container

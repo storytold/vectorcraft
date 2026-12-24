@@ -599,7 +599,7 @@ impl Tool for TransformTool {
                     if !d.pivot {
                         // The selection moves, so only the other objects are targets. The Scale tool's
                         // drag scales; the others move the art about the reference point.
-                        let targets = || Targets::collect(cx.doc, &cx.selection.objects, None);
+                        let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
                         self.snap =
                             Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
                         let rotate = self.kind == TransformKind::Rotate;
@@ -1554,10 +1554,12 @@ mod tests {
         // Smart Guides alone, without Snap to Point.
         let cx = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
         let center = Point::new(150.0, 300.0);
-        let diagonal = Vec2::from_angle(std::f64::consts::FRAC_PI_4);
+        // Away from the middle of the quarter of the circle, and through it.
+        let (slanted, diagonal) = (Vec2::from_angle(std::f64::consts::FRAC_PI_6), Vec2::from_angle(std::f64::consts::FRAC_PI_4));
         for (what, at, want, label) in [
             ("a straight edge of the selection", Point::new(120.0, 102.0), Point::new(120.0, 100.0), "path"),
-            ("a curve of the selection", center + diagonal * 52.0, center + diagonal * 50.0, "path"),
+            ("a curve of the selection", center + slanted * 52.0, center + slanted * 50.0, "path"),
+            ("the middle of that curve", center + diagonal * 52.0, center + diagonal * 50.0, "midpoint"),
             ("another object's slanted line", Point::new(331.0, 129.0), Point::new(330.0, 130.0), "path"),
             ("where a ruler guide crosses that line", Point::new(341.5, 140.5), Point::new(340.0, 140.0), "intersect"),
             ("a guide object", Point::new(350.0, 472.0), Point::new(350.0, 470.0), "path"),

@@ -119,9 +119,10 @@ struct Drag {
 /// Snapping for a dragged ruler guide, its targets gathered when the drag begins.
 #[derive(Default)]
 struct GuideSnap {
-    /// With Smart Guides the art's and the artboards' edges, centres and anchors, else with Snap
-    /// to Point the anchors, and how near (in screen pixels) they pull; none while pixels or the
-    /// grid snap instead, or nothing is on, until that changes during the drag.
+    /// With Smart Guides the art's and the artboards' edges, centres and anchors, and with Snap to
+    /// Slices the user slices' edges and centers, else with Snap to Point the anchors, and how near
+    /// (in screen pixels) they pull; none while pixels or the grid snap instead, or nothing is on,
+    /// until that changes during the drag.
     targets: Option<(ShownTargets, f64)>,
     /// The target the guide snapped to.
     snapped: Vec<Overlay>,
@@ -134,11 +135,11 @@ impl GuideSnap {
 
     /// The targets a guide goes to as `cx` snaps, if it goes to any.
     fn gather(cx: &ToolContext) -> Option<(ShownTargets, f64)> {
-        let targets = || Targets::collect(cx.doc, &[], None);
+        let targets = || Targets::collect(cx.snap_art(), &[], None);
         if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
-            Some((ShownTargets::new(targets().styled(cx)), cx.snapping_tolerance))
+            Some((ShownTargets::new(targets().styled(cx).with_slices(cx, None)), cx.snapping_tolerance))
         } else if cx.snap_to_point {
             Some((ShownTargets::new(targets().anchors_only()), cx.snap_tolerance))
         } else {

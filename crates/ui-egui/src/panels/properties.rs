@@ -32,8 +32,8 @@ pub struct PropertiesUi {
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
-    /// The content and icon preferences the sections were last measured for.
-    measured: Option<(u64, crate::icons::ToolIcons)>,
+    /// The content, the icon preferences and whether Snap Options is hidden, as the sections were last measured for them.
+    measured: Option<(u64, crate::icons::ToolIcons, bool)>,
     /// The document (uid, revision) the sections were last shown for.
     revision: Option<(u64, u64)>,
     /// An edit made during a drag whose sections are not measured yet.
@@ -67,18 +67,23 @@ struct SelectionFocus {
 
 impl SelectionFocus {
     fn ready(&mut self, ui: &Ui, in_flyout: bool) -> bool {
-        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
-            return false;
-        }
-        // A newly opened flyout gives one of its group controls focus after drawing the panel.
-        // Move focus to Rotate on the next frame, after that request has been handled.
-        let frame = ui.ctx().cumulative_frame_nr();
-        if in_flyout && *self.flyout_frame.get_or_insert(frame) == frame {
-            ui.ctx().request_repaint();
-            return false;
-        }
-        true
+        field_ready(ui, in_flyout, &mut self.flyout_frame)
     }
+}
+
+/// Whether a field drawn in this run of its panel can take a focus that a command asked for: not in a run that only
+/// measures. A newly opened flyout gives one of its group's controls the focus after it draws the panel, so a field
+/// `in_flyout` waits for the frame after the first one, which `flyout_frame` keeps.
+pub(crate) fn field_ready(ui: &Ui, in_flyout: bool, flyout_frame: &mut Option<u64>) -> bool {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    if in_flyout && *flyout_frame.get_or_insert(frame) == frame {
+        ui.ctx().request_repaint();
+        return false;
+    }
+    true
 }
 
 /// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.
@@ -213,7 +218,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.properties_panel.focus_selection = None;
     }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
-    let measured = (content, crate::icons::ToolIcons::of(&app.session.prefs));
+    let prefs = &app.session.prefs;
+    let measured = (content, crate::icons::ToolIcons::of(prefs), prefs.hide_properties_snap_options);
     let content_changed = app.ui.properties_panel.measured.replace(measured) != Some(measured);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
     // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
@@ -650,6 +656,7 @@ mod type_sections;
 
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
+pub(crate) use object_sections::objects_on_path_detachable;
 pub use tool_section::install_tool_draft_input;
 #[cfg(test)]
 pub(crate) use tool_section::note_routed_text_input;

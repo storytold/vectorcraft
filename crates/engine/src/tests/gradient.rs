@@ -369,6 +369,24 @@ fn rotate_reflect_and_scale_carry_unplaced_gradients() {
 }
 
 #[test]
+fn a_radial_gradient_scaled_nearly_flat_scales_back() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 200.0, 100.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "radial"}})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"start": [100, 50], "end": [200, 50], "aspect": 50})).unwrap();
+    let mut scale = |sy: f64| {
+        s.execute("object.scale", &json!({"sx": 100, "sy": sy, "origin": [100, 50], "basis": "page"})).unwrap();
+        fill_geom(&s, id)
+    };
+    scale(0.001);
+    let thin = scale(0.001);
+    assert!((thin.aspect / 5e-11 - 1.0).abs() < 1e-9 && (thin.length() - 100.0).abs() < 1e-9, "{thin:?}");
+    scale(1e7);
+    let back = scale(1e7);
+    assert!((back.aspect - 0.5).abs() < 1e-9 && (back.length() - 100.0).abs() < 1e-9, "{back:?}");
+}
+
+#[test]
 fn free_distort_maps_gradients_once() {
     let mut s = session();
     let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);

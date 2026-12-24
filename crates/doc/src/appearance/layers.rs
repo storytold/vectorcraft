@@ -131,6 +131,10 @@ pub struct StrokeLayer {
     /// stroke only. Empty: the stroke draws the brush as it is. `vectorcraft-brush` reads them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub brush_options: serde_json::Map<String, serde_json::Value>,
+    /// Whether a supporting brush uses the stroke's width profile as its size source.
+    /// Older files omit this flag and continue using the brush's own size source.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub brush_uses_width_profile: bool,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -248,6 +252,7 @@ impl StrokeLayer {
             profile_start: 0.0,
             brush: None,
             brush_options: serde_json::Map::new(),
+            brush_uses_width_profile: false,
             opacity: 1.0,
             blend: BlendMode::Normal,
             visible: true,
@@ -288,6 +293,21 @@ impl StrokeLayer {
     pub fn arrow_reach(&self) -> f64 {
         self.head_reach(false).max(self.head_reach(true))
     }
+    /// Clear the per-stroke settings that belong to the previously applied brush.
+    pub fn clear_brush_options(&mut self) {
+        self.brush_options.clear();
+        self.brush_uses_width_profile = false;
+    }
+
+    /// Change the profile and let compatible brushes take their size from this explicit edit.
+    pub fn set_width_profile(&mut self, profile: Option<WidthProfile>) {
+        if self.profile.is_none() || profile.is_none() {
+            self.profile_start = 0.0;
+        }
+        self.brush_uses_width_profile = profile.is_some();
+        self.profile = profile;
+    }
+
     /// The widest the width profile makes the stroke, as a factor of its weight (1 without one).
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)

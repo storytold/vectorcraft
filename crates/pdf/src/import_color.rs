@@ -266,6 +266,9 @@ pub(crate) struct Colors<'p> {
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
     /// for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// Some colour was painted in an `ICCBased` CMYK space (the document may take its profile,
+    /// [`crate::import_profile`]).
+    pub icc_cmyk: bool,
 }
 
 /// `v`'s `Debug` text, or `None` past [`DEBUG_LIMIT`] (formatting stops there).
@@ -297,6 +300,22 @@ pub(crate) fn split_color(t: &str) -> Option<(&str, Vec<f32>)> {
     comps.iter().all(|c| c.is_finite()).then_some((space, comps))
 }
 
+/// The kind of the space a `ColorSpace(…)` `Debug` text names (`ICCBased`), and the rest of its text.
+fn space_kind(text: &str) -> (&str, &str) {
+    let inner = text.strip_prefix("ColorSpace(").unwrap_or(text);
+    (inner.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default(), inner)
+}
+
+/// Whether `c` is in an `ICCBased` CMYK space, as [`Colors::space_of`] tells them.
+pub(crate) fn paints_icc_cmyk(c: &craft::pdf::interpret::color::Color) -> bool {
+    debug_text(c).is_some_and(|t| split_color(&t).is_some_and(|(space, comps)| comps.len() == 4 && space_kind(space).0 == "ICCBased"))
+}
+
+/// Whether `cs` is an `ICCBased` CMYK space.
+pub(crate) fn is_icc_cmyk(cs: &ColorSpace) -> bool {
+    cs.components() == 4 && debug_text(cs).is_some_and(|t| space_kind(&t).0 == "ICCBased")
+}
+
 impl<'p> Colors<'p> {
     pub fn new(pdf: &'p Pdf, taken: Vec<String>) -> Self {
         Self {
@@ -312,6 +331,7 @@ impl<'p> Colors<'p> {
             mixed: false,
             lost_tints: false,
             uncalibrated_rgb: false,
+            icc_cmyk: false,
         }
     }
 
@@ -374,13 +394,16 @@ impl<'p> Colors<'p> {
     /// names of the space the page's walk found the color painted in; of the spaces whose tint
     /// transform matches, the one with these names is taken.
     pub(crate) fn space_of(&mut self, text: &str, n: usize, inks: Option<&[String]>) -> Space {
-        let inner = text.strip_prefix("ColorSpace(").unwrap_or(text);
-        let kind = inner.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+        let (kind, inner) = space_kind(text);
         match (kind, n) {
             ("DeviceGray" | "ICCBased", 1) => Space::Gray,
             ("DeviceRgb", 3) => Space::Rgb,
             ("ICCBased", 3) if self.uncalibrated_rgb => Space::IccRgb,
-            ("DeviceCmyk" | "ICCBased", 4) => Space::Cmyk,
+            ("ICCBased", 4) => {
+                self.icc_cmyk = true;
+                Space::Cmyk
+            }
+            ("DeviceCmyk", 4) => Space::Cmyk,
             ("Separation", 1) | ("DeviceN", _) => {
                 self.scan();
                 let device_n = kind == "DeviceN";

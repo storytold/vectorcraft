@@ -2823,9 +2823,7 @@ fn a_ready_placed_bitmap() {
     };
     let (_, delta) = frame_output(&mut app, &ctx);
     assert!(canvas(&app, delta).is_some_and(|(pos, _)| pos.is_none()), "the first frame renders all of it");
-    while vectorcraft_render::placed_document::busy() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the placed document's bitmaps", || !vectorcraft_render::placed_document::busy());
     let (_, delta) = frame_output(&mut app, &ctx);
     let (pos, size) = canvas(&app, delta).expect("the bitmap shows");
     let [px, py] = pos.expect("a part of the canvas");
@@ -4579,9 +4577,7 @@ fn a_bitmap_for_another_documents_file() {
     // bitmap stops being pending.
     let generation = vectorcraft_render::placed_document::generation();
     shapes(&mut other, &crate::testing::ui_context());
-    while vectorcraft_render::placed_document::busy() {
-        std::thread::yield_now();
-    }
+    vectorcraft_testkit::wait_until("the placed document's bitmap", || !vectorcraft_render::placed_document::busy());
     assert_ne!(vectorcraft_render::placed_document::generation(), generation, "a bitmap was made");
     app.canvas.last_ms = 50.0;
     app.view_mut().unwrap().center.x += 10.0;
@@ -6535,6 +6531,8 @@ fn a_delete_that_changes_the_glyph_forms_of_edited_text_rebuilds_the_menus() {
     use craft::keymap::CommandRef;
     use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The end of the installed-font scan would build the menus again without the Delete.
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     app.session.prefs.show_east_asian_options = true;
@@ -6569,6 +6567,8 @@ fn a_delete_that_changes_the_styles_of_edited_text_rebuilds_the_menus() {
     use craft::keymap::CommandRef;
     use craft::ui::runtime::commands::CommandState;
     use egui::Event;
+    // The end of the installed-font scan would build the menus again without the Delete.
+    vectorcraft_text::FontDb::global().family_list();
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.prefs.placeholder_text = false;
     let ctx = crate::testing::ui_context();
@@ -6640,6 +6640,94 @@ fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     typing_frame(app, ctx, vec![click(at, false)]);
     assert!(app.session.tool_wants_text());
     app.session.active().unwrap().selection.objects[0].0
+}
+
+/// Selected text is tinted. With Preferences › Type › Invert Colors Under Selected Text on, a window that can invert
+/// colors inverts them under the text and outlines the selection before painting the scroll bars.
+/// Every halo segment paints before the thin outline segments. Other windows keep the tint.
+/// A caret inverts nothing.
+#[test]
+fn selected_text_is_inverted_with_the_preference_on_where_the_window_can() {
+    const TINT: Color32 = Color32::from_rgba_unmultiplied_const(60, 120, 255, 90);
+    const INVERTED: Color32 = Color32::from_rgb(1, 254, 3);
+    let painted = |out: &egui::FullOutput| crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let position = |shapes: &[Shape], color: Color32| {
+        shapes.iter().position(|shape| match shape {
+            Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
+            Shape::Rect(rect) => rect.fill == color,
+            _ => false,
+        })
+    };
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    app.ui.screen_mode = 0;
+    let ctx = crate::testing::ui_context();
+    let mut outline_colors = None;
+    ctx.run_ui(Default::default(), |ui| {
+        let env = craft::ui::runtime::env::Env::of(ui);
+        let overlay = &env.tokens.tokens().color.overlay;
+        outline_colors = Some([overlay.halo, overlay.marquee].map(craft::ui::style::rgba_color));
+    })
+    .textures_delta
+    .clear();
+    let [halo_color, line_color] = outline_colors.unwrap();
+    start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("abc".into())]);
+    // Stands in for the GPU's drawing: the triangles' bounds in a color nothing else has.
+    let invert: InvertTriangles = std::sync::Arc::new(|rect, triangles| {
+        let bounds = egui::Rect::from_points(triangles.as_flattened());
+        assert!(!triangles.is_empty() && rect.intersects(bounds));
+        Shape::rect_filled(bounds, 0.0, INVERTED)
+    });
+    for (preference, can_invert) in [(false, false), (false, true), (true, false), (true, true)] {
+        app.session.execute("prefs.set", &json!({"key": "invertTextSelection", "value": preference})).unwrap();
+        app.services.invert_triangles = can_invert.then(|| invert.clone());
+        app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
+        let shapes = painted(&typing_frame(&mut app, &ctx, vec![]));
+        let inverted = preference && can_invert;
+        let inversion = position(&shapes, INVERTED);
+        assert_eq!(
+            (position(&shapes, TINT).is_some(), inversion.is_some()),
+            (!inverted, inverted),
+            "preference {preference}, can invert {can_invert}"
+        );
+        if let Some(inversion) = inversion {
+            let canvas = app.canvas_view().unwrap().rect;
+            // The vertical track is a narrow rectangle that runs along the right edge of the canvas.
+            let scrollbar = shapes.iter().position(|shape| {
+                let Shape::Rect(track) = shape else { return false };
+                let track = track.rect;
+                canvas.contains_rect(track)
+                    && track.height() > canvas.height() / 2.0
+                    && track.width() < track.height()
+                    && canvas.right() - track.right() < track.width()
+            });
+            let scrollbar = scrollbar.expect("the canvas paints its vertical scroll bar");
+            assert!(inversion < scrollbar, "inversion paints below the scroll bar");
+
+            let near = shapes[inversion].visual_bounding_rect().expand(1.0);
+            let strokes: Vec<_> = shapes[inversion + 1..scrollbar]
+                .iter()
+                .filter_map(|shape| {
+                    let Shape::Path(path) = shape else { return None };
+                    (path.points.len() == 2 && path.points.iter().all(|&point| near.contains(point))).then_some(path)
+                })
+                .collect();
+            let (halos, lines) = strokes.split_at(strokes.len() / 2);
+            assert!(halos.len() > 1, "the outline spans multiple segments");
+            assert_eq!(halos.len(), lines.len(), "each segment has two strokes");
+            for (halo, line) in halos.iter().zip(lines) {
+                assert_eq!(halo.stroke.color, egui::epaint::ColorMode::Solid(halo_color));
+                assert_eq!(line.stroke.color, egui::epaint::ColorMode::Solid(line_color));
+                assert_eq!(halo.points, line.points, "both strokes follow the same segment");
+                assert!(halo.stroke.width > line.stroke.width, "the halo extends beyond the light stroke");
+            }
+        }
+        app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        let shapes = painted(&typing_frame(&mut app, &ctx, vec![]));
+        assert!(position(&shapes, TINT).is_none() && position(&shapes, INVERTED).is_none(), "a caret");
+        assert_eq!(app.session.can_invert_text_selection, can_invert, "automation hears whether the window can");
+    }
 }
 
 /// With every pass taking 0.3 s, T tapped once chooses the Type tool for good: its release reaches the app in
@@ -6979,6 +7067,23 @@ fn cmd_enter_while_composing_keeps_the_composition_and_editing() {
     assert!(app.session.tool_composing(), "a later frame keeps the composition");
     assert!(app.session.tool_wants_text(), "a later frame keeps editing");
     assert_eq!(plain(&app, id), "aか", "a later frame keeps the marked text and types no line break");
+}
+
+#[test]
+fn compare_fonts_refuses_active_composition() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("a".into())]);
+    typing_frame(&mut app, &ctx, vec![preedit("か", 1)]);
+    assert!(app.session.tool_composing());
+    let params = json!({"id": id, "fonts": [{"font": "Inter"}, {"font": "JetBrains Mono"}]});
+    let error = app.run("type.compareFonts", params).unwrap_err();
+    assert_eq!(error, "Finish typing the text before you compare fonts");
+    assert!(app.session.tool_composing());
+    assert_eq!(plain(&app, id), "aか");
+    assert!(!font_comparison::active(&app));
 }
 
 /// #4711: Shift pressed and released while a corner handle is held still scales proportionally and
@@ -9376,9 +9481,7 @@ fn a_font_change_with_a_placed_document() {
     // frame draws nothing.
     let settle = |app: &mut VectorcraftApp, picture: &mut Option<egui::ColorImage>| {
         for _ in 0..20 {
-            while vectorcraft_render::placed_document::busy() {
-                std::thread::yield_now();
-            }
+            vectorcraft_testkit::wait_until("the placed document's bitmap", || !vectorcraft_render::placed_document::busy());
             let (_, delta) = frame_output(app, &ctx);
             if !apply(app, delta, picture).0 {
                 return;

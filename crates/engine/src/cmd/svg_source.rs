@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. The opacity is on the object's own element, marked data-vc-source-node with its node ID, or, when shadows, glows, blurs, feathers or an SVG filter applied to the object itself are written as filters, on the filter group marked data-vc-source-opacity with its node ID. Effects applied to a single fill or stroke do not move it.Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -576,6 +576,50 @@ mod tests {
         expected.opacity = 0.375125;
         assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &expected);
         session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
+    }
+
+    /// An object with a raster effect shows its opacity on the group of its filter, at full opacity
+    /// too, and takes the edit there.
+    #[test]
+    fn svg_source_edits_the_opacity_of_an_object_with_effects() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Shape", None);
+        session.execute("effect.apply", &json!({"ids":[id.0],"effect":"blur.gaussian","item":null,"params":{"radius":3}})).unwrap();
+        let before = session.doc().unwrap().doc.node(id).unwrap().clone();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let source = base["source"].as_str().unwrap();
+        let marker = format!(r#"data-vc-source-opacity="{}""#, id.0);
+        assert_eq!(source.matches(&marker).count(), 1, "{source}");
+        assert!(!marked_element(source, id).contains("opacity="), "{source}");
+        // The object's own element is inside the filter, where its opacity would not fade the blur.
+        let node = format!(r#"data-vc-source-node="{}""#, id.0);
+        let inside = source.replace(&node, &format!(r#"{node} opacity="0.375125""#));
+        let request = json!({"uid":base["uid"],"revision":base["revision"],"identity":base["identity"],"source":inside});
+        assert!(session.execute(EDIT, &request).is_err());
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), base);
+
+        let start = session.journal.len();
+        let draft = source.replace(&marker, &format!(r#"{marker} opacity="0.375125""#));
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        let mut expected = before.clone();
+        expected.opacity = 0.375125;
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &expected);
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let shown = current["source"].as_str().unwrap();
+        assert_eq!(shown.matches(r#" opacity="0.375""#).count(), 1, "{shown}");
+        assert!(shown.lines().any(|line| line.contains(&marker) && line.contains(r#" opacity="0.375""#)), "{shown}");
+
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &expected);
+        // Without the attribute the object is fully opaque again.
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let restored = current["source"].as_str().unwrap().replace(r#" opacity="0.375""#, "");
+        assert_eq!(apply_source(&mut session, &current, restored)["changed"], 1);
         assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
     }
 

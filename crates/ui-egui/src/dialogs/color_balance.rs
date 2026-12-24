@@ -42,7 +42,11 @@ struct Mode {
 const MODES: [Mode; 4] = [
     Mode { id: "gray", label: "Grayscale", channels: &[("gray", "Black")] },
     Mode { id: "rgb", label: "RGB", channels: &[("r", "Red"), ("g", "Green"), ("b", "Blue")] },
-    Mode { id: "cmyk", label: "CMYK", channels: &[("c", "Cyan"), ("m", "Magenta"), ("y", "Yellow"), ("k", "Black")] },
+    Mode {
+        id: "cmyk",
+        label: "CMYK",
+        channels: &[("c", tl_later!("Cyan")), ("m", tl_later!("Magenta")), ("y", tl_later!("Yellow")), ("k", "Black")],
+    },
     Mode { id: "global", label: "Global", channels: &[("tint", "Tint")] },
 ];
 
