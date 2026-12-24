@@ -82,7 +82,7 @@ impl ScreenFrame {
     pub fn to_screen(&self, p: Point) -> Option<(f64, f64)> {
         let (r, d, v) = (self.right, self.down, p - self.origin);
         let det = r.x * d.y - d.x * r.y;
-        (det.is_finite() && det.abs() > 1e-12).then(|| ((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
+        (det.is_finite() && det.abs() > 1e-12).then_some(((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
     }
 }
 

@@ -148,8 +148,10 @@ pub(crate) fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<Aff
     if has_object_fx(&stage) {
         return None;
     }
-    let g = effected_path(doc, &stage, &node_bezpath(n)?);
-    let maps = effects::stage_maps(&n.appearance.effects, &at, &craft_geom::PathData::from_bezpath(&g), n.id.0)?;
+    let (g, carry) = effected_path_carrying(doc, &stage, &node_bezpath(n)?);
+    let mut ran = n.appearance.effects.clone();
+    carry.hide_skipped(&mut ran);
+    let maps = effects::stage_maps(&ran, &at, &craft_geom::PathData::from_bezpath(&g), n.id.0)?;
     Some((stage, maps))
 }
 
@@ -206,18 +208,19 @@ fn visual_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect
     }
     let bp = node_bezpath(n)?;
     if drawn {
-        let g = effected_path(symbols.document(), n, &bp);
+        let (g, carry) = effected_path_carrying(symbols.document(), n, &bp);
         let path = drawn_box(&g, n.appearance.painted_strokes().any(dotted));
-        let b = craft_geom::union_opt(path, path_shape_bounds(symbols, n, &g))?;
+        let b = craft_geom::union_opt(path, path_shape_bounds(symbols, n, &g, &carry))?;
         return Some(with_raster_reach(symbols, &ran(symbols.document(), n), b));
     }
     visual_path_bounds(symbols, n, &bp, None)
 }
 
 /// The box of what path or compound path `n` draws, whose object-level geometry effects make `g` of
-/// it: `g` with the fills and strokes that have no geometry effect of their own, and `g` as the
-/// geometry effects of each of the others reshape it, without raster effects.
-fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath) -> Option<Rect> {
+/// it (their pass gave `carry`): `g` with the fills and strokes that have no geometry effect of
+/// their own, and `g` as the geometry effects of each of the others reshape it, without raster
+/// effects.
+fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath, carry: &effects::Carry) -> Option<Rect> {
     // The path as the fills and strokes without geometry effects of their own paint it (as every
     // fill and stroke would when none paints).
     let mut plain = n.appearance.clone();
@@ -225,7 +228,7 @@ fn path_shape_bounds(symbols: &SymbolBoxes, n: &Node, g: &BezPath) -> Option<Rec
     let on_path = !n.appearance.items.iter().any(paints) || plain.items.iter().any(paints);
     let dots = plain.painted_strokes().any(dotted);
     let mut r = on_path.then(|| drawn_box(g, dots)).flatten().map(|b| plain.stroked_bounds(b, || g.clone()));
-    let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
+    let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) }.after(carry);
     for item in n.appearance.items.iter().filter(|i| paints(i) && effects::has_geometry(item_effects(i))) {
         let ig = apply(item_effects(item), g, &ctx.item(item));
         let o = match item {
@@ -247,6 +250,7 @@ pub(super) fn visual_path_bounds(
 ) -> Option<Rect> {
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
     let (g, carry) = effected_path_carrying(symbols.document(), n, bp);
+    let ctx = ctx.after(&carry);
     // The raster effects reach as far as they are drawn: following only the Transform effects
     // that moved the art ([`effects::Carry::hide_skipped`]).
     let mut ran = std::borrow::Cow::Borrowed(n);
@@ -312,6 +316,7 @@ fn ran<'a>(doc: &Document, n: &'a Node) -> std::borrow::Cow<'a, Node> {
     let Some(bp) = node_bezpath(n) else { return out };
     let ctx = GeomContext { doc: Some(doc), ..GeomContext::of(n) };
     let (g, carry) = apply_carrying(&n.appearance.effects, &bp, &ctx);
+    let ctx = ctx.after(&carry);
     if carry.skipped() {
         carry.hide_skipped(&mut out.to_mut().appearance.effects);
     }
@@ -476,10 +481,10 @@ fn item_bounds(doc: &Document, n: &Node, item: &AppearanceItem) -> Option<Rect> 
     {
         return None;
     }
-    let g = effected_path(doc, n, &node_bezpath(n)?);
+    let (g, carry) = effected_path_carrying(doc, n, &node_bezpath(n)?);
     let fx = item_effects(item);
     if effects::has_geometry(fx) {
-        let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.item(item));
+        let ig = apply(fx, &g, &GeomContext { doc: Some(doc), ..GeomContext::of(n) }.after(&carry).item(item));
         let o = match item {
             AppearanceItem::Stroke(s) => s.reach(),
             AppearanceItem::Fill(f) => f.paint.contour_outset(),
@@ -605,8 +610,8 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             }
         }
         _ if has_fx(n) => {
-            let g = effected_path(symbols.document(), n, &node_bezpath(n)?);
-            path_shape_bounds(symbols, n, &g)
+            let (g, carry) = effected_path_carrying(symbols.document(), n, &node_bezpath(n)?);
+            path_shape_bounds(symbols, n, &g, &carry)
         }
         // As [`cull_bounds_in`] measures them, without the object's own raster effects: the
         // reshaped art (type's outlines, and an image and the paths of its own fills and strokes,
@@ -1451,6 +1456,8 @@ pub(crate) fn three_d_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Re
         }
     }
     let mut art = art.clone();
+    // The Transform effects left keep the reference points they have with the raster effects.
+    effects::pin_transforms(&mut art);
     art.appearance.effects.retain(|e| effects::is_geometry(&e.id));
     let art = effects::evaluate_container(Some(symbols.document()), &art).unwrap_or(art);
     pieces(symbols, &art)
@@ -2066,12 +2073,16 @@ fn reshaped_region_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// reach is added to that ([`type_rows_reach`]). In an envelope, the effects of the Intertwine groups
 /// in `c`, which draw only there, count too ([`with_bent_intertwines`]). Unless `baked`, effects that
 /// Outline view or a layer whose Preview is off leaves out do not count: the drawn measure takes `c`
-/// without them ([`as_layers_draw`]), and [`cull_bounds`] measures it so.
+/// without them ([`as_layers_draw`]), and [`cull_bounds`] measures it so. With `baked`, the layers in
+/// an object with visible effects whose Preview is off are measured in Preview
+/// ([`with_layers_in_preview`]).
 fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt, baked: bool) -> f64 {
     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return 0.0;
     }
     let effected = has_visible_effects(c);
+    let shown = if baked && effected { with_layers_in_preview(c) } else { None };
+    let c = shown.as_ref().unwrap_or(c);
     if !culls
         && !baked
         && (effected || matches!(c.kind, NodeKind::Text(_)))
@@ -2268,6 +2279,29 @@ fn is_reshaped_intertwine(n: &Node) -> bool {
 /// Is or holds `n` an Intertwine group with a visible geometry effect, in symbol art too?
 fn holds_reshaped_intertwine(symbols: &SymbolBoxes, n: &Node) -> bool {
     node_holds(symbols, "reshaped Intertwine group", n, is_reshaped_intertwine)
+}
+
+/// `n` with Preview on in each layer that has it off, `n` itself or in it at any depth, as an
+/// envelope with Distort Appearance bakes it. `None` when it holds no such layer.
+fn with_layers_in_preview(n: &Node) -> Option<Node> {
+    fn outlined(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Layer { preview: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| outlined(c)))
+    }
+    fn show(n: &mut Node) {
+        if let NodeKind::Layer { preview, .. } = &mut n.kind {
+            *preview = true;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            if outlined(c) {
+                show(Arc::make_mut(c));
+            }
+        }
+    }
+    outlined(n).then(|| {
+        let mut n = n.clone();
+        show(&mut n);
+        n
+    })
 }
 
 /// Is `n` an Intertwine group with a visible effect of its own? Only an envelope around the group
@@ -3740,6 +3774,28 @@ mod tests {
         let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
         let reach = art_type_reach(&doc.symbol_boxes(), &instance, false, true, false);
         assert!(reach > 19.99, "the widened square, moved, reaches 25, measured {reach}");
+    }
+
+    /// In Preview, a layer whose Preview is off draws without its own effects. An envelope with
+    /// Distort Appearance bakes them, so it measures the layer with them, also when it is in a group
+    /// that has effects of its own.
+    #[test]
+    fn a_layer_with_effects_and_preview_off_is_measured_with_them_in_a_baked_envelope() {
+        let square = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut layer = Node::layer(NodeId(2), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { preview, children, .. } = &mut layer.kind else { panic!("a layer") };
+        (*preview, *children) = (false, vec![square]);
+        layer.appearance.effects.push(shadow(200.0));
+        let mut group = Node::group(NodeId(3), vec![Arc::new(layer.clone())]);
+        group.appearance.effects.push(shadow(1.0));
+        let doc = Document::new(200.0, 200.0);
+        let _mode = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+        for (what, member) in [("the layer", &layer), ("a group around it", &group)] {
+            for baked in [false, true] {
+                let reach = member_reach(&doc.symbol_boxes(), member, true, TypeArt::Bent, baked);
+                assert_eq!(reach > 199.0, baked, "{what}, baked {baked}: {reach}");
+            }
+        }
     }
 
     /// An Intertwine group 8 points high and scaled to 900% by its effect, in the middle cell of a

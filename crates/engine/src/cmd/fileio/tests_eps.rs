@@ -572,6 +572,7 @@ fn every_file_s_thumbnail_has_the_thumbnail_size() {
     let saved = b64(&s.execute("document.save", &json!({"format": "eps", "previewFormat": "tiffColor"})).unwrap());
     assert_eq!(thumbnail_png(&saved).dimensions(), thumbnail_size(&saved));
     let r = s.execute("document.exportEps", &json!({"useArtboards": true, "thumbnails": false})).unwrap();
+    assert_eq!(r["files"].as_array().unwrap().len(), 3);
     assert!(r["files"].as_array().unwrap().iter().all(|f| vectorcraft_eps::thumbnail(&b64(f)).is_none()));
 }
 
