@@ -1164,7 +1164,7 @@ fn save_summary_retries_a_dropped_check() {
     let ctx = app.ui_ctx.clone().unwrap();
     // Drain the repaints already requested while the Summary was showing the check.
     for _ in 0..3 {
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     }
     assert!(!ctx.has_requested_repaint());
     jobs.drop_all();

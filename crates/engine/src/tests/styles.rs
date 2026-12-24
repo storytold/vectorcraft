@@ -152,6 +152,43 @@ fn style_names_are_unique() {
 }
 
 #[test]
+fn renaming_a_style_to_its_own_name_records_no_undo_step() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "X"}));
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = steps(&s);
+    for to in ["X", " X "] {
+        assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": "X", "to": to}))["name"], "X");
+        assert_eq!(steps(&s), before, "{to:?}");
+    }
+    assert!(s.execute("graphicStyle.rename", &json!({"name": "Z", "to": "Z"})).is_err());
+    run(&mut s, "graphicStyle.rename", json!({"name": "X", "to": "Y"}));
+    assert_eq!(steps(&s), before + 1);
+}
+
+/// A style added from a library keeps the spaces around its name, and giving that name back changes nothing. The name
+/// without the spaces is another name: it renames the style, or is refused while another style has it.
+#[test]
+fn renaming_a_style_whose_name_has_spaces_around_it() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "X"}));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).graphic_styles.push(GraphicStyle::new(" X ", Default::default()));
+    let names = |s: &Session| s.doc().unwrap().doc.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let (listed, before) = (names(&s), steps(&s));
+    assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": " X ", "to": " X "}))["name"], " X ");
+    assert!(s.execute("graphicStyle.rename", &json!({"name": " X ", "to": "X"})).is_err());
+    assert_eq!((names(&s), steps(&s)), (listed, before));
+    run(&mut s, "graphicStyle.delete", json!({"name": "X"}));
+    let before = steps(&s);
+    assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": " X ", "to": "X"}))["name"], "X");
+    assert_eq!(names(&s).last().map(String::as_str), Some("X"));
+    assert_eq!(steps(&s), before + 1);
+}
+
+#[test]
 fn duplicate_puts_the_copy_at_the_end_of_the_list_in_one_undo_step() {
     let mut s = session();
     let a = rect(&mut s, 10.0);

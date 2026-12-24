@@ -592,6 +592,18 @@ fn graphic_styles_apply_replaces_and_merge_adds() {
     assert_eq!(left, vec![crate::doc::DEFAULT_GRAPHIC_STYLE.to_string()]);
 }
 
+/// A style from a library can have spaces around its name; setting the name a script read from it changes nothing.
+#[test]
+fn a_graphic_style_given_its_own_name_keeps_the_spaces_around_it() {
+    let (mut s, _) = doc();
+    let style = crate::doc::GraphicStyle::new(" X ", Default::default());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).graphic_styles.push(style);
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    let out = log(&mut s, "var g = app.activeDocument.graphicStyles.getByName(' X '); g.name = g.name; vc.log(g.name);");
+    assert_eq!(out, vec![json!(" X ")]);
+    assert_eq!((resources(&s), undo_steps(&s)), (before, steps));
+}
+
 #[test]
 fn brushes_apply_to_paths_only_and_once() {
     let (mut s, a) = doc();

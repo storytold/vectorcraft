@@ -78,6 +78,25 @@ pub fn wrap_outline(n: &Node) -> PathData {
     pd
 }
 
+/// The members of the wrap shape [`resolve_wrap`] makes of wrap object `n`, bottom first, in document
+/// coordinates: for a group, the outline of each object in it that has one ([`wrap_outline`]), at any
+/// depth, and for a clip group those of the objects in its clipping path that clip. Type keeps out of
+/// what any member covers, and a member's own holes stay open. Other objects make one member.
+pub fn wrap_members(n: &Node) -> Vec<PathData> {
+    let mut path = PathData::default();
+    let mut ends = vec![];
+    member_outline(n, &mut path, &mut ends);
+    let mut subpaths = path.subpaths.into_iter();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let member = subpaths.by_ref().take(end - start).collect();
+            start = end;
+            PathData::new(member)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum Item<'a> {
     Wrap(&'a Node),

@@ -282,6 +282,34 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
 }
 
+/// Recoloring an image keeps the resolution its file declares, so replacing the recolored image
+/// with the same file keeps its size, whichever kind of file the recolored image is stored as.
+#[test]
+fn replacing_a_recolored_image_with_its_file_keeps_its_size() {
+    let source = png(60, 30, [200, 40, 90, 255], Some(300.0));
+    // An RGB PNG, a CMYK TIFF, a CMYK TIFF recolored from its inks, a gray PNG and a palette PNG.
+    let cases = [
+        &["edit.colors.invert"][..],
+        &["edit.colors.toCMYK"],
+        &["edit.colors.toCMYK", "edit.colors.invert"],
+        &["edit.colors.toGrayscale"],
+        &["edit.colors.toIndexed"],
+    ];
+    for commands in cases {
+        let mut s = session();
+        let first = place(&mut s, "a.png", &source, json!({"at": [150, 150]}))["ids"][0].clone();
+        s.execute("object.scale", &json!({"sx": 50})).unwrap();
+        let before = node(&s, &first).geometric_bounds().unwrap();
+        for command in commands {
+            assert_eq!(s.execute(command, &json!({})).unwrap()["changed"], 1, "{commands:?}: {command} recolors the image");
+        }
+        let r = place(&mut s, "a.png", &source, json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        assert!(close(after.width(), before.width()) && close(after.height(), before.height()), "{commands:?}: {after:?}, was {before:?}");
+        assert!(close(after.center().x, before.center().x) && close(after.center().y, before.center().y), "{commands:?}: {after:?}");
+    }
+}
+
 /// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
 /// PNG whose compressed pixel data is unreadable still says Grayscale. The Control bar asks again
 /// after every step of a drag, so a decode there redid a large image's whole decode each step.
@@ -1076,6 +1104,73 @@ fn placed_art_does_not_share_a_symbol_whose_pattern_moves() {
         }))
     });
     assert_eq!(fills, ["Dots 2"]);
+}
+
+/// The fill, brush and 3D graphic of a type path follow the names that the resources a placed file
+/// brings take in the document.
+#[test]
+fn placed_type_paths_use_the_resources_their_file_brings() {
+    let define = |s: &mut Session, size: f64| {
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": size, "height": 8})).unwrap();
+        let tile = s.doc().unwrap().selection.objects[0].0;
+        s.execute("object.pattern.make", &json!({"ids": [tile], "edit": false, "name": "Dots"})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Star", "ids": [tile]})).unwrap();
+        s.execute("brush.new", &json!({"type": "calligraphic", "name": "Nib", "params": {"angle": 20, "roundness": 30, "size": size}})).unwrap();
+    };
+    let mut src = session();
+    define(&mut src, 8.0);
+    src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let painted = src.doc().unwrap().selection.objects[0];
+    src.execute("paint.setFill", &json!({"swatch": "Dots"})).unwrap();
+    src.execute("brush.apply", &json!({"name": "Nib"})).unwrap();
+    src.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    src.execute("threeD.mapGraphic", &json!({"symbol": "Star"})).unwrap();
+    let area = json!({"x": 50, "y": 50, "area": {"width": 80, "height": 40}, "text": "Ink"});
+    let text = NodeId(src.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    // The type path alone uses the resources: the file holds no other object.
+    let d = Arc::make_mut(&mut src.doc_mut().unwrap().doc);
+    let appearance = (*d.node(painted).unwrap().appearance).clone();
+    let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("not text") };
+    t.type_path_paint = Some(Box::new(appearance));
+    for layer in &mut d.layers {
+        Arc::make_mut(layer).children_mut().unwrap().retain(|child| child.id == text);
+    }
+    let bytes = serialize(&mut src, "vectorcraft");
+
+    let used = |s: &Session, placed: &Value| {
+        let mut found = None;
+        node(s, &placed["ids"][0]).walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found = t.type_path_paint.as_deref().cloned();
+            }
+        });
+        let appearance = found.expect("the type path's appearance");
+        let Paint::Pattern { pattern, .. } = appearance.fill_paint() else { panic!("a pattern fill") };
+        let brush = appearance.stroke().and_then(|stroke| stroke.brush.clone()).expect("a brush");
+        (pattern, brush, vectorcraft_render::effects::appearance_graphic_symbols(&appearance))
+    };
+    // A document that defines the three names differently.
+    let mut s = session();
+    define(&mut s, 30.0);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| s.doc().unwrap().doc.unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let stored = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
+    let placed = place(&mut s, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&s, &placed), ("Dots 2".into(), "Nib 2".into(), vec!["Star 2".to_string()]));
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after[before.len()..].iter().map(|b| &b["name"]).collect::<Vec<_>>(), ["Nib 2"]);
+    // A document without them gets the definitions.
+    let mut fresh = session();
+    let placed = place(&mut fresh, "label.vectorcraft", &bytes, json!({"crop": "bounding"}));
+    assert_eq!(used(&fresh, &placed), ("Dots".into(), "Nib".into(), vec!["Star".to_string()]));
+    let doc = &fresh.doc().unwrap().doc;
+    assert!(doc.pattern("Dots").is_some() && doc.symbols.iter().any(|symbol| symbol.name == "Star"));
+    assert_eq!(fresh.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
 }
 
 #[test]

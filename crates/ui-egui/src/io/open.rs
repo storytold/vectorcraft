@@ -453,6 +453,7 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
         Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
         Some(permissions::Permission::UiTool) => tl!("Add a tool to the toolbar and see where you point while you use it"),
+        Some(permissions::Permission::FilesRead) => tl!("Read the files you choose for it in its dialog, for that run only"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()
@@ -1434,19 +1435,14 @@ pub fn recent_files(app: &VectorcraftApp) -> &[String] {
     &r[..r.len().min(app.session.prefs.recent_files_count as usize)]
 }
 
-/// File → Revert: ask first; OK runs `file.revert` with `confirmed`, which goes to the engine.
+/// File → Revert: ask first ([`dialogs::confirm::ask_revert`]); Revert runs `file.revert` with `confirmed`, which goes
+/// to the engine.
 pub fn ask_revert(app: &mut VectorcraftApp) -> Result<Value, String> {
     let c = vectorcraft_engine::find_command("file.revert").ok_or("no revert command")?;
     (c.enabled)(&app.session)?;
     let name = app.session.active().map(|d| d.title()).unwrap_or_default();
     let message = crate::i18n::fmt(tl!("Revert to the saved version of “{name}”?"), &[("name", &name)]);
-    dialogs::confirm::ask_in_document(
-        app,
-        &message,
-        tl!("Changes made since it was last saved will be lost."),
-        "file.revert",
-        json!({ "confirmed": true }),
-    );
+    dialogs::confirm::ask_revert(app, &message, tl!("Changes made since it was last saved will be lost."));
     Ok(json!({ "pending": dialogs::confirm::KIND }))
 }
 

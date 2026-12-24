@@ -35,7 +35,8 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and whether Rasterize
+/// bands are planned for coverage.
 pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
@@ -110,6 +111,9 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
+    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
+    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
+    pub(crate) widened: Option<(u64, f64)>,
     pub(crate) stamp: u64,
 }
 
@@ -367,7 +371,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
-    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    /// Original colors prepared for overprinting inside an effect that reads whole colors, such as
+    /// a transparent Bitmap.
     pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
     /// Original resources for opacity masks, also while drawing a Bitmap source.
     pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
@@ -376,8 +381,13 @@ pub(crate) struct Frame<'a> {
     pub(crate) view: Affine,
     /// Visible region in document coordinates (for culling).
     pub(crate) visible: Rect,
-    /// Size of one of this frame's pixels in document units.
+    /// Size of one of this frame's pixels in document units (of the full-size frame's: [`Self::coarser`]).
     pub(crate) px: f64,
+    /// How many times larger than `px` this frame's pixels are: 1, except in the silhouette of a
+    /// shadow or glow made coarser to fit its budget, and in what is drawn for it. Art drawn there
+    /// keeps the least stroke width and the level of detail of the full-size frame (`px`), and the
+    /// effects in it are measured in the silhouette's own pixels ([`Self::own_px`]).
+    pub(crate) coarser: f64,
     pub(crate) opts: &'a RenderOptions,
     /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
     pub(crate) hidden_inputs: u64,
@@ -413,6 +423,11 @@ pub(crate) fn source_symbols_read() -> usize {
 }
 
 impl Frame<'_> {
+    /// The size of this frame's own pixels in document units, which raster effects measure in.
+    pub(crate) fn own_px(&self) -> f64 {
+        self.px * self.coarser
+    }
+
     pub(crate) fn source_symbol(&self, name: &str) -> Option<&vectorcraft_doc::Symbol> {
         let symbols = self.unseparated?;
         #[cfg(test)]

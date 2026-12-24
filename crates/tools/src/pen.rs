@@ -31,11 +31,14 @@
 //! where the next one would go.
 //! While a drag pulls a handle out, the Info panel shows it from the anchor to the handle's end.
 
+use std::collections::HashSet;
+
 use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::{AnchorRef, NodeId, NodeKind, Selection};
+use vectorcraft_doc::hit::{HitOptions, ancestor_clips_show_anchor, click_reaches, hit_test, hit_test_hiding_art, still_hides, walk_drawn};
+use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection};
 
-use crate::direct::hit_handle_over;
+use crate::direct::{above, hit_handle_over, paint_order};
 use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, shown_paths};
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
@@ -136,14 +139,14 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
 }
 
 /// Checks if an editable endpoint on path `id` lies within `tol` of point `p`, returning the endpoint info and distance.
-fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<((NodeId, usize, bool), f64)> {
+fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64) -> Option<((NodeId, usize, bool), f64)> {
     if !cx.doc.is_editable(id) || cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::Path { guide: true, .. })) {
         return None;
     }
     let pd = crate::drawn::path(cx.doc, id)?;
     let mut best: Option<((NodeId, usize, bool), f64)> = None;
     for (si, sp) in pd.subpaths.iter().enumerate() {
-        if Some((id, si)) == except || sp.closed || sp.anchors.is_empty() {
+        if sp.closed || sp.anchors.is_empty() {
             continue;
         }
         let first = sp.anchors.first().map(|a| a.p);
@@ -163,12 +166,16 @@ fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<
 }
 
 /// An end of an open path (any editable path, including inside groups and compound paths, not `except`)
-/// under `p`, within `tol`: the path the Pen continues or joins to, and whether it's the path's first anchor.
+/// under `p`, within `tol`: the path the Pen continues or, with the subpath being drawn as `except`, joins to
+/// ([`end_to_join`]), and whether it's the path's first anchor.
 pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<(NodeId, usize, bool)> {
+    if let Some(drawn) = except {
+        return end_to_join(cx, p, tol, drawn);
+    }
     let mut best: Option<((NodeId, usize, bool), f64)> = None;
     // 1. Shown paths (anchors visible because object, group, or compound path is selected).
     for id in shown_paths(cx) {
-        if let Some(cand) = endpoint_on(cx, id, p, tol, except)
+        if let Some(cand) = endpoint_on(cx, id, p, tol)
             && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
         {
             best = Some(cand);
@@ -178,17 +185,17 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
         return best.map(|(res, _)| res);
     }
     // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path).
-    if let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) {
+    if let Some(hit) = hit_test(cx.doc, p, cx.hit_options()) {
         let leaf = hit.leaf;
         if cx.doc.is_editable(leaf) {
-            if let Some(cand) = endpoint_on(cx, leaf, p, tol, except) {
+            if let Some(cand) = endpoint_on(cx, leaf, p, tol) {
                 return Some(cand.0);
             }
             if let Some(n) = cx.doc.node(leaf)
                 && let NodeKind::Compound { children, .. } = &n.kind
             {
                 for c in children {
-                    if let Some(cand) = endpoint_on(cx, c.id, p, tol, except)
+                    if let Some(cand) = endpoint_on(cx, c.id, p, tol)
                         && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
                     {
                         best = Some(cand);
@@ -198,6 +205,96 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
         }
     }
     best.map(|(res, _)| res)
+}
+
+/// The end of an open path that the subpath `drawn` joins at `p`: the nearest within `tol` that a click
+/// there reaches and that nothing hides, whatever lies above its path. An end of a path that shows its
+/// anchors ([`shown_paths`]) needs neither, and one of another member of the compound path being drawn on
+/// needs no click on it. The clipping path of a group or layer is not joined. Where two are equally near,
+/// a shown path comes first, then the one drawn on top ([`paint_order`]).
+///
+/// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
+/// covers it ([`hit_test_hiding_art`]), locked art included. Strokes do not cover: an end often lies on a
+/// line that crosses it. Nor does art with an opacity below 100% or a blend mode other than Normal, which
+/// shows the end, except in a knockout group that holds the end too. A gradient with a stop or a point below
+/// 100% opacity never covers. A template layer covers while the view shows it. The path being drawn and its
+/// compound path do not count, nor does art outside the isolated object or the pattern being edited. Outline
+/// view hides nothing.
+fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
+    let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
+    let open = |n: &Node| matches!(&n.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.iter().any(|sp| !sp.closed));
+    // Each end with its distance, where it is drawn and where a blend that moves its path stores it.
+    let mut ends = vec![];
+    walk_drawn(cx.doc, scope, open, |n, at_drawn, moved| {
+        for (si, sp) in at_drawn.path_data().into_iter().flat_map(|pd| pd.subpaths.iter().enumerate().rev()) {
+            if sp.closed || (n.id, si) == drawn {
+                continue;
+            }
+            for (anchor, first) in [(sp.anchors.first(), true), (sp.anchors.last(), false)] {
+                if let Some((at, d)) = anchor.map(|a| (a.p, p.distance(a.p))).filter(|(_, d)| *d <= tol) {
+                    ends.push((d, at, moved.inverse() * at, (n.id, si, first)));
+                }
+            }
+        }
+    });
+    // The usual hover, with no other end near, needs no hit test.
+    if ends.is_empty() {
+        return None;
+    }
+    let shown: HashSet<NodeId> = shown_paths(cx).into_iter().collect();
+    // Ends at one place in the paint order (of one path) keep the order of the walk, the last first.
+    // The tiers of an Intertwine group are stored with its members, so they are looked up where the end is.
+    // Distances are compared in steps of 1e-6, so rounding in a turned path's points decides nothing.
+    let mut ends: Vec<_> = ends
+        .into_iter()
+        .rev()
+        .map(|(d, at, stored, end)| ((d / 1e-6).round(), shown.contains(&end.0), paint_order(cx.doc, stored, end.0), at, stored, end))
+        .collect();
+    ends.sort_by(|(d, on, order, ..), (e, other_on, other, ..)| d.total_cmp(e).then_with(|| other_on.cmp(on)).then_with(|| other.cmp(order)));
+
+    let editable = cx.doc.editable();
+    let clipping = |id: NodeId| cx.doc.node(id).is_some_and(Node::is_clipping_path);
+    let compound = |id: NodeId| cx.doc.parent_of(id).filter(|up| matches!(cx.doc.node(*up).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
+    let around = compound(drawn.0);
+    let holders = scope.and_then(|id| cx.doc.ancestry(id)).unwrap_or_default();
+    let passed = |id: NodeId| id == drawn.0 || Some(id) == around || !holders.contains(&id) && !crate::in_isolation(cx.doc, scope, id);
+    let opt = HitOptions { hide_templates: cx.hide_templates, ..cx.hit_options() };
+    // The art that covered the ends looked at so far, and the art on top at the last one, for the paths of
+    // its container. Ends this near each other mostly share their cover, so many of them take few hit tests.
+    let mut covers: Vec<NodeId> = vec![];
+    let mut top: Option<(Point, Option<NodeId>, Option<NodeId>)> = None;
+    let mut hidden = |id: NodeId, at: Point, stored: Point| {
+        if cx.outline {
+            return false;
+        }
+        if !ancestor_clips_show_anchor(cx.doc, id, at, opt)
+            || covers.iter().any(|c| above(cx, stored, *c, id) && still_hides(cx.doc, *c, id, at, opt))
+        {
+            return true;
+        }
+        let holder = cx.doc.parent_of(id);
+        let cover = match top {
+            Some((q, up, cover)) if q == at && up == holder => cover,
+            _ => hit_test_hiding_art(cx.doc, id, at, opt, &passed).map(|h| h.leaf),
+        };
+        top = Some((at, holder, cover));
+        let over = cover.filter(|cover| above(cx, stored, *cover, id));
+        covers.extend(over.filter(|cover| !covers.contains(cover)));
+        over.is_some()
+    };
+    let found = ends.into_iter().find(|&(.., at, stored, (id, ..))| {
+        let whole = compound(id);
+        // A join removes the path it takes, and a group without its clipping path would clip to other art.
+        let clips = id != drawn.0 && (clipping(id) || whole != around && whole.is_some_and(clipping));
+        if clips || !editable(id) {
+            return false;
+        }
+        if shown.contains(&id) {
+            return true;
+        }
+        !hidden(id, at, stored) && (whole.is_some() && whole == around || click_reaches(cx.doc, whole.unwrap_or(id), p, opt))
+    });
+    found.map(|(.., end)| end)
 }
 
 /// The last anchor of `id`'s subpath: (subpath, anchor).

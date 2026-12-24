@@ -1221,9 +1221,9 @@ fn new_from_template_resets_new_art_and_opening_a_file_keeps_it() {
 }
 
 /// The look belongs to the app: going back to an older document neither brings back the look it was
-/// left with nor a pattern taken out of it.
+/// left with nor a pattern taken out of it. The default look takes that document's color mode.
 #[test]
-fn a_new_document_resets_a_pattern_fill_and_going_back_keeps_the_new_look() {
+fn a_new_document_resets_a_pattern_fill_and_going_back_does_not_bring_it_back() {
     use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
@@ -1231,9 +1231,8 @@ fn a_new_document_resets_a_pattern_fill_and_going_back_keeps_the_new_look() {
     assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
     assert_eq!(s.paint.fill, white, "not the paint kept behind the pattern");
-    let starting = s.paint.clone();
     assert!(s.set_active(0));
-    assert_eq!(s.paint, starting);
+    assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
 }
 
 #[test]

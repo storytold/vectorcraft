@@ -308,14 +308,41 @@ fn the_summary_shows_lengths_in_the_unit_of_the_fields() {
     for (unit, shown) in [("Inches", "0.125 in"), ("Points", "9 pt")] {
         set(&mut app, "__units", json!(unit));
         pump(&mut app);
-        let nodes = summary_tree(&mut app).nodes;
-        let options = nodes
-            .iter()
-            .filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Options"))
-            .find_map(|(_, n)| n.value())
-            .expect("the Options summary");
+        let options = options_summary(&mut app);
         assert!(options.lines().any(|l| l.ends_with(&format!(" {shown}"))), "the margin shows as {shown} in {unit}: {options}");
     }
+}
+
+/// The Options text of the Summary section, which is showing.
+fn options_summary(app: &mut VectorcraftApp) -> String {
+    let nodes = summary_tree(app).nodes;
+    let options = nodes.iter().filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Options")).find_map(|(_, n)| n.value());
+    options.expect("the Options summary").to_string()
+}
+
+/// A unit chosen while another drawing is active reaches the Summary once the dialog's own drawing is active again.
+#[test]
+fn the_summary_takes_a_unit_chosen_while_another_drawing_is_active() {
+    let (mut app, _) = app();
+    app.run("file.new", json!({"width": 180, "height": 100, "name": "Other drawing"})).unwrap();
+    let activate = |app: &mut VectorcraftApp, index| app.run("document.activate", json!({"index": index})).unwrap();
+    activate(&mut app, 0);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "margin", json!(9.0));
+    set(&mut app, "section", json!("Summary"));
+    set(&mut app, "__units", json!("Points"));
+    pump(&mut app);
+    let before = options_summary(&mut app);
+    assert!(before.lines().any(|l| l.ends_with(" 9 pt")), "the margin shows in points first: {before}");
+
+    activate(&mut app, 1);
+    set(&mut app, "__units", json!("Inches"));
+    pump(&mut app);
+    activate(&mut app, 0);
+    pump(&mut app);
+    let after = options_summary(&mut app);
+    assert!(after.lines().any(|l| l.ends_with(" 0.125 in")), "the margin shows in the unit chosen meanwhile: {after}");
 }
 
 #[test]

@@ -184,7 +184,7 @@ impl PatternDefs {
     }
 
     /// The name pattern `name`'s definition is written under.
-    fn written_name(&self, name: &str) -> Option<&str> {
+    pub(super) fn written_name(&self, name: &str) -> Option<&str> {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
     }
 
@@ -420,8 +420,11 @@ impl Writer<'_> {
     }
 
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
-    /// write it)?
+    /// write it)? A gradient on a stroke is newer than version 14 files.
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
+        if self.v14 && matches!(s.paint, Paint::Gradient(_)) {
+            return false;
+        }
         let [a, b, c, d, ..] = self.to_art.as_coeffs();
         // Operators receive transformed path coordinates, but their width is in art units.
         // A non-isometric map needs the stroke's outline transformed too (including in masks,
