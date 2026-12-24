@@ -654,6 +654,7 @@ pub(crate) fn collapse(nodes: &mut [Arc<Node>], shadings: &HashSet<NodeId>) {
         };
         if let [clip, fill] = children.as_slice()
             && shadings.contains(&fill.id)
+            && fill.extras().mask.is_none()
             && let (NodeKind::Path { path, rule, clipping: true, .. }, NodeKind::Path { .. }) = (&clip.kind, &fill.kind)
         {
             let mut p = Node::path(fill.id, path.clone(), (*fill.appearance).clone());

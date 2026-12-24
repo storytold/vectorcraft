@@ -148,6 +148,9 @@ impl<'p> Builder<'p> {
             let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
         }
+        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.clone()) {
+            n.extras_mut().mask = Some(Box::new(self.fresh_mask(*m)));
+        }
         n
     }
 
@@ -1485,7 +1488,8 @@ impl<'p> Builder<'p> {
     /// as one painted white comes in (`key`, `gray` and `xf` as for [`Self::add_image_masked`]), so
     /// the two show the same pixels and share the image. `gray` is black where the mask paints:
     /// one that paints all of its area needs no opacity mask, and one that paints nothing leaves
-    /// no object.
+    /// no object. In a nested reading it keeps the opacity mask: in a soft mask, [`fold_stop_opacity`] takes a
+    /// gradient without one to cover what it masks.
     pub(super) fn fill_stencil(
         &mut self,
         key: u128,
@@ -1497,7 +1501,7 @@ impl<'p> Builder<'p> {
         if gray.iter().all(|v| *v == u8::MAX) {
             return;
         }
-        let mask = if gray.iter().all(|v| *v == 0) {
+        let mask = if self.nested == 0 && gray.iter().all(|v| *v == 0) {
             None
         } else {
             let Some(mut art) = self.image_node(key, || gray_png(gray, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)), xf) else {
@@ -1517,7 +1521,8 @@ impl<'p> Builder<'p> {
         let content = if let Some(sp) = shading
             && let Some(meshes) = mesh_shading(sp, &mut self.colors, None)
         {
-            self.mesh_art(meshes, area, sp.opacity, false)
+            // Without an opacity mask, a turned image's own outline bounds the mesh, not its box.
+            self.mesh_art(meshes, area, sp.opacity, mask.is_none() && !is_rectangle(area))
         } else {
             let (paint, opacity) = self.paint(paint, false, None);
             let overprint = self.image_overprint(&paint);

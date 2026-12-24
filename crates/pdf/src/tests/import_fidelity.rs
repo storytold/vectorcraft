@@ -1883,3 +1883,31 @@ fn an_image_mask_in_an_alpha_soft_mask_counts_where_its_gradient_paints() {
     let inner = art.iter().find_map(|n| n.extras().mask.as_deref()).expect("the image mask");
     assert_eq!(shows_through(&d, &inner.art), LEFT_HALF);
 }
+
+#[test]
+fn a_soft_mask_keeps_the_image_mask_that_its_gradient_shows_through() {
+    // The soft mask and what it masks paint the same gradient, as a gradient with stop opacity is
+    // written. An image mask in it, of eight pixels or of one, still hides what lies past it.
+    let one = "BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI";
+    for (image, shown) in [("/I Do", &LEFT_HALF[..]), (one, &[true][..])] {
+        let group = stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+            &format!("/Pattern cs /A scn q 80 0 0 40 10 50 cm {image} Q"),
+        );
+        let d = open(&stencil_page("/Soft gs /Pattern cs /A scn 0 0 100 100 re f", &[&group]));
+        let (_, m) = the_mask(&d);
+        let inner = m.art.extras().mask.as_deref().expect("the image mask");
+        assert_eq!(shows_through(&d, &inner.art), shown, "{image}");
+    }
+}
+
+#[test]
+fn a_mesh_stays_inside_a_turned_one_pixel_image_mask() {
+    // The mesh covers half of the page, all of it in the box of the turned square, and crosses its sides.
+    let d = open(&stencil_page("/Pattern cs /M scn q 50 50 -50 50 50 0 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI Q", &[]));
+    let nodes = all(&d);
+    assert!(nodes.iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
+    let clip = nodes.iter().find(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })).expect("the square clips it");
+    let corner = |x: f64, y: f64| clip.path_data().unwrap().subpaths[0].anchors.iter().any(|a| a.p.distance(craft_geom::Point::new(x, y)) < 0.1);
+    assert!(corner(50.0, 0.0) && corner(100.0, 50.0) && corner(50.0, 100.0) && corner(0.0, 50.0), "{clip:?}");
+}
