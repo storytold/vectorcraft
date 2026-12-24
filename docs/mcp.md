@@ -6976,8 +6976,8 @@ rules for these objects:
   parts of a value can be read and changed when it holds at most 65,536 values and qualifiers in at most 262,144 XML elements;
   a larger value throws `… the XMP data is too large` and can still be read and deleted whole, and serialized whole when it
   fits in a packet with its indents and line ends (see `serialize` below). An array
-  whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
-  time by position or language. The `options` of a value describe the value and not its items: an unordered array of
+  property whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
+  time by position or language, unless the array itself has a qualifier such as `xml:lang`. The `options` of a value describe the value and not its items: an unordered array of
   structures gives 0x200. The bits 0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
   parts, such as `rdf:parseType="Literal"`, throws `… is not available yet` when a path goes into it.
 - `iterator(options, schemaNS, propName)` walks a copy of the metadata, so later changes do not affect it. `next()` gives an
