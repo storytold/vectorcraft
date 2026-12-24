@@ -1289,12 +1289,13 @@ fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[
         return PageComparison { boxes, ..nothing_left(false) };
     }
     let mut measured = std::collections::HashMap::new();
-    if let Some(result) = compare_page_type_measured(content, &mut boxes, shown, count, &mut measured) {
+    let infos = count.unwrap_or_default();
+    if let Some(result) = compare_page_type_measured(content, &mut boxes, shown, count, infos, &mut measured) {
         return PageComparison { boxes, ..result };
     }
     // If word comparison runs out of work, preserve coverage marks and the omissions that can
     // be established from geometry alone. The unavailable text comparisons remain unchecked.
-    let retry = count.and_then(|_| compare_page_type_measured(content, &mut boxes, shown, None, &mut measured));
+    let retry = count.and_then(|_| compare_page_type_measured(content, &mut boxes, shown, None, infos, &mut measured));
     match retry {
         Some(result) => PageComparison { unchecked: true, boxes, ..result },
         None => PageComparison { boxes, ..nothing_left(true) },
@@ -1360,7 +1361,7 @@ fn compare_page_type(
     shown: &[Vec<Arc<Node>>],
     count: Option<&[SlotInfo]>,
 ) -> Option<PageComparison> {
-    compare_page_type_measured(content, boxes, shown, count, &mut std::collections::HashMap::new())
+    compare_page_type_measured(content, boxes, shown, count, count.unwrap_or_default(), &mut std::collections::HashMap::new())
 }
 
 /// The box a piece of the page's type is matched by: its type's, without its strokes. The visual box
@@ -1376,6 +1377,7 @@ fn compare_page_type_measured(
     boxes: &mut Vec<Option<[Rect; 2]>>,
     shown: &[Vec<Arc<Node>>],
     count: Option<&[SlotInfo]>,
+    infos: &[SlotInfo],
     measured: &mut std::collections::HashMap<usize, FlowedRegion>,
 ) -> Option<PageComparison> {
     // Each object's pieces of type, and the words of them that no made type holding it has yet,
@@ -1459,7 +1461,8 @@ fn compare_page_type_measured(
         })
         .collect();
     let mut takes = std::collections::HashMap::new();
-    let mut slots: Vec<_> = (0..content.len()).collect();
+    // The page draws the steps of a blend, not its key objects' type, which holds none of the page's.
+    let mut slots: Vec<_> = (0..content.len()).filter(|&slot| infos.get(slot).is_none_or(|i| !i.key)).collect();
     slots.sort_by_key(|slot| {
         if shares.unknown.contains(slot) {
             0
@@ -3950,6 +3953,25 @@ mod tests {
                 let filled = matches!(c, Content::Page(parts) if parts.iter().map(|n| n.id).eq([NodeId(7)]));
                 assert_eq!((filled, matches!(c, Content::Empty)), (k == own, k != own), "slot {k}, the hidden layer's is {own}");
             }
+        }
+    }
+
+    /// The page's shown type goes into a blank story's slot where only a blend's key object, which the
+    /// page doesn't draw, has its words; other hidden type with them keeps it out. So does the
+    /// comparison by the type's places alone, once the words take too much work.
+    #[test]
+    fn shown_type_of_the_page_is_never_a_blends_key_object_s() {
+        let [blank] = [" \r"].map(Story::of_characters).map(Arc::new).map(Some);
+        let page = [vec![Arc::new(text(7, "Word"))]];
+        for key in [true, false] {
+            let infos = [SlotInfo { shown: false, key, ..slot_info(None, 0) }, slot_info(Some(0), 0)];
+            let made = || vec![Some((Box::new(text(1, "Word")), None)), None];
+            let content = made_only(&infos, &[None, blank.clone()], made(), [&page, &[]], &mut vec![]);
+            let filled = matches!(&content[1], Content::Page(parts) if parts.iter().map(|n| n.id).eq([NodeId(7)]));
+            assert_eq!(filled, key, "a key object: {key}");
+            let (mut content, mut boxes, _) = made_content(&infos, made(), true);
+            let places = compare_page_type_measured(&mut content, &mut boxes, &page, None, &infos, &mut Default::default());
+            assert_eq!(places.map(|c| c.left_out), Some(usize::from(key)), "by its place, a key object: {key}");
         }
     }
 

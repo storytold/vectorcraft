@@ -1349,6 +1349,19 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The blends that wait for their type in a styled object that goes (`object`) no longer do, nor
+    /// do those in its look, the last object read, whose own art goes with the look's other copies on
+    /// `%_` lines: they keep their drawn steps. A look that is itself `hidden` keeps its copies.
+    pub(super) fn drop_styled_blends(&mut self, object: Option<&mut Node>, hidden: bool) {
+        if let Some(object) = object {
+            drop_waiting_blends(object, &mut self.typed_blends, &mut self.blend_art);
+        }
+        let Some(f) = self.frames.last_mut().filter(|_| !hidden) else { return };
+        if drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art) > 0 {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+    }
+
     /// Is `id` the drawn steps of the blend that was last to wait for its type?
     pub(super) fn waits_as_blend(&self, id: NodeId) -> bool {
         self.typed_blends.last().is_some_and(|b| b.drawn == id)
@@ -1434,7 +1447,9 @@ impl<'a> Reader<'a> {
             && let Some(slot) = f.children.get_mut(at)
         {
             let id = envelope.id;
-            let drawn = std::mem::replace(slot, envelope);
+            let mut drawn = std::mem::replace(slot, envelope);
+            // Should the drawn art take its place again, its blends of type are as drawn.
+            drop_waiting_blends(&mut drawn, &mut self.typed_blends, &mut self.blend_art);
             self.envelopes_drawn.push((id, drawn));
         }
     }
@@ -1534,6 +1549,22 @@ fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend:
     gone.len()
 }
 
+/// [`drop_waiting_blends`] for the last of `children`. Where that is itself the drawn steps of a
+/// blend that waits, the blend's own art goes from beside it.
+pub(super) fn drop_waiting_blends_in_last(
+    children: &mut Vec<Node>,
+    waiting: &mut Vec<crate::import::ai::blend::TypedBlend>,
+    art: &mut BlendArt,
+) -> usize {
+    let Some(last) = children.last_mut() else { return 0 };
+    let own = waiting.iter().find(|b| b.drawn == last.id).map(|b| b.edit);
+    let count = drop_waiting_blends(last, waiting, art);
+    if let Some(at) = own.and_then(|own| children.iter().rposition(|n| n.id == own)) {
+        children.remove(at);
+    }
+    count
+}
+
 /// Does `node` hold a text slot?
 fn has_text_slot(node: &Node) -> bool {
     let mut slots = vec![];
@@ -1557,8 +1588,9 @@ fn envelope_text_slots(node: &Node, out: &mut Vec<Node>) {
 }
 
 /// The text objects written twice in `nodes` (a file's layers, or a symbol's art), plainly and on
-/// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes.
-pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>) {
+/// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes. The text objects
+/// `keys` in the key objects of blends that wait for their type are no copies, and stay.
+pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>, keys: &HashSet<NodeId>) {
     fn plain(nodes: &[Arc<Node>], hidden: &HashSet<NodeId>, out: &mut HashSet<u32>) {
         for n in nodes {
             match slot_of(n.name.as_deref()) {
@@ -1573,20 +1605,20 @@ pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet
             }
         }
     }
-    fn drop(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>, plain: &HashSet<u32>) {
-        nodes.retain(|n| !(hidden.contains(&n.id) && slot_of(n.name.as_deref()).flatten().is_some_and(|s| plain.contains(&s))));
+    fn drop(nodes: &mut Vec<Arc<Node>>, copies: &dyn Fn(NodeId) -> bool, plain: &HashSet<u32>) {
+        nodes.retain(|n| !(copies(n.id) && slot_of(n.name.as_deref()).flatten().is_some_and(|s| plain.contains(&s))));
         for n in nodes.iter_mut() {
             if n.children().is_some_and(|c| !c.is_empty())
                 && let Some(c) = Arc::make_mut(n).children_mut()
             {
-                drop(c, hidden, plain);
+                drop(c, copies, plain);
             }
         }
     }
     let mut stories = HashSet::new();
     plain(nodes, hidden, &mut stories);
     if !stories.is_empty() {
-        drop(nodes, hidden, &stories);
+        drop(nodes, &|id| hidden.contains(&id) && !keys.contains(&id), &stories);
     }
 }
 
