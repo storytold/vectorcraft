@@ -31,6 +31,7 @@ use vectorcraft_doc::{
     PerspectiveAttachment, SymbolBoxes, TextObject,
 };
 
+use crate::live::separate_type_paint;
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
@@ -564,13 +565,15 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // The envelope charges what the split returns, so the split itself charges nothing; it only
     // stops at a refusal and leaves out the contents of a glyph clip that reveals nothing.
     let unless_refused = |_| if charge(0) { Ok(()) } else { Err(()) };
-    let separate_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
+    let separate_type_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
+    let separate_clip_paint = |node: &Node| charge(0).then(|| separate_clip(node)).flatten();
     let hooks = Hooks {
         outline_at_depth: Some(DepthOutliner::new(&outline)),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&clip_appearance),
-        separate_clip: Some(&separate_clip),
+        separate_clip: Some(&separate_type_clip),
+        separate_clip_paint: Some(&separate_clip_paint),
         symbols: transfer.doc,
         reserve: Some(&charge),
         ..Default::default()
@@ -1981,7 +1984,9 @@ impl SymbolNodes {
 /// that `outline` applies them ([`SymbolNodes::with_drawn_instances`]). When `n` is a live object,
 /// and inside an envelope, its art carries them, so that they run after those of `n`, as the effects
 /// of a path in it do. Type in the clipping path of a clip group that an envelope maps is outlined
-/// without its inline graphics, laid out with the room they take, so the group clips to its letters.
+/// without its frame and inline graphics, laid out with the room they take, so the group clips to
+/// its letters. What clipping type paints becomes art beside that region
+/// ([`separate_clipping_text_paint`]).
 pub(crate) fn evaluated_with(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
     resolved(doc, n, outline, nodes, &[])
 }
@@ -2027,14 +2032,33 @@ fn resolved_with(
     let mapped = if matches!(effects, InstanceEffects::InArt) { effects } else { InstanceEffects::Carry };
     let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
         // The letters keep the room their inline graphics take at the current size of the symbols.
-        NodeKind::Text(t) if clipping && t.runs.iter().any(|r| r.inline.is_some()) => match doc.map(|d| d.inline_resolved(t)) {
-            Some(Cow::Owned(t)) => outline_text(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
-            _ => outline_text(m),
+        NodeKind::Text(t) if clipping => match doc.filter(|_| t.runs.iter().any(|r| r.inline.is_some())).map(|d| d.inline_resolved(t)) {
+            Some(Cow::Owned(t)) => clipping_text_runs(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
+            _ => clipping_text_runs(m),
         },
         _ => nodes.for_envelope(|| art_of(doc, m, outline, nodes, shown, mapped)),
     };
+    // What the type paints is laid out as its region is.
+    let separate = |n: &Node| {
+        let first = n.children()?.first()?;
+        let NodeKind::Text(t) = &first.kind else { return None };
+        if t.runs.iter().any(|r| r.inline.is_some())
+            && let Some(Cow::Owned(t)) = doc.map(|d| d.inline_resolved(t))
+        {
+            let mut n = n.clone();
+            *n.children_mut()?.first_mut()? = Arc::new(Node { kind: NodeKind::Text(Box::new(t)), ..(**first).clone() });
+            return separate_type_paint(&n);
+        }
+        separate_type_paint(n)
+    };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
-    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
+    let hooks = Hooks {
+        outline_at_depth: Some(DepthOutliner::new(&inner)),
+        separate_clip: Some(&separate),
+        symbols: doc,
+        placed_art: Some(&placed),
+        ..Default::default()
+    };
     crate::group::in_symbols(shown, || {
         let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
         instances_as_art(doc, &mut art, outline, nodes, shown, effects);
@@ -2243,6 +2267,20 @@ fn separate_type_clip_with<E>(
     separate_clip_with(n, charge, visit)
 }
 
+/// `fill`, the fills of clipping path `clip`, with the path's stroke as a hidden stroke when an
+/// Outline Stroke effect on them takes its settings from that stroke ([`GeomContext::stroke`]).
+fn with_outlined_stroke(clip: &Node, mut fill: Node) -> Node {
+    let outlines = |effects: &[Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+    if matches!(fill.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && (outlines(&fill.appearance.effects) || fill.appearance.items.iter().any(|i| outlines(i.effects())))
+        && let Some(stroke) = clip.appearance.stroke()
+    {
+        let stroke = vectorcraft_doc::StrokeLayer { visible: false, effects: vec![], ..stroke.clone() };
+        fill.appearance.items.push(AppearanceItem::Stroke(stroke));
+    }
+    fill
+}
+
 fn separate_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
@@ -2276,7 +2314,7 @@ fn separate_clip_with<E>(
         return Ok(Some(m));
     };
     let mut members = vec![Arc::new(clip)];
-    members.extend(paint.fill.map(Arc::new));
+    members.extend(paint.fill.map(|fill| Arc::new(with_outlined_stroke(first, fill))));
     members.extend(rest.iter().cloned());
     for content in &mut members[1..] {
         visit(content)?;
@@ -3445,7 +3483,14 @@ pub(crate) fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Opt
         }
         _ => {
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
-            let hooks = Hooks { outline: Some(&outline_text), symbols: doc, reserve: Some(&hook_charge), ..Default::default() };
+            let hooks = Hooks {
+                outline: Some(&outline_text),
+                outline_clip: Some(&clipping_text_runs),
+                separate_clip: Some(&separate_type_paint),
+                symbols: doc,
+                reserve: Some(&hook_charge),
+                ..Default::default()
+            };
             let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
             let expanded = out.count_with_masks();
             outline_nested_text(doc, &mut out, false);
@@ -7799,6 +7844,48 @@ mod inline_frame_tests {
             // A graphic of unknown size would take 12 pt, less than half a letter.
             let gap = letters[1].x0 - letters[0].x1;
             assert!(gap > letters[0].width(), "grouped: {grouped}, {letters:?}");
+            if grouped {
+                continue;
+            }
+            // The fill of the letters has the same room between them.
+            let envelope = &doc.symbols.iter().find(|s| s.name == "Envelope").unwrap().art;
+            let art = evaluated(Some(&doc), envelope);
+            let group = &art.children().unwrap()[0];
+            let [clip, fill, _shape] = group.children().unwrap().as_slice() else { panic!("the letters, their fill and the shape: {group:?}") };
+            let boxes = |n: &Node| n.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap()).collect::<Vec<_>>();
+            assert_eq!(boxes(clip).len(), 2);
+            assert_eq!(boxes(fill), boxes(clip));
+        }
+    }
+
+    /// Clipping type in an envelope in the art of an opacity mask clips to its letters, and its frame
+    /// is drawn beside the clip group, with a budget for the art and without one.
+    #[test]
+    fn clipping_type_in_an_envelope_in_mask_art_keeps_its_frame() {
+        let yellow = || vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::rgb(1.0, 1.0, 0.0));
+        let (doc, _) = type_with_envelope(|doc| {
+            let mut text = TextObject::point(Point::ZERO, "H", CharStyle::default());
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+            text.type_path_paint = Some(Box::new(Appearance::basic(yellow(), vectorcraft_doc::color::Paint::None, 0.0)));
+            let clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            let shape = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(shape)]);
+            group.set_clips(true);
+            group
+        });
+        let envelope = doc.symbols.iter().find(|s| s.name == "Envelope").unwrap().art.clone();
+        let mask = Node::group(NodeId(900), vec![envelope]);
+        for reserve in [None, Some(&(|_| true) as ReserveArtwork)] {
+            let art = outlined_mask_art(Some(&doc), &mask, reserve);
+            let (mut frames, mut letters) = (0, vec![]);
+            art.walk(&mut |n| {
+                frames += n.appearance.items.iter().filter(|i| *i.paint() == yellow()).count();
+                if n.clips() {
+                    letters.push(n.children().unwrap()[0].geometric_bounds().unwrap().width());
+                }
+            });
+            assert_eq!(frames, 1);
+            assert!(matches!(letters[..], [width] if width < 30.0), "the frame does not widen the region: {letters:?}");
         }
     }
 
