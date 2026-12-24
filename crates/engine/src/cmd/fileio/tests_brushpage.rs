@@ -402,3 +402,29 @@ fn a_cad_page_leaves_out_brush_art() {
         }
     }
 }
+
+/// The page of the CAD formats leaves room for the brush art of the objects in a live object: here a
+/// blend of brushed lines at x 50 and 60, whose 20 pt nib paints from x 40 to 70.
+#[test]
+fn a_cad_page_leaves_room_for_the_brush_art_in_a_blend() {
+    let (s, top, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let (layer, first) = (doc.layers[0].id, doc.remove(top).unwrap());
+    let line = shapes::line(Point::new(at.x + 60.0, at.y + 40.0), Point::new(at.x + 60.0, at.y + 60.0));
+    let second = Arc::new(Node::path(doc.alloc_id(), line, Appearance::clone(&first.appearance)));
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![first, second], spec: Box::default() });
+    let id = doc.insert(Some(layer), 0, blend).unwrap();
+    let mut s = Session::new();
+    s.add_document(doc.clone(), None);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for format in ["hpgl", "dxf", "dwg"] {
+        let b = export_art_bounds(&doc, format).unwrap();
+        assert!(b.x0 <= at.x + 40.5 && b.x1 >= at.x + 69.5, "{format}: {b:?}");
+        // DWG writing is unavailable in some builds.
+        if format != "dwg" {
+            let r = s.execute("document.exportSelection", &json!({"format": format})).unwrap();
+            let (x, w) = (r["bounds"][0].as_f64().unwrap(), r["bounds"][2].as_f64().unwrap());
+            assert!(x <= at.x + 40.5 && x + w >= at.x + 69.5, "{format}: {r}");
+        }
+    }
+}
