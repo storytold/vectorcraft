@@ -1152,6 +1152,54 @@ fn scaled_copies_of_a_font_count_against_the_memory_budget() {
     }
 }
 
+/// The decoded codes of a string count against the memory budget while the procedure of `cshow` or
+/// `kshow` runs, so a procedure that shows the string again, one level deeper each time, runs out of
+/// it. Shown eight times one after another, the string stays within the 4 MiB that are left.
+#[test]
+fn strings_shown_in_a_show_procedure_count_against_the_memory_budget() {
+    for (font, op, again) in [
+        ("/Ryumin-Light-90ms-RKSJ-H", "cshow", "pop pop pop rootfont setfont"),
+        ("/Ryumin-Light-90ms-RKSJ-H", "kshow", "pop pop"),
+        ("/Ryumin-Light-Identity-H", "kshow", "pop pop"),
+        ("/Helvetica", "kshow", "pop pop"),
+    ] {
+        let full = |body: &str| {
+            let r = super::tests::read(&format!(
+                "0 0 10 10 rectfill {font} findfont 20 scalefont setfont 10 20 moveto /S 8192 string def /n 0 def \
+                 /p {{ n 0 gt {{ /n n 1 sub def {again} /p load S {op} }} {{ clear }} ifelse }} def \
+                 255 {{ 4194304 string pop }} repeat {body}"
+            ));
+            r.warnings.iter().any(|w| w.contains("too much memory"))
+        };
+        assert!(!full(&format!("8 {{ /p load S {op} }} repeat")), "{font} {op}");
+        assert!(full(&format!("/n 7 def /p load S {op}")), "{font} {op}");
+    }
+}
+
+/// A font name splits at its CMap also when an open document uses a font of the whole name from a
+/// file of its own: what an EPS file shows doesn't depend on the documents that are open.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_font_an_open_document_uses_does_not_keep_a_cid_font_name_whole() {
+    let dir = vectorcraft_testkit::temp_dir("cid-name-document-font");
+    let path = dir.join("Held.ttf");
+    let names = ("Eps Held Fixture", "Regular", "Version 1.000", "EpsHeld-Identity-H");
+    std::fs::write(&path, vectorcraft_text::test_fonts::named_copy(false, names).unwrap()).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    let owner = u64::MAX - 1;
+    assert!(db.use_document_fonts(owner, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_file(path).unwrap();
+    let held = db.find_postscript("EpsHeld-Identity-H").is_some();
+    let r = super::tests::read(&format!(
+        "/EpsHeld << /CIDFontName /EpsHeld /CIDFontType 0 /FontType 9 /FontMatrix [0.001 0 0 0.001 0 0] /CIDSystemInfo {} >> \
+         /CIDFont defineresource pop /EpsHeld-Identity-H findfont 20 scalefont setfont 10 20 moveto <0cd40e8a> show",
+        system_info("Japan1")
+    ));
+    db.release_document_fonts(owner);
+    assert!(held);
+    assert_eq!(plain_texts(&r), ["日本"], "{:?}", r.warnings);
+}
+
 /// A composite font over a CIDFont the file carries and one it only names: each character in its
 /// own, the `CIDSystemInfo` array of the CMap giving each descendant's character collection.
 #[test]

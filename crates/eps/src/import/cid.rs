@@ -230,9 +230,10 @@ fn collection(info: &Obj) -> Option<CidFamily> {
     Some(CidFamily::from_registry_ordering(&part("Registry")?, &part("Ordering")?))
 }
 
-/// The character collection of the installed CID-keyed font with PostScript name `name`.
+/// The character collection of the installed CID-keyed font with PostScript name `name`. A font an
+/// open document uses from a file of its own isn't one: a file reads alike whatever is open.
 fn installed_collection(name: &str) -> Option<CidFamily> {
-    let face = vectorcraft_text::FontDb::global().find_postscript(name)?;
+    let face = vectorcraft_text::FontDb::global().installed_postscript(name)?;
     let font = skrifa::FontRef::from_index(face.file_data(), face.face_index()).ok()?;
     cff_collection(font.table_data(skrifa::Tag::new(b"CFF "))?.as_bytes())
 }
