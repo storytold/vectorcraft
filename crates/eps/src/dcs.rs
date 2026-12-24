@@ -326,7 +326,7 @@ pub fn place(bytes: &[u8], dcs: &Dcs, file: &mut dyn FnMut(&str) -> Result<Vec<u
     let clip = clip_path(main);
     // Points one pixel spans along each axis.
     let [a, b, c, d, ..] = xf.as_coeffs();
-    let ppi = [a.hypot(b), c.hypot(d)].map(|l| (l > 1e-12).then(|| 72.0 / l));
+    let ppi = [a.hypot(b), c.hypot(d)].map(|l| (l > 1e-12).then_some(72.0 / l));
     let ppi = match ppi {
         [Some(x), Some(y)] => Some((x, y)),
         _ => None,

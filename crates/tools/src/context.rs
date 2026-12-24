@@ -28,7 +28,7 @@ pub struct PaintDefaults {
     /// The document `style` is in (its session id): new art in another document is not linked.
     pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
-    /// the option on again, new art takes only its basic fill and stroke.
+    /// the option on again, new art takes nothing from it ([`PaintDefaults::template`]).
     pub inherited: bool,
     /// The patterns taken out of these paints while the document in front lacks them
     /// ([`PaintDefaults::settle_patterns`]), and whether the fill and stroke are untouched defaults
@@ -40,6 +40,14 @@ impl Default for PaintDefaults {
     /// White fill, 1 pt black stroke, nothing else, in RGB ([`PaintDefaults::for_mode`]).
     fn default() -> Self {
         Self::for_mode(vectorcraft_doc::ColorMode::Rgb)
+    }
+}
+
+impl PaintDefaults {
+    /// The template as new art takes it now: with New Art Has Basic Appearance on (`basic`), one
+    /// inherited from a selection gives new art nothing, so it gets one plain fill and stroke.
+    pub fn template(&self, basic: bool) -> Option<&vectorcraft_doc::Appearance> {
+        self.appearance.as_ref().filter(|_| !(basic && self.inherited))
     }
 }
 
@@ -74,7 +82,7 @@ impl ScreenFrame {
     pub fn to_screen(&self, p: Point) -> Option<(f64, f64)> {
         let (r, d, v) = (self.right, self.down, p - self.origin);
         let det = r.x * d.y - d.x * r.y;
-        (det.is_finite() && det.abs() > 1e-12).then(|| ((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
+        (det.is_finite() && det.abs() > 1e-12).then_some(((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
     }
 }
 
@@ -228,7 +236,15 @@ pub struct ToolContext<'a> {
     pub marquee_mode: MarqueeMode,
     pub isolation: Option<NodeId>,
     pub paint: &'a PaintDefaults,
+    /// New Art Has Basic Appearance is on ([`PaintDefaults::template`]).
+    pub new_art_basic: bool,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
+    /// The transparency grid replaces the artboard paper outside Outline view.
+    pub show_transparency_grid: bool,
+    /// View Opacity Mask: the canvas shows only the edited opacity mask, in grayscale.
+    pub mask_view: bool,
     pub smart_guides: bool,
     /// A marked width and height used by selection resize snapping.
     pub snap_size_reference: Option<[f64; 2]>,

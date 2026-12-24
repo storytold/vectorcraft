@@ -125,7 +125,7 @@ pub(crate) fn write(ops: &[Op], region: Rect) -> Result<Pict, String> {
             Op::Fill { path, rule, rgb, .. } => wr.fill(path, *rule, *rgb),
             Op::Stroke { path, pen } => wr.stroke(path, pen),
             Op::Image { image, xf, opacity } => wr.image(image, *xf, *opacity),
-            Op::Clip { .. } | Op::Unclip => {}
+            Op::Clip { .. } | Op::Unclip | Op::Unpainted { .. } => {}
         }
     }
     Ok(Pict { bytes: wr.pic.finish(), ..wr.lost })
