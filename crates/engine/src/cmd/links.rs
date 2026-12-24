@@ -4190,10 +4190,13 @@ pub struct EmbedJob {
 
 /// What an [`EmbedJob`] read, for the `links.embed` that follows ([`Session::hand_in_embed`]).
 pub struct EmbedRead {
+    /// [`EmbedJob::links`].
+    links: Vec<(u64, LinkInfo)>,
     policies: fileio::ImagePolicies,
     files: FileReads,
-    /// Each image, by its key, and as the policies take it into the document.
-    made: BTreeMap<String, (RasterImage, EmbeddedImage)>,
+    /// Each image, by its key, and as the policies take it into the document. An image read from its
+    /// file and the same one stored in the document can differ in resolution or clipping path.
+    made: BTreeMap<String, Vec<(RasterImage, EmbeddedImage)>>,
 }
 
 /// The files read for images that show their preview, by the path and the content key of their link.
@@ -4236,20 +4239,30 @@ impl EmbedJob {
                 files.insert((g.link.path, g.key), read);
             }
         }
-        EmbedRead::of(images, files, self.policies)
+        EmbedRead { links: self.links, policies: self.policies, files, made: BTreeMap::new() }.with_images(images)
     }
 }
 
 impl EmbedRead {
-    fn of(images: impl IntoIterator<Item = RasterImage>, files: FileReads, policies: fileio::ImagePolicies) -> Result<Self> {
-        let mut made = BTreeMap::new();
+    /// These images and `images`, each as the policies take it into a document, on any thread.
+    pub fn with_images(mut self, images: impl IntoIterator<Item = RasterImage>) -> Result<Self> {
         for img in images {
-            if !made.contains_key(&img.key) {
-                let embedded = policies.embedded(img.clone())?;
-                made.insert(img.key.clone(), (img, embedded));
+            if self.made(&img).is_none() {
+                let embedded = self.policies.embedded(img.clone())?;
+                self.made.entry(img.key.clone()).or_default().push((img, embedded));
             }
         }
-        Ok(Self { policies, files, made })
+        Ok(self)
+    }
+
+    /// The images the objects show in the document of `st` as it is now that are not among those
+    /// read: Update Links reads a changed file again. An object whose link is another file's by now
+    /// is left out ([`Session::still_linked`]).
+    pub fn updated_images(&self, st: &crate::DocState) -> Vec<RasterImage> {
+        let doc = with_brush_art(&st.doc);
+        let ids: Vec<NodeId> = still_linked(&doc, &self.links).into_iter().map(NodeId).collect();
+        let shown = groups(&st.doc, Some(&ids)).into_iter().filter(|g| g.document.is_none() && !previewing(&st.doc, &g.key));
+        shown.filter_map(|g| shown_image(&st.doc, &doc, &g)).filter(|img| self.made(img).is_none()).collect()
     }
 
     /// Whether the images are as `policies` take them into a document.
@@ -4259,12 +4272,14 @@ impl EmbedRead {
 
     /// The same images as `policies` take them into a document, on any thread.
     pub fn with_policies(self, policies: fileio::ImagePolicies) -> Result<Self> {
-        Self::of(self.made.into_values().map(|(img, _)| img), self.files, policies)
+        let images = self.made.into_values().flatten().map(|(img, _)| img);
+        Self { links: self.links, policies, files: self.files, made: BTreeMap::new() }.with_images(images)
     }
 
     /// `img` as it was made, when it is one of the images.
     fn made(&self, img: &RasterImage) -> Option<EmbeddedImage> {
-        self.made.get(&img.key).filter(|(own, _)| own.ppi == img.ppi && own.clip == img.clip).map(|(_, made)| made.clone())
+        let own = self.made.get(&img.key)?.iter().find(|(own, _)| own.ppi == img.ppi && own.clip == img.clip);
+        own.map(|(_, made)| made.clone())
     }
 }
 
@@ -4294,6 +4309,14 @@ fn embed_ids(st: &crate::DocState, doc: &Document, p: &Value) -> Result<Vec<Node
         return Err(bad(C, format!("object {}: {}", id.0, super::place::dcs::LINK_ONLY)));
     }
     Ok(ids)
+}
+
+/// The objects of `links` that `doc` ([`with_brush_art`]) still links to the same file
+/// ([`Session::still_linked`]).
+fn still_linked(doc: &Document, links: &[(u64, LinkInfo)]) -> Vec<u64> {
+    let same = |old: &LinkInfo, now: &LinkInfo| now.path == old.path || (now.hash.is_some() && now.hash == old.hash && now.name() == old.name());
+    let kept = |(id, old): &&(u64, LinkInfo)| stored(doc, NodeId(*id)).and_then(linked).is_some_and(|(now, ..)| same(old, now));
+    links.iter().filter(kept).map(|(id, _)| *id).collect()
 }
 
 /// The image group `g` of `d` shows with its own pixels, not its preview.
@@ -4847,11 +4870,7 @@ impl Session {
     /// active document as it is now. Update Link gives the link of a file found in another folder the
     /// path it was found at, so a file of the same name and content counts as the same.
     pub fn still_linked(&self, links: &[(u64, LinkInfo)]) -> Vec<u64> {
-        let Some(st) = self.active() else { return vec![] };
-        let doc = with_brush_art(&st.doc);
-        let same = |old: &LinkInfo, now: &LinkInfo| now.path == old.path || (now.hash.is_some() && now.hash == old.hash && now.name() == old.name());
-        let kept = |(id, old): &&(u64, LinkInfo)| stored(&doc, NodeId(*id)).and_then(linked).is_some_and(|(now, ..)| same(old, now));
-        links.iter().filter(kept).map(|(id, _)| *id).collect()
+        self.active().map_or_else(Vec::new, |st| still_linked(&with_brush_art(&st.doc), links))
     }
 
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor

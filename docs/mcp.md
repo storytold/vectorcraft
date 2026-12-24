@@ -14670,7 +14670,8 @@ bar says that the command needs values. A shortcut still runs `symbol.new`, `ass
 returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
 done. An object relinked to another file meanwhile keeps its new link. A file at the same path, or one of the same name
 and content in another folder, counts as the same file, and its image is embedded: Update Link relinks to such a copy
-when a file has moved. `links.embed` embeds before it returns.
+when a file has moved. When `links.update` reads a changed file again meanwhile, its new image is embedded, once it is
+converted too. `links.embed` embeds before it returns.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question

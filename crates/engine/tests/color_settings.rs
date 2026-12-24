@@ -2786,6 +2786,36 @@ fn a_file_read_ahead_is_not_read_again_when_its_image_is_embedded() {
     }
 }
 
+/// An image read of its file for an embed while its preview shows is converted ahead again once Update
+/// Links stores it: the PNG stored holds whole pixels a meter, so its resolution isn't the file's.
+#[test]
+fn a_previewed_image_updated_before_its_embed_is_converted_ahead_as_stored() {
+    let _g = settings();
+    let dir = fresh_dir("policy-embed-updated");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, document) = (dir.join("green.tif"), dir.join("linked.vectorcraft"));
+    // Larger than a preview, so that the document saves one.
+    let tiff = green_tiff_of((300, 20), 99.5, &cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    std::fs::write(&path, &tiff).unwrap();
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+    std::fs::remove_file(&path).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(only_image(&s).0.is_proxy(), "the file is missing");
+    let id = image_nodes(&s)[0].id.0;
+    std::fs::write(&path, &tiff).unwrap();
+    let read = s.prepare_embed(&json!({"ids": [id]})).unwrap().read().unwrap();
+    assert!(read.updated_images(s.doc().unwrap()).is_empty(), "the preview still shows");
+    exec(&mut s, "links.update", json!({"ids": [id]}));
+    let updated = read.updated_images(s.doc().unwrap());
+    assert_eq!(updated.len(), 1, "the image as the document stores it");
+    assert!(read.with_images(updated).unwrap().updated_images(s.doc().unwrap()).is_empty(), "converted once");
+}
+
 /// An image waiting to be embedded is still linked to its file when the file moved to another folder,
 /// and not when the image was relinked to a file of another name or content.
 #[test]
@@ -2873,12 +2903,17 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
 }
 
 /// An RGB TIFF of [`GREEN`] with the ICC profile `icc`.
-#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
 fn green_tiff(icc: &[u8]) -> Vec<u8> {
+    green_tiff_of((GREEN_SIDE, GREEN_SIDE), 72.0, icc)
+}
+
+/// [`green_tiff`] of `width` × `height` pixels at `ppi`.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn green_tiff_of((width, height): (u32, u32), ppi: f64, icc: &[u8]) -> Vec<u8> {
     use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
-    let data = GREEN.repeat(GREEN_SIDE as usize * GREEN_SIDE as usize);
-    let image = Image { width: GREEN_SIDE, height: GREEN_SIDE, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
-    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(icc) }).unwrap()
+    let data = GREEN.repeat(width as usize * height as usize);
+    let image = Image { width, height, data: &data, photometric: Photometric::Rgb, samples: 3, bits: 8, alpha: false };
+    write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi, icc: Some(icc) }).unwrap()
 }
 
 /// A JPEG of [`GREEN`] with the ICC profile `icc`.
