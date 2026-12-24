@@ -603,7 +603,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art)?;
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -678,11 +678,13 @@ pub(super) fn encode_carrying(
     encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
 }
 
-/// The editing copy for compatible editors, with any losses reported by its writer.
-pub(super) fn editor_data(cmd: &str, doc: &Document) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+/// The editing copy for compatible editors in the form of `version`, with any losses reported by
+/// its writer.
+pub(super) fn editor_data(cmd: &str, doc: &Document, version: vectorcraft_eps::AiVersion) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
+        version,
     };
     vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
 }

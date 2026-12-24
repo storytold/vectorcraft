@@ -77,7 +77,7 @@ fn readonly_export_file_leaves_every_export_destination_unchanged() {
     let mut readonly = original.clone();
     readonly.set_readonly(true);
     std::fs::set_permissions(sidecar, readonly).unwrap();
-    let result = super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}));
+    let result = super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}), None);
     std::fs::set_permissions(sidecar, original).unwrap();
     let error = result.unwrap_err();
     assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
