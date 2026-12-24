@@ -352,6 +352,42 @@ fn a_psd_leaves_out_hidden_type_inside_a_pixel_layer() {
     assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "maxEditability": true})), "as a group of its own");
 }
 
+/// With Preserve Text, a hidden sublayer that holds a type layer is written with the pixels of its
+/// other type. When a fill in the layer above it blends, the layer is one pixel layer without its
+/// hidden sublayer, and the font of that type gives no warning.
+#[test]
+fn a_psd_kept_whole_for_its_blending_leaves_out_hidden_type() {
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let shade = s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    missing_font_text(&mut s);
+    s.execute("text.create", &json!({"x": 5, "y": 35, "text": "Cd"})).unwrap();
+    s.edit("Sublayer", |d, _| {
+        let id = d.alloc_id();
+        let children = d.node_mut(layer).unwrap().children_mut().unwrap();
+        let hidden = children.split_off(1);
+        assert_eq!(children[0].id.0, shade);
+        let mut sublayer = vectorcraft_doc::Node::layer(id, "Hidden", vectorcraft_doc::LayerColor::Preset(1));
+        *sublayer.children_mut().unwrap() = hidden;
+        sublayer.visible = false;
+        children.push(std::sync::Arc::new(sublayer));
+        Ok(())
+    })
+    .unwrap();
+    let p = json!({"format": "psd", "hiddenLayers": true, "preserveText": true});
+    assert!(warns_of_missing_font(&mut s, p.clone()), "as a group with a type layer");
+    s.edit("Blend", |d, _| {
+        for item in &mut d.node_mut(vectorcraft_doc::NodeId(shade)).unwrap().appearance.items {
+            if let vectorcraft_doc::AppearanceItem::Fill(f) = item {
+                f.blend = vectorcraft_color::BlendMode::Multiply;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!warns_of_missing_font(&mut s, p), "in a layer of one pixel layer");
+}
+
 /// A generated blend step can draw type from a hidden key and warn about its missing font.
 #[test]
 fn a_live_blend_warns_about_the_font_of_a_hidden_key_drawn_by_its_steps() {

@@ -159,12 +159,18 @@ impl RasterExportOptions {
 }
 
 impl Renderer {
+    /// [`Self::export_region`] as PSD, with the art its layers hold and the objects whose blending
+    /// with the layers below them the PSD layers don't keep.
+    pub fn export_psd(&mut self, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<(Vec<u8>, psd::LayerReport), String> {
+        psd::export(self, doc, region, opts)
+    }
+
     /// Render `region` of `doc` (an artboard or any rect) as exported and encode it as `format`.
     /// Callers check the size first ([`crate::raster_size`]). A CMYK JPEG or TIFF is drawn as ink
-    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`psd::export`]).
+    /// amounts ([`Renderer::render_region_inks`]); a PSD with its layers ([`Self::export_psd`]).
     pub fn export_region(&mut self, doc: &Document, region: Rect, format: RasterFormat, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
         if format == RasterFormat::Psd {
-            return psd::export(self, doc, region, opts);
+            return self.export_psd(doc, region, opts).map(|(file, _)| file);
         }
         if opts.cmyk(format) {
             let (w, h) = crate::region_pixels(region, opts.scale());
