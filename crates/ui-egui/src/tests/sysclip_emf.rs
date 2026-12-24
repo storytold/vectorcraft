@@ -299,10 +299,13 @@ fn cells_copied_after_the_picture_was_read_do_not_replace_it() {
 }
 
 /// The worker reads the picture after the cells: after a copy made in between, neither those cells
-/// nor the later copy's picture pastes. With nothing copied in between, the cells paste.
+/// nor the later copy's picture pastes. With nothing copied in between, or the same cells beside the
+/// later picture, the cells paste.
 #[test]
 fn cells_read_before_a_later_copys_picture_paste_nothing() {
-    for copied_text in [None, Some(None), Some(Some("Ellipse")), Some(Some("e\tf\ng\th"))] {
+    for (copied_text, cells_paste) in
+        [(None, true), (Some(None), false), (Some(Some("Ellipse")), false), (Some(Some("e\tf\ng\th")), false), (Some(Some("a\tb\nc\td")), true)]
+    {
         let (mut app, board) = app();
         defer_public_reads(&board);
         copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (EMF, ellipse("emf")), (TEXT, b"a\tb\nc\td".to_vec())]);
@@ -312,8 +315,8 @@ fn cells_read_before_a_later_copys_picture_paste_nothing() {
             copy_elsewhere(&board, [(EMF, ellipse("emf"))].into_iter().chain(beside).collect());
         }
         let read = work().0.map(|f| f.map(|f| f.into_flavour().mime));
-        if copied_text.is_none() {
-            assert_eq!(read, Ok(Some(TEXT)));
+        if cells_paste {
+            assert_eq!(read, Ok(Some(TEXT)), "{copied_text:?}");
         } else {
             let error = read.expect_err("a later copy's picture");
             assert_eq!(error, "the system clipboard changed. Try pasting again.", "{copied_text:?}");
