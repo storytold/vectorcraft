@@ -6974,7 +6974,8 @@ rules for these objects:
   makes the structures its path goes through, but a qualifier is set only on a value that exists. `setProperty` on a
   value with qualifiers changes its text and keeps them. A change that throws leaves the metadata as it was. The
   parts of a value can be read and changed when it holds at most 65,536 values and qualifiers in at most 262,144 XML elements;
-  a larger value throws `… the XMP data is too large` and can still be read, deleted and serialized whole. An array
+  a larger value throws `… the XMP data is too large` and can still be read and deleted whole, and serialized whole when it
+  fits in a packet with its indents and line ends (see `serialize` below). An array
   whose items are only texts, each with or without an `xml:lang`, can hold more, and its items are still read one at a
   time by position or language. The `options` of a value describe the value and not its items: an unordered array of
   structures gives 0x200. The bits 0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
@@ -7013,12 +7014,16 @@ rules for these objects:
   is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply at every depth of a
   structure, an array or a value with qualifiers, in place of the spaces and line ends it was read with. A text keeps its spaces, and an
   element inside a value keeps all the text in it when it holds both text and elements, has `xml:space="preserve"`, or
-  has a `parseType` other than `Resource`, such as an XML literal. `padding` is the number of whitespace characters to add
+  has a `parseType` other than `Resource`, such as an XML literal. An `xml:space` on the `rdf:Description` or an element
+  around it is not kept and does not change this. `padding` is the number of whitespace characters to add
   before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
   or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
   An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and
   comments count toward the script's fuel and heap limits before the packet is written. The packet holds at most 8 MiB and
   1,048,576 elements and stretches of text, the indents and line ends between elements included, which is what a read takes.
+  Past that, `serialize()`, `dumpObject()` and `putXMP(meta)` throw `… the XMP data is too large`. When only the indents and
+  line ends pass it, as in a structure of 400,000 fields that was read without them, `serialize(0, 0, '', '')` still
+  writes the packet within the script's limits.
 - The `XMPConst.SERIALIZE_…` options combine with `|`. `OMIT_PACKET_WRAPPER` gives `x:xmpmeta` alone. `READ_ONLY_PACKET` ends
   the wrapper with `end="r"`. `USE_COMPACT_FORMAT` writes simple values that are not URIs as attributes of
   `rdf:Description`, up to 1,024 attributes with the declarations, so they come before the other properties when the

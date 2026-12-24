@@ -345,6 +345,24 @@ fn spaces_that_belong_to_a_kept_value_stay() {
     }
 }
 
+/// An `xml:space` on the description, or on an element around it, is not kept, and the structures inside
+/// are read as they are without it.
+#[test]
+fn an_xml_space_around_a_property_changes_nothing() {
+    let read = |rdf: &str, description: &str| {
+        let packet = format!(
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'{rdf}><rdf:Description xmlns:ex='http://example.com/ns/'{description}>\
+             <ex:p rdf:parseType='Resource'> <ex:a> 1 </ex:a> </ex:p></rdf:Description></rdf:RDF>"
+        );
+        xmp::parse(&packet, &mut Registry::default()).unwrap()
+    };
+    let plain = read("", "");
+    let Value::Other { xml, .. } = &plain.props[0].value else { panic!("the structure is kept as XML") };
+    assert!(xml.ends_with("\"Resource\"><ex:a> 1 </ex:a></ex:p>"), "{xml}");
+    assert_eq!(read("", " xml:space='preserve'"), plain);
+    assert_eq!(read(" xml:space='preserve'", ""), plain);
+}
+
 /// The metadata of a packet whose one property `n:p` is a structure with the content `fields`.
 fn structure(fields: &str, registry: &mut Registry) -> Meta {
     let packet = format!(
