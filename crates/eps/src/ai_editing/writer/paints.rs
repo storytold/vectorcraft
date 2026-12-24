@@ -92,7 +92,7 @@ thread_local! {
     pub(in crate::ai_editing) static SCANNED_DEFINITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many times [`GradientDefs::find`] has compared two gradients on this thread.
     pub(in crate::ai_editing) static GRADIENT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many definitions [`GradientDefs::truncate`] has marked unused on this thread.
+    /// How many definitions [`GradientDefs::unuse`] has marked unused on this thread.
     pub(in crate::ai_editing) static GRADIENTS_UNDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -116,6 +116,9 @@ pub(super) struct GradientDefs {
     /// The places in `list` of the definitions the art uses, each once, in the order they were
     /// first used.
     used: Vec<usize>,
+    /// The places in `list` of the definitions made for styles whose objects may be left out
+    /// ([`Self::hold`]): not written unless the art or the palette uses them.
+    held: HashSet<usize>,
 }
 
 /// The state of the gradient definitions that [`Writer::gradient_rollback`] goes back to: how many
@@ -164,29 +167,51 @@ impl GradientDefs {
         self.list.push(d);
     }
 
-    /// The name of the definition at place `i`, which the art uses when `used`.
+    /// The name of the definition at place `i`, which the art uses when `used`, else the palette.
     fn name_at(&mut self, i: usize, used: bool) -> Option<String> {
         let d = self.list.get_mut(i)?;
-        if used && !d.used {
+        if !used {
+            self.held.remove(&i);
+        } else if !d.used {
             d.used = true;
             self.used.push(i);
         }
         Some(d.name.clone())
     }
 
-    /// Keep the first `len` definitions, the first `used` of those the art uses as used; the names of
-    /// those removed are free again. Only the definitions used or added since are visited.
-    fn truncate(&mut self, len: usize, used: usize) {
-        for i in self.used.drain(used.min(self.used.len())..) {
-            #[cfg(test)]
-            GRADIENTS_UNDONE.with(|c| c.set(c.get() + 1));
-            if let Some(d) = self.list.get_mut(i) {
+    /// Mark the definitions first used after the first `used` as unused again: their places.
+    fn unuse(&mut self, used: usize) -> Vec<usize> {
+        let places = self.used.split_off(used.min(self.used.len()));
+        #[cfg(test)]
+        GRADIENTS_UNDONE.with(|c| c.set(c.get() + places.len()));
+        for i in &places {
+            if let Some(d) = self.list.get_mut(*i) {
                 d.used = false;
             }
         }
+        places
+    }
+
+    /// Mark the definitions first used after the first `used` as unused until they are used again,
+    /// and hold those added after the first `len`: their places, for [`Writer::use_gradients`].
+    fn hold(&mut self, len: usize, used: usize) -> Vec<usize> {
+        self.held.extend(len..self.list.len());
+        self.unuse(used)
+    }
+
+    /// The definitions written: those the art uses, and the others that aren't held.
+    fn written(&self) -> (Vec<&GradientDef>, Vec<&GradientDef>) {
+        self.list.iter().enumerate().filter(|(i, d)| d.used || !self.held.contains(i)).map(|(_, d)| d).partition(|d| d.used)
+    }
+
+    /// Keep the first `len` definitions, the first `used` of those the art uses as used; the names of
+    /// those removed are free again. Only the definitions used or added since are visited.
+    fn truncate(&mut self, len: usize, used: usize) {
+        self.unuse(used);
         while self.list.len() > len {
             let Some(d) = self.list.pop() else { break };
             self.names.remove(&d.name);
+            self.held.remove(&self.list.len());
             if !d.swatch {
                 // Places are added in order, so the removed definition's is the last of its key's.
                 let key = gradient_key(&d.gradient);
@@ -345,6 +370,20 @@ impl Writer<'_> {
     pub(super) fn gradient_rollback(&mut self, mark: GradientMark) {
         self.gradients.truncate(mark.defs, mark.used);
         self.next_gradient = mark.next;
+    }
+
+    /// The gradient definitions first used since `mark`, for a style whose object may still be left
+    /// out: they are unused, and those made since are left out of the file, until something uses
+    /// them ([`Self::use_gradients`] when the object is written).
+    pub(super) fn hold_gradients(&mut self, mark: &GradientMark) -> Vec<usize> {
+        self.gradients.hold(mark.defs, mark.used)
+    }
+
+    /// The art uses the gradient definitions at `places` ([`Self::hold_gradients`]).
+    pub(super) fn use_gradients(&mut self, places: &[usize]) {
+        for i in places {
+            self.gradients.name_at(*i, true);
+        }
     }
 
     /// `p` as the paint of a fill or stroke whose gradient is placed on `bounds`: a gradient is
@@ -823,7 +862,7 @@ impl Writer<'_> {
     /// uses).
     pub(in crate::ai_editing) fn definitions(&mut self, s: &mut String) {
         let defs = std::mem::take(&mut self.gradients);
-        let (used, unused): (Vec<&GradientDef>, Vec<&GradientDef>) = defs.list.iter().partition(|d| d.used);
+        let (used, unused) = defs.written();
         let _ = writeln!(s, "{} Bn", used.len());
         for d in &used {
             self.gradient_def(s, d);
@@ -1162,6 +1201,31 @@ mod tests {
         defs.truncate(len, used);
         assert_eq!(uses(&defs), [false, true, false]);
         assert_eq!(defs.name_at(3, true), None);
+    }
+
+    /// A held definition is written only once something uses it: the art, a later object with the same
+    /// gradient, or the palette. One that was there before is written either way, and a removed one's
+    /// place isn't held for the next definition there.
+    #[test]
+    fn held_definitions_are_written_when_something_uses_them() {
+        let names = |defs: &GradientDefs| {
+            let (used, unused) = defs.written();
+            [used, unused].map(|list| list.iter().map(|d| d.name.clone()).collect::<Vec<_>>())
+        };
+        let mut defs = GradientDefs::default();
+        defs.push(GradientDef { used: false, ..def("Ramp", two(0.0, Color::BLACK), true) });
+        defs.name_at(0, true);
+        for name in ["Gradient", "Gradient 2", "Gradient 3"] {
+            defs.push(def(name, two(0.0, Color::WHITE), false));
+        }
+        assert_eq!(defs.hold(1, 0), [0, 1, 2, 3]);
+        assert_eq!(names(&defs), [vec![], vec!["Ramp"]]);
+        defs.name_at(1, true);
+        defs.name_at(2, false);
+        assert_eq!(names(&defs), [vec!["Gradient"], vec!["Ramp", "Gradient 2"]]);
+        defs.truncate(3, 1);
+        defs.push(GradientDef { used: false, ..def("Gradient 3", two(0.0, Color::WHITE), false) });
+        assert_eq!(names(&defs), [vec!["Gradient"], vec!["Ramp", "Gradient 2", "Gradient 3"]]);
     }
 
     /// A pattern's definition is found by its name.

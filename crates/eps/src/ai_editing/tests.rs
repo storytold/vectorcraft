@@ -9859,6 +9859,60 @@ fn type_with_a_gradient_past_the_object_limit_defines_no_gradient() {
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of its look");
 }
 
+/// With room for only some of its frames, a thread whose frames have a gradient each defines the
+/// gradients, writes the styles and has the warnings of the frames written alone.
+#[test]
+fn frames_past_the_object_limit_leave_no_style_or_gradient() {
+    let (mut doc, ids) = threaded_slices(&["One story ", "in three ", "frames"]);
+    let conic = Gradient { kind: GradientKind::Conic, ..glow() };
+    for (id, g) in ids.iter().zip([sunset(), conic, glow()]) {
+        doc.node_mut(*id).unwrap().appearance = Appearance { items: vec![graded_fill(g)], ..Appearance::default() }.into();
+    }
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "room for {max}: {:?}", out.warnings);
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let count = |what: &str| text.matches(what).count();
+        let frames = count("/AI11Text :");
+        assert_eq!(count("%AI5_BeginGradient: "), frames, "room for {max}: {text}");
+        assert_eq!(count("/KnownStyle :\n(Anon "), frames, "room for {max}: {text}");
+        let swept = out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients"));
+        assert_eq!(swept, frames >= 2, "room for {max}: {:?}", out.warnings);
+        crate::ai_alone(&out.program).unwrap();
+        seen.insert(frames);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "the limits leave out each number of frames");
+}
+
+/// A path with a gradient fill and a shadow that there is no room for leaves no style, gradient
+/// definition or warning about its gradient behind.
+#[test]
+fn a_path_past_the_object_limit_leaves_no_style_or_gradient() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for x in [10.0, 110.0] {
+        let kind = if x > 100.0 { GradientKind::Conic } else { GradientKind::Radial };
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 50.0, 60.0)), vec![graded_fill(Gradient { kind, ..glow() })]);
+        n.appearance.effects = vec![drop_shadow()];
+        put(&mut doc, n);
+    }
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let count = |what: &str| text.matches(what).count();
+        let styles = count("/KnownStyle :\n(Anon ");
+        assert_eq!(count("%AI5_BeginGradient: "), styles, "room for {max}: {text}");
+        assert_eq!(count("1 (Anon "), styles, "each style is named by its path, room for {max}: {text}");
+        let swept = out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients"));
+        assert_eq!(swept, styles == 2, "room for {max}: {:?}", out.warnings);
+        seen.insert(styles);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2], "the limits leave out each number of paths");
+}
+
 /// Type whose style can't be written after its gradient was defined takes the definition back, and
 /// so does a thread of such type: a hidden gradient, which the outlines don't draw, isn't defined.
 #[test]
