@@ -1581,7 +1581,8 @@ impl<'a> Reader<'a> {
             return Err("its large canvas scale comes after symbols that hold type".into());
         }
         self.order_symbols();
-        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        let keys = self.typed_blends.iter().flat_map(|b| &b.slots).copied().collect();
+        drop_commented_copies(&mut self.doc.layers, &self.hidden_ids, &keys);
         self.paint_slot_frames();
         self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
