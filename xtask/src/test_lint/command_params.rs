@@ -121,7 +121,8 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
             continue;
         }
         let id = named.map(|id| (None, Given::Written(id))).or_else(|| parameter(m, all(), id).map(|(own, i)| (Some(own), Given::Param(i))));
-        let keys = written.map(|keys| (None, Given::Written(keys))).or_else(|| parameter(m, all(), given).map(|(own, i)| (Some(own), Given::Param(i))));
+        let keys =
+            written.map(|keys| (None, Given::Written(keys))).or_else(|| parameter(m, all(), given).map(|(own, i)| (Some(own), Given::Param(i))));
         let (Some((of_id, id)), Some((of_keys, keys))) = (id, keys) else { continue };
         let Some(callee) = of_keys.or(of_id).filter(|&own| of_id.is_none_or(|of_id| of_id == own)) else { continue };
         let own = holder(all(), at).filter(|&own| own == callee);
