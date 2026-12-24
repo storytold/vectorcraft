@@ -5687,8 +5687,9 @@ fn without_guides(n: &mut Node) {
 /// and of everything under it, the art of opacity masks included, from the uncut outlines of their
 /// Live Corners, and the members of compound paths that are left without a subpath. They draw nothing,
 /// and neither a [`Budget`] nor, for the subpaths of one path, a count of nodes includes them, so a
-/// Transform effect that makes copies leaves them out of the original and of each copy.
-fn without_empty_subpaths(n: &mut Node) {
+/// Transform effect that makes copies leaves them out of the original and of each copy. Returns how
+/// many nodes that takes out of `n`, the art of opacity masks counted, which leave room for copies.
+fn without_empty_subpaths(n: &mut Node) -> usize {
     use vectorcraft_doc::LiveShape;
     fn remove(n: &mut Node) {
         match &mut n.kind {
@@ -5720,9 +5721,12 @@ fn without_empty_subpaths(n: &mut Node) {
             _ => false,
         };
     });
-    if found {
-        remove(n);
+    if !found {
+        return 0;
     }
+    let before = n.count_with_masks();
+    remove(n);
+    before.saturating_sub(n.count_with_masks())
 }
 
 /// Replace the members of `art` by groups of them: the original on top and `copies` more below it,
@@ -5754,14 +5758,14 @@ fn copy_art_counting(
     if let Some(bounds) = art.clip_paint_bounds() {
         original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
     }
-    without_empty_subpaths(&mut original);
+    let freed = without_empty_subpaths(&mut original);
     let mut made = copy_cost(&original);
     if !vectorcraft_doc::live::reserve_placement_work(|| original.count_with_masks()) {
         crate::note_incomplete_effect();
         return made;
     }
     // The group around the original is a node more.
-    room.set(room.get().saturating_sub(1));
+    room.set(room.get().saturating_add(freed).saturating_sub(1));
     let mut drawn = original.clone();
     without_guides(&mut drawn);
     let made_nodes = drawn.count_with_masks();
@@ -5817,9 +5821,9 @@ fn copy_object(
     room: &Cell<usize>,
 ) -> (Budget, usize) {
     let mut drawn = object.clone();
-    without_empty_subpaths(&mut drawn);
+    let freed = without_empty_subpaths(&mut drawn);
     // A copy, and the group that holds the copies.
-    if drawn.count_with_masks() >= room.get() {
+    if drawn.count_with_masks() >= room.get().saturating_add(freed) {
         crate::note_incomplete_effect();
         return (copy_cost(object), 0);
     }
@@ -5873,14 +5877,14 @@ fn copy_leaf(
 ) -> Budget {
     let mut made = Budget::of(path);
     let (mut drawn, mut shape) = (leaf.clone(), path.clone());
-    without_empty_subpaths(&mut drawn);
+    let freed = without_empty_subpaths(&mut drawn);
     crate::distort::drop_empty_subpaths(&mut shape);
     let one = drawn.count_with_masks();
     // `budget` counts anchors, so it does not bound the art of a mask on the leaf or on a member of a
     // compound path, or members that are not paths.
     let limited = one > drawn.count() || one > shape.anchor_count().saturating_add(1);
     // The first copy comes with the group that holds the copies.
-    if limited && one >= room.get() {
+    if limited && one >= room.get().saturating_add(freed) {
         if !path.is_empty() {
             crate::note_incomplete_effect();
         }
@@ -5890,7 +5894,7 @@ fn copy_leaf(
         crate::note_incomplete_effect();
         return made;
     }
-    room.set(room.get().saturating_sub(1));
+    room.set(room.get().saturating_add(freed).saturating_sub(1));
     made = made.plus(effects_cost(&drawn, &shape));
     let mut placements: Vec<Arc<Node>> = vec![Arc::new(drawn.clone())];
     let mut xf = Affine::IDENTITY;
@@ -7523,12 +7527,10 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             continue;
         }
         let mut src = (**c).clone();
-        if copies > 0 {
-            without_empty_subpaths(&mut src);
-        }
+        let freed = if copies > 0 { without_empty_subpaths(&mut src) } else { 0 };
         let one = src.count_with_masks();
         // The first copy comes with the group that holds the copies.
-        if copies > 0 && one >= room.get() {
+        if copies > 0 && one >= room.get().saturating_add(freed) {
             continue;
         }
         if !vectorcraft_doc::live::reserve_placement_work(|| one.saturating_add(usize::from(copies > 0))) {
@@ -7571,7 +7573,7 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         // in the art (as the runs an outlined text gets).
         let mut placements: Vec<Arc<Node>> = vec![Arc::new(src.clone())];
         let mut xf = Affine::IDENTITY;
-        room.set(room.get() - 1);
+        room.set(room.get().saturating_add(freed).saturating_sub(1));
         for _ in 0..copies.min(room.get() / one.max(1)) {
             if !vectorcraft_doc::live::reserve_placement_work(|| one) {
                 break;
@@ -8068,6 +8070,52 @@ mod review11_marks {
             let (_, count) = copy_object(&mut art, Affine::translate((1.0, 0.0)), 3, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
             assert_eq!((count, placed_count(&art)), (kept, kept + 1), "room for {nodes}");
             assert_eq!(nodes - room.get(), art.count_with_masks() - 3, "what the copies take of room for {nodes}");
+        }
+    }
+
+    /// The members without a subpath that the original leaves out as its copies do give their room to
+    /// the copies, for an image, an object that is copied whole and a path.
+    #[test]
+    fn members_without_a_subpath_give_their_room_to_the_copies() {
+        // 32 nodes, of which 2 are left.
+        let mut paths = vec![shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0))];
+        paths.extend(vec![PathData::default(); 30]);
+        let members = (3..).zip(paths).map(|(id, path)| Arc::new(Node::path(NodeId(id), path, Appearance::default()))).collect();
+        let mut mask = Node::new(NodeId(2), NodeKind::Compound { children: members, rule: FillRule::NonZero });
+        mask.appearance = Appearance::default_art().into();
+        let mask = Box::new(vectorcraft_doc::OpacityMask::new(mask, true));
+        let masked = |mut n: Node| {
+            n.extras_mut().mask = Some(mask.clone());
+            n
+        };
+        let pixels =
+            ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = Node::new(NodeId(1), NodeKind::Image(Box::new(pixels)));
+        let (m, scaling) = (Affine::translate((1.0, 0.0)), vectorcraft_doc::Scaling::default());
+
+        // A group of the image: 34 nodes, and 35 with 10 copies of 3 nodes.
+        for (max, kept) in [(35, 10), (34, 9)] {
+            let mut art = Node::group(NodeId(40), vec![Arc::new(masked(image.clone()))]);
+            transform_placed_within(&mut art, m, 10, max);
+            assert_eq!((placed_count(&art), art.count_with_masks()), (kept + 1, 35 - 3 * (10 - kept)), "an image within {max} nodes");
+        }
+
+        // An image drawn with its own effects: 34 nodes, and 45 with 10 copies of 4 nodes.
+        let mut drawn = masked(Node::group(NodeId(1), vec![Arc::new(image)]));
+        drawn.extras_mut().drawn_object = true;
+        for (nodes, kept) in [(11, 10), (10, 9)] {
+            let (mut art, room) = (drawn.clone(), Cell::new(nodes));
+            let (_, count) = copy_object(&mut art, m, 10, scaling, Budget::EFFECTS, &room);
+            assert_eq!((count, art.count_with_masks()), (kept, 45 - 4 * (10 - kept)), "an object with room for {nodes} nodes");
+        }
+
+        // A path: 33 nodes, and 34 with 10 copies of 3 nodes.
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let leaf = masked(Node::path(NodeId(1), path.clone(), Appearance::default_art()));
+        for (nodes, kept) in [(1, 10), (0, 9)] {
+            let (mut art, room) = (leaf.clone(), Cell::new(nodes));
+            copy_leaf(&mut art, &path, m, 10, scaling, (Budget::EFFECTS, &room), None);
+            assert_eq!(art.count_with_masks(), 34 - 3 * (10 - kept), "a path with room for {nodes} nodes");
         }
     }
 
