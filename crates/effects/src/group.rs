@@ -204,6 +204,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
             {
                 let art = match &n.kind {
                     NodeKind::SymbolInstance { symbol, .. } if nodes.charge(&art) => {
+                        // As in `shape_art_in`: an envelope in the art takes part as its paths.
+                        let _paths = crate::reshape::PathShapes::enter();
                         let mut art = instance_art(doc, &art, h, nodes, symbol);
                         crate::reshape::add_instance_row_effects(doc, n, &mut art);
                         crate::reshape::outline_nested_text(doc, &mut art, false);
@@ -291,6 +293,7 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 
 /// [`shape_art`], with the symbol art given so far counted in `nodes`.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+    let _paths = crate::reshape::PathShapes::enter();
     let mut art = reshaped_art(doc, n, hook, nodes)?;
     transparency_into_members(&mut art);
     Some(art)
@@ -905,6 +908,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
             push(doc, c, out);
         }
     }
+    let _paths = crate::reshape::PathShapes::enter();
     let mut out = vec![];
     members(doc, n, &mut out);
     out
