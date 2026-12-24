@@ -1197,10 +1197,10 @@ fn placed_inline(
 /// Give `m` as art when evaluating an inline graphic ([`placed_inline`]). Outline type, including
 /// its inline graphics as deep as [`InlineFrame`] allows. For a symbol instance that passes fill
 /// or stroke effects to art with nested instances, use [`instance_as_art`] so the instance's own
-/// effects run before nested resolution. Use the same order when a copying Transform effect whose
-/// copies carry raster effects ([`copied_raster_at`]) follows another visible effect, or when
-/// neither a live object with visible geometry effects nor early nested resolution calls for
-/// placing first.
+/// effects run before nested resolution. Use the same order when the copies of a Transform effect
+/// carry raster effects of the instance's own ([`copied_raster_at`]) and it is not in perspective,
+/// or when neither a live object with visible geometry effects nor early nested resolution calls
+/// for placing first.
 /// On this path, visible live objects with geometry effects are evaluated without their own
 /// effects. Record incomplete artwork ([`INLINES_DROPPED`]) for these objects when the instance
 /// is visible. The instance draws the symbol regardless of the definition root's visibility.
@@ -1271,11 +1271,11 @@ fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown
                 && geometry_effects(m).iter().any(|e| e.id != "distort.transform")
                 && !geometry_makes_copies(&m.appearance.effects)
                 && eager_symbol_depth(symbols, symbol, &shown.borrow(), 0, &mut HashMap::new(), &mut 0).is_some();
-            // The copies carry what effects before them make of the art.
-            let carries_effects = copied_raster_at(m).is_some_and(|t| m.appearance.effects.iter().take(t).any(|e| e.visible));
-            let place_first = !(transfers_rows && holds_nested_instance)
-                && (holds_live_effects || resolve_nested)
-                && (!carries_effects || m.projection().is_some());
+            // The copies carry raster effects of the instance's own, not only those of its fill or stroke.
+            let carries_own =
+                copied_raster_at(m).is_some_and(|t| m.appearance.effects.iter().take(t).any(|e| e.visible && crate::raster::follows(&e.id)));
+            let place_first =
+                !(transfers_rows && holds_nested_instance) && (holds_live_effects || resolve_nested) && (!carries_own || m.projection().is_some());
             let own = SymbolNodes::default();
             let member = |c: &Node| inline_member_art(symbols, c, &own, shown, frame);
             if !place_first {
@@ -7055,19 +7055,34 @@ mod inline_member_tests {
         assert!(plain > 0);
         assert!(bent > plain, "the Warp bends the blend's paths: {bent} anchors, {plain} without it");
 
-        // So it does in an instance whose Transform effect's copies carry the shadow of its fill.
-        let mut copied = instance(&mut doc, "Bent blend");
-        copied.appearance.effects.push(Effect {
-            id: "distort.transform".into(),
-            params: serde_json::json!({"moveV": 40, "copies": 1}),
-            visible: true,
-        });
-        let shadow = Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
-        let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::None);
-        copied.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects: vec![shadow], ..fill }));
-        assert_eq!(copied_raster_at(&copied), Some(0));
-        add_symbol(&mut doc, "Copies", copied);
-        assert_eq!(anchors(&mut doc, "Copies"), bent, "each copy keeps the blend's Warp");
+        // So it does in an instance whose Transform effect's copies carry the shadow of its fill,
+        // also with a Transform effect without copies before that effect.
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 5}));
+        for (name, before) in [("Copies", vec![]), ("Moved copies", vec![moved])] {
+            let mut copied = instance(&mut doc, "Bent blend");
+            let at = before.len();
+            copied.appearance.effects = before;
+            copied.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 40, "copies": 1})));
+            let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::None);
+            copied.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects: vec![shadow()], ..fill }));
+            assert_eq!(copied_raster_at(&copied), Some(at), "{name}");
+            add_symbol(&mut doc, name, copied);
+            assert_eq!(anchors(&mut doc, name), bent, "{name}: each copy keeps the blend's Warp");
+
+            let n = typed(&mut doc, "H", vec![InlineArt::new(name)]);
+            let whole = with_complete_inlines(|| outline_art(Some(&doc), &n, None));
+            let art = graphic(&whole.unwrap_or_else(|| panic!("{name}: nothing is left out of the graphic")));
+            let (mut fills, mut shadows) = (0, 0);
+            art.walk(&mut |c| {
+                for item in c.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Fill(_)) && crate::paints(i)) {
+                    fills += 1;
+                    shadows += usize::from(item.effects().iter().any(|e| e.visible && e.id == "stylize.dropShadow"));
+                }
+            });
+            assert!(fills > 0 && shadows == fills, "{name}: {shadows} of {fills} fills carry the shadow");
+        }
     }
 
     /// The geometry effects of a symbol instance in an inline graphic reshape the art of the
