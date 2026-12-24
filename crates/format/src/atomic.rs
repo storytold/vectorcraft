@@ -1053,6 +1053,7 @@ mod tests {
         std::fs::write(&f, b"old").unwrap();
         if !set_default_acl_for_nobody(&d) {
             let _ = std::fs::remove_dir_all(&d);
+            eprintln!("skipped: the file system has no ACLs");
             return;
         }
         write_atomic(&f, b"new").unwrap();
@@ -1760,6 +1761,7 @@ mod tests {
             Ok(()) => {}
             Err(e) if e == rustix::io::Errno::NOTSUP => {
                 let _ = std::fs::remove_dir_all(d);
+                eprintln!("skipped: the file system has no ACLs");
                 return;
             }
             Err(e) => panic!("setting the ACL: {e}"),
@@ -2371,6 +2373,7 @@ mod tests {
 
     /// Off Unix the check runs again after the file is filled: a refusal at that point keeps the
     /// old file and leaves no temporary file.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
     #[cfg(not(unix))]
     #[test]
     fn a_checked_write_checks_again_before_the_file_is_put_in_place() {

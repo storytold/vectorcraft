@@ -249,8 +249,8 @@ fn simulate_black_ink_shows_the_press_black_as_gray() {
     let device = ProofSetup { target: ProofTarget::Cmyk(GENERIC_CMYK.into()), ..Default::default() };
     let black = ProofSetup { simulate_black: true, ..device.clone() };
     let paper = ProofSetup { simulate_paper: true, ..device.clone() };
-    let plain = c.proof_srgb([0.0; 3], &device);
-    let gray = c.proof_srgb([0.0; 3], &black);
+    let plain: [f32; 3] = c.proof_srgb([0.0; 3], &device);
+    let gray: [f32; 3] = c.proof_srgb([0.0; 3], &black);
     assert!(plain.iter().all(|v| *v < 0.02), "black stays black: {plain:?}");
     assert!(gray.iter().all(|v| *v > 0.05), "the press black shows as a gray: {gray:?}");
     assert_eq!(c.proof_srgb([1.0; 3], &black), [1.0; 3], "the paper stays white");
@@ -344,7 +344,7 @@ fn tritanopia_proof_follows_brettel_1997() {
     assert_eq!(ProofTarget::parse("tritanopia"), Some(ProofTarget::Tritanopia));
     assert_eq!(ProofTarget::Tritanopia.id(), "tritanopia");
     for g in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        let out = c.proof_srgb([g; 3], &t);
+        let out: [f32; 3] = c.proof_srgb([g; 3], &t);
         assert!(out.iter().all(|v| (v - g).abs() < 1e-4), "gray {g} stays gray: {out:?}");
     }
     let cases = [
@@ -359,6 +359,7 @@ fn tritanopia_proof_follows_brettel_1997() {
     ];
     for (rgb, want) in cases {
         let got = c.proof_srgb(rgb, &t);
+        // test-lint: allow all-unguarded got and want are [f32; 3]
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{rgb:?}: {got:?}, expected {want:?}");
     }
 }
@@ -403,7 +404,7 @@ fn generic_cmyk_black_round_trips_with_bpc() {
     assert_eq!(back, [0, 0, 0], "{cmyk:?}");
     // The paper still shows as white, and without compensation the press black stays a dark grey.
     assert_eq!(c.cmyk_to_srgb([0.0; 4], false), [1.0, 1.0, 1.0]);
-    let raw = cms_no_bpc().cmyk_to_srgb(cmyk, false);
+    let raw: [f32; 3] = cms_no_bpc().cmyk_to_srgb(cmyk, false);
     assert!(raw.iter().all(|v| *v > 0.05), "{raw:?}");
 }
 

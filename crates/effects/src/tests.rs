@@ -1838,6 +1838,7 @@ fn zigzag_on_a_circle_is_regular() {
         assert!(close(turn, turn.round(), 0.02), "point {i} at {turn} sixteenths");
         radii.push(q.to_vec2().hypot().round());
     }
+    // test-lint: allow all-unguarded radii holds one for each of the 16 points asserted above
     assert!(radii.iter().all(|r| *r == 60.0 || *r == 40.0) && (0..16).all(|i| radii[i] != radii[(i + 1) % 16]), "{radii:?}");
 }
 
