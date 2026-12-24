@@ -54,6 +54,9 @@ pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
     preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
 };
+#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
+mod avifbox;
+mod avifread;
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -96,7 +99,7 @@ pub use encode::{
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
-pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over, uncut_strokes_warning_over};
+pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
@@ -218,11 +221,11 @@ pub(crate) use export_names::{
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
 pub use formats::{
-    DOC_EXTS, DOCX_EXTS, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_DOCUMENT_EXTS, TEXT_EXTS, UNASSOCIATED_EXTS,
-    builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats, library_open_filters,
-    open_extensions, open_exts, open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_exts, place_filters,
-    places_with_importer, plugin_formats, read_extensions, readable_format, readable_format_for_name, reads_as_dwg, titled_for_export,
-    writable_format,
+    DOC_EXTS, DOCX_EXTS, DialogFilter, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_DOCUMENT_EXTS, TEXT_EXTS,
+    UNASSOCIATED_EXTS, builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats,
+    label_sort_key, library_open_filters, open_extensions, open_exts, open_filters, open_filters_with, opens_as_other, opens_with_importer,
+    place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, readable_format,
+    readable_format_for_name, reads_as_dwg, titled_for_export, writable_format,
 };
 pub(crate) use formats::{is_own_title, reads};
 
@@ -320,6 +323,8 @@ mod tests_psdread;
 #[cfg(test)]
 mod tests_psdslices;
 
+#[cfg(test)]
+mod tests_avifread;
 #[cfg(test)]
 mod tests_heifread;
 #[cfg(test)]

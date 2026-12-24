@@ -233,12 +233,16 @@ fn about(o: Point, a: Affine) -> Affine {
 }
 
 /// The transform `m` of the selection (of a copy with `copy`): of the anchors selected with Direct
-/// Selection alone, when there are some.
-fn preview(cx: &ToolContext, m: Affine, copy: bool, backquote: bool) -> Action {
+/// Selection alone, when there are some. A shear keeps the boxes' angles (it slants the axes
+/// instead of turning them).
+fn preview(cx: &ToolContext, kind: TransformKind, m: Affine, copy: bool, backquote: bool) -> Action {
     let mut params = json!({ "matrix": matrix_json(m), "copy": copy, "anchors": true });
     if backquote {
         params["objects"] = json!(false);
         params["patterns"] = json!(true);
+    }
+    if kind == TransformKind::Shear {
+        params["keepBoxAngle"] = json!(true);
     }
     Action::Preview("object.transform".into(), transform_on_canvas(cx, params))
 }
@@ -643,7 +647,7 @@ impl Tool for TransformTool {
                 self.guide = self.guide_end(angle, d.origin, drag, a);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                out.push(preview(cx, m, ev.mods.alt, ev.backquote));
+                out.push(preview(cx, self.kind, m, ev.mods.alt, ev.backquote));
                 out
             }
             PointerKind::Up => {
@@ -694,7 +698,7 @@ impl Tool for TransformTool {
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
                     self.drop_axis();
-                    vec![preview(cx, m, ev.mods.alt, ev.backquote), Action::Commit]
+                    vec![preview(cx, self.kind, m, ev.mods.alt, ev.backquote), Action::Commit]
                 } else if d.revision != cx.revision {
                     // The document or the selection changed since the press, as for a drag: the
                     // release sets no reference point or Reflect axis.
@@ -722,7 +726,7 @@ impl Tool for TransformTool {
                             level: None,
                         },
                     );
-                    vec![Action::Begin(self.kind.label().into()), preview(cx, m, copy, ev.backquote), Action::Commit]
+                    vec![Action::Begin(self.kind.label().into()), preview(cx, self.kind, m, copy, ev.backquote), Action::Commit]
                 } else {
                     // A click sets the reference point; with Alt, it opens the dialog too. With the
                     // Reflect tool, a plain click also sets the first point of an axis.
