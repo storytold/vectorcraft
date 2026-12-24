@@ -780,12 +780,12 @@ fn add_notes(warnings: &mut Vec<String>, notes: Vec<String>) {
 /// editing data `data` in place of the default ones, as [`build`] gives a document read from the
 /// layers, the patterns of the editing data their art paints with (named apart from the first
 /// `have` patterns of `doc`, those of the page or PDF part, as [`use_palette`] names them, which
-/// may have added some of them already), and the note for the brushes left out added to
-/// `warnings`. Left as it is when the editing data has no brushes. `names` reads the brushes' names
+/// may have added some of them already), and the notes on the brushes left out and their settings
+/// added to `warnings`. Left as it is when the editing data has no brushes. `names` reads the brushes' names
 /// and keeps the notes on them.
 fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<String>, names: &mut ai::Names) {
     let page = doc.patterns.get(..have).unwrap_or(&doc.patterns);
-    let Some(ai::Brushes { brushes, patterns, images, note }) = ai::brushes(data, page, names) else { return };
+    let Some(ai::Brushes { brushes, patterns, images, notes }) = ai::brushes(data, page, names) else { return };
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
@@ -797,7 +797,11 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
         doc.patterns.push(p);
     }
     vectorcraft_brush::store(doc, &brushes);
-    warnings.extend(note.filter(|n| !warnings.contains(n)));
+    for note in notes {
+        if !warnings.contains(&note) {
+            warnings.push(note);
+        }
+    }
 }
 
 /// The visible page that supplies placement and scale for the editing data's library artwork.

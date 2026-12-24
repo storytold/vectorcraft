@@ -44,7 +44,10 @@
 //!     how the width varies (11, 0 Fixed), Stretch Between Guides (12) and the lengths of the art
 //!     before its first guide and after its second (13, 14, in the art's units, measured before
 //!     the art is flipped along the path), and `FoldAdjustment` (15).
-//!   - Pattern: its scale as a factor (3).
+//!   - Pattern: the colorization (2: 1 Tints, read only from 15 numbers) and its scale as a factor
+//!     (3). Its sections are, in order, the side tile, the two corner tiles (which is the outer one
+//!     isn't known), the end tile and the start tile ([`PatternTiles`]). A tile repeats at its frame
+//!     ([`tile_frame`]).
 //! - A Bristle brush's parameters start with 8 numbers: two codes, then the stiffness, bristle
 //!   thickness, density, paint opacity and bristle length as fractions and the size in
 //!   millimeters.
@@ -53,15 +56,15 @@
 //!   at the art's bounds isn't kept ([`without_frame`]); a wider one is.
 //!
 //! What isn't read keeps its default: an Art brush's settings that VectorCraft doesn't draw as the
-//! file does ([`art_options`]) apart from its colorization, the pattern brush's tiles
-//! (which slot is which tile isn't known) and the colorization of the other brushes, which is left
-//! at None so the art keeps its own colors.
+//! file does ([`art_options`]) apart from its colorization, a Pattern brush's options other than its
+//! scale and Tints, and a colorization with another code, which is left at None so the art keeps its
+//! own colors.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::Affine;
-use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, Scatter, Variation};
+use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, Scaling};
 
@@ -135,11 +138,13 @@ pub(super) enum DraftKind {
         art: String,
         settings: Option<ArtSettings>,
     },
-    /// The five art sections the brush names, in its order (which is which tile isn't known), and
-    /// its scale (%).
+    /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%), its
+    /// colorization, and whether those are all the settings it has ([`all_settings_read`]).
     Pattern {
         tiles: [Option<String>; 5],
         scale: f64,
+        colorization: Colorization,
+        all_read: bool,
     },
     Bristle(Bristle),
 }
@@ -452,9 +457,16 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     DraftKind::Art { brush, art: art()?, settings }
                 }
                 _ => {
-                    let [_, _, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
+                    let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
                     let tiles: [Option<String>; 5] = tiles.try_into().map_err(|_| BrushError::Values)?;
-                    DraftKind::Pattern { tiles, scale: p3 * 100.0 }
+                    // Of the older form's 8 numbers only the scale is known.
+                    let tints = n.len() == 15 && *p2 == 1.0;
+                    let colorization = if tints { Colorization::Tints } else { Colorization::None };
+                    // The newer form's field after the tiles isn't known; it is `0 0` in the files read
+                    // so far. Fields past that form's aren't known either.
+                    let extra_plain =
+                        fields.len() < slots + 4 || (fields.len() == slots + 4 && fields.get(slots + 1).is_some_and(|f| f.trim() == "0 0"));
+                    DraftKind::Pattern { tiles, scale: p3 * 100.0, colorization, all_read: extra_plain && all_settings_read(&n) }
                 }
             }
         }
@@ -504,8 +516,8 @@ fn turn_unlinked_masks(n: &mut Node) {
 /// The brushes of `drafts`, their art from the sections `art` (by name), in the brush manager's
 /// `order` (brushes it doesn't list after those it does, in the order of their objects), each
 /// kept within its ranges → the brushes and how many were left out: those whose art isn't read,
-/// pattern brushes (which slot holds which tile isn't known), a second brush of the same name, and
-/// brushes whose copies of art go past [`MAX_BRUSH_ART_NODES`].
+/// Pattern brushes whose tiles aren't all known ([`PatternTiles::of`]), a second brush of the same
+/// name, and brushes whose copies of art go past [`MAX_BRUSH_ART_NODES`].
 pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node>, order: Option<&[(Tool, String)]>) -> (Vec<Brush>, usize) {
     finish_brushes_within(drafts, art, order, MAX_BRUSH_ART_NODES)
 }
@@ -581,35 +593,145 @@ pub(super) fn kept(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> Vec<bo
 }
 
 /// Which of `drafts` become brushes, with at most `budget` of [`art_weight`] copied into them: not
-/// a pattern brush, a brush whose art isn't read, a brush whose art would go past `budget`, or a
-/// brush named as one kept before it.
+/// a Pattern brush whose tiles aren't all known ([`PatternTiles::of`]), a brush with art that isn't
+/// read, a brush whose art would go past `budget`, or a brush named as one kept before it. The
+/// Pattern brushes come after all the others: their paths keep their drawn look, so they don't take
+/// the name or the budget of a brush whose paths come in brushed.
 pub(super) fn kept_brushes(drafts: &[BrushDraft], art: &HashMap<String, Node>, budget: usize) -> Vec<bool> {
     let mut copied = 0usize;
     let mut weights: HashMap<&str, usize> = HashMap::new();
     let mut names: HashSet<&str> = HashSet::new();
-    drafts
-        .iter()
-        .map(|d| {
-            let fits = match &d.kind {
-                _ if names.contains(d.name.as_str()) => false,
-                DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => true,
-                DraftKind::Pattern { .. } => false,
-                DraftKind::Scatter { art: name, .. } | DraftKind::Art { art: name, .. } => art.get_key_value(name).is_some_and(|(key, a)| {
-                    let weight = *weights.entry(key.as_str()).or_insert_with(|| art_weight(a));
-                    let total = copied.saturating_add(weight);
-                    let fits = total <= budget;
-                    if fits {
-                        copied = total;
-                    }
-                    fits
-                }),
+    let (pattern, others): (Vec<_>, Vec<_>) = drafts.iter().enumerate().partition(|(_, d)| matches!(d.kind, DraftKind::Pattern { .. }));
+    let mut kept: Vec<(usize, bool)> = others
+        .into_iter()
+        .chain(pattern)
+        .map(|(i, d)| {
+            // The section of each copy of art the brush holds.
+            let copies: Option<Vec<&str>> = match &d.kind {
+                _ if names.contains(d.name.as_str()) => None,
+                DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => Some(vec![]),
+                DraftKind::Pattern { tiles, .. } => PatternTiles::of(tiles).map(|t| t.copies()),
+                DraftKind::Scatter { art: name, .. } | DraftKind::Art { art: name, .. } => Some(vec![name.as_str()]),
             };
-            if fits {
+            let total = copies.and_then(|copies| {
+                copies.into_iter().try_fold(copied, |sum, name| {
+                    let (key, a) = art.get_key_value(name)?;
+                    let weight = *weights.entry(key.as_str()).or_insert_with(|| art_weight(a));
+                    Some(sum.saturating_add(weight)).filter(|sum| *sum <= budget)
+                })
+            });
+            if let Some(total) = total {
+                copied = total;
                 names.insert(&d.name);
             }
-            fits
+            (i, total.is_some())
         })
-        .collect()
+        .collect();
+    kept.sort_unstable();
+    kept.into_iter().map(|(_, kept)| kept).collect()
+}
+
+/// How many of the brushes [`finish_brushes`] makes of `drafts` lose settings of the file: Pattern
+/// brushes whose numbers hold more than is read ([`all_settings_read`]).
+pub(super) fn settings_unread(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> usize {
+    drafts.iter().zip(kept(drafts, art)).filter(|(d, kept)| *kept && matches!(d.kind, DraftKind::Pattern { all_read: false, .. })).count()
+}
+
+/// The note for the Pattern brushes [`settings_unread`] counts.
+pub(super) fn settings_unread_note(n: usize) -> String {
+    format!("Pattern brushes came in without the settings VectorCraft can't read yet ({n})")
+}
+
+/// Do a Pattern brush's numbers `n` hold nothing past what is read, its scale and None or Tints? The
+/// others are then as a brush has them that sets no option: 1 for the first and for `Adjustment` (5),
+/// the scale again (9, 10) and 0. Numbers past the 15th aren't known, whatever they are.
+fn all_settings_read(n: &[f64]) -> bool {
+    let [first, colorization, scale, rest @ ..] = n else { return false };
+    let plain = [0.0, 1.0, 0.0, 0.0, 0.0, *scale, *scale, 0.0, 0.0, 0.0, 0.0, 0.0];
+    *first == 1.0 && (*colorization == 0.0 || (n.len() == 15 && *colorization == 1.0)) && plain.starts_with(rest)
+}
+
+/// The art sections of a Pattern brush's tiles.
+struct PatternTiles<'a> {
+    side: &'a str,
+    /// The tile at both kinds of corner.
+    corner: Option<&'a str>,
+    start: Option<&'a str>,
+    end: Option<&'a str>,
+}
+
+impl<'a> PatternTiles<'a> {
+    /// The tiles of a brush whose object names the sections `slots`, in its order: the side tile, two
+    /// corner tiles, the end tile and the start tile. Which corner slot is the outer corner's isn't
+    /// known, so a brush whose two corner slots differ is `None`, as is one without a side tile.
+    fn of(slots: &'a [Option<String>; 5]) -> Option<Self> {
+        let [side, corner, other_corner, end, start] = slots.each_ref().map(|s| s.as_deref());
+        if corner != other_corner {
+            return None;
+        }
+        Some(Self { side: side?, corner, start, end })
+    }
+
+    /// The section of each copy of art [`pattern_brush`] makes: the corner tile's at both corners.
+    fn copies(&self) -> Vec<&'a str> {
+        [Some(self.side), self.corner, self.corner, self.start, self.end].into_iter().flatten().collect()
+    }
+}
+
+/// The Pattern brush of the sections `slots` ([`PatternTiles::of`]) of `art`, at `scale` (%):
+/// `None` when its tiles aren't all known or one's art isn't read.
+fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Colorization, art: &HashMap<String, Node>) -> Option<PatternBrush> {
+    let tiles = PatternTiles::of(slots)?;
+    // The tile's art without its frame, and the frame.
+    let tile = |name: &str| {
+        let mut a = art.get(name)?.clone();
+        // Found before the art is turned over, which leaves a setting on each path.
+        let frame = tile_frame(&a);
+        if frame.is_some() {
+            // The reader finds the sections the brushes use by their art's ids.
+            let id = a.id;
+            a = without_first(a);
+            a.id = id;
+        }
+        // The side of the section with y up draws on the right of the path, as an Art brush's does.
+        // Turned over, a corner tile meets the side tiles on its right and below it, as
+        // [`PatternBrush::outer_corner`] takes it.
+        turn_over(&mut a);
+        Some((a, frame.map(|f| kurbo::Rect::new(f.x0, -f.y1, f.x1, -f.y0))))
+    };
+    // No tile when the slot names none, and no brush when the tile it names isn't read.
+    let named = |name: Option<&str>| match name {
+        Some(name) => tile(name).map(|(a, frame)| (Some(a), frame)),
+        None => Some((None, None)),
+    };
+    let (side, side_frame) = tile(tiles.side)?;
+    let (corner, corner_frame) = named(tiles.corner)?;
+    let (start, start_frame) = named(tiles.start)?;
+    let (end, end_frame) = named(tiles.end)?;
+    Some(PatternBrush {
+        side_frame,
+        outer_corner_frame: corner_frame,
+        inner_corner_frame: corner_frame,
+        start_frame,
+        end_frame,
+        side,
+        outer_corner: corner.clone(),
+        inner_corner: corner,
+        start,
+        end,
+        scale,
+        colorization,
+        ..PatternBrush::default()
+    })
+}
+
+/// The box a tile repeats at, that its frame gives: the unpainted rectangle behind the tile's art.
+/// Art can reach past it. `None` for a tile without a frame, or with one at its art's bounds
+/// ([`without_frame`]), which repeats at those bounds.
+fn tile_frame(tile: &Node) -> Option<kurbo::Rect> {
+    let NodeKind::Group { children, clip: false } = &tile.kind else { return None };
+    let [first, _, ..] = children.as_slice() else { return None };
+    first.geometric_bounds().filter(|_| unpainted_rectangle(first))
 }
 
 /// [`finish_brushes`] with at most `budget` of [`art_weight`] copied into the brushes (each brush
@@ -646,7 +768,7 @@ pub(super) fn finish_brushes_within(
                 }
                 BrushKind::Art(ArtBrush { art: a, ..brush })
             }),
-            DraftKind::Pattern { .. } => None,
+            DraftKind::Pattern { tiles, scale, colorization, .. } => pattern_brush(&tiles, scale, colorization, art).map(BrushKind::Pattern),
             DraftKind::Bristle(b) => Some(BrushKind::Bristle(b)),
         };
         match kind {
@@ -730,6 +852,14 @@ pub(super) fn without_frame(art: Node) -> Node {
     if !exact || !unpainted_rectangle(first) {
         return art;
     }
+    without_first(art)
+}
+
+/// The group `art` without its first object, or the one object left in it when the group has no look
+/// or state of its own ([`without_frame`]).
+fn without_first(art: Node) -> Node {
+    let NodeKind::Group { children, .. } = &art.kind else { return art };
+    let Some((_, rest)) = children.split_first() else { return art };
     let plain = art.opacity >= 1.0
         && art.visible
         && !art.locked
