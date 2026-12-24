@@ -43,6 +43,16 @@ impl ClipPaintBounds {
     }
 }
 
+/// What a shape in evaluated art is from ([`NodeExtras::shape_source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeSource {
+    /// The type object it is an outline of: a number of its own for each object outlined.
+    pub type_object: Option<u32>,
+    /// It draws only strokes of an object that has other shapes: a stroke outlined as a filled path,
+    /// or a shape apart from the object's fills that its strokes paint.
+    pub stroke: bool,
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -106,6 +116,9 @@ pub struct NodeExtras {
     /// A filled text stroke on the temporary print copy. Inherited symbol effects still use
     /// the stroke row after an Envelope maps this path. Documents do not save this flag.
     pub outlined_text_stroke: bool,
+    /// What this shape is from, while an Effect › Pathfinder effect that removes strokes evaluates
+    /// its members. Copies keep it. Documents do not save it.
+    pub shape_source: Option<ShapeSource>,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off).
     pub pixelated: bool,
@@ -278,6 +291,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
+    shape_source: None,
     pixelated: false,
     shaper: None,
     graphic_style: None,

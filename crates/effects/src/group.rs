@@ -5,7 +5,8 @@
 //! Exclude, Minus Back) a child group acts as one shape — the union of its leaves, styled like its
 //! top leaf — as in the Pathfinder panel. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
-//! children and adds its traps above them.
+//! children and adds its traps above them. Trim, Merge and Crop remove any strokes, and Merge then
+//! joins the shapes that look the same.
 //!
 //! **Compound shapes** ([`compound_shape_area`]): a compound shape draws as the one area its
 //! members' shape modes make, painted by its own appearance as a group's own fills and strokes
@@ -16,6 +17,7 @@
 //! ([`Appearance::contents_at`]); its geometry effects reshape the members as one piece; its raster
 //! effects (one combined shadow) apply to the composite and stay for the renderer and exporters.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
@@ -486,6 +488,84 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
     n
 }
 
+/// Does `op` remove the strokes of its members?
+fn removes_strokes(op: PathfinderOp) -> bool {
+    matches!(op, PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop)
+}
+
+/// `leaves`, the shapes Trim, Merge or Crop takes from one member, without their strokes: these three
+/// remove any strokes, as the public Pathfinder documentation describes and the Pathfinder panel
+/// does. The shapes that draw only strokes of an object with other shapes go too
+/// ([`crate::reshape::ShapeSources`]), as they would hide those shapes and the art behind them: the
+/// outlines of the character strokes of stretched or sheared type, and the shapes for the strokes of
+/// a type object, of its frame, of a nested group, and of a path whose fills and strokes have effects
+/// of their own.
+fn remove_strokes(leaves: &mut Vec<Node>) {
+    leaves.retain(|l| !l.extras().shape_source.is_some_and(|s| s.stroke));
+    for l in leaves.iter_mut().filter(|l| !l.appearance.items.iter().all(AppearanceItem::is_fill)) {
+        l.appearance.items.retain(AppearanceItem::is_fill);
+    }
+}
+
+/// Make the shapes of the type object in front of `leaves` one shape, so that Crop takes the whole
+/// object as its cropping shape: type gives one for each run of its characters and more for its own
+/// fills and its frame. Returns false when they have no area left at `precision`.
+fn unite_front_type(leaves: &mut Vec<Node>, precision: f64) -> bool {
+    let object = |l: &Node| l.extras().shape_source.and_then(|s| s.type_object);
+    let Some((id, front)) = leaves.last().and_then(|l| Some((l.id, object(l)?))) else { return true };
+    let others = leaves.iter().rposition(|l| object(l) != Some(front)).map_or(0, |i| i + 1);
+    if leaves.len() - others < 2 {
+        return true;
+    }
+    let parts: Vec<(PathData, FillRule)> = leaves.drain(others..).filter_map(|l| geometry(&l)).collect();
+    let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
+    let united = po::unite_all_with(&refs, precision);
+    let has_area = !united.is_empty();
+    leaves.push(Node::path(id, united, Appearance::default()));
+    has_area
+}
+
+/// A shape that Merge joins with others: its bounds, its path to test points against and its source.
+struct Joined {
+    bounds: Rect,
+    path: kurbo::BezPath,
+    rule: FillRule,
+    source: usize,
+}
+
+/// Give the shapes whose sources look the same (fills, opacity and blend mode) one key, that of the
+/// backmost one, so that Merge joins them. `shapes[i].key` is the index of a shape's source. Returns
+/// the shapes that share a key, back to front, by that key.
+fn join_alike(shapes: &mut [po::Shape], sources: &[Node]) -> HashMap<u64, Vec<Joined>> {
+    // Sources that look the same have the same fill color, so only those that share it are compared.
+    let mut looks: HashMap<Option<[u32; 4]>, Vec<usize>> = HashMap::new();
+    let mut alike_shapes: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+    for (at, shape) in shapes.iter_mut().enumerate() {
+        let i = shape.key as usize;
+        let Some(src) = sources.get(i) else { continue };
+        // Adding 0 makes a negative zero positive.
+        let same_color = looks.entry(fill_cmyk(src).map(|c| c.map(|v| (v + 0.0).to_bits()))).or_default();
+        let alike = |o: &Node| o.appearance.items == src.appearance.items && o.opacity == src.opacity && o.blend == src.blend;
+        match same_color.iter().copied().find(|&k| sources.get(k).is_some_and(alike)) {
+            Some(k) => shape.key = k as u64,
+            None => same_color.push(i),
+        }
+        alike_shapes.entry(shape.key).or_default().push((at, i));
+    }
+    let joined = |(at, source): (usize, usize)| {
+        let s = shapes.get(at)?;
+        Some(Joined { bounds: s.path.control_bounds()?, path: s.path.to_bezpath(), rule: s.rule, source })
+    };
+    alike_shapes.into_iter().filter(|(_, v)| v.len() > 1).map(|(k, v)| (k, v.into_iter().filter_map(joined).collect())).collect()
+}
+
+/// The source of the shape that shows at a point inside `piece`, a result of Merge: the frontmost of
+/// the shapes `joined` there.
+fn shown_source(piece: &PathData, joined: &[Joined]) -> Option<usize> {
+    let p = po::interior_point(piece)?;
+    joined.iter().rev().find(|j| j.bounds.contains(p) && craft_geom::hit::fill_contains(&j.path, j.rule, p)).map(|j| j.source)
+}
+
 /// Most segments a live Pathfinder effect takes in, as for the Shape Builder.
 pub const PATHFINDER_MAX_SEGMENTS: usize = po::SHAPE_BUILDER_MAX_SEGMENTS;
 
@@ -622,7 +702,9 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
     } else {
         source.to_vec()
     };
-    for e in group.appearance.effects.iter().filter(|e| e.visible) {
+    let effects = || group.appearance.effects.iter().filter(|e| e.visible);
+    let _marked = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::reshape::ShapeSources::mark);
+    for e in effects() {
         if e.id == crate::trap::TRAP {
             let (mut lv, nodes) = (vec![], SymbolNodes::default());
             for c in &stack {
@@ -651,7 +733,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         let shape_mode =
             matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
         let nodes = SymbolNodes::default();
-        let all: Vec<Vec<Node>> = stack
+        let mut all: Vec<Vec<Node>> = stack
             .iter()
             .map(|c| {
                 let mut lv = vec![];
@@ -667,6 +749,22 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         let mut shapes: Vec<po::Shape> = vec![];
         // Keys of the group operands whose art has no area left at the precision.
         let mut collapsed: Vec<u64> = vec![];
+        // Crop crops to the member in front, also when all that member draws is a stroke.
+        let front = if op == PathfinderOp::Crop { all.iter().rposition(|lv| !lv.is_empty()) } else { None };
+        if removes_strokes(op) {
+            for (i, lv) in all.iter_mut().enumerate() {
+                let drawn = (front == Some(i)).then(|| lv.clone());
+                remove_strokes(lv);
+                if let Some(drawn) = drawn.filter(|_| lv.is_empty()) {
+                    *lv = drawn;
+                }
+            }
+        }
+        if let Some(front) = front.and_then(|i| all.get_mut(i))
+            && !unite_front_type(front, options.precision)
+        {
+            return Some(vec![]);
+        }
         for mut lv in all {
             if shape_mode && lv.len() > 1 {
                 let parts: Vec<(PathData, FillRule)> = lv.iter().filter_map(geometry).collect();
@@ -731,13 +829,19 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 };
             let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
             let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
+            let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
             po::pathfinder_with(op, &shapes, options.precision)
                 .into_iter()
                 .filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))))
                 .map(|r| {
                     let outline = op == PathfinderOp::Outline;
                     let src = if outline { fill_source(r.key) } else { &sources[r.key as usize] };
-                    Arc::new(styled(src, tidy(r.path), outline))
+                    let shown = joined.get(&r.key).and_then(|j| sources.get(shown_source(&r.path, j)?));
+                    let mut piece = styled(shown.unwrap_or(src), tidy(r.path), outline);
+                    // A stroke that Divide cuts up stays one for a later effect that removes strokes.
+                    let stroke = op == PathfinderOp::Divide && src.extras().shape_source.is_some_and(|s| s.stroke);
+                    crate::reshape::keep_source(&mut piece, None, stroke);
+                    Arc::new(piece)
                 })
                 .collect()
         };
@@ -1090,8 +1194,14 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
         let (shapes, bounds) = (member_shapes(doc, &m), crate::reshape::clip_bounds(&m));
-        let art =
-            |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
+        let art = |items: &[AppearanceItem]| -> Vec<Arc<Node>> {
+            let painted = items.iter().filter_map(|i| {
+                let mut art = item_art(n.id, i, &shapes, bounds)?;
+                crate::reshape::keep_source(&mut art, None, !i.is_fill());
+                Some(Arc::new(art))
+            });
+            painted.collect()
+        };
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
         let at = usize::from(wrapped || m.clips());

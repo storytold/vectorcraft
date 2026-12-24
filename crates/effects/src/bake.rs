@@ -1612,11 +1612,12 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
         }
         Arc::new(p)
     };
+    let filled = crate::reshape::paints_a_fill(&n.appearance.items);
     let mut pieces = vec![];
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
         clear_item_effects(&mut it);
-        pieces.push(match (&it, outline) {
+        let mut made = match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
                 let outline = outline(&ig, rule, st)?;
                 match st.path_gradient() {
@@ -1640,7 +1641,9 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
                 }
             }
             _ => piece(ig, rule, it),
-        });
+        };
+        crate::reshape::keep_source(Arc::make_mut(&mut made), Some(n), filled && !item.is_fill());
+        pieces.push(made);
     }
     m.appearance.items.clear();
     m.appearance.contents_index = None;

@@ -11826,6 +11826,12 @@ takes the name of the member whose shape the effect leaves. These are VectorCraf
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
 
+`pathfinder.trim`, `pathfinder.merge` and `pathfinder.crop` draw the shapes of a group's or layer's members without
+their strokes, as the panel's operations leave them, and Merge joins the shapes that then have the same fills, opacity
+and blend mode. `pathfinder.crop` crops to the whole of the front object, every run of its characters when it is type.
+The members keep their strokes for when the effect is hidden or removed. Strokes of the group, layer or compound shape
+itself still draw over the result.
+
 Each Effect › Pathfinder effect (`pathfinder.add` … `pathfinder.softMix`, not Trap) keeps Pathfinder Options of its own
 in its params: `precision` (a number, 0.001–10 pt), `removeRedundantPoints` and `removeUnpainted` (true or false), which
 mean what they mean for the panel's operations; the other operations ignore `removeUnpainted`. With `removeUnpainted`
