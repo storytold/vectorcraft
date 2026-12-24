@@ -1027,13 +1027,21 @@ fn objects_that_clip_a_clip_group_are_not_inputs() {
     by_paths.set_clips(true);
     let by_compound = d.insert(Some(layer), usize::MAX, by_compound).unwrap();
     let by_paths = d.insert(Some(layer), usize::MAX, by_paths).unwrap();
-    let ids = |list: &[NodeId]| filter_targets_with(&d, list, &InputKind::ALL);
-    assert_eq!(ids(&[by_type]), [e_source.id], "the type clips; the image is clipped");
-    assert_eq!(ids(&[by_group]), [t_clipped.id], "the group's type and image clip");
-    assert_eq!(ids(&[by_compound]), [clipped_by_compound.id], "the compound path clips");
-    assert_eq!(ids(&[by_paths]), [clipped_by_paths.id], "the group's path clips");
-    assert_eq!(filter_targets(&d, &[by_compound]), [clipped_by_compound.id], "a filter without inputs");
-    assert_eq!(filter_targets(&d, &[by_paths]), [clipped_by_paths.id], "a filter without inputs");
+    // The clipping paths below the art they clip, and above it.
+    let mut above = d.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    for (d, at) in [(&d, 0), (&above, 1)] {
+        for group in [by_type, by_group, by_compound, by_paths] {
+            assert_eq!(d.node(group).unwrap().clipping_path_index(), Some(at));
+        }
+        let ids = |list: &[NodeId]| filter_targets_with(d, list, &InputKind::ALL);
+        assert_eq!(ids(&[by_type]), [e_source.id], "the type clips; the image is clipped");
+        assert_eq!(ids(&[by_group]), [t_clipped.id], "the group's type and image clip");
+        assert_eq!(ids(&[by_compound]), [clipped_by_compound.id], "the compound path clips");
+        assert_eq!(ids(&[by_paths]), [clipped_by_paths.id], "the group's path clips");
+        assert_eq!(filter_targets(d, &[by_compound]), [clipped_by_compound.id], "a filter without inputs");
+        assert_eq!(filter_targets(d, &[by_paths]), [clipped_by_paths.id], "a filter without inputs");
+    }
 }
 
 /// A TIFF with more strips and planes than the decoder can count comes as `"unknown"`, without its

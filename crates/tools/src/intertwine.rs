@@ -79,16 +79,16 @@ fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
     if !art.clips() {
         return unite(children.iter().filter_map(|c| painted_area(symbols, c)).collect());
     }
-    let (first, rest) = children.split_first()?;
+    let (clip_path, rest) = vectorcraft_doc::split_clipping_path(children)?;
     // As the renderer draws it: a type background always, unclipped; with a region to clip by, the
     // clipping path's fill inside it with the clipped art, and its stroke over it, unclipped.
-    let paint = first.clip_paint();
+    let paint = clip_path.clip_paint();
     let own = |part: Option<Node>| part.and_then(|p| painted_area(symbols, &unclipped(p)));
     let background = own(paint.background);
-    let Some((clip, rule)) = effects::clip_outline(first) else {
+    let Some((clip, rule)) = effects::clip_outline(clip_path) else {
         return background;
     };
-    let clipped = unite(rest.iter().filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
+    let clipped = unite(rest.filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
         .and_then(|inside| nonempty(po::boolean(&inside, FillRule::NonZero, &PathData::from_bezpath(&clip), rule, po::BoolOp::Intersect)));
     unite(clipped.into_iter().chain(own(paint.stroke)).chain(background).collect())
 }
@@ -732,18 +732,25 @@ mod tests {
             if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                 *clipping = true;
             }
-            Arc::new(Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))], clip: true }))
+            // The clipping path below the art it clips, and above it.
+            let children = vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))];
+            let above = children.iter().rev().cloned().collect();
+            [children, above].map(|children| Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true })))
         };
         // The fill paints inside the region it clips to.
-        let f = faces(&d, &[clip_group(bar(1, 0.0, 10.0)), Arc::new(bar(3, 5.0, 15.0))]);
-        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
-        assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        for group in clip_group(bar(1, 0.0, 10.0)) {
+            let f = faces(&d, &[group, Arc::new(bar(3, 5.0, 15.0))]);
+            assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+            assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        }
         // The stroke paints over it, unclipped.
         let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
         let outline = Appearance::basic(vectorcraft_color::Paint::None, black, 4.0);
         let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), outline);
-        let f = faces(&d, &[clip_group(stroked), Arc::new(bar(3, 11.0, 20.0))]);
-        assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        for group in clip_group(stroked) {
+            let f = faces(&d, &[group, Arc::new(bar(3, 11.0, 20.0))]);
+            assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        }
     }
 
     #[test]

@@ -1130,13 +1130,24 @@ fn a_clipping_path_counts_for_the_cmyk_page_group_where_it_paints() {
         d
     };
     for (opacity, blend, group) in FILLS {
-        assert_eq!(page_group(&clipped(filled(opacity, blend)), 0), group, "painted, {blend:?} at {opacity}");
-        let unpainted = square(|n| {
+        let painted = clipped(filled(opacity, blend));
+        assert_eq!(page_group(&painted, 0), group, "painted, {blend:?} at {opacity}");
+        assert_eq!(page_group(&clip_on_top(&painted), 0), group, "painted, above the art, {blend:?} at {opacity}");
+        let unpainted = clipped(square(|n| {
             n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
             (n.opacity, n.blend) = (opacity, blend);
-        });
-        assert_eq!(page_group(&clipped(unpainted), 0), "none", "unpainted, {blend:?} at {opacity}");
+        }));
+        assert_eq!(page_group(&unpainted, 0), "none", "unpainted, {blend:?} at {opacity}");
+        assert_eq!(page_group(&clip_on_top(&unpainted), 0), "none", "unpainted, above the art, {blend:?} at {opacity}");
     }
+}
+
+/// `d` with the clipping path of its clip group, the top object, above the art it clips.
+fn clip_on_top(d: &Document) -> Document {
+    let mut d = d.clone();
+    d.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(d.layers[0].children().unwrap().last().unwrap().clipping_path_index(), Some(1));
+    d
 }
 
 #[test]
@@ -1153,6 +1164,7 @@ fn clipped_art_counts_for_the_cmyk_page_group_where_the_clipping_path_shows_it()
             add(&mut d, Node::new(NodeId(0), NodeKind::Group { children: children.into(), clip: true }));
             let expected = if counts { group } else { "none" };
             assert_eq!(page_group(&d, 0), expected, "clip to {right}, {blend:?} at {opacity}");
+            assert_eq!(page_group(&clip_on_top(&d), 0), expected, "clip above the art to {right}, {blend:?} at {opacity}");
         }
     }
 }

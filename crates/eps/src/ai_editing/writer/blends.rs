@@ -344,8 +344,9 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
             };
             seen[kind][usize::from(!out)] = true;
         }
+        let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            tally(c, clipping || (i == 0 && n.clips()), art, clips);
+            tally(c, clipping || clip == Some(i), art, clips);
         }
     }
     let (mut art, mut clips) = (Seen::default(), Seen::default());
@@ -384,7 +385,7 @@ fn plain_key(k: &Node) -> bool {
             NodeKind::Group { clip: false, .. } => true,
             // A clipping group with another clipping object is written as its art cut to that object
             // ([`Writer::clip_group`]).
-            NodeKind::Group { children, clip: true } => children.first().is_some_and(|c| c.visible && clip_path(c).is_some()),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().is_some_and(|c| c.visible && clip_path(c).is_some()),
             _ => false,
         };
         let items = &n.appearance.items;

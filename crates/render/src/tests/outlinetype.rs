@@ -647,3 +647,57 @@ fn outline_view_draws_no_box_for_point_type() {
     let marked = (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| (x, y))).filter(|&(x, y)| !white(img.pixel(x, y))).count();
     assert_eq!(marked, 0, "a blank page");
 }
+
+/// Generated glyph art, two filled layers in a clip group, in Outline view: the clipping path sits
+/// at `index` among them, with or without its mark, and clips to nothing unless `usable`.
+fn generated_glyph_clip(index: usize, marked: bool, usable: bool) -> Rendered {
+    let mut d = Document::new(100.0, 100.0);
+    let crop = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+    let mut mask = Node::path(d.alloc_id(), crop.clone(), Appearance::default());
+    if !usable {
+        let source = Node::path(d.alloc_id(), crop, Appearance::default_art());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "crop".into(), art: Arc::new(source) });
+        mask.kind = NodeKind::SymbolInstance { symbol: "crop".into(), xf: Affine::IDENTITY };
+    }
+    mask.set_clipping_path(marked);
+    let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), Appearance::default_art());
+    let outside = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(70.0, 70.0, 80.0, 80.0)), Appearance::default_art());
+    let mut children = vec![Arc::new(art), Arc::new(outside)];
+    children.insert(index, Arc::new(mask));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let mut renderer = Renderer::new();
+    // Generated glyph art uses filled layers with a hollow clipping outline.
+    renderer.outline_type = true;
+    renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() })
+}
+
+fn assert_blank_generated_glyph(img: &Rendered) {
+    assert!(!img.pixels.is_empty(), "the renderer must produce an image");
+    let marked = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).find(|&(x, y)| !white(img.pixel(x, y)));
+    assert_eq!(marked, None, "the glyph clip must hide all art");
+}
+
+#[test]
+fn generated_glyph_clips_follow_mask_identity_in_outline_view() {
+    for (index, marked) in [(0, false), (0, true), (1, true), (2, true)] {
+        let img = generated_glyph_clip(index, marked, true);
+        assert!(dark(img.pixel(40, 40)), "the glyph layer fills inside its mask");
+        assert!(white(img.pixel(80, 30)), "the art outline outside the mask stays hidden");
+        assert!(white(img.pixel(75, 75)), "a glyph layer wholly outside the mask stays hidden");
+    }
+}
+
+#[test]
+fn generated_glyph_clips_hide_layers_without_a_clipping_outline() {
+    for (index, marked) in [(0, false), (0, true), (1, true), (2, true)] {
+        assert_blank_generated_glyph(&generated_glyph_clip(index, marked, false));
+    }
+    let mut d = Document::new(100.0, 100.0);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: true });
+    d.insert(d.default_layer(), 0, group).unwrap();
+    let mut renderer = Renderer::new();
+    renderer.outline_type = true;
+    let img = renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() });
+    assert_blank_generated_glyph(&img);
+}

@@ -772,7 +772,8 @@ impl Brush {
     /// A brush definition from JSON (a stored library entry or a command's params), its values
     /// kept within their ranges ([`Brush::sanitize`]). A Hue Shift colorization without a `key`
     /// takes the color the art's fills and strokes use most (the first of [`art_colors`]), or
-    /// black when they use no solid color.
+    /// black when they use no solid color. A brush keeps each clipping path first in its clip, so
+    /// clipping marks on other members of its art come off ([`Node::tidy_clipping_marks`]).
     pub fn from_json(mut v: serde_json::Value) -> Result<Brush, serde_json::Error> {
         let keyless = v.get("colorization").is_some_and(|c| {
             c.get("method").and_then(serde_json::Value::as_str) == Some("hueShift") && c.get("key").is_none_or(serde_json::Value::is_null)
@@ -791,6 +792,7 @@ impl Brush {
         }
         let mut b: Brush = serde_json::from_value(v)?;
         b.sanitize();
+        b.art_mut().into_iter().for_each(Node::tidy_clipping_marks);
         Ok(b)
     }
 
@@ -1332,9 +1334,14 @@ fn number_repeated_names(lib: &mut [Brush]) {
 /// Store `lib` as the document's brush library. When the art of a brush holds images or placed
 /// documents, each object in that art whose id is 0 or repeats another object's is given a new
 /// id ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
-/// changes.
+/// changes. A clip's clipping path is stored first among its members, where [`Brush::from_json`]
+/// finds it.
 pub fn store(doc: &mut Document, lib: &[Brush]) {
-    doc.unknown.insert(DOC_KEY.into(), serde_json::to_value(lib).unwrap_or_default());
+    let mut stored = lib.to_vec();
+    for art in stored.iter_mut().flat_map(Brush::art_mut) {
+        art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    }
+    doc.unknown.insert(DOC_KEY.into(), serde_json::to_value(&stored).unwrap_or_default());
     if lib.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
@@ -1712,15 +1719,9 @@ fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
     }
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            return children.split_first().is_some_and(|(clip, rest)| {
+            return vectorcraft_doc::split_clipping_path(children).is_some_and(|(clip, rest)| {
                 let paint = clip.clip_paint();
-                paint
-                    .background
-                    .iter()
-                    .chain(&paint.fill)
-                    .chain(&paint.stroke)
-                    .chain(rest.iter().map(Arc::as_ref))
-                    .any(|n| brush_has_knockout(n, plate))
+                paint.background.iter().chain(&paint.fill).chain(&paint.stroke).chain(rest.map(Arc::as_ref)).any(|n| brush_has_knockout(n, plate))
             });
         }
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
@@ -1970,7 +1971,7 @@ pub fn reach(n: &Node) -> f64 {
 /// ([`vectorcraft_doc::SymbolBoxes::with_brush_art`] measures it).
 pub fn reach_within(n: &Node) -> f64 {
     let members = match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.get(..1).unwrap_or_default(),
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => n.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
         NodeKind::Compound { .. } => &[],
         _ => n.children().map_or(&[][..], |c| &c[..]),
     };

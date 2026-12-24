@@ -1166,9 +1166,12 @@ fn a_clip_groups_own_effect_moves_where_its_mask_outline_is_hit() {
     set_drawn_art(shifted_art);
     let mut d = Document::new(400.0, 200.0);
     let l = d.layers[0].id;
-    let (mask, art) = half_clipped(&mut d);
+    let (contour, _) = half_clipped(&mut d);
+    let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(contour)], rule: FillRule::NonZero });
+    mask.set_clipping_path(true);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 60.0)), Appearance::default_art());
     let (g, mask_id, art_id) = (d.alloc_id(), mask.id, art.id);
-    let mut clip = Node::group(g, vec![Arc::new(mask), Arc::new(art)]);
+    let mut clip = Node::group(g, vec![Arc::new(art), Arc::new(mask)]);
     clip.set_clips(true);
     clip.appearance.effects.push(effect("test.shift"));
     d.insert(Some(l), 0, clip).unwrap();
@@ -1176,6 +1179,10 @@ fn a_clip_groups_own_effect_moves_where_its_mask_outline_is_hit() {
     assert_eq!(hit_at(&d, 199.5, 50.0, tools), Some((mask_id, HitKind::Outline)), "the drawn edge, over the art");
     assert_eq!(hit_at(&d, 150.0, 50.0, tools).map(|h| h.0), Some(art_id), "the drawn art inside the mask");
     assert_eq!(hit_at(&d, 0.5, 50.0, tools), None, "the mask's own edge");
+    let interiors = HitOptions { unfilled_interiors: true, ..tools };
+    assert_eq!(hit_at(&d, 180.0, 80.0, interiors), None, "the compound mask's empty drawn interior");
+    assert_eq!(hit_at(&d, 150.0, 50.0, interiors).map(|h| h.0), Some(art_id), "painted art still hits");
+    assert_eq!(hit_at(&d, 199.5, 50.0, interiors), Some((mask_id, HitKind::Outline)), "the mask outline still hits");
     // The same clip group in a group whose own effect moves it.
     let mut d = Document::new(400.0, 200.0);
     let l = d.layers[0].id;
@@ -1941,6 +1948,31 @@ fn keys_on_a_replaced_spine_are_hit_where_they_are_drawn() {
     for selected in [first, key, blend] {
         assert_eq!(selected_hidden_at(&d, Point::new(-10.0, 30.0), path_only, &[selected]), None);
         assert_eq!(selected_hidden_at(&d, drawn_edge, path_only, &[selected]), Some(selected));
+    }
+}
+
+/// A clip group that is a key of a blend hides its selected art where the blend draws its clipping
+/// path, not at that path's stored place.
+#[test]
+fn a_clip_group_key_hides_art_where_its_clipping_path_is_drawn() {
+    let bar =
+        |id, x0: f64, x1: f64, y: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, y - 5.0, x1, y + 5.0)), Appearance::default_art());
+    let art = NodeId(1012);
+    let mut mask = bar(1011, 10.0, 30.0, 30.0);
+    mask.set_clipping_path(true);
+    let (lead, spec) = lead_and_turning_spec(NodeId(1015));
+    // The clipping path below the art it clips, and above it.
+    for order in [[mask.clone(), bar(1012, -10.0, 30.0, 30.0)], [bar(1012, -10.0, 30.0, 30.0), mask]] {
+        let mut key = Node::group(NodeId(1013), order.map(Arc::new).into());
+        key.set_clips(true);
+        let children = vec![lead.clone(), Arc::new(key), Arc::new(bar(1014, -10.0, 30.0, 230.0))];
+        let mut d = Document::new(300.0, 300.0);
+        d.insert(d.default_layer(), 0, Node::new(NodeId(1010), NodeKind::Blend { children, spec: Box::new(spec.clone()) })).unwrap();
+        let drawn = drawn_transform(&d, art);
+        let (shown, hidden) = (drawn * Point::new(28.0, 30.0), drawn * Point::new(0.0, 30.0));
+        assert!(!(25.0..35.0).contains(&shown.y), "beyond the clipping path's stored place: {shown:?}");
+        assert_eq!(selected_hidden_at(&d, shown, HitOptions::default(), &[art]), None);
+        assert_eq!(selected_hidden_at(&d, hidden, HitOptions::default(), &[art]), Some(art));
     }
 }
 

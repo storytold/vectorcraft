@@ -109,15 +109,17 @@ impl<'a> Drawn<'a> {
             return true;
         }
         match &n.kind {
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => match children.split_first() {
-                // A clipping path draws only its own fills and strokes.
-                Some((first, rest)) if *clip => {
-                    let paint = first.clip_paint();
-                    [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.node(p, false))
-                        || rest.iter().any(|c| self.node(c, false))
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+                match vectorcraft_doc::split_clipping_path(children).filter(|_| *clip) {
+                    // A clipping path draws only its own fills and strokes.
+                    Some((path, mut clipped)) => {
+                        let paint = path.clip_paint();
+                        [&paint.background, &paint.fill, &paint.stroke].into_iter().flatten().any(|p| self.node(p, false))
+                            || clipped.any(|c| self.node(c, false))
+                    }
+                    None => children.iter().any(|c| self.node(c, false)),
                 }
-                _ => children.iter().any(|c| self.node(c, false)),
-            },
+            }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
             NodeKind::Path { path, .. } => !path.is_empty() && n.appearance.items.iter().any(|i| self.item(n, i)),
             NodeKind::Compound { children, .. } => {

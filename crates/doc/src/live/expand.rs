@@ -254,8 +254,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     };
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
     // strokes, frame and inline art are kept apart from the region first.
-    if n.clips()
-        && n.children().and_then(|c| c.first()).is_some_and(|first| first.visible && matches!(first.kind, NodeKind::Text(_)))
+    if n.clipping_path().is_some_and(|clip| clip.visible && matches!(clip.kind, NodeKind::Text(_)))
         && let Some(separated) = w.hooks.separate_clip.and_then(|h| h(n))
     {
         return map_node(&separated, w);
@@ -362,14 +361,14 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             let contours = Warper { hooks: Hooks { appearance: None, ..w.hooks }, ..*w };
             let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
             let geometry_children = geometry_children(n);
-            let clips = n.clips();
-            // In a clipping path, a clip group gives only its first member's region.
+            let clip_at = n.clipping_path_index();
+            // In a clipping path, a clip group gives only its own clipping path's region.
             let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
             let region_only = visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
             for (index, c) in children.iter_mut().enumerate() {
                 let hidden =
-                    w.hidden || (index >= geometry_children && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let hooks = w.hooks.member(index == 0 && clips);
+                    w.hidden || (!geometry_children(index) && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
+                let hooks = w.hooks.member(Some(index) == clip_at);
                 *c = Arc::new(map_node(c, &Warper { hidden, hooks, ..*w })?);
             }
         }
@@ -960,10 +959,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         n.clone()
     };
     let geometry_children = geometry_children(&out);
-    let clips = out.clips();
+    let clip_at = out.clipping_path_index();
     if let Some(ch) = out.children_mut() {
         for (index, c) in ch.iter_mut().enumerate() {
-            if hooks.reserve.is_some() && index >= geometry_children && !c.visible {
+            if hooks.reserve.is_some() && !geometry_children(index) && !c.visible {
                 continue;
             }
             if !hooks.reserve.is_none_or(|reserve| reserve(0)) {
@@ -975,7 +974,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                let hooks = hooks.member(index == 0 && clips);
+                let hooks = hooks.member(Some(index) == clip_at);
                 *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
             }
         }
@@ -983,9 +982,12 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     out
 }
 
-/// Hidden contours and clipping paths still supply geometry to their containers.
-fn geometry_children(n: &Node) -> usize {
-    if matches!(n.kind, NodeKind::Compound { .. }) { usize::MAX } else { usize::from(n.clips()) }
+/// Whether the member of `n` at an index supplies geometry to `n` even when hidden: any contour of a
+/// compound path, and the clipping path of a clip.
+fn geometry_children(n: &Node) -> impl Fn(usize) -> bool + use<> {
+    let contours = matches!(n.kind, NodeKind::Compound { .. });
+    let clip_at = n.clipping_path_index();
+    move |index| contours || Some(index) == clip_at
 }
 
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything

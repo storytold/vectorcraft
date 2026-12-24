@@ -526,10 +526,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option
         NodeKind::Compound { .. } => return None,
         _ => n.children()?,
     };
+    let clip_at = n.clipping_path_index();
     let members = match &n.kind {
-        NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => 1..children.len(),
-        NodeKind::Repeat(r) => 0..r.repeated().len(),
-        _ => 0..children.len(),
+        NodeKind::Repeat(r) => r.repeated().len(),
+        _ => children.len(),
     };
     // A template layer that nothing around it reads keeps its art, but a layer in it can read others.
     if n.is_template() && (read || all) {
@@ -544,7 +544,7 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option
     }
     let read = read || n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
     with_changed_children(n, |i, c| {
-        if members.contains(&i) { with_template_sublayers_emptied(c, read, all) } else { with_templates_emptied_in_masks_alone(c, all) }
+        if i < members && Some(i) != clip_at { with_template_sublayers_emptied(c, read, all) } else { with_templates_emptied_in_masks_alone(c, all) }
     })
 }
 
@@ -795,7 +795,7 @@ fn painted_clips<'n>(art: &'n Node, o: &crate::SymbolOverride) -> Vec<&'n Node> 
         let Some(c) = crate::symbol_overrides::part(n, &[i]) else { return vec![] };
         if has_clipping_path(n) {
             clips.push(n);
-            paints |= i == 0;
+            paints |= n.clipping_path_index() == Some(i as usize);
         }
         n = c;
     }
@@ -825,9 +825,9 @@ impl<'a> crate::SymbolBoxes<'a> {
         }
         match &n.kind {
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                let Some((clip, clipped)) = children.split_first() else { return false };
+                let Some((clip, mut clipped)) = crate::split_clipping_path(children) else { return false };
                 let paint = clip.clip_paint();
-                paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clipped.iter().any(|c| self.holds_art(c, known))
+                paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clipped.any(|c| self.holds_art(c, known))
             }
             NodeKind::Layer { clip: false, .. }
             | NodeKind::Group { clip: false, .. }

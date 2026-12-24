@@ -1319,12 +1319,13 @@ pub fn filter_targets_within(doc: &Document, roots: &[NodeId], kinds: &[InputKin
             if walk.skips(node) || walk.selected.contains(&node.id) {
                 continue 'roots;
             }
-            source = source || (clips && index == 0);
+            source = source || (clips && vectorcraft_doc::clipping_path_in(list) == Some(index));
             clips = node.clips();
             list = children;
         }
         if let Some(node) = list.get(last) {
-            walk.node(last, node, false, clips, source, &mut out);
+            let source = source || (clips && vectorcraft_doc::clipping_path_in(list) == Some(last));
+            walk.node(node, false, source, &mut out);
         }
     }
     out
@@ -1349,17 +1350,18 @@ impl FilterWalk<'_> {
 
     /// `source`: the list is inside the clipping object of a clip group.
     fn list(&self, list: &[Arc<Node>], inside: bool, clips: bool, source: bool, out: &mut Vec<NodeId>) {
+        let clip = clips.then(|| vectorcraft_doc::clipping_path_in(list)).flatten();
         for (index, node) in list.iter().enumerate() {
-            self.node(index, node, inside, clips, source, out);
+            self.node(node, inside, source || clip == Some(index), out);
         }
     }
 
-    fn node(&self, index: usize, node: &Node, inside: bool, clips: bool, source: bool, out: &mut Vec<NodeId>) {
+    /// `clipping`: the node is, or is inside, the clipping object of a clip group.
+    fn node(&self, node: &Node, inside: bool, clipping: bool, out: &mut Vec<NodeId>) {
         if self.skips(node) {
             return;
         }
         let picked = inside || self.selected.contains(&node.id);
-        let clipping = source || (clips && index == 0);
         match &node.kind {
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } if picked && !clipping && !is_guide(node) => {
                 out.push(node.id)

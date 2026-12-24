@@ -40,7 +40,7 @@ pub use kind::{ImageObject, MAX_BUFFERED_VALUES, NodeKind, with_buffered_value_b
 pub(crate) use kind::{TaggedKind, deserialize_tagged_kind};
 pub use live_shape::{LiveShape, Scaling, ellipse_arc_with_anchors};
 pub use opacity::{Knockout, MaskId, OpacityMask, whiten};
-pub use ops::{flattens, keeps_gradient_fit};
+pub use ops::{Clipped, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
 pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;

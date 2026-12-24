@@ -186,9 +186,7 @@ impl Writer<'_> {
         // Track the node itself: combined documents can reuse a numeric id for a layer.
         let mut unpainted_clips = HashSet::new();
         self.doc.walk(|n| {
-            if n.clips()
-                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
-            {
+            if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some()) {
                 let paint = clip.clip_paint();
                 if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
                     unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));

@@ -284,7 +284,7 @@ impl<'s, 'a> Search<'s, 'a> {
         }
         match &n.kind {
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                let Some((clip, rest)) = children.split_first() else { return false };
+                let Some((clip, mut rest)) = vectorcraft_doc::split_clipping_path(children) else { return false };
                 let paint = clip.clip_paint();
                 if paint.background.is_some_and(|part| self.node(&part, page, inside)) {
                     return true;
@@ -300,7 +300,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 let region = outline.bounding_box();
                 let page = page.map(|page| page.intersect(region));
                 let has_area = |r: Rect| r.x0 < r.x1 && r.y0 < r.y1;
-                has_area(region) && page.is_none_or(has_area) && rest.iter().any(|c| self.node(c, page, inside))
+                has_area(region) && page.is_none_or(has_area) && rest.any(|c| self.node(c, page, inside))
             }
             // These draw their members in other places than the members' own.
             NodeKind::Repeat(_)
