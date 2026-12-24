@@ -157,12 +157,11 @@ impl Builder {
     }
 
     fn image_node(&mut self, image: &fh::Image) -> std::result::Result<Arc<Node>, &'static str> {
-        const OUTSIDE: &str = "a placed image outside the drawing area was left out";
         // From a unit square to the parallelogram the file places the picture in. This is checked
-        // first, so an image far outside is not stored and takes nothing from the allowance.
+        // first, so an image outside is not stored and takes nothing from the allowance.
         let place = Affine::new([image.right[0], image.right[1], image.down[0], image.down[1], image.origin[0], image.origin[1]]);
-        if !in_drawing_area(place, 1.0, 1.0) {
-            return Err(OUTSIDE);
+        if !in_drawing_area(place) {
+            return Err("a placed image outside the drawing area was left out");
         }
         // Instances of one image file share the stored image, which is decoded once.
         let file = image.file.as_ptr() as usize;
@@ -177,10 +176,6 @@ impl Builder {
         // The pixel grid fills that parallelogram.
         let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
         let xf = place * turn * Affine::scale_non_uniform(1.0 / w, 1.0 / h);
-        // Dividing by the pixel size can round an edge at the limit past it.
-        if !in_drawing_area(xf, w, h) {
-            return Err(OUTSIDE);
-        }
         if gray && image.color.is_some_and(|c| c.r > 0.0 || c.g > 0.0 || c.b > 0.0) {
             self.warn("the color of a black-and-white or gray image was left off");
         }
@@ -312,10 +307,15 @@ impl Builder {
     }
 }
 
-/// Whether a picture of `w` by `h` placed by `xf` is within the coordinate limit.
-fn in_drawing_area(xf: Affine, w: f64, h: f64) -> bool {
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
-    corners.iter().all(|p| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD)
+/// How far inside the coordinate limit a placed picture has to end, in points. Dividing by the pixel
+/// size rounds the matrix, which moves an edge by less than this.
+const EDGE_ROUNDING: f64 = 1e-6;
+
+/// Whether the unit square placed by `place` is within the coordinate limit, with room for rounding.
+fn in_drawing_area(place: Affine) -> bool {
+    let limit = crate::MAX_COORD - EDGE_ROUNDING;
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| place * Point::new(x, y));
+    corners.iter().all(|p| p.x.abs() <= limit && p.y.abs() <= limit)
 }
 
 /// Whether `n` is a path without paint, or a group with nothing to draw in it.
@@ -578,17 +578,23 @@ mod tests {
         }
     }
 
-    /// A 15th of the limit, times 15, rounds to just past it. A 16th does not round.
+    /// A 15th of the limit, times 15, rounds to just past it, so a picture that ends at the limit is
+    /// left out before it is stored.
     #[test]
-    fn an_image_edge_that_rounds_past_the_limit_is_left_out() {
-        for (width, kept) in [(15, false), (16, true)] {
-            let file = encoded(image::RgbImage::from_pixel(width, 2, image::Rgb([1, 2, 3])).into(), image::ImageFormat::Png);
-            let mut builder = Builder::new(Document::new(100.0, 80.0));
-            let wide = fh::Image { origin: [0.0, 0.0], right: [crate::MAX_COORD, 0.0], ..placed(&file) };
-            assert_eq!(builder.image(&wide).is_some(), kept, "{width} pixels wide");
-            let warnings = if kept { vec![] } else { vec!["a placed image outside the drawing area was left out"] };
-            assert_eq!(builder.warnings, warnings, "{width} pixels wide");
-        }
+    fn an_image_edge_that_can_round_past_the_limit_is_left_out_before_it_is_stored() {
+        let file = encoded(image::RgbImage::from_pixel(15, 2, image::Rgb([1, 2, 3])).into(), image::ImageFormat::Png);
+        let ending_at = |edge: f64| fh::Image { origin: [0.0, 0.0], right: [edge, 0.0], ..placed(&file) };
+        let mut builder = Builder::new(Document::new(100.0, 80.0));
+
+        assert!(builder.image(&ending_at(crate::MAX_COORD)).is_none());
+        assert_eq!(builder.warnings, ["a placed image outside the drawing area was left out"]);
+        assert_eq!((builder.image_bytes, builder.doc.images.len()), (IMAGE_BYTES, 0));
+
+        let node = builder.image(&ending_at(crate::MAX_COORD - 2.0 * EDGE_ROUNDING)).unwrap();
+        let NodeKind::Image(picture) = &node.kind else { panic!("{:?}", node.kind) };
+        let far = picture.xf * Point::new(15.0, 2.0);
+        assert!(far.x <= crate::MAX_COORD && crate::MAX_COORD - far.x < 3.0 * EDGE_ROUNDING, "{far:?}");
+        assert_eq!(builder.warnings.len(), 1);
     }
 
     /// A 4 by 2 pixel PSD in color mode `mode` (1 gray, 2 indexed) whose eight samples are 0 and 1.
