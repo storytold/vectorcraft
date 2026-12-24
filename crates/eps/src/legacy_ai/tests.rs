@@ -3802,6 +3802,7 @@ fn cmyk_images_have_the_colors_the_canvas_shows() {
         let hex = file.split(" XI\n%").nth(1).and_then(|s| s.lines().next()).expect("an image");
         let got: Vec<u8> = (0..3).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
         let fill = Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0);
+        assert_eq!(got.len(), 3);
         assert!(got.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{got:?}, not {fill:?}");
     });
 }
