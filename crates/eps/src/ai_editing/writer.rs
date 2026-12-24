@@ -363,9 +363,6 @@ pub(super) struct Writer<'a> {
     brush_set: brushes::Brushes,
     /// Brushes may be written; false on a large canvas, where they are left out.
     pub(super) brushes_live: bool,
-    /// Gradient meshes may be written as meshes; false on a large canvas, where they are written as
-    /// their drawn look.
-    pub(super) meshes_live: bool,
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
@@ -488,7 +485,6 @@ impl<'a> Writer<'a> {
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),
             brushes_live: true,
-            meshes_live: true,
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             objects: 0,
@@ -868,7 +864,7 @@ impl<'a> Writer<'a> {
         }
         self.effects(n);
         // A gradient mesh the reader reads as it is; else it is written as its drawn look.
-        let mut mesh = match &n.kind {
+        let mesh = match &n.kind {
             NodeKind::Mesh(m) => self.mesh_record(m),
             _ => None,
         };
@@ -884,14 +880,12 @@ impl<'a> Writer<'a> {
         let start = self.body.len();
         // An image's copy written as the part that its opacity mask, among other regions, shows.
         let mut mask_window = None;
+        // The clipping group a gradient mesh cut to a region is in.
+        let mut mesh_cut = None;
         let charged = self.charges();
         match &n.kind {
             NodeKind::Layer { .. } => {}
-            NodeKind::Mesh(_) if mesh.is_some() => {
-                if let Some(record) = mesh.take() {
-                    self.write_mesh(&record, xy);
-                }
-            }
+            NodeKind::Mesh(m) if mesh.is_some() => mesh_cut = self.write_mesh(m, mesh, xy),
             NodeKind::Group { children, clip: true } => self.clip_group(children, xy),
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
@@ -1027,6 +1021,8 @@ impl<'a> Writer<'a> {
                 self.write_whole(w);
             }
         }
+        // After the mesh's own dictionary, so its name and opacity mask are the mesh's.
+        self.end_mesh_cut(mesh_cut);
         // An envelope's plugin `XP` follows its distorted art, after the art's state block.
         if deform {
             self.line(&envelopes::plugin_line());

@@ -185,8 +185,9 @@
 //!   (`writer::meshes`). A point in a Lab color is written in RGB. A mesh is written as a mesh only
 //!   when the reader reads it back so (a reflected mesh's columns are written in reverse order), when
 //!   it has no point in a Lab spot color or in a Lab swatch's color that RGB can't show and isn't
-//!   folded and mostly turned over, and outside pattern tiles, art cut to a clipping object and a
-//!   large canvas.
+//!   folded and mostly turned over, and outside pattern tiles. In art cut to a clipping object it is
+//!   written whole in a clipping group of the region it is cut to; on a large canvas, at the canvas's
+//!   scale.
 //! - Blends, as the reader reads them (`blend.rs`): the blend's key objects and spine as a group on
 //!   `%_` lines, each key's `/ArtDictionary` naming it a key and its id and the spine's naming it the
 //!   spine (written when the blend has a spine of its own); its steps drawn, a group;
@@ -211,7 +212,7 @@
 //! the tile or is painted with patterns, and pattern fills in large-canvas symbols, as their tiles cut
 //! to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
-//! stroke not; an image in a clipping group of the region it is cut to), images that can't be
+//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), images that can't be
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
 //! a channel at 8 bits, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
@@ -225,8 +226,8 @@
 //! in all left out), instances of symbols the document doesn't have as empty groups, symbols' 9-slice
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
-//! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
-//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
+//! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
+//! blends the reader wouldn't read back live as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes as a group of a path for each, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
@@ -491,7 +492,6 @@ fn export_held_inner(
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
-    w.meshes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
