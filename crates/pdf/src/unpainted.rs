@@ -6,42 +6,37 @@
 use std::borrow::Cow;
 
 use craft_geom::FillRule;
-use kurbo::{BezPath, PathEl, Point, Rect};
+use kurbo::{BezPath, PathEl, Point};
 
-/// The path the clips are written with for `path`: `path` itself, or with a last subpath of no
-/// length beside it where a reader takes a clip to `path` alone for something else. That is a
-/// straight horizontal or vertical path, which a clip widens to a visible line, and a path of five
-/// elements, which can be a rectangle that clips nothing. A path whose own last subpath has no length
-/// gets one too: [`read`] takes away the added one, and the path keeps its own.
+/// The path the clips are written with for `path`: `path` itself, or with a last subpath of one
+/// curve of no length where a reader takes a clip to `path` alone for something else. That is a
+/// straight horizontal or vertical path, or one so close to it that the page's coordinates can make
+/// it one, which a clip widens to a visible line, and a path of five elements, which can be a
+/// rectangle that clips nothing. A path whose own last subpath is one curve gets the added one too:
+/// [`read`] takes that away, and the path keeps its own. The added subpath is told by its form, which
+/// a transform keeps. It is about a point from a corner of the control box of `path` toward 0, so
+/// that a path a PDF can hold stays one.
 pub(crate) fn written(path: &BezPath) -> Cow<'_, BezPath> {
     let b = path.control_box();
-    let flat = |low: f64, high: f64| low as f32 == high as f32;
-    let ends_in_a_dot = matches!(path.elements(), [_, .., PathEl::MoveTo(a), PathEl::LineTo(b)] if flat(a.x, b.x) && flat(a.y, b.y));
-    if !flat(b.x0, b.x1) && !flat(b.y0, b.y1) && path.elements().len() != 5 && !ends_in_a_dot {
+    let flat = |low: f64, high: f64| high - low <= 0.01 + low.abs() * 1e-6;
+    let ends_in_a_curve = matches!(path.elements(), [_, .., PathEl::MoveTo(_), PathEl::CurveTo(..)]);
+    if !flat(b.x0, b.x1) && !flat(b.y0, b.y1) && path.elements().len() != 5 && !ends_in_a_curve {
         return Cow::Borrowed(path);
     }
-    let beside = |v: f64| v - 1.0 - v.abs() * 1e-6;
+    let beside = |v: f64| v - (1.0 + v.abs() * 1e-6).copysign(v);
     let at = Point::new(beside(b.x0), beside(b.y0));
     let mut out = path.clone();
     out.move_to(at);
-    out.line_to(at);
+    out.curve_to(at, at, at);
     Cow::Owned(out)
 }
 
 /// The path that `clip` was written for ([`written`]).
 fn read(clip: &BezPath) -> BezPath {
-    let els = clip.elements();
-    if let [path @ .., PathEl::MoveTo(a), PathEl::LineTo(b)] = els
-        && a == b
-        && !path.is_empty()
-    {
-        let path = BezPath::from_vec(path.to_vec());
-        let around: Rect = path.control_box();
-        if a.x < around.x0 || a.x > around.x1 || a.y < around.y0 || a.y > around.y1 {
-            return path;
-        }
+    match clip.elements() {
+        [path @ .., PathEl::MoveTo(at), PathEl::CurveTo(a, b, c)] if !path.is_empty() && [a, b, c] == [at; 3] => BezPath::from_vec(path.to_vec()),
+        _ => clip.clone(),
     }
-    clip.clone()
 }
 
 /// Is one of the subpaths of `path` open?
@@ -123,15 +118,51 @@ mod tests {
         let bent = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]);
         let level = line(&[(0.0, 5.0), (10.0, 5.0)]);
         let joined_ends = line(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
-        // A box and, past it, a subpath of no length of its own.
-        let mut with_a_dot = line(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]);
-        with_a_dot.move_to((30.0, 30.0));
-        with_a_dot.line_to((30.0, 30.0));
-        for path in [bent, level, joined_ends, with_a_dot] {
+        // A box and a subpath of no length of its own, past it or in it, as a line or as a curve.
+        let with_a_dot = |at: (f64, f64), curve: bool| {
+            let mut p = line(&[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)]);
+            p.move_to(at);
+            let end = if curve { PathEl::CurveTo(at.into(), at.into(), at.into()) } else { PathEl::LineTo(at.into()) };
+            p.push(end);
+            p
+        };
+        let dots = [((30.0, 30.0), false), ((15.0, 15.0), false), ((30.0, 30.0), true), ((15.0, 15.0), true)];
+        // Level but for a rounding, which the page's coordinates lose.
+        let nearly = [2, 5].map(|n| line(&[(0.0, 6e-15), (10.0, 0.0), (5.0, 0.0), (15.0, 0.0), (20.0, 0.0)][..n]));
+        let skew = [1.0, 1.0, -1.0, -2.0, 50.0, 50.0];
+        let turn = [0.6, 0.8, -0.8, 0.6, 7.0, 3.0];
+        for path in [bent, level, joined_ends].into_iter().chain(nearly).chain(dots.map(|(at, curve)| with_a_dot(at, curve))) {
             let clip = written(&path);
             let b = clip.control_box();
-            assert!(b.width() > 0.0 && b.height() > 0.0 && clip.elements().len() != 5);
-            assert_eq!(pair(&clip, &clip, 0), Some(path));
+            let on_page = |y: f64| (792.0 - y) as f32;
+            assert!(b.width() > 0.0 && on_page(b.y0) > on_page(b.y1) && clip.elements().len() != 5, "{path:?} is written flat or as a box");
+            // Also from a page that skews, turns or mirrors it.
+            for t in [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], skew, turn, [-1.0, 0.0, 0.0, 1.0, 9.0, 0.0]] {
+                let t = kurbo::Affine::new(t);
+                let clip = t * &*clip;
+                assert_eq!(pair(&clip, &clip, 0), Some(t * &path), "{path:?} by {t:?}");
+            }
+        }
+    }
+
+    /// The added subpath leaves a path near the largest coordinate the writer takes within it.
+    #[test]
+    fn a_path_at_the_edge_of_the_canvas_is_written_within_it() {
+        // `MAX_COORD` of the exporter.
+        let far = 1e9_f64;
+        for edge in [-far, far] {
+            let inward = |v: f64| edge - v.copysign(edge);
+            let level = line(&[(0.0, edge), (1000.0, edge)]);
+            let upright = line(&[(edge, 0.0), (edge, 1000.0)]);
+            let bent = line(&[(edge, edge), (inward(900.0), edge), (inward(900.0), inward(900.0)), (edge, inward(900.0)), (edge, inward(100.0))]);
+            for path in [level, upright, bent] {
+                let clip = written(&path);
+                let b = clip.control_box();
+                assert!(clip.elements().len() > path.elements().len(), "{path:?} gets the added subpath");
+                assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= far), "{path:?} is written past the edge: {b:?}");
+                assert!(b.width() > 0.0 && b.height() > 0.0);
+                assert_eq!(pair(&clip, &clip, 0), Some(path));
+            }
         }
     }
 

@@ -3337,6 +3337,60 @@ fn a_groups_fill_paints_the_closed_paths_its_own_effects_open() {
     assert_eq!(fills, [(true, Some(true))], "the square's dashes, with no effect left to drop them");
 }
 
+/// Which subpaths a group's fill leaves out does not depend on the names of its members.
+#[test]
+fn a_groups_fill_paints_a_closed_member_whatever_its_name() {
+    let line = craft_geom::SubPath::polyline(&[Point::new(60.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 20.0)], false);
+    let line = Arc::new(Node::path(NodeId(2), PathData::single(line), Appearance::default()));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut d = Document::new(100.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let mark = || Some(open_fills::OPEN_PARTS.to_string());
+    for (path_name, group_name) in [(None, None), (mark(), None), (None, mark()), (mark(), mark())] {
+        let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+        square.name = path_name.clone();
+        let mut inner = Node::group(NodeId(3), vec![Arc::new(square)]);
+        inner.name = group_name.clone();
+        let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(inner), line.clone()]), offset_10());
+        g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+        let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&g)).unwrap();
+        let (mut fills, mut names) = (vec![], vec![]);
+        drawn.walk(&mut |n| {
+            if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red) {
+                fills.extend(n.geometric_bounds().map(|b| b.x1 < 50.0));
+            }
+            names.extend(n.name.clone());
+        });
+        assert_eq!(fills, [true], "the square and not the line, with names {path_name:?} and {group_name:?}");
+        assert_eq!(names, group_name.into_iter().chain(path_name).collect::<Vec<_>>(), "the members keep their names");
+    }
+}
+
+/// Finding the subpaths a group's fill leaves out costs a bounded placement nothing more: a group
+/// that fits with Don't Fill Open Paths off fits with it on.
+#[test]
+fn a_group_costs_a_bounded_placement_the_same_with_open_paths_unfilled() {
+    use craft_geom::SubPath;
+    let line = SubPath::polyline(&[Point::new(0.0, 60.0), Point::new(20.0, 60.0), Point::new(0.0, 80.0)], false);
+    let squares = [0.0, 60.0].map(|x| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)).subpaths[0].clone());
+    let squares = Node::path(NodeId(1), PathData::new(squares.to_vec()), Appearance::default());
+    let line = Node::path(NodeId(2), PathData::single(line), Appearance::default());
+    let mut g = with_effect(Node::group(NodeId(10), vec![Arc::new(squares), Arc::new(line)]), offset_10());
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))))];
+    let place = |on: bool, limit: usize| {
+        let mut d = Document::new(100.0, 100.0);
+        d.setup.dont_fill_open_paths = on;
+        let g = d.with_open_fills_hidden_in(&g);
+        let mut left = limit;
+        let drawn = vectorcraft_doc::live::with_placement_work(&mut left, || (evaluate_container(Some(&d), &g), 0));
+        (drawn.is_some_and(|(art, _)| art.is_some()), limit - left)
+    };
+    let (drawn, cost) = place(false, 1000);
+    assert!(drawn && cost > 0, "the squares' two outlines are charged: {cost}");
+    assert_eq!(place(true, cost), (true, cost), "drawn within the same limit");
+    assert!(!place(true, cost - 1).0, "a limit too small for the group still refuses it");
+}
+
 #[test]
 fn a_symbol_in_linked_mask_art_follows_the_projection() {
     let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
