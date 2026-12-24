@@ -426,12 +426,13 @@ impl CssSheet {
 /// paragraph's alignment; shadows and glows give `box-shadow` (`text-shadow`), a Gaussian blur
 /// `filter: blur()`. Other art is described as its box (see [`CssOptions::rasterize`]).
 pub fn css_rules(doc: &Document, ids: &[NodeId], opts: &CssOptions) -> CssSheet {
-    css_rules_with(doc, ids, opts, &|n| n.visual_bounds().map(|b| (b, b)))
+    css_rules_with(doc, ids, opts, &|_| None)
 }
 
 /// As [`css_rules`], using `picture` for the pictures the caller writes for rasterized art: the
 /// bounds of the object's picture, and those of its art without brush art, whose center picks the
-/// artboard the rule is positioned from.
+/// artboard the rule is positioned from. An object it gives none for has its visual bounds, a symbol
+/// instance those of its symbol's art.
 pub fn css_rules_with(doc: &Document, ids: &[NodeId], opts: &CssOptions, picture: &dyn Fn(&Node) -> Option<(Rect, Rect)>) -> CssSheet {
     let mut w = Rules { doc, opts, picture, sheet: CssSheet::default(), seen: HashSet::new(), names: HashSet::new(), next_suffix: HashMap::new() };
     for n in ids.iter().filter_map(|id| doc.node(*id)) {

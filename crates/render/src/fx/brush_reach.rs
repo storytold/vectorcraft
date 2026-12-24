@@ -264,7 +264,9 @@ impl Measure<'_, '_> {
                 let placed = slice.as_ref().map_or_else(|| xf.transform_rect_bbox(b), |map| map.placement_bounds(b));
                 with_own_raster_reach(self.symbols, n, placed)
             });
-            return self.fallback(n, b, reach, geometric_scale(xf).max(inline.unwrap_or(0.0)));
+            // The strokes of an inline graphic scale by `inline`; allow for the rotation of the type too.
+            let strokes = inline.map_or(0.0, |s| s * std::f64::consts::SQRT_2);
+            return self.fallback(n, b, reach, geometric_scale(xf).max(strokes));
         }
         let doc = self.symbols.document();
         let art = self.symbols.measure_art(symbol, |source| {
@@ -536,5 +538,31 @@ mod tests {
         measure.inline_depth.set(0);
         measure.object(&node);
         assert!(measure.reach.get() > 1.0, "outside inline graphics: {}", measure.reach.get());
+    }
+
+    /// Past the placement budget, the brush art of an inline graphic in type turned by 45° has room for
+    /// the turned corners of its 50 pt reach, also when the symbol's natural size is a tenth of its art.
+    #[test]
+    fn the_estimated_brush_reach_of_an_inline_graphic_allows_for_turned_type() {
+        let (mut doc, mut node) = inline_nib_file();
+        doc.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Nib": [2.0, 2.0] }));
+        let NodeKind::Text(t) = &mut node.kind else { panic!("type") };
+        t.xf = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let symbols = doc.symbol_boxes();
+        let measure = Measure {
+            symbols: &symbols,
+            brushes: Default::default(),
+            left: &Cell::new(0),
+            reach: Cell::new(0.0),
+            depth: 0,
+            inline_depth: Cell::new(0),
+            in_step: Cell::new(false),
+            nested_blends: Cell::new(PLACEMENTS),
+            symbol_brushes: Default::default(),
+            file_brushes: &RefCell::new(HashMap::new()),
+        };
+        measure.object(&node);
+        let reach = measure.reach.get();
+        assert!(reach >= 70.0, "the room for the turned reach: {reach}");
     }
 }
