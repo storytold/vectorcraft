@@ -168,14 +168,23 @@ fn instances_in<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<NodeId> {
     v
 }
 
-/// The symbols an instance in `n` (its opacity masks included) places, pushed onto `out`.
+/// The symbols an instance or an inline graphic in `n` (its opacity masks included) places, pushed
+/// onto `out`.
 fn art_symbols(n: &Node, out: &mut Vec<String>) {
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &m.kind {
-            out.push(symbol.clone());
+        match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.clone()),
+            NodeKind::Text(t) => {
+                out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|inline| inline.symbol.clone()));
+                out.extend(t.type_path_paint.iter().flat_map(|ap| vectorcraft_render::effects::appearance_graphic_symbols(ap)));
+            }
+            _ => {}
         }
-        // A graphic on a 3D object draws its symbol's art too.
+        // A graphic on a 3D object draws its symbol's art too, and a piece of a Shaper group that is
+        // hidden now takes its look again when it reappears.
         out.extend(vectorcraft_render::effects::graphic_symbols(m));
+        let looks = m.extras().shaper.iter().flat_map(|spec| spec.piece_looks());
+        out.extend(looks.flat_map(vectorcraft_render::effects::appearance_graphic_symbols));
     });
 }
 
@@ -184,7 +193,38 @@ fn art_symbols(n: &Node, out: &mut Vec<String>) {
 /// and the art of the document's brushes count, and so do the instances in the art of every symbol
 /// a counted instance places. A symbol placed only inside an unused symbol is unused too.
 pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
-    let d = &s.doc()?.doc;
+    Ok(json!({ "names": unused_symbols(&s.doc()?.doc) }))
+}
+
+/// Delete the symbols nothing places ([`symbol_unused`]) → how many went. Only an unused symbol's art
+/// can place another, so nothing left in the document places a deleted one.
+pub(in crate::cmd) fn delete_unused_symbols(d: &mut Document) -> usize {
+    let names: std::collections::HashSet<String> = unused_symbols(d).into_iter().map(str::to_string).collect();
+    let before = d.symbols.len();
+    remove_symbols(d, &names);
+    before - d.symbols.len()
+}
+
+/// Take the symbols `names`, and what `d` stores by their names, out of it.
+fn remove_symbols(d: &mut Document, names: &std::collections::HashSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    d.symbols.retain(|x| !names.contains(&x.name));
+    for name in names {
+        set_natural_size(d, name, None);
+        d.set_symbol_registration(name, SymbolRegistration::CENTER);
+        d.clear_symbol_export_type(name);
+        d.set_symbol_nine_slice(name, None);
+        d.set_symbol_pixel_aligned(name, false);
+    }
+    if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str).is_some_and(|current| names.contains(current)) {
+        d.unknown.remove(CURRENT_SYMBOL);
+    }
+}
+
+/// The symbols of `d` that nothing places, in panel order ([`symbol_unused`]).
+fn unused_symbols(d: &Document) -> Vec<&str> {
     let mut todo = vec![];
     let lib = brush::library(d);
     let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
@@ -199,8 +239,7 @@ pub(super) fn symbol_unused(s: &mut Session, _: &Value) -> Result<Value> {
             used.insert(name);
         }
     }
-    let names: Vec<&str> = d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect();
-    Ok(json!({ "names": names }))
+    d.symbols.iter().map(|sym| sym.name.as_str()).filter(|n| !used.contains(*n)).collect()
 }
 
 /// `symbol.sortByName`: the symbols in name order, ignoring case; a stable sort, so names that
@@ -966,17 +1005,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         if !of_names(d).is_empty() {
             return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
         }
-        for name in &names {
-            d.symbols.retain(|x| &x.name != name);
-            set_natural_size(d, name, None);
-            d.set_symbol_registration(name, SymbolRegistration::CENTER);
-            d.clear_symbol_export_type(name);
-            d.set_symbol_nine_slice(name, None);
-            d.set_symbol_pixel_aligned(name, false);
-            if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
-                d.unknown.remove(CURRENT_SYMBOL);
-            }
-        }
+        remove_symbols(d, &names.iter().cloned().collect());
         Ok(())
     })?;
     if let Some(se) = &session {

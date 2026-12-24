@@ -44,10 +44,12 @@ use brushes::{
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
 };
 pub use brushes::{brush_targets, drawn_brush};
+pub(super) use brushes::{delete_unused_brushes, used_brush_art};
 pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 pub(crate) use symbolism::record_set_density;
 use symbolism::symbol_set_density;
+pub(super) use symbols::delete_unused_symbols;
 use symbols::selected_instances;
 pub(crate) use symbols::{
     DEFAULT_SPRAY_DENSITY, MAX_EXPAND_NODES, Placement, SYMBOL_SET, expand_colored_instance, expand_drawn_instance, expand_instances_under,
@@ -356,7 +358,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             [],
             None,
-            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt), graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances in the art of a symbol that is used",
+            "{} → {names: [the symbols nothing places, in panel order]} (the Symbols panel selects them): instances in the art (opacity masks included), inline graphics in text, graphics and Map Art maps on 3D objects (threeD.mapGraphic, threeD.mapArt), graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and brush art count, and so do instances in the art of a symbol that is used",
             has_doc,
             symbol_unused
         ),

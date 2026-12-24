@@ -304,6 +304,7 @@ mod typeundo;
 mod undo_during_drag;
 mod ungroup_keeps_clips;
 mod units;
+mod unused_items;
 mod variables;
 mod warp_images;
 mod webexport;

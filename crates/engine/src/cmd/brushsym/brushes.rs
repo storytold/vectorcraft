@@ -459,6 +459,47 @@ fn brush_unused_in(d: &Document, lib: &[Brush]) -> Vec<String> {
     lib.iter().map(|b| b.name.clone()).filter(|n| !used.contains(n)).collect()
 }
 
+/// Delete the brushes no stroke paints with ([`brush_unused`]) → how many went. The art of an unused
+/// symbol counts as a use, as it does in the panel, so unused symbols go first. The other stored
+/// entries stay as they are, those that can't be read as brushes included.
+pub(in crate::cmd) fn delete_unused_brushes(d: &mut Document) -> usize {
+    let (lib, slots) = match d.unknown.get(brush::DOC_KEY) {
+        Some(stored) => brush::parse_library_with_slots(stored),
+        None => (brush::library(d), vec![]),
+    };
+    let used = brushes_in_use(d, &lib);
+    let count = lib.iter().filter(|b| !used.contains(&b.name)).count();
+    if count == 0 {
+        return 0;
+    }
+    if brush::current(d).is_some_and(|name| !used.contains(&name)) {
+        d.unknown.remove(brush::CURRENT_KEY);
+    }
+    if let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) {
+        let mut gone = BTreeSet::new();
+        for (b, slot) in lib.iter().zip(slots) {
+            if !used.contains(&b.name) {
+                gone.insert(slot);
+            } else if let Some(entry) = stored.get_mut(slot).filter(|e| e.get("name").and_then(Value::as_str) != Some(&b.name)) {
+                // A repeated name is numbered when read; without the brush it repeats it would not be.
+                entry["name"] = json!(b.name);
+            }
+        }
+        let mut slot = 0..;
+        stored.retain(|_| slot.next().is_some_and(|i: usize| !gone.contains(&i)));
+    } else {
+        let kept: Vec<Brush> = lib.into_iter().filter(|b| used.contains(&b.name)).collect();
+        brush::store(d, &kept);
+    }
+    count
+}
+
+/// The art of the brushes that strokes in `lib`'s document `d` paint with ([`brush_unused`]).
+pub(in crate::cmd) fn used_brush_art<'a>(d: &Document, lib: &'a [Brush]) -> Vec<&'a Node> {
+    let used = brushes_in_use(d, lib);
+    lib.iter().filter(|b| used.contains(&b.name)).flat_map(Brush::art).collect()
+}
+
 /// The brush names the strokes of `d` paint with, counted as [`brush_unused`] counts them, with the
 /// art of the brushes of `lib` they name. Names that `lib` has no brush for are included.
 fn brushes_in_use(d: &Document, lib: &[Brush]) -> BTreeSet<String> {

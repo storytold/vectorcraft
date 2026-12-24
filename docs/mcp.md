@@ -2498,10 +2498,13 @@ The Swatches panel menu's commands: `swatch.addUsedColors {selection?, global?}`
 Selected Colors, on while art is selected, sends `{selection: true, global: true}`; a run with no new color records no
 undo step; with Global Edit on, the other members keep their colors), `swatch.unused` (a query: the
 names Select All Unused selects; a spot swatch counts as used while an image placed from a DCS file has a plate of
-its ink), `swatch.merge {names}` (the first is kept; gradient stops linked to the others drop their process
-plates), `swatch.ungroup {name}`, `swatch.renameGroup {group, name}` (Color Group Options: renames the group alone
-in one undo step; the name is trimmed, and a name that is empty or that another color group or a swatch has is an
-error; the group's own name records no undo step, and a drag still in progress becomes an undo step of its own first) and
+its ink or a linked image shows its preview because its file has not been read, and a swatch while a stroke uses a
+brush whose art is painted with it, a hidden piece of a Shaper group has it, an effect's settings or a stored fold
+line role name it, or a used tint or gradient swatch links to it), `swatch.merge {names}` (the first is kept;
+gradient stops linked to the others drop their process plates), `swatch.ungroup {name}`,
+`swatch.renameGroup {group, name}` (Color Group Options: renames the group alone in one undo step; the name is
+trimmed, and a name that is empty or that another color group or a swatch has is an error; the group's own
+name records no undo step, and a drag still in progress becomes an undo step of its own first) and
 `swatch.sortByKind`.
 `brush.move {name | names, to?, type?}` reorders brushes among the brushes of their type, as dragging one onto
 another of its type in the Brushes panel does. `to` is an index among the brushes of that type in `brush.list`
@@ -8710,9 +8713,9 @@ already walks Image Trace. Short agent entry points:
 ```
 - The Symbols panel menu's Select All Unused: `symbol.unused` (a query) lists the symbols nothing places, in panel
   order, and the panel shows them selected; its Delete Symbol then deletes them all, asked once, in one undo step.
-  Instances in the art (opacity masks included), graph designs, pattern tiles (with the tiles that pattern editing's
-  Cancel puts back) and the art of the document's brushes count, and so do the instances in the art of a symbol that
-  is used; a symbol placed only inside an unused symbol is unused too.
+  Instances in the art (opacity masks included), inline graphics in text, graph designs, pattern tiles (with the tiles
+  that pattern editing's Cancel puts back) and the art of the document's brushes count, and so do the instances in the
+  art of a symbol that is used; a symbol placed only inside an unused symbol is unused too.
 - The Symbols panel menu's Sort by Name: `symbol.sortByName` (`{}`) puts the document's symbols in name order,
   ignoring case, as one undo step; symbols whose names differ only in case keep their order. `symbol.list` and the
   panel list the symbols in the new order, the current symbol stays current, and instances are
@@ -8744,6 +8747,13 @@ already walks Image Trace. Short agent entry points:
   document, and Transform needs its object controls. A panel that cannot change size in the current context returns
   an error and keeps its saved size, as does an unknown panel or a panel without display sizes. It answers
   `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes and the panels that have them are VectorCraft's own.
+- `document.deleteUnused {}` deletes, as one undo step, the graphic styles, symbols, brushes and swatches that
+  `graphicStyle.unused`, `symbol.unused`, `brush.unused` and `swatch.unused` list, and then the ones only they used, and
+  returns `{graphicStyles, symbols, brushes, swatches}`, how many of each it deleted. The Default Graphic Style, None and
+  Registration stay, and so do a color group left empty and what the art of a pattern uses, even when nothing is painted
+  with the pattern. With nothing unused it records no undo step. It is an error while a symbol or pattern is being
+  edited. The built-in action Delete Unused Panel Items in the Actions panel runs it. `graphicStyle.unused` counts the
+  links of objects in opacity masks, symbols, graph designs, pattern tiles and brush art too.
 - The Brushes panel menu's Select All Unused: `brush.unused` (a query) lists the brushes no stroke paints with, in
   library order, and the panel selects them. Strokes in the art (type paths, opacity masks and the
   strokes a Shaper group's edits set on edges now hidden included), symbols, graph designs, pattern tiles (with the
