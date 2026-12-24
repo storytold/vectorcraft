@@ -870,9 +870,9 @@ fn last_image_run(effects: &[Effect]) -> Option<(Vec<usize>, Vec<ImageStep>)> {
 /// at random, and the Transform effects after the last Rasterize effect before them together ask for
 /// no more than [`MAX_IMAGE_PLACES`]. Effects apply in the order they are listed, so the image is
 /// made of the art before those Transform effects and moves with them, its pixel grid and room
-/// around the art included, with what the raster effects between the two paint; each copy, and each copy of a
-/// copy, carries the same image ([`stage_maps`]). `None` when there is no such Transform effect, when
-/// another visible effect is listed after them ([`placed_image_end`]), or when their copies pass
+/// around the art included, with what the raster effects between the two paint; each copy, and each
+/// copy of a copy, carries the same image ([`stage_maps`]). `None` when there is no such Transform
+/// effect, when another visible effect is listed after them ([`placed_image_end`]), or when their copies pass
 /// that limit.
 pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
     last_image_run(effects).and_then(|(at, tail)| tail.is_empty().then_some(at))
