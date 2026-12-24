@@ -263,7 +263,7 @@ impl Session {
         if self.depth == 0
             && let Some(uid) = self.active().map(|st| st.uid)
             && self.font_reflow_selection_lost.contains(&uid)
-            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+            && (cmd::changes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {

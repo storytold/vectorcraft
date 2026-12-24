@@ -1947,7 +1947,7 @@ impl Renderer {
             });
             let item = ran.as_ref().unwrap_or(item);
             let ib = if effects::has_geometry(item_effects(item)) && !ig.elements().is_empty() { ig.bounding_box() } else { bounds };
-            let rfx = effects::raster_effects(&item_raster(n, item));
+            let rfx = item_raster(n, item);
             // Shadows alone: those of the lowest fill or stroke that paints.
             let last = f.opts.shadows_only && effects::paints(item);
             if rfx.is_empty() {

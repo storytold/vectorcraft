@@ -475,8 +475,34 @@ const KEEP_CORNERS: Scaling = Scaling {
     pattern_frame: None,
     keep_fit_when_flat: false,
     repeater_extent: false,
+    stroke_scale: None,
     keep_box_angle: false,
 };
+
+#[test]
+fn a_stroke_scale_replaces_the_mean_scale_for_weights_and_dashes() {
+    let scaling = |strokes, stroke_scale| Scaling { strokes, stroke_scale, ..Scaling::default() };
+    let a = Affine::scale_non_uniform(2.0, 8.0);
+    assert_eq!(scaling(true, None).stroke_factor(a), Some(4.0));
+    assert_eq!(scaling(true, Some(3.0)).stroke_factor(a), Some(3.0));
+    assert_eq!(scaling(true, Some(1.0)).stroke_factor(a), None);
+    assert_eq!(scaling(false, Some(3.0)).stroke_factor(a), None);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let mut n = Node::path(NodeId(1), square, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+    for item in &mut n.appearance.items {
+        if let crate::AppearanceItem::Stroke(s) = item {
+            s.dash = Some(crate::Dash { pattern: vec![4.0, 1.0], offset: 1.0, align_corners: false });
+        }
+    }
+    n.transform(a, scaling(true, Some(3.0)));
+    assert_eq!(n.geometric_bounds(), Some(Rect::new(0.0, 0.0, 20.0, 80.0)));
+    let dash = n.appearance.items.iter().find_map(|i| match i {
+        crate::AppearanceItem::Stroke(s) => s.dash.clone(),
+        crate::AppearanceItem::Fill(_) => None,
+    });
+    assert_eq!(n.appearance.stroke_width(), 6.0);
+    assert_eq!(dash, Some(crate::Dash { pattern: vec![12.0, 3.0], offset: 3.0, align_corners: false }));
+}
 
 #[test]
 fn uneven_scales_keep_live_corners_circular() {
