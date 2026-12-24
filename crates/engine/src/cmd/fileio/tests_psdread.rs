@@ -346,6 +346,29 @@ fn multichannel_saved_selections_stay_out_and_undescribed_channels_are_black_ink
 }
 
 #[test]
+fn multichannel_display_records_read_at_their_own_size() {
+    let inks = [(CYAN, [0, 255, 255, 255]), (MAGENTA, [255, 0, 255, 255]), (BLACK, [0, 0, 0, 255])];
+    // 28 and 182 bytes hold whole 14-byte records; 182 bytes are also 14 records of 13.
+    for (records, pad, tail, channels) in [(2, 0, 2, 3), (2, 1, 0, 3), (14, 0, 0, 14), (14, 0, 0, 13), (13, 1, 0, 14), (13, 1, 0, 13)] {
+        let described: Vec<Display> = inks.iter().cycle().take(records).map(|(d, _)| *d).collect();
+        let body = [display_records(&described, pad), vec![0; tail]].concat();
+        assert!(matches!(body.len(), 28 | 182));
+        let info = resource(1077, b"", &[&1u32.to_be_bytes()[..], &body].concat());
+        // Pixel x is solid ink x alone; the channels after the records are black inks.
+        let planes: Vec<Vec<u8>> = (0..channels).map(|c| (0..channels).map(|x| if x == c { 0 } else { 255 }).collect()).collect();
+        let planes: Vec<&[u8]> = planes.iter().map(Vec::as_slice).collect();
+        let expected: Vec<[u8; 4]> = (0..channels).map(|c| if c < records { inks[c % 3].1 } else { [0, 0, 0, 255] }).collect();
+        assert_eq!(pixels(&multichannel(&info, &planes)), expected, "{records} records padded by {pad}, {channels} channels");
+    }
+    // The padding byte holds any value.
+    let mut padded = [&1u32.to_be_bytes()[..], &display_records(&[CYAN, MAGENTA], 1)].concat();
+    padded[4 + 13] = 0x2a;
+    padded[4 + 27] = 0x2a;
+    let info = resource(1077, b"", &padded);
+    assert_eq!(pixels(&multichannel(&info, &[&[0, 255], &[255, 0]])), [inks[0].1, inks[1].1]);
+}
+
+#[test]
 fn multichannel_ink_colors_read_in_every_documented_space() {
     let ink = |space, components| pixels(&multichannel(&display_info(&[(space, components, 0, 2)]), &[&[0]]))[0];
     assert_eq!(ink(1, [0, FULL, FULL, 0]), [255, 0, 0, 255]);

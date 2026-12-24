@@ -625,6 +625,28 @@ const CHANNEL_IDS: u16 = 1053;
 /// The plain colors that stand for spot inks picked from a color book, by channel identifier.
 const ALTERNATE_SPOT_COLORS: u16 = 1067;
 
+/// Whether the display records in `body` take 14 bytes, the last one padding, rather than 13. The
+/// records may describe fewer or more channels than the document's `channels`, so a length that
+/// fits both sizes doesn't tell: the size whose records hold more channel kinds does.
+fn padded_records(body: &[u8], channels: usize) -> bool {
+    if !body.len().is_multiple_of(14) {
+        return false;
+    }
+    let kinds = |size: usize| -> i32 {
+        let kind = |rec: &[u8]| match rec.get(12) {
+            Some(1 | 2) => 1,
+            // Also what a record cut at the wrong place often holds there.
+            Some(0) => 0,
+            _ => -1,
+        };
+        body.chunks_exact(size).take(channels).map(kind).sum()
+    };
+    match kinds(14).cmp(&kinds(13)) {
+        std::cmp::Ordering::Equal => body.len() == channels * 14 || !body.len().is_multiple_of(13),
+        more => more.is_gt(),
+    }
+}
+
 /// The inks of Multichannel document `h` in the order they print: its spot channels, with the color
 /// and solidity the channel display information gives them. An ink in a color space [`ink_color`]
 /// doesn't read takes its alternate spot color, or is black without one. These rules are
@@ -637,9 +659,8 @@ fn inks(h: &Header<'_>, cmyk: &impl Fn([f32; 4]) -> [f32; 3]) -> Vec<Ink> {
     let find = |id| resource(h.resources, id).ok().flatten();
     let [versioned, older] = DISPLAY_INFO.map(find);
     let records: Vec<_> = match (versioned, older) {
-        // Some writers pad the records after the version as the older form does, also when they
-        // describe fewer channels than the document has.
-        (Some(data), _) => match data.get(4..).filter(|b| b.len() == h.channels * 14 || (b.len() % 14 == 0 && b.len() % 13 != 0)) {
+        // Some writers pad the records after the version as the older form does.
+        (Some(data), _) => match data.get(4..).filter(|b| padded_records(b, h.channels)) {
             Some(body) => display_info(body, false).take(h.channels).collect(),
             None => display_info(data, true).take(h.channels).collect(),
         },
