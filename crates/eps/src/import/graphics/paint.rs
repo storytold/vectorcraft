@@ -102,7 +102,7 @@ impl Interp<'_> {
     /// Set the colour to `comps` in the current space.
     pub(super) fn set_comps(&mut self, comps: Vec<f64>) -> Res {
         let space = self.g.space.clone();
-        self.g.mesh = None;
+        (self.g.mesh, self.g.shading) = (None, None);
         self.g.paint = self.paint_of(&space, &comps)?;
         self.g.comps = comps;
         Ok(())
@@ -187,7 +187,7 @@ impl Interp<'_> {
             }
             None => None,
         };
-        self.g.mesh = None;
+        (self.g.mesh, self.g.shading) = (None, None);
         self.g.paint = self.pattern_paint(&d, under)?;
         Ok(())
     }
@@ -205,7 +205,11 @@ impl Interp<'_> {
                 self.g.mesh = Some((sh, m));
                 Ok(Paint::None)
             }
-            (Some(2.0), Some(Obj::Dict(sh))) => Ok(self.gradient(&sh, m)?.map_or(Paint::None, |g| Paint::Gradient(Box::new(g)))),
+            (Some(2.0), Some(Obj::Dict(sh))) => {
+                let paint = self.gradient(&sh, m)?.map_or(Paint::None, |g| Paint::Gradient(Box::new(g)));
+                self.g.shading = Some((sh, m));
+                Ok(paint)
+            }
             (Some(2.0), _) => ps_err("typecheck", "Shading"),
             _ => self.tiling(d, under, m),
         }
@@ -650,6 +654,7 @@ pub(crate) fn collapse(nodes: &mut [Arc<Node>], shadings: &HashSet<NodeId>) {
         };
         if let [clip, fill] = children.as_slice()
             && shadings.contains(&fill.id)
+            && fill.extras().mask.is_none()
             && let (NodeKind::Path { path, rule, clipping: true, .. }, NodeKind::Path { .. }) = (&clip.kind, &fill.kind)
         {
             let mut p = Node::path(fill.id, path.clone(), (*fill.appearance).clone());
