@@ -394,6 +394,8 @@ pub struct Prefs {
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
     pub snap_moved_nearest: bool,
+    /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
+    pub snap_moved_tangent: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -421,6 +423,10 @@ pub struct Prefs {
     /// keeps it with the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fonts_folder_confined: Option<ConfinedFolder>,
+    /// Type › Fonts › Load fonts from the document's Fonts folder: a document that opens without
+    /// some of its fonts uses the exact matches in the Fonts folder next to it while it is open
+    /// ([`crate::cmd::documentfonts`]). Off by default.
+    pub load_document_fonts: bool,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
     /// `fonts_folder_confined` for `plugins_folder`.
@@ -957,6 +963,12 @@ impl Prefs {
             }
             out["svgSizing"] = serde_json::json!("standard");
         }
+        if self.load_document_fonts && out.get("loadDocumentFonts").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["loadDocumentFonts"] = serde_json::json!(true);
+        }
         out
     }
 
@@ -1118,6 +1130,7 @@ impl Default for Prefs {
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
+            snap_moved_tangent: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,
@@ -1135,6 +1148,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             fonts_folder_confined: None,
+            load_document_fonts: false,
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,

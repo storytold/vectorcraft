@@ -194,6 +194,9 @@ fn the_space_before_a_lines_first_character_moves_its_tspan() {
     let words = vec![run("H", before.clone()), run("OH OH OH OH OH OH OH OH OH OH", style(12.0))];
     let svg = export(&area_doc(words, 90.0, Justify::JustifyLeft), &ExportOptions::default());
     assert_eq!(attr(tspans(&svg)[0], "x"), Some(3.0), "{svg}");
+    // A soft hyphen draws nothing at the line's start and takes no space.
+    let svg = export(&area_doc(vec![run("\u{ad}HO", before)], 200.0, Justify::Left), &ExportOptions::default());
+    assert_eq!(attr(tspans(&svg)[0], "x"), Some(0.0), "{svg}");
 }
 
 /// On a path, the space before the first character is its `dx` along the path. One before a
@@ -218,8 +221,15 @@ fn the_space_before_the_first_character_on_a_path_is_its_dx() {
     let tags = tspans(&out.svg);
     assert!(out.svg.contains("<textPath"), "{}", out.svg);
     assert_eq!((attr(tags[0], "dx"), attr(tags[1], "dx")), (Some(3.0), None), "{}", out.svg);
-    let out = doc(vec![run("HO\n", style(12.0)), run("H", before)]);
+    let out = doc(vec![run("HO\n", style(12.0)), run("H", before.clone())]);
     assert!(!out.svg.contains("<textPath") && out.warnings.iter().any(|w| w.contains("line break")), "{:?}", out.warnings);
+    // A soft hyphen draws nothing and takes no space, at the start and after a line break.
+    let out = doc(vec![run("\u{ad}HO\n", before.clone()), run("\u{ad}H", before.clone())]);
+    assert!(out.svg.contains("<textPath") && out.warnings.is_empty(), "{:?}: {}", out.warnings, out.svg);
+    assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dx")).collect::<Vec<_>>(), [None, None], "{}", out.svg);
+    // The space of a character XML can't hold goes to the first one the file has.
+    let out = doc(vec![run("\u{3}", before), run("H", style(12.0))]);
+    assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dx")).collect::<Vec<_>>(), [None, Some(3.0)], "{}", out.svg);
 }
 
 /// Insert Aki: each character the layout moves by its Aki starts a `<tspan>` where the character is
@@ -284,6 +294,267 @@ fn tsume_places_each_moved_character() {
     assert!(!out.svg.contains("<textPath") && out.warnings.iter().any(|w| w.contains("Tsume")), "{:?}", out.warnings);
 }
 
+/// A 300 × 200 document with `runs` along a path.
+fn path_doc(runs: Vec<TextRun>, path: &BezPath) -> Document {
+    let mut t = TextObject::point(Point::ZERO, "", style(12.0));
+    t.runs = runs;
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(path), start: 0.0, end: None };
+    let mut d = Document::new(300.0, 200.0);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+fn level_path() -> BezPath {
+    let mut line = BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((280.0, 100.0));
+    line
+}
+
+/// The baseline shift of each character of `t`.
+fn shifts(t: &TextObject) -> Vec<(char, f64)> {
+    t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.baseline_shift))).collect()
+}
+
+/// Baseline shift on a path is the `dy` of the run's `<tspan>`, undone by the next run that isn't
+/// shifted, and it reads back as it was (#14171).
+#[test]
+fn baseline_shift_on_a_path_is_its_dy() {
+    let up = |shift: f64| CharStyle { baseline_shift: shift, ..style(40.0) };
+    for (first, second, dys) in [
+        (0.0, 20.0, [None, Some(-20.0)]),
+        (20.0, 0.0, [Some(-20.0), Some(20.0)]),
+        (20.0, 20.0, [Some(-20.0), None]),
+        (-5.0, 20.0, [Some(5.0), Some(-25.0)]),
+    ] {
+        // An empty run's shift moves nothing.
+        let d = path_doc(vec![run("", up(7.0)), run("H", up(first)), run("x", up(second))], &level_path());
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert!(out.svg.contains("<textPath") && out.warnings.is_empty(), "{:?}: {}", out.warnings, out.svg);
+        assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), dys, "{}", out.svg);
+        let back = vectorcraft_svg::import(&out.svg).unwrap();
+        assert_eq!(shifts(&the_text(&back)), [('H', first), ('x', second)], "{}", out.svg);
+    }
+}
+
+/// Each `dy` is rounded to the file's decimals, and the rounding doesn't add up: after many changes
+/// of baseline shift, every character is still within half a step of its shift.
+#[test]
+fn rounded_baseline_shifts_do_not_drift() {
+    let ramp: Vec<TextRun> =
+        [0.0, 0.34, 0.68].iter().cycle().take(18).map(|&shift| run("H", CharStyle { baseline_shift: shift, ..style(12.0) })).collect();
+    let opts = ExportOptions { decimals: 1, fewer_tspans: true, ..Default::default() };
+    for (name, d) in [("path", path_doc(ramp.clone(), &level_path())), ("line", area_doc(ramp.clone(), 280.0, Justify::Left))] {
+        let svg = export(&d, &opts);
+        // The shift each character is drawn at, from the `dy` before it (fewer `<tspan>`s leave a
+        // character that doesn't move in the text around it).
+        let mut at = 0.0;
+        let mut drawn = vec![];
+        for piece in svg[svg.find("<text ").unwrap()..].split('<').skip(1) {
+            let Some((tag, text)) = piece.split_once('>') else { continue };
+            at -= attr(tag, "dy").unwrap_or(0.0);
+            drawn.extend(text.chars().filter(|&c| c == 'H').map(|_| at));
+        }
+        assert_eq!(drawn.len(), ramp.len(), "{name}: {svg}");
+        for (at, r) in drawn.iter().zip(&ramp) {
+            assert!((at - r.style.baseline_shift).abs() < 0.051, "{name}: drawn at {at}, set to {}: {svg}", r.style.baseline_shift);
+        }
+    }
+}
+
+/// A `baseline-shift` in a file's `<textPath>` keeps its height over the path when the file is
+/// saved again (#14171).
+#[test]
+fn an_imported_baseline_shift_on_a_path_is_saved() {
+    let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="120" viewBox="0 0 300 120" font-size="40">
+        <path id="p" d="M10 80H290" fill="none"/>
+        <text><textPath href="#p">H<tspan baseline-shift="20">x</tspan></textPath></text></svg>"##;
+    let texts = |d: &Document| {
+        let mut out = vec![];
+        d.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push(shifts(t));
+            }
+        });
+        out
+    };
+    let opened = vectorcraft_svg::import(source).unwrap();
+    let svg = export(&opened, &ExportOptions::default());
+    assert_eq!(tspans(&svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), [None, Some(-20.0)], "{svg}");
+    assert_eq!(texts(&vectorcraft_svg::import(&svg).unwrap()), [vec![('H', 0.0), ('x', 20.0)]], "{svg}");
+}
+
+/// A viewer moves shifted characters off a curved path as the canvas does: across the path where
+/// each character sits.
+#[test]
+fn baseline_shift_on_a_curved_path_is_drawn_as_on_the_canvas() {
+    let mut curve = BezPath::new();
+    curve.move_to((20.0, 150.0));
+    curve.curve_to((80.0, 40.0), (220.0, 40.0), (280.0, 150.0));
+    let doc = |shift: f64| path_doc(vec![run("HOH", style(20.0)), run("OHO", CharStyle { baseline_shift: shift, ..style(20.0) })], &curve);
+    // How far the shift moves each character, on the canvas and in a viewer.
+    let moved = |plain: Vec<Drawn>, shifted: Vec<Drawn>| -> Vec<craft_geom::Vec2> {
+        assert_eq!((plain.len(), shifted.len()), (6, 6));
+        plain.iter().zip(&shifted).map(|(a, b)| b.1 - a.1).collect()
+    };
+    let (plain, faces) = canvas_glyph_positions(&doc(0.0));
+    let canvas = moved(plain, canvas_glyph_positions(&doc(15.0)).0);
+    let drawn = |shift: f64| viewer_glyph_positions(&export(&doc(shift), &ExportOptions::default()), &faces);
+    let viewer = moved(drawn(0.0), drawn(15.0));
+    for (i, (v, c)) in viewer.iter().zip(&canvas).enumerate() {
+        assert!((*v - *c).hypot() < 0.25, "character {i}: the viewer moves it by {v:?}, the canvas by {c:?}");
+        let shift = if i < 3 { 0.0 } else { 15.0 };
+        assert!((v.hypot() - shift).abs() < 0.01, "character {i} moves by {v:?}");
+    }
+}
+
+/// Reflected, scaled and skewed type on a path is drawn at its size and on its side of the path, shifted
+/// characters too, and opens again as it was drawn. Type that is only moved or turned needs no
+/// transform.
+#[test]
+fn transformed_type_on_a_path_is_drawn_as_on_the_canvas() {
+    let doc = |xf: Affine| {
+        let up = CharStyle { baseline_shift: 20.0, ..style(12.0) };
+        let mut d = path_doc(vec![run("HO", style(12.0)), run("HO", up)], &level_path());
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            t.xf = xf;
+        }
+        d
+    };
+    for (name, xf, written) in [
+        ("reflected", Affine::new([-1.0, 0.0, 0.0, 1.0, 300.0, 0.0]), Some("-1 0 0 1 300 0")),
+        ("scaled", Affine::scale(0.5), Some("0.5 0 0 0.5 0 0")),
+        ("stretched", Affine::scale_non_uniform(0.5, 1.5), Some("0.5 0 0 1.5 0 0")),
+        ("skewed", Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Some("1 0 0.5 1 0 0")),
+        ("moved", Affine::translate((5.0, 8.0)), None),
+    ] {
+        let d = doc(xf);
+        let svg = export(&d, &ExportOptions::default());
+        assert!(svg.contains("<textPath"), "{name}: {svg}");
+        let tag = &svg[svg.find("<text ").unwrap()..];
+        let matrix = tag[..tag.find('>').unwrap()].split_once(" transform=\"matrix(").and_then(|(_, m)| m.split(')').next());
+        assert_eq!(matrix, written, "{name}: {svg}");
+        let (canvas, faces) = canvas_glyph_positions(&d);
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (reader, drawn) in [("viewer", viewer_glyph_positions(&svg, &faces)), ("reopened", canvas_glyph_positions(&back).0)] {
+            assert_eq!(drawn.len(), canvas.len(), "{name}, {reader}: {svg}");
+            for ((s, v, vs), (_, c, cs)) in drawn.iter().zip(&canvas) {
+                // A viewer may measure along the path less closely than across it.
+                assert!((v.x - c.x).abs() < 1.0 && (v.y - c.y).abs() < 0.05, "{name}, {reader}: {s} at {v:?}, on the canvas at {c:?}: {svg}");
+                assert!((vs / cs - 1.0).abs() < 0.002, "{name}, {reader}: {s} scaled by {vs}, on the canvas by {cs}: {svg}");
+            }
+        }
+    }
+}
+
+/// Enlarged type on a path is as close to its place in a file with few decimals as other art: the
+/// path, sizes, tracking and baseline shift, which the type's transform enlarges, take more of them.
+#[test]
+fn enlarged_type_on_a_path_keeps_its_precision() {
+    let mut line = BezPath::new();
+    line.move_to((1.04, 5.04));
+    line.line_to((14.0, 5.04));
+    let tracked = CharStyle { tracking: 40.0, ..style(1.04) };
+    let mut d = path_doc(vec![run("H", tracked.clone()), run("O", CharStyle { baseline_shift: 0.04, ..tracked })], &line);
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+        t.xf = Affine::scale(20.0);
+    }
+    let svg = export(&d, &ExportOptions { decimals: 1, ..Default::default() });
+    let (canvas, faces) = canvas_glyph_positions(&d);
+    let viewer = viewer_glyph_positions(&svg, &faces);
+    assert_eq!((viewer.len(), canvas.len()), (2, 2), "{svg}");
+    for ((s, v, vs), (_, c, cs)) in viewer.iter().zip(&canvas) {
+        assert!((v.y - c.y).abs() < 0.11, "{s} at {v:?}, on the canvas at {c:?}: {svg}");
+        assert!((vs / cs - 1.0).abs() < 0.002, "{s} scaled by {vs}, on the canvas by {cs}: {svg}");
+    }
+    // 40/1000 of 1.04 pt.
+    assert!(svg.contains("letter-spacing=\"0.042\""), "{svg}");
+}
+
+/// A run whose characters a file can't hold carries no `dy`, which a reader would not take, so the
+/// characters after it stay where they are drawn, on a path and on a line.
+#[test]
+fn a_run_without_written_characters_carries_no_shift() {
+    let runs = vec![run("H", style(12.0)), run("\u{3}", CharStyle { baseline_shift: 20.0, ..style(12.0) }), run("O", style(12.0))];
+    let opts = ExportOptions { fewer_tspans: true, ..Default::default() };
+    for (name, d) in [("path", path_doc(runs.clone(), &level_path())), ("line", area_doc(runs, 200.0, Justify::Left))] {
+        let svg = export(&d, &opts);
+        assert!(svg.contains('H') && svg.contains('O') && !svg.contains(" dy="), "{name}: {svg}");
+    }
+}
+
+/// The position after a tab, or at the start of a centered line, goes to the first run whose characters
+/// the file has: a reader takes none from a run without any.
+#[test]
+fn a_run_without_written_characters_leaves_the_position_to_the_next() {
+    // The start tag right before `text`.
+    let tag = |svg: &str, text: &str| {
+        let piece = svg.split("<tspan").skip(1).find(|p| p.split_once('>').is_some_and(|(_, t)| t.starts_with(text)));
+        piece.and_then(|p| p.split_once('>')).map(|(tag, _)| tag.to_string()).unwrap_or_default()
+    };
+    // The "O" is back on the baseline after the shifted tab.
+    let up = CharStyle { baseline_shift: 20.0, ..style(12.0) };
+    let runs = vec![run("H\t", up), run("\u{3}", style(12.0)), run("O", style(12.0))];
+    let svg = export(&area_doc(runs, 200.0, Justify::Left), &ExportOptions { fewer_tspans: true, ..Default::default() });
+    let (line, after) = (tspans(&svg)[0], tag(&svg, "O"));
+    assert!(attr(&after, "x").is_some_and(|x| x > 12.0), "{svg}");
+    assert_eq!((attr(&after, "y"), attr(&after, "dy")), (attr(line, "y"), None), "{svg}");
+    // Every line is centered, so each is placed once, at the frame's center.
+    let runs = vec![run("H\n", style(12.0)), run("\u{3}", style(12.0)), run("O", style(12.0))];
+    let svg = export(&area_doc(runs, 200.0, Justify::Center), &ExportOptions::default());
+    let (first, second) = (tag(&svg, "H"), tag(&svg, "O"));
+    assert!(attr(&second, "x").is_some_and(|x| (x - 100.0).abs() < 0.01), "{svg}");
+    assert!((attr(&second, "y").unwrap() - attr(&first, "y").unwrap() - 14.4).abs() < 0.01, "{svg}");
+}
+
+/// Dynamic Text on a path scales the baseline shift with the type, and the file has the shift the
+/// type is drawn at.
+#[test]
+fn dynamic_text_on_a_path_scales_its_baseline_shift() {
+    let mut d = path_doc(vec![run("HO", style(12.0)), run("HO", CharStyle { baseline_shift: 4.0, ..style(12.0) })], &level_path());
+    let id = d.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+        t.dynamic_text = true;
+    }
+    let fit = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &the_text(&d)).fit_scale;
+    assert!((fit - 1.0).abs() > 0.1, "the type is scaled to its path: {fit}");
+    let svg = export(&d, &ExportOptions::default());
+    let tags = tspans(&svg);
+    assert_eq!(tags.len(), 2, "{svg}");
+    assert_eq!(attr(tags[0], "dy"), None, "{svg}");
+    assert!((attr(tags[1], "dy").unwrap() + 4.0 * fit).abs() < 0.01, "scaled by {fit}: {svg}");
+}
+
+/// Type on a path with a Character Rotation, or whose Horizontal and Vertical Scale differ, is
+/// outlined with a warning that names the reason. Equal scales are the font size, and it stays text.
+#[test]
+fn rotated_and_unevenly_scaled_type_on_a_path_is_outlined() {
+    let doc = |st: CharStyle| {
+        let d = path_doc(vec![run("H", style(12.0)), run("O", st)], &level_path());
+        vectorcraft_svg::export_full(&d, &ExportOptions::default(), None)
+    };
+    for (st, reason) in [
+        (CharStyle { h_scale: 150.0, ..style(12.0) }, "Horizontal and Vertical Scale"),
+        (CharStyle { v_scale: 150.0, ..style(12.0) }, "Horizontal and Vertical Scale"),
+        (CharStyle { rotation: 30.0, ..style(12.0) }, "Character Rotation"),
+    ] {
+        let out = doc(st);
+        assert!(!out.svg.contains("<textPath") && out.svg.contains("aria-label=\"HO\""), "{reason}: {}", out.svg);
+        assert!(out.warnings.len() == 1 && out.warnings[0].contains(reason), "{reason}: {:?}", out.warnings);
+    }
+    let out = doc(CharStyle { h_scale: 150.0, v_scale: 150.0, ..style(12.0) });
+    assert!(out.svg.contains("<textPath") && out.warnings.is_empty(), "{:?}: {}", out.warnings, out.svg);
+    assert!(tspans(&out.svg)[1].contains("font-size=\"18\""), "{}", out.svg);
+    // An empty run draws nothing, so its style outlines nothing.
+    let empty = path_doc(vec![run("HO", style(12.0)), run("", CharStyle { h_scale: 150.0, rotation: 30.0, ..style(12.0) })], &level_path());
+    let out = vectorcraft_svg::export_full(&empty, &ExportOptions::default(), None);
+    assert!(out.svg.contains("<textPath") && out.warnings.is_empty(), "{:?}: {}", out.warnings, out.svg);
+}
+
 /// Proportional Metrics (#966) is written as the `palt` feature, beside the character's own.
 #[test]
 fn proportional_metrics_write_palt() {
@@ -346,6 +617,35 @@ fn live_text_keeps_run_languages() {
             }
             assert_eq!(contents, plain, "{svg}");
             assert_eq!(languages, tagged, "{svg}");
+        }
+    }
+}
+
+/// Runs keep their languages when their SVG is opened again, in area type and on a path, also a
+/// language the list lacks; a run in the default language stays without one.
+#[test]
+fn run_languages_read_back() {
+    let languages = [("Grün ", Some("de")), ("colour ", Some("en-GB")), ("other ", Some("x-unknown")), ("default", None)];
+    let runs: Vec<_> = languages.iter().map(|&(text, l)| run(text, CharStyle { language: l.map(Into::into), ..style(12.0) })).collect();
+    let area = area_doc(runs.clone(), 280.0, Justify::Left);
+    let mut line = BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((280.0, 100.0));
+    let mut text = TextObject::point(Point::ZERO, "", style(12.0));
+    text.runs = runs;
+    text.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    let mut on_path = Document::new(300.0, 200.0);
+    let node = Node::new(on_path.alloc_id(), NodeKind::Text(Box::new(text)));
+    on_path.insert(Some(on_path.layers[0].id), 0, node).unwrap();
+
+    for (name, doc) in [("area", &area), ("path", &on_path)] {
+        for fewer_tspans in [false, true] {
+            let svg = export(doc, &ExportOptions { fewer_tspans, ..Default::default() });
+            let back = the_text(&vectorcraft_svg::import(&svg).unwrap_or_else(|e| panic!("{name}: {e}\n{svg}")));
+            for (part, language) in languages {
+                let read = back.runs.iter().find(|r| r.text.contains(part.trim())).map(|r| r.style.language.as_deref());
+                assert_eq!(read, Some(language), "{name}, fewer tspans {fewer_tspans}, {part}: {:?}\n{svg}", back.runs);
+            }
         }
     }
 }
@@ -435,6 +735,21 @@ fn digits_are_written_as_drawn() {
     assert!(text.contains("page ٤,"), "Hindi draws 4 as ٤: {svg}");
     assert!(text.contains("page ۵"), "Farsi draws ٥ as ۵: {svg}");
     assert!(!text.contains("page 4") && !text.contains("page ٥"), "{svg}");
+}
+
+/// Type on a path is written as drawn too: capitals for All Caps, the style's Digits and no soft
+/// hyphens. A run of soft hyphens alone writes no character, so it carries no `dy`.
+#[test]
+fn type_on_a_path_is_written_as_drawn() {
+    let caps = CharStyle { all_caps: true, ..style(12.0) };
+    let hindi = CharStyle { digits: vectorcraft_doc::Digits::Hindi, ..style(12.0) };
+    let up = CharStyle { baseline_shift: 5.0, ..style(12.0) };
+    let runs = vec![run("page ", style(12.0)), run("stra\u{ad}ße ", caps), run("\u{ad}", up), run("& 4", hindi)];
+    let out = vectorcraft_svg::export_full(&path_doc(runs, &level_path()), &ExportOptions::default(), None);
+    assert!(out.svg.contains("<textPath"), "{}", out.svg);
+    let written: Vec<&str> = out.svg.split("<tspan").skip(1).filter_map(|s| s.split_once('>')?.1.split_once("</tspan>").map(|(t, _)| t)).collect();
+    assert_eq!(written, ["page ", "STRASSE ", "", "&amp; ٤"], "{}", out.svg);
+    assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), [None; 4], "{}", out.svg);
 }
 
 /// A character drawn with a chosen glyph is written as outlines: a reader's `<text>` would draw the

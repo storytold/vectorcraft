@@ -31,8 +31,10 @@ fn assert_geom_near(got: vectorcraft_color::GradientGeom, want: vectorcraft_colo
     );
 }
 
+/// A document with `n` in its layer. A bake gives out ids above the ones the tests write.
 fn doc_with(n: Node) -> Document {
     let mut d = Document::new(400.0, 400.0);
+    d.raise_next_id(10_000);
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
@@ -2175,6 +2177,34 @@ fn a_hidden_repeater_that_the_export_writes_is_charged_under_an_effect() {
             assert_eq!(holds_live(n), live, "{what}, {written:?}, room for {limit}");
             assert_eq!(!n.appearance.effects.is_empty(), live, "{what}, {written:?}, room for {limit}: the effect stays");
         }
+        // Without symbols placed, the bake does not know what its caller writes: the shown art keeps its effect.
+        let out = with_repeater_allowance(0, || bake(&d, None)).unwrap();
+        assert!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), "{what}, no symbols placed: the effect is applied");
+    }
+}
+
+/// A bake that places no symbols, as before raster effects are drawn, bakes the hidden Repeaters too.
+/// They leave the shown art its allowance.
+#[test]
+fn a_hidden_repeater_in_no_group_leaves_the_allowance_to_the_shown_art() {
+    let hidden = |n: Node| Node { visible: false, ..n };
+    let (_, wrap) = holders()[0];
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &distorted_repeater(960));
+    assert!(cost > 0);
+    let in_group = |n: Node| Node::group(NodeId(953), vec![Arc::new(n)]);
+    let mut sublayer = Node::layer(NodeId(954), "Hidden", vectorcraft_doc::LayerColor::Preset(0));
+    sublayer.children_mut().unwrap().push(Arc::new(distorted_repeater(960)));
+    for (what, first, applied) in [
+        ("one in a hidden layer", hidden(sublayer), true),
+        ("a shown one", distorted_repeater(960), false),
+        ("a hidden one", hidden(distorted_repeater(960)), true),
+        ("one in a hidden group", hidden(in_group(distorted_repeater(960))), true),
+    ] {
+        let mut d = doc_with(wrap(900));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, first).unwrap();
+        let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+        assert_eq!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), applied, "{what} first: the group's effect is applied");
     }
 }
 

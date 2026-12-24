@@ -310,7 +310,7 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // effects reach beyond that.
     let b = effects::stroke::without_lobe_fallback(|| vectorcraft_render::painted_bounds(d, whole))?;
     let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
-    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let reach = rows.map(|i| effects::outset(i.effects(), b, whole.id.0)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -456,7 +456,7 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
         return vec![];
     }
     let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
-    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
+    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
 }
 
 /// Remove the raster effects that [`raster_fx_below`] lists.
@@ -1026,6 +1026,53 @@ fn needs_shown(n: &Node, which: Which) -> bool {
             || (is_container(n) && n.children().is_some_and(|ch| ch.iter().any(|c| needs(c, which)))))
 }
 
+/// Whether [`flatten_pixel_effects_for`] without filters (SVG Tiny 1.2) draws visible object `n` of
+/// `doc`, all but its own opacity mask, into an image. With `baked` ([`bakes_whole`] of `n` or of an
+/// object around it) a live object counts when any of its members has effects for an image, because
+/// it is a group by then. Other live objects are written without looking at those effects.
+pub(crate) fn tiny_svg_image(doc: &Document, n: &Node, baked: bool) -> bool {
+    fn holds(n: &Node, which: Which) -> bool {
+        imaged(n, which) || n.children().is_some_and(|ch| ch.iter().any(|c| holds(c, which)))
+    }
+    let which = tiny_svg_effects(doc);
+    if !is_container(n) {
+        return imaged(n, which) || baked && holds(n, which);
+    }
+    // Baking takes a container's own fills and strokes apart from its members.
+    let mut unpainted = n.clone();
+    unpainted.appearance.items.clear();
+    imaged(&unpainted, which)
+}
+
+/// The part of visible object `n` that gets an image without the rest of `n` in it, as
+/// [`tiny_svg_image`] finds images: the frame or path of type, or a group's or layer's own fills and
+/// strokes, here on a group without members.
+pub(crate) fn tiny_svg_paint_image(doc: &Document, n: &Node) -> Option<Node> {
+    let paint = if is_container(n) {
+        let mut paint = Node::group(n.id, vec![]);
+        paint.appearance.items = n.appearance.items.clone();
+        paint
+    } else {
+        n.type_path_shape()?
+    };
+    imaged(&paint, tiny_svg_effects(doc)).then_some(paint)
+}
+
+/// Whether `n`'s own effects, not those of its members or of its fills and strokes, make baking
+/// evaluate all of `n`.
+pub(crate) fn bakes_whole(n: &Node) -> bool {
+    let mut own = n.clone();
+    own.appearance.items.clear();
+    if let Some(members) = own.children_mut() {
+        members.clear();
+    }
+    effects::needs_bake(&own)
+}
+
+fn tiny_svg_effects(doc: &Document) -> Which {
+    Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters: false }
+}
+
 pub(crate) fn has_raster_symbols(doc: &Document) -> bool {
     doc.symbols.iter().any(|s| needs_shown(&s.art, Which::All))
 }
@@ -1267,7 +1314,7 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// Does `n`, its drawable type path, or anything inside it or its enabled opacity mask, list a Rasterize effect whose
 /// image the Transform effects after it move ([`effects::rasterize_stage`])?
 fn holds_stage(n: &Node) -> bool {
-    effects::rasterize_stage(&n.appearance.effects).is_some()
+    effects::rasterize_stage(&n.appearance.effects, n.id.0).is_some()
         || n.type_path_shape().is_some_and(|shape| holds_stage(&shape))
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))

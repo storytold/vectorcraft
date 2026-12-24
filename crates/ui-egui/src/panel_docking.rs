@@ -26,7 +26,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
     ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
-    GroupDrag, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
+    GroupDrag, HeaderPlace, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
@@ -2011,6 +2011,13 @@ impl DockPanels<String> for Panels<'_> {
             crate::shortcuts::escape(self.app, ui.ctx());
         }
         Some(height)
+    }
+
+    /// The display-size button sits after the tabs. The header keeps one control's width for it whichever panel of the
+    /// group is in front, so the tabs do not move over when only some of the panels have sizes, and the tab strip has
+    /// the rest of the line, where a drag moves the group.
+    fn header_place(&self, panels: &[String], _active: usize) -> HeaderPlace {
+        if panels.iter().any(|panel| sizes::has_sizes(panel)) { HeaderPlace::end_capped(0.0) } else { HeaderPlace::Start }
     }
 
     fn group_header(&mut self, panels: &[String], active: usize, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {

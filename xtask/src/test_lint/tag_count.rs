@@ -137,7 +137,7 @@ fn states<'a>(m: &[u8], all: &[Callable], (op, left, right): Compared, (first, l
 
 /// The comparisons that an assertion requires: the operands of `assert_eq!` and `assert_ne!`, or the
 /// sides of each comparison in `assert!`. The items of two tuples are compared one by one.
-fn comparisons(m: &[u8], a: &MacroCall) -> Vec<Compared> {
+pub(super) fn comparisons(m: &[u8], a: &MacroCall) -> Vec<Compared> {
     let op = [("assert_eq", "=="), ("assert_ne", "!=")].into_iter().find(|(name, _)| a.name.ends_with(name)).map(|(_, op)| op);
     if let Some(op) = op {
         let [left, right, ..] = a.args[..] else { return vec![] };
@@ -152,7 +152,7 @@ fn comparisons(m: &[u8], a: &MacroCall) -> Vec<Compared> {
 }
 
 /// The conditions that `assert!` requires, each one side of its `&&`. Either side of a `||` can be false.
-fn conditions(m: &[u8], a: &MacroCall) -> Vec<Span> {
+pub(super) fn conditions(m: &[u8], a: &MacroCall) -> Vec<Span> {
     let Some(&(from, to)) = a.args.first() else { return vec![] };
     let Ok(text) = std::str::from_utf8(&m[from..to]) else { return vec![] };
     if !top_level_at(text, "||").is_empty() {
