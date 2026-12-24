@@ -8,7 +8,7 @@ use super::{PixelSpace, dilate_plane};
 /// How far (points) from a pixel the content lies that decides Glowing Edges' color there: half of
 /// the line `width` and half of the square `smoothness` across. A line whose half isn't a whole
 /// number of pixels reads one pixel more, and the tones it reads come from a few pixels around them
-/// ([`super::PixelFx::reach_in`]).
+/// ([`super::PixelFx::pixels_around`]).
 pub(super) fn glow_reach(width: f64, smoothness: f64) -> f64 {
     0.5 * (width.max(0.0) + smoothness.max(0.0))
 }

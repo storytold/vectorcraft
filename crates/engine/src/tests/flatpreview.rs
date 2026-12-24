@@ -1,6 +1,8 @@
 //! Flattener Preview (M3.94): `flattener.preview` reports what flattening the document would touch,
 //! without changing it.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use crate::cmd::flatten::Highlight;
@@ -122,6 +124,58 @@ fn rasterized_areas_follow_the_balance_and_raster_effects() {
     assert_eq!(v["counts"]["allAffected"], 0, "alone, the red square has no transparency");
     assert!(s.execute("flattener.preview", &json!({"highlight": "sparkles"})).is_err());
     assert!(s.execute("flattener.preview", &json!({"overprints": "maybe"})).is_err());
+}
+
+/// A report on the whole document gives a filled group's bounds without its template sublayer. A
+/// report on the group itself counts the sublayer.
+#[test]
+fn regions_leave_out_the_template_sublayers_the_report_leaves_out() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, NodeKind, Symbol};
+
+    let mut s = session();
+    let mut id = 0;
+    s.edit("Art", |d, _| {
+        let [near, far] = [10.0, 100.0].map(|at| {
+            let square = shapes::rectangle(Rect::new(at, at, at + 20.0, at + 20.0));
+            Arc::new(Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        });
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.push(far);
+        }
+        let mut group = Node::group(d.alloc_id(), vec![near, Arc::new(notes)]);
+        group.appearance.set_fill(Paint::solid(Color::BLACK));
+        group.opacity = 0.5;
+        id = group.id.0;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let mut widths = |p: Value| {
+        let v = preview(&mut s, p);
+        assert_eq!(ids(&v), [id]);
+        v["regions"][0]["bounds"]["width"].as_f64().unwrap()
+    };
+    assert_eq!(widths(json!({"highlight": "transparentObjects"})), 20.0);
+    assert_eq!(widths(json!({"highlight": "transparentObjects", "ids": [id]})), 110.0);
+    // The group as the art of a symbol: the instance that replaces it measures by that art.
+    s.edit("Symbol", |d, _| {
+        let layer = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        let art = layer.remove(0);
+        let mut instance = Node::new(art.id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+        instance.opacity = 0.5;
+        layer.push(Arc::new(instance));
+        let art = Arc::new(Node { id: d.alloc_id(), ..Node::clone(&art) });
+        d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+    let v = preview(&mut s, json!({"highlight": "transparentObjects"}));
+    assert_eq!(ids(&v), [id]);
+    assert_eq!(v["regions"][0]["bounds"]["width"], 20.0, "an instance");
 }
 
 #[test]

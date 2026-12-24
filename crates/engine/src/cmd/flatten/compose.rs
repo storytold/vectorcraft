@@ -110,7 +110,7 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
     }
     let Some(children) = n.children() else { return vec![] };
     let bounds = n.visual_bounds();
-    let own = effects::raster_effects(&n.appearance.effects);
+    let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
     let own_carry = bounds.map_or(0.0, |bounds| effects_carry(&own, bounds, grid).iter().sum::<f64>());
     let grid = bounds.map_or(grid, |bounds| effects_grid(&own, bounds, grid));
     let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
@@ -135,7 +135,7 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
         let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
         // Each effect runs on what the ones before it in its list paint. Those of a fill or stroke of
         // `n` run on that paint alone, so they add nothing to how far the effects of `n` carry.
-        let carried = |fx: &[vectorcraft_doc::Effect]| effects_carry(&effects::raster_effects(fx), bounds, grid).iter().sum::<f64>();
+        let carried = |fx: &[super::Effect]| effects_carry(&effects::raster_effects_of(fx, n.id.0), bounds, grid).iter().sum::<f64>();
         let from = rows.map(|i| carried(i.effects())).fold(own_carry, f64::max);
         if from > 0.0 {
             paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(from, from)))).collect();
@@ -1512,8 +1512,8 @@ mod tests {
         // Before a Rasterize it runs on the image's pixels, which take in one more at their end.
         let rasterize = effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 24}));
         assert_eq!(grown(vec![], vec![edges.clone(), rasterize.clone()], fine), 206.0);
-        // After it, on those the art is drawn in: 1 pt and the least of a point that the line reads.
-        assert_eq!(grown(vec![], vec![rasterize.clone(), edges.clone()], fine), 50.0);
+        // After it, on those the art is drawn in: 1 pt around the 3 pt the image takes in.
+        assert_eq!(grown(vec![], vec![rasterize.clone(), edges.clone()], fine), 40.0);
         // One inside the art that the Rasterize draws runs on the image's too.
         let mut inner = Node::group(NodeId(2), vec![Arc::new(child.clone())]);
         inner.appearance.effects = vec![edges];

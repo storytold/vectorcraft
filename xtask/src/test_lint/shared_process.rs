@@ -360,13 +360,7 @@ fn locks(file: &File, scope: &OnceCell<Scope>, t: &TestFn, to: usize) -> BTreeSe
         let len = owner.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
         // `*TURN.lock().unwrap()` copies the data and drops the guard; `&*` and `&mut *` borrow it
         // and keep it.
-        let before = owner[..owner.len() - len].trim_ascii_end();
-        let borrowed = |rest: &[u8]| {
-            let rest = rest.trim_ascii_end();
-            let rest = rest.strip_suffix(b"mut").filter(|head| !head.last().is_some_and(|&c| is_ident(c))).map_or(rest, <[u8]>::trim_ascii_end);
-            rest.ends_with(b"&")
-        };
-        if before.strip_suffix(b"*").is_some_and(|rest| !borrowed(rest)) {
+        if copied(&owner[..owner.len() - len]) {
             return None;
         }
         let path = norm(&owner[owner.len() - len..]);
@@ -375,6 +369,18 @@ fn locks(file: &File, scope: &OnceCell<Scope>, t: &TestFn, to: usize) -> BTreeSe
         mutex.then(|| one_item(file, scope.get_or_init(|| Scope::of(file)), &path, at)).flatten()
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
+}
+
+/// Whether the value after `before` is copied out of what holds it (`*TURN.lock().unwrap()`).
+pub(super) fn copied(before: &[u8]) -> bool {
+    before.trim_ascii_end().strip_suffix(b"*").is_some_and(|rest| !borrowed(rest))
+}
+
+/// Whether the value after `before` is borrowed: `&value`, `&mut value`.
+pub(super) fn borrowed(before: &[u8]) -> bool {
+    let rest = before.trim_ascii_end();
+    let rest = rest.strip_suffix(b"mut").filter(|head| !head.last().is_some_and(|&c| is_ident(c))).map_or(rest, <[u8]>::trim_ascii_end);
+    rest.ends_with(b"&")
 }
 
 /// The path of the mutex, or of the function of [`Scope::of_functions`], that `path` names at `at`,
@@ -515,17 +521,25 @@ impl Scope {
     /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
     /// around it.
     pub(super) fn imports(&self, file: &File, name: &str, at: usize) -> bool {
-        let scope = scope_at(&file.m, at);
-        let mut here = &scope[..];
-        loop {
-            if self.imports.iter().any(|i| i.scope == here && i.name == name) {
-                return true;
+        self.importing(file, name, at).is_some()
+    }
+
+    /// The offset of the block around `at` whose import [`Scope::imports`] finds. `None` when it is an
+    /// import of the module, or there is none.
+    pub(super) fn importing_block(&self, file: &File, name: &str, at: usize) -> Option<usize> {
+        self.importing(file, name, at)?.last()?.strip_prefix('{')?.parse().ok()
+    }
+
+    /// The nearest scope around `at` with an import that writes `name` out.
+    fn importing(&self, file: &File, name: &str, at: usize) -> Option<Vec<String>> {
+        let mut here = scope_at(&file.m, at);
+        while !self.imports.iter().any(|i| i.scope == here && i.name == name) {
+            if !in_block(&here) {
+                return None;
             }
-            if !in_block(here) {
-                return false;
-            }
-            here = &here[..here.len() - 1];
+            here.pop();
         }
+        Some(here)
     }
 
     pub(super) fn of(file: &File) -> Scope {
@@ -713,7 +727,7 @@ fn the_one(named: Vec<Named>) -> Named {
 }
 
 /// `hit` for a finding that a change of any line of `t` can make.
-fn anywhere_in(file: &File, t: &TestFn, mut hit: Hit) -> Hit {
+pub(super) fn anywhere_in(file: &File, t: &TestFn, mut hit: Hit) -> Hit {
     hit.gates.extend(file.lines.of(t.attr)..=file.lines.of(t.close));
     hit
 }
@@ -1010,7 +1024,7 @@ fn shared_colors(file: &File) -> Vec<Hit> {
 }
 
 /// Whether the test asserts that the call whose arguments are in `open..=close` returns an error.
-fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
+pub(super) fn expected_to_fail(m: &[u8], (open, close): Span) -> bool {
     let after = norm(&m[close + 1..statement_end(m, close + 1)]);
     // `assert!(app.run(…).is_err())`, not `!app.run(…).is_err()`.
     let asserted = || {

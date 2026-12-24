@@ -16,12 +16,10 @@ const CUT: f64 = 0.75;
 /// How many pixels inside and outside the bounds the coverage next to such a pixel is read.
 const PAST: f64 = 1.25;
 
-/// How far (document units) from a pixel `px` across the coverage lies that decides its tone. The
-/// point read is up to [`CUT`] + [`PAST`] pixels away along each axis of the object, in a pixel
-/// whose center is up to half a pixel farther each way.
-pub(super) fn tone_reach(px: f64) -> f64 {
-    (CUT + PAST + 0.5) * std::f64::consts::SQRT_2 * px
-}
+/// How many pixels from a pixel the coverage lies that decides its tone. The point read is up to
+/// [`CUT`] + [`PAST`] pixels away along each axis of the object, in a pixel whose center is up to
+/// half a pixel farther each way.
+pub(super) const TONE_PIXELS: f64 = (CUT + PAST + 0.5) * std::f64::consts::SQRT_2;
 
 /// The tones of `px`, `w` pixels a row.
 pub(super) fn tones(px: &[[u8; 4]], w: usize, space: &PixelSpace, place: &Place) -> Vec<Tone> {

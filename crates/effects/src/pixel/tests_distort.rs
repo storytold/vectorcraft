@@ -33,6 +33,11 @@ fn run(id: &str, p: serde_json::Value, src: &[u8], (w, h): (usize, usize)) -> Ve
     d.as_chunks::<4>().0.to_vec()
 }
 
+/// How far (points) from a pixel `px` across the content lies that `fx` decides it from.
+fn looks(fx: &PixelFx, px: f64) -> f64 {
+    fx.reach(1.0).unwrap() + fx.pixels_around() * px
+}
+
 fn parsed(id: &str, p: serde_json::Value) -> PixelFx {
     match raster_effects(&[Effect { id: id.into(), params: p, visible: true }]).first() {
         Some(RasterFx::Pixel(p)) => p.clone(),
@@ -237,7 +242,7 @@ fn glowing_edges_draw_no_line_at_the_bounds_of_translucent_art() {
 #[test]
 fn diffuse_glow_without_a_glow_reads_nothing_around_a_pixel() {
     assert_eq!(parsed("distort.diffuseGlow", json!({"glowAmount": 0})).reach(1.0), Some(0.0));
-    assert_eq!(parsed("distort.diffuseGlow", json!({"glowAmount": 0})).reach_in(1.0, 30.0), Some(0.0));
+    assert_eq!(parsed("distort.diffuseGlow", json!({"glowAmount": 0})).pixels_around(), 0.0);
     assert!(parsed("distort.diffuseGlow", json!({"glowAmount": 1})).reach(1.0) > Some(0.0));
 }
 
@@ -255,7 +260,7 @@ fn glowing_edges_lines_are_as_wide_at_any_resolution() {
 }
 
 /// In pixels 3 pt across a line 1 pt wide brightens the whole pixel beside an edge.
-/// [`PixelFx::reach_in`] counts that pixel.
+/// [`PixelFx::pixels_around`] counts that pixel.
 #[test]
 fn glowing_edges_reach_holds_the_pixel_a_thin_line_reads_in_a_coarse_raster() {
     let (w, h) = (20usize, 10usize);
@@ -265,13 +270,13 @@ fn glowing_edges_reach_holds_the_pixel_a_thin_line_reads_in_a_coarse_raster() {
     fx.apply(&mut d, w, h, &coarse);
     let row = &d.as_chunks::<4>().0[5 * w..6 * w];
     assert!(row[w / 2 - 1][0] > 0 && row[w / 2 - 2][0] == 0, "one pixel beside the edge glows: {row:?}");
-    let reach = fx.reach_in(1.0, coarse.px).unwrap();
+    let reach = looks(&fx, coarse.px);
     assert!(reach >= coarse.px, "a color {} pt away decides the pixel, past a reach of {reach} pt", coarse.px);
 }
 
 /// Whether anything is painted two pixels past the corner pixel of an object decides that pixel's
 /// tone on the paper, and with it the pixels around it that the filter reads the tone for.
-/// [`PixelFx::reach_in`] counts both steps.
+/// [`PixelFx::pixels_around`] counts both steps.
 #[test]
 fn the_coverage_that_decides_a_tone_counts_towards_the_reach() {
     let side = 12usize;
@@ -300,13 +305,13 @@ fn the_coverage_that_decides_a_tone_counts_towards_the_reach() {
         let from_speck = |i: usize| (i % side).abs_diff(10).max((i / side).abs_diff(10));
         let farthest = changed.map(|(i, _)| from_speck(i)).max();
         assert_eq!(farthest, Some(far), "{id}: pixels between the speck and the farthest one it changes");
-        let reach = fx.reach_in(1.0, px).unwrap();
+        let reach = looks(&fx, px);
         assert!(reach >= far as f64 * px, "{id}: coverage {} pt away decides a pixel, past a reach of {reach} pt", far as f64 * px);
     }
 }
 
-/// The pixels a view of part of the object draws match the whole object's: [`PixelFx::reach_in`] is
-/// as far as each effect looks.
+/// The pixels a view of part of the object draws match the whole object's: [`PixelFx::reach`] and
+/// [`PixelFx::pixels_around`] are as far as each effect looks.
 #[test]
 fn a_part_of_the_object_draws_as_in_the_whole() {
     let (w, h, cut) = (200usize, 60usize, 80usize);
@@ -319,7 +324,7 @@ fn a_part_of_the_object_draws_as_in_the_whole() {
         ("stylize.glowingEdges", json!({"edgeWidth": 6})),
     ] {
         let fx = parsed(id, p.clone());
-        let reach = fx.reach_in(1.0, 1.0).unwrap().ceil() as usize;
+        let reach = looks(&fx, 1.0).ceil() as usize;
         let all = run(id, p, &whole, (w, h));
         // The raster starts `cut` pixels into the object.
         let mut part = image(w - cut, h, |x, y| art(x + cut, y));
