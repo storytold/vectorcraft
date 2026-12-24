@@ -229,7 +229,8 @@ fn members_as_drawn(doc: &Document, n: &mut Node, nodes: &SymbolNodes, knockout:
         fits = nodes.charge_count(u64::MAX);
     }
     for (path, was) in aside {
-        if let Some(c) = member_at(n, &path) {
+        // Another object is in its place when the type of a clipping group painted its fill there.
+        if let Some(c) = member_at(n, &path).filter(|c| c.id == was.id) {
             *c = was;
         }
     }

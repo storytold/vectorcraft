@@ -164,8 +164,14 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
     out
 }
 
-/// [`member_leaves`], with the symbol art given so far counted in `nodes`.
+/// [`member_leaves`], with the symbol art given so far counted in `nodes`, inside the art of the
+/// symbols that `n` names ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
+    in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
+}
+
+fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     // An image drawn with its own effects adds nothing, as one without effects does.
     if !n.visible || crate::reshape::is_drawn_image(n) {
         return;

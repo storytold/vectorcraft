@@ -2249,6 +2249,28 @@ fn a_symbol_in_itself_through_another_symbol_takes_part_once() {
     }
 }
 
+/// The same goes for the area of a compound shape in "b": the 100 pt square with "x", whose square is
+/// inside it, takes the 10 pt offset of the outer instance and nothing of "b" in "x".
+#[test]
+fn a_symbol_in_itself_through_a_compound_shape_takes_part_once() {
+    let plain = with_effect(instance_of(7, "x"), offset_10());
+    let masked = masked_by(plain.clone(), image_node(4), true);
+    let small = Node::path(NodeId(61), shapes::rectangle(Rect::new(145.0, 145.0, 155.0, 155.0)), black());
+    for (what, inner) in [("plain", plain), ("masked", masked)] {
+        let mut shape = Node::group(NodeId(23), vec![Arc::new(square_at_100()), Arc::new(inner)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = black().into();
+        let doc = doc_with_symbols(vec![
+            ("x", Node::group(NodeId(20), vec![Arc::new(small.clone()), Arc::new(instance_of(9, "b"))])),
+            ("b", Node::group(NodeId(21), vec![Arc::new(shape)])),
+            ("outer", Node::group(NodeId(22), vec![Arc::new(instance_of(8, "b"))])),
+        ]);
+        let outer = with_effect(instance_of(6, "outer"), offset_10());
+        let widths: Vec<f64> = leaf_boxes(&doc, &outer).iter().map(|b| b.width().round()).collect();
+        assert_eq!(widths, [120.0], "{what}");
+    }
+}
+
 /// An instance without effects in the art of its own symbol adds nothing when the instance around them
 /// has an effect: the 100 pt square takes part once, offset by 10 pt.
 #[test]
