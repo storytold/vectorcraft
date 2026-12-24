@@ -7064,6 +7064,35 @@ fn graded_thread(first: &str, second: &str, fills: [Paint; 2]) -> Document {
     doc
 }
 
+/// Type with a radial gradient much narrower than long, or wider than long, stays type and keeps the
+/// gradient's shape. One so narrow that the written numbers round its width to 0 would come back
+/// with another shape, so its type is written as its outlines, with the warning and without a style.
+#[test]
+fn type_with_a_narrow_radial_gradient_keeps_its_shape_or_is_outlines() {
+    use vectorcraft_color::gradient::GradientGeom;
+    let graded = |aspect: f64| {
+        let geom = GradientGeom { start: (60.0, 70.0).into(), end: (100.0, 70.0).into(), aspect, focal: None };
+        let filled = vectorcraft_doc::CharStyle { fill: gradient_paint(glow(), Some(geom), None), ..style(24.0, Color::BLACK) };
+        let mut doc = Document::new(300.0, 200.0);
+        let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Narrow", filled));
+        put(&mut doc, n);
+        doc
+    };
+    for aspect in [0.001, 0.5, 1.0, 2.0] {
+        let doc = graded(aspect);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{aspect}: {:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), 1, "{aspect}");
+        assert_same_gradients(&read_back(&doc), &doc);
+    }
+    let doc = graded(1e-6);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("/AI11Text :"), "{text}");
+    assert!(!text.contains("/SimpleStyle"), "{text}");
+}
+
 /// Threaded area type filled with a gradient that fits its type keeps it fitted to each frame's own
 /// type: two places in the document, so two styles.
 #[test]

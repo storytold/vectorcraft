@@ -70,6 +70,11 @@ impl FilePaints {
         Self { gradients, shown, renamed, to_doc, room: type_paint_limit().into(), left_out: false.into() }
     }
 
+    /// Gives back `size` bytes that [`Self::take`] spent.
+    fn give_back(&self, size: usize) {
+        self.room.fetch_add(size, Relaxed);
+    }
+
     /// Spends `size` bytes of the room, when that many are left. Whether they were.
     fn take(&self, size: usize) -> bool {
         let taken = self.room.try_update(Relaxed, Relaxed, |left| left.checked_sub(size)).is_ok();
@@ -148,11 +153,23 @@ impl TypePaint {
 
     /// A run's own copy of the paint, a pattern or gradient taken into the type's text space by
     /// `to_text`, charged to the file's room. `None` when the style gives no paint, when it can't be
-    /// placed there (a text space out of range), and past the room: the run keeps its color.
+    /// placed there (a text space out of range), which takes no room, and past the room: the run
+    /// keeps its color.
     pub(crate) fn copy(&self, to_text: Affine) -> Option<Paint> {
-        if !self.file.take(self.size()?) {
+        let size = self.size()?;
+        if !self.file.take(size) {
             return None;
         }
+        let copy = self.placed_by(to_text);
+        if copy.is_none() {
+            self.file.give_back(size);
+        }
+        copy
+    }
+
+    /// The paint, a pattern or gradient taken into the type's text space by `to_text`, or `None` when
+    /// it can't be placed there.
+    fn placed_by(&self, to_text: Affine) -> Option<Paint> {
         let mut paint = self.in_document()?.into_owned();
         let placed = match &mut paint {
             Paint::Pattern { xf, .. } => {
@@ -261,5 +278,49 @@ mod tests {
         assert!(!first.left_out() && !second.left_out());
         assert_eq!(first.copy(Affine::IDENTITY), None);
         assert!(first.left_out() && second.left_out());
+    }
+
+    /// A gradient and a pattern that can't be placed in a text space out of range take none of the
+    /// file's room: the next run, in a space they can be placed in, gets its copy.
+    #[test]
+    fn a_copy_that_cant_be_placed_takes_no_room() {
+        let Some(Paint::Gradient(one)) = TypePaint::gradient(placed("Ramp"), &file(2, MAX_TYPE_PAINT)).copy(Affine::IDENTITY) else {
+            panic!("not a gradient")
+        };
+        let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((10.0, 20.0)) };
+        let out_of_range = Affine::translate((f64::NAN, 0.0));
+        for style in [TypePaint::gradient(placed("Ramp"), &file(2, gradient_size(&one))), TypePaint::of(dots, "Dots".len())] {
+            assert_eq!(style.copy(out_of_range), None);
+            assert!(style.copy(Affine::IDENTITY).is_some(), "{style:?}");
+            assert!(!style.left_out());
+        }
+    }
+
+    /// A radial gradient a thousandth as high as wide keeps that shape in the type that names it, and
+    /// a round one stays round.
+    #[test]
+    fn a_narrow_radial_gradient_keeps_its_shape_in_type() {
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let defs = HashMap::from([("Glow".to_string(), Gradient::new(GradientKind::Radial, stops))]);
+        let file = Arc::new(FilePaints::new(defs, ShownNames::default(), HashMap::new(), Affine::IDENTITY));
+        for (high, aspect) in [(1.0, 0.001), (1000.0, 1.0)] {
+            let mut i = placed("Glow");
+            i.xm(&[1000.0, 0.0, 0.0, high, 0.0, 0.0].map(V::Num));
+            let Some(Paint::Gradient(g)) = TypePaint::gradient(i, &file).copy(Affine::IDENTITY) else { panic!("not a gradient") };
+            let geom = g.geom.unwrap();
+            assert!((geom.length() - 1000.0).abs() < 1e-6, "{geom:?}");
+            assert!((geom.aspect - aspect).abs() < 1e-6, "{aspect}: {geom:?}");
+        }
+        // Circles flattened onto lines at many angles, which rounding leaves a little wide, all get a
+        // hundredth of their length across.
+        for k in 1..60 {
+            let (y, x) = (f64::from(k) * 0.1).sin_cos();
+            let mut i = Instance::begin(&[]);
+            let mut bg = vec![V::Num(1.0), V::Str(b"Glow".to_vec())];
+            bg.extend([0.0, 0.0, 0.0, 100.0, 0.7 * x, 0.7 * y, 0.3 * x, 0.3 * y, 0.0, 0.0].map(V::Num));
+            i.bg(&bg, &mut Names::default());
+            let Some(Paint::Gradient(g)) = TypePaint::gradient(i, &file).copy(Affine::IDENTITY) else { panic!("not a gradient") };
+            assert_eq!(g.geom.unwrap().aspect.to_bits(), 0.01f64.to_bits(), "{k}: {g:?}");
+        }
     }
 }

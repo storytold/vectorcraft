@@ -742,6 +742,51 @@ pub(crate) fn with_threads(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
+/// The later frames of `doc`'s threads whose story an import gave whole to the first frame, and whose
+/// text space isn't the first frame's (one of them is turned, for example), each with the map from
+/// the first frame's space to its own. A pattern or gradient of the story is placed in the first
+/// frame's space, so [`keep_paint_places`] maps it once the story has flowed ([`reflow`]).
+pub(crate) fn frames_in_other_spaces(doc: &Document) -> Vec<(NodeId, craft_geom::Affine)> {
+    let mut out = vec![];
+    // As in [`reflow`], only a frame's first place in the threads counts.
+    let mut seen = Ids::default();
+    for thread in &doc.text_threads {
+        let frames: Vec<(NodeId, &TextObject)> =
+            thread.iter().filter(|id| seen.insert(**id)).filter_map(|id| Some((*id, text_of(doc, *id)?))).collect();
+        let Some(((_, first), later)) = frames.split_first() else { continue };
+        if later.iter().any(|(_, t)| t.runs.iter().any(|r| !r.text.is_empty())) {
+            continue;
+        }
+        let maps = later.iter().filter(|(_, t)| t.xf != first.xf).map(|(id, t)| (*id, t.xf.inverse() * first.xf));
+        out.extend(maps.filter(|(_, m)| m.is_finite()));
+    }
+    out
+}
+
+/// Keep the patterns and placed gradients of the type of `frames` ([`frames_in_other_spaces`]) where
+/// the document has them, now that their story has flowed into them.
+pub(crate) fn keep_paint_places(doc: &mut Document, frames: &[(NodeId, craft_geom::Affine)]) {
+    use vectorcraft_color::Paint;
+    let placed = |p: &Paint| match p {
+        Paint::Pattern { .. } => true,
+        Paint::Gradient(g) => g.geom.is_some(),
+        _ => false,
+    };
+    for (id, to_frame) in frames {
+        if !text_of(doc, *id).is_some_and(|t| t.runs.iter().any(|r| placed(&r.style.fill) || placed(&r.style.stroke))) {
+            continue;
+        }
+        let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind) else { continue };
+        for p in t.runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]).filter(|p| placed(p)) {
+            match p {
+                Paint::Pattern { xf, .. } => *xf = *to_frame * *xf,
+                Paint::Gradient(g) => g.transform(*to_frame),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Every frame of `d`'s threads with its type, for [`leave_threads`] after an edit that may turn
 /// some of them into other art.
 pub(crate) fn frames(d: &Document) -> Vec<(NodeId, TextObject)> {

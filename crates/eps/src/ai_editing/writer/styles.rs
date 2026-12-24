@@ -15,7 +15,7 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
-use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject,
     TextRun,
@@ -468,7 +468,8 @@ impl Writer<'_> {
 
     /// [`Self::type_paint_style`] for gradient `g` placed in the document: its instance after the
     /// style's `0 1 Xd`, as in a fill's basic filter ([`Self::fill_filter`]), with the matrices that
-    /// place it in art space. Its `Bg` numbers are its place in its own square.
+    /// place it in art space. Its `Bg` numbers are its place in its own square. `None` too for a
+    /// radial gradient whose ellipse the written numbers don't keep ([`same_ellipse`]).
     fn type_gradient_style(&mut self, g: &GradientPaint) -> Option<String> {
         let geom = g.geom?;
         let mark = self.gradient_mark();
@@ -484,7 +485,8 @@ impl Writer<'_> {
         let defs = HashMap::from([(defined, Gradient { kind, ..g.gradient.clone() })]);
         let to_doc = self.grad_space.inverse();
         let read = self.styles.parsed.get(&text).and_then(|st| crate::import::parsed_type_gradient(st, &defs, to_doc));
-        if read.is_none() {
+        let kept = matches!(&read, Some(Paint::Gradient(back)) if back.geom.is_some_and(|b| kind != GradientKind::Radial || same_ellipse(&b, &geom)));
+        if !kept {
             self.gradient_rollback(mark);
             return None;
         }
@@ -1402,6 +1404,18 @@ fn normalized_params(e: &Effect) -> Value {
 /// How far apart two numbers may read in [`near`]: a number written to 4 decimals, then converted
 /// from a fraction to a percentage (`5e-3`) or from radians to degrees (`3e-3`).
 const NEAR: f64 = 6e-3;
+
+/// Are the ellipses of radial gradients placed at `a` and `b` as long and as wide, but for the
+/// written numbers' precision? The reader names the longer axis first, the document either.
+fn same_ellipse(a: &GradientGeom, b: &GradientGeom) -> bool {
+    let radii = |g: &GradientGeom| {
+        let (along, across) = (g.length(), g.length() * g.aspect.abs());
+        (along.max(across), along.min(across))
+    };
+    let ((long_a, short_a), (long_b, short_b)) = (radii(a), radii(b));
+    let within = NEAR + 1e-6 * long_b;
+    (long_a - long_b).abs() <= within && (short_a - short_b).abs() <= within.min(0.1 * short_b)
+}
 
 /// JSON values equal but for numbers within the written numbers' precision.
 pub(super) fn near(a: &Value, b: &Value) -> bool {

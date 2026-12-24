@@ -1009,7 +1009,7 @@ impl Texts {
                 let placed = |on: bool, paint: &Option<Arc<TypePaint>>| on && paint.as_ref().is_some_and(|p| p.is_placed());
                 let placed_fill = placed(style.fill.is_some(), &style.fill_paint);
                 let placed_stroke = placed(style.stroke.is_some(), &style.stroke_paint);
-                let c = char_style(&style, scale * own_scales.get(name).copied().unwrap_or(1.0), Affine::IDENTITY, false);
+                let c = char_style(&style, scale * own_scales.get(name).copied().unwrap_or(1.0), Affine::IDENTITY, |p| !p.is_placed());
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
                 let mut at = Some(sheet);
@@ -2432,8 +2432,12 @@ impl Story {
         let mut kerns = Kerns::new(&self.kerns);
         let mut from = 0usize;
         // A style is made for each text run it goes into, no other: its paints take room. The empty run
-        // of a thread's later frame paints nothing, so it leaves the room for a gradient to others.
-        let style = |st: &Style| char_style(st, scale, to_text, making.gradients && !threaded);
+        // of a thread's later frame paints nothing and takes the style of the text that flows into it, so
+        // it leaves the room for paints to others. A blank story's frame can be left alone in the
+        // document, so it keeps its pattern and swatch, whose copies are only names.
+        let flows = threaded && !self.is_blank();
+        let gradients = making.gradients && !threaded;
+        let style = |st: &Style| char_style(st, scale, to_text, |p| !flows && (gradients || !p.is_gradient()));
         for (n, st) in &self.runs {
             let to = from.saturating_add(*n).min(chars.len());
             kerns.split(&chars, from, to, || style(st), &mut runs);
@@ -2735,15 +2739,16 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
 /// installed copy its font record names, [`DocFont::font`]), its lengths (size, leading, baseline
 /// shift, stroke width) scaled by `scale`, its patterns and gradients placed in the type's text
 /// space by `to_text` (the document → its text space), where they stay as the document has them,
-/// and its swatch colours linked to their swatches. A gradient paints only with `gradients`, and a
-/// paint the file has no more room for doesn't ([`TypePaint::copy`]): the colour of key 0 does.
-fn char_style(s: &Style, scale: f64, to_text: Affine, gradients: bool) -> CharStyle {
+/// and its swatch colours linked to their swatches. A paint of an art style that `takes` turns down
+/// isn't copied, and one the file has no more room for doesn't paint ([`TypePaint::copy`]): the
+/// colour of key 0 does.
+fn char_style(s: &Style, scale: f64, to_text: Affine, takes: impl Fn(&TypePaint) -> bool) -> CharStyle {
     let (family, style, version, postscript) =
         s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
     // A fill or stroke that is on takes its style's paint in place of its colour.
     let paint = |color: Option<Color>, styled: &Option<Arc<TypePaint>>| {
         let Some(color) = color else { return Paint::None };
-        let styled = styled.as_ref().filter(|p| gradients || !p.is_gradient());
+        let styled = styled.as_ref().filter(|p| takes(p));
         styled.and_then(|p| p.copy(to_text)).unwrap_or_else(|| Paint::solid(color))
     };
     // Type without a stroke keeps the stroke's defaults, as its weight is 0.
@@ -3641,7 +3646,7 @@ mod tests {
 
     /// The character style of `s` with its gradients.
     fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
-        super::char_style(s, scale, to_text, true)
+        super::char_style(s, scale, to_text, |_| true)
     }
 
     /// Key 5 of a run's fill or stroke names the art style that paints it: one that paints with a
@@ -3798,6 +3803,46 @@ mod tests {
             assert_eq!(attrs(&format!("/56 false /53 {}", black(name))).0, Some(serde_json::json!(Paint::None)), "{name}");
         }
         assert!(!graded.left_out(), "a style asks for no copy of a gradient");
+        let dots = TypePaint::of(dots_at((1.0, 2.0)), 0);
+        let paints = HashMap::from([("Dots".to_string(), dots.clone())]);
+        let char_sheets = vec![read(format!("/0 (Title) /6 << /53 {} >>", black("Dots")).as_bytes()).unwrap()];
+        let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
+        let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new());
+        assert_eq!(defs.len(), 1);
+        assert!(!dots.left_out(), "nor of a pattern");
+    }
+
+    /// The later frames of a thread hold no text, so making them takes no copy of a pattern or of a
+    /// swatch's name from the file's room: with room for one copy, the frame that holds the story
+    /// gets the paint after ten others were made.
+    #[test]
+    fn the_later_frames_of_a_thread_take_no_room_for_their_paints() {
+        let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink!".into()), tint: 1.0 };
+        for paint in [dots_at((10.0, 20.0)), ink] {
+            let one = TypePaint::of(paint.clone(), 4);
+            let mut st = story("type", &[0.0], &Para::default());
+            st.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX); 11];
+            st.runs[0].1.fill_paint = Some(one.clone());
+            let fill = |frame: usize| {
+                let Some(NodeKind::Text(t)) = st.node(NodeId(1), frame, (0.0, 0.0), Affine::IDENTITY).map(|n| n.kind) else {
+                    panic!("frame {frame}")
+                };
+                t.runs[0].style.fill.clone()
+            };
+            for frame in 1..11 {
+                assert!(matches!(fill(frame), Paint::Solid { swatch: None, .. }), "frame {frame} of {paint:?}");
+            }
+            assert_eq!(fill(0), paint);
+            assert!(!one.left_out(), "{paint:?}");
+            // A blank story's later frame, which can be left alone in the document, keeps its paint.
+            let mut blank = story("   ", &[0.0], &Para::default());
+            blank.frames = st.frames.clone();
+            blank.runs[0].1.fill_paint = Some(type_paint(paint.clone()));
+            let Some(NodeKind::Text(t)) = blank.blank_frame_node(NodeId(1), 1, (0.0, 0.0), Affine::IDENTITY, false).map(|n| n.kind) else {
+                panic!("a blank frame")
+            };
+            assert_eq!(t.runs[0].style.fill, paint);
+        }
     }
 
     /// The runs read from a file share the paint of the style they name, and the text objects made
