@@ -1479,8 +1479,9 @@ while a long call runs (#2165, #2171, #2172):
   gets no reply.** A running export, flatten, bake or render notices at its next checkpoint (between pages
   and artboards, between 3D assets, between flattened groups, while drawing objects), returns, and writes nothing: the
   document is exactly as it was and the engine is free for the next call. `assets.export3D` writes the
-  files of an export together: a cancel that comes once it has begun to write them does not stop it, and
-  its reply is dropped all the same, so look in the output folder to see whether the files are there.
+  files of an export together: a cancel that comes before the first one is in place leaves none of them. A
+  later one does not stop the rest, and its reply is dropped all the same, so look in the output folder to
+  see whether the files are there.
   `object.pushTogether` checks
   while it follows and places outlines, and once more before it moves anything. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints

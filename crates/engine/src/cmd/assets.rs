@@ -365,11 +365,12 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     cancel::check()?;
     create_dir(dir)?;
     cancel::check()?;
-    // The files belong together: a cancel that comes now does not stop between them.
+    // The files belong together: a cancel stops the first one until it is put in place, and none
+    // of the others.
     let token = cancel::CancelToken::new();
-    for (path, (_, bytes)) in paths.iter().zip(&made.files) {
-        let lossy = lossy.as_ref().map(|source| (source, C));
-        if !cancel::scope(&token, None, || super::fileio::write_export_file(path, bytes, s.replace_check.as_ref(), lossy))? {
+    for (i, (path, (_, bytes))) in paths.iter().zip(&made.files).enumerate() {
+        let write = || super::fileio::write_export_file(path, bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)));
+        if !(if i == 0 { write() } else { cancel::scope(&token, None, write) })? {
             return Ok(replaces_reply(std::slice::from_ref(path)));
         }
     }

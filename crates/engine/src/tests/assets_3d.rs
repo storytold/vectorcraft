@@ -1197,6 +1197,38 @@ fn a_3d_export_canceled_before_its_first_write_leaves_no_file() {
     assert!(!out.exists(), "a canceled export makes no folder");
 }
 
+/// A cancel that comes while the first file is written, here when the command asks once more whether
+/// to replace the one at its path, keeps every file that is there.
+#[test]
+fn a_3d_export_canceled_during_its_first_write_keeps_the_files_there() {
+    let mut s = session();
+    let ids = [10.0, 100.0].map(|x| extruded(&mut s, x, "Box"));
+    run(&mut s, "assets.add3D", json!({"ids": ids}));
+    let dir = vectorcraft_testkit::TempDir::new("mesh-write-cancel");
+    let params = json!({"folder": dir.to_str().unwrap()});
+    let r = run(&mut s, "assets.export3D", params.clone());
+    let paths: Vec<_> = r["files"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+    assert!(paths.len() > 1, "{paths:?}");
+    for path in &paths {
+        std::fs::write(path, b"before").unwrap();
+    }
+    let token = CancelToken::new();
+    let (canceled, asked) = (token.clone(), std::sync::Mutex::new(vec![]));
+    s.replace_check = Some(std::sync::Arc::new(move |path| {
+        let mut asked = asked.lock().unwrap();
+        if asked.iter().any(|p| p == path) {
+            canceled.cancel();
+        }
+        asked.push(path.to_string());
+        false
+    }));
+    let r = cancel::scope(&token, None, || s.execute("assets.export3D", &params));
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap(), b"before", "{path}");
+    }
+}
+
 #[test]
 fn only_graphics_that_draw_count_as_textures() {
     let parts_of = |s: &Session, asset: u64| {

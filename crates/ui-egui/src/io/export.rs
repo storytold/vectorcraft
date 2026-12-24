@@ -794,7 +794,7 @@ pub(crate) fn exports_in_background(app: &VectorcraftApp) -> bool {
 /// those that are there, as a save asks ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`,
 /// or comes once the background thread gets to the export. 3D assets are made before that question,
 /// since their files' names come from the meshes, and are written together: Cancel leaves none of
-/// their files, or arrives when the first is being written and stops nothing.
+/// their files, or comes once the first is there and stops nothing.
 pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
     export_files_then(app, id, params, None, None)
 }
@@ -912,14 +912,14 @@ fn create_export_folder(folder: &str) -> Result<(), String> {
 }
 
 /// Runs `commit`, the write of one staged file, unless the export has been canceled. The file
-/// writers stop at a cancel themselves. With `together`, for a file written together with others,
-/// one that comes from now on does not stop it, nor does one that came once some of them were
-/// `begun`.
+/// writers stop at a cancel themselves until the file is put in place. For a file written `together`
+/// with others, once the first of them is there (`begun`), a cancel does not stop it.
 fn commit_file<R>(together: bool, begun: bool, commit: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
-    if !(together && begun) {
-        cancel::check().map_err(|e| e.to_string())?;
+    if together && begun {
+        return cancel::scope(&cancel::CancelToken::new(), None, commit);
     }
-    if together { cancel::scope(&cancel::CancelToken::new(), None, commit) } else { commit() }
+    cancel::check().map_err(|e| e.to_string())?;
+    commit()
 }
 
 /// Where a prepared export goes.

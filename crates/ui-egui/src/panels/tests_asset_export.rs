@@ -2092,13 +2092,14 @@ fn a_3d_export_is_made_in_the_background_from_the_document_as_it_was() {
     }
 }
 
-/// Cancel before an export of 3D assets writes its first file, waiting or with its meshes made,
-/// leaves no file and no folder. Once the first file is being written, every file is.
+/// Cancel before an export of 3D assets puts its first file in place leaves no file: waiting or
+/// with its meshes made, which leaves no folder either, or while it writes that file. Once the first
+/// file is there, every file is written.
 #[test]
 fn a_canceled_3d_export_writes_none_of_its_files_or_all() {
     use std::sync::{Arc, Mutex};
     use vectorcraft_engine::cmd::fileio::progress::Progress;
-    for (joint, when) in [(false, "waiting"), (false, "made"), (false, "writing"), (true, "waiting"), (true, "made"), (true, "writing")] {
+    for (joint, when) in [false, true].into_iter().flat_map(|joint| ["waiting", "made", "writing", "written"].map(|when| (joint, when))) {
         let case = format!("joint: {joint}, {when}");
         let dir = vectorcraft_testkit::TempDir::new("mesh-cancel");
         let out = dir.join("new");
@@ -2122,11 +2123,15 @@ fn a_canceled_3d_export_writes_none_of_its_files_or_all() {
                 std::path::Path::new(p).exists()
             }));
         }
-        if when == "writing" {
+        if when == "writing" || when == "written" {
             let create = app.services.write_new.clone().unwrap();
             app.services.write_new = Some(Arc::new(move |p, b| {
+                if when == "writing" {
+                    cancel();
+                }
+                let made = create(p, b);
                 cancel();
-                create(p, b)
+                made
             }));
         }
         if joint {
@@ -2151,11 +2156,11 @@ fn a_canceled_3d_export_writes_none_of_its_files_or_all() {
         }
         jobs.run(&mut app);
         let there = ["Box.usda", "Crate.usda"].map(|name| out.join(name).exists());
-        assert_eq!(there, [when == "writing"; 2], "{case}: {}", app.ui.status);
+        assert_eq!(there, [when == "written"; 2], "{case}: {}", app.ui.status);
         assert!(!out.join("1x").join("Flat.png").exists(), "{case}");
-        assert_eq!(out.exists(), when == "writing", "{case}");
-        // Only the export of meshes alone was complete when the cancel came.
-        let canceled = joint || when != "writing";
+        assert_eq!(out.exists(), when.starts_with("writ"), "{case}");
+        // Only the meshes alone are the whole export, which a cancel once their first file is there does not stop.
+        let canceled = joint || when != "written";
         assert_eq!(app.ui.status == crate::io::EXPORT_CANCELLED, canceled, "{case}: {}", app.ui.status);
         let journaled = app.session.journal.since(steps).iter().filter(|(id, _)| id.starts_with("assets.export")).count();
         assert_eq!(journaled, usize::from(!canceled), "{case}");
