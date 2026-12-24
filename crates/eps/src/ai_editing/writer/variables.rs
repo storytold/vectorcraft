@@ -170,15 +170,17 @@ impl Writer<'_> {
     /// masks' art, pattern tiles), and the widened pieces written in place of them
     /// ([`Self::warp_pieces`]). In a live envelope's contents only type directly in them is, to
     /// text variables (not type in a group inside them): the reader binds them to the type it makes
-    /// the envelope's contents of again.
+    /// the envelope's contents of again. Type written with an art style is bound on the `%_` lines
+    /// that hold it ([`Self::bound_type`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool) -> Vec<String> {
         let doc = self.doc;
         let Some(names) = doc.variables.bindings.get(&n.id) else { return vec![] };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         let in_contents = contents.is_some();
-        let own = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
-        if (!in_contents && (self.nest > 0 || self.hidden > 0)) || !doc.node(n.id).is_some_and(|d| std::ptr::eq(d, own)) {
+        let written = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
+        let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && doc.node(n.id).is_some_and(|d| std::ptr::eq(d, written));
+        if !own && self.bound_type != Some(n.id) {
             return vec![];
         }
         let fits = |name: &&String| match doc.variables.variable(name).map(|v| v.kind) {
