@@ -747,6 +747,24 @@ impl Document {
         self.editable_read = Some((Arc::new(doc), art));
     }
 
+    /// This document of a placed file's read and the art it shows, `art`, as the file's own Don't
+    /// Fill Open Paths draws them ([`Self::with_open_fills_hidden`]). When that takes fills away, the
+    /// document keeps the art with them for editable copies ([`Self::keep_editable_read`]).
+    pub fn read_with_open_fills_hidden(self, art: Node) -> (Document, Node) {
+        let shown = match self.with_open_fills_hidden() {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(drawn) => {
+                let shown = drawn.with_open_fills_hidden_in(&art).into_owned();
+                Some((drawn, shown))
+            }
+        };
+        let Some((mut drawn, shown)) = shown else { return (self, art) };
+        if drawn.editable_read.is_none() {
+            drawn.keep_editable_read(self, Arc::new(art));
+        }
+        (drawn, shown)
+    }
+
     /// Make this output document's verified reads available while measuring and drawing it.
     pub fn use_prepared_placed_reads(&self) -> PlacedReadScope {
         let prepared = PreparedScopeReads { verified: self.prepared_placed.clone(), collected: None };
@@ -2456,6 +2474,30 @@ mod tests {
         let NodeKind::PlacedDocument(p) = &n.kind else { panic!("not a placed document") };
         let art = p.art(n);
         assert_eq!(art.first().and_then(Node::geometric_bounds), Some(Rect::new(10.0, 10.0, 90.0, 50.0)));
+    }
+
+    /// A placed document that clips does so by its frame; in a blend that clips, by its art, also
+    /// where it is the hidden clipping path of a nested clip group.
+    #[test]
+    fn a_placed_document_in_a_live_clipping_path_clips_by_its_art() {
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0));
+        let art = Node::group(NodeId(50), vec![Arc::new(Node::path(NodeId(51), square, crate::Appearance::default_art()))]);
+        let p = placed("live-clip-art");
+        prime(&p, Arc::new(b"live-clip-art".to_vec()), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let node = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(p)));
+        let hidden = Node { visible: false, ..node.clone() };
+        let nested = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(hidden)], clip: true });
+        let bounds = |n: &Node| {
+            let shapes = n.clip_shapes(None);
+            assert_eq!(shapes.len(), 1);
+            craft_geom::Shape::bounding_box(&shapes[0].0)
+        };
+
+        assert_eq!(bounds(&node), Rect::new(10.0, 10.0, 90.0, 50.0), "the frame");
+        for key in [node, nested] {
+            let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            assert_eq!(bounds(&clip), Rect::new(30.0, 20.0, 50.0, 30.0), "the square in the file, placed at twice its size");
+        }
     }
 
     /// Letting go of a cached read changes [`reads_revision`] as keeping one does: the art the

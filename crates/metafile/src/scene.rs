@@ -90,6 +90,11 @@ pub(crate) enum Op {
         path: BezPath,
         pen: Pen,
     },
+    /// An open path that Document Setup leaves unfilled and nothing else paints: its outline, for
+    /// the formats that hold an unpainted path.
+    Unpainted {
+        path: BezPath,
+    },
     /// An image: its pixel space (0..w, 0..h) maps into the document by `xf`; its alpha times
     /// `opacity`.
     Image {
@@ -110,7 +115,7 @@ impl Op {
     /// Place this operation, drawn in the space of a pattern's tile, by the tile's placement `m`.
     fn place(&mut self, m: Affine) {
         match self {
-            Op::Fill { path, .. } | Op::Clip { path, .. } => path.apply_affine(m),
+            Op::Fill { path, .. } | Op::Clip { path, .. } | Op::Unpainted { path } => path.apply_affine(m),
             Op::Stroke { path, pen } => {
                 path.apply_affine(m);
                 let k = m.determinant().abs().sqrt();
@@ -485,6 +490,9 @@ impl<'a> Scene<'a> {
         if bp.elements().is_empty() {
             return;
         }
+        if n.appearance.keeps_outline() {
+            self.ops.push(Op::Unpainted { path: bp.clone() });
+        }
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
             let painted = self.painted;
@@ -668,13 +676,21 @@ impl<'a> Scene<'a> {
     /// gradients' images would pass [`MAX_GRADIENT_PIXELS`] in all; from then on every gradient is.
     fn gradient(&mut self, bp: &BezPath, rule: FillRule, g: &GradientPaint, opacity: f32, bounds: Rect) -> bool {
         let area = bp.bounding_box().intersect(self.region);
-        let long = area.width().max(area.height());
-        if !(long > 1e-9 && long.is_finite()) {
-            return true;
-        }
         // As fine across and down as the size a tile's placement draws the image at asks for.
         let [a, b, c, d, ..] = self.placed.as_coeffs();
         let (width, height) = (area.width() * a.hypot(b), area.height() * c.hypot(d));
+        if !(width.max(height) > 1e-9 && area.is_finite() && width.is_finite() && height.is_finite()) {
+            return true;
+        }
+        // The gradient of a tiny tile is sampled enlarged: one this short counts as having no length.
+        let side = area.width().max(area.height());
+        let up = if side < 1e-6 { side.recip() } else { 1.0 };
+        let enlarged = |p: Point| (p.to_vec2() * up).to_point();
+        let large = |r: Rect| Rect::from_points(enlarged(r.origin()), enlarged(Point::new(r.x1, r.y1)));
+        let painted = painted_box(large(bounds));
+        if painted.is_none() && g.gradient.kind == GradientKind::Freeform {
+            return true;
+        }
         let k = (self.doc.raster_effects_ppi / 72.0).min(MAX_GRADIENT_PX / width.max(height));
         let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
         let (cols, rows) = (along(width), along(height));
@@ -684,12 +700,21 @@ impl<'a> Scene<'a> {
             return false;
         }
         self.gradient_px_left -= px;
-        let pixels: Vec<u8> = if g.gradient.kind == GradientKind::Freeform {
-            let Some(b) = painted_box(bounds) else { return true };
-            let field = g.freeform_on(b).model_field(spread_scale(b));
-            field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
+        let pixels: Vec<u8> = if let Some(b) = painted.filter(|_| g.gradient.kind == GradientKind::Freeform) {
+            let mut placed = g.freeform_on(b);
+            if up != 1.0 && g.has_freeform_points() {
+                placed.to_mut().transform(Affine::scale(up));
+            }
+            let field = placed.model_field(spread_scale(b));
+            field.display_grid(large(area), cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect()
         } else {
             let geom = g.resolve(bounds);
+            let geom = vectorcraft_color::GradientGeom {
+                start: enlarged(geom.start),
+                end: enlarged(geom.end),
+                focal: geom.focal.map(enlarged),
+                aspect: geom.aspect,
+            };
             let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
             let (sample, spread) = (shown.gradient.sampler(), g.gradient.spreader());
             let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
@@ -697,7 +722,7 @@ impl<'a> Scene<'a> {
                 .flat_map(|i| {
                     let (x, y) = (i % usize::from(cols), i / usize::from(cols));
                     let p = Point::new(area.x0 + (x as f64 + 0.5) * cw, area.y0 + (y as f64 + 0.5) * ch);
-                    let t = spread(geom.param_at(g.gradient.kind, p));
+                    let t = spread(geom.param_at(g.gradient.kind, enlarged(p)));
                     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
                     let (c, a) = sample(t as f32);
                     c.to_rgba8(a)
