@@ -921,7 +921,8 @@ fn expanding_a_compound_whose_copies_carry_a_shadow_keeps_its_hidden_paint() {
         let [painted, fill, stroke, art] = copy.children().unwrap().as_slice() else {
             panic!("the fill, both hidden rows and the brush art: {:?}", copy.children().unwrap().len())
         };
-        assert!(painted.appearance.items.iter().all(AppearanceItem::visible));
+        let painted_rows = &painted.appearance.items;
+        assert!(!painted_rows.is_empty() && painted_rows.iter().all(AppearanceItem::visible));
         for (kept, row) in [fill, stroke].into_iter().zip(&hidden) {
             assert_eq!(kept.appearance.items, std::slice::from_ref(row), "the hidden row stays as it was");
             assert_eq!(kept.path_data(), painted.path_data(), "on the copy's own area");
