@@ -36,7 +36,7 @@ pub(super) use blends::unbaked_blends;
 pub(super) use brushes::BRUSHES;
 pub(super) use copies::instance_ids;
 #[cfg(test)]
-pub(super) use copies::{COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE};
+pub(super) use copies::{COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE, TYPE_OUTLINED};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 pub(super) use meshes::own_meshes;
@@ -97,7 +97,7 @@ const GROUPED_LAYER: &str =
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, and copies of symbol, brush and pattern art past 4,000,000 anchor points in all, are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, and copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -235,16 +235,19 @@ pub(super) struct Writer<'a> {
     undistorted_groups: bool,
     /// How many copies of art that repeats in the data the art being written is in: the art of a
     /// symbol instance or an inline graphic written as that art, the pieces of a stroke of a brush
-    /// with art of its own and a pattern's tiles. The anchors of the paths in it are charged
-    /// ([`Self::take_art`]).
+    /// with art of its own and a pattern's tiles. The anchors of the paths in it, and the bytes of the
+    /// text of the type in it ([`vectorcraft_brush::type_size`]), are charged ([`Self::take_art`]).
     copied: u32,
-    /// The anchors of such copies written so far, and of those in the definitions written.
+    /// The anchors and bytes of text of such copies written so far, and of those in the definitions
+    /// written.
     copied_anchors: usize,
     definition_copied_anchors: usize,
-    /// The anchors of the paths made for copies and left out for [`Self::max_copied_anchors`].
+    /// The anchors and bytes of text of the paths and type made for copies and left out for
+    /// [`Self::max_copied_anchors`].
     refused_anchors: usize,
-    /// The anchors of the copies made, and the objects of the pieces of brushes among them, written or
-    /// not ([`Self::copy_left_out`]).
+    /// The anchors and bytes of text of the copies made, the anchors of the outlines made of their
+    /// type, and the objects of the pieces of brushes among them, written or not
+    /// ([`Self::copy_left_out`], [`Self::outlines_made`]).
     made_anchors: usize,
     /// The boxes of the symbols' art, once objects are measured ([`Self::cut_away`]).
     symbol_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
@@ -2029,11 +2032,11 @@ impl<'a> Writer<'a> {
             return self.outlined_text(n, xy);
         }
         // The stub's objects ([`texts::stub_objects`], [`Self::take_objects`]), and the copy the
-        // reader reads of it in an envelope's dictionary; without room for them, the type is left
-        // out before its story goes into the text document.
+        // reader reads of it in an envelope's dictionary; without room for them, or in a copy of art
+        // for its text, the type is left out before its story goes into the text document.
         let stub = texts::stub_objects(t) + usize::from(contents.is_some_and(|contents| contents.copied));
         let copied_anchors = self.copied_anchors;
-        if !self.take_art(stub, texts::stub_anchors(t)) {
+        if !self.take_art(stub, texts::stub_anchors(t).saturating_add(vectorcraft_brush::type_size(t))) {
             return;
         }
         let copied_anchors = self.copied_anchors - copied_anchors;
@@ -2101,8 +2104,16 @@ impl<'a> Writer<'a> {
     /// strikethrough, its color glyphs, and the object's own fills and strokes; then its inline
     /// graphics as their symbols' art where the layout places them, as the PDF page draws them;
     /// last, with text wrap options, the rectangle of its bounds ([`Self::wrap_bounds`]). The group
-    /// has the type's transparency `xy`.
+    /// has the type's transparency `xy`. In a copy of art, type whose glyphs don't all fit the limit
+    /// on its anchors is left out whole, before it is laid out where that is known
+    /// ([`Self::outlines_left_out`]), and type cut away whole is passed over.
     fn outlined_text(&mut self, n: &Node, xy: Xy) {
+        if self.copied > 0 && (self.cut_away(n) || self.outlines_left_out(n)) {
+            return;
+        }
+        let (start, gs, charged, refused) = (self.body.len(), self.gs, self.charges(), self.refused_anchors);
+        let (bound, assets) = (self.bound.len(), self.asset_order.len());
+        let (texts, defined) = (self.texts.written(), self.defined_symbols.len());
         if !self.open_group("u") {
             return;
         }
@@ -2121,6 +2132,8 @@ impl<'a> Writer<'a> {
             None => n.clone(),
         };
         let state = self.state;
+        #[cfg(test)]
+        TYPE_OUTLINED.with(|c| c.set(c.get() + 1));
         let outlined = vectorcraft_effects::outline_text(&node);
         let pieces = outlined.as_ref().and_then(|o| o.children()).map(Vec::as_slice).unwrap_or_default();
         // The object's fills and strokes above the Characters row, when they paint, are the last
@@ -2131,10 +2144,9 @@ impl<'a> Writer<'a> {
             pieces.len() > glyphs
         };
         let (under, over) = pieces.split_at(pieces.len() - usize::from(above));
-        for c in under {
-            self.node(c);
-        }
-        if let Some(t) = resolved.as_ref().filter(|_| self.nest < MAX_NEST && !self.cut_away(n)) {
+        let anchors = self.outlines_made(pieces);
+        let mut whole = self.glyphs(under);
+        if let Some(t) = resolved.as_ref().filter(|_| whole && self.nest < MAX_NEST && !self.cut_away(n)) {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
@@ -2158,8 +2170,20 @@ impl<'a> Writer<'a> {
                 self.nest -= 1;
             }
         }
-        for c in over {
-            self.node(c);
+        whole = whole && self.glyphs(over);
+        if !whole {
+            let lines = self.body.split_off(start);
+            self.give_back(charged, &lines);
+            self.bound.truncate(bound);
+            self.assets_back(assets);
+            // The stories of its inline graphics' type go with it, unless a definition written since,
+            // which stays, may name some of them.
+            if self.defined_symbols.len() == defined {
+                self.texts.take_back(texts);
+            }
+            (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
+            self.refuse_outlines(refused, anchors);
+            return;
         }
         // Type wraps by its bounds.
         self.wrap_moved = self.wrap_on_bounds(n, state);

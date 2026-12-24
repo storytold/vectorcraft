@@ -257,9 +257,11 @@ private editing data. VectorCraft:
   copy of it (in the art written for a symbol instance or a live object, or made by a Transform effect), each patch
   counts as one, as does each patch of the meshes that stand for a gradient along or across a stroke in distorted art.
   The paths written as copies of the art of a symbol, a brush or a pattern hold up to 4,000,000 anchors in all, which
-  is 400 copies of a path of 10,000 anchors or 40 of one of 100,000. Copies past that are left out with a warning,
-  together with any type and images in them. The document's own paths and opacity masks don't count toward it, nor do
-  the copies a Transform effect, a Repeater or a blend makes.
+  is 400 copies of a path of 10,000 anchors or 40 of one of 100,000. A byte of the text of type in a copy (one for an
+  English letter, three for most Japanese characters) counts as an anchor, and type written as its outlines counts by
+  their anchors. Copies past the limit are left out with a warning, together with any type and images in them. The
+  document's own paths, type and opacity masks don't count toward it, nor do the copies a Transform effect, a Repeater
+  or a blend makes.
   A mesh in art cut to a clipping object that isn't a path is written whole, in a clipping group of the region it is cut
   to. The group leaves out the parts of the region whose boxes don't meet the mesh's box grown by its own width and
   height on every side, and parts with more than 1,000 anchors in all are cut to that grown box. A mesh with no part of

@@ -5,13 +5,17 @@
 //! holds them, but a symbol instance written as its art, an inline graphic, a brushed stroke written
 //! as its brush's art and a pattern fill written as its tiles repeat the paths of one symbol, brush or
 //! pattern. The anchors of these copies have a limit of their own ([`MAX_COPIED_ANCHORS`]), which the
-//! document's own art doesn't count against. The copies a Transform effect, a Repeater or a blend
-//! makes of an object count as the document's own art, as does the art of a symbol instance in it
-//! where baking gives a copy an id of its own.
+//! document's own art doesn't count against. The type in a copy counts too: by the bytes of its text
+//! ([`type_size`]) where it is written as type, and by the anchors of its outlines where it is written
+//! as those. The copies a Transform effect, a Repeater or a blend makes of an object count as the
+//! document's own art, as does the art of a symbol instance in it where baking gives a copy an id of
+//! its own.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
+use vectorcraft_brush::type_size;
 use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, TextKind};
@@ -28,8 +32,15 @@ pub(in crate::ai_editing) const MAX_COPIED_ANCHORS: usize = 4_000_000;
 /// Copies are made and not written when they don't fit, or when a clipping object cuts them away.
 const MADE_LIMITS: usize = 4;
 
+/// The anchors that the outlines of a byte of text are taken to hold before the text is laid out,
+/// for type written as its outlines. It only decides whether a copy is still laid out once room is
+/// scarce ([`Writer::last_room`]); what is charged is what is written.
+const OUTLINE_ANCHORS: usize = 32;
+
 #[cfg(test)]
 thread_local! {
+    /// How many type objects have been laid out on this thread, to be written as their outlines.
+    pub(in crate::ai_editing) static TYPE_OUTLINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`MAX_COPIED_ANCHORS`] for the writers made on this thread.
     pub(in crate::ai_editing) static COPIED_ANCHOR_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_COPIED_ANCHORS) };
     /// How many times the art of a symbol's or pattern's definition has been written on this thread.
@@ -191,28 +202,34 @@ impl Region {
 
 /// The anchors and mesh points that art holds, which a copy of it copies: those of its paths and of
 /// the frames and paths its type is in or on, which the writer charges ([`Writer::take_art`]), those of
-/// its meshes, envelopes, blend spines and text wraps, which it doesn't, and all of those of its
-/// opacity masks' art. Art with more than `most` charged, or more than `all` of both, isn't counted
-/// further.
+/// its meshes, envelopes, blend spines and text wraps, which it doesn't, the size of its type
+/// ([`type_size`]), and all of those of its opacity masks' art. Art that is charged more than `most`
+/// ([`Self::written`]), or that holds more than `all` ([`Self::made`]), isn't counted further.
 struct Held {
     charged: usize,
     other: usize,
+    typed: usize,
     most: usize,
     all: usize,
 }
 
 impl Held {
     fn new(most: usize, all: usize) -> Self {
-        Self { charged: 0, other: 0, most, all }
+        Self { charged: 0, other: 0, typed: 0, most, all }
     }
 
-    /// The anchors and mesh points counted, charged or not.
+    /// The anchors, mesh points and bytes of type counted, charged or not.
     fn made(&self) -> usize {
-        self.charged.saturating_add(self.other)
+        self.charged.saturating_add(self.other).saturating_add(self.typed)
+    }
+
+    /// What a copy written with its type as type is charged.
+    fn written(&self) -> usize {
+        self.charged.saturating_add(self.typed)
     }
 
     fn done(&self) -> bool {
-        self.charged > self.most || self.made() > self.all
+        self.written() > self.most || self.made() > self.all
     }
 
     /// Count `n` with its opacity mask.
@@ -239,6 +256,7 @@ impl Held {
                     TextKind::Area { frame } => anchor_count(&frame.subpaths),
                     TextKind::OnPath { path, .. } => anchor_count(&path.subpaths),
                 };
+                self.typed = self.typed.saturating_add(type_size(t));
                 (frame, anchor_count(t.wrap.iter().flat_map(|w| &w.path.subpaths)))
             }
             NodeKind::Envelope { kind, .. } => match &**kind {
@@ -335,21 +353,63 @@ impl Writer<'_> {
         let Some(room) = self.last_room() else { return false };
         let mut held = Held::new(room, usize::MAX);
         held.art(n);
-        held.charged > room && !self.cut_away(n) && self.path_left_out(held.charged)
+        held.written() > room && !self.cut_away(n) && self.path_left_out(held.written())
     }
 
-    /// The anchors and mesh points that a copy of `art` holds ([`Held`]), up to the limit on the anchors
-    /// of copies, or `None` when it is left out before it is made: its paths hold more than fit and it
-    /// is no longer tried ([`Self::last_room`]), or it holds any anchor or point once the copies made
-    /// hold [`MADE_LIMITS`] times as many as may be written. It is then counted as left out, whatever
-    /// else than paths it holds.
+    /// Whether the type `n` in a copy, which would be written as its outlines, is left out before it
+    /// is laid out: its outlines are taken to hold more anchors than fit ([`OUTLINE_ANCHORS`]) and it is
+    /// no longer tried ([`Self::last_room`]). It is then counted as left out.
+    pub(super) fn outlines_left_out(&mut self, n: &Node) -> bool {
+        let NodeKind::Text(t) = &n.kind else { return false };
+        self.path_left_out(type_size(t).saturating_mul(OUTLINE_ANCHORS))
+    }
+
+    /// The anchors of `pieces`, the outlines of type. In a copy of art they count as made.
+    pub(super) fn outlines_made(&mut self, pieces: &[Arc<Node>]) -> usize {
+        if self.copied == 0 {
+            return 0;
+        }
+        let mut held = Held::new(usize::MAX, usize::MAX);
+        for n in pieces {
+            held.node(n);
+        }
+        self.made_anchors = self.made_anchors.saturating_add(held.made());
+        held.made()
+    }
+
+    /// Write `pieces`, outlines of type. False once one of them in a copy of art is left out for its
+    /// anchors.
+    pub(super) fn glyphs(&mut self, pieces: &[Arc<Node>]) -> bool {
+        let left_out = self.left_out_anchors;
+        for n in pieces {
+            self.node(n);
+            if self.copied > 0 && self.left_out_anchors != left_out {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The outlines of type, of `anchors` anchors, were made for a copy and didn't all fit, so none of
+    /// them is written. They count as one path left out since the anchors left out were `before`.
+    pub(super) fn refuse_outlines(&mut self, before: usize, anchors: usize) {
+        let most = self.max_copied_anchors;
+        let pieces = self.refused_anchors.min(before.saturating_add(most));
+        self.refused_anchors = pieces.max(before.saturating_add(anchors.min(most)));
+    }
+
+    /// The anchors, mesh points and bytes of type that a copy of `art` holds ([`Held`]), up to the limit
+    /// on the anchors of copies, or `None` when it is left out before it is made: its paths and type hold
+    /// more than fits ([`Held::written`]) and it is no longer tried ([`Self::last_room`]), or it holds
+    /// any of these once the copies made hold [`MADE_LIMITS`] times as many as may be written. It is then
+    /// counted as left out, whatever else it holds.
     pub(super) fn copy_in_room<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>) -> Option<usize> {
         let (all, room) = (self.max_copied_anchors, self.last_room());
-        let mut held = Held::new(room.unwrap_or(all), all);
+        let mut held = Held::new(room.unwrap_or(usize::MAX), all);
         for n in art {
             held.node(n);
         }
-        if room.is_some_and(|room| held.charged > room) || (self.made_room() == 0 && held.made() > 0) {
+        if room.is_some_and(|room| held.written() > room) || (self.made_room() == 0 && held.made() > 0) {
             self.leave_out(true);
             return None;
         }
@@ -363,16 +423,27 @@ impl Writer<'_> {
         self.made_anchors >= self.max_copied_anchors || self.last_room().is_some()
     }
 
-    /// Whether the region the art is cut to cuts `n` away whole ([`Self::made_many`]).
+    /// Whether the region the art is cut to cuts `n` away whole ([`Self::made_many`]). Type counts as
+    /// cut away only when the ink of its letters, which can stand out of the frame or lines it is
+    /// measured by, was measured.
     pub(super) fn cut_away(&mut self, n: &Node) -> bool {
         if !self.made_many() {
             return false;
         }
+        let ink = match &n.kind {
+            NodeKind::Text(t) => {
+                let Some(ink) = t.ink() else { return false };
+                let paint = t.char_paint_reach() + n.appearance.outset();
+                ink.map(|r| t.xf.transform_rect_bbox(r).inflate(paint, paint))
+            }
+            _ => None,
+        };
         let Some(region) = self.clip.as_ref().and_then(Region::new) else { return false };
         let doc = self.doc;
         let boxes = self.symbol_boxes.take().filter(|b| std::ptr::eq(b.document(), doc)).unwrap_or_else(|| doc.symbol_boxes());
         let reach = vectorcraft_render::painted_bounds_with(&boxes, n);
         self.symbol_boxes = Some(boxes);
+        let reach = reach.map(|r| ink.map_or(r, |ink| r.union(ink)));
         reach.is_some_and(|r| !region.meets(r))
     }
 
