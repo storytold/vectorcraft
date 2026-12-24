@@ -15171,6 +15171,11 @@ fn with_edges(text: &str, edges: &str) -> String {
     text.replace(LEFT_EDGE, edges)
 }
 
+/// `art` in a clip group that shows the box `x0 y0 x1 y1`.
+fn clipped_ops((x0, y0, x1, y1): (f64, f64, f64, f64), art: &str) -> String {
+    format!("q\n{}h\nW\nn\n{art}Q\n", rect_path(x0, y0, x1, y1))
+}
+
 /// The graphs in `doc`'s art, and the series groups tagged in them.
 fn live_graphs(doc: &Document) -> (Vec<Node>, usize) {
     let (mut graphs, mut tagged) = (vec![], 0);
@@ -15333,6 +15338,18 @@ fn graphs_the_model_cant_keep_stay_plain_art() {
         ("the right axis without the bottom one", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), "300 200 m\n300 100 L\n100 105 L\nS\n")),
         ("the right axis, both drawn", with_edges(&live_graph().replace("6 44 Gy", "6 45 Gy"), BOTH_EDGES)),
         ("the left axis, both drawn", with_edges(&live_graph(), BOTH_EDGES)),
+        (
+            "the left axis, a part of the right one drawn",
+            with_edges(&live_graph(), &format!("{LEFT_EDGE}{}", clipped_ops((250.0, 120.0, 320.0, 180.0), RIGHT_EDGE))),
+        ),
+        (
+            // Beside a fill as large as the plot, which the art of a graph takes in.
+            "the axes hidden by a clip group",
+            with_edges(
+                &live_graph(),
+                &format!("{}f\n{}", rect_path(100.0, 100.0, 300.0, 200.0), clipped_ops((150.0, 120.0, 200.0, 180.0), LEFT_EDGE)),
+            ),
+        ),
         ("lines as shapes 0 pt wide", live_graph().replace("%_5 0 0 14 0 1 0 0 6", "%_5 0 0 14 0 1 1 0 0")),
         ("both axes alike, the right one not drawn", live_graph().replace(LIVE_DIALOG, BOTH_DIALOG)),
         ("both axes alike, the left one not drawn", with_edges(&live_graph().replace(LIVE_DIALOG, BOTH_DIALOG), RIGHT_EDGE)),
@@ -15906,7 +15923,8 @@ fn a_graph_with_every_series_on_one_axis_keeps_its_value_axes() {
         assert_eq!(right_look, ("+", "%", TickLength::Full, 3), "{what}");
     }
     // A line on the side without a value axis: a full-length tick mark of the categories, on either side, a
-    // stroked mark of a series, or a frame around the plot.
+    // stroked mark of a series, a frame around the plot, or a line that a clip group hides.
+    let hidden = format!("{LEFT_EDGE}{}", clipped_ops((150.0, 120.0, 200.0, 180.0), RIGHT_EDGE));
     let frame = format!("{LEFT_EDGE}{}S\n", rect_path(100.0, 100.0, 300.0, 200.0));
     let ticks = |style: &str| with_edges(&live_graph().replace(LIVE_STYLE, style).replace("%_0 13 0", "%_0 15 0"), BOTH_EDGES);
     let edge_mark = format!("0 0 0 1 k\n0 0 0 1 K\n{}B\n", rect_path(280.0, 100.0, 300.0, 200.0));
@@ -15915,6 +15933,7 @@ fn a_graph_with_every_series_on_one_axis_keeps_its_value_axes() {
         ("a tick mark on the left", ticks(&on_right), Right),
         ("a mark on the right", live_graph().replacen(&series_bar(140.0), &edge_mark, 1), Left),
         ("a frame around the plot", with_edges(&live_graph(), &frame), Left),
+        ("a hidden line on the right", with_edges(&live_graph(), &hidden), Left),
     ] {
         assert_eq!(one_live_graph(&text).value_axis, side, "{what}");
     }

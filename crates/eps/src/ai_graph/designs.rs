@@ -94,8 +94,8 @@ impl Scales {
                 return Scale { zero: 0.0f64.clamp(lo, hi), range: (hi - lo, hi - lo) };
             }
             // An axis with values from the data holds 0 and the largest value, and goes past the lowest and the
-            // highest one, stacked or not, by less than their distance. Values all about 0 have an axis of 1, and so
-            // may values too large to add up.
+            // highest one, stacked or not, by less than their distance. Values less than 1e-12 apart, 0 among them,
+            // have an axis of 1, whose highest value may round up by a step, and so may values too large to add up.
             let (mut largest, mut stacked) = (0.0f64, 0.0f64);
             for row in &cells {
                 let values = row.iter().zip(&right).filter(|(_, r)| **r == on_right).filter_map(|(v, _)| v.map(f64::abs));
@@ -103,7 +103,18 @@ impl Scales {
                 (largest, stacked) = (largest.max(most), stacked.max(sum));
             }
             let most = stacked * 4.0;
-            Scale { zero: 0.0, range: if stacked < 1e-12 || !most.is_finite() { (0.0, 2.0) } else { (largest, most) } }
+            let range = if !most.is_finite() {
+                (0.0, 2.0)
+            } else if stacked < 5e-13 {
+                // Those above 0 and those below it, stacked, are within 1e-12 of each other.
+                (1.0, 2.0)
+            } else if largest < 1e-12 {
+                // Close enough for an axis of 1, or not, as they are stacked and on which side of 0.
+                (largest, 2.0)
+            } else {
+                (largest, most)
+            };
+            Scale { zero: 0.0, range }
         };
         let scales = [scale(false, g.axis_min.zip(g.axis_max)), scale(true, g.right_axis_min.zip(g.right_axis_max))];
         Self { cells, right, scales }
@@ -435,6 +446,13 @@ mod tests {
         // Eight copies, of values far below 1.
         let mut small = graph(ColumnType::Repeating, &[f64::powi(2.0, -30)]);
         small.series_columns[0].as_mut().unwrap().each = f64::powi(2.0, -33);
+        // Copies that stand for an eighth of each value.
+        let eighths = |values: &[f64]| {
+            let mut g = graph(ColumnType::Repeating, values);
+            g.series_columns[0].as_mut().unwrap().each = values[0] / 8.0;
+            g
+        };
+        let tiny = f64::powi(2.0, -40);
         for (what, g, want) in [
             ("values from the data", one.clone(), 2 + 1),
             ("set values above 0", set(one.clone()), 2 + 9_999),
@@ -447,6 +465,10 @@ mod tests {
             ("beside a value of 1e10 on the other scale", own_scale, 2 + 1),
             ("beside a value of 1e13, too short to repeat", beside(1e13), 2),
             ("values far below 1", small, 2 + 8),
+            ("values about 0 on an axis of 1, too short to repeat", eighths(&[1e-15, 1e-15]), 3),
+            // 1.8e-12 apart, too far for an axis of 1: each column has its eight copies, and the most a column may
+            // have within its end's tolerance.
+            ("values about 0 on both sides of it", eighths(&[tiny, -tiny]), 3 + 2 * (8 + 999)),
         ] {
             let mut copies = Copies::default();
             assert!(copies.take(&g, |_| 8), "{what}");

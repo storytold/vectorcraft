@@ -35,8 +35,8 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    Edges, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_any, draws_design,
-    draws_lines, edges_drawn, edges_without_axis, flat, framed_by, one_stroke, pie_layout, square, stroke_shows,
+    Edges, UNCLIPPED, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_any,
+    draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, members, one_stroke, pie_layout, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -765,16 +765,16 @@ impl Records {
 /// the category axis, drawn on the plot's edges.
 fn draws_axes(art: &Node, plot: Rect, needed: Edges) -> bool {
     let mut drawn = Edges::default();
-    let mut stack = vec![art];
-    while let Some(n) = stack.pop() {
-        // Only shown objects draw the axes, and a path only with a stroke.
+    let mut stack = vec![(art, Some(UNCLIPPED))];
+    while let Some((n, window)) = stack.pop() {
+        // Only shown objects draw the axes, and a path only with a stroke that a clip group doesn't hide.
         if !n.visible || n.opacity <= 0.0 || drawn.cover(needed) {
             continue;
         }
         if stroke_shows(n) {
-            drawn = drawn.with(edges_drawn(n, plot));
+            drawn = drawn.with(edges_drawn(n, plot).shown(n, plot, window));
         }
-        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+        stack.extend(members(n, window));
     }
     drawn.cover(needed)
 }

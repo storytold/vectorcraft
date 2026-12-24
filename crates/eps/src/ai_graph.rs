@@ -349,6 +349,51 @@ impl Edges {
     fn meet(self, other: Self) -> bool {
         (self.left && other.left) || (self.right && other.right) || (self.bottom && other.bottom)
     }
+
+    /// Those of these edges of plot `plot`, along which path `n` has a line, whose line `window` doesn't hide
+    /// whole ([`members`]).
+    pub(crate) fn shown(self, n: &Node, plot: Rect, window: Option<Rect>) -> Self {
+        if self == Self::default() || window.is_none_or(|w| w == UNCLIPPED) {
+            return self;
+        }
+        // How far the stroke reaches past the path, on the side where it reaches the farthest.
+        let past = |(v, g): (Rect, Rect)| [g.x0 - v.x0, g.y0 - v.y0, v.x1 - g.x1, v.y1 - g.y1].into_iter().fold(EDGE, f64::max);
+        let reach = n.visual_bounds().zip(n.geometric_bounds()).map_or(EDGE, past);
+        let line = |x0: f64, y0: f64, x1: f64, y1: f64| in_window(Rect::new(x0, y0, x1, y1).inflate(reach, reach), window);
+        Self {
+            left: self.left && line(plot.x0, plot.y0, plot.x0, plot.y1),
+            right: self.right && line(plot.x1, plot.y0, plot.x1, plot.y1),
+            bottom: self.bottom && line(plot.x0, plot.y1, plot.x1, plot.y1),
+        }
+    }
+}
+
+/// The window of art that no clip group cuts ([`members`]).
+pub(crate) const UNCLIPPED: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+
+/// The members of `n`, itself shown inside `window`, each with the box it is shown inside: for the art of a
+/// clip group, the part of `window` in the box of its clipping path, whatever the path's outline. `None`
+/// inside a clip group with a clipping object that isn't a path, whose art counts as shown.
+pub(crate) fn members(n: &Node, window: Option<Rect>) -> impl Iterator<Item = (&Node, Option<Rect>)> {
+    let children = n.children().map(Vec::as_slice).unwrap_or_default();
+    let clip = match &n.kind {
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => children.first(),
+        _ => None,
+    };
+    let inside = match clip {
+        None => window,
+        Some(c) if matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) => {
+            window.zip(c.clip_box(None)).map(|(w, b)| w.intersect(b))
+        }
+        Some(_) => None,
+    };
+    // The clipping path isn't cut by itself.
+    children.iter().enumerate().map(move |(i, c)| (&**c, if i == 0 && clip.is_some() { window } else { inside }))
+}
+
+/// Whether some of box `b` is inside `window`, or `window` isn't known ([`members`]).
+fn in_window(b: Rect, window: Option<Rect>) -> bool {
+    window.is_none_or(|w| b.x0.max(w.x0) < b.x1.min(w.x1) && b.y0.max(w.y0) < b.y1.min(w.y1))
 }
 
 /// The plot edges the art of graph `g` of `series` series has axis lines on for the reader to keep the graph:
@@ -373,19 +418,23 @@ pub(crate) fn edges_without_axis(g: &GraphSpec) -> Edges {
     Edges { left: g.value_axis == ValueAxisSide::Right, right: g.value_axis == ValueAxisSide::Left, bottom: false }
 }
 
-/// Whether `n` has a stroke that shows.
+/// Whether `n` has a stroke that shows: one of no width draws nothing, and the writers leave it out.
 pub(crate) fn stroke_shows(n: &Node) -> bool {
-    n.appearance.items.iter().any(|it| !it.is_fill() && it.visible() && it.opacity() > 0.0 && !it.paint().is_none())
+    n.appearance.items.iter().any(|it| match it {
+        AppearanceItem::Stroke(s) => s.visible && s.opacity > 0.0 && !s.paint.is_none() && s.width > 0.0 && s.width.is_finite(),
+        AppearanceItem::Fill(_) => false,
+    })
 }
 
 /// Whether `art` draws any of the edges `unwanted` of plot `plot` as a straight line of a shown, stroked, open path
-/// outside its series' groups (the members `series` picks), whose marks may lie on an edge.
+/// outside its series' groups (the members `series` picks), whose marks may lie on an edge. A line that a clip
+/// group hides whole ([`Edges::shown`]) isn't drawn.
 pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn(&Node) -> bool) -> bool {
     if unwanted == Edges::default() {
         return false;
     }
-    let mut stack: Vec<&Node> = art.children().into_iter().flatten().map(|c| &**c).filter(|c| !series(c)).collect();
-    while let Some(n) = stack.pop() {
+    let mut stack: Vec<(&Node, Option<Rect>)> = members(art, Some(UNCLIPPED)).filter(|(c, _)| !series(c)).collect();
+    while let Some((n, window)) = stack.pop() {
         if !n.visible || n.opacity <= 0.0 {
             continue;
         }
@@ -398,11 +447,11 @@ pub(crate) fn draws_any(art: &Node, plot: Rect, unwanted: Edges, series: &dyn Fn
             for sp in path.subpaths.iter().filter(|sp| !sp.closed && !ends(sp)) {
                 sp.to_bezpath_into(&mut open);
             }
-            if edges_along(open.segments(), plot).meet(unwanted) {
+            if edges_along(open.segments(), plot).shown(n, plot, window).meet(unwanted) {
                 return true;
             }
         }
-        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+        stack.extend(members(n, window));
     }
     false
 }
@@ -425,24 +474,27 @@ fn kept_axis_line(rows: &LabelRows) -> Option<(Paint, f64)> {
 
 /// The one stroke of the axis lines and tick marks `art` draws outside its series' groups (the members
 /// `series` picks): of its unfilled paths of level and upright lines, the edges of `plot` given with it
-/// among them. Objects `counts` turns down, as see-through drop shadows may be, are passed
-/// over. `None` when the strokes differ, one is not solid, plain, undashed and knocking out, or an edge
-/// is missing: a graph keeps one stroke for all of its axis lines.
+/// among them. Objects `counts` turns down, as see-through drop shadows may be, and paths that a clip
+/// group hides whole ([`members`]) are passed over. `None` when the strokes differ, one is not solid, plain,
+/// undashed and knocking out, or an edge is missing: a graph keeps one stroke for all of its axis lines.
 pub(crate) fn axis_stroke(
     art: &Node,
     (plot, needed): (Rect, Edges),
     series: &dyn Fn(&Node) -> bool,
     counts: &dyn Fn(&Node) -> bool,
 ) -> Option<(Paint, f64)> {
-    let mut stack: Vec<&Node> = art.children().into_iter().flatten().map(|c| &**c).filter(|c| !series(c)).collect();
+    let mut stack: Vec<(&Node, Option<Rect>)> = members(art, Some(UNCLIPPED)).filter(|(c, _)| !series(c)).collect();
     let mut edges = Edges::default();
     let mut stroke = None;
-    while let Some(n) = stack.pop() {
+    while let Some((n, window)) = stack.pop() {
         if !counts(n) {
             continue;
         }
-        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+        stack.extend(members(n, window));
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { continue };
+        if window.is_some_and(|w| w != UNCLIPPED) && n.visual_bounds().is_some_and(|b| !in_window(b, window)) {
+            continue;
+        }
         let level = |s: PathSeg| matches!(s, PathSeg::Line(l) if (l.p0.x - l.p1.x).abs() <= EDGE || (l.p0.y - l.p1.y).abs() <= EDGE);
         let filled = n.appearance.items.iter().any(|it| it.is_fill() && it.visible() && !it.paint().is_none());
         if filled || !path.to_bezpath().segments().all(level) {
@@ -453,7 +505,7 @@ pub(crate) fn axis_stroke(
         (drawn_line_style(n) && !line.overprint).then_some(())?;
         let this = (line.paint.clone(), line.width);
         (*stroke.get_or_insert_with(|| this.clone()) == this).then_some(())?;
-        edges = edges.with(edges_drawn(n, plot));
+        edges = edges.with(edges_drawn(n, plot).shown(n, plot, window));
     }
     stroke.filter(|_| edges.cover(needed))
 }
@@ -1576,6 +1628,35 @@ pub(crate) mod sample {
         doc
     }
 
+    /// A black line `width` points wide down the plot's right edge, in a clip group that shows the box `clip`
+    /// when there is one.
+    fn right_line(doc: &mut Document, width: f64, clip: Option<Rect>) -> Arc<Node> {
+        let edge = shapes::line(Point::new(300.0, 100.0), Point::new(300.0, 250.0));
+        let line = Arc::new(Node::path(doc.alloc_id(), edge, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width)));
+        let Some(clip) = clip else { return line };
+        let window = path(doc, shapes::rectangle(clip), Paint::None, Paint::None);
+        let mut group = Node::group(doc.alloc_id(), vec![window, line]);
+        if let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut group.kind {
+            *clip = true;
+        }
+        Arc::new(group)
+    }
+
+    /// The column graph [`spec`] changed by `f`, its value axis on the left, with [`right_line`] in the group of
+    /// its axis lines.
+    fn with_right_line(f: &dyn Fn(&mut GraphSpec), width: f64, clip: Option<Rect>) -> Document {
+        let mut doc = Document::new(400.0, 300.0);
+        let mut g = spec(GraphKind::Column);
+        f(&mut g);
+        let mut n = graph(&mut doc, g);
+        let line = right_line(&mut doc, width, clip);
+        let axes = n.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index.is_none()).unwrap();
+        Arc::make_mut(axes).children_mut().unwrap().push(line);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc
+    }
+
     /// Graphs whose series differ in type or axis, or whose axis lines are painted, and whose records read
     /// back whole.
     fn kept_customizations() -> Vec<(&'static str, Document)> {
@@ -1595,7 +1676,15 @@ pub(crate) mod sample {
         // Its lines on both sides of the plot are the left value axis and the last category's tick mark.
         let mut ticked = of(GraphKind::Column, &|g| g.value_axis = ValueAxisSide::Both);
         edit_graphs(&mut ticked, &|g| (g.value_axis, g.category_tick_length) = (ValueAxisSide::Left, TickLength::Full));
+        // A box in the plot, away from its edges.
+        let inside = Some(Rect::new(120.0, 120.0, 180.0, 180.0));
         vec![
+            ("a line of no width on the plot's right edge", with_right_line(&|_| {}, 0.0, None)),
+            ("a line on the plot's right edge that a clip group hides", with_right_line(&|_| {}, 1.0, inside)),
+            (
+                "painted axis lines beside a black one that a clip group hides",
+                with_right_line(&|g| g.label_styles.axis_rows = Some(painted_axes()), 1.0, inside),
+            ),
             ("a full-length category tick mark on the plot's right edge", ticked),
             ("a line in a column graph", of(GraphKind::Column, &|g| g.series_kinds = vec![None, Some(GraphKind::Line)])),
             (
@@ -1692,6 +1781,10 @@ pub(crate) mod sample {
         let layer = shaded.layers[0].id;
         shaded.insert(Some(layer), usize::MAX, n).unwrap();
         vec![
+            (
+                "a line on the plot's right edge that a clip group shows a part of",
+                with_right_line(&|_| {}, 1.0, Some(Rect::new(250.0, 120.0, 320.0, 180.0))),
+            ),
             ("a shadow's level line beside painted axis lines", shaded),
             ("a series of a type that doesn't combine", of(&|g| g.series_kinds = vec![None, Some(GraphKind::Pie)])),
             // The scatter graph draws its one series against the one scale.

@@ -399,7 +399,7 @@ private editing data. VectorCraft:
   ([the specification](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf), printed pp. 109–112
   and 146–158), its table holds at least one number, its art draws the plot's bottom edge and those its value axis is on, the left
   and bottom edges being enough when it has series on both axes (a pie graph's art draws its wedges instead, as below), no axis line
-  is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot, and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
+  is on a left or right edge without a value axis (a frame around the plot isn't one) unless the category tick marks are as long as the plot (a line that a clipping group hides whole, by the box around its clipping path, counts as not drawn), and each series' group is tagged once and paints its marks with one fill and one stroke, which the graph keeps as that series'
   paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
   default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
   beside such markers, such as a dashed one, one whose miter limit cuts off a corner the graph draws pointed, or one
@@ -418,7 +418,9 @@ private editing data. VectorCraft:
   `GD` and `Ge` give a column design's type (vertically scaled, uniformly scaled, repeating or sliding), the
   value one copy stands for and what happens to a repeating design's last copy. Such a definition is a pattern swatch
   too only when art, a palette swatch or an art style uses it. Copies of a repeating design are counted from the value the column
-  starts at, the end of the axis' set values nearest to 0 when they don't hold 0. The copies one graph draws may hold 200,000 objects and those of all graphs in a
+  starts at, the end of the axis' set values nearest to 0 when they don't hold 0. A stacked column counts as many as its
+  whole value needs, wherever the axis starts: 10,005 copies of 1 for a value of 10,005 on an axis from 10,000 to
+  20,000, where a grouped column counts 5. The copies one graph draws may hold 200,000 objects and those of all graphs in a
   file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
   plain art. A customization that gives all series or one a graph style sets their type (any mix of grouped column,
   stacked column, line and area) and the value axis they are measured against. A graph with series on both axes opens
