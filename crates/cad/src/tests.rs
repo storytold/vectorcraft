@@ -2527,3 +2527,42 @@ fn editable_dxf_reports_lobes_on_a_turn_covered_by_an_arrowhead() {
     let out = with_trim_inner_lobes(true, || export(&d, &o)).unwrap();
     assert!(out.warnings.iter().any(|w| w.contains("paint the inner lobes")), "{:?}", out.warnings);
 }
+
+/// The file of a CMYK image has the colors a fill of its inks has. An object that shows through
+/// the image's own profile has a file of its own.
+#[test]
+fn cmyk_images_have_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, [0, 204, 51, 0].repeat(4)).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let mut d = doc_with(|d| {
+            [false, true]
+                .map(|embedded| {
+                    let im = ImageObject {
+                        key: "pic".into(),
+                        width: 2,
+                        height: 2,
+                        xf: Affine::scale(20.0),
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+                    n.extras_mut().embedded_profile = embedded;
+                    n
+                })
+                .into()
+        });
+        d.images.insert("pic".into(), blob);
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(out.images.len(), 2);
+        assert_ne!(out.images[0].name, out.images[1].name);
+        let [own, others] = [1, 0].map(|i| craft_image_codecs::decode(&out.images[i].bytes).unwrap().to_rgba8());
+        let fill = Color::cmyk(0.0, 0.8, 0.2, 0.0).to_rgba8(1.0);
+        let near = |a: &[u8]| a.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(near(&others[..4]), "{:?}, not {fill:?}", &others[..4]);
+        assert!(!near(&own[..4]), "{:?}", &own[..4]);
+    });
+}

@@ -1352,3 +1352,27 @@ fn offer_budget_counts_identical_stored_images_once() {
     assert_eq!(payload.nodes.len(), 2);
     assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }
+
+/// A CMYK TIFF is copied as a PNG with the colors a fill of its inks has.
+#[test]
+fn a_cmyk_image_is_copied_in_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![204, 51, 0, 26]).unwrap();
+    let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+    let key = blob.content_key();
+    let image = ImageObject { key: key.clone(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let clip = Clipboard {
+        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))],
+        images: [(key, blob)].into_iter().collect(),
+        ..Clipboard::default()
+    };
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let (back, _) = round_trip(&clip);
+        let copied = back.images.values().next().expect("the image");
+        assert_eq!(copied.mime, "image/png");
+        let (.., got) = copied.rgba().unwrap();
+        let fill = Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0);
+        assert_eq!(got.len(), 4);
+        assert!(got.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{got:?}, not {fill:?}");
+    });
+}

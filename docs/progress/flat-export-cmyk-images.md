@@ -1,0 +1,1 @@
+EMF, WMF, PICT, DXF, DWG and legacy .ai exports write CMYK images in sRGB with the colors the canvas shows, and so do the PNG copies on the clipboard for other Craft apps. EPS keeps their inks where its colors are CMYK (#14656, `cmyk_images_…` tests in `crates/metafile`, `crates/cad` and `crates/eps`).

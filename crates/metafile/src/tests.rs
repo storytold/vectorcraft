@@ -1382,3 +1382,43 @@ fn pattern_merge_reports_lobe_fallbacks_only_from_retained_art() {
     assert!(out.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", out.warnings);
     assert!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "{:?}", out.warnings);
 }
+
+/// A CMYK image has the colors a fill of its inks has, through the document's profile. In an RGB
+/// document an object that shows through the image's own profile has that one's colors, also next
+/// to one that doesn't; a CMYK document shows both through its own.
+#[test]
+fn cmyk_images_have_the_colors_the_canvas_shows() {
+    use vectorcraft_color::cms;
+    let ink = [0, 204, 51, 0];
+    let fogra = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, ink.repeat(4)).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&fogra)).unwrap();
+    let [c, m, y, k] = ink.map(|v| f32::from(v) / 255.0);
+    let own = cms::Cms::default().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([c, m, y, k], false);
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v * 255.0).round() as u8);
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+    cms::with_active(Arc::new(cms::Cms::default()), || {
+        let (fill, own) = (rgb8(Color::cmyk(c, m, y, k).to_rgb()), rgb8(own));
+        assert!(!near(fill, own), "the profiles show the inks apart: {fill:?} {own:?}");
+        for (mode, second) in [(vectorcraft_doc::ColorMode::Rgb, own), (vectorcraft_doc::ColorMode::Cmyk, fill)] {
+            let mut d = Document::new(100.0, 100.0);
+            d.color_mode = mode;
+            for embedded in [false, true] {
+                let mut n = image_node(&mut d, vec![], 2, 2, Affine::scale(20.0));
+                let NodeKind::Image(im) = &n.kind else { panic!("an image") };
+                d.images.insert(im.key.clone(), blob.clone());
+                n.extras_mut().embedded_profile = embedded;
+                add(&mut d, n);
+            }
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+            let shown: Vec<[u8; 3]> = ops
+                .iter()
+                .filter_map(
+                    |o| if let crate::scene::Op::Image { image, .. } = o { Some([image.rgba[0], image.rgba[1], image.rgba[2]]) } else { None },
+                )
+                .collect();
+            assert_eq!(shown.len(), 2);
+            assert!(near(shown[0], fill) && near(shown[1], second), "{mode:?}: {shown:?}, not {fill:?} and {second:?}");
+        }
+    });
+}

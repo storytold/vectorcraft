@@ -361,7 +361,7 @@ impl<'a> Writer<'a> {
                         own.push(name);
                     }
                 }
-                match self.image(img) {
+                match self.image(img, vectorcraft_render::shows_embedded_profile(&self.doc, n)) {
                     Some(kind) => kind,
                     None => {
                         own.push(needs::IMAGE_PIXELS);
@@ -432,7 +432,8 @@ impl<'a> Writer<'a> {
 
     /// The image's pixels as an asset: PNG and JPEG as stored, other encodings as PNG, and a linked
     /// image whose file can't be read as its preview. The image's size is the asset's.
-    fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
+    /// `embedded` as in [`repng`].
+    fn image(&mut self, img: &vectorcraft_doc::ImageObject, embedded: bool) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
         let stored = match (blob.mime.as_str(), &blob.proxy) {
             (_, Some(proxy)) if blob.bytes.is_empty() => Some(("image/png", proxy.as_ref())),
@@ -448,7 +449,7 @@ impl<'a> Writer<'a> {
             }
             (mime.to_string(), bytes.to_vec(), size)
         } else {
-            let bytes = repng(&blob)?;
+            let bytes = repng(&blob, embedded)?;
             let size = dimensions(&bytes)?;
             ("image/png".to_string(), bytes, size)
         };
@@ -904,9 +905,10 @@ pub(super) fn blend(b: BlendMode) -> co::BlendMode {
     }
 }
 
-/// An image VectorCraft keeps in an encoding other than PNG and JPEG, as a PNG.
-fn repng(blob: &vectorcraft_doc::ImageBlob) -> Option<Vec<u8>> {
-    let (w, h, rgba) = blob.rgba()?;
+/// An image VectorCraft keeps in an encoding other than PNG and JPEG, as a PNG; a CMYK one in the
+/// colors the canvas shows, through the profile it embeds with `embedded`.
+fn repng(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -> Option<Vec<u8>> {
+    let (w, h, rgba) = vectorcraft_render::cmyk_rgba(blob, embedded).or_else(|| blob.rgba())?;
     let img = image::RgbaImage::from_raw(w, h, rgba)?;
     let mut png = Vec::new();
     img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).ok()?;

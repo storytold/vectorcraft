@@ -87,6 +87,9 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["render", "eps"],
     // SVG import sizes its element limit from the installed memory the renderer reads (#10165).
     &["render", "svg"],
+    // Flat exports write CMYK images in the colors the renderer shows.
+    &["render", "metafile"],
+    &["render", "cad"],
     &["metafile", "eps"],
     // Non-native art in Illustrator editing data is a PDF, drawn by the PDF importer.
     &["pdf", "eps"],

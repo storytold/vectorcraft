@@ -3786,3 +3786,22 @@ fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
         assert_eq!(found, [(true, Some(paint))]);
     }
 }
+
+/// A CMYK image has the colors a fill of its inks has.
+#[test]
+fn cmyk_images_have_the_colors_the_canvas_shows() {
+    let mut doc = Document::new(100.0, 100.0);
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![204, 51, 0, 26]).unwrap();
+    doc.images.insert("pic".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+    let im = ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    vectorcraft_color::cms::with_active(Arc::new(vectorcraft_color::cms::Cms::default()), || {
+        let file = String::from_utf8(write(&doc).bytes).unwrap();
+        let hex = file.split(" XI\n%").nth(1).and_then(|s| s.lines().next()).expect("an image");
+        let got: Vec<u8> = (0..3).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let fill = Color::cmyk(0.8, 0.2, 0.0, 26.0 / 255.0).to_rgba8(1.0);
+        assert!(got.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{got:?}, not {fill:?}");
+    });
+}

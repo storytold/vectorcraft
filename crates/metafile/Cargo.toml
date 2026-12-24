@@ -15,6 +15,8 @@ vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
+# CMYK images in the colors the canvas shows.
+vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 craft-metafile = { workspace = true, features = ["write"] }
 kurbo = { workspace = true }

@@ -738,7 +738,7 @@ impl<'a> Scene<'a> {
                         self.colorized_image(im, blob, p, overprinting, n.colorize_opaque());
                         self.overprint_off(on);
                     }
-                    _ => self.image(&im.key, blob, im.width, im.height, im.xf),
+                    _ => self.image(&im.key, blob, im.width, im.height, im.xf, vectorcraft_render::shows_embedded_profile(self.doc, n)),
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1223,7 +1223,7 @@ impl<'a> Scene<'a> {
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
                     let key = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
-                    self.image(&key, Some(&image.blob), image.width, image.height, to_text);
+                    self.image(&key, Some(&image.blob), image.width, image.height, to_text, false);
                 }
                 // COLR glyphs: their layers, as art (in text space, as the images).
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
@@ -2191,8 +2191,16 @@ impl<'a> Scene<'a> {
     }
 
     /// A placed image (`blob`, cached under `key`): its pixel grid of `width` × `height` placed
-    /// by `xf` (each image file encoded once).
-    fn image(&mut self, key: &str, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine) {
+    /// by `xf` (each image file encoded once). `embedded`: a CMYK image shows through the profile
+    /// its file embeds.
+    fn image(&mut self, key: &str, blob: Option<&ImageBlob>, width: u32, height: u32, xf: Affine, embedded: bool) {
+        let own;
+        let key = if embedded {
+            own = format!("\u{0}profile\u{0}{key}");
+            &own
+        } else {
+            key
+        };
         let place = xf * Affine::scale_non_uniform(f64::from(width.max(1)), f64::from(height.max(1)));
         if !invertible(place) {
             return;
@@ -2212,7 +2220,7 @@ impl<'a> Scene<'a> {
                 {
                     self.encodes += 1;
                 }
-                let code = self.decode_image(blob).and_then(|img| self.encode_image(img.as_raw(), img.width(), img.height()));
+                let code = self.encode_blob(blob, embedded);
                 // An image that can't be placed isn't kept.
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body
@@ -2521,12 +2529,34 @@ impl<'a> Scene<'a> {
         std::mem::replace(&mut self.body, body)
     }
 
-    /// Image `blob` as RGBA pixels; `None` (with a warning) when it can't be written.
-    fn decode_image(&mut self, blob: Option<&ImageBlob>) -> Option<image::RgbaImage> {
+    /// Image `blob` as the operators and data that draw it. A CMYK image keeps its inks where the
+    /// file's colors are CMYK, as PDF export keeps them; elsewhere it has the colors the canvas
+    /// shows, through the profile it embeds with `embedded`.
+    fn encode_blob(&mut self, blob: Option<&ImageBlob>, embedded: bool) -> Option<ImageCode> {
+        let fits = |b: &&ImageBlob| b.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
+        if self.cmyk
+            && let Some((inks, alpha)) = blob.filter(fits).filter(|b| b.is_cmyk()).and_then(inks_and_alpha)
+        {
+            let opacity = |i: usize| alpha.as_ref().and_then(|a| a.get(i).copied()).unwrap_or(255);
+            let samples: Vec<u8> = inks.data.as_chunks::<4>().0.iter().enumerate().flat_map(|(i, &[c, m, y, k])| [c, m, y, k, opacity(i)]).collect();
+            return self.encode_inks(&samples, inks.width, inks.height);
+        }
+        let img = self.decode_image(blob, embedded)?;
+        self.encode_image(img.as_raw(), img.width(), img.height())
+    }
+
+    /// Image `blob` as RGBA pixels, a CMYK image's as the canvas shows them (through the profile
+    /// it embeds with `embedded`); `None` (with a warning) when it can't be written.
+    fn decode_image(&mut self, blob: Option<&ImageBlob>, embedded: bool) -> Option<image::RgbaImage> {
         let too_large = |w: u32, h: u32| w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS;
         if blob.is_some_and(|b| vectorcraft_doc::header_size(&b.bytes).is_some_and(|(w, h)| too_large(w, h))) {
             self.warn(LARGE_IMAGE);
             return None;
+        }
+        if let Some(shown) =
+            blob.and_then(|b| vectorcraft_render::cmyk_rgba(b, embedded)).and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba))
+        {
+            return Some(shown);
         }
         let Some(img) = blob.and_then(|blob| {
             vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_IMAGE_PIXELS.saturating_mul(8)).ok().flatten().map(|(img, _)| img)
@@ -2655,6 +2685,14 @@ impl<'a> Scene<'a> {
             let _ = write!(dict, " /MaskColor [{}]", mask.join(" "));
         }
         Some(image_code(prelude, dict, filter, "image", encoded))
+    }
+}
+
+/// The inks of CMYK image `blob`, and its alpha when it has one; `None` when they can't be read.
+fn inks_and_alpha(blob: &ImageBlob) -> Option<(vectorcraft_doc::cmyk::Inks, Option<Vec<u8>>)> {
+    match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
+        Some((inks, alpha)) => Some((inks, Some(alpha))),
+        None => Some((blob.cmyk()?, None)),
     }
 }
 
