@@ -6,6 +6,7 @@ use super::{
     assign_all_demands, drawn_in_place, extent, in_its_own_font, ligature_letters, line_cost, line_type, page_line, plain_text, private_use, reaches,
     same_glyphs, spelling, turn, written_as,
 };
+use crate::import::graphics::STROKED_FILL;
 use vectorcraft_doc::CharStyle;
 
 /// How type is painted.
@@ -239,7 +240,9 @@ fn piece_inks(o: &[Arc<Node>], budget: &mut usize) -> Option<Vec<Inks>> {
     // Type's box is a line high, the outlines of its letters often half that.
     let covers = |art: usize, piece: usize| share(art, piece) >= 0.25;
     let in_one_place = |a: usize, b: usize| share(a, b) >= 0.5 && share(b, a) >= 0.5;
-    for art in (0..o.len()).filter(|&i| !is_type(i)) {
+    // The fill of outlines whose stroke is the node after it is no stroke of its own.
+    let is_stroke = |i: usize| !is_type(i) && o[i].name.as_deref() != Some(STROKED_FILL);
+    for art in (0..o.len()).filter(|&i| is_stroke(i)) {
         let mut theirs: Vec<usize> = vec![];
         let mut met = None;
         for piece in (0..art).rev().chain(art + 1..o.len()).filter(|&i| is_type(i)) {
@@ -542,6 +545,10 @@ mod tests {
         assert_eq!(of(&[&one, &stroke, &line]), [true, false, false]);
         assert_eq!(of(&[&stroke, &one, &line]), [false, true, false]);
         assert_eq!(of(&[&stroke, &one, &stroke, &one]), [false, true, false, true]);
+        // A fill whose stroke is the outline after it is not a second stroke.
+        let mut fill = outline(10, &one).as_ref().clone();
+        fill.name = Some(STROKED_FILL.into());
+        assert_eq!(of(&[&one, &one, &Arc::new(fill), &stroke]), [false, true, false, false]);
         // One outline of two pieces side by side is the stroke of both; that of a letter, of one piece.
         let two = Arc::new(node(6, "TWO", (40.0, Y), FILL));
         // As high as small letters are in a line.

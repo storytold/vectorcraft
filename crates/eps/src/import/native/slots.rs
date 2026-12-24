@@ -1,5 +1,6 @@
 use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
+use crate::import::graphics::{LINE_OUTLINE, STROKED_FILL};
 use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
@@ -166,14 +167,22 @@ fn drop_look_type_slots(nodes: &mut Vec<Arc<Node>>) {
 /// How far from a text object's own extent the strokes drawn around it reach (points).
 pub(super) const OUTLINE_REACH: f64 = 6.0;
 
-/// Does `n` look like part of a text object's outline: a path with a stroke, inside `around`?
+/// Does `n` look like part of a text object's outline: a path with a stroke, or the outline of one
+/// ([`LINE_OUTLINE`]), inside `around`?
 fn outlines(n: &Node, around: Rect) -> bool {
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0))
+        && (n.name.as_deref() == Some(LINE_OUTLINE)
+            || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.width > 0.0)))
         && n.visual_bounds().is_some_and(|b| {
             let a = around.inflate(OUTLINE_REACH, OUTLINE_REACH);
             b.x0 >= a.x0 && b.y0 >= a.y0 && b.x1 <= a.x1 && b.y1 <= a.y1
         })
+}
+
+/// Is `n` the fill ([`STROKED_FILL`]) of a text object's outline whose stroke is `line`, the node
+/// after it, inside `around`?
+fn fills_outline(n: &Node, line: Option<&Arc<Node>>, around: Rect) -> bool {
+    n.name.as_deref() == Some(STROKED_FILL) && line.is_some_and(|line| line.name.as_deref() == Some(LINE_OUTLINE) && outlines(line, around))
 }
 
 /// How far apart (points) the baselines of two text nodes may be for them to be on one line.
@@ -209,7 +218,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
         while start > free
             && let Some(p) = nodes.get(start - 1)
             && shows(p) == shows(n)
-            && outlines(p, bounds)
+            && (outlines(p, bounds) || (start < i && fills_outline(p, nodes.get(start), bounds)))
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
@@ -222,7 +231,8 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
                 && baseline(next)
                     .zip(nodes.get(start..=end).unwrap_or_default().iter().find_map(|m| baseline(m)))
                     .is_some_and(|(x, y)| (x - y).abs() <= SAME_LINE)
-                || outlines(next, bounds))
+                || outlines(next, bounds)
+                || fills_outline(next, nodes.get(end + 2).filter(|line| shows(line) == shows(n)), bounds))
         {
             end += 1;
             bounds = bounds.union(b);

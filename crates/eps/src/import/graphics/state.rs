@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
-    HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point, Rc,
-    Rect, Shared, StrokeLayer, TOO_MUCH,
+    HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData,
+    Point, Rc, Rect, STROKED_FILL, Shared, StrokeLayer, TOO_MUCH,
 };
 
 /// A colour space.
@@ -133,6 +133,14 @@ pub(crate) struct Out {
     pub(super) too_deep: usize,
     /// Path elements (and the clips and groups of each object) drawn so far (see [`MAX_DRAWN`]).
     elements: usize,
+    /// Path elements of the outlines made of lines so far (see [`MAX_OUTLINED`](super::MAX_OUTLINED)).
+    pub(super) outlined: usize,
+    /// How many times larger than it is drawn what is drawn is shown: more than 1 in the cell of a
+    /// pattern that its matrix enlarges.
+    pub(super) enlarged: f64,
+    /// Whether what is drawn (since [`Interp::tiling`](super::Interp) last asked) depends on
+    /// [`Self::enlarged`].
+    pub(super) sized: bool,
     /// The path the last object was filled with: a stroke of the same path right after joins it.
     pub(super) merge: Option<BezPath>,
     /// Process colours painted, by model (the document opens in CMYK when most are).
@@ -147,7 +155,8 @@ pub(crate) struct Out {
     pub shadings: HashSet<NodeId>,
     /// Tiling patterns made into pattern swatches: the pattern's `PaintProc` (a pattern made
     /// again with `makepattern` shares it) and cell, the colour an uncoloured one painted in, and
-    /// the swatch's name. Each list holds the patterns of one [`tiling_hash`]; a pattern whose
+    /// the swatch's name, with the [`Self::enlarged`] its art was drawn for when that shaped it.
+    /// Each list holds the patterns of one [`tiling_hash`]; a pattern whose
     /// cell has a NaN corner is left out.
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
     /// How deep art drawn apart (a pattern's cell, a Type 3 glyph) is nested.
@@ -162,7 +171,7 @@ fn sane(r: Rect) -> bool {
 }
 
 /// A tiling pattern made into a pattern swatch, as [`Out::tilings`] lists it.
-pub(super) type Tiling = (Shared<Obj>, Rect, Option<Paint>, String);
+pub(super) type Tiling = (Shared<Obj>, Rect, Option<Paint>, Option<f64>, String);
 
 /// A hash of what tells tiling patterns apart in [`Out::tilings`]. Patterns that compare equal
 /// hash alike: each number goes in by its bits, and −0 goes in as 0.
@@ -196,6 +205,9 @@ impl Out {
             groups: vec![],
             too_deep: 0,
             elements: 0,
+            outlined: 0,
+            enlarged: 1.0,
+            sized: false,
             merge: None,
             cmyk: 0,
             rgb: 0,
@@ -289,6 +301,26 @@ impl Out {
         }
         if self.push(n, clips).is_some() {
             self.merge = Some(bp);
+        }
+    }
+
+    /// Fill `outline`, the outline of a line that no stroke of one weight draws, with `paint`: a
+    /// path named [`LINE_OUTLINE`]. The object just filled with the line itself (`bp`) under the
+    /// same clips, which a stroke would join, is named [`STROKED_FILL`].
+    pub(super) fn line_outline(&mut self, bp: &BezPath, outline: BezPath, paint: Paint, overprint: bool, clips: &[Arc<Clip>]) {
+        let at = self.drawn.len();
+        let filled = self.merge.as_ref() == Some(bp);
+        self.fill(outline, FillRule::NonZero, paint, overprint, clips);
+        self.merge = None;
+        let Some(([.., (under, fill)], [(over, line), ..])) = self.drawn.split_at_mut_checked(at) else {
+            if let Some((_, line)) = self.drawn.get_mut(at) {
+                line.name = Some(LINE_OUTLINE.into());
+            }
+            return;
+        };
+        line.name = Some(LINE_OUTLINE.into());
+        if filled && under.iter().map(|c| c.id).eq(over.iter().map(|c| c.id)) {
+            fill.name = Some(STROKED_FILL.into());
         }
     }
 

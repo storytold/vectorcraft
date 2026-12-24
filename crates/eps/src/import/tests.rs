@@ -353,7 +353,7 @@ fn transforms_concat() {
     assert!(near(bounds(&o[0]), Rect::new(10.0, 70.0, 30.0, 90.0)), "{:?}", bounds(&o[0]));
     // Rotated a quarter turn about (10, 10), scaled 2: x goes up, y to the left.
     assert!(near(bounds(&o[1]), Rect::new(0.0, 80.0, 10.0, 90.0)), "{:?}", bounds(&o[1]));
-    let r = read("10 20 translate 2 3 scale 0 0 moveto 10 10 lineto stroke");
+    let r = read("10 20 translate 2 3 scale 0 0 10 10 rectfill");
     assert!(near(bounds(&objects(&r.document)[0]), Rect::new(10.0, 50.0, 30.0, 80.0)));
     // Matrix operators: transform and itransform.
     let r = read("2 2 scale 3 4 transform itransform translate 0 0 1 1 rectfill");
@@ -371,6 +371,183 @@ fn line_state_reaches_the_stroke() {
     assert_eq!((dash.pattern.clone(), dash.offset), (vec![6.0, 2.0], 1.0));
     // A zero-width line is a hairline.
     assert!(stroke(&objects(&read("0 setlinewidth 0 0 moveto 9 9 lineto stroke").document)[0]).unwrap().width > 0.0);
+}
+
+/// Whether the area `n` fills holds `(x, y)`.
+fn filled_at(n: &Node, x: f64, y: f64) -> bool {
+    kurbo::Shape::winding(&n.path_data().unwrap().to_bezpath(), Point::new(x, y)) != 0
+}
+
+/// Under a transform that stretches, a straight line with butt caps along one of its axes stays a
+/// stroke: as wide as the transform stretches what is across it, with dashes as long as it
+/// stretches what is along it.
+#[test]
+fn a_straight_line_under_a_stretch_takes_the_weight_across_it() {
+    let r = read(
+        "2 setlinewidth [3 1] 1 setdash 4 1 scale 10 10 moveto 10 90 lineto 15 10 moveto 15 90 lineto stroke \
+         5 50 moveto 20 50 lineto stroke",
+    );
+    let o = objects(&r.document);
+    let found: Vec<_> = o.iter().map(|n| stroke(n).map(|st| (st.width, st.dash.clone().unwrap()))).collect();
+    let [Some((down, down_dash)), Some((level, level_dash))] = &found[..] else { panic!("two strokes: {found:?}") };
+    assert!((down - 8.0).abs() < 1e-9 && (level - 2.0).abs() < 1e-9, "{down} {level}");
+    let close = |d: &vectorcraft_doc::Dash, want: [f64; 3]| {
+        d.pattern.len() == 2 && [d.pattern[0], d.pattern[1], d.offset].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+    };
+    assert!(close(down_dash, [3.0, 1.0, 1.0]) && close(level_dash, [12.0, 4.0, 4.0]), "{down_dash:?} {level_dash:?}");
+    // The matrix of `ustroke` applies to the line alone.
+    let r = read("2 setlinewidth { 20 20 80 80 setbbox 50 20 moveto 50 80 lineto } [4 0 0 1 0 0] ustroke");
+    let n = &objects(&r.document)[0];
+    assert!((stroke(n).unwrap().width - 8.0).abs() < 1e-9 && near(bounds(n), Rect::new(50.0, 20.0, 50.0, 80.0)), "{n:?}");
+}
+
+/// Under a transform that stretches, a line no stroke of one weight draws comes in as its outline,
+/// filled with its color, and the fill under it stays an object of its own.
+#[test]
+fn a_line_under_a_stretch_comes_in_as_its_outline() {
+    let r = read(
+        "2 setlinewidth 4 1 scale 5 20 moveto 20 20 lineto 20 80 lineto 5 80 lineto closepath \
+         gsave 0 0 1 setrgbcolor fill grestore 1 0 0 setrgbcolor stroke",
+    );
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let o = objects(&r.document);
+    let [inside, line] = &o[..] else { panic!("a fill and an outline: {o:?}") };
+    assert!(near(bounds(inside), Rect::new(20.0, 20.0, 80.0, 80.0)), "{:?}", bounds(inside));
+    assert!(stroke(line).is_none() && fill(line) == Some(&Paint::solid(Color::rgb(1.0, 0.0, 0.0))), "{line:?}");
+    // 4 pt either side of the upright edges, 1 pt either side of the level ones.
+    assert!(near(bounds(line), Rect::new(16.0, 19.0, 84.0, 81.0)), "{:?}", bounds(line));
+    assert!(filled_at(line, 23.5, 50.0) && !filled_at(line, 24.5, 50.0), "the upright edge");
+    assert!(filled_at(line, 50.0, 20.5) && !filled_at(line, 50.0, 21.5), "the level edge");
+    // Caps and dashes stretch too: dashes 20 pt long and 20 pt apart, each with a cap of 4 pt.
+    let r = read("2 setlinewidth 2 setlinecap [5 5] 0 setdash 4 1 scale 5 50 moveto 20 50 lineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && near(bounds(line), Rect::new(16.0, 49.0, 84.0, 51.0)), "{:?}", bounds(line));
+    assert!(filled_at(line, 43.5, 50.0) && !filled_at(line, 50.0, 50.0) && filled_at(line, 56.5, 50.0));
+    // A slant cuts the ends of a line at an angle: 1 pt further along at its top edge.
+    let r = read("2 setlinewidth [1 0 1 1 0 0] concat 0 50 moveto 20 50 lineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && near(bounds(line), Rect::new(49.0, 49.0, 71.0, 51.0)), "{:?}", bounds(line));
+}
+
+/// A line stays a stroke of the mean weight where the transform turns, mirrors and scales it alike
+/// in every direction, or so nearly that its edges are where the outline's would be. A line of zero
+/// width is a hairline under any transform.
+#[test]
+fn a_line_stays_a_stroke_without_a_visible_stretch() {
+    let curve = "10 10 moveto 10 40 40 40 40 10 curveto stroke";
+    for (body, want) in [("30 rotate 2 -2 scale 2 setlinewidth", 4.0), ("2 2.004 scale 2 setlinewidth", 4.004)] {
+        let r = read(&format!("{body} {curve}"));
+        let width = stroke(&objects(&r.document)[0]).map(|st| st.width);
+        assert!(width.is_some_and(|w| (w - want).abs() < 1e-3), "{body}: {width:?}");
+    }
+    let r = read(&format!("4 1 scale 0 setlinewidth {curve}"));
+    assert_eq!(stroke(&objects(&r.document)[0]).map(|st| st.width), Some(crate::import::graphics::HAIRLINE));
+    // So does one thinner than a hairline where it is widest.
+    let r = read(&format!("4 1 scale 0.05 setlinewidth {curve}"));
+    let width = stroke(&objects(&r.document)[0]).map(|st| st.width);
+    assert!(width.is_some_and(|w| (w - 0.1).abs() < 1e-9), "{width:?}");
+    // And one thinner than a hairline in one direction, wider as it is in another.
+    let r = read("10 0.01 scale 1 setlinewidth 1 1000 moveto 1 9000 lineto 9 9000 lineto stroke");
+    let width = stroke(&objects(&r.document)[0]).map(|st| st.width);
+    assert!(width.is_some_and(|w| (w - 0.1f64.sqrt()).abs() < 1e-9), "{width:?}");
+    // A straight one along an axis has the weight and the dashes the transform gives it there.
+    for (width, want) in [(0.05, 0.05), (0.0, crate::import::graphics::HAIRLINE)] {
+        let r = read(&format!("4 1 scale {width} setlinewidth [5 5] 0 setdash 5 50 moveto 20 50 lineto stroke"));
+        let o = objects(&r.document);
+        let st = stroke(&o[0]).unwrap();
+        let dash = st.dash.as_ref().unwrap();
+        assert!((st.width - want).abs() < 1e-9 && dash.pattern.iter().all(|d| (d - 20.0).abs() < 1e-9), "{st:?}");
+    }
+}
+
+/// `strokepath` outlines the line as the transform stretches it, and the outline `stroke` draws
+/// under a stretch counts against the operation budget as `strokepath`'s does.
+#[test]
+fn strokepath_and_the_budget_follow_a_stretch() {
+    let r = read("2 setlinewidth 4 1 scale 10 10 moveto 10 90 lineto strokepath fill");
+    let line = &objects(&r.document)[0];
+    assert!(near(bounds(line), Rect::new(36.0, 10.0, 44.0, 90.0)), "{:?}", bounds(line));
+    // One line of 4,950 dashes, far outside the page: a few operations and an outline of more
+    // than 40,000 elements.
+    with_ops_limit(30_000, || runs_out_of_budget("4 1 scale 1 setlinecap [1] 0 setdash 1e7 0 moveto 9900 0 rlineto stroke"));
+}
+
+/// A line all of which falls in a gap of its dashes paints nothing, and a line that goes on after
+/// `closepath` without a moveto starts where the closed subpath did (PLRM 3rd ed., `closepath` in
+/// chapter 8).
+#[test]
+fn stretched_dashes_fall_where_the_line_has_them() {
+    let r = read("0 0 10 10 rectfill 4 1 scale 2 setlinewidth 1 setlinecap [5 100] 10 setdash 0 50 moveto 90 50 lineto stroke");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", objects(&r.document));
+    let r = read("4 1 scale 2 setlinewidth [3 1] 0 setdash 5 20 moveto 10 20 lineto 10 60 lineto closepath 10 0 rlineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && filled_at(line, 45.0, 80.0) && !filled_at(line, 50.0, 80.0) && filled_at(line, 56.0, 80.0), "{line:?}");
+}
+
+/// A line in the cell of a pattern that its matrix enlarges is judged by the size it is shown at:
+/// one that is thin in the cell and wide on the page comes in as its outline.
+#[test]
+fn a_stretched_line_in_an_enlarged_pattern_is_its_outline() {
+    let cell = |matrix: &str| {
+        let r = read(&format!(
+            "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 2 1 scale 0.1 setlinewidth 0.1 0.1 moveto 0.4 0.9 lineto stroke }} >> {matrix} makepattern setpattern \
+             0 0 100 100 rectfill"
+        ));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        stroke(&r.document.patterns[0].art[0]).is_none()
+    };
+    assert!(cell("[100 0 0 100 0 0]"));
+    assert!(!cell("matrix"), "0.2 pt at its widest");
+    // Made at both sizes, the pattern is two swatches; one whose art does not depend on its size
+    // is one.
+    for (body, want) in [("0.1 0.1 moveto 0.4 0.9 lineto stroke", 2), ("0 0 0.2 0.2 rectfill", 1)] {
+        let r = read(&format!(
+            "/p << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 2 1 scale 0.1 setlinewidth {body} }} >> def \
+             p matrix makepattern setpattern 0 0 50 50 rectfill p [100 0 0 100 0 0] makepattern setpattern 50 50 50 50 rectfill"
+        ));
+        assert_eq!(r.document.patterns.len(), want, "{body}: {:?}", r.warnings);
+    }
+}
+
+/// Once the outlines of lines hold as many points as the import makes of them, the lines after
+/// them stay strokes of the mean weight, with a note, and the rest of the file is still read.
+#[test]
+fn lines_past_the_limit_on_outlines_keep_a_mean_weight() {
+    // Lines far outside the page, which are left out, then one on it.
+    let r = read(
+        "gsave 4 1 scale 1 setlinecap [1] 0 setdash 150 { newpath 1e7 0 moveto 9900 0 rlineto stroke } repeat grestore \
+         newpath 4 1 scale 2 setlinewidth 5 20 moveto 20 80 lineto stroke 0 0 1 1 rectfill",
+    );
+    let o = objects(&r.document);
+    let [line, _] = &o[..] else { panic!("a line and a square: {o:?}") };
+    assert!(stroke(line).is_some_and(|st| (st.width - 4.0).abs() < 1e-9), "{line:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+    // So does a line with more dashes than are cut, which keeps its dashes.
+    let r = read("4 1 scale 1 setlinewidth 1 setlinecap [0.0001 0.0001] 0 setdash 1 50 moveto 24 50 lineto stroke");
+    let o = objects(&r.document);
+    assert!(stroke(&o[0]).is_some_and(|st| st.dash.is_some()), "{:?}", o[0]);
+    assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+    // And one with more curves than are outlined, or with curves far off the page.
+    let r = read("4 1 scale 2 setlinewidth 5 50 moveto 20000 { 5 80 20 80 20 50 curveto 20 20 5 20 5 50 curveto } repeat stroke");
+    assert!(stroke(&objects(&r.document)[0]).is_some(), "{:?}", r.warnings);
+    let r = read("0 0 10 10 rectfill 4 1 scale 2 setlinewidth 0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto stroke");
+    assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+}
+
+/// The matrix `rectstroke` takes applies to the line, not to the rectangle, and what follows is
+/// drawn without it (PLRM 3rd ed., `rectstroke` in chapter 8).
+#[test]
+fn the_matrix_of_rectstroke_applies_to_the_line() {
+    let r = read("2 setlinewidth 20 20 60 60 [3 0 0 3 5 5] rectstroke 20 20 60 60 [4 0 0 1 0 0] rectstroke 0 0 10 10 rectfill");
+    let o = objects(&r.document);
+    let [even, stretched, after] = &o[..] else { panic!("three objects: {o:?}") };
+    assert!(stroke(even).is_some_and(|st| (st.width - 6.0).abs() < 1e-9), "{even:?}");
+    assert!(near(bounds(even), Rect::new(20.0, 20.0, 80.0, 80.0)), "{:?}", bounds(even));
+    assert!(stroke(stretched).is_none() && near(bounds(stretched), Rect::new(16.0, 19.0, 84.0, 81.0)), "{:?}", bounds(stretched));
+    assert!(near(bounds(after), Rect::new(0.0, 90.0, 10.0, 100.0)), "{:?}", bounds(after));
 }
 
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a

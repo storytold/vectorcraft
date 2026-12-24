@@ -4,6 +4,7 @@ use super::{
     MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef, Point,
     PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
+use vectorcraft_doc::image_quad::max_stretch;
 
 #[cfg(test)]
 thread_local! {
@@ -225,14 +226,19 @@ impl Interp<'_> {
         let proc = get("PaintProc").ok_or(PsError::Ps("undefined", "PaintProc".into()))?;
         let key = proc.items().cloned().ok_or(PsError::Ps("typecheck", "PaintProc".into()))?;
         let hash = tiling_hash(&key, tile, under.as_ref());
+        // How much larger than the cell it is shown, up to the next power of two: patterns of
+        // nearly one size share a swatch.
+        let enlarged = self.out.enlarged;
+        let shown = Some(enlarged * max_stretch(m)).filter(|s| s.is_finite()).map_or(enlarged, |s| s.max(1.0).log2().ceil().exp2());
         let made = self.out.tilings.get(&hash).and_then(|list| {
-            list.iter().find(|(p, t, u, _)| {
+            list.iter().find(|(p, t, u, size, _)| {
                 #[cfg(test)]
                 TILINGS_COMPARED.set(TILINGS_COMPARED.get().saturating_add(1));
-                p.same(&key) && *t == tile && *u == under
+                p.same(&key) && *t == tile && *u == under && size.is_none_or(|s| s == shown)
             })
         });
-        if let Some((.., name)) = made {
+        if let Some((.., size, name)) = made {
+            self.out.sized |= size.is_some();
             return Ok(Paint::Pattern { pattern: name.clone(), xf });
         }
         if self.out.apart >= MAX_APART {
@@ -240,13 +246,19 @@ impl Interp<'_> {
             return Ok(Paint::solid(Color::gray(0.5)));
         }
         let paint = under.clone();
+        self.out.enlarged = shown;
+        let sized_around = std::mem::take(&mut self.out.sized);
         let art = self.draw_apart(Rect::new(x0, y0, x1, y1).abs(), |it| {
             if let Some(p) = paint {
                 it.g.paint = p;
             }
             it.push(Obj::Dict(d.clone()))?;
             it.call(proc)
-        })?;
+        });
+        self.out.enlarged = enlarged;
+        let size = self.out.sized.then_some(shown);
+        self.out.sized |= sized_around;
+        let art = art?;
         if art.is_empty() {
             return Ok(Paint::None);
         }
@@ -258,7 +270,7 @@ impl Interp<'_> {
         self.out.doc.patterns.push(def);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
-            self.out.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push((key, tile, under, name.clone()));
+            self.out.tilings.entry(hash).or_insert_with(|| Vec::with_capacity(1)).push((key, tile, under, size, name.clone()));
         }
         Ok(Paint::Pattern { pattern: name, xf })
     }
