@@ -1024,13 +1024,17 @@ pub(crate) fn revolve_face_paths(doc: Option<&Document>, n: &Node) -> Result<cra
         let shadow = if crate::solids::renders_wireframe(fx) { None } else { shadow_of(n.id, fx, &path, item, b, rule_options(fx, rule), None)? };
         return Ok((surface, shadow.into_iter().map(Arc::new).collect()));
     }
-    let (path, ctx, _) = crate::solids::own_geometry(&path, &n.appearance.effects, ctx);
+    let (path, ctx, ran) = crate::solids::own_geometry(&path, &n.appearance.effects, ctx);
+    // The items' raster effects follow the object's Transform effects, as on the canvas.
+    let originals: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| crate::paints(i)).collect();
+    let mut items: Vec<AppearanceItem> = originals.iter().map(|i| (*i).clone()).collect();
+    crate::raster::follow_paints(&mut items, &ran, n.id.0);
     let mut out = vec![];
-    for item in n.appearance.items.iter().filter(|i| crate::paints(i)) {
+    for (original, item) in originals.into_iter().zip(&items) {
         if let Some(index) = item.effects().iter().position(|e| e.visible && is_revolve(&e.id))
             && let Some(fx) = item.effects().get(index)
         {
-            let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(item));
+            let p = geometry(&path, original.effects().get(..index).unwrap_or_default(), &ctx.item(original));
             let b = p.bounds().ok_or("Revolve requires a shape with at least two anchors")?;
             let surface = faces(&p, b, fx, rule_options(fx, rule))?;
             out.extend(crate::solids::wireframe::reshaped(surface, item.effects().get(index + 1..).unwrap_or_default(), &GeomContext { doc, ..ctx }));

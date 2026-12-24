@@ -863,11 +863,17 @@ pub(crate) fn follows(id: &str) -> bool {
 const RASTER_BEFORE: &str = "_rasterEffects";
 
 /// Read a stored [`RASTER_BEFORE`]: a list of raster effects and Transform effects, none of which
-/// stores a list of its own.
+/// stores a list of its own. Loaded texture images are left out, as [`without_stored`] does.
 fn read_stored(value: &Value) -> Option<Vec<Effect>> {
     let list: Vec<Effect> = serde_json::from_value(value.clone()).ok()?;
     let fits = |e: &Effect| (follows(&e.id) || e.id == "distort.transform") && e.params.get(RASTER_BEFORE).is_none();
-    list.iter().all(fits).then_some(list)
+    list.iter().all(fits).then(|| list.iter().map(without_stored).collect())
+}
+
+/// Does a visible Transform effect that `e` stores ([`RASTER_BEFORE`]) have Random on? The reference
+/// point of `e` then depends on the shares that the object takes.
+pub(crate) fn stores_random(e: &Effect) -> bool {
+    stored_before(e).is_some_and(|before| before.iter().any(crate::is_id_seeded))
 }
 
 /// Is `value` a [`RASTER_BEFORE`] that evaluation reads? Command validation uses the same rule for
@@ -894,23 +900,27 @@ fn store_before(e: &mut Effect, before: &[Effect]) {
     e.params[RASTER_BEFORE] = json!(before);
 }
 
-/// `e` without the effects it stores ([`RASTER_BEFORE`]).
+/// `e` without the effects it stores ([`RASTER_BEFORE`]) and without the image of its loaded
+/// texture, which does not change how far it paints and is slow to decode.
 fn without_stored(e: &Effect) -> Effect {
-    let mut e = e.clone();
-    if let Value::Object(p) = &mut e.params {
-        p.remove(RASTER_BEFORE);
-    }
-    e
+    let strip = |(k, v): (&String, &Value)| (k != RASTER_BEFORE && k != pixel::TEXTURE_IMAGE).then(|| (k.clone(), v.clone()));
+    let params = match &e.params {
+        Value::Object(p) => Value::Object(p.iter().filter_map(strip).collect()),
+        p => p.clone(),
+    };
+    Effect { id: e.id.clone(), params, visible: e.visible }
 }
 
 /// The effects of `before`, listed before a Transform effect, that the effect's reference point
 /// depends on: its visible raster effects and Transform effects. `None` when they add no room
 /// ([`room`]).
 fn counted_before(before: &[Effect]) -> Option<Vec<Effect>> {
-    if !before.iter().any(|e| e.visible && follows(&e.id)) || room(before, None) == Rect::ZERO {
+    if !before.iter().any(|e| e.visible && follows(&e.id)) {
         return None;
     }
-    Some(before.iter().filter(|e| e.visible && (follows(&e.id) || e.id == "distort.transform")).map(without_stored).collect())
+    let counts = |e: &&Effect| e.visible && (follows(&e.id) || e.id == "distort.transform");
+    let counted: Vec<Effect> = before.iter().filter(counts).map(without_stored).collect();
+    (room(&counted, None) != Rect::ZERO).then_some(counted)
 }
 
 /// How far the visible raster effects of `before`, the effects listed before a Transform effect in

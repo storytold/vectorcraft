@@ -638,7 +638,7 @@ fn path_paint_sample(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node,
 /// Geometry for sampling, with one path per paint in appearance order. The hit-test
 /// preview groups plain paints together, which can move them below effected paints.
 fn path_paint_art(n: &Node) -> Option<Node> {
-    use vectorcraft_effects::{GeomContext, apply_geometry_with};
+    use vectorcraft_effects::{GeomContext, apply_geometry_carrying, apply_geometry_with};
     let (path, rule) = match &n.kind {
         NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
         NodeKind::Compound { children, rule } => {
@@ -647,7 +647,9 @@ fn path_paint_art(n: &Node) -> Option<Node> {
         _ => return None,
     };
     let ctx = GeomContext::of(n);
-    let geometry = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    let (geometry, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+    // The items' effects measure their raster effects as the Transform effects that ran left them.
+    let ctx = ctx.after(&carry);
     let bounds = geometry.bounds().unwrap_or_default();
     let mut pieces = Vec::new();
     let mut appearance_base = (*n.appearance).clone();
@@ -4705,6 +4707,26 @@ mod tests {
         assert!(d.node(id.unwrap()).unwrap().geometric_bounds().is_some_and(|b| !b.inflate(3.0, 3.0).contains(at)));
         assert_eq!(hit_test(&d, at, cx(&d, &s, &p).hit_options()).map(|h| h.leaf), id);
         assert_eq!(crate::xform::eyedropper::sample_color_at(&cx(&d, &s, &p), at).map(|c| c.to_hex()), Some("#0000ff".into()));
+    }
+
+    /// An object's Transform effect left out past the effects budget does not move the reference
+    /// point of its fill's Transform effect: the fill is sampled where it is drawn, as without it.
+    #[test]
+    fn a_skipped_transform_leaves_the_sampled_fill_in_place() {
+        use craft_geom::{Anchor, PathData, SubPath};
+        let anchors = (0..=30_000).map(|i| {
+            let x = 2.0 * f64::from(i);
+            Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
+        });
+        let wavy = PathData::single(SubPath::new(anchors.collect(), true));
+        let fx = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let mut n = Node::path(NodeId(1), wavy, vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        *n.appearance.items[0].effects_mut() =
+            vec![fx("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0})), fx("distort.transform", json!({"reflectX": true}))];
+        let drawn = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        n.appearance.effects = vec![fx("distort.transform", json!({"scaleH": 100_000, "scaleV": 100_000}))];
+        let sampled = path_paint_art(&n).unwrap().geometric_bounds().unwrap();
+        assert!((sampled.x0 - drawn.x0).abs() < 1e-6 && (sampled.x1 - drawn.x1).abs() < 1e-6, "{sampled:?}, not {drawn:?}");
     }
 
     /// Shift-click on an envelope samples its distorted contents where they are drawn, and a point

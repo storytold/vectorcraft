@@ -366,16 +366,20 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node, strokes: WireStrokes) -> R
     let label = n.appearance.effects.iter().find(|e| e.visible && is_three_d(&e.id)).map_or("This effect", |e| label_of(&e.id));
     let (path, rule) = object_profile(n, label)?;
     let ctx = GeomContext::of(n);
-    let (sources, paints) = solid_paint_sources(n);
+    let (sources, mut paints) = solid_paint_sources(n);
     if let Some((index, fx)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
         return with_shadow(index, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }]);
     }
-    let (path, ctx, _) = super::own_geometry(&path, &n.appearance.effects, ctx);
+    let (path, ctx, ran) = super::own_geometry(&path, &n.appearance.effects, ctx);
+    // The items' raster effects follow the object's Transform effects, as on the canvas.
+    crate::raster::follow_paints(&mut paints, &ran, n.id.0);
     let mut out = vec![];
     for (source, item) in sources.into_iter().zip(&paints) {
         if let Some((index, fx)) = solid(item.effects()) {
-            let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(source.unwrap_or(item)));
+            // Its effects as the object's Transform effects have not changed them yet.
+            let own = source.unwrap_or(item);
+            let p = geometry(&path, own.effects().get(..index).unwrap_or_default(), &ctx.item(own));
             let shapes = [Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }];
             let later = item.effects().get(index + 1..).unwrap_or_default();
             let outlined = drawn_faces(fx, &shapes, strokes, later)?;

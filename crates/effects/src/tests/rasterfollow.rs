@@ -553,6 +553,41 @@ fn a_reference_point_after_a_random_transform_counts_the_shadow_by_its_shares() 
     assert!(rects_near(&[live, pinned], &[want, want]), "{live:?} {pinned:?}, not {want:?}");
 }
 
+/// The wireframe of a fill's 3D effect measures the fill's shadow as the canvas does: the object's
+/// Transform effect doubles the 10 pt offset, so a reflection after both moves the edges 20 pt.
+#[test]
+fn a_fills_wireframe_measures_its_shadow_as_the_objects_transform_leaves_it() {
+    for three_d in [crate::EXTRUDE, crate::REVOLVE] {
+        let center = |later: Vec<Effect>| {
+            let mut n = fill_square(30, [vec![fx(three_d, json!({}))], later].concat());
+            n.appearance.effects = vec![doubled()];
+            let edges = crate::three_d_wireframe_in(None, &n).unwrap();
+            edges.iter().filter_map(PathData::bounds).reduce(|a, b| a.union(b)).unwrap().center()
+        };
+        let plain = center(vec![]);
+        let reflected = center(vec![shadow(10.0, 0.0, 0.0), transform(json!({"reflectX": true}))]);
+        assert!((reflected.x - plain.x - 20.0).abs() < 0.01, "{three_d}: {plain:?} to {reflected:?}");
+    }
+}
+
+/// A Transform effect that stores a visible Transform effect with Random on depends on the object's
+/// id. The effects it stores keep no loaded texture image.
+#[test]
+fn stored_effects_tell_the_seed_and_keep_no_texture_image() {
+    for random in [true, false] {
+        let mut n = square(31, vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 150, "random": random})), doubled()]);
+        assert!(!crate::is_id_seeded(&n.appearance.effects[2]));
+        crate::pin_transforms(&mut n);
+        assert_eq!(crate::is_id_seeded(&n.appearance.effects[2]), random);
+    }
+    let pastels = fx("artistic.roughPastels", json!({"texture": "loaded", "textureImage": "AAAA"}));
+    let mut n = square(32, vec![pastels, doubled()]);
+    crate::pin_transforms(&mut n);
+    let stored = &n.appearance.effects[1].params["_rasterEffects"][0];
+    assert_eq!((stored["id"].as_str(), stored["params"].get("textureImage")), (Some("artistic.roughPastels"), None));
+    assert_eq!(n.appearance.effects[0].params["textureImage"], "AAAA");
+}
+
 /// Copies are made about the same point: the first copy of a square with a shadow doubles about the
 /// center of the two, for a path, a fill's own Transform effect and a group.
 #[test]

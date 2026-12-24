@@ -9,9 +9,10 @@ use std::sync::Arc;
 use vectorcraft_doc::Document;
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
-/// Whether a visible effect uses the object's ID as its random seed.
+/// Whether a visible effect uses the object's ID as its random seed: a Transform effect with Random
+/// on, or one whose stored effects hold such a Transform effect.
 pub fn is_id_seeded(e: &Effect) -> bool {
-    e.visible && e.id == "distort.transform" && util::flag(&e.params, "random", false)
+    e.visible && e.id == "distort.transform" && (util::flag(&e.params, "random", false) || crate::raster::stores_random(e))
 }
 
 /// Context the geometry effects may need from the object's appearance.
