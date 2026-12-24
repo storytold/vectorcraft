@@ -338,6 +338,31 @@ impl ParaStyle {
         }
     }
 
+    /// Multiplies the paragraph's distances by the scale of its type: the ones along its lines
+    /// (indents, tab stops and the distance between implicit ones, the hyphenation zone) by `along`,
+    /// and the space before and after by `between`. A list level's own indent has a fixed size, so
+    /// the left indent takes the rest of what the level's text moves by.
+    pub(super) fn scale_lengths(&mut self, along: f64, between: f64) {
+        let near = super::round_drawn_length;
+        let level = self.list.map_or(0.0, |l| l.level_indent());
+        // Round the effective distance before removing the retained list contribution.
+        // An across-line-only scale must leave the stored indent exactly as it was.
+        if along != 1.0 {
+            self.left_indent = near((self.left_indent + level) * along) - level;
+        }
+        let interval = near(self.tab_interval() * along);
+        self.default_tab_interval = (interval != super::DEFAULT_TAB_INTERVAL).then_some(interval);
+        for v in [&mut self.right_indent, &mut self.first_line_indent, &mut self.hyphenation.zone] {
+            *v = near(*v * along);
+        }
+        for v in [&mut self.space_before, &mut self.space_after] {
+            *v = near(*v * between);
+        }
+        for tab in &mut self.tabs {
+            tab.position = near(tab.position * along);
+        }
+    }
+
     /// Spacing before and after Latin text, in thousandths of a Japanese em.
     pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
         let preset = match self.mojikumi {
