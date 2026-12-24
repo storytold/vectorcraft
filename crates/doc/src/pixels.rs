@@ -8,7 +8,7 @@ use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_color::{Color, cms};
 
 use crate::ImageBlob;
-use crate::cmyk::{Inks, extra_samples_tiff_inks};
+use crate::cmyk::{Inks, extra_samples_tiff_inks, tiff_icc_profile};
 
 /// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
 /// for other colors.
@@ -48,6 +48,17 @@ pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool)
 /// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
 pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
 
+/// What [`ImageBlob::sample_object_srgb`] finds in the sampled area of an image object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageObjectSample {
+    /// The straight RGBA average of the pixels there that are not fully transparent.
+    Color([u8; 4]),
+    /// Every pixel there is transparent, or the point is outside the image.
+    Empty,
+    /// The image can't be decoded.
+    Unavailable,
+}
+
 /// Raw samples with the embedded ICC and decoded pixel model.
 pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
 
@@ -74,11 +85,13 @@ fn srgb_rgba_within(bytes: &[u8], max: u64) -> Option<image::RgbaImage> {
 /// still or animated WebP's canvas, BMP's header ([`craft_image_codecs::probe_allocation_size`],
 /// with no size limit), and a GIF's logical screen and the other formats' headers
 /// ([`craft_image_codecs::probe_size`]). Not turned by an EXIF orientation. `None` when no header
-/// gives a size.
+/// gives a size, and for an AVIF file, whose pixels [`crate::decode`] refuses.
 pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if craft_image_codecs::detect(bytes) == Some(craft_image_codecs::Format::Gif) {
+    match craft_image_codecs::detect(bytes) {
         // A GIF frame may be larger than the logical screen the image crate gave as its size.
-        return craft_image_codecs::probe_size(bytes).ok();
+        Some(craft_image_codecs::Format::Gif) => return craft_image_codecs::probe_size(bytes).ok(),
+        Some(craft_image_codecs::Format::Avif) => return None,
+        _ => {}
     }
     craft_image_codecs::probe_allocation_size(bytes)
         .ok()
@@ -158,22 +171,25 @@ impl ImageBlob {
     /// The image with `f` applied to each pixel's color, as Edit › Edit Colors maps colors. A CMYK
     /// image whose inks [`Self::cmyk`] reads gives `f` each pixel's inks as a CMYK color; any other
     /// image gives its straight RGB, and its fully transparent pixels are left alone. The new
-    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f`
-    /// gives a CMYK color for every pixel and the image is opaque, carrying the CMYK ICC profile
-    /// of a CMYK source ([`Self::cmyk_icc_profile`]); otherwise it is a PNG of each result's RGB
-    /// with the alpha kept. Either one declares the resolution the file declares. If
-    /// `use_embedded_profile` is set, the map sees the source's CMYK profile as active when it
-    /// converts inks to another color model. `None` when the image can't be decoded, or when
-    /// nothing changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the
-    /// same pixels.
+    /// image is a Deflate-compressed CMYK TIFF of 8-bit inks when `f` gives a CMYK color for every
+    /// pixel and the image is opaque, carrying the CMYK ICC profile of a CMYK source, one of
+    /// 32-bit samples included; otherwise it is a PNG of each result's RGB with the alpha kept.
+    /// Either one declares the resolution the file declares. If `use_embedded_profile` is set, the
+    /// map sees the source's CMYK profile ([`Self::cmyk_icc_profile`]) as active when it converts
+    /// inks to another color model. `None` when the image can't be decoded, or when nothing
+    /// changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the same
+    /// pixels.
     pub fn map_colors(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
         let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes).ok()? {
             Some((inks, alpha)) => (Some(inks), Some(alpha)),
             None => (self.cmyk(), None),
         };
         if let Some(inks) = inks {
-            let profile = self.cmyk_icc_profile();
-            let own = profile.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+            let shown = self.cmyk_icc_profile();
+            let own = shown.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
+            // A TIFF of 32-bit samples isn't drawn through its profile, so `cmyk_icc_profile` reads
+            // none and the map doesn't see it, but the new image still carries it.
+            let profile = shown.or_else(|| tiff_icc_profile(&self.bytes));
             let recolor = || self.map_inks(&inks, alpha.as_deref(), profile.as_deref(), f);
             return match own {
                 Some(own) => cms::with_active(Arc::new(own), recolor),
@@ -468,9 +484,11 @@ impl ImageBlob {
     }
 
     /// Samples like [`Self::sample_object`], converting gray or RGB pixels to sRGB from their
-    /// embedded ICC profile before averaging.
-    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
-        sample_object_pixels(&*self.decoded(true)?, x, y, object, size)
+    /// embedded ICC profile before averaging. Tells a transparent area from an image that can't
+    /// be decoded.
+    pub fn sample_object_srgb(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> ImageObjectSample {
+        let Some(img) = self.decoded(true) else { return ImageObjectSample::Unavailable };
+        sample_object_pixels(&img, x, y, object, size).map_or(ImageObjectSample::Empty, ImageObjectSample::Color)
     }
 
     /// The colours of a `rows` × `cols` mesh laid over the image: `(rows + 1) * (cols + 1)` straight
@@ -909,6 +927,16 @@ mod tests {
         let b = blob(&[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [9, 9, 9, 255]], 4, 1);
         assert_eq!(b.sample_object(5.0, 1.5, (8, 2), 1), Some([0, 0, 255, 255]));
         assert_eq!(b.sample_object(1.0, 0.0, (4, 1), 1), b.sample(1.0, 0.0, 1), "the same size: the same pixels");
+    }
+
+    #[test]
+    fn an_srgb_sample_tells_transparent_pixels_from_an_unreadable_image() {
+        let b = blob(&[[255, 0, 0, 255], [9, 9, 9, 0]], 2, 1);
+        assert_eq!(b.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Color([255, 0, 0, 255]));
+        assert_eq!(b.sample_object_srgb(3.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "a transparent pixel");
+        assert_eq!(b.sample_object_srgb(-1.0, 1.0, (4, 2), 1), ImageObjectSample::Empty, "outside the image");
+        let unreadable = ImageBlob::png(b"not an image".to_vec());
+        assert_eq!(unreadable.sample_object_srgb(1.0, 1.0, (4, 2), 1), ImageObjectSample::Unavailable);
     }
 
     #[test]
