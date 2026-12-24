@@ -116,7 +116,8 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
     ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
     ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
-    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
+    ("xmp", "var d = new XMPDateTime();", "var d = new Date();"),
+    ("xmp.other", "XMPUtils.composeArrayItemPath(ns, 'a', 1);", "var d = new XMPDateTime();"),
     ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
 ];
 

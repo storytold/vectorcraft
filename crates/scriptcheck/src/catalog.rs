@@ -72,7 +72,7 @@ pub(crate) const XMP_LIBRARY: &str = "lib:AdobeXMPScript"; // brand-ok: the libr
 // https://extendscript.docsforadobe.dev/scripting-xmp/xmpscript-object-reference/
 pub(crate) const XMP: &[&str] = &["XMPMeta", "XMPFile", "XMPUtils", "XMPConst", "XMPDateTime"];
 /// The XMP objects VectorCraft's scripts have (`crates/js/src/xmp_classes.rs`), apart from `XMPFile`.
-pub(crate) const XMP_LANGUAGE: &[&str] = &["XMPMeta", "XMPConst"];
+pub(crate) const XMP_LANGUAGE: &[&str] = &["XMPMeta", "XMPConst", "XMPDateTime"];
 /// The XMP object that reads and writes files.
 pub(crate) const XMP_FILE: &str = "XMPFile";
 // https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/

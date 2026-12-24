@@ -361,7 +361,8 @@ fn close_open(i: &mut Interp, o: ObjId) -> JsResult<bool> {
     Ok(written)
 }
 
-fn date(i: &mut Interp, ms: Value) -> JsResult<Value> {
+/// A `Date` with the time value `ms`, `null` when that is no number.
+pub(crate) fn date(i: &mut Interp, ms: Value) -> JsResult<Value> {
     let Value::Number(t) = ms else { return Ok(Value::Null) };
     i.reserve_heap(OBJECT_BYTES)?;
     let proto = i.intrinsics.date_proto;

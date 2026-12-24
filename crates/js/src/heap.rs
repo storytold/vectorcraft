@@ -289,6 +289,8 @@ pub(crate) enum Class {
     XmpIterator(Box<crate::xmp::walk::Walk>),
     /// An object the `XMPFile` constructor made ([`crate::xmp_classes`]).
     XmpFile(Box<PropMap<Value>>),
+    /// An `XMPDateTime` object and its value ([`crate::xmp_classes`]).
+    XmpDate(Box<crate::xmp::date::DateTime>),
     /// A module namespace object (ECMA-262 2015 section 9.4.6): its own properties are the
     /// module's exports, read live from the bindings they name.
     ModuleNamespace(Box<ModuleExports>),
@@ -620,6 +622,7 @@ impl Class {
             | Class::Xmp(_)
             | Class::XmpIterator(_)
             | Class::XmpFile(_)
+            | Class::XmpDate(_)
             | Class::PromiseRecord(_)
             | Class::Activation(_) => "Object",
             Class::Promise(_) => "Promise",
@@ -1304,6 +1307,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
             extra = std::mem::size_of::<PropMap<Value>>() + PROP_BYTES * fields.len();
         }
+        Class::XmpDate(date) => extra = std::mem::size_of_val(&**date),
         Class::FsEntry(path, fields) => {
             strings.add(path);
             for (name, value) in fields.iter() {

@@ -73,7 +73,7 @@ const DAYS_TO_2000: i64 = 10_957;
 /// The year, the month (0 to 11) and the day of the month of a day (days since 1970-01-01).
 /// `chrono` computes them for the matching day of the 400-year cycle starting in 2000, and the
 /// whole cycles are added back to the year, so days past `chrono`'s range have dates too.
-fn civil(day: f64) -> Option<(f64, f64, f64)> {
+pub(crate) fn civil(day: f64) -> Option<(f64, f64, f64)> {
     if !day.is_finite() || day.abs() > 1e9 {
         return None;
     }
@@ -102,7 +102,7 @@ fn first_day_of_month(year: f64, month0: u32) -> Option<f64> {
 }
 
 /// Month `month` (1 to 12) of `year` has a day `date`.
-fn is_date(year: f64, month: f64, date: f64) -> bool {
+pub(crate) fn is_date(year: f64, month: f64, date: f64) -> bool {
     (1.0..=12.0).contains(&month)
         && (1.0..=31.0).contains(&date)
         && cycle_year(year).is_some_and(|(y, _)| NaiveDate::from_ymd_opt(y, month as u32, date as u32).is_some())
@@ -147,7 +147,8 @@ fn make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
     to_integer(h) * MS_PER_HOUR + to_integer(m) * MS_PER_MINUTE + to_integer(s) * MS_PER_SECOND + to_integer(ms)
 }
 
-fn make_day(year: f64, month: f64, date: f64) -> f64 {
+/// The day (days since 1970-01-01) of a date, whose `month` counts from 0 (section 15.9.1.12).
+pub(crate) fn make_day(year: f64, month: f64, date: f64) -> f64 {
     if !(year.is_finite() && month.is_finite() && date.is_finite()) {
         return f64::NAN;
     }
@@ -174,7 +175,7 @@ fn time_clip(t: f64) -> f64 {
 impl Interp {
     /// The host's offset of local time from UTC at `utc`; an offset that is not finite or is a
     /// day or more counts as 0.
-    fn local_offset(&self, utc: f64) -> f64 {
+    pub(crate) fn local_offset(&self, utc: f64) -> f64 {
         let o = (self.date_host.offset)(utc);
         if o.is_finite() && o.abs() < MS_PER_DAY { o } else { 0.0 }
     }
@@ -185,7 +186,7 @@ impl Interp {
     }
 
     /// UTC (section 15.9.1.9): the time value of a local time.
-    fn utc(&self, t: f64) -> f64 {
+    pub(crate) fn utc(&self, t: f64) -> f64 {
         if !t.is_finite() {
             return f64::NAN;
         }
