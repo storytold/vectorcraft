@@ -169,6 +169,16 @@ impl OwnFonts {
         own_family(store, family).ok().flatten().is_some_and(|installed| !files_of(&installed, family, style).is_empty())
     }
 
+    /// The checksums of the files that hold the installed `style` of the family, which change with each new build of it,
+    /// also one that another process installs. Reads the store's list.
+    pub fn checksums(&self, family: &str, style: Style) -> Vec<String> {
+        let Ok(store) = self.store(Caller::User) else { return vec![] };
+        let Ok(Some(mut installed)) = own_family(store, family) else { return vec![] };
+        let names = files_of(&installed, family, style);
+        installed.files.retain(|file| names.contains(&file.name));
+        installed.files.into_iter().map(|file| file.sha256).collect()
+    }
+
     /// Whether the installed style of the family is `build`, at whatever time either was made. Reads the installed file.
     pub fn holds(&self, build: &Build) -> bool {
         let built = build.fingerprint();

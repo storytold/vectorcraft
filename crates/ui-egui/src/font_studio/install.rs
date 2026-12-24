@@ -249,6 +249,8 @@ pub(super) struct Install {
     /// The font was removed in this window, with no change since.
     removed: bool,
     pub(super) failed: Option<Failed>,
+    /// The text in [`Studio::error`] for a job that failed after the settings named another font.
+    failed_elsewhere: Option<String>,
     /// The last state that was known, with the cause of a failure: a screen reader hears a new one once.
     said: Option<(State, Option<String>)>,
     /// A job that was asked for started, or its cancel did, and a screen reader has not heard it.
@@ -588,6 +590,10 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
             return;
         }
         studio.install.failed = None;
+        // An error of something else stays.
+        if studio.install.failed_elsewhere.take().is_some_and(|error| error == studio.error) {
+            studio.error.clear();
+        }
         studio.install.cancel_update();
         ctx.request_repaint();
         match asked {
@@ -764,12 +770,14 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
             built.and_then(|build| {
                 if job == Job::Compare {
                     let behind = fonts.copies_are_behind(&settings.family);
+                    // Read before the font, so that a font replaced meanwhile has other checksums at the end.
+                    let checksums = fonts.checksums(&settings.family, settings.features.style);
                     let same = fonts.holds(&build);
                     if same {
                         // Whoever installed it, it is this drawing's font.
                         stored = build.fingerprint();
                     }
-                    return Ok(Done::Compared { same, behind });
+                    return Ok(Done::Compared { same, behind, checksums });
                 }
                 let canceled = || report.canceled();
                 let installed = match (automatic, &last) {
@@ -789,7 +797,10 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
                 let generation = fonts.generation();
                 let lists_behind = !automatic && installed == Installed::Unchanged && lists_are_behind(&build);
                 let copies_behind = caller == Caller::Agent && fonts.copies_are_behind(&settings.family);
-                Ok(Done::Installed { installed, generation, lists_behind, copies_behind })
+                let checksums = fonts.checksums(&settings.family, settings.features.style);
+                // Another process may have replaced the font right after the install.
+                let checksums = fonts.holds(&build).then_some(checksums);
+                Ok(Done::Installed { installed, generation, lists_behind, copies_behind, checksums })
             })
         };
         Box::new(move |app: &mut VectorcraftApp| report.finish(app, result, stored))
@@ -811,6 +822,8 @@ enum Done {
         lists_behind: bool,
         /// Other programs still have an earlier copy, which only the person's own click updates.
         copies_behind: bool,
+        /// The [`OwnFonts::checksums`] of the font after the install; `None` when the store has another build by then.
+        checksums: Option<Vec<String>>,
     },
     Removed,
     Compared {
@@ -818,6 +831,8 @@ enum Done {
         same: bool,
         /// Other programs still have an earlier copy.
         behind: bool,
+        /// The [`OwnFonts::checksums`] of the font before it was compared.
+        checksums: Vec<String>,
     },
 }
 
@@ -947,10 +962,12 @@ impl Report {
             }
             if let Some(Failure { error, .. }) = failure {
                 let family = &self.font.0;
-                studio.fail(match error.split_once('\n') {
+                let error = match error.split_once('\n') {
                     Some((cause, detail)) => format!("{cause}\n{detail} ({family})"),
                     None => format!("{error}\n({family})"),
-                });
+                };
+                studio.install.failed_elsewhere = Some(error.clone());
+                studio.fail(error);
             }
             return;
         }
@@ -960,21 +977,23 @@ impl Report {
         }
         // An edit since the job started is not in the font.
         let edited = studio.install.changed;
+        // Another process may have replaced the font since the job read it, and the font scan above took that up.
+        let still = |read: &Vec<String>| *read == self.fonts.checksums(&self.font.0, self.font.1);
         match result {
             // The store is as it was, and an update that follows the drawing waits for the next edit. The last edit may
             // have changed the drawing back, so the two are compared again.
             Ok(Done::Installed { installed: Installed::Canceled, .. }) => studio.install.fresh = Fresh::Unknown,
-            Ok(Done::Installed { generation, copies_behind, .. }) => {
+            Ok(Done::Installed { generation, copies_behind, checksums, .. }) => {
                 // Another job may have written the store since.
-                let known = !edited && self.fonts.generation() == generation;
+                let known = !edited && self.fonts.generation() == generation && checksums.as_ref().is_some_and(still);
                 studio.install.fresh = if known { Fresh::Same } else { Fresh::Unknown };
                 studio.install.behind = copies_behind;
                 studio.install.removed = false;
                 studio.install.failed = None;
             }
-            // Another job wrote the store meanwhile, so the font that was read may be gone.
-            Ok(Done::Compared { .. }) if wrote => studio.install.fresh = Fresh::Unknown,
-            Ok(Done::Compared { same, behind }) => {
+            // Another job or process wrote the store meanwhile, so the font that was read may be gone.
+            Ok(Done::Compared { ref checksums, .. }) if wrote || !still(checksums) => studio.install.fresh = Fresh::Unknown,
+            Ok(Done::Compared { same, behind, .. }) => {
                 studio.install.fresh = if same { Fresh::Same } else { Fresh::Different };
                 studio.install.behind = behind;
                 if same {
@@ -1347,6 +1366,21 @@ mod tests {
         settle(&mut panel);
         assert!(panel.shows(CHANGED));
         assert!(panel.take_said().iter().any(|said| said == CHANGED));
+
+        // The next job that is asked for takes the cause away, and leaves an error of something else.
+        let error = |panel: &Panel| panel.app().ui.font_studio.as_ref().unwrap().error.clone();
+        assert_eq!(error(&panel), "The font store is busy.\n(Other)");
+        click(&mut panel, "Update");
+        assert!(panel.shows(UP_TO_DATE));
+        assert_eq!(error(&panel), "");
+        edit(&mut panel, |studio| {
+            studio.baseline = Some(710);
+            studio.install.failed_elsewhere = Some("The font store is busy.\n(Other)".into());
+            studio.error = "Specify a font family.".into();
+        });
+        click(&mut panel, "Update");
+        assert!(panel.shows(UP_TO_DATE));
+        assert_eq!(error(&panel), "Specify a font family.");
     }
 
     /// Cancel stops an install that has not written the font, and nothing is installed.
@@ -1709,7 +1743,7 @@ mod tests {
         let mut report = report(&panel, &fonts, super::Job::Compare);
         // As when the store changed since the comparison started.
         report.generation = fonts.generation() + 1;
-        report.finish(&mut panel.app(), Ok(super::Done::Compared { same: true, behind: false }), None);
+        report.finish(&mut panel.app(), Ok(super::Done::Compared { same: true, behind: false, checksums: vec![] }), None);
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().install.fresh, super::Fresh::Unknown);
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
@@ -1723,11 +1757,54 @@ mod tests {
         press(&mut panel, "Install");
         let report = report(&panel, &fonts, super::Job::Install);
         let generation = fonts.generation() + 1;
-        let done = super::Done::Installed { installed: Installed::Changed, generation, lists_behind: false, copies_behind: false };
+        let checksums = Some(vec![]);
+        let done = super::Done::Installed { installed: Installed::Changed, generation, lists_behind: false, copies_behind: false, checksums };
         report.finish(&mut panel.app(), Ok(done), None);
         assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().install.fresh, super::Fresh::Unknown);
         let_go(held);
         crate::background::wait_lookups(&mut panel.app());
+    }
+
+    /// Another app replaces the font after a job read it and before the job reports. The font scan of the report takes that
+    /// change up, so nothing else would start a comparison.
+    #[test]
+    fn a_font_that_another_app_replaced_before_the_report_is_compared_again() {
+        let (mut panel, fonts, dir) = window();
+        click(&mut panel, "Install");
+        assert!(panel.shows(UP_TO_DATE));
+        let read = fonts.checksums("Proof", Style::Regular);
+        assert_eq!(read.len(), 1);
+        let mut other = panel.app().ui.font_studio.as_ref().unwrap().font_settings();
+        other.baseline = Some(600);
+        let other = other.build_font(&panel.app().session.active().unwrap().doc).unwrap();
+
+        let finish = |panel: &Panel, done: super::Done| {
+            let take_fresh = || std::mem::take(&mut panel.app().ui.font_studio.as_mut().unwrap().install.fresh);
+            take_fresh();
+            let (ticket, canceled) = (Arc::new(()), Arc::new(super::AtomicBool::new(false)));
+            let running = super::Running { ticket, canceled, automatic: true, work: super::Work::Updating, family: "Proof".into() };
+            panel.app().ui.font_studio.as_mut().unwrap().install.running = Some(running);
+            let report = report(panel, &fonts, super::Job::Compare);
+            report.finish(&mut panel.app(), Ok(done), None);
+            take_fresh()
+        };
+        let compared = |checksums| super::Done::Compared { same: true, behind: false, checksums };
+        let installed = |checksums| super::Done::Installed {
+            installed: Installed::Changed,
+            generation: fonts.generation(),
+            lists_behind: false,
+            copies_behind: false,
+            checksums,
+        };
+        assert_eq!(finish(&panel, compared(read.clone())), super::Fresh::Same);
+        assert_eq!(finish(&panel, installed(Some(read.clone()))), super::Fresh::Same);
+        assert_eq!(finish(&panel, installed(None)), super::Fresh::Unknown, "the job found another build after its own");
+
+        assert_eq!(OwnFonts::in_dir(dir.to_path_buf()).install(Caller::User, &other, &|| false), Ok(Installed::Changed));
+        assert_eq!(finish(&panel, compared(read.clone())), super::Fresh::Unknown);
+        assert_eq!(finish(&panel, installed(Some(read))), super::Fresh::Unknown);
+        settle(&mut panel);
+        assert!(panel.shows(CHANGED));
     }
 
     /// An edit takes a failure of the drawing away, also when the job that fails started before the edit.
@@ -2056,7 +2133,8 @@ mod tests {
             fonts,
         };
         let before = scans();
-        let done = super::Done::Installed { installed: Installed::Unchanged, generation: 1, lists_behind: true, copies_behind: false };
+        let done =
+            super::Done::Installed { installed: Installed::Unchanged, generation: 1, lists_behind: true, copies_behind: false, checksums: None };
         report.finish(&mut app, Ok(done), None);
         assert!(scans() > before);
     }
@@ -2083,7 +2161,7 @@ mod tests {
             generation: fonts.generation(),
             fonts: fonts.clone(),
         };
-        let done = |installed| Ok(super::Done::Installed { installed, generation: 1, lists_behind: false, copies_behind: false });
+        let done = |installed| Ok(super::Done::Installed { installed, generation: 1, lists_behind: false, copies_behind: false, checksums: None });
         let keep = |family: &str| Some(super::Keep { caller: Caller::User, family: family.into(), style: Style::Regular });
         let running = |automatic| {
             let (ticket, canceled, family) = (ticket.clone(), stop.clone(), font.0.clone());
