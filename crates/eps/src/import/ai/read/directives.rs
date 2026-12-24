@@ -686,6 +686,7 @@ impl<'a> Reader<'a> {
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
+        sub.symbol_grown = if self.symbols_own_size { 1.0 } else { self.canvas_scale };
         // The gradients, art styles and patterns defined so far and the names given, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
@@ -720,7 +721,8 @@ impl<'a> Reader<'a> {
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
         // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
         let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
-        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        // No blend in a symbol waits for its type.
+        drop_commented_copies(&mut kids, &sub.hidden_ids, &Default::default());
         let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
@@ -765,6 +767,9 @@ impl<'a> Reader<'a> {
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
+        }
+        if sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN) {
+            self.symbol_blends_drawn.insert(named.clone());
         }
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {

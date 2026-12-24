@@ -17024,6 +17024,403 @@ fn large_canvas_fallback_pattern_masks_keep_their_relative_size() {
     assert!(widths.iter().all(|w| (*w - 6.0).abs() < 1e-4), "{widths:?}");
 }
 
+/// What a path draws, to compare with a tolerance: its bounds, its stroke's width, dash offset and
+/// dashes, and how large its pattern's tiles are.
+type Drawn = (&'static str, Vec<f64>);
+
+/// The paths of `art` in order, those of opacity masks' art too ([`Drawn`]).
+fn paths_drawn<'a>(art: impl IntoIterator<Item = &'a Arc<Node>>) -> Vec<Drawn> {
+    let mut all = vec![];
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            if !matches!(n.kind, NodeKind::Path { .. }) {
+                return;
+            }
+            let b = n.geometric_bounds().unwrap_or(Rect::ZERO);
+            all.push(("bounds", vec![b.x0, b.y0, b.x1, b.y1]));
+            if let Some(s) = n.appearance.stroke().filter(|s| !s.paint.is_none()) {
+                all.push(("stroke", vec![s.width]));
+                if let Some(d) = &s.dash {
+                    all.push(("dashes", [&[d.offset], d.pattern.as_slice()].concat()));
+                }
+            }
+            if let Some(Paint::Pattern { xf, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                all.push(("tiles", vec![xf.determinant().abs().sqrt()]));
+            }
+        });
+    }
+    all
+}
+
+/// `got` draws what `want` does, in as many paths.
+fn assert_drawn(got: &[Drawn], want: &[Drawn], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: {got:?} for {want:?}");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert_eq!((g.0, g.1.len()), (w.0, w.1.len()), "{what}, {i}: {g:?} for {w:?}");
+        for (a, b) in g.1.iter().zip(&w.1) {
+            assert!((a - b).abs() < 0.02, "{what}, {i}: {g:?} for {w:?}");
+        }
+    }
+}
+
+/// `r` stroked `width` wide in dashes of twice the width.
+fn dashed(doc: &mut Document, r: Rect, width: f64) -> Node {
+    let mut n = Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::None, solid(Color::BLACK), width));
+    n.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![2.0 * width, width], offset: 0.5 * width, align_corners: false });
+    n
+}
+
+/// A black square in (2, 2) to (18, 18) and a dashed line 2 pt wide in it, with an opacity mask
+/// (`linked` to it) whose art is a dashed line 3 pt wide.
+fn stroked_art(doc: &mut Document, linked: bool) -> Vec<Node> {
+    let mut line = dashed(doc, Rect::new(6.0, 6.0, 14.0, 14.0), 2.0);
+    let mask = dashed(doc, Rect::new(5.0, 5.0, 15.0, 15.0), 3.0);
+    line.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::new(mask), clip: true, invert: false, disabled: false, linked }));
+    vec![square(doc, Rect::new(2.0, 2.0, 18.0, 18.0), Color::BLACK), line]
+}
+
+/// How many strokes as wide as `width` are in `drawn`.
+fn strokes_of(drawn: &[Drawn], width: f64) -> usize {
+    drawn.iter().filter(|(what, v)| *what == "stroke" && (v[0] - width).abs() < 1e-3).count()
+}
+
+/// On a large canvas the art of an inline graphic comes back with the stroke widths and dashes it has
+/// on a plain canvas, those of an opacity mask of it too: scaled by the type and by the graphic.
+#[test]
+fn a_large_canvas_inline_graphic_keeps_its_stroke_widths_and_dashes() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    for linked in [true, false] {
+        for scale in [1.0, 2.0] {
+            let what = format!("linked: {linked}, scale: {scale}");
+            let mut doc = Document::new(400.0, 100.0);
+            let art = stroked_art(&mut doc, linked);
+            let art = group(&mut doc, art, false);
+            doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+            let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+            t.xf *= Affine::scale(scale);
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            put(&mut doc, text);
+            let plain = paths_drawn(&read_back(&doc).layers);
+            let widths: Vec<f64> = plain.iter().filter(|(what, _)| *what == "stroke").map(|(_, v)| v[0]).collect();
+            assert_eq!(widths.len(), 2, "{what}: the graphic's line and its mask's: {plain:?}");
+            assert!(widths[0] > 0.1, "{what}: {widths:?}");
+            assert_drawn(&paths_drawn(&read_back(&on_large_canvas(doc)).layers), &plain, &what);
+        }
+    }
+}
+
+/// An inline graphic is as tall as its art with its strokes. On a large canvas, one whose stroke is
+/// its outermost edge comes back as large as on a plain canvas, with its stroke as wide and the
+/// letter after it in its place: on a layer, and in the art of a symbol.
+#[test]
+fn a_large_canvas_inline_graphic_with_an_outermost_stroke_keeps_its_size_and_its_room() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    for in_symbol in [false, true] {
+        for scale in [1.0, 2.0] {
+            let what = format!("in a symbol: {in_symbol}, scale: {scale}");
+            let mut doc = Document::new(400.0, 100.0);
+            let art = dashed(&mut doc, Rect::new(0.0, 0.0, 40.0, 10.0), 2.0);
+            doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+            let height = doc.symbol_art_bounds("Mark").unwrap().height();
+            assert!(height > 11.0, "the stroke is part of the height: {height}");
+            let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+            t.xf *= Affine::scale(scale);
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style.clone()));
+            t.runs.push(TextRun::new("A", style));
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            // A plain canvas writes an instance as one: the same type on its layer is what it draws.
+            let mut large = on_large_canvas(doc.clone());
+            if in_symbol {
+                large.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(text.clone()), dynamic: false });
+                let outer = instance(&mut large, "Outer", Affine::IDENTITY);
+                put(&mut large, outer);
+            } else {
+                put(&mut large, text.clone());
+            }
+            put(&mut doc, text);
+            let plain = paths_drawn(&read_back(&doc).layers);
+            // The graphic's path is the only one with a stroke, which follows its bounds.
+            let at = plain.iter().position(|(what, _)| *what == "stroke").unwrap_or_else(|| panic!("{what}: {plain:?}"));
+            let (bounds, width, k) = (&plain[at - 1].1, plain[at].1[0], scale * 18.0 / height);
+            assert!((width - 2.0 * k).abs() < 0.02 && (bounds[2] - bounds[0] - 40.0 * k).abs() < 0.02, "{what}: {k}, {plain:?}");
+            let after = plain.iter().filter(|(what, v)| *what == "bounds" && v[0] > (bounds[0] + bounds[2]) / 2.0).count();
+            assert!(after > 0, "{what}: the letter after the graphic: {plain:?}");
+            assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, &what);
+        }
+    }
+}
+
+/// A pattern's definition holds the tile's art at its own size on a large canvas: its strokes, dashes
+/// and opacity masks come back as they are on a plain canvas.
+#[test]
+fn a_large_canvas_pattern_definition_keeps_its_strokes() {
+    for linked in [true, false] {
+        let what = format!("linked: {linked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let art = stroked_art(&mut doc, linked);
+        let mut def = vectorcraft_doc::PatternDef::new("Lines", art.into_iter().map(Arc::new).collect());
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let own = paths_drawn(&def.art);
+        assert_eq!((strokes_of(&own, 2.0), strokes_of(&own, 3.0)), (1, 1), "{what}: {own:?}");
+        doc.patterns.push(def);
+        let mut filled = square(&mut doc, Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK);
+        filled.appearance = Appearance::basic(patterned("Lines", Affine::scale(1.5)), Paint::None, 0.0).into();
+        put(&mut doc, filled);
+        for (canvas, doc) in [("plain", doc.clone()), ("large", on_large_canvas(doc))] {
+            let back = read_back(&doc);
+            let what = format!("{what}, {canvas}");
+            assert_drawn(&paths_drawn(&back.pattern("Lines").expect("the pattern is defined").art), &own, &what);
+            let filled = paths_drawn(&back.layers);
+            assert_drawn(&filled, &[("bounds", vec![20.0, 20.0, 80.0, 80.0]), ("tiles", vec![1.5])], &what);
+        }
+    }
+}
+
+/// A pattern whose tiles make no grid is written as its tiles, with its strokes as filled outlines: on
+/// a large canvas they are as wide as on a plain one, those of a tile's opacity mask too.
+#[test]
+fn strokes_in_a_patterns_tiles_written_as_art_take_the_patterns_scale() {
+    for linked in [true, false] {
+        let what = format!("linked: {linked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let art = stroked_art(&mut doc, linked);
+        let mut def = vectorcraft_doc::PatternDef::new("Brick", art.into_iter().map(Arc::new).collect());
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+        doc.patterns.push(def);
+        let mut filled = square(&mut doc, Rect::new(0.0, 0.0, 80.0, 80.0), Color::BLACK);
+        filled.appearance = Appearance::basic(patterned("Brick", Affine::scale(1.5)), Paint::None, 0.0).into();
+        put(&mut doc, filled);
+        let plain = read_back(&doc);
+        let large = read_back(&on_large_canvas(doc));
+        for (canvas, back) in [("plain", &plain), ("large", &large)] {
+            let mut widths = vec![];
+            back.layers[0].walk(&mut |n| widths.extend(n.extras().mask.as_ref().map(|m| m.art.geometric_bounds().unwrap().width())));
+            assert!(!widths.is_empty(), "{what}, {canvas}: masks");
+            // A 10 pt square with a line 3 pt wide on its edge, at 1.5.
+            for w in widths {
+                assert!((w - 19.5).abs() < 0.02, "{what}, {canvas}: {w}");
+            }
+        }
+        assert_drawn(&paths_drawn(&large.layers), &paths_drawn(&plain.layers), &what);
+    }
+}
+
+/// On a large canvas, whose symbol instances are written as their art, pattern fills in that art keep
+/// the size of their tiles, and the path that type is on keeps the width of its stroke.
+#[test]
+fn a_large_canvas_instance_keeps_its_pattern_tiles_and_its_type_paths_stroke() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let dot = square(&mut doc, Rect::new(2.0, 2.0, 8.0, 8.0), Color::BLACK);
+    let mut def = vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(def);
+    let mut filled = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0), Color::BLACK);
+    filled.appearance = Appearance::basic(patterned("Dots", Affine::scale(0.5)), Paint::None, 0.0).into();
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "A", CharStyle { size: 12.0, ..CharStyle::default() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 40.0)) };
+    area.xf = Affine::IDENTITY;
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, solid(Color::BLACK), 3.0)));
+    let mut area = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(area)));
+    // Type with a fill of its own is written as its outlines, which the type path is one of.
+    area.appearance = Appearance::basic(solid(Color::BLACK), Paint::None, 0.0).into();
+    let art = group(&mut doc, vec![filled, area], false);
+    doc.symbols.push(Symbol { name: "Patch".into(), art: Arc::new(art), dynamic: false });
+    let n = instance(&mut doc, "Patch", Affine::translate((10.0, 10.0)));
+    put(&mut doc, n);
+    let drawn = paths_drawn(&read_back(&doc).layers);
+    let sizes = |of: &str| drawn.iter().filter(|(what, _)| *what == of).map(|(_, v)| v[0]).collect::<Vec<_>>();
+    let (tiles, strokes) = (sizes("tiles"), sizes("stroke"));
+    assert_eq!((tiles.len(), strokes.len()), (1, 1), "{drawn:?}");
+    assert!((tiles[0] - 0.5).abs() < 1e-4 && (strokes[0] - 3.0).abs() < 1e-3, "{drawn:?}");
+}
+
+/// On a large canvas, an instance of a symbol with 9-slice guides is written with the corners it has
+/// on a plain canvas: at its natural size, stretched, in a symbol's art and in a repeat.
+#[test]
+fn a_large_canvas_nine_slice_instance_keeps_the_size_of_its_corners() {
+    let moved = Affine::translate((30.0, 10.0));
+    let stretched = moved * Affine::scale_non_uniform(2.0, 1.5);
+    for holder in ["natural size", "stretched", "in a symbol", "in a repeat"] {
+        let mut doc = Document::new(400.0, 400.0);
+        let frame = dashed(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), 2.0);
+        let corner = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        let art = group(&mut doc, vec![frame, corner], false);
+        doc.symbols.push(Symbol { name: "Framed".into(), art: Arc::new(art), dynamic: false });
+        doc.set_symbol_nine_slice("Framed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let n = instance(&mut doc, "Framed", if holder == "natural size" { moved } else { stretched });
+        let n = if holder == "in a repeat" {
+            Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 8.0, 12.0)))
+        } else {
+            n
+        };
+        // A plain canvas writes an instance of a symbol without guides as one: what it draws, on the
+        // layer, is compared with it.
+        let mut large = on_large_canvas(doc.clone());
+        if holder == "in a symbol" {
+            large.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(n.clone()), dynamic: false });
+            let outer = instance(&mut large, "Outer", Affine::IDENTITY);
+            put(&mut large, outer);
+        } else {
+            put(&mut large, n.clone());
+        }
+        put(&mut doc, n);
+        let plain = paths_drawn(&read_back(&doc).layers);
+        let corners = plain.iter().filter(|(what, v)| *what == "bounds" && (v[2] - v[0] - 10.0).abs() < 0.02 && (v[3] - v[1] - 10.0).abs() < 0.02);
+        assert!(corners.count() > 0, "{holder}: {plain:?}");
+        assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, holder);
+    }
+}
+
+/// On a large canvas, an opacity mask that isn't linked to its object, in a repeat's art or in a
+/// placed document's, comes back at the size and with the strokes it has on a plain canvas.
+#[test]
+fn a_large_canvas_repeat_and_placed_document_keep_their_unlinked_masks() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 50.0, 50.0);
+    for linked in [true, false] {
+        for holder in ["repeat", "placed document", "symbol with a repeat"] {
+            let what = format!("{holder}, linked: {linked}");
+            let mut doc = Document::new(400.0, 100.0);
+            let art = stroked_art(&mut doc, linked);
+            let art = group(&mut doc, art, false);
+            let n = if holder == "placed document" {
+                let placed = PlacedDocument {
+                    link: vectorcraft_doc::LinkInfo::new("masked.vectorcraft"),
+                    key: format!("ai-editing-large-canvas-mask-{linked}"),
+                    bounding: false,
+                    page_box: Default::default(),
+                    width: frame.width(),
+                    height: frame.height(),
+                    xf: Affine::translate((30.0, 10.0)) * Affine::scale(1.5),
+                    placement: Default::default(),
+                };
+                let blob = ImageBlob::new("application/json", what.as_bytes().to_vec());
+                prime(&placed, blob.bytes.clone(), (Document::new(50.0, 50.0), art, frame));
+                doc.images.insert(placed.key.clone(), blob);
+                Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+            } else {
+                Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(art)], 8.0, 12.0)))
+            };
+            // A plain canvas writes an instance as one: the same art on its layer is what it draws.
+            let mut large = on_large_canvas(doc.clone());
+            if holder == "symbol with a repeat" {
+                large.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(n.clone()), dynamic: false });
+                let instance = instance(&mut large, "Masked", Affine::IDENTITY);
+                put(&mut large, instance);
+            } else {
+                put(&mut large, n.clone());
+            }
+            put(&mut doc, n);
+            let (doc, large) = (doc.with_placed_art(), large.with_placed_art());
+            let plain = paths_drawn(&read_back(&doc).layers);
+            let masks = strokes_of(&plain, if holder == "placed document" { 4.5 } else { 3.0 });
+            assert!(masks > 0, "{what}: the masks' lines: {plain:?}");
+            assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, &what);
+        }
+    }
+}
+
+/// On a large canvas, the pattern tiles that an envelope with Distort Pattern Fills bends are written
+/// as on a plain canvas: an opacity mask that isn't linked to its object at its size, a blend with as
+/// many steps, and an instance with 9-slice guides with corners of the same size. The envelope is on
+/// a layer, in a repeat or in the art of a symbol.
+#[test]
+fn a_large_canvas_envelope_keeps_the_masks_blends_and_corners_of_its_pattern_tiles() {
+    use vectorcraft_doc::live::EnvelopeOptions;
+    for tile in ["unlinked mask", "blend", "9-slice instance"] {
+        for holder in ["layer", "repeat", "symbol"] {
+            let what = format!("{tile}, {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            // The tile's art, its side, and the paths that one tile draws at least.
+            let (art, side, drawn) = match tile {
+                "unlinked mask" => {
+                    let mut masked = square(&mut doc, Rect::new(2.0, 2.0, 28.0, 28.0), Color::BLACK);
+                    let id = doc.alloc_id().0;
+                    let mask = rect_mask(id, Rect::new(5.0, 5.0, 25.0, 25.0), solid(Color::WHITE), true, false, false);
+                    masked.extras_mut().mask = Some(Box::new(mask));
+                    (masked, 30.0, 2)
+                }
+                "blend" => {
+                    let blend = blend_across(&mut doc, 24.0, BlendSpacing::Distance(5.0));
+                    let own = laid_out_by(&blend, Affine::IDENTITY);
+                    (blend, 30.0, own)
+                }
+                _ => {
+                    let frame = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 40.0), LEAF);
+                    let corner = square(&mut doc, Rect::new(0.0, 0.0, 8.0, 8.0), Color::BLACK);
+                    let art = group(&mut doc, vec![frame, corner], false);
+                    doc.symbols.push(Symbol { name: "Framed".into(), art: Arc::new(art), dynamic: false });
+                    doc.set_symbol_nine_slice("Framed", Some(vectorcraft_doc::SymbolNineSlice::default()));
+                    (instance(&mut doc, "Framed", Affine::scale(1.5)), 60.0, 2)
+                }
+            };
+            let mut def = vectorcraft_doc::PatternDef::new("Tiled", vec![Arc::new(art)]);
+            def.tile = Rect::new(0.0, 0.0, side, side);
+            doc.patterns.push(def);
+            let mut filled = square(&mut doc, Rect::new(30.0, 0.0, 150.0, 60.0), Color::BLACK);
+            filled.appearance = Appearance::basic(patterned("Tiled", Affine::IDENTITY), Paint::None, 0.0).into();
+            let (_, kind) = live_envelope_kinds().remove(0);
+            // At this Fidelity the envelope is written as the art it draws.
+            let mut n = envelope_node(&mut doc, kind, 50.5, false, EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW });
+            let NodeKind::Envelope { content, .. } = &mut n.kind else { unreachable_envelope() };
+            *content = vec![Arc::new(filled)];
+            if holder == "repeat" {
+                n = Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 8.0, 12.0)));
+            }
+            // A plain canvas writes an instance as one: the same art on its layer is what it draws.
+            let mut large = on_large_canvas(doc.clone());
+            if holder == "symbol" {
+                large.symbols.push(Symbol { name: "Bent".into(), art: Arc::new(n.clone()), dynamic: false });
+                let bent = instance(&mut large, "Bent", Affine::IDENTITY);
+                put(&mut large, bent);
+            } else {
+                put(&mut large, n.clone());
+            }
+            put(&mut doc, n);
+            let back = read_back(&doc);
+            let plain = paths_drawn(&back.layers);
+            let paths = plain.iter().filter(|(what, _)| *what == "bounds").count();
+            assert!(paths >= 2 * drawn, "{what}: {paths} paths for tiles of {drawn}");
+            if tile == "unlinked mask" {
+                let mut masks = 0;
+                back.layers[0].walk(&mut |n| masks += usize::from(n.extras().mask.is_some()));
+                assert!(masks > 1, "{what}: the tiles' masks: {plain:?}");
+            }
+            if tile == "9-slice instance" {
+                doc.set_symbol_nine_slice("Framed", None);
+                assert_ne!(paths_drawn(&read_back(&doc).layers), plain, "{what}: the guides shape the corners");
+            }
+            assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, &what);
+        }
+    }
+}
+
+/// On a large canvas, the art a brush draws along a stroke is written as it is drawn at the
+/// document's own size: a blend in it with the steps it makes on a plain canvas, and its strokes as
+/// wide.
+#[test]
+fn brush_art_on_a_large_canvas_keeps_its_blend_steps_and_strokes() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for (spacing, gap) in COUNTED {
+        let mut doc = Document::new(400.0, 100.0);
+        let blend = blend_across(&mut doc, gap, spacing);
+        let own = laid_out_by(&blend, Affine::IDENTITY);
+        let line = dashed(&mut doc, Rect::new(2.0, 2.0, 4.0 + gap, 4.0), 0.5);
+        let art = group(&mut doc, vec![blend, line], false);
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Sown".into(), kind: BrushKind::Scatter(Scatter { art, ..Scatter::default() }) }]);
+        brushed(&mut doc, "Sown", (20.0, 50.0), (20.0 + 5.0 * gap, 50.0), 1.0);
+        let plain = paths_drawn(&read_back(&doc).layers);
+        assert!(strokes_of(&plain, 0.5) >= 2, "{spacing:?}: copies of the art: {plain:?}");
+        assert!(plain.iter().filter(|(what, _)| *what == "bounds").count() > 2 * own, "{spacing:?}: {own} steps and keys in each copy");
+        assert_drawn(&paths_drawn(&read_back(&on_large_canvas(doc)).layers), &plain, &format!("{spacing:?}"));
+    }
+}
+
 /// On a large canvas, the unlinked opacity mask of a graph design's copy and the unlinked mask in
 /// that mask's art come back on the copy at their size, for a graph on a layer and one in the art
 /// of a linked opacity mask.
@@ -19447,6 +19844,199 @@ fn blends_are_read_back_live() {
     assert_eq!((art[1].opacity, matches!(art[1].kind, NodeKind::Path { .. })), (0.8, true), "the path after the blend keeps its own opacity");
 }
 
+/// Type `t` as a blend's key, measured as the canvas measures type.
+fn type_key(doc: &mut Document, mut t: vectorcraft_doc::TextObject) -> Arc<Node> {
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    Arc::new(text_node(doc, t))
+}
+
+/// Area type "Some words" in a 90 × 40 frame, or type on a flat curve, moved by `by` and colored `c`.
+fn framed_type(on_path: bool, by: (f64, f64), c: Color) -> vectorcraft_doc::TextObject {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "Some words", style(12.0, c));
+    t.kind = if on_path {
+        let mut path = PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+            kurbo::PathEl::MoveTo((20.0, 60.0).into()),
+            kurbo::PathEl::CurveTo((50.0, 30.0).into(), (90.0, 30.0).into(), (120.0, 60.0).into()),
+        ]));
+        path.subpaths.iter_mut().for_each(|sp| sp.closed = false);
+        TextKind::OnPath { path, start: 0.0, end: None }
+    } else {
+        TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 110.0, 60.0)) }
+    };
+    t.xf = Affine::translate(by);
+    t
+}
+
+/// Pairs of keys with type: point type of another size, place and color; the same point type at
+/// twice the scale; area type and type on a path moved; indented area type, both at twice the scale;
+/// point type and a square; and type in a group beside a square.
+fn type_key_pairs(doc: &mut Document) -> Vec<(&'static str, Vec<Arc<Node>>)> {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let point = |x: f64, y: f64, size: f64, c: Color| vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(size, c));
+    let mut larger = point(200.0, 120.0, 12.0, blue);
+    larger.xf *= Affine::scale(2.0);
+    let mut grouped = |x: f64, c: Color| {
+        let members = vec![key_square(doc, x, 100.0, 20.0, c), type_key(doc, point(x, 90.0, 16.0, c))];
+        Arc::new(Node::group(doc.alloc_id(), members))
+    };
+    let groups = vec![grouped(20.0, red), grouped(200.0, blue)];
+    let scaled = [((0.0, 0.0), red), ((160.0, 60.0), blue)].map(|(by, c)| {
+        let mut t = framed_type(false, by, c);
+        t.xf *= Affine::scale(2.0);
+        t.para.left_indent = 5.0;
+        type_key(doc, t)
+    });
+    let scaled = scaled.to_vec();
+    vec![
+        ("point type", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), type_key(doc, point(200.0, 120.0, 36.0, blue))]),
+        ("scaled point type", vec![type_key(doc, point(20.0, 60.0, 12.0, red)), type_key(doc, larger)]),
+        ("area type", vec![type_key(doc, framed_type(false, (0.0, 0.0), red)), type_key(doc, framed_type(false, (160.0, 80.0), blue))]),
+        ("scaled area type", scaled),
+        ("type on a path", vec![type_key(doc, framed_type(true, (0.0, 0.0), red)), type_key(doc, framed_type(true, (160.0, 80.0), blue))]),
+        ("point type and a square", vec![type_key(doc, point(20.0, 60.0, 24.0, red)), key_square(doc, 200.0, 100.0, 20.0, blue)]),
+        ("groups with type", groups),
+    ]
+}
+
+/// A blend whose keys are type comes back as one live blend with its type as type: its keys show the
+/// same characters, its steps lie where they lay, nothing of its own art is left beside it, and it
+/// is live again when saved as it opened. From the editing data alone and beside the page.
+#[test]
+fn blends_of_type_are_read_back_live() {
+    let mut doc = Document::new(400.0, 200.0);
+    let pairs = type_key_pairs(&mut doc);
+    assert_eq!(pairs.len(), 7);
+    for (what, keys) in pairs {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        let mut blend = blend_of(&mut doc, keys, spec);
+        (blend.name, blend.opacity) = (Some("Words".into()), 0.5);
+        let NodeKind::Blend { children: first, spec } = blend.kind.clone() else { panic!("{what}: a blend") };
+        let laid = vectorcraft_doc::blend::blend_expand(&first, &spec);
+        for round in ["saved", "saved again"] {
+            let what = format!("{what}, {round}");
+            let mut doc = Document::new(400.0, 200.0);
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, blend.clone()).unwrap();
+            let (paged, warnings, page_notes) = read_with_page(&doc);
+            assert!(!warnings.iter().any(|w| w == writer::BLENDS || w == writer::TYPE), "{what}: {warnings:?}");
+            let alone = read_back(&doc);
+            for (route, top, notes) in
+                [("alone", alone.layers[0].children().cloned().unwrap_or_default(), vec![]), ("beside its page", paged, page_notes)]
+            {
+                let what = format!("{what}, {route}");
+                let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+                let NodeKind::Blend { children, spec: got } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+                assert_eq!((back.name.as_deref(), back.opacity), (Some("Words"), 0.5), "{what}");
+                assert_eq!((got.spacing, got.orientation, &got.spine), (spec.spacing, spec.orientation, &None), "{what}");
+                assert_eq!(type_in(children), type_in(&first), "{what}: {notes:?}");
+                let steps = vectorcraft_doc::blend::blend_expand(children, got);
+                assert_eq!(steps.len(), laid.len(), "{what}");
+                for (i, (g, w)) in steps.iter().zip(&laid).enumerate() {
+                    let center = |n: &Node| n.geometric_bounds().map(|b| b.center()).unwrap();
+                    assert!((center(g) - center(w)).hypot() <= 0.5, "{what}, step {i}: {:?} for {:?}", center(g), center(w));
+                }
+                blend = (**back).clone();
+            }
+        }
+    }
+}
+
+/// A blend whose key or step can't be type in the editing data is written as its steps and leaves
+/// no story behind: area type blended to a square, whose steps are the area type stretched, which
+/// the text document can't hold.
+#[test]
+fn a_blend_of_type_written_as_its_steps_leaves_no_story_of_its_keys() {
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let keys = vec![type_key(&mut doc, framed_type(false, (0.0, 0.0), red)), key_square(&mut doc, 200.0, 100.0, 20.0, blue)];
+    let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+    doc.insert(Some(layer), usize::MAX, blend).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("ShapeBlendPathType"), "{text}");
+    // The first step alone is type as the text document holds it: one story, the first.
+    let stories: Vec<&str> = text.lines().filter(|l| l.ends_with("/StoryIndex ,")).collect();
+    assert_eq!(stories, ["0 /StoryIndex ,"], "{text}");
+}
+
+/// A blend of type in a graph written with its records is written as its steps, with the warning: the
+/// reader doesn't wait for its type there. A blend of paths beside it stays live.
+#[test]
+fn a_blend_of_type_in_a_graph_is_written_as_its_steps() {
+    use crate::ai_graph::sample;
+    for typed in [true, false] {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let keys = [130.0, 200.0].map(|x| {
+            let word = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 130.0), "Word", style(12.0, Color::BLACK));
+            if typed { type_key(&mut doc, word) } else { key_square(&mut doc, x, 120.0, 10.0, Color::BLACK) }
+        });
+        let blend = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        let graph = Arc::make_mut(&mut doc.layers[0]).children_mut().and_then(|c| c.first_mut()).expect("the graph");
+        Arc::make_mut(graph).children_mut().expect("its members").push(Arc::new(blend));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), typed, "{:?}", out.warnings);
+        let text = program(&doc);
+        assert_eq!(text.matches("%_Gs\n").count(), 1, "typed {typed}: {text}");
+        assert_eq!(text.contains("ShapeBlendPathType"), !typed, "{text}");
+    }
+}
+
+/// A blend of area type is written as its steps in a document with a wrap object, which the reader
+/// wraps the type of the steps around; point type, which never wraps, stays live there.
+#[test]
+fn a_blend_of_area_type_beside_a_wrap_object_is_written_as_its_steps() {
+    for area in [true, false] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let mut key = |by: (f64, f64), c: Color| {
+            let t = if area {
+                framed_type(false, by, c)
+            } else {
+                vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0 + by.0, 60.0 + by.1), "Word", style(12.0, c))
+            };
+            type_key(&mut doc, t)
+        };
+        let keys = vec![key((0.0, 0.0), red), key((160.0, 80.0), blue)];
+        let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        doc.insert(Some(layer), usize::MAX, blend).unwrap();
+        let mut wrap = (*key_square(&mut doc, 350.0, 150.0, 20.0, red)).clone();
+        wrap.extras_mut().wrap = Some(Default::default());
+        doc.insert(Some(layer), usize::MAX, wrap).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), area, "{:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), !area, "area type {area}");
+    }
+}
+
+/// A blend of point type with text wrap options, or in a group that has them, is written as its steps
+/// in a document with area type, which the reader wraps around each step; without area type it is
+/// written live.
+#[test]
+fn a_blend_of_type_that_area_type_wraps_around_is_written_as_its_steps() {
+    for (area, in_group) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut key =
+            |x: f64, y: f64, c: Color| type_key(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(12.0, c)));
+        let keys = vec![key(20.0, 60.0, Color::rgb(1.0, 0.0, 0.0)), key(180.0, 140.0, Color::rgb(0.0, 0.0, 1.0))];
+        if area {
+            let below = type_key(&mut doc, framed_type(false, (0.0, 0.0), Color::BLACK));
+            doc.insert(Some(layer), usize::MAX, (*below).clone()).unwrap();
+        }
+        let blend = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        let art = if in_group { Node::group(doc.alloc_id(), vec![Arc::new(blend)]) } else { blend };
+        doc.insert(Some(layer), usize::MAX, wrapped(art, 4.0, false)).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let what = format!("area type {area}, in a group {in_group}");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), area, "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), !area, "{what}");
+    }
+}
+
 /// The record names the keys in their order with the anchors they sit on and the steps before each,
 /// the spacing and distance, and the orientation (8 and the spine's starting angle for Align to
 /// Path); a key's dictionary names it a key and its id, the spine's names it the spine, and a blend
@@ -19711,7 +20301,8 @@ fn blends_write_the_same_bytes_again() {
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
 /// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
 /// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
-/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
+/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type stretched to twice its width, or
+/// type whose kerning the text document leaves out; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
 /// the editing copy writes otherwise); a key with Offset Path or Roughen, a group key with a fill of its own, or a
@@ -19785,11 +20376,19 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             }),
         ),
         (
-            "type key",
+            "stretched type key",
             Box::new(with_keys(|doc| {
-                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", vectorcraft_doc::CharStyle::default());
-                let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
-                vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), Arc::new(text)]
+                let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", vectorcraft_doc::CharStyle::default());
+                t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+                vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), type_key(doc, t)]
+            })),
+        ),
+        (
+            "kerned type key",
+            Box::new(with_keys(|doc| {
+                let kerned = vectorcraft_doc::CharStyle { kerning: Some(200.0), ..vectorcraft_doc::CharStyle::default() };
+                let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 40.0), "A", kerned);
+                vec![key_square(doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), type_key(doc, t)]
             })),
         ),
         (
@@ -20124,6 +20723,36 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
+/// A blend of type filled or stroked with a pattern is written as its steps with a warning, without
+/// laying it out as the reader would; the steps are type painted with the pattern. The same blend
+/// in black is laid out and written live.
+#[test]
+fn a_blend_of_type_painted_with_a_pattern_is_written_as_its_steps() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let dots = || patterned("Dots", Affine::IDENTITY);
+    let filled = CharStyle { fill: dots(), ..style(24.0, Color::BLACK) };
+    let stroked = CharStyle { stroke: dots(), stroke_width: 1.0, ..style(24.0, Color::BLACK) };
+    for (what, look, pattern) in [("fill", filled, Some(0)), ("stroke", stroked, Some(1)), ("black", style(24.0, Color::BLACK), None)] {
+        let mut doc = named_patterns(&["Dots"], vec![]);
+        let keys = [20.0, 220.0].map(|x| type_key(&mut doc, TextObject::point(craft_geom::Point::new(x, 120.0), "A", look.clone())));
+        let n = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        put(&mut doc, n);
+        let (laid, _) = crate::import::blend_work();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let laid = crate::import::blend_work().0 - laid;
+        assert_eq!(laid == 0, pattern.is_some(), "{what}: {laid} objects laid out");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), pattern.is_some(), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), pattern.is_none(), "{what}");
+        if let Some(place) = pattern {
+            let letters = patterned_letters(&read_back(&doc));
+            assert_eq!(letters.len(), 3, "{what}: {letters:?}");
+            for (_, paints) in &letters {
+                assert_eq!(paints[place].as_ref().map(|(name, _)| name.as_str()), Some("Dots"), "{what}: {letters:?}");
+            }
+        }
+    }
+}
+
 /// The blend `make` makes, alone on a layer: written live when `what` is "live", else written as its
 /// steps with a warning, as many as the PDF part draws, each where it draws it.
 fn written_as_steps(what: &str, make: &dyn Fn(&mut Document) -> Node) {
@@ -20268,18 +20897,440 @@ fn blends_past_the_readers_budget_are_written_as_their_steps() {
     assert_eq!(live, [vec![true; 12], vec![false]].concat());
 }
 
-/// On a large canvas every blend is written as its steps, with a warning.
+/// A route a layer was read back by: its name and the layer's objects.
+type LayerRoute = (&'static str, Vec<Arc<Node>>);
+
+/// The objects of `doc`'s first layer read back from the editing data alone and beside a page that
+/// draws as `doc` does ([`read_with_page`]), and the writer's warnings.
+fn layer_by_both_routes(doc: &Document) -> ([LayerRoute; 2], Vec<String>) {
+    let alone = read_back(doc).layers[0].children().cloned().unwrap_or_default();
+    let (paged, warnings, _) = read_with_page(doc);
+    ([("alone", alone), ("beside its page", paged)], warnings)
+}
+
+/// How many paths `nodes` hold, in groups, live objects and opacity masks.
+fn paths_held(nodes: &[Arc<Node>]) -> usize {
+    let mut count = 0;
+    for n in nodes {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| count += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+    }
+    count
+}
+
+/// On a large canvas, blends in Smooth Color, Specified Steps and Specified Distance (10 mm too,
+/// which a 32-bit float rounds), and one on a spine of its own aligned to the path, are written live
+/// at 1/10 and open at their size with the same spacing, keys and steps, from the editing data
+/// alone and beside the page; and again when saved as they opened.
 #[test]
-fn a_large_canvas_writes_blends_as_their_steps() {
-    let mut doc = Document::new(20000.0, 100.0);
-    let keys =
-        vec![key_square(&mut doc, 20.0, 20.0, 20.0, Color::rgb(1.0, 0.0, 0.0)), key_square(&mut doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0))];
-    let n = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
-    let layer = doc.layers[0].id;
-    doc.insert(Some(layer), usize::MAX, n).unwrap();
+fn blends_on_a_large_canvas_are_read_back_live() {
+    let ten_mm = 72.0 / 25.4 * 10.0;
+    let spined = BlendSpec {
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(spine_through(&[20.0, 420.0], 20.0)),
+        key_anchors: vec![0, 1],
+        ..BlendSpec::default()
+    };
+    let cases = [
+        ("Smooth Color", BlendSpec::default(), BlendSpacing::SmoothColor, BlendSpacing::SmoothColor),
+        ("Specified Steps", BlendSpec::default(), BlendSpacing::Steps(7), BlendSpacing::Steps(7)),
+        ("Specified Distance", BlendSpec::default(), BlendSpacing::Distance(25.0), BlendSpacing::Distance(25.0)),
+        ("Specified Distance of 10 mm", BlendSpec::default(), BlendSpacing::Distance(ten_mm), BlendSpacing::Distance(28.346457)),
+        ("on a spine", spined, BlendSpacing::Distance(25.0), BlendSpacing::Distance(25.0)),
+    ];
+    for (what, spec, spacing, read) in cases {
+        let mut doc = on_large_canvas(Document::new(400.0, 100.0));
+        let keys = vec![
+            key_square(&mut doc, 20.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 0.8)),
+            key_square(&mut doc, 420.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0)),
+        ];
+        let spec = BlendSpec { spacing, ..spec };
+        let steps = vectorcraft_doc::blend::blend_steps(&keys, &spec);
+        let laid = vectorcraft_doc::blend::blend_expand(&keys, &spec);
+        assert!(steps[0] > 1, "{what}: {steps:?}");
+        let mut n = blend_of(&mut doc, keys, spec.clone());
+        for round in ["saved", "saved again"] {
+            let mut doc = on_large_canvas(Document::new(400.0, 100.0));
+            put(&mut doc, n.clone());
+            let text = program(&doc);
+            assert!(text.contains("%AI24_LargeCanvasScale: 10\n") && text.contains("ShapeBlendPathType"), "{what}, {round}");
+            let (routes, warnings) = layer_by_both_routes(&doc);
+            assert!(!warnings.iter().any(|w| w == writer::BLENDS), "{what}, {round}: {warnings:?}");
+            for (route, top) in routes {
+                let what = format!("{what}, {round}, {route}");
+                let [back] = top.as_slice() else { panic!("{what}: {top:#?}") };
+                let NodeKind::Blend { children, spec: got } = &back.kind else { panic!("{what}: {back:#?}") };
+                assert!(same_blend_spec(got, &BlendSpec { spacing: read, ..spec.clone() }), "{what}: {got:?}");
+                assert_eq!(vectorcraft_doc::blend::blend_steps(children, got), steps, "{what}");
+                assert_same_objects(&vectorcraft_doc::blend::blend_expand(children, got), &laid, &what);
+                n = (**back).clone();
+            }
+        }
+    }
+}
+
+/// On a large canvas, a blend whose keys are type (point type, area type, type on a path, type in
+/// groups and beside a square) comes back live with its type as type and as many steps where they
+/// lay, from the editing data alone and beside the page.
+#[test]
+fn blends_of_type_on_a_large_canvas_are_read_back_live() {
+    let mut made = Document::new(400.0, 200.0);
+    let pairs = type_key_pairs(&mut made);
+    assert_eq!(pairs.len(), 7);
+    for (what, keys) in pairs {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() };
+        let laid = vectorcraft_doc::blend::blend_expand(&keys, &spec);
+        let mut doc = Document::new(20_000.5, 200.0);
+        let n = blend_of(&mut made, keys.clone(), spec);
+        put(&mut doc, n);
+        let (routes, warnings) = layer_by_both_routes(&doc);
+        assert!(!warnings.iter().any(|w| w == writer::BLENDS || w == writer::TYPE), "{what}: {warnings:?}");
+        for (route, top) in routes {
+            let what = format!("{what}, {route}");
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?}") };
+            let NodeKind::Blend { children, spec: got } = &back.kind else { panic!("{what}: {back:#?}") };
+            assert_eq!(got.spacing, BlendSpacing::Steps(3), "{what}");
+            assert_eq!(type_in(children), type_in(&keys), "{what}");
+            let steps = vectorcraft_doc::blend::blend_expand(children, got);
+            assert_eq!(steps.len(), laid.len(), "{what}");
+            for (i, (g, w)) in steps.iter().zip(&laid).enumerate() {
+                let center = |n: &Node| n.geometric_bounds().map(|b| b.center()).unwrap();
+                assert!((center(g) - center(w)).hypot() <= 0.5, "{what}, step {i}: {:?} for {:?}", center(g), center(w));
+            }
+        }
+    }
+}
+
+/// Two 2 pt squares, red and blue, 4 pt apart at (`x`, 20), blended with `spacing`.
+fn small_blend(doc: &mut Document, x: f64, spacing: BlendSpacing) -> Node {
+    let keys = vec![key_square(doc, x, 20.0, 2.0, Color::rgb(1.0, 0.0, 0.0)), key_square(doc, x + 4.0, 20.0, 2.0, Color::rgb(0.0, 0.0, 1.0))];
+    blend_of(doc, keys, BlendSpec { spacing, ..BlendSpec::default() })
+}
+
+/// On a large canvas, blends that make another number of steps at 1/10 are written as the steps
+/// they make at their size, with a warning: Smooth Color between colors 4 pt apart (32 steps, and 3
+/// at 1/10), and a Specified Distance whose tenth is under the smallest distance (79 steps, and 39
+/// at 1/10).
+#[test]
+fn a_blend_that_counts_otherwise_on_a_large_canvas_is_written_as_its_full_size_steps() {
+    for (what, spacing, steps) in [("Smooth Color", BlendSpacing::SmoothColor, 32), ("Specified Distance", BlendSpacing::Distance(0.05), 79)] {
+        let mut doc = on_large_canvas(Document::new(400.0, 100.0));
+        let n = small_blend(&mut doc, 20.0, spacing);
+        let NodeKind::Blend { children, spec } = &n.kind else { panic!("{what}: a blend") };
+        let laid = vectorcraft_doc::blend::blend_expand(children, spec);
+        assert_eq!(laid.len(), steps + 2, "{what}");
+        put(&mut doc, n);
+        assert!(!program(&doc).contains("ShapeBlendPathType"), "{what}");
+        let (routes, warnings) = layer_by_both_routes(&doc);
+        assert!(warnings.iter().any(|w| w == writer::BLENDS), "{what}: {warnings:?}");
+        for (route, top) in routes {
+            let what = format!("{what}, {route}");
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?}") };
+            assert!(matches!(back.kind, NodeKind::Group { .. }), "{what}: {back:#?}");
+            let got: Vec<Node> = back.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            assert_same_objects(&got, &laid, &what);
+        }
+    }
+}
+
+/// On a large canvas, blends in a blend of blends, in an envelope and in opacity masks, linked to
+/// their object or not, are written with the number of steps they have on a plain canvas, whether
+/// they are spaced by Smooth Color or by a distance.
+#[test]
+fn blends_in_other_objects_on_a_large_canvas_keep_their_step_count() {
+    for spacing in [BlendSpacing::SmoothColor, BlendSpacing::Distance(0.5)] {
+        for holder in ["blend", "envelope", "linked mask", "unlinked mask"] {
+            let what = format!("{spacing:?} in {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            let inner = small_blend(&mut doc, 20.0, spacing);
+            let own = match &inner.kind {
+                NodeKind::Blend { children, spec } => vectorcraft_doc::blend::blend_expand(children, spec).len(),
+                _ => panic!("{what}: a blend"),
+            };
+            let n = match holder {
+                "blend" => {
+                    let other = small_blend(&mut doc, 60.0, spacing);
+                    blend_of(&mut doc, vec![Arc::new(inner), Arc::new(other)], BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() })
+                }
+                "envelope" => {
+                    let (_, kind) = live_envelope_kinds().remove(0);
+                    let mut n = envelope_node(&mut doc, kind, 50.0, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+                    let NodeKind::Envelope { content, .. } = &mut n.kind else { unreachable_envelope() };
+                    *content = vec![Arc::new(inner)];
+                    n
+                }
+                _ => {
+                    let mut n = square(&mut doc, Rect::new(10.0, 10.0, 60.0, 60.0), Color::BLACK);
+                    let linked = holder == "linked mask";
+                    n.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::new(inner), clip: false, invert: false, disabled: false, linked }));
+                    n
+                }
+            };
+            put(&mut doc, n);
+            let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+            assert!(plain >= own, "{what}: {plain} paths for {own} steps and keys");
+            for (route, top) in layer_by_both_routes(&on_large_canvas(doc)).0 {
+                assert_eq!(paths_held(&top), plain, "{what}, {route}");
+            }
+        }
+    }
+}
+
+/// The spacings whose step counts the tests of blends in symbols compare, each with how far apart
+/// its keys are: Smooth Color between colors 4 pt apart and a distance of 25 pt over 400 pt.
+const COUNTED: [(BlendSpacing, f64); 2] = [(BlendSpacing::SmoothColor, 4.0), (BlendSpacing::Distance(25.0), 400.0)];
+
+/// Two 2 pt squares, red and blue, `gap` apart at (2, 2), blended with `spacing`.
+fn blend_across(doc: &mut Document, gap: f64, spacing: BlendSpacing) -> Node {
+    let keys = vec![key_square(doc, 2.0, 2.0, 2.0, Color::rgb(1.0, 0.0, 0.0)), key_square(doc, 2.0 + gap, 2.0, 2.0, Color::rgb(0.0, 0.0, 1.0))];
+    blend_of(doc, keys, BlendSpec { spacing, ..BlendSpec::default() })
+}
+
+/// How many steps and keys `blend` lays out once it is placed by `xf`.
+fn laid_out_by(blend: &Node, xf: Affine) -> usize {
+    let mut placed = blend.clone();
+    placed.transform(xf, false);
+    let NodeKind::Blend { children, spec } = &placed.kind else { panic!("a blend: {placed:?}") };
+    vectorcraft_doc::blend::blend_expand(children, spec).len()
+}
+
+/// On a large canvas, whose symbol instances are written as their art, a blend in a symbol's art is
+/// written with the steps it makes where the instance places it: at its size, scaled, in a symbol
+/// in another's art, in an opacity mask, twice under one id, and within a corner of 9-slice guides,
+/// which keeps its size.
+#[test]
+fn blends_in_symbols_on_a_large_canvas_keep_their_step_count() {
+    let moved = Affine::translate((30.0, 10.0));
+    let scaled = moved * Affine::scale(2.0);
+    for (spacing, gap) in COUNTED {
+        for holder in ["instance", "scaled instance", "symbol in a symbol", "opacity mask", "two of one id", "9-slice corner"] {
+            let what = format!("{spacing:?} in {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            let blend = blend_across(&mut doc, gap, spacing);
+            // The art, the instance's transform, and the paths the art draws.
+            let (art, xf, drawn) = match holder {
+                "instance" => (blend.clone(), moved, laid_out_by(&blend, moved)),
+                "scaled instance" => (blend.clone(), scaled, laid_out_by(&blend, scaled)),
+                "symbol in a symbol" => {
+                    doc.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(blend.clone()), dynamic: false });
+                    let inner = instance(&mut doc, "Inner", Affine::scale(2.0));
+                    (group(&mut doc, vec![inner], false), moved, laid_out_by(&blend, scaled))
+                }
+                "opacity mask" => {
+                    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 60.0), Color::BLACK);
+                    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(blend.clone(), true)));
+                    (masked, moved, laid_out_by(&blend, moved) + 1)
+                }
+                "two of one id" => {
+                    let mut other = blend.clone();
+                    other.transform(Affine::translate((0.0, 20.0)), false);
+                    (group(&mut doc, vec![blend.clone(), other], false), moved, 2 * laid_out_by(&blend, moved))
+                }
+                _ => {
+                    // The guides, a quarter in from each edge, leave the blend in the top left cell.
+                    let frame = square(&mut doc, Rect::new(0.0, 0.0, 4.0 * gap + 40.0, 100.0), Color::BLACK);
+                    doc.set_symbol_nine_slice("Blended", Some(vectorcraft_doc::SymbolNineSlice::default()));
+                    let art = group(&mut doc, vec![frame, blend.clone()], false);
+                    (art, moved * Affine::scale_non_uniform(2.0, 1.5), laid_out_by(&blend, moved) + 1)
+                }
+            };
+            doc.symbols.push(Symbol { name: "Blended".into(), art: Arc::new(art), dynamic: false });
+            let n = instance(&mut doc, "Blended", xf);
+            put(&mut doc, n);
+            let back = read_back(&on_large_canvas(doc));
+            assert_eq!(paths_held(back.layers[0].children().unwrap()), drawn, "{what}");
+        }
+    }
+}
+
+/// On a large canvas, a blend in the art of an inline graphic is written with the steps it makes on
+/// a plain canvas, where the type with the graphic is written as its outlines too.
+#[test]
+fn blends_in_inline_graphics_on_a_large_canvas_keep_their_step_count() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    for (spacing, gap) in COUNTED {
+        let mut doc = Document::new(400.0, 100.0);
+        let blend = blend_across(&mut doc, gap, spacing);
+        let own = laid_out_by(&blend, Affine::IDENTITY);
+        doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(blend), dynamic: false });
+        let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+        let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        put(&mut doc, text);
+        let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+        assert!(plain > own, "{spacing:?}: {plain} paths for the letter and {own} steps and keys");
+        let back = read_back(&on_large_canvas(doc));
+        assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "{spacing:?}");
+    }
+}
+
+/// On a large canvas, a blend in the art of a placed document, or of an inline graphic of type in it,
+/// is written with the steps it makes on a plain canvas, where the placement is written as its art
+/// too.
+#[test]
+fn blends_in_placed_documents_on_a_large_canvas_keep_their_step_count() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    let frame = Rect::new(0.0, 0.0, 500.0, 100.0);
+    for (i, (spacing, gap)) in COUNTED.into_iter().enumerate() {
+        for inline in [false, true] {
+            let what = format!("{spacing:?}, inline: {inline}");
+            let mut file = Document::new(500.0, 100.0);
+            let blend = blend_across(&mut file, gap, spacing);
+            let own = laid_out_by(&blend, Affine::IDENTITY);
+            let art = if inline {
+                file.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(blend), dynamic: false });
+                let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+                let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+                t.runs.push(TextRun::inline(InlineArt::new("Mark"), style));
+                Node::new(file.alloc_id(), NodeKind::Text(Box::new(t)))
+            } else {
+                blend
+            };
+            let art = group(&mut file, vec![art], false);
+            let placed = PlacedDocument {
+                link: vectorcraft_doc::LinkInfo::new("blend.vectorcraft"),
+                key: format!("ai-editing-large-canvas-blend-{i}-{inline}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: frame.width(),
+                height: frame.height(),
+                xf: Affine::translate((30.0, 0.0)),
+                placement: Default::default(),
+            };
+            let blob = ImageBlob::new("application/json", what.as_bytes().to_vec());
+            prime(&placed, blob.bytes.clone(), (file, art, frame));
+            let mut doc = Document::new(600.0, 100.0);
+            doc.images.insert(placed.key.clone(), blob);
+            let n = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+            put(&mut doc, n);
+            let doc = doc.with_placed_art();
+            let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+            assert!(plain >= own, "{what}: {plain} paths for {own} steps and keys");
+            let back = read_back(&on_large_canvas(doc.into_owned()));
+            assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "{what}");
+        }
+    }
+}
+
+/// On a large canvas, a save looks into a placed file's art for blends once for all the placements of
+/// the file, on the layers and in the art of symbols whose instances are written as their art: at
+/// every object of a file without a blend, and no further than the blend of a file with one in
+/// front. Each placement keeps the steps that the blend makes on a plain canvas.
+#[test]
+fn placed_files_are_looked_into_for_blends_once_on_a_large_canvas() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 500.0, 100.0);
+    for blended in [false, true] {
+        let mut file = Document::new(500.0, 100.0);
+        let mut members: Vec<Node> = (0..200).map(|i| square(&mut file, Rect::new(f64::from(i), 50.0, 500.0, 60.0), Color::BLACK)).collect();
+        if blended {
+            members.insert(0, blend_across(&mut file, 400.0, BlendSpacing::Distance(25.0)));
+        }
+        let art = group(&mut file, members, false);
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("squares.vectorcraft"),
+            key: format!("ai-editing-large-canvas-looked-into-once-{blended}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+        prime(&placed, blob.bytes.clone(), (file, art, frame));
+        // `placements` of the file on the layer, and `instances` of a symbol of a blend and the file.
+        let document = |placements: u32, instances: u32| {
+            let mut doc = Document::new(600.0, 100.0);
+            doc.images.insert(placed.key.clone(), blob.clone());
+            for i in 0..placements {
+                let p = PlacedDocument { xf: Affine::translate((f64::from(i), 0.0)), ..placed.clone() };
+                let n = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+                put(&mut doc, n);
+            }
+            let blend = blend_across(&mut doc, 400.0, BlendSpacing::Distance(25.0));
+            let inner = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed.clone())));
+            let holder = group(&mut doc, vec![blend, inner], false);
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            for i in 0..instances {
+                let n = instance(&mut doc, "Holder", Affine::translate((f64::from(i), 0.0)));
+                put(&mut doc, n);
+            }
+            doc.with_placed_art().into_owned()
+        };
+        let doc = on_large_canvas(document(8, 8));
+        let read = placed.art_read(Some(&doc)).0.unwrap();
+        writer::FILE_OBJECTS_LOOKED_AT.with(|n| n.set(0));
+        assert!(program(&doc).contains("%AI24_LargeCanvasScale: 10\n"));
+        let looked = writer::FILE_OBJECTS_LOOKED_AT.with(std::cell::Cell::get);
+        // The group, and its first member with the blend or all 200 without one.
+        assert_eq!(looked, if blended { 2 } else { read.art.count_with_masks() }, "blended: {blended}");
+        assert!(read.art.count_with_masks() > 200, "blended: {blended}");
+
+        let doc = document(3, 0);
+        let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+        assert!(plain >= 3 * 200, "blended: {blended}: {plain} paths");
+        let back = read_back(&on_large_canvas(doc));
+        assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "blended: {blended}");
+    }
+}
+
+/// On a large canvas, a blend in the opacity mask of an object in a blend, or in an envelope written
+/// as its distorted art, is written with the steps it makes on a plain canvas.
+#[test]
+fn blends_in_masks_in_live_objects_on_a_large_canvas_keep_their_step_count() {
+    for spacing in [BlendSpacing::SmoothColor, BlendSpacing::Distance(0.5)] {
+        for holder in ["blend", "envelope"] {
+            let what = format!("{spacing:?} in {holder}");
+            let mut doc = Document::new(400.0, 100.0);
+            let blend = small_blend(&mut doc, 20.0, spacing);
+            let own = laid_out_by(&blend, Affine::IDENTITY);
+            let mut masked = square(&mut doc, Rect::new(10.0, 10.0, 60.0, 60.0), Color::BLACK);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(blend, true)));
+            let n = if holder == "blend" {
+                let other = square(&mut doc, Rect::new(110.0, 10.0, 160.0, 60.0), Color::rgb(1.0, 0.0, 0.0));
+                blend_of(&mut doc, vec![Arc::new(masked), Arc::new(other)], BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() })
+            } else {
+                // A Fidelity that isn't a whole number is written as the art.
+                let (_, kind) = live_envelope_kinds().remove(0);
+                let mut n = envelope_node(&mut doc, kind, 50.5, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+                let NodeKind::Envelope { content, .. } = &mut n.kind else { unreachable_envelope() };
+                *content = vec![Arc::new(masked)];
+                n
+            };
+            put(&mut doc, n);
+            let plain = paths_held(read_back(&doc).layers[0].children().unwrap());
+            assert!(plain > own, "{what}: {plain} paths for {own} steps and keys in the mask");
+            let back = read_back(&on_large_canvas(doc));
+            assert_eq!(paths_held(back.layers[0].children().unwrap()), plain, "{what}");
+        }
+    }
+}
+
+/// On a large canvas too, blends past what the reader lays out in one file (50,000 objects, each
+/// blend counted twice) are written as their steps; the ones before them are live.
+#[test]
+fn blends_on_a_large_canvas_count_against_the_readers_budget() {
+    let mut doc = Document::new(20_000.5, 4_000.0);
+    // Three keys and 2,003 objects each: twelve take 48,072 and the thirteenth would pass 50,000.
+    for i in 0..13 {
+        let y = f64::from(i) * 250.0;
+        let keys = vec![
+            key_square(&mut doc, 200.0, y, 100.0, Color::rgb(1.0, 0.0, 0.0)),
+            key_square(&mut doc, 1200.0, y, 100.0, Color::rgb(0.0, 0.0, 1.0)),
+            key_square(&mut doc, 2200.0, y, 100.0, Color::rgb(0.0, 1.0, 0.0)),
+        ];
+        let n = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() });
+        put(&mut doc, n);
+    }
     let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(program(&doc).contains("%AI24_LargeCanvasScale: 10\n"));
     assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
-    assert!(matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::Group { .. }));
+    let back = read_back(&doc);
+    let art = back.layers[0].children().unwrap();
+    let live: Vec<bool> = art.iter().map(|n| matches!(n.kind, NodeKind::Blend { .. })).collect();
+    assert_eq!(live, [vec![true; 12], vec![false]].concat());
 }
 
 // ---------- gradient meshes ----------

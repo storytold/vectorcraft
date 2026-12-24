@@ -678,8 +678,8 @@ impl Writer<'_> {
 
     /// Can pattern `name` be written as a definition and painted with from here: the document has
     /// it, its tiles make a grid, its art is within its tile and holds something, and it isn't used
-    /// in another pattern's tile or nested more than [`MAX_NEST`] deep? A large canvas's symbol
-    /// art uses the original document, whose same-name tiles can differ from the reduced page's.
+    /// in another pattern's tile or nested more than [`MAX_NEST`] deep? A tile and its art are at
+    /// their own size, whatever the canvas.
     pub(super) fn pattern_writable(&self, name: &str) -> bool {
         if !self.defining.is_empty() || self.nest >= MAX_NEST || (self.in_symbol && !self.symbols_live) {
             return false;
@@ -687,12 +687,12 @@ impl Writer<'_> {
         if self.patterns.find(name).is_some() {
             return true;
         }
-        let mut checked = self.pattern_tiles_fit.borrow_mut();
-        let tiles = checked.entry(std::ptr::from_ref(self.doc)).or_default();
+        let mut tiles = self.pattern_tiles_fit.borrow_mut();
         if let Some(&fits) = tiles.get(name) {
             return fits;
         }
-        let fits = self.doc.pattern(name).is_some_and(|def| tile_holds_art(def, self.doc));
+        let doc = self.symbol_doc;
+        let fits = doc.pattern(name).is_some_and(|def| tile_holds_art(def, doc));
         tiles.insert(name.to_string(), fits);
         fits
     }
@@ -712,7 +712,8 @@ impl Writer<'_> {
             p.used |= used;
             return true;
         }
-        let doc = self.doc;
+        // The reader scales the layers of a large canvas, not the definitions.
+        let doc = self.symbol_doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
@@ -750,9 +751,11 @@ impl Writer<'_> {
         self.hidden += 1;
         // The tile's effects are its own, not those of a drawn look that first uses it.
         let in_look = std::mem::take(&mut self.in_look);
+        let page_doc = std::mem::replace(&mut self.doc, doc);
         for a in &def.art {
             self.node(a);
         }
+        self.doc = page_doc;
         self.in_look = in_look;
         self.hidden -= 1;
         self.nest -= 1;

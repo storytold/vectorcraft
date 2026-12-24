@@ -10,7 +10,9 @@ use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap,
+};
 use vectorcraft_effects::stroke;
 
 use crate::ai_ops::{self, unit};
@@ -29,8 +31,8 @@ mod texts;
 mod variables;
 
 #[cfg(test)]
-pub(super) use blends::BLENDS;
-pub(super) use blends::unbaked_blends;
+pub(super) use blends::{BLENDS, FILE_OBJECTS_LOOKED_AT};
+pub(super) use blends::{FileBlends, counted_at_full_size, symbols_at_full_size, unbaked_blends};
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
@@ -202,8 +204,6 @@ pub(super) struct Writer<'a> {
     cms: Arc<Cms>,
     /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
     pub(super) mask_canvas_scale: f64,
-    /// Ordinary expanded symbol artwork already has reduced stroke and effect lengths.
-    expanded_mask_art: bool,
     /// Expanded pattern tiles already reach layer units through to_art.
     pattern_mask_art: bool,
     pub(super) body: String,
@@ -269,9 +269,8 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// Whether each pattern has a grid tile that holds its art, by document and pattern name.
-    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
-    pattern_tiles_fit: RefCell<HashMap<*const Document, HashMap<String, bool>>>,
+    /// Whether each pattern has a grid tile that holds its art, by pattern name.
+    pattern_tiles_fit: RefCell<HashMap<String, bool>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -290,6 +289,9 @@ pub(super) struct Writer<'a> {
     /// The envelope contents currently being written ([`Self::envelope`]). Its level allows text
     /// objects to keep their type, and only the direct member can keep a text-variable binding.
     contents_level: Option<EnvelopeContents>,
+    /// The `hidden` and `nest` values at which a live blend's key objects are written
+    /// ([`Self::blend`]): text objects there keep their type.
+    blend_level: Option<(u32, u32)>,
     /// How many text objects were written as their outlines ([`Self::text`]).
     outlined: usize,
     /// The image just written was written as a placed file.
@@ -416,10 +418,34 @@ pub(super) struct Writer<'a> {
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
     graph_tags: Vec<usize>,
-    /// Blends may be written live; false on a large canvas, where they are written as their steps.
-    pub(super) blends_live: bool,
+    /// The scale of the large canvas the layers are written on, at 1/`canvas_scale`
+    /// ([`super::canvas_scale`]); 1 on a plain canvas.
+    pub(super) canvas_scale: f64,
+    /// On a large canvas, the objects whose blends are drawn from the document at its own size
+    /// ([`blends::counted_at_full_size`]): those of the layers, or of the art that
+    /// [`Self::node_on_canvas`] is writing.
+    pub(super) full_size: blends::FullSize,
+    /// The value of [`Self::drawn`] at which [`Self::full_size`]'s objects are written.
+    full_size_drawn: u32,
+    /// On a large canvas, the symbols whose art is placed at the document's own size
+    /// ([`blends::symbols_at_full_size`]).
+    pub(super) full_size_symbols: HashSet<String>,
+    /// On a large canvas, whether the art of the placed files met so far is drawn at the document's
+    /// own size.
+    pub(super) file_blends: blends::FileBlends,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
     blend_budget: usize,
+    /// How many blends with type in their key objects were written live, and how many text objects
+    /// those key objects hold: the reader makes so many of each live
+    /// ([`crate::import::MAX_TYPED_BLENDS`], [`crate::import::MAX_KEY_SLOTS`]).
+    typed_blends: (usize, usize),
+    /// Has an object of the document text wrap options? Looked for with the first blend of area type.
+    has_text_wrap: Option<bool>,
+    /// The blends that area type wraps around. Looked for with the first blend of type.
+    wrapped_blends: Option<HashSet<NodeId>>,
+    /// The place in the document's text threads of the thread each threaded frame is in
+    /// ([`Self::thread_of`]). Collected with the first text object looked for.
+    threaded_frames: Option<HashMap<NodeId, usize>>,
     /// The entries naming a blend's key object in its dictionary, and the key's id.
     blend_role: Option<(NodeId, String)>,
     /// The visibility variables that the dictionary of the object of this id is written with: of an
@@ -447,7 +473,6 @@ impl<'a> Writer<'a> {
             to_art,
             v14: false,
             mask_canvas_scale: 1.0,
-            expanded_mask_art: false,
             pattern_mask_art: false,
             grad_space: to_art,
             tile_grad_space: Affine::translate((-origin.0, origin.1)),
@@ -463,6 +488,7 @@ impl<'a> Writer<'a> {
             hidden: 0,
             mask_level: None,
             contents_level: None,
+            blend_level: None,
             outlined: 0,
             placed: false,
             other_rgb: false,
@@ -538,8 +564,16 @@ impl<'a> Writer<'a> {
             in_graph: false,
             series_tag: None,
             graph_tags: vec![],
-            blends_live: true,
+            canvas_scale: 1.0,
+            full_size: HashMap::new(),
+            full_size_drawn: 0,
+            full_size_symbols: HashSet::new(),
+            file_blends: blends::FileBlends::default(),
             blend_budget: crate::import::BLEND_BUDGET,
+            typed_blends: (0, 0),
+            has_text_wrap: None,
+            wrapped_blends: None,
+            threaded_frames: None,
             blend_role: None,
             lent_bound: None,
             unbaked_blends: HashSet::new(),
@@ -653,9 +687,12 @@ impl<'a> Writer<'a> {
 
     /// Whether the art of a symbol, `art`, may be written: the objects of the symbol art written
     /// so far stay within [`vectorcraft_doc::MAX_SYMBOL_NODES`], as in the PDF part (instances of
-    /// symbols that hold instances multiply). Past it the art is left out, with a warning.
-    fn take_symbol(&mut self, art: &Node) -> bool {
-        let total = self.symbol_nodes.saturating_add(art.count() as u64);
+    /// symbols that hold instances multiply). Past it the art is left out, with a warning. With
+    /// `masks`, for art that [`Self::node_on_canvas`] looks through with its opacity masks, their
+    /// objects count too.
+    fn take_symbol(&mut self, art: &Node, masks: bool) -> bool {
+        let objects = if masks { art.count_with_masks() } else { art.count() };
+        let total = self.symbol_nodes.saturating_add(objects as u64);
         if total > vectorcraft_doc::MAX_SYMBOL_NODES {
             self.warn(SYMBOL_LIMIT);
             return false;
@@ -980,7 +1017,7 @@ impl<'a> Writer<'a> {
                 // The canvas places an instance inside a symbol's art where the outer instance puts
                 // it (9-slice guides, stains and patterns included), and this art doesn't move with it.
                 self.wrote_fixed |= self.in_symbol;
-                let doc = self.doc;
+                let (doc, xf, full) = self.symbol_placement(symbol, *xf);
                 if doc.symbols.iter().any(|s| &s.name == symbol) {
                     self.warn(symbols::SYMBOL_ART);
                 } else {
@@ -994,19 +1031,23 @@ impl<'a> Writer<'a> {
                     // Through the symbol's 9-slice guides when it has them, as the canvas draws it;
                     // placing through them needs room for the most objects it can make, and the
                     // objects it makes count.
-                    let map = doc.symbol_slice_map(symbol, *xf);
-                    let most = map.map_or(stained.count() as u64, |m| m.most_placed(&stained, doc));
+                    let map = doc.symbol_slice_map(symbol, xf);
+                    // Art placed at the document's own size is looked through with its opacity masks
+                    // ([`Self::node_on_canvas`]), which count then too.
+                    let masks = map.is_some() || full;
+                    let count = |art: &Node| if masks { art.count_with_masks() } else { art.count() } as u64;
+                    let most = map.map_or_else(|| count(&stained), |m| m.most_placed(&stained, doc));
                     let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
                         let art = match map {
                             Some(m) => m.place(&stained, doc),
                             None => {
                                 let mut a = stained.clone();
-                                a.transform(*xf, false);
+                                a.transform(xf, false);
                                 a
                             }
                         };
-                        let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
-                        (art, count)
+                        let objects = count(&art);
+                        (art, objects)
                     });
                     if let Some(mut art) = placed {
                         art.visible = true;
@@ -1014,9 +1055,7 @@ impl<'a> Writer<'a> {
                         art.name = None;
                         self.nest += 1;
                         self.drawn += 1;
-                        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
-                        self.node(&art);
-                        self.expanded_mask_art = expanded_mask_art;
+                        self.placed_symbol_art(art, full);
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
@@ -1065,6 +1104,24 @@ impl<'a> Writer<'a> {
         if let Some(g) = graph {
             self.graph_end(g, start, charged);
         }
+    }
+
+    /// The document that the art of `symbol`, placed by `xf` at the scale of the art being written, is
+    /// taken from and the transform that places it there. True with them for art with blends, 9-slice
+    /// guides, unlinked opacity masks or envelopes that bend pattern tiles, placed at the document's
+    /// own size, where its blends make the steps and its corners have the size that the canvas draws,
+    /// and scaled when it is written ([`Self::places_at_full_size`]).
+    fn symbol_placement(&self, symbol: &str, xf: Affine) -> (&'a Document, Affine, bool) {
+        if self.places_at_full_size(symbol) { (self.symbol_doc, Affine::scale(self.canvas_scale) * xf, true) } else { (self.doc, xf, false) }
+    }
+
+    /// Write `art`, a symbol's art placed for an instance or an inline graphic, where
+    /// [`Self::symbol_placement`] (`full`: true with it) puts it.
+    fn placed_symbol_art(&mut self, art: Node, full: bool) {
+        if full {
+            return self.node_on_canvas(Arc::new(art));
+        }
+        self.node(&art);
     }
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
@@ -1130,13 +1187,23 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+            // Art that would come out different at the canvas's scale, such as blends with other
+            // steps, is drawn at its own size and then scaled, an object at a time.
+            let full = self.at_full_size(n);
+            let (g, copies) = match &full {
+                Some(full) => vectorcraft_effects::expand_with_undistorted_copies(self.symbol_doc, full, written),
+                None => vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written),
+            };
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;
             self.drawn += 1;
             for c in g.children().map(Vec::as_slice).unwrap_or_default() {
-                self.node(c);
+                if full.is_some() {
+                    self.node_on_canvas(c.clone());
+                } else {
+                    self.node(c);
+                }
             }
             self.drawn -= 1;
             self.nest -= 1;
@@ -1288,22 +1355,20 @@ impl<'a> Writer<'a> {
     }
 
     fn reduces_mask(&self, mask: &OpacityMask) -> bool {
-        !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
+        !mask.linked && self.on_reduced_canvas()
     }
 
     /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
     fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
         let mut art = mask.art.clone();
         if self.reduces_mask(mask) && !self.pattern_mask_art {
-            Arc::make_mut(&mut art).transform(
-                Affine::scale(1.0 / self.mask_canvas_scale),
-                vectorcraft_doc::Scaling {
-                    strokes: !self.expanded_mask_art,
-                    effects: Some(vectorcraft_effects::scale_effect),
-                    patterns: true,
-                    ..Default::default()
-                },
+            let k = 1.0 / self.mask_canvas_scale;
+            let reduced = Arc::make_mut(&mut art);
+            reduced.transform(
+                Affine::scale(k),
+                vectorcraft_doc::Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), patterns: true, ..Default::default() },
             );
+            crate::import::scale_blend_distances(reduced, k);
         }
         art
     }
@@ -1693,23 +1758,36 @@ impl<'a> Writer<'a> {
 
     /// A brushed stroke `st` of `path` as a group of its brush's art, of transparency `xy`. False
     /// when it has no brush the document knows (or brushes nest too deep). Without room for the
-    /// group ([`Self::take_objects`]), the stroke is left out.
+    /// group ([`Self::take_objects`]), the stroke is left out. On a large canvas the art is drawn along
+    /// the stroke at the document's own size, where the canvas draws it, and then scaled.
     fn brush_art(&mut self, path: &PathData, st: &StrokeLayer, xy: Xy) -> bool {
         if self.nest >= MAX_NEST {
             return false;
         }
-        let doc = self.doc;
+        let (doc, reduced) = (self.doc, self.writes_reduced_art());
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
         let Some(b) = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name)) else { return false };
-        let art = vectorcraft_brush::stroke_pieces(doc, b, &path.to_bezpath(), st);
+        let art = if reduced {
+            let look = Appearance { items: vec![AppearanceItem::Stroke(st.clone())], ..Appearance::default() };
+            let mut own = Node::path(NodeId(0), path.clone(), look);
+            crate::import::scale_art(&mut own, self.canvas_scale);
+            let (Some(path), Some(st)) = (own.path_data(), own.appearance.stroke()) else { return false };
+            vectorcraft_brush::stroke_pieces(self.symbol_doc, b, &path.to_bezpath(), st)
+        } else {
+            vectorcraft_brush::stroke_pieces(doc, b, &path.to_bezpath(), st)
+        };
         let state = self.state;
         if !self.open_group("u") {
             return true;
         }
         self.nest += 1;
         self.drawn += 1;
-        for piece in &art {
-            self.node(piece);
+        for piece in art {
+            if reduced {
+                self.node_on_canvas(Arc::new(piece));
+            } else {
+                self.node(&piece);
+            }
         }
         self.drawn -= 1;
         if let Some((locked, hidden)) = state {
@@ -1734,7 +1812,9 @@ impl<'a> Writer<'a> {
             }
             Paint::Pattern { pattern, xf } => {
                 self.warn(PATTERNS);
-                let doc = self.doc;
+                // The tiles are written in the pattern's space, which a large canvas's scale doesn't
+                // change: `xf` holds it. So their art, and the symbols in it, are at their own size.
+                let doc = self.symbol_doc;
                 let Some(def) = doc.pattern(pattern).filter(|_| self.nest < MAX_NEST) else {
                     let flat = FillLayer { paint: Paint::solid(Color::gray(0.5)), ..f.clone() };
                     return self.path_object(path, rule, Some(&flat), None, xy);
@@ -1777,9 +1857,11 @@ impl<'a> Writer<'a> {
                 self.nest += 1;
                 self.drawn += 1;
                 let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
+                let page_doc = std::mem::replace(&mut self.doc, doc);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.doc = page_doc;
                 self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {
@@ -1876,12 +1958,27 @@ impl<'a> Writer<'a> {
 
     // ---------- type ----------
 
+    /// The thread that text frame `id` is in (its frames in order), if it is in one.
+    fn thread_of(&mut self, id: NodeId) -> Option<&'a Vec<NodeId>> {
+        let threads = &self.doc.text_threads;
+        let frames = self.threaded_frames.get_or_insert_with(|| {
+            let mut frames = HashMap::new();
+            for (i, thread) in threads.iter().enumerate() {
+                for id in thread {
+                    frames.entry(*id).or_insert(i);
+                }
+            }
+            frames
+        });
+        threads.get(*frames.get(&id)?)
+    }
+
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
-    /// text document can hold it, on the layers or in an envelope's contents, outside opacity
-    /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
-    /// ([`Self::outlined_text`]). A frame of threaded area type names the story of its thread,
-    /// which its first frame holds. In a drawn look, type is its outlines: the type itself follows
-    /// the look ([`Self::styled_object`]).
+    /// text document can hold it, on the layers, in an envelope's contents or in a live blend's key
+    /// objects, outside opacity masks, pattern tiles, envelopes in symbols' art and art cut to a
+    /// clipping object; else its outlines ([`Self::outlined_text`]). A frame of threaded area type
+    /// names the story of its thread, which its first frame holds. In a drawn look, type is its
+    /// outlines: the type itself follows the look ([`Self::styled_object`]).
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
@@ -1892,12 +1989,13 @@ impl<'a> Writer<'a> {
         let t = fitted.as_deref().unwrap_or(&**t);
         let doc = self.doc;
         // A symbol definition is read as self-contained, single-frame stories.
-        let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
+        let thread = if self.in_symbol { None } else { self.thread_of(n.id) };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         // Type that can't be a stub is written as its outlines, which count their own objects. The
         // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
         // its outlines, which writes the envelope as its art.
-        if (self.hidden > 0 && contents.is_none())
+        let blend_key = self.blend_level == Some((self.hidden, self.nest));
+        if (self.hidden > 0 && contents.is_none() && !blend_key)
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))
@@ -1987,7 +2085,9 @@ impl<'a> Writer<'a> {
                 self.warn(DYNAMIC_TEXT);
             }
         }
-        let doc = self.doc;
+        // An inline graphic is as tall as its symbol's art with its strokes, which only the symbols at
+        // their own size give: a large canvas's reduced symbols have full-size paths and thin strokes.
+        let doc = self.symbol_doc;
         let resolved = match &n.kind {
             NodeKind::Text(t) => Some(doc.inline_resolved(t).into_owned()),
             _ => None,
@@ -2014,20 +2114,24 @@ impl<'a> Writer<'a> {
             let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             for ig in &layout.inlines {
                 let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
-                let Some(sym) = doc.symbols.iter().find(|x| x.name == art.symbol) else { continue };
-                if !self.take_symbol(&sym.art) {
+                let (from, xf, full) = self.symbol_placement(&art.symbol, t.xf * ig.xf);
+                let Some(sym) = from.symbols.iter().find(|x| x.name == art.symbol) else { continue };
+                if !self.take_symbol(&sym.art, full) {
                     continue;
                 }
                 self.warn(LIVE);
                 let mut art_node = (*sym.art).clone();
-                // Strokes scale with the art, as on the canvas.
-                doc.inline_placement(&art.symbol, t.xf * ig.xf).place(&mut art_node);
+                // Strokes scale with the type, as on the canvas. Those of a large canvas's reduced art
+                // are at its scale already, so they take the scale that `xf` has besides it.
+                let mut placement = doc.inline_placement(&art.symbol, xf);
+                if !full && self.writes_reduced_art() {
+                    placement.stroke_scale *= self.canvas_scale;
+                }
+                placement.place(&mut art_node);
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
-                let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
-                self.node(&art_node);
-                self.expanded_mask_art = expanded_mask_art;
+                self.placed_symbol_art(art_node, full);
                 self.drawn -= 1;
                 self.nest -= 1;
             }

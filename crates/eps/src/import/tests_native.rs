@@ -39,7 +39,7 @@ fn native(layers: &str) -> String {
 /// The editing copy of a Large Canvas file (#2031): art and boxes written at 1/`scale`, declared
 /// with `%AI24_LargeCanvasScale` as Illustrator writes it. The file's page is `size × scale`
 /// points.
-fn native_large_canvas(size: f64, scale: f64, layers: &str) -> String {
+pub(super) fn native_large_canvas(size: f64, scale: f64, layers: &str) -> String {
     format!(
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 {size} {size}\n%%HiResBoundingBox: 0 0 {size} {size}\n%AI3_Cropmarks: 0 0 {size} {size}\n%AI24_LargeCanvasScale: {scale}\n%AI5_NumLayers: 1\n{layers}%%Trailer\n"
     )
@@ -6690,6 +6690,63 @@ fn document_of(frames: &[String], stories: &[String]) -> String {
 /// A text object of frame `frame` of story `story`.
 fn frame_object(story: u32, frame: u32) -> String {
     format!("/AI11Text :\n0 /FreeUndo ,\n{frame} /FrameIndex ,\n{story} /StoryIndex ,\n;\n")
+}
+
+/// A blend whose two key objects are the text objects `keys`, drawn as the objects `steps`.
+pub(super) fn type_blend(keys: [String; 2], steps: [String; 2]) -> String {
+    let key = |slot: &str, id: char| {
+        let slot: String = slot.lines().map(|l| format!("%_{l}\n")).collect();
+        format!("{slot}%_/ArtDictionary :\n%_({id}) /String (ShapeBlendPathID) ,\n%_(K) /String (ShapeBlendPathType) ,\n%_;\n")
+    };
+    let ids = ['A', 'B'].map(|id| [u32::from(id), 0, 0, 0, 0, 0]).concat();
+    let words = [vec![u32::from_le_bytes(*b"DCBA"), 1, 0, 0, 0, 0, 0, 0, 0, 0, 2], ids].concat();
+    let hex: String = words.iter().flat_map(|w| w.to_le_bytes()).map(|b| format!("{b:02X}")).collect();
+    format!(
+        "%_0 Ae\n%_u\n{}{}%_U\n%_9 () XW\nu\n{}\n{}\nU\n9 () XW\n0 Ae\n(Adobe Path Blends) 1 0 {} XP\n%{hex}\n",
+        key(&keys[0], 'A'),
+        key(&keys[1], 'B'),
+        steps[0],
+        steps[1],
+        hex.len() / 2
+    )
+}
+
+/// The editing copy of a 100 × 100 file whose one layer holds area type, the second frame of the
+/// story "ONE", "TWO", and a blend ([`type_blend`]) with the story's first frame and "KEY" as its key
+/// objects, drawn as squares at 20 20 and 40 20, or with `typed` as area type like the key objects.
+pub(super) fn story_from_a_blends_key(typed: bool) -> String {
+    let (first, second, key) = (area_frame(10.0, 60.0, 45.0, 80.0), area_frame(55.0, 60.0, 90.0, 80.0), area_frame(10.0, 30.0, 45.0, 50.0));
+    let frames = [first.clone(), second, key.clone(), first, key];
+    let of = |text: &str, frames: &[usize]| story(text, frames, "/0 0", "/0 0 /1 14.0");
+    let stories = [of("ONE\\rTWO\\r", &[0, 1]), of("KEY\\r", &[2]), of("ONE\\r", &[3]), of("KEY\\r", &[4])];
+    let steps = if typed { [frame_object(2, 0), frame_object(3, 0)] } else { [square(20, 20), square(40, 20)] };
+    let mut doc = document_of(&frames, &stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    native_with_text(&layer("Art", true, &(frame_object(0, 1) + &type_blend([frame_object(0, 0), frame_object(1, 0)], steps))), &doc)
+}
+
+/// Area type whose story starts in a key object of a blend, which goes when the blend keeps its drawn
+/// steps, takes the page's type: the story can't flow into it from a frame that isn't there. The type
+/// that the steps draw where the key was stays the steps'.
+#[test]
+fn a_story_that_flows_out_of_a_blends_key_keeps_the_pages_type() {
+    let words = "0 0 0 1 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 55 66 moveto (TWO) show";
+    let squares = format!("{} {} {words}", page_square(20, 20), page_square(40, 20));
+    let typed = format!("{words} 10 66 moveto (ONE) show 10 36 moveto (KEY) show");
+    for (typed, page, expected) in [(false, squares, vec!["TWO"]), (true, typed, vec!["TWO", "ONE", "KEY"])] {
+        let r = import(&eps(&page, &story_from_a_blends_key(typed))).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "typed steps {typed}: {:?}", r.warnings);
+        let mut texts = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                texts.push(t.plain_text().trim().to_string());
+            }
+        });
+        assert_eq!(texts, expected, "typed steps {typed}: {:?}", r.warnings);
+        assert!(r.document.text_threads.is_empty(), "typed steps {typed}: {:?}", r.document.text_threads);
+    }
 }
 
 #[test]

@@ -49,12 +49,12 @@ mod slots;
 mod symbol_type;
 
 #[cfg(test)]
-pub(crate) use build::READ_AFRESH;
-#[cfg(test)]
 pub(super) use build::placed_documents;
 #[cfg(test)]
 use build::{Frame, MADE, prune_unseen};
-pub(crate) use build::{MAX_WRAP_WORK, scale_document, scale_symbols};
+pub(crate) use build::{MAX_WRAP_WORK, place_instances_by, scale_art, scale_blend_distances, scale_document, scale_read_symbols};
+#[cfg(test)]
+pub(crate) use build::{READ_AFRESH, ready_blends};
 #[cfg(test)]
 use compare::{
     MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, PageView, Shares, compare, compared, comparison_render, comparison_samples, differ, differ_in_colour,

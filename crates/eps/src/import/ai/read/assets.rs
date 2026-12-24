@@ -107,8 +107,8 @@ impl Reader<'_> {
 /// Give `doc` the assets of `found`, in the order of their keys (numbers first, smallest first),
 /// each holding the objects still in the document that its ids name, or in `held`: the contents
 /// of envelopes of type that wait for their type, which go back into the document when the
-/// envelope opens live (objects of those left as drawn art are taken out of the assets once the
-/// document is built, [`Document::prune_assets`]).
+/// envelope opens live, and the drawn steps a live blend may be again (objects that don't go back
+/// are taken out of the assets once the document is built, [`Document::prune_assets`]).
 pub(super) fn apply(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>) -> bool {
     apply_within(doc, found, held, MAX_MEMBERS)
 }
@@ -118,6 +118,7 @@ fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limi
     let mut records: Vec<&Record> = found.records.iter().collect();
     records.sort_by_key(|r| r.key.trim().parse::<u64>().map_or((1, 0), |n| (0, n)));
     let (mut left, mut cut) = (limit, false);
+    let mut unnamed = vec![];
     for r in records {
         let mut seen = HashSet::new();
         let mut nodes = vec![];
@@ -134,9 +135,25 @@ fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limi
         if nodes.is_empty() {
             continue;
         }
-        let name = if r.name.trim().is_empty() { doc.next_asset_name() } else { r.name.clone() };
+        // An unnamed asset that may go again, none of its objects being in the document, is named
+        // last, so the others are numbered as if it weren't there.
+        let named = !r.name.trim().is_empty();
+        let name = match named {
+            true => r.name.clone(),
+            false if nodes.iter().any(|id| doc.node(*id).is_some()) => doc.next_asset_name(),
+            false => {
+                unnamed.push(doc.assets.len());
+                String::new()
+            }
+        };
         let id = doc.alloc_id().0;
         doc.assets.push(ExportAsset { id, name, nodes, format_3d: None });
+    }
+    for i in unnamed {
+        let name = doc.next_asset_name();
+        if let Some(a) = doc.assets.get_mut(i) {
+            a.name = name;
+        }
     }
     cut
 }
@@ -176,5 +193,13 @@ mod tests {
         let mut cut = doc.clone();
         assert!(apply_within(&mut cut, &found, &HashSet::new(), 4));
         assert_eq!(members(&cut), [("A".to_string(), objects.clone()), ("B".to_string(), vec![objects[0]])]);
+        // An unnamed asset of held objects alone is numbered after the unnamed ones of the document's
+        // objects, in its place among them.
+        let held = NodeId(9_000);
+        let mut found = found;
+        found.records = vec![Record { arts: vec![8], ..record("1", "") }, record("2", "")];
+        found.ids.insert(8, vec![held]);
+        assert!(!apply_within(&mut doc, &found, &HashSet::from([held]), 6));
+        assert_eq!(members(&doc), [("Asset 2".to_string(), vec![held]), ("Asset 1".to_string(), objects)]);
     }
 }

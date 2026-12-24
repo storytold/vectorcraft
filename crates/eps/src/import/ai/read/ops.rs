@@ -1,4 +1,4 @@
-use super::containers::close;
+use super::containers::{close, drop_waiting_blends_in_last};
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
@@ -737,9 +737,11 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         let clip = self.legacy_clip;
+        // The drawn steps of a blend that waits for its type take the blend's state.
+        let waits = self.last_object().map(|n| n.id).is_some_and(|id| self.waits_as_blend(id));
         // A mesh whose patches don't make one grid is a group of them.
         let mesh = |n: &Node| mesh_ended && matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. });
-        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. })) {
+        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. }) || waits) {
             // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
@@ -862,6 +864,9 @@ impl<'a> Reader<'a> {
         if code != 1.0 || style.is_empty() || !after {
             return;
         }
+        // A styled blend of type doesn't wait for it: its own art would lie between its look and
+        // its steps.
+        self.drop_styled_waiting_blend();
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
@@ -983,6 +988,8 @@ impl<'a> Reader<'a> {
         };
         if let Some(appearance) = appearance {
             let Some(mut object) = f.children.pop() else { return };
+            // The look goes, and the blends in it that wait for their type with it.
+            drop_waiting_blends_in_last(&mut f.children, &mut self.typed_blends, &mut self.blend_art);
             let Some(look) = f.children.pop() else { return };
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
             if let Some(b) = left_out {
@@ -1022,10 +1029,14 @@ impl<'a> Reader<'a> {
         }
         let is_text = slot_of(object.name.as_deref()).is_some();
         let Some(mut object) = f.children.pop() else { return };
+        self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
+        let Some(f) = self.frames.last_mut() else { return };
         let Some(look) = f.children.last_mut() else { return };
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
             strip(look, &self.hidden_ids, &self.kept_type);
+            self.blend_art.forget(look);
+            self.unread.forget(look);
             // The type stays too when the look of an object around it is stripped.
             if is_text {
                 self.kept_type.insert(object.id);

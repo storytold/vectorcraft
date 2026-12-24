@@ -186,10 +186,15 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
 pub(crate) use types::TYPE_STYLE_UNREAD;
-use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
+use types::{
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead,
+    UnreadMarks,
+};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
+#[cfg(test)]
+pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -252,6 +257,11 @@ pub struct Structure {
     /// The warped text objects and those with dashes aligned to corners, checked against their drawn
     /// looks once their type is laid out.
     pub warped_type: super::envelope::WarpedType,
+    /// The blends whose key objects hold type, made live once their type is in its slots.
+    pub typed_blends: super::blend::TypedBlends,
+    /// The drawn steps of the layers' live blends whose step count can change where the document is
+    /// drawn at another scale than it was read at.
+    pub drawn_steps: super::blend::DrawnSteps,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
@@ -624,7 +634,7 @@ struct Reader<'a> {
     unknown: BTreeSet<String>,
     /// What layers that don't show have that this reader doesn't read.
     hidden_unread: BTreeSet<String>,
-    unread: Vec<(NodeId, Vec<String>)>,
+    unread: UnreadMarks,
     /// The art boxes (symbol space) of symbols whose definition can be measured but not read
     /// whole, by their name in the file: their instances come in as the page draws them.
     symbol_bounds: HashMap<String, Rect>,
@@ -679,6 +689,18 @@ struct Reader<'a> {
     blend_record: Option<(usize, Vec<u8>)>,
     /// How many more objects blends may lay out in this import ([`super::blend::live_blend`]).
     blend_budget: usize,
+    /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
+    typed_blends: Vec<super::blend::TypedBlend>,
+    /// [`Structure::drawn_steps`].
+    drawn_steps: super::blend::DrawnSteps,
+    /// In a symbol's definition, how many times as large the file's declared large canvas scale draws
+    /// the symbol's art; a blend of it is live only where it makes as many steps at both sizes. 1
+    /// elsewhere.
+    symbol_grown: f64,
+    /// The document's names of the symbols read that hold a blend that kept its drawn steps.
+    symbol_blends_drawn: std::collections::HashSet<String>,
+    /// What was found out about the groups that blend records were read after.
+    blend_art: BlendArt,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
     envelope_art: Option<Node>,
     /// The envelope dictionaries whose `AIDeformArtKey` block (`X=` … `X+`) is being read, as how
@@ -1008,7 +1030,7 @@ impl<'a> Reader<'a> {
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
             hidden_unread: BTreeSet::new(),
-            unread: Vec::new(),
+            unread: UnreadMarks::default(),
             symbol_bounds: HashMap::new(),
             symbol_names: HashMap::new(),
             arrowheads: HashMap::new(),
@@ -1036,6 +1058,11 @@ impl<'a> Reader<'a> {
             blend_roles: HashMap::new(),
             blend_record: None,
             blend_budget: BLEND_BUDGET,
+            typed_blends: Vec::new(),
+            drawn_steps: Default::default(),
+            symbol_grown: 1.0,
+            symbol_blends_drawn: Default::default(),
+            blend_art: BlendArt::default(),
             envelope_art: None,
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),

@@ -232,7 +232,8 @@
 //! guides, export types left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
 //! in a Lab swatch's color that RGB can't show, meshes in pattern tiles and in art cut to a clipping
-//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live as their steps, other live objects (placed
+//! object and every mesh on a large canvas as their drawn look, blends the reader wouldn't read back live
+//! and blends that make another number of steps at a large canvas's scale as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
@@ -476,8 +477,9 @@ fn export_held_inner(
             unmark_design_copies(n);
         }
         crate::import::scale_document(&mut d, 1.0 / scale, true);
-        // Symbol and pattern art is placed without scaling its strokes, so its strokes and effects
-        // are scaled here.
+        // Symbol and pattern art is placed without scaling its strokes, effects and pattern tiles, so
+        // they are scaled here. Pattern art written in the pattern's space (a definition, or tiles) is
+        // taken from the document at its own size ([`Writer::symbol_doc`]).
         for s in d.symbols.iter_mut() {
             scale_strokes(Arc::make_mut(&mut s.art), 1.0 / scale);
         }
@@ -488,6 +490,12 @@ fn export_held_inner(
         }
         d
     });
+    let mut file_blends = writer::FileBlends::default();
+    let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
+    if scale != 1.0 {
+        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
+    }
     // Symbols are defined at their own size, whatever the canvas.
     let symbol_doc = doc;
     let doc = reduced.as_ref().unwrap_or(doc);
@@ -503,7 +511,10 @@ fn export_held_inner(
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
     w.meshes_live = scale == 1.0;
-    w.blends_live = scale == 1.0;
+    w.canvas_scale = scale;
+    w.full_size = full_size;
+    w.full_size_symbols = full_size_symbols;
+    w.file_blends = file_blends;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
@@ -1062,11 +1073,20 @@ fn unmark_design_copies(n: &mut Arc<Node>) {
     }
 }
 
-/// The strokes and effects of `n` and of what it holds, `k` times as large.
+/// The strokes, effects and pattern tiles of `n` and of what it holds, those of the paths that type
+/// is on too, `k` times as large. Characters' strokes and patterns follow the transform of their type,
+/// and the art of an opacity mask that isn't linked to its object stays at its own size.
 fn scale_strokes(n: &mut Node, k: f64) {
     n.appearance.scale_strokes(k);
     n.appearance.scale_effects(k, vectorcraft_effects::scale_effect);
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        path.scale_strokes(k);
+        path.scale_effects(k, vectorcraft_effects::scale_effect);
+    }
+    vectorcraft_doc::pattern::transform_pattern_paints(n, Affine::scale(k));
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
         scale_strokes(Arc::make_mut(&mut mask.art), k);
     }
     if let Some(children) = n.children_mut() {

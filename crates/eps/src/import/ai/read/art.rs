@@ -432,7 +432,7 @@ impl<'a> Reader<'a> {
             match unread_bounds {
                 Some(b) if sane(b) && b.area() > 0.0 => {
                     if !self.mark_unread("pattern fills".into()) {
-                        self.unread.push((unread_id, vec!["pattern fills".into()]));
+                        self.unread.push(unread_id, vec!["pattern fills".into()]);
                     }
                 }
                 _ => {
