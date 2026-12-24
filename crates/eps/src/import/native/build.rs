@@ -712,6 +712,8 @@ pub(super) fn build_weighing(
     let mut made = vec![];
     let mut filled = std::collections::HashMap::new();
     fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled)?;
+    // Before the frames join: a key's frame without its type isn't a text object either.
+    empty = empty.saturating_sub(key_slots.iter().filter(|id| !filled.contains_key(id)).count());
     frames_join_slots(framed, &mut filled);
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
@@ -769,7 +771,6 @@ pub(super) fn build_weighing(
         .map(|(id, art)| (id, vec![art], ai::ENVELOPE_DRAWN))
         .chain(typed.into_iter().map(|(_, id, nodes)| (id, nodes, ai::ENVELOPE_TYPE_DRAWN)))
         .collect();
-    empty = empty.saturating_sub(key_slots.iter().filter(|id| !filled.contains_key(id)).count());
     if empty > 0 {
         notes.push(format!("{empty} {}", if frame.is_some() { TEXT_LEFT_OUT } else { TYPE_LEFT_OUT }));
     }
