@@ -111,6 +111,12 @@ fn picking_a_reference_point_drops_the_map_of_a_placement() {
     s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": 8, "referenceMap": map}})).unwrap();
     let params = node(&s, id).appearance.effects[0].params.clone();
     assert_eq!((params["reference"].as_u64(), params.get("referenceMap")), (Some(8), None), "another point");
+    // The effect draws about the last of the nine points for every number past it, so 8 to 9 is no change.
+    for (reference, map_after) in [(9, Some(&map)), (7, None), (-1, None), (0, Some(&map))] {
+        s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"referenceMap": map}})).unwrap();
+        s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": reference}})).unwrap();
+        assert_eq!(node(&s, id).appearance.effects[0].params.get("referenceMap"), map_after, "to {reference}");
+    }
 }
 
 /// The look of an object placed at an angle, copied to another object or kept as a graphic style,

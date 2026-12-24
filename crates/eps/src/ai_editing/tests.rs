@@ -11921,7 +11921,8 @@ fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
         let group = &back.layers[0].children().unwrap()[0];
         let parts: Vec<usize> = group.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
         assert_eq!(parts, members, "scale {scale}");
-        assert!(group.children().unwrap().iter().all(|c| c.clips()), "scale {scale}");
+        let clips: Vec<bool> = group.children().unwrap().iter().map(|c| c.clips()).collect();
+        assert_eq!(clips, vec![true; members.len()], "scale {scale}");
         let hidden: Vec<usize> = group.children().unwrap().iter().enumerate().filter(|(_, c)| !c.visible).map(|(i, _)| i).collect();
         assert_eq!(hidden, if reshaped { vec![1] } else { vec![] }, "scale {scale}");
         assert!(group.locked && group.children().unwrap().iter().all(|c| !c.locked), "scale {scale}");
