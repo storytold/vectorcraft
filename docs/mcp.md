@@ -17671,8 +17671,11 @@ tab-separated rows with the same number of cells, become a group `Table` of poin
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
 copied (SVG, then PDF, EPS, EMF, text, then a bitmap; SVG markup in text counts as SVG; text that
 `clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, and one
-row of cells leaves the picture; when another app copies between the reads of the picture and the text, Paste reads both
-again and takes the table only when a PDF, EPS or EMF is still beside the same text). A background thread makes the
+row of cells leaves the picture; when the text is such a table and another app may have copied between the reads of the
+picture and the text, Paste reads both again and takes the table only when a PDF, EPS or EMF is still beside the same
+text). Otherwise Paste keeps the picture it read first. After a copy that can't be decoded, a worker reads the picture
+last: when the text was such a table, a PDF, EPS or EMF from a later copy fails the paste, and an SVG from one pastes.
+A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,

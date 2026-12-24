@@ -1955,6 +1955,8 @@ impl VectorcraftApp {
         // later copy: that, or text that can't be read again, fails the paste. So do formats or text
         // that can't be asked for again, unless a change counter that has not moved shows one copy:
         // an SVG in it, or its cells with no picture before them, then needs no check and pastes.
+        // An SVG that the worker reads pastes also when it was copied after this request, as it does
+        // with no cells: nothing read here pastes with it, so there is no second copy to mix in.
         let mut cells = None;
         if let Some(held) = text.as_ref().ok().and_then(Option::as_ref).filter(|f| is_cells(f)).cloned() {
             let again = match self.clipboard.try_read_later(PUBLIC_ORDER) {

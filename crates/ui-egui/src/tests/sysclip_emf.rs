@@ -355,6 +355,28 @@ fn a_busy_check_of_the_cells_fails_only_a_picture() {
     }
 }
 
+/// Another app copies an SVG after Paste read the cells and before the worker reads the formats. The SVG
+/// pastes whether or not the check of the cells was busy: nothing of the earlier copy pastes with it.
+#[test]
+fn an_svg_copied_before_the_worker_reads_pastes_alone() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
+    for busy in [false, true] {
+        for beside in [None, Some((TEXT, b"e\tf\ng\th".to_vec()))] {
+            let at = format!("busy: {busy}, text beside it: {}", beside.is_some());
+            let (mut app, board) = app();
+            defer_public_reads(&board);
+            if busy {
+                busy_after_text_read(&board, PUBLIC_ORDER);
+            }
+            copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (EMF, ellipse("emf")), (TEXT, b"a\tb\nc\td".to_vec())]);
+            let work = app.adopt_system_clipboard_or_defer(true).expect(&at).expect("work for the worker");
+            copy_elsewhere(&board, [(SVG, svg.to_vec())].into_iter().chain(beside).collect());
+            let read = work().0.expect(&at).expect("the SVG").into_flavour();
+            assert_eq!((read.mime, read.data.as_slice()), (SVG, svg.as_slice()), "{at}");
+        }
+    }
+}
+
 /// Another app copies cells after Paste asked for the formats of an earlier copy, and then holds the
 /// clipboard open: nothing of the earlier copy pastes, with and without a change counter.
 #[test]
