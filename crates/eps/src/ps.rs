@@ -62,6 +62,18 @@ pub(crate) fn ascii85_decode_within(text: &str, max: usize) -> Option<Vec<u8>> {
     craft_eps::ascii85::decode(text.as_bytes(), max)
 }
 
+/// The first end (`~>`) of the ASCII85 data at the start of `data`: the range from its `~` to just
+/// past its `>`. White space in ASCII85 data is ignored (PLRM 3rd ed., §3.13, `ASCII85Decode`), and
+/// a writer that breaks lines may put some between the two characters. Data in comment lines ends
+/// as `import::lex::ascii85_end` finds.
+pub(crate) fn ascii85_end(data: &[u8]) -> Option<std::ops::Range<usize>> {
+    memchr::memchr_iter(b'~', data).find_map(|at| {
+        let rest = data.get(at + 1..)?;
+        let blanks = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        (rest.get(blanks) == Some(&b'>')).then_some(at..at + blanks + 2)
+    })
+}
+
 /// Run-length encoding (PackBits: what PostScript's `RunLengthDecode` reads), shared with TIFF.
 pub(crate) use vectorcraft_render::encode::tiff::packbits;
 

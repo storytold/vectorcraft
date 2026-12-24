@@ -449,12 +449,20 @@ pub(crate) struct Scan<'p> {
     /// Each marked-content sequence: its tag ([`tag_key`]) and the group (index into
     /// [`Ocgs::list`]) it marks.
     pub tags: Vec<(u64, Option<usize>)>,
+    /// The groups of [`Self::tags`] on hidden layers, in a file read with them off: none of their
+    /// art is drawn.
+    pub undrawn: HashSet<usize>,
     /// Content was incomplete or a scan limit was reached. No document may be returned from
     /// this scan, since its routing no longer describes every object the interpreter draws.
     pub cut: bool,
     /// Each fill and each stroke of a path the interpreter draws (a fill-and-stroke operator is
     /// a fill, then a stroke; `sh` is a fill): whether it overprints.
     pub paints: Vec<bool>,
+    /// The indices in [`Self::paints`] of the fills by `sh`, in order.
+    pub shadings: Vec<usize>,
+    /// The interpreter draws as many paths as the walk counts, so `shadings` tells which of them
+    /// `sh` fills.
+    pub shadings_placed: bool,
     /// How the text shown before each of [`Self::paints`] (since the one before it) overprints,
     /// and last the text after them all: one more entry than `paints`.
     pub texts: Vec<TextOverprint>,
@@ -1297,6 +1305,9 @@ impl<'p> Walker<'_, 'p> {
         // checked where art is drawn, so a tag that draws nothing does not block the reopen.
         let layer_on = self.ocgs.layer_visible(group);
         self.reopen_route(dict, id, Some(layer_on));
+        if !self.all_on && !layer_on {
+            self.out.undrawn.extend(group);
+        }
         group
     }
 
@@ -2425,7 +2436,11 @@ impl<'p> Walker<'_, 'p> {
                         let ink = self.shading_ink(&sh);
                         self.save();
                         self.set_pattern(false, ink);
+                        let at = self.out.paints.len();
                         self.painted(false);
+                        if self.out.paints.len() > at {
+                            self.out.shadings.push(at);
+                        }
                         self.restore();
                     }
                 }

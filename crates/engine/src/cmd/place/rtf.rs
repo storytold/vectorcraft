@@ -750,7 +750,7 @@ mod tests {
     #[test]
     fn deep_nesting_and_stray_braces_end_cleanly() {
         let deep = format!("{{\\rtf1 {}x{}}}", "{".repeat(5000), "}".repeat(5000));
-        assert_eq!(text_of(&read(&deep)), "x");
+        assert_eq!(vectorcraft_testkit::with_stack(1 << 20, || text_of(&read(&deep))), "x");
         assert_eq!(text_of(&read(r"{\rtf1 unclosed {\b group")), "unclosed group");
         assert!(!is_complete(br"{\rtf1 unclosed {\b group"), "cut short");
         assert!(is_complete(br"{\rtf1 a \{ b \} c \\}"), "escaped braces");

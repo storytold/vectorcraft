@@ -156,6 +156,9 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
+    /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
+    /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
+    pub convert_to_artboards_offset: f64,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -189,6 +192,11 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
+    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
+    /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
+    /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
+    pub wireframes_trace_strokes_as_lines: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -279,6 +287,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
+    /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
+    /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
+    pub cmd_drag_scales_handles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -380,6 +392,10 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
+    pub snap_moved_nearest: bool,
+    /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
+    pub snap_moved_tangent: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -460,6 +476,9 @@ pub struct Prefs {
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
+    /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
+    /// toolbar and their icons grow together, without UI Scaling.
+    pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
@@ -873,6 +892,9 @@ pub const KEY_HOLD_DELAY: f64 = 0.35;
 /// The range of the Hold Shortcut Delay, in seconds.
 pub const KEY_HOLD_DELAY_RANGE: (f64, f64) = (0.2, 1.0);
 
+/// The range of the Convert to Artboards Offset, in points (VectorCraft's own values).
+pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
+
 /// The version of the tool settings these preferences write ([`Prefs::tool_settings_version`]).
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
@@ -987,6 +1009,7 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
+            convert_to_artboards_offset: 0.0,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1000,6 +1023,7 @@ impl Default for Prefs {
             scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
+            wireframes_trace_strokes_as_lines: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -1031,6 +1055,7 @@ impl Default for Prefs {
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            cmd_drag_scales_handles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1094,6 +1119,8 @@ impl Default for Prefs {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_moved_nearest: true,
+            snap_moved_tangent: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,
@@ -1133,6 +1160,7 @@ impl Default for Prefs {
             tool_strips_in_row: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
+            tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,

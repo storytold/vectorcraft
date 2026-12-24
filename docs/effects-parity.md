@@ -147,14 +147,30 @@ image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not assert
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
 
-Bas Relief, Charcoal, Photocopy and Stamp (`sketch.basRelief`, `sketch.charcoal`, `sketch.photocopy`,
+Bas Relief, Chrome, Note Paper, Plaster and Torn Edges (`sketch.basRelief`, `sketch.chrome`,
+`sketch.notePaper`, `sketch.plaster`, `sketch.tornEdges`, Effect › Sketch; `pixel/sketch_relief.rs`) redraw
+the object in grays and keep its coverage. Bas Relief carves it in low relief lit from one of eight
+directions: flat areas run from white near the light to black, and the edges have white and black rims
+(Detail, Smoothness, Light Direction). Chrome treats its tones as a polished surface whose slopes mirror
+other parts of the object (Detail, Smoothness). Note Paper cuts it from a light and a dark grainy paper,
+embossed and lit from the top (Image Balance, Graininess, Relief). Plaster raises the dark areas as black
+shapes with a lit slope on one side and a dark one on the other, on plaster that runs from white to black
+(Image Balance, Smoothness, Light Direction). Torn Edges draws it in black and white with ragged edges (Image
+Balance, Smoothness, Contrast). Image Balance is the tone the object is split at: the higher it is, the more
+is dark. Sizes are in document points at any Document Raster Effects resolution. The filters are original
+visual approximations based on
+[Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+and the [public Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html),
+which give no numbers for the ranges and defaults; those are VectorCraft's own. Tests:
+`pixel::tests_relief::*`.
+
+Charcoal, Photocopy and Stamp (`sketch.charcoal`, `sketch.photocopy`,
 `sketch.stamp`, Effect › Sketch; `pixel/sketch_ink.rs`) redraw the object in black ink on white paper
-and keep its coverage. Bas Relief carves low relief lit from one of eight directions (Detail, Smoothness,
-Light Direction); Charcoal draws bold edges and sketches the midtones in diagonal strokes (Thickness,
+and keep its coverage. Charcoal draws bold edges and sketches the midtones in diagonal strokes (Thickness,
 Detail, Light/Dark Balance); Photocopy prints only where a pixel is darker than its surroundings, so large
 dark areas copy around their edges (Detail, Darkness); Stamp reduces the object to solid black and
 white (Light/Dark Balance, Smoothness). Sizes are in document points at any Document Raster Effects
-resolution, strokes and noise lie in document space around the object's centre, and all four preview
+resolution, strokes and noise lie in document space around the object's centre, and all three preview
 live. Behaviour is an original visual approximation based on
 [Illustrator's public effects reference](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and the [public Sketch filters guide](https://helpx.adobe.com/photoshop-elements/using/sketch-filters.html),
@@ -163,13 +179,13 @@ VectorCraft, not asserted as measured proprietary defaults. Tests: `pixel::tests
 `tests_rasterfilters`, `command_sweep`, `dialogs::tests::raster_filter_dialogs_preview_and_apply` and
 `tests_labels::effect_menu_lists_the_sketch_filters_*`.
 
-Effect › Sketch › Halftone Pattern and Note Paper (`sketch.halftonePattern`, `sketch.notePaper`) are
-original black-and-white filters guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
+Effect › Sketch › Halftone Pattern (`sketch.halftonePattern`) is an
+original black-and-white filter guided by [Illustrator's public Sketch effects summary](https://helpx.adobe.com/illustrator/using/summary-effects.html)
 and [effects overview](https://helpx.adobe.com/illustrator/using/effects.html) (Halftone Size in points at any Document Raster Effects resolution).
 The public help pages name each control but publish no numeric defaults or slider limits; VectorCraft's ranges
-follow those control names and the emboss/halftone behaviour described there, while dialog defaults are chosen
+follow those control names and the halftone behaviour described there, while dialog defaults are chosen
 for VectorCraft and are not verified against proprietary defaults. Evidence: `crates/effects/src/pixel/sketch.rs`,
-`halftone_*` and `note_paper_*` in `crates/effects/src/pixel/tests.rs`, `SKETCH` and
+`halftone_*` in `crates/effects/src/pixel/tests.rs`, `SKETCH` and
 `halftone_pattern_settings_survive_a_save_and_open` in `crates/engine/src/tests/rasterfilters.rs`, and
 `tests_labels::effect_menu_lists_the_sketch_filters_between_sharpen_and_stylize`.
 

@@ -1098,7 +1098,8 @@ fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     desktop.run("file.saveForWeb", json!({"format": "png24"})).unwrap();
     // The save panel answers on the next poll.
     answer_saves(&mut desktop);
-    assert!(!desktop.ui.status.contains("note"), "{}", desktop.ui.status);
+    // The path is last: a note would follow it.
+    assert!(desktop.ui.status.starts_with("Saved ") && desktop.ui.status.ends_with(".png"), "{}", desktop.ui.status);
     place(&mut desktop);
     for p in [json!({"format": "png24"}), json!({"format": "jpg", "output": "html"})] {
         desktop.status("");

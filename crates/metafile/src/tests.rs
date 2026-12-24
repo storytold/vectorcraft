@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{
     Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, TextObject,
 };
@@ -300,6 +300,31 @@ fn emf_reports_the_flat_color_fallback_for_a_contour_gradient() {
     assert_eq!(count(&kinds(&emf_records(&out.bytes)), 81), 0, "a contour is not exported as a linear gradient bitmap");
 }
 
+/// The image of a gradient between two spot inks shows them printed over each other, as the canvas
+/// draws it; with a process color at one end the two mix evenly.
+#[test]
+fn a_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let halfway = |spot| {
+        let stops = colors.iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some((*name).into()), ..GradientStop::new(at, *c) });
+        let g = Paint::Gradient(Box::new(GradientPaint::new(Gradient { stops: stops.collect(), ..Gradient::default() })));
+        let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), g, Paint::None, 0.0)]);
+        d.raster_effects_ppi = 72.0;
+        for (name, color) in colors {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: spot || name == "Warm" });
+        }
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let image = ops.iter().find_map(|o| if let crate::scene::Op::Image { image, .. } = o { Some(image) } else { None }).expect("an image");
+        let at = (image.height / 2 * image.width + image.width / 2) as usize * 4;
+        [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2]]
+    };
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 8);
+    // Half of each ink lets half of the red through, 0.65 × 0.5 of the green and 0.5 × 0.5 of the blue.
+    let (over, even) = (halfway(true), halfway(false));
+    assert!(near(over, [128, 83, 64]), "between spot inks: {over:?}");
+    assert!(near(even, [128, 38, 0]), "to a process color: {even:?}");
+}
+
 /// Gradient images stop at a budget of pixels in all: the gradients past it are written as one
 /// color each, with a warning, and the ones before it keep their images.
 #[test]
@@ -559,6 +584,48 @@ fn art_at_no_opacity_is_left_out() {
     let art = painted_layers(&d, region).unwrap();
     assert_eq!(art.layers.iter().map(|(_, painted)| painted.len()).collect::<Vec<_>>(), [1, 0]);
     assert!(!art.images && art.warnings.is_empty(), "{:?}", art.warnings);
+}
+
+/// A brushed stroke without a paint writes no brush art, on a path and on type, and the blending
+/// mode of a fill or stroke without a paint gives no warning. With a paint the art is written.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter, store};
+    const GREEN: [u8; 3] = [0, 255, 0];
+    let art = || path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0);
+    let brushes = [
+        ("Scatter", BrushKind::Scatter(Scatter { art: art(), ..Default::default() })),
+        ("Art", BrushKind::Art(ArtBrush { art: art(), colorization: vectorcraft_brush::Colorization::None, ..Default::default() })),
+    ];
+    // Both objects have a blue fill: the path's own, below, and the character's.
+    let square = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), blue(), Paint::None, 0.0);
+    let style = CharStyle { size: 60.0, fill: blue(), ..CharStyle::default() };
+    let letter = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "H", style))));
+    for (brush, kind) in brushes {
+        for (object, node, fill) in [("path", &square, blue()), ("type", &letter, Paint::None)] {
+            for painted in [false, true] {
+                let mut look = Appearance::basic(fill.clone(), if painted { red() } else { Paint::None }, 2.0);
+                if fill.is_none() {
+                    look.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+                }
+                let stroke = look.stroke_mut().unwrap();
+                stroke.brush = Some(brush.into());
+                stroke.blend = vectorcraft_color::BlendMode::Multiply;
+                let mut n = node.clone();
+                n.appearance = look.into();
+                let mut d = doc_with(100.0, 100.0, vec![n]);
+                store(&mut d, &[Brush { name: brush.into(), kind: kind.clone() }]);
+                for clips in [true, false] {
+                    let name = format!("{brush} brush, {object}, painted: {painted}, clips: {clips}");
+                    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                    let fills = fills(&ops);
+                    assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "{name}: {fills:?}");
+                    assert_eq!(fills.iter().any(|(_, rgb)| *rgb == GREEN), painted, "{name}: {fills:?}");
+                    assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), painted, "{name}: {warnings:?}");
+                }
+            }
+        }
+    }
 }
 
 /// A gradient written as one colour is left out when every stop is at 0% opacity, as a fill and as

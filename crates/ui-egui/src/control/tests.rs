@@ -30,6 +30,26 @@ fn a_reply_hides_a_hidden_library_whatever_surrounds_it() {
     assert_eq!(reply["error"], "can't add ( loaded/b.svg ) or 'loaded/b.svg', from b.svg; also loaded/b.svg.bak and \"b.svg\"", "{reply}");
 }
 
+/// The absolute path of a written file that the request named by a relative path stays in the reply,
+/// and where hiding cut it to its name, the reply gives the path as the request did.
+#[test]
+fn a_reply_keeps_a_relative_path_it_was_given() {
+    let given = ["out/errors.txt".to_string()];
+    let absolute = std::path::absolute("out/errors.txt").unwrap();
+    let other = std::path::absolute("other/errors.txt").unwrap();
+    let mut reply = json!({"ok": true, "result": {"errorLogPath": absolute.to_string_lossy(), "path": other.to_string_lossy()}});
+    let kept = super::kept_written_paths(&reply, &given);
+    assert_eq!(kept, [("/result/errorLogPath".to_string(), given[0].clone())]);
+    // A path given in the reply's own form comes before a relative one.
+    let both = [given[0].clone(), absolute.to_string_lossy().into_owned()];
+    assert_eq!(super::kept_written_paths(&reply, &both), [("/result/errorLogPath".to_string(), both[1].clone())]);
+    super::restore_written_paths(&mut reply, kept.clone());
+    assert_eq!(reply["result"]["errorLogPath"], json!(absolute.to_string_lossy()));
+    reply["result"]["errorLogPath"] = json!("errors.txt");
+    super::restore_written_paths(&mut reply, kept);
+    assert_eq!(reply["result"]["errorLogPath"], json!(given[0]));
+}
+
 /// A [`super::Hiding`] with `hidden` ids, each with its shown id, and `readable` ids.
 fn hiding(hidden: &[(&str, &str)], readable: &[&str]) -> super::Hiding {
     let mut hidden: Vec<(String, String)> = hidden.iter().map(|(id, shown)| (id.to_string(), shown.to_string())).collect();

@@ -151,6 +151,24 @@ fn ai_private_data_cut_anywhere_opens_with_its_layers() {
     }
 }
 
+/// Only bytes stored directly in the PDF can justify growth. The same Zstandard
+/// program inside PDF FlateDecode streams must stay under the ordinary limit.
+#[test]
+fn deflated_private_streams_cannot_extend_the_editing_data_limit() {
+    let data = ai::sample_data();
+    let packed = ruzstd::encoding::compress_to_vec(data.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    let private = [&b"%AI24_ZStandard_Data"[..], &packed].concat();
+    let raw = ai::ai(&private, ai::page_pdf());
+    let filtered = deflated_streams(&private, 37, "");
+    let size = data.len() as u64;
+    let read = |bytes: &[u8]| vectorcraft_eps::AiLayers::read_data(&vectorcraft_pdf::open_pdf(bytes, None).unwrap()).unwrap();
+    vectorcraft_eps::with_ai_decode_limits(size / 2, size, || {
+        assert_eq!(read(&raw).unwrap(), data);
+        assert!(read(&filtered).unwrap_err().contains("decompresses to more than"));
+    });
+    assert_eq!(read(&filtered).unwrap(), data);
+}
+
 /// A `.ai` whose private data streams hold more than 256 MiB, once their own compression is undone,
 /// opens with its layers when the editing data they hold is within the limit on it, also when its
 /// PDF part can't be read (#4366): the streams are read one after the other as the data is
@@ -280,6 +298,21 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let r = open(&mut s, "again.ai", &bytes, json!({})).unwrap();
     assert_eq!(r["restored"], json!(true), "{r}");
     assert_eq!(s.doc().unwrap().doc.opened_artboard, Some(7), "{r}");
+    // A restored file reads the editing copy only for its active artboard. A copy
+    // that fits the layer allowance alone must not get that allowance for this lookup.
+    let pdf = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+    let size = vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().unwrap().len() as u64;
+    vectorcraft_eps::with_ai_decode_limits(size - 1, size, || {
+        assert!(vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().is_ok());
+        // The command switches native restoration off with editingData. Exercise
+        // the loader directly so the two options can vary independently.
+        for editing_data in [true, false] {
+            let opts = LoadOptions { native: true, editing_data, ..Default::default() };
+            let loaded = load_with("again.ai", &bytes, &opts).unwrap();
+            assert!(loaded.restored);
+            assert_eq!(loaded.doc.opened_artboard, None);
+        }
+    });
     // Without the editing copy, the file reopens on the first artboard.
     s.add_document(doc.clone(), None);
     s.doc_mut().unwrap().active_artboard = Some(7);
@@ -365,6 +398,30 @@ fn an_ai_unread_group_keeps_its_layers_and_live_neighbor() {
         "{result}"
     );
     assert!(result["warnings"].to_string().contains("`ZZ` (1)"), "{result}");
+}
+
+#[test]
+fn an_interactive_ai_open_can_choose_editable_layers_after_a_visual_mismatch() {
+    // Two non-overlapping rectangles authored for this test, one in each part of the file.
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let mut bytes = ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 105 8 87 84 re f");
+    let params = json!({});
+    let read = || super::read_for_open_asking("art.ai", &bytes, None, &params, false, false, true).unwrap();
+
+    let mut pdf = read();
+    assert!(pdf.has_editable_alternative());
+    pdf.choose_editable_layers(false).unwrap();
+    assert!(!names(&pdf.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    let mut editable = read();
+    let headless = super::read_for_open("art.ai", &bytes, None, &params, false, false).unwrap();
+    assert!(!headless.has_editable_alternative());
+    assert!(!names(&headless.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    bytes.fill(0);
+    editable.choose_editable_layers(true).unwrap();
+    assert!(names(&editable.document().layers).iter().any(|name| name == "Editable artwork"));
 }
 
 #[test]
@@ -1832,7 +1889,9 @@ fn an_ai_file_whose_pdf_part_is_only_text_opens_from_it_when_its_editing_data_ca
     let unreadable = b"%AI24_ZStandard_Data\0\0\0\0\0\0\0\0";
     for boxed in ["/ArtBox [0 0 200 100]", "/TrimBox [0 0 200 100]", "/BleedBox [0 0 200 100]"] {
         let mut s = Session::new();
+        let before = vectorcraft_eps::ai_decodes();
         let r = open(&mut s, "text.ai", &ai::ai_with(unreadable, TEXT_ART, boxed), json!({})).unwrap();
+        assert_eq!(vectorcraft_eps::ai_decodes() - before, 1, "the text-only fallback reuses the layer read");
         // Then a note on the font, where the machine lacks it.
         assert_eq!(r["warnings"][0], json!(vectorcraft_pdf::OFF_ARTBOARD_NOTE), "{boxed}: {r}");
         assert_eq!(text_and_others(&s), (1, 0), "{boxed}");
@@ -3089,6 +3148,27 @@ fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
             let loaded = load_with("style.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
             assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
             let want: Vec<String> = named.iter().map(|(note, font)| format!("{note}: {font}")).collect();
+            assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
+        }
+    }
+}
+
+/// A `.ai` whose type is in an installed font without a glyph for one of its characters opens with
+/// one note that names the font, whichever way its editing data is read, and with none when the font
+/// has them all (#13858).
+#[test]
+fn ai_type_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    for (family, name, characters) in [("Glyphgap Sans", "GlyphgapSans-Regular", "Hambur"), ("Glyphfull Sans", "GlyphfullSans-Regular", "Hamburg")] {
+        assert_eq!(db.add_font(vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap()), 1);
+    }
+    let face = db.resolve("Glyphfull Sans", "Regular").unwrap().0;
+    let width = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let note = format!("{}: Glyphgap Sans Regular", vectorcraft_text::LACKING_GLYPHS_NOTE);
+    for (name, want) in [("GlyphgapSans-Regular", vec![note.as_str()]), ("GlyphfullSans-Regular", vec![])] {
+        for (opts, page_width) in editing_copy_paths() {
+            let loaded = load_with("glyphs.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
             assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
         }
     }

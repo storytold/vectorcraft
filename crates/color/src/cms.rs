@@ -22,6 +22,7 @@ pub mod icc;
 pub mod installed;
 pub mod lab;
 pub mod measured;
+mod no_black;
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,6 +34,7 @@ use sha2::{Digest, Sha256};
 pub use generic::GenericCmyk;
 pub use icc::IccProfile;
 pub use lab::{Lab, delta_e76, delta_e2000};
+pub use no_black::NoBlackTable;
 
 use crate::Color;
 

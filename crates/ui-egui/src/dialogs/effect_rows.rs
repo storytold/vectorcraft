@@ -379,7 +379,7 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::effect_params::{RADIAL_BLUR, SCRIBBLE, TEXTURIZER};
+    use super::super::effect_params::{GLASS, RADIAL_BLUR, ROUGH_PASTELS, SCRIBBLE, TEXTURIZER};
     use super::super::tests_warp::{json_fields, set};
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
@@ -438,6 +438,66 @@ mod tests {
         panel.key(Key::Enter, Modifiers::NONE);
         assert!(still_open(&panel, dialog));
         assert_eq!(json_fields(&panel.app(), dialog)["texture"], highlighted, "Enter keeps the picked texture");
+    }
+
+    /// Scaling and Relief have a slider over the range the effect draws in every dialog with a texture surface. Their
+    /// number fields take a fraction and a number past the slider's ends, which rests the slider at the nearer end; OK
+    /// stores the number, and the dialog shows it again.
+    #[test]
+    fn texture_scaling_and_relief_have_a_slider_and_keep_numbers_past_its_ends() {
+        let scaling = ("Scaling", "scaling", 50.0, 200.0, [("120.5", 120.5, 120.5), ("20", 20.0, 50.0), ("300.25", 300.25, 200.0)]);
+        let relief = ("Relief", "relief", 0.0, 50.0, [("7.5", 7.5, 7.5), ("-3", -3.0, 0.0), ("80.25", 80.25, 50.0)]);
+        for (effect, rows) in [
+            (GLASS, vec![scaling]),
+            (TEXTURIZER, vec![scaling, relief]),
+            (ROUGH_PASTELS, vec![scaling, relief]),
+            ("artistic.underpainting", vec![scaling, relief]),
+            ("sketch.conteCrayon", vec![scaling, relief]),
+        ] {
+            let (mut panel, dialog, id) = open(effect);
+            for (label, key, low, high, typed) in &rows {
+                assert!(panel.shows_role(label, Role::SLIDER), "{effect}: {label} has a slider");
+                assert_eq!(panel.numeric_role(label, Role::SLIDER).map(|n| n.range), Some(*low..=*high), "{effect}: {label}");
+                for (by, end) in [(300.0, *high), (-300.0, *low)] {
+                    panel.drag_hold_role(label, Role::SLIDER, egui::vec2(by, 0.0));
+                    panel.release();
+                    assert_eq!(json_fields(&panel.app(), dialog)[*key].as_f64(), Some(end), "{effect}: {label} dragged to an end");
+                    assert_eq!(live(&panel, id, effect)[*key].as_f64(), Some(end), "{effect}: {label} dragged in the preview");
+                }
+                for (text, number, thumb) in typed {
+                    panel.click_role(label, Role::SPIN_BUTTON);
+                    panel.key(Key::A, Modifiers::COMMAND);
+                    panel.type_text(text);
+                    panel.key(Key::Tab, Modifiers::NONE);
+                    assert_eq!(json_fields(&panel.app(), dialog)[*key].as_f64(), Some(*number), "{effect}: {text} typed in {label}");
+                    assert_eq!(live(&panel, id, effect)[*key].as_f64(), Some(*number), "{effect}: {text} in the preview");
+                    assert_eq!(panel.numeric_role(label, Role::SPIN_BUTTON).and_then(|n| n.value), Some(*number), "{effect}: {label} shows {text}");
+                    assert_eq!(panel.numeric_role(label, Role::SLIDER).and_then(|n| n.value), Some(*thumb), "{effect}: the slider at {text}");
+                }
+            }
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            assert!(!still_open(&panel, dialog), "{effect}");
+            let stored = live(&panel, id, effect);
+            let undo = panel.app().session.active().unwrap().history.undo.len();
+
+            panel.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            panel.frame();
+            let dialog = panel.app().effect_dialogs.effect.as_ref().unwrap().id;
+            for (label, key, _, high, typed) in &rows {
+                let last = typed[2].1;
+                assert_eq!(stored[*key].as_f64(), Some(last), "{effect}: OK stores {label}");
+                assert_eq!(panel.numeric_role(label, Role::SPIN_BUTTON).and_then(|n| n.value), Some(last), "{effect}: {label} reopens");
+                assert_eq!(panel.numeric_role(label, Role::SLIDER).and_then(|n| n.value), Some(*high), "{effect}: {label}'s slider");
+            }
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            assert!(!still_open(&panel, dialog), "{effect}");
+            assert_eq!(live(&panel, id, effect), stored, "{effect}: OK without an edit keeps the stored numbers");
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "{effect}: OK without an edit adds no undo step");
+        }
     }
 
     /// The Scribble rows that a Settings preset fills.

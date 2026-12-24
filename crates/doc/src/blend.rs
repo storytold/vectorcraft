@@ -135,7 +135,7 @@ fn link_in(stops: &[GradientStop], t: f32) -> (Option<String>, f32, Option<[f32;
         if t <= b.offset {
             let span = (b.offset - a.offset).max(1e-6);
             let u = (t - a.offset) / span;
-            let m = a.midpoint.clamp(0.01, 0.99);
+            let m = a.half_mix();
             let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
             return match (&a.swatch, &b.swatch) {
                 _ if v <= 0.0 => link(a),
@@ -186,7 +186,7 @@ fn gradient_breaks(g: &Gradient, out: &mut Vec<f32>) {
         if let Some(n) = g.stops.get(i + 1)
             && (s.midpoint - 0.5).abs() > 1e-3
         {
-            out.push(s.offset + (n.offset - s.offset) * s.midpoint);
+            out.push(s.half_mix_offset(n));
         }
     }
 }
@@ -5211,14 +5211,20 @@ impl Lerp {
     /// The object whose shape is at `t` and whose colours (fills, strokes, opacity, mesh and text
     /// colours) are at `tc`: a blend with its colours eased apart from its spacing.
     pub fn at_eased(&self, t: f64, tc: f64) -> Node {
+        self.step(t, tc, false)
+    }
+
+    /// The object of [`Self::at_eased`], with its ids 0 or, with `keep_ids`, with the ids of the
+    /// objects of the keys it is made from: of the nearer one where two are paired.
+    fn step(&self, t: f64, tc: f64, keep_ids: bool) -> Node {
         let (a, b) = (&self.a, &self.b);
         let base = if t < 0.5 { a } else { b };
         // Made before the step's contours, whose order it decides, or else from the step.
         let mut made = None;
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
-                let mut g =
-                    Node::new(NodeId(0), NodeKind::Group { children: children.iter().map(|c| Arc::new(c.at_eased(t, tc))).collect(), clip: *clip });
+                let children = children.iter().map(|c| Arc::new(c.step(t, tc, keep_ids))).collect();
+                let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
                 g.isolate = base.isolate;
                 g.knockout = base.knockout;
                 g
@@ -5349,11 +5355,13 @@ impl Lerp {
                     *live = None;
                 }
                 // A copy's members are new objects too.
-                zero_ids(&mut n);
+                if !keep_ids {
+                    zero_ids(&mut n);
+                }
                 n
             }
         };
-        n.id = NodeId(0);
+        n.id = if keep_ids { base.id } else { NodeId(0) };
         let mut appearance = made.unwrap_or_else(|| {
             self.appearance_on(t, tc, || n.flat_geometric_bounds(), |hull| n.path_data().map_or(0.0, |path| ring_width(path, hull)), None)
         });
@@ -6324,24 +6332,26 @@ pub struct EditableSpine {
     pub anchors: Vec<usize>,
     /// Inserted anchor index, parameter on the current segment and whether it was a line, in insertion order.
     pub splits: Vec<(usize, f64, bool)>,
-    pub anchor_count: usize,
-    pub segment_count: usize,
+    /// The outline as it is displayed, before the splits.
+    pub displayed: SubPath,
 }
 
 /// The spine used by an edit, with ordered splits of the displayed segments. A blend whose
 /// displayed spine is already pinned has no splits, even if its saved spine differs.
 pub fn pin_spine_for_edit(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<EditableSpine> {
     let (displayed, pinned) = blend_spine(keys, spec)?;
-    let original = displayed.subpaths.first()?;
-    let (anchor_count, segment_count) = (original.anchors.len(), original.segment_count());
-    let Some(pinned) = pinned else {
-        let mut path = displayed;
-        let mut splits = Vec::new();
-        let mut anchors = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |i, t, line| splits.push((i, t, line)))?;
-        open_at_start(path.subpaths.first_mut()?, &mut anchors);
-        return Some(EditableSpine { path, anchors, splits, anchor_count, segment_count });
+    let mut path = displayed;
+    let displayed = path.subpaths.first()?.clone();
+    let mut splits = Vec::new();
+    let anchors = match pinned {
+        Some(anchors) => anchors,
+        None => {
+            let mut anchors = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |i, t, line| splits.push((i, t, line)))?;
+            open_at_start(path.subpaths.first_mut()?, &mut anchors);
+            anchors
+        }
     };
-    Some(EditableSpine { path: displayed, anchors: pinned, splits: Vec::new(), anchor_count, segment_count })
+    Some(EditableSpine { path, anchors, splits, displayed })
 }
 
 /// Do `keys` sit where a spine from Replace Spine spreads them: evenly along `spine` by arc length
@@ -7657,11 +7667,7 @@ pub(crate) fn blend_expand_with(
         let mut lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
         let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
         for j in 1..=n {
-            // Even position of the step, then where the easing puts its shape and its colours.
-            let u = j as f64 / (n + 1) as f64;
-            // Easing needs a spine: a blend made without one keeps its steps evenly spaced.
-            let eased = rail.is_some() && spec.eases_along_spine();
-            let (t, tc) = (if eased { spec.ease.apply(u) } else { u }, spec.color_position(u));
+            let (t, tc) = step_position(spec, rail.is_some(), j, n);
             if let Some((reserve, costs)) = step_costs
                 && !reserve(costs[usize::from(t < 0.5)])
             {
@@ -7682,6 +7688,71 @@ pub(crate) fn blend_expand_with(
     Some(out)
 }
 
+/// Where the easing puts the shape and the colours of step `j` (from 1) of `n` between two keys of
+/// a blend with a rail to follow or not (`railed`).
+fn step_position(spec: &BlendSpec, railed: bool, j: usize, n: usize) -> (f64, f64) {
+    // Even position of the step.
+    let u = j as f64 / (n + 1) as f64;
+    // Easing needs a spine: a blend made without one keeps its steps evenly spaced.
+    let eased = railed && spec.eases_along_spine();
+    (if eased { spec.ease.apply(u) } else { u }, spec.color_position(u))
+}
+
+/// Calls `each` with steps of a blend that show what its steps draw from hidden objects, one at a
+/// time until the work is canceled: for each pair of neighboring keys that holds a hidden object, the first and the last step for each combination of the keys that
+/// its steps take their content and their paints from. What a step can't interpolate (type and its
+/// fonts, symbols, patterns, a copied key) switches halfway, so the steps between those two draw the
+/// same. A pair with area type or type on a path gives every step: which of its runs fit depends on
+/// each step's own frame or path.
+/// The steps are not placed on the spine, and their objects keep the ids of the objects of the keys
+/// they are made from ([`Lerp::step`]). A pair without hidden objects gives none: its steps draw
+/// only what its keys show.
+pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, mut each: impl FnMut(Node)) {
+    // Whether each key holds a hidden object, and type that can overflow.
+    let (hides, flows): (Vec<bool>, Vec<bool>) = keys
+        .iter()
+        .map(|key| {
+            let (mut hidden, mut flows) = (false, false);
+            key.walk(&mut |n| {
+                hidden |= !n.visible;
+                flows |= matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, crate::TextKind::Point));
+            });
+            (hidden, flows)
+        })
+        .unzip();
+    if keys.len() < 2 || !hides.contains(&true) {
+        return;
+    }
+    let CountedBlend { rail, steps, mut pairs } = CountedBlend::new(keys, spec);
+    let stored = stored_matches(keys, spec);
+    for (i, (pair, hides)) in keys.windows(2).zip(hides.windows(2)).enumerate() {
+        let n = steps.get(i).copied().unwrap_or(0);
+        let [a, b] = pair else { continue };
+        if n == 0 || !hides.contains(&true) {
+            continue;
+        }
+        let every = flows.iter().skip(i).take(2).any(|f| *f);
+        let mut lerp = pairs.remove(&i);
+        // The keys that step `j` copies from; `None` past the ends.
+        let sides = |j: usize| {
+            (1..=n).contains(&j).then(|| {
+                let (t, tc) = step_position(spec, rail.is_some(), j, n);
+                (t < 0.5, tc < 0.5)
+            })
+        };
+        for j in 1..=n {
+            if crate::cancel::is_cancelled() {
+                return;
+            }
+            if every || sides(j) != sides(j - 1) || sides(j) != sides(j + 1) {
+                let (t, tc) = step_position(spec, rail.is_some(), j, n);
+                let lerp = lerp.get_or_insert_with(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+                each(lerp.step(t, tc, true));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static EXPANDED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -7691,6 +7762,65 @@ std::thread_local! {
 
 #[cfg(test)]
 mod tests {
+    fn steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
+        let mut steps = vec![];
+        blend_steps_from_hidden(keys, spec, |step| steps.push(step));
+        steps
+    }
+
+    /// The steps shown for hidden keys hold what all of the blend's steps hold, few of them however
+    /// many it makes, and none for keys that hide nothing.
+    #[test]
+    fn steps_from_hidden_keys_show_what_every_step_draws() {
+        let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art());
+        // A group and a clip group don't pair, so each step copies the nearer one.
+        let key = |id, x, clip, name: &str| {
+            let mut inside = square(id + 1, x);
+            inside.name = Some(name.into());
+            Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(inside)], clip })
+        };
+        let (mut a, b) = (key(1, 0.0, false, "back"), key(3, 50.0, true, "front"));
+        let spec = |n| BlendSpec { spacing: BlendSpacing::Steps(n), ..Default::default() };
+        let names = |steps: &[Node]| -> HashSet<String> {
+            steps.iter().filter(|s| s.visible).flat_map(|s| s.children().unwrap()).filter_map(|c| c.name.clone()).collect()
+        };
+        assert!(steps_from_hidden(&[Arc::new(a.clone()), Arc::new(b.clone())], &spec(50)).is_empty(), "nothing is hidden");
+        a.visible = false;
+        let keys = [Arc::new(a), Arc::new(b)];
+        for n in [1, 2, 50] {
+            let every: Vec<Node> = blend_expand(&keys, &spec(n)).into_iter().filter(|s| s.id == NodeId(0)).collect();
+            let shown = steps_from_hidden(&keys, &spec(n));
+            assert_eq!(every.len(), n as usize);
+            assert_eq!(names(&shown), names(&every), "{n} steps");
+            // The first and the last step nearer each key.
+            assert_eq!(shown.len(), n.min(4) as usize, "{n} steps");
+            // Each keeps the ids of the key it copies; a step halfway copies the second one.
+            let mut ids: Vec<_> = shown.iter().map(|s| (s.id.0, s.children().unwrap()[0].id.0)).collect();
+            ids.dedup();
+            assert_eq!(ids, if n == 1 { vec![(3, 4)] } else { vec![(1, 2), (3, 4)] }, "{n} steps");
+        }
+    }
+
+    /// Hidden area type gives every step: a frame that grows taller and narrower can fit a run only
+    /// in the steps between the first and the last.
+    #[test]
+    fn steps_from_hidden_area_type_show_every_frame() {
+        let key = |id, width, height, visible| {
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default());
+            t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, height)) };
+            Arc::new(Node { visible, ..Node::new(NodeId(id), NodeKind::Text(Box::new(t))) })
+        };
+        let keys = [key(1, 60.0, 2.0, true), key(2, 2.0, 60.0, false)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(9), ..Default::default() };
+        let frames = |steps: Vec<Node>| -> Vec<Rect> {
+            let frame = |s: Node| if let NodeKind::Text(t) = &s.kind { t.area_frame().unwrap().bounds().unwrap() } else { panic!("a type step") };
+            steps.into_iter().map(frame).collect()
+        };
+        let shown = frames(steps_from_hidden(&keys, &spec));
+        assert_eq!(shown.len(), 9);
+        assert_eq!(shown, frames(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
+    }
+
     #[test]
     fn review_blend_placement_refuses_before_generating_steps() {
         let key = |x| {
@@ -13060,6 +13190,23 @@ mod tests {
         assert_eq!(m.gradient.stops.len(), 4);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Spot")), "{:?}", m.gradient.stops);
         assert_plates(m.gradient.stops[2].plates, [0.3, 0.3, 0.2, 0.1]);
+    }
+
+    /// A midpoint stored outside 0.01..=0.99 gets a stop where the gradient draws it, with half of
+    /// each neighbor's tint.
+    #[test]
+    fn resampled_gradients_keep_a_midpoint_out_of_range() {
+        for (midpoint, want) in [(0.0, [0.0, 0.01, 0.5, 1.0]), (1.0, [0.0, 0.5, 0.99, 1.0]), (-0.5, [0.0, 0.01, 0.5, 1.0])] {
+            let first = GradientStop { midpoint, ..spot_stop(0.0, 0.2, None) };
+            let two = Gradient { stops: vec![first, spot_stop(1.0, 0.8, None)], ..Gradient::default() };
+            let three = Gradient { stops: [0.0, 0.5, 1.0].map(|o| spot_stop(o, 1.0, None)).to_vec(), ..Gradient::default() };
+            let Some((resampled, _)) = common_stops(&two, &three) else { panic!() };
+            let offsets: Vec<f32> = resampled.stops.iter().map(|s| s.offset).collect();
+            assert_eq!(offsets, want, "midpoint {midpoint}");
+            let half = &resampled.stops[if midpoint > 0.5 { 2 } else { 1 }];
+            assert_eq!(half.swatch.as_deref(), Some("Spot"));
+            assert!((half.tint - 0.5).abs() < 1e-5, "midpoint {midpoint}: {}", half.tint);
+        }
     }
 
     #[test]

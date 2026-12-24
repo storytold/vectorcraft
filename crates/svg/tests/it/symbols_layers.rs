@@ -12,7 +12,7 @@ use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, Grad
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PatternDef, Symbol};
 use vectorcraft_svg::{ExportOptions, editing, export, export_full, import};
-use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
+use vectorcraft_testkit::raster::{Image, assert_similar, perceptual_diff, render_artboard};
 
 /// The exported SVG rendered by resvg on white at 1 px/pt.
 fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
@@ -85,6 +85,29 @@ fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let readback = resvg_render(&svg, 200, 120);
     let canvas = render_artboard(&d);
     for image in [&canvas, &readback] {
+        assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
+        assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
+    }
+}
+
+/// A pattern stays on the page when an instance enlarges the art it paints, and so does the distance
+/// of a contour gradient in its tile.
+#[test]
+fn a_contour_gradient_in_a_tile_keeps_its_distance_in_a_scaled_symbol() {
+    let mut d = symbol_doc(0.0, &[]);
+    let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)]);
+    let contour = Some(ContourGradient { direction: ContourDirection::Outward, distance: 12.0 });
+    let paint = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(gradient) }));
+    *Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(paint, Paint::None, 0.0);
+    let xf = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
+    let mark = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf });
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    d.patterns.push(PatternDef { tile: page, ..PatternDef::new("Tile", vec![Arc::new(mark)]) });
+    let art = Node::path(d.alloc_id(), shapes::rectangle(page), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(art) });
+    instance(&mut d, "Filled", Affine::scale(2.0));
+    let svg = export(&d, &ExportOptions::default());
+    for image in [render_artboard(&d), resvg_render(&svg, 200, 120)] {
         assert!(image.over_white(32, 60)[0] < 30, "paint reaches eight points outside the placed path");
         assert!(image.over_white(24, 60)[0] > 245, "paint stops before sixteen points outside the placed path");
     }
@@ -1517,6 +1540,48 @@ fn pattern_paints_in_symbols_stay_on_the_page() {
     // Both instances paint the one page-fixed tiling.
     assert_eq!(svg.matches("<pattern ").count(), 1, "{svg}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 24.0, 0.003);
+}
+
+/// A pattern stays on the page while an instance places the art it paints, and with it what stays
+/// put in the art of an instance in its tile: a pattern paint and an unlinked opacity mask.
+#[test]
+fn an_instance_in_a_tile_keeps_its_pattern_and_unlinked_mask_in_place() {
+    let page = Rect::new(0.0, 0.0, 200.0, 120.0);
+    let solid = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let mut differ = Vec::new();
+    for masked in [false, true] {
+        for (placed, xf) in [("moved", Affine::translate((15.0, 8.0))), ("squeezed", Affine::scale_non_uniform(0.5, 1.0))] {
+            let mut d = Document::new(200.0, 120.0);
+            let stripe = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 15.0, 120.0)), solid(Color::BLACK));
+            let tile = Rect::new(0.0, 0.0, 30.0, 120.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Stripes", vec![Arc::new(stripe)]) });
+            let paint = if masked { Paint::solid(Color::BLACK) } else { pattern_paint("Stripes") };
+            let mark = shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0));
+            let mut mark = Node::path(d.alloc_id(), mark, Appearance::basic(paint, Paint::None, 0.0));
+            if masked {
+                let shape = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 40.0, 110.0, 80.0)), solid(Color::WHITE));
+                let mut mask = vectorcraft_doc::OpacityMask::new(shape, true);
+                mask.linked = false;
+                mark.extras_mut().mask = Some(Box::new(mask));
+            }
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+            let mark = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((30.0, 30.0)) };
+            let mark = Node::new(d.alloc_id(), mark);
+            d.patterns.push(PatternDef { tile: page + craft_geom::Vec2::new(10.0, 5.0), ..PatternDef::new("Marks", vec![Arc::new(mark)]) });
+            let filled = Appearance::basic(pattern_paint("Marks"), Paint::None, 0.0);
+            let filled = Node::path(d.alloc_id(), shapes::rectangle(page), filled);
+            d.symbols.push(Symbol { dynamic: false, name: "Filled".into(), art: Arc::new(filled) });
+            instance(&mut d, "Filled", xf);
+            let svg = export(&d, &ExportOptions::default());
+            let canvas = render_artboard(&d);
+            assert!(canvas.ink() > 500, "masked {masked}, {placed}: the canvas draws the tile");
+            let unlike = perceptual_diff(&canvas, &resvg_render(&svg, 200, 120), 24.0).bad_pixels;
+            if unlike > canvas.ink() / 50 {
+                differ.push(format!("masked {masked}, {placed}: {unlike} pixels differ"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
 }
 
 /// A page-pinned pattern trims its tile strokes in the same space inside and outside a scaled symbol.

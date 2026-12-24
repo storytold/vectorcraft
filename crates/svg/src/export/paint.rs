@@ -314,10 +314,14 @@ impl Writer<'_> {
         self.patterns.insert(key, id.clone());
         let (pw, ph) = def.period();
         let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
+        // The instances around the painted object leave the tile as it is.
+        let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
+        // The tile takes no part in a knockout group around the object.
+        let knockout = std::mem::take(&mut self.knockout);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -331,8 +335,10 @@ impl Writer<'_> {
         self.masks = masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
+        self.knockout = knockout;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
+        self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         self.depth = saved_depth;
@@ -633,8 +639,9 @@ impl Writer<'_> {
     /// image covers the painted box only. A freeform gradient's colour
     /// field, which SVG can't express, is sampled as the canvas samples it (at twice the box's size
     /// in points); a linear, radial, conic or diamond gradient at the document's raster effects resolution
-    /// (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill. Nothing is written for
-    /// an empty box.
+    /// (at most [`MAX_GRADIENT_PX`] a side), with dither's noise on a fill and two spot inks side by
+    /// side printed over each other ([`vectorcraft_doc::inks::shown_gradient_paint`]). Nothing is
+    /// written for an empty box.
     ///
     /// A conic gradient (SVG has none) with opaque stops that isn't drawn as pixels is written as
     /// [`CONIC_WEDGES`] solid wedges around its center in the same clip group instead, each
@@ -687,7 +694,8 @@ impl Writer<'_> {
                 let k = self.doc.raster_effects_ppi / 72.0;
                 let along = |len: f64| (len * k).ceil().clamp(1.0, MAX_GRADIENT_PX) as u16;
                 let (cols, rows) = (along(cover.width()), along(cover.height()));
-                (g.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows)
+                let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+                (shown.pixels(b, cover, cols, rows, fill, &Color::to_rgb).flatten().collect(), cols, rows)
             };
             let Ok(img) = craft_image_codecs::Image::from_raw(
                 u32::from(cols),
@@ -843,7 +851,8 @@ impl Writer<'_> {
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d)) * self.doc.raster_effects_ppi / 72.0;
-        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(g, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let Some(raster) = vectorcraft_effects::contour::ContourRaster::new(&shown, path, even_odd, scale, fill, &Color::to_rgb).ok()? else {
             return Some(());
         };
         if !raster.has_visible_samples {

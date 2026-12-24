@@ -35,7 +35,8 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and whether Rasterize
+/// bands are planned for coverage.
 pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
@@ -110,6 +111,9 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
+    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
+    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
+    pub(crate) widened: Option<(u64, f64)>,
     pub(crate) stamp: u64,
 }
 
@@ -123,8 +127,14 @@ pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
-/// ([`live::Found`]). The last field records a stroke lobe fallback.
-pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, bool);
+/// ([`live::Found`]). The last field records warnings from making the art.
+pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxArtWarnings {
+    pub(crate) lobes: bool,
+    pub(crate) uncut: u64,
+}
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
 /// the art's address, the bits of the transform's coefficients, whether strokes scale with it, and
@@ -361,7 +371,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
-    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    /// Original colors prepared for overprinting inside an effect that reads whole colors, such as
+    /// a transparent Bitmap.
     pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
     /// Original resources for opacity masks, also while drawing a Bitmap source.
     pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
