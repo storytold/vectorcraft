@@ -384,6 +384,7 @@ fn an_exported_blur_in_a_stretched_user_space_opens_as_the_same_effect() {
     assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"], "{out}");
     let num = |v: &serde_json::Value| v.as_f64().unwrap();
     let axes: Vec<f64> = fx[0].params["axes"].as_array().unwrap().iter().map(num).collect();
+    assert_eq!(axes.len(), 4, "{axes:?}");
     assert!(axes.iter().zip([0.5, 0.0, 0.0, 2.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{axes:?}");
     assert_similar(&render_artboard(&d), &render_artboard(&back), 40.0, 0.02);
 }
@@ -1037,6 +1038,7 @@ fn an_exported_turned_filter_opens_as_the_same_effect() {
             Some(got) => {
                 let got: Vec<f64> = got.as_array().unwrap().iter().map(num).collect();
                 let want: Vec<f64> = axes.as_array().unwrap().iter().map(num).collect();
+                assert_eq!((got.len(), want.len()), (4, 4), "{got:?}");
                 assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}");
             }
             None => assert!(axes.is_null(), "{:?}", fx[0].params),

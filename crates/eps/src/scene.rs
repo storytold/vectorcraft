@@ -318,12 +318,10 @@ pub(crate) struct Scene<'a> {
     /// or its box in text space while a type object's characters are drawn ([`Self::text`]) and in
     /// pattern space while a pattern's tiles are ([`Self::tiles`]).
     region: Rect,
-    /// The placements of the pattern tiles being drawn (the identity outside one): outlines, and
-    /// the images and steps of a gradient, are as fine as their size on the page asks for.
+    /// The placements of the pattern tiles and the type being drawn (the identity outside them):
+    /// numbers, outlines, and the images and steps of a gradient are as fine as their size on the
+    /// page asks for.
     placed: Affine,
-    /// How much the text space of the type being drawn enlarges the art, which [`Self::placed`]
-    /// leaves out: clips outside strokes are as fine as both ask for.
-    text_stretch: f64,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -394,7 +392,6 @@ impl<'a> Scene<'a> {
             o,
             region: o.region,
             placed: Affine::IDENTITY,
-            text_stretch: 1.0,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -524,7 +521,8 @@ impl<'a> Scene<'a> {
         self.body.push('\n');
     }
 
-    /// Decimals the art drawn here is written with: more in a tile that its placement enlarges.
+    /// Decimals the art drawn here is written with: more in a tile or type that its placement
+    /// enlarges.
     fn places(&self) -> u32 {
         ps::places_at(max_stretch(self.placed))
     }
@@ -542,10 +540,14 @@ impl<'a> Scene<'a> {
     }
 
     /// Append the operator that draws what follows through `a` ([`Self::places`]). A small scale keeps
-    /// its digits, and so does any scale in enlarged art.
+    /// its digits, on one axis too, and so does any scale in enlarged art.
     fn push_matrix(&mut self, a: Affine) {
-        if self.places() > ps::PLACES || a.determinant().abs() < 1e-6 {
-            ps::push_placement(&mut self.body, a);
+        let places = self.places();
+        let (det, unit) = (a.determinant(), 10_f64.powi(ps::PLACES as i32));
+        // Whether the decimals of art that isn't enlarged change the area by more than a hundredth.
+        let rounded = Affine::new(a.as_coeffs().map(|v| (v * unit).round() / unit)).determinant();
+        if places > ps::PLACES || det.abs() < 1e-6 || (rounded - det).abs() > det.abs() / 100.0 {
+            ps::push_placement(&mut self.body, a, places);
             self.line(" cm");
             return;
         }
@@ -1084,7 +1086,8 @@ impl<'a> Scene<'a> {
             let m = paint_xf * def.instance_xf(o);
             let was = self.body.len();
             self.line("q");
-            ps::push_placement(&mut self.body, m);
+            // In the space around it, which another tile can have enlarged.
+            ps::push_placement(&mut self.body, m, ps::places_at(max_stretch(placed)));
             self.line(" cm");
             self.region = m.inverse().transform_rect_bbox(region);
             self.placed = placed * m;
@@ -1178,8 +1181,7 @@ impl<'a> Scene<'a> {
             }
             Some(StrokeAlign::Outside) => {
                 // Everything outside the path, in a frame around all the stroke reaches.
-                let stretch = self.text_stretch * max_stretch(self.placed);
-                let (outside, exact) = stroke::outside_clip(bp, rule, reach.inflate(1.0, 1.0), stretch);
+                let (outside, exact) = stroke::outside_clip(bp, rule, reach.inflate(1.0, 1.0), max_stretch(self.placed));
                 if !exact {
                     self.warn(stroke::OUTSIDE_CLIP_INEXACT);
                 }
@@ -1322,11 +1324,13 @@ impl<'a> Scene<'a> {
             self.text_items(below, bp, tb);
         }
         self.line("q");
-        self.push_matrix(t.xf);
+        let places = self.places();
+        ps::push_placement(&mut self.body, t.xf, places);
+        self.line(" cm");
         // Color glyphs' art and the tiles of character patterns are placed in text space.
-        let (region, text_stretch) = (self.region, self.text_stretch);
+        let (region, placed) = (self.region, self.placed);
         self.region = t.xf.inverse().transform_rect_bbox(region);
-        self.text_stretch *= max_stretch(t.xf);
+        self.placed = placed * t.xf;
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = vectorcraft_text::ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
@@ -1379,7 +1383,7 @@ impl<'a> Scene<'a> {
                 self.stroke(&bp, FillRule::NonZero, &run.style.stroke_layer(), layout.bounds);
             }
         }
-        (self.region, self.text_stretch) = (region, text_stretch);
+        (self.region, self.placed) = (region, placed);
         self.line("Q");
         if let Some(bp) = &all {
             self.text_items(above, bp, tb);
@@ -1759,7 +1763,7 @@ impl<'a> Scene<'a> {
                 self.diamond_quadrants(&geom, area, space, &stops, smooth);
             }
             GradientKind::Radial => {
-                let r = geom.length().max(1e-6);
+                let r = geom.length().max(1e-6 / max_stretch(self.placed).max(1.0));
                 let squash = geom.radial_squash();
                 let inv = squash.inverse();
                 let (f, c) = (inv * geom.focal_point(), geom.start);
@@ -1780,7 +1784,7 @@ impl<'a> Scene<'a> {
             }
             _ => {
                 let (s, mut e) = (geom.start, geom.end);
-                if s.distance(e) < 1e-9 {
+                if s.distance(e) * max_stretch(self.placed).max(1.0) < 1e-9 {
                     e = s + Vec2::new(1.0, 0.0);
                 }
                 if let Some(spans) = &spans {

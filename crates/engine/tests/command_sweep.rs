@@ -1494,6 +1494,7 @@ fn every_command_undoes_exactly() {
 /// Data Recovery reads whatever its store holds: damaged copies and details fail cleanly, and junk
 /// params never panic.
 #[test]
+// test-lint: allow census fuzz test over junk params and a damaged store; it fails on a panic or when check_session finds a broken document
 fn recovery_commands_with_a_damaged_store_and_junk_params() {
     use std::sync::Arc;
     use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};

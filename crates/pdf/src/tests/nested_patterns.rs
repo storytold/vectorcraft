@@ -276,19 +276,21 @@ fn widths_at_150_ppi(d: &Document) -> Vec<String> {
     text.split("/Width ").skip(1).map(|t| t.chars().take_while(char::is_ascii_digit).collect()).collect()
 }
 
-/// The Compression settings resample an image in a pattern written as tile instances for its size
-/// under the pattern's transform: half an inch here, at 150 ppi.
+/// The Compression settings resample an image in a pattern for its size under the pattern's transform,
+/// written as a tiling pattern or as tile instances: half an inch here, at 150 ppi.
 #[test]
-fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
-    let mut d = Document::new(36.0, 36.0);
-    let image = gray_inch(&mut d);
-    let mut pic = PatternDef::new("Pic", vec![Arc::new(image)]);
-    pic.tile = Rect::new(0.0, 0.0, 72.0, 72.0);
-    d.patterns.push(pic);
-    // A placement past the PDF number limits, a whole number of 36 pt tiles away.
-    let xf = Affine::translate((3.6e9, 0.0)) * Affine::scale(0.5);
-    add(&mut d, filled(Rect::new(0.0, 0.0, 36.0, 36.0), Paint::Pattern { pattern: "Pic".into(), xf }));
-    assert_eq!(widths_at_150_ppi(&d), ["75"]);
+fn an_image_in_a_tile_is_resampled_for_its_placed_size() {
+    // The second placement is past the PDF number limits, a whole number of 36 pt tiles away.
+    for x in [0.0, 3.6e9] {
+        let mut d = Document::new(36.0, 36.0);
+        let image = gray_inch(&mut d);
+        let mut pic = PatternDef::new("Pic", vec![Arc::new(image)]);
+        pic.tile = Rect::new(0.0, 0.0, 72.0, 72.0);
+        d.patterns.push(pic);
+        let xf = Affine::translate((x, 0.0)) * Affine::scale(0.5);
+        add(&mut d, filled(Rect::new(0.0, 0.0, 36.0, 36.0), Paint::Pattern { pattern: "Pic".into(), xf }));
+        assert_eq!(widths_at_150_ppi(&d), ["75"], "placed at x = {x}");
+    }
 }
 
 /// They resample an image in a linked file for its size in the frame the file is placed in: half an
@@ -297,7 +299,8 @@ fn an_image_in_tile_instances_is_resampled_for_its_placed_size() {
 fn an_image_in_a_linked_file_is_resampled_for_its_placed_size() {
     use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
     let page = Rect::new(0.0, 0.0, 36.0, 36.0);
-    for (key, side, scale) in [("scaled-file", 36.0, 1.0), ("scaled-file-in-a-tile", 18.0, 2.0)] {
+    let cases = [("scaled-file", 36.0, 1.0, 0.0), ("scaled-file-in-a-cell", 18.0, 2.0, 0.0), ("scaled-file-in-a-tile", 18.0, 2.0, 3.6e9)];
+    for (key, side, scale, x) in cases {
         let mut source = Document::new(72.0, 72.0);
         let art = Node::group(NodeId(0), vec![Arc::new(gray_inch(&mut source))]);
         let placed = PlacedDocument {
@@ -321,8 +324,8 @@ fn an_image_in_a_linked_file_is_resampled_for_its_placed_size() {
             let mut def = PatternDef::new("File", vec![Arc::new(file)]);
             def.tile = Rect::new(0.0, 0.0, side, side);
             d.patterns.push(def);
-            // A placement past the PDF number limits, a whole number of 36 pt tiles away.
-            let xf = Affine::translate((3.6e9, 0.0)) * Affine::scale(scale);
+            // A tiling pattern, or tile instances where the placement is past the PDF number limits.
+            let xf = Affine::translate((x, 0.0)) * Affine::scale(scale);
             add(&mut d, filled(page, Paint::Pattern { pattern: "File".into(), xf }));
         }
         assert_eq!(widths_at_150_ppi(&d), ["75"], "{key}");

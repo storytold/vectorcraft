@@ -87,12 +87,12 @@ pub(crate) struct Exporter<'a> {
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
-    /// The placement of the pattern tile instance and the linked file being written, which places the
-    /// art in it: images are resampled, distorted images are cut and strokes are outlined for their
-    /// size under it.
+    /// The placement of the pattern tile (written as an instance or as the cell of a tiling pattern)
+    /// and of the linked file being written, which places the art in it: images are resampled,
+    /// distorted images are cut and strokes are outlined for their size under it.
     tile_placement: craft_geom::Affine,
-    /// How much what is drawn around [`Self::tile_placement`] enlarges the art: tiling patterns
-    /// and the text space of type. Clips outside strokes are as fine as both ask for.
+    /// How much the text space of the type being drawn enlarges the art, which
+    /// [`Self::tile_placement`] leaves out: clips outside strokes are as fine as both ask for.
     around_stretch: f64,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
