@@ -184,8 +184,8 @@ pub enum PixelFx {
     /// (0..10), with its intrinsic axes carried by `basis`.
     AngledStrokes { balance: f64, length: f64, sharpness: f64, basis: Affine },
     /// Brush Strokes › Crosshatch: pencil hatching `length` long along both diagonals, as crisp
-    /// as `sharpness` (0..20), in `strength` (1..3) passes.
-    Crosshatch { length: f64, sharpness: f64, strength: u32 },
+    /// as `sharpness` (0..20), in `strength` (1..3) passes, with its diagonals carried by `basis`.
+    Crosshatch { length: f64, sharpness: f64, strength: u32, basis: Affine },
     /// Brush Strokes › Dark Strokes: short strokes towards black in the dark areas, long ones
     /// towards white in the light areas, split by `balance` (0..10), as dark as `black` (0..10)
     /// and as light as `white` (0..10).
@@ -234,8 +234,9 @@ pub enum PixelFx {
     /// range takes ink.
     GraphicPen { length: f64, balance: f64, direction: StrokeDirection },
     /// Sketch › Halftone Pattern: the tones in grays under a soft `kind` screen, coarser the higher
-    /// `size` (1..12) is, both hardened by `contrast` (0..50; 50 is pure black and white).
-    HalftonePattern { size: f64, contrast: f64, kind: HalftonePattern },
+    /// `size` (1..12) is, both hardened by `contrast` (0..50; 50 is pure black and white), with the
+    /// screen turned by `basis`.
+    HalftonePattern { size: f64, contrast: f64, kind: HalftonePattern, basis: Affine },
     /// Sketch › Note Paper: two grays of grainy paper, split at `balance` (0..50), roughened by
     /// `graininess` (0..10) and embossed as strongly as `relief` (0..50) says.
     NotePaper { balance: f64, graininess: f64, relief: f64 },
@@ -276,8 +277,9 @@ pub enum PixelFx {
     ColorHalftone { max_radius: f64, angles: [f64; 4] },
     /// Pixelate › Crystallize: polygons of solid colour around random points about `cell` apart.
     Crystallize { cell: f64 },
-    /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern.
-    Mezzotint { kind: Mezzotint },
+    /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern, which
+    /// `basis` turns.
+    Mezzotint { kind: Mezzotint, basis: Affine },
     /// Pixelate › Pointillize: closely packed random dots `cell` across of the object's colours,
     /// each a little off, on a white canvas.
     Pointillize { cell: f64 },
@@ -285,8 +287,8 @@ pub enum PixelFx {
     /// as `depth` (0..10) and as light as `brightness` (0..10).
     Craquelure { spacing: f64, depth: f64, brightness: f64 },
     /// Texture › Grain: noise of `kind` as strong as `intensity` (0..100), the image's contrast
-    /// set by `contrast` (0..100, 50 leaves it).
-    Grain { intensity: f64, contrast: f64, kind: Grain },
+    /// set by `contrast` (0..100, 50 leaves it), with the noise turned by `basis`.
+    Grain { intensity: f64, contrast: f64, kind: Grain, basis: Affine },
     /// Texture › Mosaic Tiles: rough square tiles `tile` across with sunken grout `grout` wide
     /// (1..15), lightened by `lighten` (0..10), in relief lit from the top.
     MosaicTiles { tile: f64, grout: f64, lighten: f64 },
@@ -301,8 +303,8 @@ pub enum PixelFx {
     /// surface axes carried by `basis`.
     Texturizer { texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool, basis: Affine },
     /// Video › De-Interlace: the odd (or `even`) field lines made again from the others, by
-    /// duplication or, with `interpolate`, by averaging.
-    DeInterlace { even: bool, interpolate: bool },
+    /// duplication or, with `interpolate`, by averaging. `basis` turns the lines.
+    DeInterlace { even: bool, interpolate: bool, basis: Affine },
     /// Video › NTSC Colors: colours a television signal can't carry made less saturated.
     NtscColors,
     /// Effect › SVG Filters: an SVG `<filter>` element run on the pixels.
@@ -346,6 +348,35 @@ pub struct PixelSpace {
     /// How far the corners of the object's bounds lie from its centre (document units): Stained
     /// Glass's light fades out over it.
     pub extent: f64,
+}
+
+impl PixelSpace {
+    /// This space with the document turned back by `basis` ([`pattern_turn`]) about the object's
+    /// centre, so that a pattern laid out in it lies in the document as `basis` carries it. The
+    /// space itself when the result has no finite inverse.
+    fn carried(&self, basis: Affine) -> PixelSpace {
+        if basis == Affine::IDENTITY {
+            return *self;
+        }
+        let c = self.center.to_vec2();
+        let to_doc = Affine::translate(c) * basis.inverse() * Affine::translate(-c) * self.to_doc;
+        if to_doc.is_finite() && to_doc.inverse().is_finite() { PixelSpace { to_doc, ..*self } } else { *self }
+    }
+
+    /// [`carried`](Self::carried) for the lines of the document's raster grid. Quarter and half turns
+    /// and reflections along the page's axes or diagonals take the lines to rows or columns of the
+    /// grid, the nearest ones to where they lie when turned about the object's centre. Of two equally
+    /// near, the one taken doesn't depend on rounding errors in the centre.
+    fn carried_lines(&self, basis: Affine) -> PixelSpace {
+        let turned = self.carried(basis);
+        if basis == Affine::IDENTITY || !basis.as_coeffs()[..4].contains(&0.0) {
+            return turned;
+        }
+        // How far from a line the turn leaves the page's origin, a corner of the grid.
+        let origin = self.center - basis.inverse() * self.center;
+        let nearest = (origin.y / self.line - 1e-6).round() * self.line;
+        PixelSpace { to_doc: Affine::translate((0.0, nearest - origin.y)) * turned.to_doc, ..turned }
+    }
 }
 
 /// Color Halftone's screen angle parameters with their defaults (degrees).
@@ -468,6 +499,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             length: num(p, "strokeLength", 9.0).clamp(3.0, 50.0),
             sharpness: num(p, "sharpness", 6.0).clamp(0.0, 20.0),
             strength: num(p, "strength", 1.0).clamp(1.0, 3.0).round() as u32,
+            basis: texture_basis(p),
         },
         "brushStrokes.darkStrokes" => PixelFx::DarkStrokes {
             balance: num(p, "balance", 5.0).clamp(0.0, 10.0),
@@ -536,6 +568,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             size: num(p, "size", 1.0).clamp(1.0, 12.0),
             contrast: num(p, "contrast", 5.0).clamp(0.0, 50.0),
             kind: HalftonePattern::parse(text(p, "patternType", "dot")),
+            basis: pattern_turn(p),
         },
         "sketch.notePaper" => PixelFx::NotePaper {
             balance: num(p, "imageBalance", 25.0).clamp(0.0, 50.0),
@@ -588,7 +621,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             angles: SCREEN_ANGLES.map(|(k, d)| num(p, k, d).clamp(-360.0, 360.0)),
         },
         "pixelate.crystallize" => PixelFx::Crystallize { cell: num(p, "cellSize", 10.0).clamp(3.0, 300.0) },
-        "pixelate.mezzotint" => PixelFx::Mezzotint { kind: Mezzotint::parse(text(p, "type", "fineDots")) },
+        "pixelate.mezzotint" => PixelFx::Mezzotint { kind: Mezzotint::parse(text(p, "type", "fineDots")), basis: pattern_turn(p) },
         "pixelate.pointillize" => PixelFx::Pointillize { cell: num(p, "cellSize", 5.0).clamp(3.0, 300.0) },
         "texture.craquelure" => PixelFx::Craquelure {
             spacing: num(p, "crackSpacing", 15.0).clamp(2.0, 100.0),
@@ -599,6 +632,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             intensity: num(p, "intensity", 40.0).clamp(0.0, 100.0),
             contrast: num(p, "contrast", 50.0).clamp(0.0, 100.0),
             kind: Grain::parse(text(p, "grainType", "regular")),
+            basis: pattern_turn(p),
         },
         "texture.mosaicTiles" => {
             PixelFx::MosaicTiles { tile: TILE_SIZE.drawn(p), grout: GROUT_WIDTH.drawn(p), lighten: num(p, "lightenGrout", 9.0).clamp(0.0, 10.0) }
@@ -623,6 +657,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         "video.deinterlace" => PixelFx::DeInterlace {
             even: text(p, "eliminate", "odd").eq_ignore_ascii_case("even"),
             interpolate: text(p, "create", "duplication").eq_ignore_ascii_case("interpolation"),
+            basis: pattern_turn(p),
         },
         "video.ntscColors" => PixelFx::NtscColors,
         crate::SVG_FILTER => PixelFx::Svg(crate::svg_filter::SvgFilterFx::parse(p)?),
@@ -807,8 +842,8 @@ impl PixelFx {
             PixelFx::Patchwork { square, .. } => Some(plaster::patchwork_reach(square)),
             // The pane's point, and the softened colour around it.
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
-            // The lines above and below.
-            PixelFx::DeInterlace { .. } => Some(video::MAX_LINE),
+            // The lines on either side, as far as their middle.
+            PixelFx::DeInterlace { .. } => Some(2.0 * line.min(video::MAX_LINE)),
             PixelFx::NtscColors => Some(0.0),
             // A filter's object bounding box is the whole object's.
             PixelFx::Svg(_) => None,
@@ -879,11 +914,11 @@ impl PixelFx {
             }
             PixelFx::AccentedEdges { width, brightness, smoothness } => brushstrokes::accented_edges(px, w, h, space, width, brightness, smoothness),
             PixelFx::AngledStrokes { balance, length, sharpness, basis } => {
-                let axes = [brushstrokes::RIGHT, brushstrokes::LEFT];
-                let axes = if basis == Affine::IDENTITY { axes } else { axes.map(|v| texture_axis(basis, v)) };
-                brushstrokes::angled_strokes(px, w, h, space, (balance, length, sharpness), axes);
+                brushstrokes::angled_strokes(px, w, h, space, (balance, length, sharpness), diagonals(basis));
             }
-            PixelFx::Crosshatch { length, sharpness, strength } => brushstrokes::crosshatch(px, w, h, space, length, sharpness, strength),
+            PixelFx::Crosshatch { length, sharpness, strength, basis } => {
+                brushstrokes::crosshatch(px, w, h, space, (length, sharpness, strength), diagonals(basis));
+            }
             PixelFx::DarkStrokes { balance, black, white } => brushstrokes::dark_strokes(px, w, h, space, balance, black, white),
             PixelFx::InkOutlines { length, dark, light } => brushstrokes::ink_outlines(px, w, h, space, length, dark, light),
             PixelFx::Spatter { radius, smoothness } => brushstrokes::spatter(px, w, h, space, radius, smoothness),
@@ -901,7 +936,9 @@ impl PixelFx {
                 sketch::conte_crayon(px, w, h, space, foreground, background, texture, scaling, relief, light, invert)
             }
             PixelFx::GraphicPen { length, balance, direction } => brushstrokes::graphic_pen(px, w, h, space, length, balance, direction),
-            PixelFx::HalftonePattern { size, contrast, kind } => sketch::halftone_pattern(px, w, h, space, size, contrast, kind),
+            PixelFx::HalftonePattern { size, contrast, kind, basis } => {
+                sketch::halftone_pattern(px, w, h, &space.carried(basis), size, contrast, kind);
+            }
             PixelFx::NotePaper { balance, graininess, relief } => sketch_relief::note_paper(px, w, h, space, balance, graininess, relief),
             PixelFx::BasRelief { detail, smoothness, light } => sketch_relief::bas_relief(px, w, h, space, detail, smoothness, light),
             PixelFx::Charcoal { thickness, detail, balance } => sketch_ink::charcoal(px, w, h, space, thickness, detail, balance),
@@ -916,17 +953,17 @@ impl PixelFx {
             PixelFx::GlowingEdges { width, brightness, smoothness } => edges::glow(px, w, h, space, width, brightness, smoothness),
             PixelFx::ColorHalftone { max_radius, angles } => pixelate::color_halftone(px, w, h, space, max_radius, angles),
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
-            PixelFx::Mezzotint { kind } => pixelate::mezzotint(px, w, h, space, kind),
+            PixelFx::Mezzotint { kind, basis } => pixelate::mezzotint(px, w, h, &space.carried(basis), kind),
             PixelFx::Pointillize { cell } => pixelate::pointillize(px, w, h, space, cell),
             PixelFx::Craquelure { spacing, depth, brightness } => plaster::craquelure(px, w, h, space, spacing, depth, brightness),
-            PixelFx::Grain { intensity, contrast, kind } => texture::grain(px, w, h, space, intensity, contrast, kind),
+            PixelFx::Grain { intensity, contrast, kind, basis } => texture::grain(px, w, h, &space.carried(basis), intensity, contrast, kind),
             PixelFx::MosaicTiles { tile, grout, lighten } => plaster::mosaic_tiles(px, w, h, space, tile, grout, lighten),
             PixelFx::Patchwork { square, relief } => plaster::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
             }
-            PixelFx::DeInterlace { even, interpolate } => video::deinterlace(px, w, h, space, even, interpolate),
+            PixelFx::DeInterlace { even, interpolate, basis } => video::deinterlace(px, w, h, &space.carried_lines(basis), even, interpolate),
             PixelFx::NtscColors => video::ntsc(px),
             PixelFx::Svg(_) => {}
         }
@@ -948,7 +985,19 @@ const MIN_TURNED: f64 = 1e-9;
 const TIE: f64 = 1e-9;
 
 /// The intrinsic texture frame kept when geometry effects are expanded.
-const TEXTURE_BASIS: &str = "_textureBasis";
+pub(crate) const TEXTURE_BASIS: &str = "_textureBasis";
+
+/// The filters whose pattern a Transform effect listed after them carries, in the texture frame
+/// they keep ([`TEXTURE_BASIS`]).
+pub const TEXTURE_BASIS_EFFECTS: [&str; 7] = [
+    "brushStrokes.angledStrokes",
+    "brushStrokes.crosshatch",
+    "pixelate.mezzotint",
+    "sketch.halftonePattern",
+    "texture.grain",
+    "texture.texturizer",
+    "video.deinterlace",
+];
 
 /// The sizes that scaling an object with its effects took past their ranges, by parameter: it tells
 /// them from sizes out of range that someone typed ([`ScaledSize::drawn`]).
@@ -1039,10 +1088,36 @@ fn texture_basis(p: &Value) -> Affine {
     p.get(TEXTURE_BASIS).and_then(valid_texture_basis).unwrap_or(Affine::IDENTITY)
 }
 
+/// The turn, or the turn and reflection, nearest to the stored texture frame ([`texture_basis`]).
+/// It scales and skews nothing, as the sizes of a filter's pattern are its parameters' to set. The
+/// rounding error of a quarter or half turn is taken out, so a row or column of pixels stays on
+/// one line of the pattern.
+fn pattern_turn(p: &Value) -> Affine {
+    let basis = texture_basis(p);
+    // Dividing by the largest coefficient can take a small one to 0, so the sign comes first.
+    let flip = if basis.determinant() < 0.0 { -1.0 } else { 1.0 };
+    let [a, b, c, d, _, _] = basis.as_coeffs();
+    let most = [b, c, d].into_iter().fold(a.abs(), |m, v| m.max(v.abs()));
+    let [a, b, c, d] = [a, b, c, d].map(|v| v / most);
+    let (x, y) = (a + flip * d, b - flip * c);
+    let length = x.hypot(y);
+    let [x, y] = [x / length, y / length].map(|v| if v.abs() < 1e-12 { 0.0 } else { v });
+    let turn = Affine::new([x, y, -flip * y, flip * x, 0.0, 0.0]);
+    if turn.is_finite() { turn } else { Affine::IDENTITY }
+}
+
+/// The diagonals of Angled Strokes and Crosshatch, right and left, as `basis` carries them.
+fn diagonals(basis: Affine) -> [Vec2; 2] {
+    let axes = [brushstrokes::RIGHT, brushstrokes::LEFT];
+    if basis == Affine::IDENTITY { axes } else { axes.map(|v| texture_axis(basis, v)) }
+}
+
 /// Carry texture axes through the Transform. A uniform scale keeps the existing length and
 /// scaling options in charge of size. Baked effects retain the frame when the Transform is removed.
+/// The frame keeps an uneven scale, which the filters that only turn leave out when they draw
+/// ([`pattern_turn`]), so frames carried through several Transforms compose.
 fn turned_texture_basis(id: &str, p: &Value, a: Affine) -> Option<(&'static str, Value)> {
-    if !matches!(id, "brushStrokes.angledStrokes" | "texture.texturizer") || a == Affine::IDENTITY {
+    if !TEXTURE_BASIS_EFFECTS.contains(&id) || a == Affine::IDENTITY {
         return None;
     }
     let scale = a.determinant().abs().sqrt();
@@ -1060,8 +1135,8 @@ fn turned_texture_basis(id: &str, p: &Value, a: Affine) -> Option<(&'static str,
 /// direction becomes the one nearest to where `a` takes it, the one clockwise of it when two are
 /// equally near ([`snapped`]); `later` is the map the filter still goes through when it is drawn,
 /// after `a`. Color Halftone's screen angles (degrees counterclockwise from the page's horizontal)
-/// turn with `a`, from 0 up to 360. Angled Strokes and Texturizer also carry their intrinsic
-/// texture axes. A direction that `a` takes to no direction (a zero scale) stays as it is.
+/// turn with `a`, from 0 up to 360. The filters of [`TEXTURE_BASIS_EFFECTS`] carry their pattern's
+/// own axes. A direction that `a` takes to no direction (a zero scale) stays as it is.
 pub(crate) fn turned_directions(id: &str, p: &Value, a: Affine, later: Affine) -> Vec<(&'static str, Value)> {
     enum Kind {
         Light(&'static str),

@@ -332,6 +332,13 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
     ] {
         assert_eq!(check(&e(id, params.clone()), false), Ok(()), "{id} {params}");
     }
+    // A stored texture frame has an inverse.
+    for id in crate::pixel::TEXTURE_BASIS_EFFECTS {
+        assert_eq!(check(&e(id, json!({"_textureBasis": [0, 1, -1, 0]})), false), Ok(()), "{id}");
+        for basis in [json!([1, 2, 2, 4]), json!([1, 0, 1]), json!(null)] {
+            assert!(check(&e(id, json!({ "_textureBasis": basis })), false).is_err(), "{id} {basis}");
+        }
+    }
     // Every effect's own defaults pass the check, so each documented range holds its default.
     for info in crate::effect_catalog().into_iter().filter(|i| !crate::is_three_d(i.id) && !crate::is_pathfinder(i.id)) {
         assert_eq!(check(&e(info.id, info.defaults.clone()), false), Ok(()), "{}", info.id);

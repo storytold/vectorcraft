@@ -467,7 +467,7 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, and a
+/// for a filter that keeps one must have four finite coefficients and a finite inverse, and a
 /// stored `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers.
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
@@ -489,7 +489,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
     }
-    if matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer")
+    if vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS.contains(&effect)
         && let Some(basis) = given.get("_textureBasis")
         && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
     {

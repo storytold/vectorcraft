@@ -706,7 +706,7 @@ fn effect_params_are_the_effects_own() {
 /// Listed texture frames survive reapplication, while invalid edits leave the document intact.
 #[test]
 fn texture_basis_params_round_trip_and_reject_invalid_edits() {
-    for effect in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+    for effect in vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS {
         for command in ["effect.apply", "appearance.addEffect"] {
             let mut s = Session::new();
             s.execute("file.new", &json!({})).unwrap();
@@ -796,7 +796,7 @@ fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
-        "_textureBasis" => matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer"),
+        "_textureBasis" => vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS.contains(&effect),
         "_scaled" => matches!(effect, "texture.mosaicTiles" | "texture.patchwork"),
         "version" => effect.starts_with("warp."),
         "style" => effect == "cropMarks",

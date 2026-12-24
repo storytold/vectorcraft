@@ -945,8 +945,8 @@ impl Drop for LaterGroups {
 /// Make raster effect `e` follow `a`, the linear part of a Transform effect listed after it, as
 /// that effect transforms what `e` paints: its distances and raster sizes scale by `a`'s mean
 /// scale ([`crate::scale_effect`]), a Drop Shadow's offset turns, reflects and scales with `a`,
-/// and a pixel filter's light direction, stroke direction or screen angles turn and reflect with
-/// it ([`pixel::turned_directions`]; `later` is the map `e` still goes through when it is drawn,
+/// and a pixel filter's light direction, stroke direction, screen angles or pattern axes turn and
+/// reflect with it ([`pixel::turned_directions`]; `later` is the map `e` still goes through when it is drawn,
 /// before the Transform effects of the groups around it in [`LATER_GROUPS`]). Effects that
 /// [`follows`] leaves out stay as they are.
 fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
