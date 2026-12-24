@@ -4373,6 +4373,77 @@ fn lookup_prepares_only_requested_mounted_brushes() {
     assert!(lookup.stroke(&doc, &stroke).is_some());
 }
 
+/// When a document tells a placed file's swatches from its own, the file's brushes link their
+/// colors as the rest of its art does: to a free private name for a swatch only the file defines, and
+/// to none for a swatch the document defines differently. A library kept for the same file
+/// without that is not reused.
+#[test]
+fn mounted_brushes_link_swatches_as_the_art_of_their_file() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::placed_document::{PageBox, prime};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument};
+
+    fn links(brush: &Brush) -> Vec<Option<String>> {
+        let fills = brush.art()[0].children().unwrap().iter().map(|n| n.appearance.fill().unwrap().paint.clone());
+        fills.map(|paint| if let Paint::Solid { swatch, .. } = paint { swatch } else { panic!("solid fill") }).collect()
+    }
+    let spot = |name: &str, color: Color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+    let filled = |name: &str| {
+        let mut n = rect_art(10.0, 10.0);
+        n.appearance.fill_mut().unwrap().paint = Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 };
+        Arc::new(n)
+    };
+    let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let mut host = Document::new(20.0, 20.0);
+    let mut source = host.clone();
+    source.swatches.extend(["Own", "Clash", "Same"].map(|name| spot(name, Color::BLACK)));
+    let art = Node::group(NodeId(0), ["Own", "Clash", "Same"].map(filled).to_vec());
+    store(&mut source, &[art_brush(art, ArtScale::Stretch)]);
+    let name = stored_library(&source).remove(0).name;
+    host.swatches.extend([spot("Clash", Color::WHITE), spot("Same", Color::BLACK)]);
+    let p = PlacedDocument {
+        link: LinkInfo::new("brush-swatches.vectorcraft"),
+        key: "brush-swatches".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"brush-swatches".to_vec());
+    prime(&p, blob.bytes.clone(), (source, Node::group(NodeId(0), vec![]), frame));
+    host.images.insert(p.key.clone(), blob);
+    crate::scope_placed_brushes(&mut host);
+    let mut separate = host.clone();
+    separate.separate_placed_swatches();
+    let mut stroke = stroke(1.0);
+    stroke.brush = Some(name.clone());
+    stroke.brush_placement = Some(Arc::from(p.key.as_str()));
+    let own = "placed:brush-swatches/swatch/Own";
+    let mut taken = host.clone();
+    for (doc, expected) in [(&mut host, [Some("Own"), Some("Clash"), Some("Same")]), (&mut separate, [Some(own), None, Some("Same")])] {
+        doc.mount_placed_resources([p.clone()]);
+        let expected = expected.map(|link| link.map(str::to_owned));
+        assert_eq!(links(&BrushLookup::default().stroke(doc, &stroke).unwrap()), expected);
+        let (_, library) = mounted_libraries(doc).next().unwrap();
+        assert_eq!(links(&library[&name]), expected);
+    }
+    assert!(host.mounted_brush_identity() != separate.mounted_brush_identity());
+
+    // A document with a swatch of that private name keeps it, and the brush links to the file's.
+    taken.swatches.push(spot(own, Color::WHITE));
+    taken.separate_placed_swatches();
+    taken.mount_placed_resources([p.clone()]);
+    let found = links(&BrushLookup::default().stroke(&taken, &stroke).unwrap());
+    let (_, library) = mounted_libraries(&taken).next().unwrap();
+    assert_eq!(links(&library[&name]), found);
+    let linked = found[0].as_deref().unwrap();
+    assert_ne!(linked, own);
+    assert_eq!(taken.swatch(linked), Some(&spot(linked, Color::BLACK)));
+    assert_eq!(taken.swatch(own), Some(&spot(own, Color::WHITE)));
+}
+
 #[test]
 fn rebased_brushes_preserve_random_seeds() {
     let d = Document::new(100.0, 100.0);
