@@ -3903,7 +3903,7 @@ mod tests {
         d.insert(Some(layer), usize::MAX, group).unwrap();
         let (selection, paint) = (Selection::default(), paint());
         let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(160.0, 50.0)).unwrap().to_rgb();
-        assert!(got.iter().zip([0.5, 1.0, 0.5]).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "green over paper: {got:?}");
+        assert_eq!(got.map(|v| (v * 50.0).round()), [25.0, 50.0, 25.0], "green over paper: {got:?}");
     }
 
     /// A stroke that a Transform effect widens with Scale Strokes & Effects is sampled as wide as it
@@ -3936,7 +3936,7 @@ mod tests {
             d.insert(Some(layer), usize::MAX, group).unwrap();
             let (selection, paint) = (Selection::default(), paint());
             let got = sample_color_at(&cx(&d, &selection, &paint), Point::new(65.0, 150.0)).unwrap().to_rgb();
-            assert!(got.iter().zip([0.0, 0.5, 0.5]).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "clips {clips}: {got:?}");
+            assert_eq!(got.map(|v| (v * 50.0).round()), [0.0, 25.0, 25.0], "clips {clips}: {got:?}");
         }
     }
 
@@ -3963,9 +3963,9 @@ mod tests {
         d.insert(Some(layer), usize::MAX, square).unwrap();
         let (selection, paint) = (Selection::default(), paint());
         let sample = |x| sample_color_at(&cx(&d, &selection, &paint), Point::new(x, 150.0)).unwrap().to_rgb();
-        for (x, want) in [(60.0, [1.0, 0.5, 0.5]), (35.0, [0.5, 1.0, 0.5])] {
+        for (x, want) in [(60.0, [50.0, 25.0, 25.0]), (35.0, [25.0, 50.0, 25.0])] {
             let got = sample(x);
-            assert!(got.iter().zip(want).all(|(g, w): (&f32, f32)| (g - w).abs() < 0.01), "at {x} over paper: {got:?}");
+            assert_eq!(got.map(|v| (v * 50.0).round()), want, "at {x} over paper: {got:?}");
         }
     }
 
