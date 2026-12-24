@@ -349,8 +349,12 @@ fn painted_plugin(e: &Effect) -> Option<&str> {
 /// is then an object of its own with its own paints ([`paint_leaf`], [`transform_item_leaf`]).
 pub fn has_painted_effects(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-        && (n.appearance.effects.iter().any(|e| painted_plugin(e).is_some())
-            || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(|e| painted_plugin(e).is_some())))
+        && (paints_pieces(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && paints_pieces(i.effects())))
+}
+
+/// Does the effect list `fx` have a live-effect plug-in that paints what it returns ([`painted_plugin`])?
+pub(crate) fn paints_pieces(fx: &[Effect]) -> bool {
+    fx.iter().any(|e| painted_plugin(e).is_some())
 }
 
 /// Is `n` type without inline graphics that has a fill or stroke of its own that paints and has a

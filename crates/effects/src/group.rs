@@ -651,12 +651,12 @@ impl Drop for OperandArt {
 /// reshaped by its own geometry effects, with its fills and strokes, its opacity mask and its other
 /// attributes, for the effects around it to reshape. [`evaluate_container`] gives the area without
 /// paint and a path for each fill and stroke instead, and each of them would be a shape of its own in
-/// the operation. A live-effect plug-in of its own that paints its pieces gives a group of them
-/// ([`crate::reshape::own_effects_art`]). An empty area gives a group without objects, which the
-/// effects around it leave empty. Past the budget ([`compound_shape_area`]), its members take part as
-/// those of a group do, without the fills and strokes of the compound shape. `None` for a compound
-/// shape with a visible Pathfinder effect of its own other than Trap, which can make several shapes of
-/// the area.
+/// the operation. A live-effect plug-in in its own effect list that paints its pieces gives a group of
+/// them ([`crate::reshape::own_effects_art`]); one on a fill or stroke stays on it. An empty area gives
+/// a group without objects, which the effects around it leave empty. Past the budget
+/// ([`compound_shape_area`]), its members take part as those of a group do, without the fills and
+/// strokes of the compound shape. `None` for a compound shape with a visible Pathfinder effect of its
+/// own other than Trap, which can make several shapes of the area.
 fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let operates = n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some());
     if !OPERAND_ART.get() || !n.is_compound_shape() || operates {
@@ -684,7 +684,7 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if crate::reshape::geometry_effects(&m).is_empty() {
         return Some(m);
     }
-    if crate::reshape::has_painted_effects(&m) {
+    if crate::reshape::paints_pieces(&m.appearance.effects) {
         return crate::reshape::own_effects_art(doc, &m);
     }
     Some(reshaped(&m, &m, doc))
