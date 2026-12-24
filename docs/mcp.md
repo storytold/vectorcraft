@@ -17728,7 +17728,8 @@ its subpaths is followed on its own with its holes filled in, or as its box, and
 as it is. Where the places of an image would need more than 2,000,000 anchors, a later Transform effect takes its
 reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
 when any other raster effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a
-geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.
+geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art. With
+a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels

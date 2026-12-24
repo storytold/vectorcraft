@@ -1001,14 +1001,38 @@ pub(crate) fn placed_image_end(effects: &[Effect], seed: u64) -> Option<usize> {
     (!tail.is_empty() && tail.iter().all(|s| matches!(s, ImageStep::Paint | ImageStep::Image))).then(|| at.last().map(|i| i + 1)).flatten()
 }
 
+/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
+const MAX_RASTERIZE: usize = 16;
+
+/// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
+pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
+    let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
+    let count = fx.iter().filter(|fx| is_rasterize(fx)).count();
+    if count <= MAX_RASTERIZE {
+        return Cow::Borrowed(fx);
+    }
+    let mut left_out = count - MAX_RASTERIZE;
+    Cow::Owned(
+        fx.iter()
+            .filter(|fx| {
+                let out = left_out > 0 && is_rasterize(fx);
+                left_out -= usize::from(out);
+                !out
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
 /// The box of the image that the last Rasterize effect of `effects` on white, without Create
 /// Clipping Mask, makes of art with the bounds `bounds`, as a path with its fill rule: Feather,
 /// Inner Glow and Rasterize with Create Clipping Mask after it clip to that box, whatever other
 /// raster effects are listed in between. `None` when `effects`, those of the object `seed` names,
-/// hold no such Rasterize effect. `ppi` is the document's raster effects resolution.
+/// hold no such Rasterize effect that is drawn ([`drawn_rasterize`]). `ppi` is the document's raster
+/// effects resolution.
 pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, seed: u64) -> Option<(BezPath, FillRule)> {
     let (mut area, mut outline) = (bounds, None);
-    for fx in raster_effects_of(effects, seed) {
+    for fx in drawn_rasterize(&raster_effects_of(effects, seed)).iter() {
         area = area.map(|b| fx.at_document_ppi(ppi).spread(b, 72.0 / ppi));
         if matches!(fx, RasterFx::Rasterize(Rasterize { white: true, clipping_mask: false, .. })) {
             outline = area.map(|b| (craft_geom::shapes::rectangle(b).to_bezpath(), FillRule::NonZero));

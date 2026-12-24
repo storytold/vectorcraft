@@ -51,9 +51,10 @@ use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect,
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::hit::placed_within;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
 
 use crate::group::has_own_paint;
+use crate::raster::drawn_rasterize;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
@@ -402,29 +403,6 @@ fn with_item_alone(n: &Node, item: &AppearanceItem) -> Node {
     alone.appearance.items = vec![item.clone()];
     alone.appearance.contents_index = None;
     alone
-}
-
-/// The renderer draws at most this many of an object's Rasterize effects, the last ones.
-const MAX_RASTERIZE: usize = 16;
-
-/// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
-fn drawn_rasterize(fx: &[RasterFx]) -> std::borrow::Cow<'_, [RasterFx]> {
-    let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
-    let count = fx.iter().filter(|fx| is_rasterize(fx)).count();
-    if count <= MAX_RASTERIZE {
-        return std::borrow::Cow::Borrowed(fx);
-    }
-    let mut left_out = count - MAX_RASTERIZE;
-    std::borrow::Cow::Owned(
-        fx.iter()
-            .filter(|fx| {
-                let out = left_out > 0 && is_rasterize(fx);
-                left_out -= usize::from(out);
-                !out
-            })
-            .cloned()
-            .collect(),
-    )
 }
 
 /// Whether one of the Rasterize effects the renderer draws in `fx` has Create Clipping Mask on.
@@ -877,6 +855,8 @@ struct PlacedNode {
     extent: OnceCell<Option<Rect>>,
     /// The outline its own raster stack clips to ([`Drawn::raster_clip`]).
     clip: OnceCell<Option<BezPath>>,
+    /// Its [`Drawn::ran`].
+    ran: OnceCell<Option<Arc<Node>>>,
     /// Its copies with some of its fills and strokes ([`Drawn::with_items`]).
     items: RefCell<HashMap<Items, Arc<Node>>>,
     /// Whether it is itself such a copy, whose art and outline are kept up to [`MAX_KEPT_BYTES`].
@@ -908,6 +888,7 @@ impl PlacedNode {
             page: OnceCell::new(),
             extent: OnceCell::new(),
             clip: OnceCell::new(),
+            ran: OnceCell::new(),
             items: RefCell::default(),
             limited: false,
         }
@@ -1111,6 +1092,52 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.once(alone, |p| &p.page, || self.visual_bounds(alone))
     }
 
+    /// `n` with the Transform effects that its geometry passes left out (past the budget) hidden, in
+    /// its own list and in its fills' and strokes' ([`crate::Carry::hide_skipped`]): its raster effects
+    /// are drawn from these lists. `None` when they are those of `n`: no Transform effect was left out,
+    /// or `n` has no raster effect, is not a path or compound path, or is drawn through other art.
+    fn ran(&self, n: &Node) -> Option<Arc<Node>> {
+        let transforms = |fx: &[Effect]| fx.iter().any(|e| e.visible && e.id == "distort.transform");
+        let rasters = |fx: &[Effect]| fx.iter().any(|e| e.visible && crate::is_raster(&e.id));
+        let any = |has: &dyn Fn(&[Effect]) -> bool| has(&n.appearance.effects) || n.appearance.items.iter().any(|i| has(i.effects()));
+        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            || !any(&transforms)
+            || !any(&rasters)
+            || crate::has_painted_effects(n)
+            || has_revolve(n)
+            || has_solid(n)
+        {
+            return None;
+        }
+        self.once(
+            n,
+            |p| &p.ran,
+            || {
+                let (path, _) = leaf_geometry(n)?;
+                let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
+                let (g, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
+                let ctx = ctx.after(&carry);
+                let mut out = Cow::Borrowed(n);
+                if carry.skipped() {
+                    carry.hide_skipped(&mut out.to_mut().appearance.effects);
+                }
+                for (j, item) in n.appearance.items.iter().enumerate() {
+                    let Some(b) = g.bounds().filter(|_| transforms(item.effects())) else { continue };
+                    let (_, carry) = apply_geometry_carrying(item.effects(), &g, b, &ctx.item(item));
+                    if carry.skipped()
+                        && let Some(item) = out.to_mut().appearance.items.get_mut(j)
+                    {
+                        carry.hide_skipped(item.effects_mut());
+                    }
+                }
+                match out {
+                    Cow::Owned(ran) => Some(Arc::new(ran)),
+                    Cow::Borrowed(_) => None,
+                }
+            },
+        )
+    }
+
     fn charge_instance(&self) -> Option<()> {
         let InstanceCount { left, paid, counted } = self.instances.get();
         let (left, paid) = match paid.checked_sub(1) {
@@ -1158,14 +1185,14 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.paint(&art, a, &mut || measure(&art), &measure, whole);
         }
-        // A path without paint of its own has only what an effect such as a Rasterize on white paints.
-        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
-            return Painted::default();
-        }
         // Raster effects after the Transform effects that place a Rasterize image paint around it.
         if leaf && let Some(group) = self.placed_group(n) {
             let measure = |c: &Node| self.bounds_in(c, a);
             return self.placing(&group, || self.paint(&group, a, &mut || measure(&group), &measure, true));
+        }
+        // A path without paint of its own has only what an effect such as a Rasterize on white paints.
+        if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects_of(&n.appearance.effects, n.id.0)) {
+            return Painted::default();
         }
         let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
@@ -1185,7 +1212,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if leaf && let Some(placed) = self.staged_paint(n, a) {
             return Painted { bounds: placed, raster: true };
         }
-        let own = own_raster(n);
+        let own = own_raster(self.ran(n).as_deref().unwrap_or(n));
         let content = self.paint_before_stack(n, a, own_box, measure, &own, whole || !own.object.is_empty());
         if own.object.is_empty() {
             return content;
@@ -1447,10 +1474,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
             _ => self.visual_bounds(n),
         }?;
-        let rows = n.appearance.items.iter().enumerate();
-        let rows = rows.filter(|(_, i)| evaluated.is_none() && paints(i) && i.effects().iter().any(|e| e.visible));
-        let grown = |(j, i): (usize, &AppearanceItem)| {
-            let fx = item_raster(n, i);
+        let ran = self.ran(n);
+        let drawn = ran.as_deref().unwrap_or(n);
+        let rows = n.appearance.items.iter().zip(&drawn.appearance.items).enumerate();
+        let rows = rows.filter(|(_, (i, _))| evaluated.is_none() && paints(i) && i.effects().iter().any(|e| e.visible));
+        let grown = |(j, (i, shown)): (usize, (&AppearanceItem, &AppearanceItem))| {
+            let fx = item_raster(drawn, shown);
             // Without raster effects, the copy is measured only here ([`own_raster`]).
             let alone = if fx.is_empty() { Arc::new(with_item_alone(n, i)) } else { self.with_items(n, Items::One(j), || with_item_alone(n, i)) };
             Some(self.grown_extent(self.item_box(&alone)?, &fx))
@@ -1476,7 +1505,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         {
             return Some(b);
         }
-        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(&n.appearance.effects, n.id.0)))
+        let ran = self.ran(n);
+        let effects = &ran.as_deref().unwrap_or(n).appearance.effects;
+        Some(self.grown_extent(self.raster_extent(n)?, &raster_effects_of(effects, n.id.0)))
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
@@ -1514,7 +1545,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let mut owner = n.appearance.effects.clone();
         carry.hide_skipped(&mut owner);
         let row_raster = |i: &AppearanceItem| raster_effects_of(&item_effects_in(&owner, i.effects(), n.id.0), n.id.0);
-        let rows = n.appearance.items.iter().filter(|i| paints(i));
+        let ran = self.ran(n);
+        let rows = ran.as_deref().unwrap_or(n).appearance.items.iter().filter(|i| paints(i));
         let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &row_raster(i))));
         let reach = farthest_side(self.grown_extent(b, &raster_effects_of(&owner, n.id.0)), b);
         Some(b.inflate(reach, reach))
@@ -1569,17 +1601,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let ppi = self.symbols.document().raster_ppi();
         let white = |n: &Node| {
             // The raster effects in the image follow only the Transform effects that ran.
-            let mut ran = Cow::Borrowed(&n.appearance.effects);
-            if ran.iter().any(|e| e.visible && e.id == "distort.transform")
-                && let Some((path, _)) = leaf_geometry(n)
-            {
-                let ctx = GeomContext { doc: Some(self.symbols.document()), ..GeomContext::of(n) };
-                let (_, carry) = apply_geometry_carrying(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-                if carry.skipped() {
-                    carry.hide_skipped(ran.to_mut());
-                }
-            }
-            crate::white_image_outline(&ran, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
+            let ran = self.ran(n);
+            let effects = &ran.as_deref().unwrap_or(n).appearance.effects;
+            crate::white_image_outline(effects, self.raster_extent(n), ppi, n.id.0).map(|outline| (outline, vec![Affine::IDENTITY]))
         };
         if let Some(group) = self.placed_group(n) {
             return white(&group).or_else(|| self.image_places(group.children()?.first()?));
@@ -2162,20 +2186,78 @@ mod tests {
         }
     }
 
-    /// A shadow in an image on white does not follow a Transform effect that the geometry pass left
-    /// out, so the box of the image has room for the shadow where it is drawn.
+    /// The image of a path without paint, on white and placed 100 pt to the right, is drawn with
+    /// sixteen Rasterize effects around it: the last sixteen are counted in the image and around it
+    /// apart.
     #[test]
-    fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
-        use craft_geom::{Anchor, SubPath};
+    fn a_placed_image_on_white_of_a_path_without_paint_counts_under_sixteen_rasterize_effects() {
+        use craft_geom::shapes;
         use serde_json::json;
         use vectorcraft_doc::Effect;
-        use vectorcraft_doc::color::Color;
+
+        let raster = |background: &str| ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+        let mut effects = vec![raster("white"), ("distort.transform", json!({"moveH": 100}))];
+        effects.extend(std::iter::repeat_with(|| raster("transparent")).take(16));
+        let mut doc = Document::new(400.0, 300.0);
+        let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+        let mut n = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        doc.insert(Some(layer), 0, n).unwrap();
+        let right = bounds_of(&doc, &[id], true).unwrap().x1;
+        assert!((149.0..=151.0).contains(&right), "{right}");
+    }
+
+    /// A closed wave of 30,001 anchors, 60,000 pt long: a thousand times larger, it draws more lines
+    /// than the budget of a geometry pass.
+    fn long_wave() -> PathData {
+        use craft_geom::{Anchor, SubPath};
 
         let anchors = (0..=30_000).map(|i| {
             let x = 2.0 * f64::from(i);
             Anchor::with_handles(Point::new(x, 0.0), Point::new(x - 0.5, -20.0), Point::new(x + 0.5, 20.0))
         });
-        let art = PathData::single(SubPath::new(anchors.collect(), true));
+        PathData::single(SubPath::new(anchors.collect(), true))
+    }
+
+    /// The shadow of a path or of its fill does not follow a Transform effect that the geometry pass
+    /// left out, the path's own or the fill's, so it is measured 10 pt from the art, where it is drawn.
+    /// So it is in the area of an image on white.
+    #[test]
+    fn raster_effects_before_a_skipped_transform_are_measured_where_they_are_drawn() {
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let art = long_wave();
+        let b = art.bounds().unwrap();
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let shadow = || effect("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0}));
+        let scale = || effect("distort.transform", json!({"scaleH": 100000, "scaleV": 100000}));
+        let image = || effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"}));
+        for (case, on_path, on_fill) in [
+            ("the path's shadow", vec![shadow(), scale()], vec![]),
+            ("the fill's shadow, the path's Transform", vec![scale()], vec![shadow()]),
+            ("the fill's shadow and Transform", vec![], vec![shadow(), scale()]),
+            ("the fill's shadow in an image on white", vec![scale(), image()], vec![shadow()]),
+        ] {
+            let mut doc = Document::new(400.0, 300.0);
+            let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+            let mut n = Node::path(id, art.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.appearance.effects = on_path;
+            n.appearance.fill_mut().unwrap().effects = on_fill;
+            doc.insert(Some(layer), 0, n).unwrap();
+            let right = bounds_of(&doc, &[id], true).unwrap().x1 - b.x1;
+            assert!((9.0..=13.0).contains(&right), "{case}: {right}");
+        }
+    }
+
+    /// A shadow in an image on white does not follow a Transform effect that the geometry pass left
+    /// out, so the box of the image has room for the shadow where it is drawn.
+    #[test]
+    fn the_box_of_an_image_on_white_leaves_out_a_skipped_transform() {
+        use serde_json::json;
+        use vectorcraft_doc::color::Color;
+
+        let art = long_wave();
         let b = art.bounds().unwrap();
         let mut doc = Document::new(400.0, 300.0);
         let mut n = Node::path(doc.alloc_id(), art, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
