@@ -957,13 +957,22 @@ fn fake_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
 
 /// [`fake_app`], answering `ui.dialog.confirm` with the error `refusal` when one is given.
 fn fake_app_refusing_confirm(refusal: Option<&'static str>) -> (String, std::thread::JoinHandle<Vec<Value>>) {
-    fake_app_with(refusal, true)
+    fake_app_with(refusal, SetAnswer::DialogAndResult)
 }
 
-/// [`fake_app_refusing_confirm`]. With `answers_in_set`, `ui.dialog.set {action}` also confirms or
-/// cancels the dialog and replies `{dialog, result}`, as the app does; without it the set ignores
-/// `action`, as an app that predates it does.
-fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String, std::thread::JoinHandle<Vec<Value>>) {
+/// What a fake app does with the `action` of a `ui.dialog.set`.
+#[derive(Clone, Copy, PartialEq)]
+enum SetAnswer {
+    /// Confirms or cancels the dialog and replies `{dialog, result}`, as the app does.
+    DialogAndResult,
+    /// Confirms or cancels the dialog and replies null, the answer's own result, as 0.25.0 to 0.25.2 did.
+    Null,
+    /// Ignores it and replies with the dialog alone, as an app that predates it does.
+    Ignored,
+}
+
+/// [`fake_app_refusing_confirm`], with `set_answer` for the `action` of a `ui.dialog.set`.
+fn fake_app_with(refusal: Option<&'static str>, set_answer: SetAnswer) -> (String, std::thread::JoinHandle<Vec<Value>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
@@ -980,7 +989,8 @@ fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String
                 "engine.execute" => json!({"ok": true, "result": {"echo": msg["params"]}}),
                 "ui.inspect" => json!({"ok": true, "result": {"tool": "selection"}}),
                 "ui.dialog.set" if !dialog_open => json!({"ok": false, "error": "no dialog open"}),
-                "ui.dialog.set" if answers_in_set && msg["params"].get("action").is_some() => {
+                "ui.dialog.set" if set_answer == SetAnswer::Null && msg["params"].get("action").is_some() => json!({"ok": true, "result": null}),
+                "ui.dialog.set" if set_answer == SetAnswer::DialogAndResult && msg["params"].get("action").is_some() => {
                     let dialog = json!({"echo": {"fields": msg["params"]["fields"]}});
                     match msg["params"]["action"].as_str() {
                         Some("confirm") if refusal.is_some() => json!({"ok": false, "error": refusal}),
@@ -1078,7 +1088,7 @@ fn answer_dialog_sets_fields_in_order_and_confirms_in_one_request() {
 /// then confirmed with its own `ui.dialog.confirm`.
 #[test]
 fn answer_dialog_confirms_separately_when_the_app_set_did_not_answer() {
-    let (addr, h) = fake_app_with(None, false);
+    let (addr, h) = fake_app_with(None, SetAnswer::Ignored);
     let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let set = json!([{"field": "copy", "value": true}]);
     let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
@@ -1089,6 +1099,25 @@ fn answer_dialog_confirms_separately_when_the_app_set_did_not_answer() {
     let seen = h.join().unwrap();
     let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
     assert_eq!(methods, ["ui.dialog.set", "ui.dialog.confirm"]);
+}
+
+/// Releases 0.25.0 to 0.25.2 answered the dialog in the set and replied null: no second confirm or
+/// cancel goes to the dialog open by then.
+#[test]
+fn answer_dialog_answers_once_when_the_app_set_replies_null() {
+    for action in ["confirm", "cancel"] {
+        let (addr, h) = fake_app_with(None, SetAnswer::Null);
+        let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
+        let set = json!([{"field": "choice", "value": "dontSave"}]);
+        let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": action}));
+        assert_eq!(r["isError"], false, "{action}: {r}");
+        let reply: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(reply, json!({"dialog": null, "result": null}), "{action}");
+        drop(s);
+        let seen = h.join().unwrap();
+        let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
+        assert_eq!(methods, ["ui.dialog.set"], "{action}");
+    }
 }
 
 /// When the app refuses the `ui.dialog.set`, the call is an error and nothing is confirmed.

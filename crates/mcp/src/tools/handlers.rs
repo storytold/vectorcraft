@@ -440,6 +440,8 @@ pub(super) fn answer_dialog(b: &mut dyn Backend, a: &Args) -> Result<Value, Stri
         None => Ok(json!({"dialog": reply, "result": Value::Null})),
         // The app answered the dialog in the same request.
         Some(_) if reply.get("dialog").is_some() => Ok(reply),
+        // Releases 0.25.0 to 0.25.2 answered it too, but replied with the answer's own result, null here.
+        Some(_) if reply.is_null() => Ok(json!({"dialog": Value::Null, "result": Value::Null})),
         // An app that predates `action` replied with the dialog alone and did not answer it.
         Some(method) => {
             let result = b.call(method, json!({}))?;

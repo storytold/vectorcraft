@@ -546,7 +546,7 @@ mod tests {
     const CONTROL_DONT_SAVE: &str = r#"`ui.dialog.set {field: "choice", value: "dontSave"}` then confirm"#;
     const CONTROL_APPLY_TO_ALL: &str = r#"`ui.dialog.set {field: "applyToAll", value: true}` before confirm"#;
     const CONTROL_ONE_REQUEST: &str = r#"`ui.dialog.set {fields: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
-    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}`"#;
+    const MCP_DONT_SAVE: &str = r#"`{set: [{field: "choice", value: "dontSave"}], action: "confirm"}`"#;
     const MCP_APPLY_TO_ALL: &str = r#"adding `{field: "applyToAll", value: true}` to `set`"#;
 
     /// Each documented Don't Save sequence closes the requested documents without writing a file,
@@ -593,31 +593,15 @@ mod tests {
                     ("ui.dialog.confirm", json!({})),
                 ],
             ),
+            // MCP's answer_dialog sends the same request for its documented calls.
+            ("one request", false, vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))]),
             (
-                "control protocol one request",
-                false,
-                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }], "action": "confirm" }))],
-            ),
-            (
-                "control protocol one request applyToAll",
+                "one request applyToAll",
                 true,
                 vec![(
                     "ui.dialog.set",
                     json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }], "action": "confirm" }),
                 )],
-            ),
-            (
-                "MCP Don't Save",
-                false,
-                vec![("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }] })), ("ui.dialog.confirm", json!({}))],
-            ),
-            (
-                "MCP applyToAll",
-                true,
-                vec![
-                    ("ui.dialog.set", json!({ "fields": [{ "field": "choice", "value": "dontSave" }, { "field": "applyToAll", "value": true }] })),
-                    ("ui.dialog.confirm", json!({})),
-                ],
             ),
         ] {
             let mut app = app();
@@ -629,6 +613,10 @@ mod tests {
             for (method, params) in requests {
                 let r = control(&mut app, &ctx, method, params.clone());
                 assert!(r.get("error").is_none_or(Value::is_null), "{name}: {method} {params} is refused: {r}");
+                // A reply without `dialog` makes answer_dialog confirm again, which would answer the next question.
+                if params.get("action").is_some() {
+                    assert_eq!(r["result"]["dialog"]["fields"]["choice"], "dontSave", "{name}: {r}");
+                }
             }
             pump(&mut app, &ctx);
             assert_eq!(docs(&app), if apply_to_all { 0 } else { 1 }, "{name}: the requested documents close");
