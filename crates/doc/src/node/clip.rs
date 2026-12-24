@@ -1,6 +1,6 @@
 use super::kind::NodeKind;
 use super::{Appearance, Arc, BezPath, FillRule, Node, Outliner, Rect, shapes};
-use crate::live::{Hooks, expand_deep_hooks, expanded_with_placed_frames, is_live};
+use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
 /// live above this crate (`craft-pathops`), so callers supply it.
@@ -15,8 +15,9 @@ impl Node {
     /// space, each with its fill rule: a path, a compound path (with its holes), the frame of an
     /// image or a placed document (also in a live object), text outlined by `text` (glyph outlines
     /// need the font engine, above this crate), the visible members of a group (their union) and
-    /// the clipping path of a nested clip group. Live objects are evaluated first. Guides and
-    /// symbol instances add nothing. A group that clips by its members' overlap
+    /// the clipping path of a nested clip group. Live objects are evaluated first, without the live
+    /// art in them that adds nothing: hidden members, what a nested clip group clips and opacity
+    /// masks. Guides and symbol instances add nothing. A group that clips by its members' overlap
     /// ([`crate::NodeExtras::clip_intersect`]) is clipped to by [`Self::clip_parts`], not by these
     /// shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
@@ -87,7 +88,7 @@ impl Node {
             }
             NodeKind::PlacedDocument(p) => out.push((p.frame().to_bezpath(), FillRule::NonZero)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                expand_deep_hooks(self, Hooks { outline: text, clipping: true, ..Default::default() }).push_clip_shapes(text, out);
+                self.push_live_clip_shapes(text, out)
             }
         }
     }
@@ -129,6 +130,19 @@ impl Node {
             }
         }
         out
+    }
+
+    /// The shapes of live object `self`, evaluated one level at a time so that the live objects in
+    /// its art are evaluated only where they add to the region. All of them count against one
+    /// [`crate::live::MAX_GENERATED`]; one past it adds nothing
+    /// ([`crate::live::generation_refusals`]).
+    fn push_live_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
+        let hooks = Hooks { outline: text, clipping: true, visible_appearance_only: true, without_masks: true, ..Default::default() };
+        with_generation_budget(MAX_GENERATED, || {
+            if let Some(art) = expanded_clip_group(self, hooks) {
+                art.push_clip_shapes(text, out);
+            }
+        });
     }
 
     /// The box of the region this object clips to as the clipping path of a clip group: the union of

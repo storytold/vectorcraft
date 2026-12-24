@@ -35,6 +35,6 @@ mod selected_tests;
 pub(crate) use blend::expand_blends;
 pub use commands::specs;
 pub(super) use common::{fix_ids, keep_own_look};
-pub(super) use envelope::{ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, carry_look, expand_envelopes_under};
+pub(super) use envelope::{ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, carry_look, envelope_art, expand_envelopes_under};
 pub(crate) use mesh::{MeshBudget, MeshCreate, check_mesh_document_budget, expand_mesh, expand_meshes, mesh_budget, meshes_under, set_mesh};
 pub(super) use mesh::{is_top_object, point_items as mesh_point_items, remove_points as remove_mesh_points};

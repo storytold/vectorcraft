@@ -487,16 +487,57 @@ fn open_exts_cover_every_readable_format() {
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
     assert_eq!(filters[at("Graphic Style Libraries")].1, styles, "File › Open opens graphic style libraries");
-    assert_eq!(at("Graphic Style Libraries"), at("Swatch libraries") + 1, "next to the swatch libraries");
     assert_eq!(filters[at("Perspective grid presets")].1, crate::cmd::perspgrid::PRESET_EXTS, "File › Open imports perspective grid presets");
-    assert_eq!(at("Perspective grid presets"), at("Print presets") + 1, "among the presets");
-    assert_eq!(at("Export presets"), at("Perspective grid presets") + 1, "among the presets");
     for e in [vectorcraft_doc::style_libs::STYLES_EXT].iter().chain(crate::cmd::perspgrid::PRESET_EXTS) {
         assert!(!filters[0].1.contains(e), "All readable files lists documents only, not .{e}");
     }
     assert!(filters.contains(&("Export presets", SCREEN_EXPORT_PRESET_EXTS)), "File › Open imports export presets");
     assert!(filters.contains(&("Scripts", crate::cmd::scripts::EXTS)), "File › Open checks scripts");
-    assert_eq!(filters.last(), Some(&("Plug-ins", crate::cmd::plugin::EXTS)), "File › Open installs plug-ins");
+    assert!(filters.contains(&("Plug-ins", crate::cmd::plugin::EXTS)), "File › Open installs plug-ins");
+}
+
+/// Whether `filters` are in alphabetical order by name, ignoring letter case.
+fn by_name(filters: &[DialogFilter]) -> bool {
+    filters.iter().map(|f| f.0.to_lowercase()).is_sorted()
+}
+
+/// The open dialogs list "All readable files", VectorCraft, the other documents by name, then the
+/// files that are not documents by name, the caller's own among them.
+#[test]
+fn open_filters_list_vectorcraft_first_and_the_others_by_name() {
+    let others = |filter: &DialogFilter| filter.0 == "3D materials" || filter.1.iter().any(|e| opens_as_other(e));
+    let materials: DialogFilter = ("3D materials", &["mtlx"]);
+    for (filters, all, lists_others) in [
+        (open_filters_with([materials]).collect::<Vec<_>>(), "All readable files", true),
+        (builtin_open_filters().collect(), "All readable files", true),
+        (place_filters().collect(), "All placeable files", false),
+        (place_dialog_filters().collect(), "All placeable files", false),
+    ] {
+        let labels: Vec<_> = filters.iter().map(|f| f.0).collect();
+        assert_eq!(labels[..2], [all, "VectorCraft"], "{labels:?}");
+        let documents = filters[2..].iter().take_while(|f| !others(f)).count();
+        let (documents, rest) = filters[2..].split_at(documents);
+        assert!(by_name(documents) && by_name(rest), "{labels:?}");
+        assert_eq!(!rest.is_empty(), lists_others, "{labels:?}");
+        assert_eq!(rest.iter().find(|f| !others(f)), None, "the documents come before the other files: {labels:?}");
+        // Formats added to `FORMATS` late are sorted in among the early ones, and case is ignored.
+        let at = |label: &str| labels.iter().position(|l| *l == label).unwrap_or_else(|| panic!("no {label} filter: {labels:?}"));
+        assert!(at("Affinity") < at("BMP") && at("PCX") < at("PDF") && at("Pixar") < at("PNG") && at("WebP") < at("WMF"), "{labels:?}");
+        assert!(at("VectorCraft Template") > at("TIFF"), "only the native format is moved to the front: {labels:?}");
+    }
+    let open: Vec<_> = open_filters_with([materials]).map(|f| f.0).collect();
+    let at = |label: &str| open.iter().position(|l| *l == label);
+    assert!(at("3D materials").is_some() && at("3D materials") < at("Composite fonts"), "{open:?}");
+}
+
+/// Letter case does not change the order, and a plug-in named like the native format is sorted by
+/// name: only the native format comes first.
+#[test]
+fn dialog_order_puts_only_the_native_format_first() {
+    let filters: [DialogFilter; 4] =
+        [("VectorCraft", &["xyz"]), ("SVG", &["svg"]), ("VectorCraft", &["vectorcraft", "drawcraft"]), ("cut file", &["cut"])];
+    let sorted = formats::in_dialog_order(filters);
+    assert_eq!(sorted.iter().map(|f| f.1[0]).collect::<Vec<_>>(), ["vectorcraft", "cut", "svg", "xyz"]);
 }
 
 #[test]
@@ -512,6 +553,7 @@ fn library_open_filters_list_library_formats_first() {
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
     assert_eq!(filters[1], ("All readable files", open_exts()));
+    assert_eq!(filters[2].0, "VectorCraft");
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
@@ -1048,6 +1090,35 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
     }
 }
 
+/// The crop of an exported instance that has an effect leaves the template sublayer of its symbol out,
+/// as the file does, also when an instance without one, which isn't exported, shows the symbol, on its
+/// own or in a repeat that its box places.
+#[test]
+fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() {
+    let crop = |sublayer, beside: &str| {
+        let (mut doc, id, _) = dressed_instance("fill", sublayer);
+        // Nothing in the symbol's art reads its template sublayer.
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        doc.node_mut(id).unwrap().appearance.effects.push(effect);
+        if beside != "nothing" {
+            let mut other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+            if beside == "a repeat" {
+                let spec = vectorcraft_doc::RepeatSpec::radial(vec![std::sync::Arc::new(other)], 3, Some(40.0));
+                other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, other).unwrap();
+        }
+        super::export::export_crop(&doc, &[id]).unwrap()
+    };
+    let empty = crop(Sublayer::EmptyTemplate, "nothing");
+    assert_ne!(crop(Sublayer::Art, "nothing"), empty, "an ordinary sublayer counts");
+    for beside in ["nothing", "an instance", "a repeat"] {
+        assert_eq!(crop(Sublayer::Template, beside), empty, "beside it: {beside}");
+    }
+}
+
 /// A PDF of the art's bounds draws a layer's own appearance without its template sublayers, as the
 /// bounds measure it.
 #[test]
@@ -1062,6 +1133,74 @@ fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
         let notes = drawn.layers[0].children().unwrap()[1].clone();
         assert!(notes.is_template() && notes.children().unwrap().is_empty(), "{look}: the page holds no template art");
     }
+}
+
+/// Export As offers a native template file of a document whose only art is in a template sublayer
+/// that a layer effect reads, as the file keeps that art, and no format that draws nothing of it.
+#[test]
+fn only_a_native_template_exports_template_sublayers_alone() {
+    let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
+    for (format, exports) in [("template", true), ("png", false), ("svg", false), ("pdf", false)] {
+        assert_eq!(super::encode::export_art_bounds(&doc, format).is_some(), exports, "{format}");
+    }
+    let file = super::encode::encode(&doc, "template", &json!({})).unwrap();
+    assert!(vectorcraft_format::load(&file).unwrap().node(blue).is_some());
+}
+
+/// The bleed check of a PDF measures a group and symbol art without their template sublayers, which
+/// the page does not draw.
+#[test]
+fn the_bleed_check_leaves_out_template_sublayers() {
+    let grouped = |sublayer| {
+        let (mut doc, layer, _) = dressed_layer("fill", sublayer);
+        let id = doc.alloc_id();
+        let layer = doc.node_mut(layer).unwrap();
+        layer.appearance = Default::default();
+        let held = layer.children_mut().unwrap();
+        let group = vectorcraft_doc::Node::group(id, std::mem::take(held));
+        held.push(std::sync::Arc::new(group));
+        doc
+    };
+    let placed = |sublayer| dressed_instance("fill", sublayer).0;
+    let short = |mut doc: vectorcraft_doc::Document| {
+        // The blue square reaches the right edge.
+        doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 80.0, 80.0);
+        super::pdf::short_of_bleed(&doc, [9.0; 4], None, false)
+    };
+    assert_eq!([Sublayer::Art, Sublayer::Template].map(|s| short(grouped(s))), [1, 0], "a group");
+    assert_eq!([Sublayer::Art, Sublayer::Template].map(|s| short(placed(s))), [1, 0], "symbol art");
+    // Symbol art that is all template art draws nothing. The right edge is at the side of the square
+    // that measures an instance without art.
+    let mut doc = placed(Sublayer::Template);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().remove(0);
+    doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "symbol art that is all template art");
+    // The same through another symbol, also when no fill reads the template sublayer.
+    let instance = |symbol: &str| NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() };
+    let outer = vectorcraft_doc::Node::new(doc.alloc_id(), instance("S"));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), art: std::sync::Arc::new(outer), dynamic: false });
+    let placed = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(placed).unwrap().kind = instance("Outer");
+    for fill in ["with a fill", "without a fill"] {
+        // The right edge is at the side of the template art, then at the side of that square.
+        for edge in [80.0, vectorcraft_doc::SYMBOL_HALF] {
+            doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, edge, 100.0);
+            let short = super::pdf::short_of_bleed(&doc, [9.0; 4], None, false);
+            assert_eq!(short, 0, "a symbol of a symbol that is all template art, {fill}, edge at {edge}");
+        }
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    }
+    // An ordinary sublayer that is hidden draws nothing either. Shown, its square reaches the edge.
+    let sublayer = std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap();
+    if let NodeKind::Layer { template, .. } = &mut std::sync::Arc::make_mut(&mut sublayer[0]).kind {
+        *template = false;
+    }
+    std::sync::Arc::make_mut(&mut sublayer[0]).visible = false;
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 0, "a symbol of a symbol that is all hidden art");
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap()[0]).visible = true;
+    doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 80.0, 80.0);
+    assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), 1, "a symbol of a symbol with art");
 }
 
 /// The pages of a PDF of the artboards draw a layer's own appearance, on the page and in symbol art,
