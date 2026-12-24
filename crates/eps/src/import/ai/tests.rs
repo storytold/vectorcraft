@@ -6896,6 +6896,35 @@ fn a_vertical_space_parts_legacy_horizontal_blocks() {
     assert_eq!(spaced("0 TV", "12", "34", false), (true, vec![run("12 34", true), run("A", false)]));
 }
 
+/// A tab ends a horizontal block, also when it is marked as part of a Kumi block (`Ty`): it opens
+/// without the mark, so the layout doesn't set the characters on both sides as one block.
+#[test]
+fn a_kumi_tab_parts_legacy_horizontal_blocks() {
+    let run = |text: &str, kumi: bool| (text.to_string(), kumi);
+    let parted = |tab: &str| vec![run("12", true), run(tab, false), run("34", true), run("A", false)];
+    for tv in ["0 TV", "1 TV"] {
+        for ty in ["0 Ty", "1 Ty"] {
+            for (code, tab) in [("\\t", "\t"), ("\\t\\t", "\t\t")] {
+                let attrs = format!("0 TV\n(12) Tx\n{tv}\n{ty}\n({code}) Tx\n0 Ty\n0 TV\n(34) Tx\n1 TV");
+                let (t, runs) = mixed_directions(&attrs, "A", false);
+                assert!(t.vertical, "{tv} {ty}");
+                assert_eq!(runs, parted(tab), "{tv} {ty}");
+            }
+        }
+    }
+    // The tab in the same Kumi block as the characters after it.
+    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n(\\t34) Tx\n0 Ty", "A", false);
+    assert_eq!(runs, parted("\t"));
+    // Marked spaces around it stay in the column with it.
+    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n( \\t ) Tx\n0 Ty\n0 TV\n(34) Tx\n1 TV", "A", false);
+    assert_eq!(runs, parted(" \t "));
+    let (_, runs) = mixed_directions("0 TV\n(12) Tx\n1 TV\n1 Ty\n(\\t ) Tx\n0 Ty", "A", false);
+    assert_eq!(runs, [run("12", true), run("\t A", false)]);
+    // A Kumi block that no horizontal block touches keeps its tab.
+    let (_, runs) = mixed_directions("1 TV\n1 Ty\n(12\\t34) Tx\n0 Ty\n(A) Tx\n0 TV\n(5) Tx\n1 TV", "B", false);
+    assert_eq!(runs, [run("12\t34", true), run("A", false), run("5", true), run("B", false)]);
+}
+
 /// A forced line break (U+2028) ends a horizontal block, as the layout sets no block across one.
 #[test]
 fn legacy_forced_line_breaks_end_a_horizontal_block() {
