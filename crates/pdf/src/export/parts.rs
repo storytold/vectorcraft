@@ -194,8 +194,9 @@ impl Exporter<'_> {
         if isolates || n.opacity < 1.0 || n.extras().mask.as_deref().is_some_and(|m| !m.disabled) {
             // A group already: one painting operation, whatever it holds.
             parts.paint();
-            // The group of an opacity mask alone doesn't isolate: what it holds meets the art below.
-            if !isolates && n.opacity >= 1.0 {
+            // What a group that doesn't isolate holds meets the art below: that of an opacity mask
+            // alone, and that of an opacity with blending inside ([`super::nodes`]'s `transparency`).
+            if !isolates && (n.opacity >= 1.0 || (!n.isolate && n.blends_through())) {
                 parts.inside(|parts| self.object_parts(n, parts));
             }
             return;

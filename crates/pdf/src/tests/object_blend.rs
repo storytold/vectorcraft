@@ -235,7 +235,24 @@ fn an_overprint_behind_an_opacity_mask_is_in_no_isolated_group() {
         let n = instance(&mut d, vec![masked.with_mask(Some(Box::new(mask))), square(solid(BLUE), false)]);
         isolated_groups(d, n)
     });
-    assert_eq!(groups[0], groups[1] + 1, "the instance's group isolates only without the overprint");
+    assert_eq!(groups, [1, 0], "the instance's group isolates only without the overprint");
+}
+
+/// A blending object in a translucent group of a symbol meets the art below that group, so the
+/// instance's group is isolated, as on the canvas, even when another object of the symbol overprints.
+#[test]
+fn a_blending_object_in_a_translucent_group_isolates_its_symbol() {
+    let mut inner = square(solid(YELLOW), false);
+    inner.blend = BlendMode::Multiply;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(inner)]);
+    group.opacity = 0.5;
+    let mut other = square(solid(BLUE), false);
+    if let Some(f) = other.appearance.fill_mut() {
+        f.overprint = true;
+    }
+    let mut d = page();
+    let n = instance(&mut d, vec![group, other]);
+    assert_eq!(isolated_groups(d, n), 1);
 }
 
 /// Two type objects without a fill, each with one color bitmap glyph, paint twice: a symbol that
@@ -254,5 +271,5 @@ fn bitmap_glyphs_in_separate_type_objects_paint_apart() {
         let n = instance(&mut d, glyphs);
         isolated_groups(d, n)
     });
-    assert_eq!(groups[1], groups[0] + 1);
+    assert_eq!(groups, [0, 1]);
 }
