@@ -1952,14 +1952,25 @@ impl VectorcraftApp {
         // Another app can copy between the reads. The formats are asked for again after the cells, and
         // the text again after the formats: the same text both times is from the copy the picture is
         // from, whether the picture is read here or on the worker. Other text beside the picture is a
-        // later copy: that, or text that can't be read again, fails the paste.
+        // later copy: that, or text that can't be read again, fails the paste. So do formats or text
+        // that can't be asked for again, unless a change counter that has not moved shows one copy:
+        // an SVG in it, or its cells with no picture before them, then needs no check and pastes.
         let mut cells = None;
-        if let Some(held) = text.as_ref().ok().and_then(Option::as_ref).filter(|f| is_cells(f)).cloned()
-            && let Some(formats) = self.clipboard.try_read_later(PUBLIC_ORDER).map_err(read_failed)?
-            && let Some(again) = self.clipboard.try_read_later(&[TEXT]).map_err(read_failed)?
-        {
-            first = formats;
-            cells = Some((held, again));
+        if let Some(held) = text.as_ref().ok().and_then(Option::as_ref).filter(|f| is_cells(f)).cloned() {
+            let again = match self.clipboard.try_read_later(PUBLIC_ORDER) {
+                Ok(Some(formats)) => {
+                    first = formats;
+                    self.clipboard.try_read_later(&[TEXT]).transpose()
+                }
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            };
+            if let Some(Err(error)) = &again
+                && (before.is_none() || before != self.clipboard_change_count())
+            {
+                return Err(read_failed(error.clone()));
+            }
+            cells = again.map(|again| (held, again));
         }
         let asking = self.clipboard_change_count();
         let picture = if asked { self.clipboard.try_read_later_with_text(&[BITMAP]) } else { Ok(None) };
@@ -1979,10 +1990,15 @@ impl VectorcraftApp {
         };
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
+                if let Some((held, Err(error))) = &cells
+                    && first.as_ref().is_none_or(|f| f.mime != SVG && f.data != held.data)
+                {
+                    return Err(read_failed(error.clone()));
+                }
                 let mut same_copy = Ok(());
                 let first = cells_before_picture(first, || {
                     let Some((held, again)) = cells else { return Ok(None) };
-                    let check = again().map_or_else(CopyCheck::Unreadable, |now| CopyCheck::Text(now.map(|f| f.data)));
+                    let check = again.and_then(|read| read()).map_or_else(CopyCheck::Unreadable, |now| CopyCheck::Text(now.map(|f| f.data)));
                     same_copy = check.verify(&held.data);
                     Ok::<_, String>(Some(held))
                 });

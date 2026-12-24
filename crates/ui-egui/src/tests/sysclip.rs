@@ -65,6 +65,8 @@ pub(super) struct Board {
     /// The other apps' formats and the text are read only when the returned work runs, as the
     /// clipboards of macOS and Linux read them.
     defer_public_reads: bool,
+    /// Once the app has read the text, asking for these formats finds the clipboard busy.
+    busy_after_text_read: Option<&'static [&'static str]>,
     /// The file-list transfer started by the deferred paste still occupies the text reader.
     busy_text_probe: bool,
     /// Text observation made after a deferred bitmap transfer fails.
@@ -176,6 +178,12 @@ impl ClipboardBackend for Fake {
     }
 
     fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+        {
+            let b = self.board();
+            if b.text_reads > 0 && b.busy_after_text_read.is_some_and(|busy| mimes == busy) {
+                return Err(ClipboardError::Busy);
+            }
+        }
         if mimes == [BITMAP] && self.board().defer_bitmap_read {
             let mut backend = Fake(Arc::clone(&self.0));
             return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
@@ -316,6 +324,11 @@ pub(super) fn copy_before_next_text_read(board: &Arc<Mutex<Board>>, flavours: Ve
 /// The other apps' formats and the text are read only when the work of a deferred read runs.
 pub(super) fn defer_public_reads(board: &Arc<Mutex<Board>>) {
     board.lock().unwrap().defer_public_reads = true;
+}
+
+/// Another app opens the clipboard once the app has read its text: asking for `mimes` is then busy.
+pub(super) fn busy_after_text_read(board: &Arc<Mutex<Board>>, mimes: &'static [&'static str]) {
+    board.lock().unwrap().busy_after_text_read = Some(mimes);
 }
 
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with

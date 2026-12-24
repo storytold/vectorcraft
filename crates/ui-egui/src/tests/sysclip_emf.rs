@@ -6,13 +6,16 @@ use craft::platform::clipboard::{ClipboardError, Flavor};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{AI, DWG, DXF, EMF, EPS, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
+use vectorcraft_engine::cmd::clipboard::{
+    AI, DWG, DXF, EMF, EPS, Flavour, HPGL, OBJECTS, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour,
+};
 use vectorcraft_testkit::ai;
 
 use crate::VectorcraftApp;
 use crate::sysclip::{engine_flavour, import_command, imports_as_image};
 use crate::tests_sysclip::{
-    app, blue_png, copy_before_next_text_read, copy_elsewhere, defer_public_reads, host_paste, pasted, run, set_busy, system_read,
+    app, blue_png, busy_after_text_read, copy_before_next_text_read, copy_elsewhere, defer_public_reads, host_paste, pasted, run, set_busy,
+    system_read,
 };
 
 /// A 30 pt ellipse, exported as `format`: the picture another app copied.
@@ -323,6 +326,78 @@ fn cells_read_before_a_later_copys_picture_paste_nothing() {
     let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
     set_busy(&board, true);
     let error = work().0.map(|f| f.map(|f| f.into_flavour().mime)).expect_err("the text is busy");
+    assert_eq!(error, "another app is using the clipboard. Try pasting again.");
+}
+
+/// Another app opens the clipboard before the formats or the text can be asked for again, and the
+/// change counter shows that nothing was copied. Only a picture needs that check, so it fails the
+/// paste; an SVG beside the cells, or cells alone, paste.
+#[test]
+fn a_busy_check_of_the_cells_fails_only_a_picture() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
+    let busy = Err("another app is using the clipboard. Try pasting again.".to_string());
+    for mimes in [PUBLIC_ORDER, &[TEXT]] {
+        for (art, expected) in [
+            (Some((SVG, svg.to_vec())), Ok(Some(SVG))),
+            (None, Ok(Some(TEXT))),
+            (Some((EMF, ellipse("emf"))), busy.clone()),
+            (Some((PDF, ellipse("pdf"))), busy.clone()),
+            (Some((EPS, SQUARE_EPS.as_bytes().to_vec())), busy.clone()),
+        ] {
+            let at = format!("{:?}, busy: {mimes:?}", art.as_ref().map(|(mime, _)| *mime));
+            let (mut app, board) = app();
+            busy_after_text_read(&board, mimes);
+            let copied = [(OBJECTS, b"not a bundle".to_vec()), (TEXT, b"a\tb\nc\td".to_vec())];
+            copy_elsewhere(&board, copied.into_iter().chain(art).collect());
+            let work = app.adopt_system_clipboard_or_defer(true).expect(&at).expect("work for the worker");
+            assert_eq!(work().0.map(|f| f.map(|f| f.into_flavour().mime)), expected, "{at}");
+        }
+    }
+}
+
+/// Another app copies cells after Paste asked for the formats of an earlier copy, and then holds the
+/// clipboard open: nothing of the earlier copy pastes, with and without a change counter.
+#[test]
+fn a_busy_check_of_later_cells_pastes_nothing_of_the_earlier_copy() {
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let id = other.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    other.execute("select.set", &json!({"ids": [id]})).unwrap();
+    other.execute("edit.copy", &json!({})).unwrap();
+    let decodes = (OBJECTS, other.clipboard.to_objects_bundle().unwrap());
+    let undecodable = (OBJECTS, b"not a bundle".to_vec());
+    for counter in [true, false] {
+        for earlier in [
+            vec![undecodable.clone(), (PNG, blue_png())],
+            vec![undecodable.clone(), (PNG, blue_png()), (TEXT, b"https://example.com/picture.png".to_vec())],
+            vec![undecodable.clone(), (SVG, b"<svg/>".to_vec())],
+            vec![decodes.clone(), (PNG, blue_png())],
+        ] {
+            let at = format!("counter {counter}, {:?}", earlier.iter().map(|(mime, data)| (*mime, data.len())).collect::<Vec<_>>());
+            let (mut app, board) = app();
+            if !counter {
+                app.services.clipboard_changes = None;
+            }
+            busy_after_text_read(&board, PUBLIC_ORDER);
+            copy_elsewhere(&board, earlier);
+            copy_before_next_text_read(&board, vec![(TEXT, b"a\tb\nc\td".to_vec())]);
+            let error = app.adopt_system_clipboard_or_defer(true).err();
+            assert_eq!(error.as_deref(), Some("Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."), "{at}");
+        }
+    }
+}
+
+/// Another app holds the clipboard open after the cells were read and then empties it: Paste reports
+/// that the clipboard was busy, whatever it finds once the worker reads the formats.
+#[test]
+fn a_busy_check_of_cells_that_are_then_gone_reports_the_busy_clipboard() {
+    let (mut app, board) = app();
+    defer_public_reads(&board);
+    busy_after_text_read(&board, PUBLIC_ORDER);
+    copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (EMF, ellipse("emf")), (TEXT, b"a\tb\nc\td".to_vec())]);
+    let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+    copy_elsewhere(&board, vec![]);
+    let error = work().0.map(|f| f.map(|f| f.into_flavour().mime)).expect_err("the clipboard was busy");
     assert_eq!(error, "another app is using the clipboard. Try pasting again.");
 }
 
