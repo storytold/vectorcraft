@@ -1794,6 +1794,39 @@ fn a_pixelated_image_comes_back_pixelated_from_eps() {
     }
 }
 
+/// An image is written with its own pixels and marking whatever its key is: two images, one of them
+/// marked pixelated, are never taken for one another.
+#[test]
+fn an_image_key_never_stands_for_another_image_marked_pixelated() {
+    for key in ["\u{0}pixelated\u{0}pic", "pixelatedpic", "pic\u{0}pixelated"] {
+        let mut d = png_doc();
+        let other = image_doc(&image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 0, 0, 255])), 10.0);
+        let first = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(first).unwrap().extras_mut().pixelated = true;
+        d.images.insert(key.into(), other.images["pic"].clone());
+        let mut second = (*other.layers[0].children().unwrap()[0]).clone();
+        second.id = d.alloc_id();
+        let NodeKind::Image(im) = &mut second.kind else { panic!("an image") };
+        im.key = key.into();
+        d.insert(d.default_layer(), 1, second).unwrap();
+        for level in Level::ALL {
+            let o = EpsOptions { level, ..opts(&d) };
+            let (_, encodes) = crate::scene::Scene::new(&d, &o).run_counting_encodes();
+            assert_eq!(encodes, 2, "{key:?}, {level:?}");
+            let back = import(&export(&d, &o, None, None).unwrap().bytes).unwrap().document;
+            let mut drawn = vec![];
+            back.walk(|n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let px = image::load_from_memory(&back.images[&im.key].bytes).unwrap().to_rgba8();
+                    drawn.push((n.extras().pixelated, px.get_pixel(0, 0)[0] > px.get_pixel(0, 0)[1]));
+                }
+            });
+            // The green image is marked, the red one over it isn't.
+            assert_eq!(drawn, [(true, false), (false, true)], "{key:?}, {level:?}");
+        }
+    }
+}
+
 /// Run-length data decoded up to its end marker.
 fn unpack(data: &[u8]) -> Vec<u8> {
     let mut out = vec![];

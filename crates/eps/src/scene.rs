@@ -156,6 +156,15 @@ impl ImageCode {
     }
 }
 
+/// An image the page draws in its own colors, whatever its document calls it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ImageKey {
+    /// A placed image, by its key among the document's images.
+    Placed(String),
+    /// A font's bitmap glyph, by a hash of its image file.
+    Glyph(String),
+}
+
 /// What the walk wrote: definitions for the setup, the page, the spot colours it uses (name and
 /// CMYK equivalent) and the warnings.
 pub(crate) struct Page {
@@ -334,13 +343,14 @@ pub(crate) struct Scene<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
-    /// Image keys → the index in `codes` of what draws them (`None`: left out).
-    images: HashMap<String, Option<usize>>,
+    /// Images, and whether their placements are marked `pixelated` → the index in `codes` of what
+    /// draws them (`None`: left out).
+    images: HashMap<(ImageKey, bool), Option<usize>>,
     /// The source key and solid paint together identify a colorized encoding.
     colorized_images: HashMap<(String, String), Option<usize>>,
-    /// Image keys whose encoding didn't fit under the page limit → how much its first placement
+    /// `images`' keys whose encoding didn't fit under the page limit → how much its first placement
     /// adds to the body. The image is encoded again only once the page has room for that.
-    too_large_images: HashMap<String, usize>,
+    too_large_images: HashMap<(ImageKey, bool), usize>,
     /// The same for colorized encodings, by `colorized_images`' keys.
     too_large_colorized: HashMap<(String, String), usize>,
     /// How many times an image or a colorized image was encoded.
@@ -748,7 +758,7 @@ impl<'a> Scene<'a> {
                         self.colorized_image(im, blob, p, overprinting, n.colorize_opaque(), n.extras().pixelated);
                         self.overprint_off(on);
                     }
-                    _ => self.image(&im.key, blob, (im.width, im.height), im.xf, n.extras().pixelated),
+                    _ => self.image(ImageKey::Placed(im.key.clone()), blob, (im.width, im.height), im.xf, n.extras().pixelated),
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -1232,8 +1242,8 @@ impl<'a> Scene<'a> {
                 }
                 // Colour bitmap glyphs (emoji): their images, which the run's paint doesn't paint.
                 if let Some((image, to_text)) = g.placed_image() {
-                    let key = format!("\u{0}glyph\u{0}{}", image.blob.content_key());
-                    self.image(&key, Some(&image.blob), (image.width, image.height), to_text, false);
+                    let key = ImageKey::Glyph(image.blob.content_key());
+                    self.image(key, Some(&image.blob), (image.width, image.height), to_text, false);
                 }
                 // COLR glyphs: their layers, as art (in text space, as the images).
                 if let Some(art) = g.placed_colour(Affine::IDENTITY) {
@@ -2202,22 +2212,22 @@ impl<'a> Scene<'a> {
 
     /// A placed image (`blob`, cached under `key`): its pixel grid of `width` × `height` placed
     /// by `xf` (each image file encoded once, or once more for its placements marked `pixelated`).
-    fn image(&mut self, key: &str, blob: Option<&ImageBlob>, (width, height): (u32, u32), xf: Affine, pixelated: bool) {
+    fn image(&mut self, key: ImageKey, blob: Option<&ImageBlob>, (width, height): (u32, u32), xf: Affine, pixelated: bool) {
         let place = xf * Affine::scale_non_uniform(f64::from(width.max(1)), f64::from(height.max(1)));
         if !invertible(place) {
             return;
         }
-        let key = &*if pixelated { format!("\u{0}pixelated\u{0}{key}") } else { key.to_string() };
-        let encoded = match self.images.get(key) {
+        let cache = (key, pixelated);
+        let encoded = match self.images.get(&cache) {
             Some(e) => *e,
             None => {
                 // An image turned away at the page limit is encoded again only once it fits.
-                if let Some(&len) = self.too_large_images.get(key) {
+                if let Some(&len) = self.too_large_images.get(&cache) {
                     if self.size().saturating_add(len).saturating_add(64) > self.max_body {
                         self.warn(TOO_LARGE);
                         return;
                     }
-                    self.too_large_images.remove(key);
+                    self.too_large_images.remove(&cache);
                 }
                 #[cfg(test)]
                 {
@@ -2229,12 +2239,12 @@ impl<'a> Scene<'a> {
                 if let Some(c) = &code
                     && self.size().saturating_add(c.inline_len).saturating_add(64) > self.max_body
                 {
-                    self.too_large_images.insert(key.to_string(), c.inline_len);
+                    self.too_large_images.insert(cache, c.inline_len);
                     self.warn(TOO_LARGE);
                     return;
                 }
                 let e = code.map(|c| self.add_code(c));
-                self.images.insert(key.to_string(), e);
+                self.images.insert(cache, e);
                 e
             }
         };
