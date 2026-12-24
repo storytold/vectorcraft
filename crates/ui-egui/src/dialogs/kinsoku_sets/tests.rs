@@ -36,6 +36,15 @@ fn picked(app: &VectorcraftApp) -> String {
     dialog(app, |d| d.json_fields().unwrap()["name"].as_str().unwrap().to_owned())
 }
 
+/// Deletes the set `name` in the open dialog.
+fn delete(app: &VectorcraftApp, name: &str) {
+    dialog(app, |d| {
+        let i = d.list().iter().position(|s| name_of(s) == name).expect("the dialog lists the set");
+        d.delete(i)
+    })
+    .unwrap();
+}
+
 /// OK as the button does it, then the frames whose pump runs the command and whose next pass closes an accepted OK. A
 /// second OK in between would file the answer again, which a refused name's next OK then waits behind.
 fn pump(app: &mut VectorcraftApp) {
@@ -114,6 +123,115 @@ fn canceled_keyboard_choices_do_not_change_unicode_add_or_the_next_new_set() {
     }
 }
 
+/// The menu of a set in the open Kinsoku Set list renames and deletes that set. The set picked stays picked, a name
+/// another set has is refused with its reason, and OK sets the sets left as one undo step.
+#[test]
+fn the_open_set_list_renames_and_deletes_sets() {
+    use crate::tests::panel_harness::Panel;
+
+    const LIST: &str = "Kinsoku Set";
+    let mut app = app();
+    let sets: Vec<Value> = ["Alpha", "Beta", "Gamma"].iter().map(|name| json!({"name": name, "cannotStart": "", "cannotEnd": ""})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    let undo = steps(&app);
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 1000.0));
+    open(&mut panel.app()).unwrap();
+    dialog(&panel.app(), |d| d.pick(2));
+    let listed = |panel: &Panel| dialog(&panel.app(), |d| listed_sets(&d.sets).map(|s| name_of(s).to_owned()).collect::<Vec<_>>());
+
+    panel.rename_preset_row(LIST, "Alpha", "Proofs");
+    assert_eq!((listed(&panel).join(", "), picked(&panel.app())), ("Proofs, Beta, Gamma".into(), "Gamma".into()));
+    panel.rename_preset_row(LIST, "Proofs", "beta");
+    assert_eq!(listed(&panel), ["Proofs", "Beta", "Gamma"], "Beta has the name");
+    assert_eq!(dialog(&panel.app(), |d| d.problem.clone()).as_deref(), Some(PresetWords::default().name_taken.as_str()));
+    // Another case of a set's own name is no clash.
+    panel.rename_preset_row(LIST, "Beta", "BETA");
+    assert_eq!(listed(&panel), ["Proofs", "BETA", "Gamma"]);
+    assert_eq!(dialog(&panel.app(), |d| d.problem.clone()), None);
+    panel.delete_preset_row(LIST, "Proofs");
+    assert_eq!((listed(&panel).join(", "), picked(&panel.app())), ("BETA, Gamma".into(), "Gamma".into()));
+    assert_eq!(doc_sets(&panel.app()).len(), 3, "the document waits for OK");
+    // OK files its answer, which the next frame's pump runs.
+    let ctx = panel.app().ui_ctx.clone().unwrap();
+    panel.app().dialogs().unwrap().with(|h| h.confirm::<KinsokuDialog>(&ctx));
+    panel.frame();
+    assert_eq!(doc_sets(&panel.app()).iter().map(|s| s.name.clone()).collect::<Vec<_>>(), ["BETA", "Gamma"]);
+    assert_eq!(steps(&panel.app()), undo + 1);
+}
+
+/// The name prompt renames the set it was opened for after the open list renames that set and gives its old name to
+/// another one, and no set once the list deletes it.
+#[test]
+fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
+    use crate::tests::panel_harness::Panel;
+
+    const LIST: &str = "Kinsoku Set";
+    let mut app = app();
+    let sets: Vec<Value> = ["Alpha", "Beta"].iter().map(|name| json!({"name": name, "cannotStart": "", "cannotEnd": ""})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 1000.0));
+    open(&mut panel.app()).unwrap();
+    let listed = |panel: &Panel| {
+        dialog(&panel.app(), |d| (listed_sets(&d.sets).map(|s| name_of(s).to_owned()).collect::<Vec<_>>().join(", "), d.problem.clone()))
+    };
+    panel.prompt_preset_name(LIST);
+    panel.rename_preset_row(LIST, "Alpha", "Proofs");
+    panel.rename_preset_row(LIST, "Beta", "Alpha");
+    panel.close_preset_list("Alpha");
+    panel.type_into("Name", "Kept");
+    assert_eq!(listed(&panel), ("Kept, Alpha".into(), None), "the set first named Alpha");
+
+    panel.prompt_preset_name(LIST);
+    panel.delete_preset_row(LIST, "Kept");
+    panel.rename_preset_row(LIST, "Alpha", "Kept");
+    panel.close_preset_list("Kept");
+    panel.type_into("Name", "Lost");
+    assert_eq!(listed(&panel), ("Kept".into(), Some("no such Kinsoku set".into())), "the set of the prompt is gone");
+}
+
+/// While two sets have one name, which the `name` field takes and OK refuses, each row of the Kinsoku Set list still
+/// stands for its own set.
+#[test]
+fn a_row_of_the_set_list_stands_for_its_set_while_two_sets_have_one_name() {
+    let mut app = app();
+    let sets: Vec<Value> = [("Alpha", "、"), ("Beta", "。")].iter().map(|(name, start)| json!({"name": name, "cannotStart": start})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    open(&mut app).unwrap();
+    let second = dialog(&app, |d| {
+        d.list_keys();
+        d.keys.keys().nth(1).unwrap()
+    });
+    set(&app, "selected", json!(1));
+    set(&app, "name", json!("Alpha"));
+    dialog(&app, |d| {
+        let i = d.set_at(second)?;
+        d.delete(i)
+    })
+    .unwrap();
+    assert_eq!(dialog(&app, |d| (d.list().len(), d.cats[0].clone())), (1, "、".into()), "the first set stays");
+}
+
+/// Of two sets with one name, the one left after the first is deleted keeps its own key, so a prompt opened for it still
+/// finds it, and a prompt opened for the deleted one is refused.
+#[test]
+fn a_set_keeps_its_key_when_another_of_the_same_name_is_deleted() {
+    let mut app = app();
+    let sets: Vec<Value> = [("Alpha", "、"), ("Beta", "。")].iter().map(|(name, start)| json!({"name": name, "cannotStart": start})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    open(&mut app).unwrap();
+    set(&app, "selected", json!(1));
+    set(&app, "name", json!("Alpha"));
+    dialog(&app, |d| {
+        let [first, second] = d.keys.keys().collect::<Vec<_>>()[..] else { panic!("a key each") };
+        d.delete(0).unwrap();
+        assert_eq!(d.set_at(second), Ok(0), "the second set is left");
+        assert_eq!(d.set_at(first), Err("no such Kinsoku set".into()), "the first set is gone");
+        assert_eq!(d.cats[0], "。");
+    });
+}
+
 #[test]
 fn empty_kinsoku_list_shows_none_in_the_preset_picker() {
     let mut fixture = craft::ui::testing::Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
@@ -161,7 +279,7 @@ fn kinsoku_sets_change_on_ok_as_one_undo_step() {
     pump(&mut app);
     assert_eq!(steps(&app), before + 1);
     open(&mut app).unwrap();
-    dialog(&app, |d| d.delete("UI Tight")).unwrap();
+    delete(&app, "UI Tight");
     cancel(&app);
     assert_eq!(doc_sets(&app).len(), 1);
     // Renamed in the dialog, the set keeps its paragraphs; Delete and OK takes it out.
@@ -177,7 +295,7 @@ fn kinsoku_sets_change_on_ok_as_one_undo_step() {
     };
     assert_eq!(para(&app).kinsoku_name(), "UI Strict");
     open(&mut app).unwrap();
-    dialog(&app, |d| d.delete("UI Strict")).unwrap();
+    delete(&app, "UI Strict");
     assert_eq!(picked(&app), "");
     pump(&mut app);
     assert!(doc_sets(&app).is_empty());
@@ -237,7 +355,7 @@ fn new_after_delete_does_not_take_the_deleted_name() {
     app.run("select.set", json!({"ids": [id]})).unwrap();
     app.run("text.setFormat", json!({"kinsoku": "Kinsoku Set 1"})).unwrap();
     open(&mut app).unwrap();
-    dialog(&app, |d| d.delete("Kinsoku Set 1")).unwrap();
+    delete(&app, "Kinsoku Set 1");
     set(&app, "base", json!("none"));
     let next = dialog(&app, |d| new_name(&d.list(), &d.opened));
     assert_eq!(next, "Kinsoku Set 2");
@@ -281,7 +399,7 @@ fn ok_sets_the_document_the_dialog_opened_on() {
 
     // New skips the names of the dialog's document's sets, not of the active document's.
     open(&mut app).unwrap();
-    dialog(&app, |d| d.delete("Kinsoku Set 1")).unwrap();
+    delete(&app, "Kinsoku Set 1");
     app.run("document.activate", json!({ "index": app.session.documents().iter().position(|d| d.uid == other).unwrap() })).unwrap();
     let next = dialog(&app, |d| new_name(&d.list(), &d.opened));
     assert_eq!(next, "Kinsoku Set 2");
@@ -350,7 +468,7 @@ fn ok_keeps_sets_added_while_open_and_refuses_malformed_sets() {
     let named = sets.iter().map(|k| (k.name.as_str(), k.cannot_start.clone())).collect::<Vec<_>>();
     assert_eq!(named, [("First", vec!['ゞ']), ("Later", vec!['ー'])]);
     open(&mut app).unwrap();
-    dialog(&app, |d| d.delete("First")).unwrap();
+    delete(&app, "First");
     pump(&mut app);
     let names = |app: &VectorcraftApp| doc_sets(app).iter().map(|k| k.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&app), ["Later"]);
