@@ -7588,6 +7588,8 @@ pub(crate) struct CountedBlend {
     /// The pairs of keys the count prepared for their steps, by place, as many as fit
     /// [`Self::MAX_POINTS`].
     pairs: HashMap<usize, Lerp>,
+    /// The points more pairs may hold within [`Self::MAX_POINTS`].
+    room: usize,
 }
 
 impl CountedBlend {
@@ -7598,16 +7600,47 @@ impl CountedBlend {
 
     pub(crate) fn new(keys: &[Arc<Node>], spec: &BlendSpec) -> Self {
         let rail = Rail::new(keys, spec);
-        let mut pairs = HashMap::new();
-        let mut room = Self::MAX_POINTS;
-        let keep = |i, pair: Lerp| {
-            if let Some(left) = room.checked_sub(pair.held_points()) {
-                room = left;
-                pairs.insert(i, pair);
+        let mut counted = Self { rail: None, steps: vec![], pairs: HashMap::new(), room: Self::MAX_POINTS };
+        let (steps, _) = StepCount::default().blend(keys, spec, rail.as_ref(), |i, pair| counted.keep(i, pair));
+        Self { rail, steps, ..counted }
+    }
+
+    /// Keep `pair`, the prepared pair of keys at place `i`, for its steps while there is room.
+    fn keep(&mut self, i: usize, pair: Lerp) {
+        if let Some(left) = self.room.checked_sub(pair.held_points()) {
+            self.room = left;
+            self.pairs.insert(i, pair);
+        }
+    }
+
+    /// The objects the blend lays out: its keys, and what each step carries ([`Lerp::step_objects`]).
+    /// `None` when they are more than `most`; the pairs aren't prepared when the steps alone pass it.
+    fn objects_within(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, most: usize) -> Option<usize> {
+        let mut objects = keys.iter().map(|key| key.count_with_masks()).fold(0, usize::saturating_add);
+        if self.steps.iter().copied().fold(objects, usize::saturating_add) > most {
+            return None;
+        }
+        let stored = stored_matches(keys, spec);
+        for (i, pair) in keys.windows(2).enumerate() {
+            let ([a, b], n) = (pair, self.steps.get(i).copied().unwrap_or(0)) else { continue };
+            if n == 0 {
+                continue;
             }
-        };
-        let (steps, _) = StepCount::default().blend(keys, spec, rail.as_ref(), keep);
-        Self { rail, steps, pairs }
+            let prepared = (!self.pairs.contains_key(&i)).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+            let Some(lerp) = prepared.as_ref().or_else(|| self.pairs.get(&i)) else { continue };
+            let costs = [lerp.step_objects(false), lerp.step_objects(true)];
+            for j in 1..=n {
+                let (t, _) = step_position(spec, self.rail.is_some(), j, n);
+                objects = objects.saturating_add(costs[usize::from(t < 0.5)]);
+            }
+            if objects > most {
+                return None;
+            }
+            if let Some(lerp) = prepared {
+                self.keep(i, lerp);
+            }
+        }
+        Some(objects)
     }
 }
 
@@ -7822,6 +7855,18 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
     blend_expand_with(keys, spec, None, None).unwrap_or_default()
 }
 
+/// [`blend_expand`], with the steps between each pair of keys, where the keys and steps together hold at
+/// most `left` objects, those in groups, compound paths and opacity masks included, which are taken from
+/// it. `None` past that, with nothing laid out or taken.
+pub fn blend_expand_within(keys: &[Arc<Node>], spec: &BlendSpec, left: &mut usize) -> Option<(Vec<Node>, Vec<usize>)> {
+    let mut counted = CountedBlend::new(keys, spec);
+    let objects = counted.objects_within(keys, spec, *left)?;
+    let steps = counted.steps.clone();
+    let laid = blend_expand_with(keys, spec, Some(counted), None)?;
+    *left -= objects;
+    Some((laid, steps))
+}
+
 /// Evaluate with an optional placement budget, charging each key and step before copying it.
 /// `counted`: the steps of this blend, when they are already counted and its keys charged.
 pub(crate) fn blend_expand_with(
@@ -7839,7 +7884,7 @@ pub(crate) fn blend_expand_with(
     if k < 2 {
         return Some(keys.iter().map(|n| (**n).clone()).collect());
     }
-    let CountedBlend { rail, steps: counts, mut pairs } = counted.unwrap_or_else(|| CountedBlend::new(keys, spec));
+    let CountedBlend { rail, steps: counts, mut pairs, .. } = counted.unwrap_or_else(|| CountedBlend::new(keys, spec));
     let stored = stored_matches(keys, spec);
     let mut out = Vec::new();
     let pair_count = counts.iter().take(k - 1).filter(|&&n| n > 0).count().max(1);
@@ -7916,7 +7961,7 @@ pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, mut each: i
     if keys.len() < 2 || !hides.contains(&true) {
         return;
     }
-    let CountedBlend { rail, steps, mut pairs } = CountedBlend::new(keys, spec);
+    let CountedBlend { rail, steps, mut pairs, .. } = CountedBlend::new(keys, spec);
     let stored = stored_matches(keys, spec);
     for (i, (pair, hides)) in keys.windows(2).zip(hides.windows(2)).enumerate() {
         let n = steps.get(i).copied().unwrap_or(0);
@@ -9003,6 +9048,42 @@ mod tests {
         assert!(expanded[2].appearance.fill_paint().is_none());
         assert_eq!(expanded[2].appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
         MEASURED_RING_KEYS.with(|keys| assert_eq!(keys.get(), 2));
+    }
+
+    /// The objects taken for a blend are those of the keys and steps it lays out, also where each step
+    /// repeats a compound path for every compound path it pairs with. One object short, nothing is laid out or taken.
+    #[test]
+    fn a_blend_within_a_limit_takes_the_objects_it_lays_out() {
+        // GUARDS: a step was taken to hold no more objects than the keys on both sides of it.
+        let square = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), Appearance::default_art()));
+        let squares = |id, from: f64, count: u32| (0..count).map(|i| square(id + u64::from(i), from + 6.0 * f64::from(i))).collect::<Vec<_>>();
+        let compound = |id, children| {
+            let mut n = Node::new(NodeId(id), NodeKind::Compound { children, rule: FillRule::NonZero });
+            n.appearance = Appearance::default_art().into();
+            Arc::new(n)
+        };
+        let one = Arc::new(Node::group(NodeId(200), vec![compound(100, squares(1, 0.0, 6))]));
+        let small = squares(20, 200.0, 8).into_iter().zip(101..).map(|(square, id)| compound(id, vec![square])).collect();
+        let many = Arc::new(Node::group(NodeId(201), small));
+        let mut masked = Node::clone(&square(300, 400.0));
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(NodeId(301), squares(40, 400.0, 3)), true)));
+        let keys = [one, many, Arc::new(masked)];
+        for count in [1, 3] {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(count), ..Default::default() };
+            let mut left = 1_000;
+            let (laid, steps) = blend_expand_within(&keys, &spec, &mut left).expect("within the limit");
+            assert_eq!(steps, [count as usize; 2]);
+            assert_eq!(laid, blend_expand(&keys, &spec));
+            let held = |nodes: &[Node]| nodes.iter().map(Node::count_with_masks).sum::<usize>();
+            assert_eq!(1_000 - left, held(&laid), "{count} steps");
+            let beside = keys[0].count_with_masks() + keys[1].count_with_masks();
+            assert!(laid[1].count_with_masks() > beside, "a step repeats the compound path");
+            for (room, fits) in [(held(&laid), true), (held(&laid) - 1, false)] {
+                let mut left = room;
+                assert_eq!(blend_expand_within(&keys, &spec, &mut left).is_some(), fits);
+                assert_eq!(left, if fits { 0 } else { room });
+            }
+        }
     }
 
     /// A 100 by 10 pt fill key blended into a 10 by 100 pt stroke key passes through a 55 pt

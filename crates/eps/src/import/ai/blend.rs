@@ -46,7 +46,7 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{blend_expand, blend_steps, member_pairs_of};
+use vectorcraft_doc::blend::{blend_expand, blend_expand_within, blend_steps, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec, GradientMesh};
 use vectorcraft_doc::{
     AppearanceItem, AreaOptions, CharStyle, Dash, Document, Effect, Knockout, LineCap, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind,
@@ -193,14 +193,7 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
     if let NodeKind::Blend { children: keys, spec } = &n.kind
         && !same_steps_scaled(&n.kind, k)
     {
-        let counts = blend_steps(keys, spec);
-        let sizes: Vec<usize> = keys.iter().map(|key| key.count_with_masks()).collect();
-        // A step holds no more objects than the keys on both sides of it.
-        let between = sizes.windows(2).zip(&counts).map(|(pair, &steps)| steps.saturating_mul(pair.iter().sum()));
-        let cost = sizes.iter().copied().chain(between).fold(0, usize::saturating_add);
-        if !spend_from(left, cost) {
-            return kept;
-        }
+        let Some((laid, counts)) = blend_expand_within(keys, spec, left) else { return kept };
         // The keys' places among the steps.
         let mut next = 0usize;
         let places: HashSet<usize> = (0..keys.len())
@@ -211,7 +204,7 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
             })
             .collect();
         let step = |(i, s): (usize, Node)| Arc::new(if places.contains(&i) { s } else { reid(&s) });
-        let children = blend_expand(keys, spec).into_iter().enumerate().map(step).collect();
+        let children = laid.into_iter().enumerate().map(step).collect();
         n.kind = NodeKind::Group { children, clip: false };
         kept = true;
     }
@@ -219,13 +212,6 @@ pub(crate) fn keep_rescaled_steps(n: &mut Arc<Node>, k: f64, left: &mut usize, r
         kept |= keep_rescaled_steps(c, k, left, reid);
     }
     kept
-}
-
-/// Takes `cost` from `left`, where it is there.
-fn spend_from(left: &mut usize, cost: usize) -> bool {
-    let rest = left.checked_sub(cost);
-    *left = rest.unwrap_or(*left);
-    rest.is_some()
 }
 
 /// The keys' ids in a blend's record `words`, in its order; `None` when they aren't there.
@@ -2414,8 +2400,8 @@ mod tests {
             });
             (n, kept, left)
         };
-        // The keys, and for each step the objects of the two keys beside it.
-        let cost = 2 + 2 * steps;
+        // The keys and the steps, each one path.
+        let cost = 2 + steps;
         let (n, kept, left) = run(&simple, cost);
         let ids: Vec<u64> = n.children().expect("steps").iter().map(|s| s.id.0).collect();
         assert_eq!((ids.len(), ids[0], ids[steps + 1]), (steps + 2, 1, 2), "{ids:?}");
