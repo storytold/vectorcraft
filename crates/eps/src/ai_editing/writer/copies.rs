@@ -41,6 +41,9 @@ const OUTLINE_ANCHORS: usize = 32;
 thread_local! {
     /// How many type objects have been laid out on this thread, to be written as their outlines.
     pub(in crate::ai_editing) static TYPE_OUTLINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many type objects with Dynamic Text have been laid out on this thread for the sizes they
+    /// are drawn at, to be written as type.
+    pub(in crate::ai_editing) static TYPE_FITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`MAX_COPIED_ANCHORS`] for the writers made on this thread.
     pub(in crate::ai_editing) static COPIED_ANCHOR_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_COPIED_ANCHORS) };
     /// How many times the art of a symbol's or pattern's definition has been written on this thread.

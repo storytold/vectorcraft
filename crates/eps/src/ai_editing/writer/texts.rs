@@ -331,6 +331,27 @@ fn within_reader(t: &TextObject, scale: f64) -> bool {
         && (!matches!(t.kind, TextKind::Area { .. }) || area_ok(&t.area))
 }
 
+/// Type `t` to ask [`holds`] about before Dynamic Text sets its sizes: `t` itself, or where its sizes,
+/// leading or baseline shifts may be past what the reader reads ([`within_reader`]), a copy with ones
+/// it reads. Dynamic Text changes no other value that [`holds`] looks at
+/// ([`vectorcraft_text::scaled`]), and changes the sizes of area type only with Shrink Text to Fit.
+pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObject> {
+    let scale = story_scale(t);
+    let fits = match &t.kind {
+        TextKind::Point => false,
+        TextKind::Area { .. } => t.area.fit.min_scale().is_some(),
+        TextKind::OnPath { .. } => true,
+    };
+    if !(t.dynamic_text && fits) || within_reader(t, scale) {
+        return Cow::Borrowed(t);
+    }
+    let mut t = t.clone();
+    for r in &mut t.runs {
+        (r.style.size, r.style.leading, r.style.baseline_shift) = (10.0 * scale, None, 0.0);
+    }
+    Cow::Owned(t)
+}
+
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
 /// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns or
 /// nothing?

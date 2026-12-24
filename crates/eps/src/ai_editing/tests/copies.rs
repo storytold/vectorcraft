@@ -858,8 +858,102 @@ fn outlined_copies_of_long_type_are_whole_and_soon_not_laid_out() {
     assert_eq!((whole, left_out), (21 * each + label, false));
     let (cut, left_out, fewer) = written(&doc, each * 5 / 2);
     assert_eq!((cut, left_out), (3 * each + label, true));
-    // Two are written, and three or so are laid out and left out.
-    assert!(laid_out - fewer >= 14, "{fewer} of {laid_out} type objects laid out");
+    // Of the 20, two are written, and three are laid out and left out: each counts with all its anchors,
+    // so three hold more than the limit. The long run alone would count less, and take a fourth.
+    assert_eq!(laid_out - fewer, 15, "{fewer} of {laid_out} type objects laid out");
+}
+
+/// `text` on a line `length` long with Dynamic Text, placed by `xf`.
+fn dynamic(doc: &mut Document, text: &str, length: f64, xf: Affine) -> Node {
+    use vectorcraft_doc::{TextKind, TextObject};
+    let mut t = TextObject::point(Point::ZERO, text, style(10.0, Color::BLACK));
+    t.kind = TextKind::OnPath { path: shapes::line(Point::new(0.0, 40.0), Point::new(length, 40.0)), start: 0.0, end: None };
+    (t.xf, t.dynamic_text) = (xf, true);
+    text_node(doc, t)
+}
+
+/// Dynamic Text that is written as its outlines, mirrored or cut to a clipping object, isn't laid out
+/// for its sizes. Once a copy whose outlines don't fit is left out, the 19 others, whose text alone
+/// would fit, are left out without any layout.
+#[test]
+fn outlined_copies_of_dynamic_text_are_not_laid_out_for_their_sizes() {
+    // GUARDS: Dynamic Text was laid out for every copy before the copy was checked against the limit.
+    let doc = |clipped: bool| {
+        let mut doc = Document::new(400.0, 100.0);
+        let xf = if clipped { Affine::IDENTITY } else { Affine::translate((380.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0) };
+        let mut art = dynamic(&mut doc, &story(100).replace('a', "i"), 360.0, xf);
+        if clipped {
+            art = cut_by_a_group(&mut doc, &[Rect::new(0.0, 0.0, 200.0, 100.0)], art);
+        }
+        add_symbol(&mut doc, "Wave", art);
+        for _ in 0..20 {
+            let n = isolated(&mut doc, "Wave", 0.0);
+            put(&mut doc, n);
+        }
+        doc
+    };
+    let written = |doc: &Document, limit: usize| {
+        writer::TYPE_FITTED.with(|c| c.set(0));
+        writer::TYPE_OUTLINED.with(|c| c.set(0));
+        let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+        let (anchors, left_out) = anchors_written(&out);
+        let laid_out = (writer::TYPE_FITTED.with(std::cell::Cell::get), writer::TYPE_OUTLINED.with(std::cell::Cell::get));
+        (anchors.iter().sum::<usize>(), left_out, laid_out)
+    };
+    let all = writer::MAX_COPIED_ANCHORS;
+    let (anchors, left_out, (fitted, _)) = written(&doc(true), all);
+    assert!(anchors > 0 && !left_out, "{anchors} anchors, left out: {left_out}");
+    assert_eq!(fitted, 0, "clipped");
+    let doc = doc(false);
+    let (anchors, left_out, (fitted, whole)) = written(&doc, all);
+    let each = anchors / 20;
+    // Many more than the 102 that the text of a copy and its line take, and less than 32 a byte.
+    assert!((900..3200).contains(&each) && !left_out, "{each} anchors in a copy, left out: {left_out}");
+    assert_eq!(fitted, 0, "mirrored");
+    let (anchors, left_out, (fitted, cut)) = written(&doc, each * 7 / 8);
+    assert_eq!((anchors, left_out, fitted), (0, true, 0));
+    assert_eq!(whole - cut, 19);
+}
+
+/// The pieces of a brush of Dynamic Text are written as type and laid out for their sizes only while
+/// their text fits: with room for the 8 bytes and 2 anchors of two of them, two are.
+#[test]
+fn dynamic_text_without_room_is_not_laid_out_for_its_sizes() {
+    // GUARDS: Dynamic Text was laid out for every piece made, whether or not the piece fit.
+    let mut doc = Document::new(400.0, 100.0);
+    let art = dynamic(&mut doc, "abcdefgh", 9.0, Affine::IDENTITY);
+    let doc = on_large_canvas(brushed(doc, art, 1));
+    let laid_out = |limit: usize| {
+        writer::PIECES_MADE.with(|c| c.set(0));
+        writer::TYPE_FITTED.with(|c| c.set(0));
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let left_out = out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT);
+        (writer::PIECES_MADE.with(std::cell::Cell::get), writer::TYPE_FITTED.with(std::cell::Cell::get), left_out)
+    };
+    let (pieces, fitted, left_out) = laid_out(writer::MAX_COPIED_ANCHORS);
+    assert!(pieces > 10 && !left_out, "{pieces} pieces, left out: {left_out}");
+    assert_eq!(fitted, pieces);
+    let (pieces, fitted, left_out) = laid_out(25);
+    assert!(pieces > 5 && left_out, "{pieces} pieces, left out: {left_out}");
+    assert_eq!(fitted, 2);
+}
+
+/// Dynamic Text set at 200,000 pt, a size the data doesn't hold, is written as type at the size it is
+/// drawn at. Mirrored, it can't be written as type at any size, and isn't laid out to find one.
+#[test]
+fn dynamic_text_of_a_size_the_data_can_not_hold_is_written_as_type() {
+    let mirror = Affine::translate((380.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0);
+    for (xf, types) in [(Affine::IDENTITY, vec![8]), (mirror, vec![])] {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut n = dynamic(&mut doc, "abcdefgh", 360.0, xf);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.size = 200_000.0;
+        put(&mut doc, n);
+        writer::TYPE_FITTED.with(|c| c.set(0));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(writer::TYPE_FITTED.with(std::cell::Cell::get), types.len(), "{xf:?}");
+        assert_eq!(types_written(&out), (types, false), "{xf:?}");
+    }
 }
 
 /// Type whose own fill over its characters doesn't fit is taken out with the story of the type in its

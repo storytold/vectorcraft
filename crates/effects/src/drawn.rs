@@ -12,14 +12,15 @@ use crate::stroke::without_lobe_fallback;
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
 const MAX_NEST: u32 = 8;
 /// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
-/// the objects and anchors of the brush pieces made for them and of the art those are made of. Art
-/// past them counts as drawing.
+/// the objects, anchors and bytes of type of the brush pieces made for them, and the objects and
+/// anchors of the art those are made of. Art past them counts as drawing.
 pub const MAX_LOOKED_AT: usize = 100_000;
 
 /// The art of a stroke's brush: the pieces it draws along a path, or without a path the art they are
 /// made of. `None` for a stroke that draws with its own paint: one without a brush, with a brush
-/// that has no art of its own, or with one that the document lacks. The objects and anchors of the
-/// pieces come off the count given with the stroke, and no more pieces are made once it is 0.
+/// that has no art of its own, or with one that the document lacks. The objects, anchors and bytes of
+/// type of the pieces come off the count given with the stroke, and no more pieces are made once it
+/// is 0.
 pub type BrushArt<'a> = &'a mut dyn FnMut(Option<&BezPath>, &StrokeLayer, &mut usize) -> Option<Vec<Node>>;
 
 /// Does `n` draw anything in `doc`? Hidden art, guides, fills and strokes without a paint, gradients

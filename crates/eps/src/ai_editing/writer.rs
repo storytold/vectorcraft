@@ -36,7 +36,9 @@ pub(super) use blends::unbaked_blends;
 pub(super) use brushes::BRUSHES;
 pub(super) use copies::instance_ids;
 #[cfg(test)]
-pub(super) use copies::{COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE, TYPE_OUTLINED};
+pub(super) use copies::{
+    COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
+};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 pub(super) use meshes::own_meshes;
@@ -2014,8 +2016,10 @@ impl<'a> Writer<'a> {
     fn text(&mut self, n: &Node, xy: Xy) {
         let NodeKind::Text(t) = &n.kind else { return };
         // Dynamic Text is written as the sizes its layout draws the type at.
-        let fitted = t.dynamic_text.then(|| vectorcraft_text::drawn(t));
-        let t = fitted.as_deref().unwrap_or(&**t);
+        // It is laid out below, once it is known that the text document can hold it but for those sizes,
+        // and that there is room for it.
+        let unfitted = texts::before_fitting(t);
+        let wrap_held = self.wraps_held.contains(&n.id);
         let doc = self.doc;
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
@@ -2026,20 +2030,33 @@ impl<'a> Writer<'a> {
         if (self.hidden > 0 && contents.is_none())
             || self.clip.is_some()
             || (self.in_symbol && (!self.symbols_live || contents.is_some()))
-            || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))
+            || (thread.is_none() && !texts::holds(n, &unfitted, wrap_held))
         {
             self.outlined += 1;
             return self.outlined_text(n, xy);
         }
         // The stub's objects ([`texts::stub_objects`], [`Self::take_objects`]), and the copy the
         // reader reads of it in an envelope's dictionary; without room for them, or in a copy of art
-        // for its text, the type is left out before its story goes into the text document.
+        // for its text, the type is left out before Dynamic Text lays it out and before its story goes
+        // into the text document. The sizes Dynamic Text sets change neither count.
         let stub = texts::stub_objects(t) + usize::from(contents.is_some_and(|contents| contents.copied));
         let copied_anchors = self.copied_anchors;
         if !self.take_art(stub, texts::stub_anchors(t).saturating_add(vectorcraft_brush::type_size(t))) {
             return;
         }
         let copied_anchors = self.copied_anchors - copied_anchors;
+        #[cfg(test)]
+        TYPE_FITTED.with(|c| c.set(c.get() + usize::from(t.dynamic_text)));
+        let fitted = t.dynamic_text.then(|| vectorcraft_text::drawn(t));
+        let t = fitted.as_deref().unwrap_or(&**t);
+        if fitted.is_some() && thread.is_none() && !texts::holds(n, t, wrap_held) {
+            // The text document can't hold the sizes it is drawn at: the outlines count their own objects.
+            self.objects -= stub;
+            self.painted -= stub;
+            self.copied_anchors -= copied_anchors;
+            self.outlined += 1;
+            return self.outlined_text(n, xy);
+        }
         // The art styles that hold the swatch links of its colors and its patterns, those of a whole
         // thread with the first of its frames written. A pattern's style places it in the document,
         // which a symbol's definition and an envelope's contents aren't drawn in: patterned type there is
