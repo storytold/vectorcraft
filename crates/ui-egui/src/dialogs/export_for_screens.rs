@@ -63,8 +63,7 @@ use craft::ui::tile_grid::{Tile, TileGrid, TilePartEvent};
 use egui::{Context, TextureHandle, Ui};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use vectorcraft_color::Swatch;
-use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, PatternDef, Shared, Symbol};
+use vectorcraft_doc::{Document, ExportAsset};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
 use vectorcraft_engine::cmd::params::drop_unread_row_options;
@@ -792,16 +791,12 @@ pub(crate) struct ExportForScreensDialog {
 }
 
 /// How many mesh files 3D assets write. Counting can build an asset's mesh and draw its textures, so the counts stay until
-/// the art they were made from changes: renaming an asset or an artboard in the dialog counts nothing again.
+/// the art or a document setting changes: renaming an asset or an artboard in the dialog counts nothing again, and neither
+/// do new export settings.
 #[derive(Default)]
 pub(super) struct MeshCounts {
-    /// The document uid and revision the counts were last checked against.
-    document: Option<(u64, u64)>,
-    layers: Vec<Arc<Node>>,
-    symbols: Vec<Symbol>,
-    patterns: Vec<PatternDef>,
-    swatches: Shared<Vec<Swatch>>,
-    color_mode: ColorMode,
+    /// The document the counts were last checked against, with its uid and revision.
+    document: Option<((u64, u64), Arc<Document>)>,
     /// Each counted asset, as it was then, with its files.
     assets: HashMap<u64, (ExportAsset, usize)>,
     #[cfg(test)]
@@ -810,17 +805,12 @@ pub(super) struct MeshCounts {
 
 impl MeshCounts {
     /// How many files the 3D assets `ids` of `doc`, at `document`, write together.
-    pub(super) fn files(&mut self, document: (u64, u64), doc: &Document, ids: Vec<u64>) -> usize {
-        if self.document != Some(document) {
-            if self.document.is_none_or(|(uid, _)| uid != document.0) || !self.same_art(doc) {
+    pub(super) fn files(&mut self, document: (u64, u64), doc: &Arc<Document>, ids: Vec<u64>) -> usize {
+        if self.document.as_ref().is_none_or(|(at, _)| *at != document) {
+            if self.document.as_ref().is_none_or(|((uid, _), was)| *uid != document.0 || !Self::draws_alike(was, doc)) {
                 self.assets.clear();
-                self.layers.clone_from(&doc.layers);
-                self.symbols.clone_from(&doc.symbols);
-                self.patterns.clone_from(&doc.patterns);
-                self.swatches = doc.swatches.clone();
-                self.color_mode = doc.color_mode;
             }
-            self.document = Some(document);
+            self.document = Some((document, doc.clone()));
         }
         let ids: HashSet<u64> = ids.into_iter().collect();
         let mut files = 0;
@@ -841,16 +831,17 @@ impl MeshCounts {
         files
     }
 
-    /// Whether `doc` still holds the art the counts were made from, and what paints it.
-    fn same_art(&self, doc: &Document) -> bool {
-        let same_symbol = |a: &Symbol, b: &Symbol| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic;
-        self.layers.len() == doc.layers.len()
-            && self.symbols.len() == doc.symbols.len()
-            && self.layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b))
-            && self.symbols.iter().zip(&doc.symbols).all(|(a, b)| same_symbol(a, b))
-            && self.color_mode == doc.color_mode
-            && self.swatches == doc.swatches
-            && self.patterns == doc.patterns
+    /// Whether `doc` holds the art of `was` and everything that can change how it draws: all but the assets and the
+    /// artboards, which the dialog renames, and the export settings, which an export remembers.
+    fn draws_alike(was: &Document, doc: &Document) -> bool {
+        let mut updated = was.clone();
+        updated.assets.clone_from(&doc.assets);
+        updated.artboards.clone_from(&doc.artboards);
+        updated.export_settings.clone_from(&doc.export_settings);
+        was.layers.len() == doc.layers.len()
+            && was.layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b))
+            && updated.same_outside_layers(doc)
+            && was.symbols.iter().zip(&doc.symbols).all(|(a, b)| a.dynamic == b.dynamic)
     }
 }
 
@@ -863,7 +854,7 @@ impl ExportForScreensDialog {
     /// Counts the files the export writes when the export settings, the document or the export
     /// inputs changed since the last count, and shows the new count. If counting fails for settings
     /// with a PDF row, requests a repaint after a second and retries when at least a second has passed.
-    /// A 3D asset's mesh files are counted again only when the art changed (0 when its textures can't be drawn).
+    /// A 3D asset's mesh files are counted again only when [`MeshCounts`] says so (0 when its textures can't be drawn).
     fn update_file_count(&mut self, session: &vectorcraft_engine::Session, ctx: &Context) {
         let active = session.active();
         let (settings, meshes) =

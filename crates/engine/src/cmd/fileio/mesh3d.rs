@@ -22,7 +22,6 @@
 //! textures: <https://openusd.org/release/spec_usdpreviewsurface.html>), OBJ and MTL
 //! <https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -110,12 +109,14 @@ pub(crate) fn mesh_file_names(stem: &str, format: &str, images: &[bool]) -> Resu
 
 /// A picture painted on one part of a 3D object ([`SolidMesh`]): a PNG, and for each corner of the
 /// part's mesh where it falls on the picture (0 to 1 across from the left, 0 to 1 down from the
-/// top). `opacity` is a grayscale PNG of the picture's alpha when some of it is not opaque.
+/// top). `opacity` is a grayscale PNG of the picture's alpha when some of it is not opaque, and
+/// `size` the picture's width and height in pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Texture {
     pub png: Arc<Vec<u8>>,
     pub opacity: Option<Arc<Vec<u8>>>,
     pub uv: Vec<[f64; 2]>,
+    pub size: (u32, u32),
 }
 
 /// A distinct picture of a 3D object: the PNG and its opacity map.
@@ -137,15 +138,12 @@ fn images(parts: usize, textures: &[Option<Texture>]) -> (Vec<Picture>, Vec<Opti
     (out, index)
 }
 
-/// For each of `textures`, whether another was drawn apart from it and came out the same. At a larger size they may differ.
-pub(crate) fn pictures_meet(textures: &[Option<Texture>]) -> Vec<bool> {
-    // Each picture's first drawing, and whether another drawing gave it too.
-    let mut seen: HashMap<&[u8], (&Arc<Vec<u8>>, bool)> = HashMap::new();
-    for png in textures.iter().flatten().map(|t| &t.png) {
-        let (first, met) = seen.entry(png.as_slice()).or_insert((png, false));
-        *met |= !Arc::ptr_eq(first, png);
-    }
-    textures.iter().map(|t| t.as_ref().is_some_and(|t| seen.get(t.png.as_slice()).is_some_and(|(_, met)| *met))).collect()
+/// For each of `textures`, whether another was drawn apart from it with sides within a pixel of its own. Only those can be
+/// the same picture at a larger `textureSize`, which needs sides of the same length there.
+pub(crate) fn may_match_larger(textures: &[Option<Texture>]) -> Vec<bool> {
+    let near = |a: &Texture, b: &Texture| a.size.0.abs_diff(b.size.0) <= 1 && a.size.1.abs_diff(b.size.1) <= 1;
+    let matched = |a: &Texture| textures.iter().flatten().any(|b| near(a, b) && !Arc::ptr_eq(&a.png, &b.png));
+    textures.iter().map(|t| t.as_ref().is_some_and(matched)).collect()
 }
 
 /// For each distinct picture of `textures`, whether it has an opacity map ([`mesh_file_names`]).
@@ -604,7 +602,7 @@ pub(crate) fn textures<'a>(
         };
         out.push(png.map(|(png, opacity)| {
             let uv = g.art.iter().map(|p| [(p.x - frame.x0) * scale / f64::from(w), (p.y - frame.y0) * scale / f64::from(h)]).collect();
-            Texture { png, opacity, uv }
+            Texture { png, opacity, uv, size: (w, h) }
         }));
     }
     Ok(out)

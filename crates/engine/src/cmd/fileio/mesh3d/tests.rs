@@ -172,11 +172,24 @@ fn prim_names_are_usd_identifiers() {
 /// A red square, then a blue one whose corners show picture `png` (u to the right, v down).
 fn textured(png: &[u8]) -> (Vec<SolidMesh>, Vec<Option<Texture>>) {
     let uv = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv };
+    let texture = Texture { png: Arc::new(png.to_vec()), opacity: None, uv, size: (1, 1) };
     // The picture's coordinates replace the mesh's own.
     let mut blue = square(BLUE);
     blue.mesh.uvs = vec![[0.25, 0.25]; 6];
     (vec![square(RED), blue], vec![None, Some(texture)])
+}
+
+/// Textures drawn apart may be one picture at a larger size when their sides are within a pixel. A picture two parts share
+/// is no match for itself, and a texture of another shape matches none.
+#[test]
+fn only_textures_of_about_the_same_shape_may_match_at_a_larger_size() {
+    let texture = |png: &Arc<Vec<u8>>, size| Some(Texture { png: png.clone(), opacity: None, uv: vec![], size });
+    let [shared, apart, narrow] = [b"shared", b"apart ", b"narrow"].map(|png| Arc::new(png.to_vec()));
+    let (first, second) = (texture(&shared, (128, 64)), texture(&shared, (128, 64)));
+    assert_eq!(may_match_larger(&[first.clone(), second.clone(), None]), [false, false, false]);
+    let near = texture(&apart, (128, 65));
+    assert_eq!(may_match_larger(&[first.clone(), near, None, second]), [true, true, false, true]);
+    assert_eq!(may_match_larger(&[first, texture(&narrow, (128, 66))]), [false, false]);
 }
 
 #[test]

@@ -13,7 +13,7 @@ use vectorcraft_render::effects::SolidMesh;
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, check_files_not_lossy_overwrite,
-    check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, mesh_file_names, mesh_files_in, pictures_meet,
+    check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in,
     replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
@@ -332,23 +332,28 @@ pub fn maps_graphics(d: &Document, a: &ExportAsset) -> bool {
 
 /// How many files `assets.export3D` writes for 3D asset `a` of `d` at the default `textureSize`. The mesh is built and its
 /// textures are drawn only when the format keeps them in files of their own and the asset maps graphics; the answer is
-/// then the export's error when that fails. They are drawn at the smallest `textureSize`, and those of different graphics that
-/// look the same there again at the default one: the export writes one file for those that also match at its own size.
+/// then the export's error when that fails. They are drawn at the smallest `textureSize`, and those whose files the size can
+/// change are drawn again at the default one: textures of about the same shape, which can be the same picture (one file) at
+/// one size alone, and an OBJ's textures over a translucent face, which can need an opacity map at one size alone.
 pub fn mesh_file_count(d: &Document, a: &ExportAsset) -> std::result::Result<usize, String> {
     let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
     let mut images = vec![];
     if matches!(format, "obj" | "usda") && maps_graphics(d, a) {
         let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), a.nodes.iter().filter_map(|id| d.node(*id)))?;
         let drawn = |parts: &[SolidMesh], size: u32| textures(d, parts, size, &mut 0, &mut TextureReads::default());
-        let mut pictures = drawn(&parts, TEXTURE_SIZES.0)?;
-        let meet = pictures_meet(&pictures);
-        let mut met = meet.iter().copied();
-        let again: Vec<SolidMesh> = parts.into_iter().filter(|_| met.next() == Some(true)).collect();
-        if !again.is_empty() {
-            let mut met = meet.into_iter();
-            pictures.retain(|_| met.next() != Some(true));
-            pictures.extend(drawn(&again, TEXTURE_SIZE)?);
+        let small = drawn(&parts, TEXTURE_SIZES.0)?;
+        let may_match = may_match_larger(&small);
+        let (mut pictures, mut again) = (vec![], vec![]);
+        for ((part, texture), may_match) in parts.into_iter().zip(small).zip(may_match) {
+            // A texture over an opaque face is opaque at every size.
+            let may_need_map = format == "obj" && texture.is_some() && part.color[3] < 1.0;
+            if may_match || may_need_map {
+                again.push(part);
+            } else {
+                pictures.push(texture);
+            }
         }
+        pictures.extend(drawn(&again, TEXTURE_SIZE)?);
         images = image_maps(&pictures);
     }
     Ok(mesh_file_names(&a.name, format, &images)?.len())

@@ -269,8 +269,8 @@ fn a_web_export_downloads_nothing_when_a_half_fails() {
     assert_eq!(log.borrow().len(), 2);
 }
 
-/// The mesh files of an asset are counted once, not again after it or an artboard is renamed. A new format or a change to
-/// the art counts them again.
+/// The mesh files of an asset are counted once, not again after it or an artboard is renamed or the export settings change.
+/// A new format, a change to the art or a document setting that changes how it draws counts them again.
 #[test]
 fn renaming_an_asset_does_not_count_its_mesh_files_again() {
     let (mut app, _, [solid, _]) = solid_and_flat(false, "obj");
@@ -282,10 +282,16 @@ fn renaming_an_asset_does_not_count_its_mesh_files_again() {
     assert_eq!(count(&app), (2, 1));
     app.run("assets.rename", json!({"asset": solid, "name": "Cube"})).unwrap();
     assert_eq!(count(&app), (2, 1), "a new name");
+    app.run("artboard.rename", json!({"indices": [0], "name": "Cover"})).unwrap();
+    assert_eq!(count(&app), (2, 1), "a new artboard name");
+    app.run("assets.settings.set", json!({"formats": [{"format": "jpg"}]})).unwrap();
+    assert_eq!(count(&app), (2, 1), "new export settings");
     app.run("assets.set3DFormat", json!({"assets": [solid], "format": "usdz"})).unwrap();
     assert_eq!(count(&app), (1, 2), "a new format");
     app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
     assert_eq!(count(&app), (1, 3), "changed art");
+    app.run("document.setup", json!({"dontFillOpenPaths": true})).unwrap();
+    assert_eq!(count(&app), (1, 4), "open paths without their fills");
 }
 
 /// On the web, a prefix that would give the pictures' ZIP the name of the mesh files' ZIP leaves both under names of their

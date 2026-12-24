@@ -578,6 +578,40 @@ fn the_mesh_file_count_tells_graphics_apart_that_only_differ_at_the_export_size(
     }
 }
 
+/// Two halves that meet inside a pixel at 128 pixels, and between two pixels at the default texture size, let the face show
+/// through at 128 alone. The count then has neither the second picture nor the opacity map that only 128 pixels would need.
+#[test]
+fn the_mesh_file_count_leaves_out_files_that_only_a_small_texture_needs() {
+    let mut s = session();
+    let red = |s: &mut Session, d: &str| {
+        let id = run(s, "path.create", json!({"d": d}))["id"].clone();
+        run(s, "paint.setFill", json!({"color": "#ff0000"}));
+        id
+    };
+    let whole = red(&mut s, "M400 100L656 100L656 356L400 356Z");
+    run(&mut s, "threeD.addGraphic", json!({"name": "Whole", "ids": [whole]}));
+    // The face is 256 pt wide: 101 pt from its side is pixel 50.5 of 128, and 404 of 1024.
+    let halves = [red(&mut s, "M400 100L501 100L501 356L400 356Z"), red(&mut s, "M501 100L656 100L656 356L501 356Z")];
+    run(&mut s, "threeD.addGraphic", json!({"name": "Halves", "ids": halves}));
+    let id = run(&mut s, "path.create", json!({"d": "M100 100L356 100L356 356L100 356Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "depth": 20.0}}));
+    let asset = run(&mut s, "assets.add3D", json!({"ids": [id], "format": "usda"}))["assets"][0].as_u64().unwrap();
+    let clear = json!({"stops": [{"offset": 0, "color": "#0000ff", "opacity": 0}, {"offset": 1, "color": "#0000ff", "opacity": 0}]});
+    let both = json!([{"symbol": "Whole"}, {"symbol": "Halves", "face": "back"}]);
+    for (format, fill, graphics, small, full) in
+        [("usda", json!({"color": "#0000ff"}), both, 3, 2), ("obj", json!({"gradient": clear}), json!([{"symbol": "Halves"}]), 4, 3)]
+    {
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        run(&mut s, "paint.setFill", fill);
+        run(&mut s, "effect.setParams", json!({"ids": [id], "index": 0, "params": {"graphics": graphics}}));
+        run(&mut s, "assets.set3DFormat", json!({"assets": [asset], "format": format}));
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len(), small, "{format} at 128");
+        assert_eq!(files(&run(&mut s, "assets.export3D", json!({}))).len(), full, "{format} at the default size");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(crate::cmd::mesh_file_count(d, d.asset(asset).unwrap()), Ok(full), "{format}");
+    }
+}
+
 #[test]
 fn three_d_assets_round_trip_through_the_native_format() {
     let mut s = session();
