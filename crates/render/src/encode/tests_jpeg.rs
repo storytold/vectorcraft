@@ -221,6 +221,7 @@ fn cmyk_exports_keep_the_inks_of_cmyk_colours() {
         })
         .unwrap()
         .to_rgb8();
+    // test-lint: allow all-unguarded a pixel is always three channels
     assert!(back.get_pixel(3, 5).0.iter().all(|v| *v < 60), "black reads back dark: {:?}", back.get_pixel(3, 5));
     let r = back.get_pixel(15, 5).0;
     assert!(r[0] > 180 && r[1] < 90, "red reads back red: {r:?}");

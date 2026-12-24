@@ -179,6 +179,7 @@ fn the_fade_covers_the_pasteboard_and_not_the_boards() {
 #[test]
 fn a_rename_commit_renames_with_the_trimmed_name_and_empty_or_same_sends_nothing() {
     let mut app = app_with(1);
+    assert_eq!(frames_of(&app, false).len(), 1);
     assert!(frames_of(&app, false).iter().all(|f| f.renames));
     commit_artboard_name(&mut app, 0, "  Cover  ");
     assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Cover");

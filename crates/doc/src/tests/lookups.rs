@@ -312,10 +312,12 @@ fn remove_many_keeps_the_cache_whichever_objects_it_removes() {
     assert_eq!(tree_walks() - walks, 0, "after the removals");
     let walked: Vec<_> = left.iter().map(|id| d.walk_index_path(*id)).collect();
     assert_eq!(found, walked);
+    assert_eq!(found.len(), 77);
     assert!(found.iter().all(Option::is_some));
     let middle = [ids[30], ids[45], ids[60], group];
-    let mut gone = ids[..10].iter().chain(&ids[90..]).chain(&middle).chain(&members);
-    assert!(gone.all(|id| d.node(*id).is_none()));
+    let gone: Vec<&NodeId> = ids[..10].iter().chain(&ids[90..]).chain(&middle).chain(&members).collect();
+    assert_eq!(gone.len(), 27);
+    assert!(gone.iter().all(|id| d.node(**id).is_none()));
 }
 
 /// A layer keeps its ruler guides above its art: removing the topmost object moves the guides down,
