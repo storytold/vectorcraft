@@ -7473,6 +7473,22 @@ fn text_document(text: &str) -> String {
     String::from_utf8_lossy(&text_document_bytes(text)).replace('\0', "")
 }
 
+/// The words of the story that each text object of program `text` names, one of `words`, with whether
+/// the text object is in a symbol's definition. Each story of the text document is named once.
+fn named_stories<'a>(text: &str, words: &[&'a str], what: &str) -> Vec<(&'a str, bool)> {
+    let decoded = text_document(text);
+    let mut stories: Vec<(usize, &str)> = words.iter().flat_map(|w| decoded.match_indices(w).map(|(at, _)| (at, *w))).collect();
+    stories.sort_unstable();
+    let stubs: Vec<(usize, usize)> =
+        text.match_indices(" /StoryIndex ,").map(|(at, _)| (at, text[..at].rsplit(['\n', '_']).next().unwrap().parse().unwrap())).collect();
+    assert_eq!(stubs.len(), text.matches("/AI11Text :").count(), "{what}");
+    let mut named: Vec<usize> = stubs.iter().map(|(_, story)| *story).collect();
+    named.sort_unstable();
+    assert_eq!(named, (0..stories.len()).collect::<Vec<_>>(), "{what}: {decoded}");
+    let in_symbol = |at: usize| text[..at].rfind("%AI14_BeginSymbol\n") > text[..at].rfind("%AI10_EndSymbol\n");
+    stubs.into_iter().map(|(at, story)| (stories[story].1, in_symbol(at))).collect()
+}
+
 /// The text document: its section after the document data, ASCII85 on comment lines none of which
 /// is a `%_` line; a stub for each text object, area type and type on a path with their paths.
 #[test]
@@ -8810,6 +8826,7 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
         ("an instance", false),
         ("an instance in an isolated one", false),
         ("an instance in an isolated one", true),
+        ("a tiny instance in an enlarged isolated one", true),
         ("an instance in a brush", false),
         ("an instance in a brush", true),
         ("an instance in the brush of a frame", true),
@@ -8825,6 +8842,15 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
                     // An instance with isolation of its own is written as its symbol's art.
                     doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(placed) });
                     let mut isolated = instance(&mut doc, "Holder", Affine::IDENTITY);
+                    isolated.isolate = true;
+                    isolated
+                }
+                "a tiny instance in an enlarged isolated one" => {
+                    // Too small for an instance by its own matrix, and written about as large as it is
+                    // in the other cases.
+                    let tiny = instance(&mut doc, "Box", Affine::scale(1e-7) * Affine::translate((60.0, 42.0)));
+                    doc.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(tiny) });
+                    let mut isolated = instance(&mut doc, "Holder", Affine::scale(1e7));
                     isolated.isolate = true;
                     isolated
                 }
@@ -8856,12 +8882,12 @@ fn a_mask_left_out_for_the_object_limit_leaves_no_story() {
             let out = export_within(&doc, &opts(), max).unwrap();
             limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
             let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-            let stubs = text.matches("/AI11Text :").count();
-            let decoded = text_document(&text);
             // Each text object names a story of its own, that of the symbol's type included.
-            let (masked, own) = (decoded.matches("Masked words").count(), decoded.matches("Badge").count());
+            let stories = named_stories(&text, &["Masked words", "Badge"], &format!("{what}, typed {typed}, room for {max}"));
+            let masked = stories.iter().filter(|(words, _)| *words == "Masked words").count();
             defined_alone += usize::from(masked == 0 && text.contains("%AI14_BeginSymbol\n(Box)"));
-            assert!(masked <= 1 && masked + own <= stubs, "{what}, typed {typed}, room for {max}: {stubs} stubs, {decoded}");
+            assert!(masked <= 1, "{what}, typed {typed}, room for {max}: {stories:?}");
+            assert!(!stories.contains(&("Masked words", true)), "{what}, typed {typed}, room for {max}: {stories:?}");
         }
         assert!(limited > 0, "{what}, typed {typed}");
         assert_eq!(defined_alone > 0, symbol, "{what}, typed {typed}: a mask left out after its symbol is defined");
@@ -8900,11 +8926,11 @@ fn an_envelope_left_out_for_the_object_limit_leaves_no_story() {
         for max in 1..read {
             let out = export_within(&doc, &opts(), max).unwrap();
             let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-            let stubs = text.matches("/AI11Text :").count();
-            let decoded = text_document(&text);
-            let (bent, own) = (decoded.matches("Bent words").count(), decoded.matches("Badge").count());
+            let stories = named_stories(&text, &["Bent words", "Badge"], &format!("{what}, room for {max}"));
+            let bent = stories.iter().filter(|(words, _)| *words == "Bent words").count();
             defined_alone += usize::from(!text.contains("AIDeformOptionsKey") && text.contains("%AI14_BeginSymbol\n(Box)"));
-            assert!(bent <= 1 && bent + own <= stubs, "{what}, room for {max}: {stubs} stubs, {decoded}");
+            assert_eq!(bent, usize::from(text.contains("AIDeformOptionsKey")), "{what}, room for {max}: {stories:?}");
+            assert!(!stories.contains(&("Bent words", true)), "{what}, room for {max}: {stories:?}");
         }
         assert!(defined_alone > 0, "{what}: an envelope left out after the symbol is defined");
     }

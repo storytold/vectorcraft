@@ -1498,13 +1498,24 @@ impl TextDoc {
         self.frames.len() - 1
     }
 
-    /// Room for a story of type `t` named by `frames` text objects, within what the reader reads
-    /// of a story and of all the text objects' stories together: taken when there is.
-    fn room(&mut self, t: &TextObject, frames: usize) -> bool {
+    /// Room for a story of type `t` named by the text objects `frames`, within what the reader reads
+    /// of a story and of all the text objects' stories together: taken when there is. The reader
+    /// counts the path segments of all the story's frames with its text, once for each text object, and
+    /// in opacity masks and symbols the elements of the text object's path, which are counted
+    /// wherever it is.
+    fn room(&mut self, t: &TextObject, frames: &[&TextObject]) -> bool {
         // The story as written: `\x03` (one byte) for a forced line break, and its last `\r`.
         let len: usize = t.runs.iter().flat_map(|r| r.text.chars()).map(|c| if c == '\u{2028}' { 1 } else { c.len_utf8() }).sum::<usize>() + 1;
-        let total = self.text_bytes.saturating_add(len.saturating_mul(frames));
-        let fits = len <= crate::import::MAX_STORY && frames <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
+        let (mut path_segments, mut elements) = (0usize, 0usize);
+        for path in frames.iter().filter_map(|t| shape(t)) {
+            path_segments = path_segments.saturating_add(segments(&path).map_or(0, |s| s.len()));
+            // Each subpath starts with a move and may end with a close.
+            let of_path = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).map(|sp| sp.segment_count() + 2);
+            elements = of_path.fold(elements, usize::saturating_add);
+        }
+        let stories = len.saturating_add(path_segments).saturating_mul(frames.len());
+        let total = self.text_bytes.saturating_add(stories).saturating_add(elements);
+        let fits = len <= crate::import::MAX_STORY && frames.len() <= crate::import::MAX_FRAMES && total <= crate::import::MAX_TEXT;
         if fits {
             self.text_bytes = total;
         }
@@ -1518,7 +1529,7 @@ impl TextDoc {
     /// frame's matrix, or put into its frame or path, and put into its lengths.
     pub(in crate::ai_editing) fn add(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
         let mark = self.mark();
-        if !self.room(t, 1) {
+        if !self.room(t, &[t]) {
             return None;
         }
         let scale = story_scale(t);
@@ -1622,7 +1633,7 @@ impl TextDoc {
                     members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
                 let (whole, split_differs) = joined(&texts)?;
                 let mark = self.mark();
-                if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
+                if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, &texts) {
                     return None;
                 }
                 let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale));
@@ -1851,6 +1862,25 @@ mod tests {
         doc.set_link(&dots, Some("Style".into()));
         assert!(unlooked(&doc).is_empty());
         assert!(doc.patterns_held(&[&t]));
+    }
+
+    /// The path segments of area type's frame count towards the text limit with its text, and so do the
+    /// elements of its text object's path; point type counts its text alone.
+    #[test]
+    fn the_frame_of_area_type_counts_towards_the_text_limit() {
+        let point = TextObject::point(craft_geom::Point::ZERO, "Hi", CharStyle::default());
+        let mut area = point.clone();
+        let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0));
+        (area.kind, area.xf) = (TextKind::Area { frame }, Affine::IDENTITY);
+        // "Hi" and its last `\r`; the frame's four segments, and its text object's path: a move, four
+        // segments and a close.
+        for (what, t, size) in [("point type", &point, 3), ("area type", &area, 3 + 4 + 6)] {
+            for (left, held) in [(size - 1, false), (size, true)] {
+                let mut doc = TextDoc { text_bytes: crate::import::MAX_TEXT - left, ..TextDoc::default() };
+                assert_eq!(doc.add(t, Affine::IDENTITY).is_some(), held, "{what}, room for {left}");
+                assert_eq!(doc.stories.len(), usize::from(held), "{what}, room for {left}");
+            }
+        }
     }
 
     /// A style's font resolved through [`ResolvedFonts`], the first time and again, is the font

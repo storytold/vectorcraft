@@ -1312,7 +1312,7 @@ impl<'a> Writer<'a> {
         }
         let resources = self.resource_symbols();
         let mut placed = std::mem::take(&mut self.placed_symbols);
-        let asks = |n: &Node, symbol: &str, xf: Affine| self.needs_definition(n, symbol, xf);
+        let asks = |n: &Node, symbol: &str| self.may_need_definition(n, symbol);
         let asked = symbols::asked_symbols(self.symbol_doc, art, &asks, &resources, &mut placed);
         self.placed_symbols = placed;
         for symbol in asked {
@@ -1325,7 +1325,7 @@ impl<'a> Writer<'a> {
     fn define_placed_symbols(&mut self, art: &Node) {
         let resources = self.resource_symbols();
         let mut inline = std::mem::take(&mut self.inline_symbols);
-        let asked = symbols::asked_symbols(self.symbol_doc, art, &|_, _, _| true, &resources, &mut inline);
+        let asked = symbols::asked_symbols(self.symbol_doc, art, &|_, _| true, &resources, &mut inline);
         self.inline_symbols = inline;
         for symbol in asked {
             self.define_symbol(symbol);
@@ -1345,7 +1345,7 @@ impl<'a> Writer<'a> {
         let no_brushes = symbols::ResourceSymbols { doc: Some(self.doc), names: names.clone(), ..Default::default() };
         if !names.is_empty() {
             let library = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(self.doc));
-            let asks = |n: &Node, symbol: &str, xf: Affine| self.needs_definition(n, symbol, xf);
+            let asks = |n: &Node, symbol: &str| self.may_need_definition(n, symbol);
             let mut known = vectorcraft_brush::Known::new();
             let mut drawn = |symbol: &str| names.get(symbol).copied().filter(|s| !vectorcraft_brush::draws_brushed(doc, (false, *s), &mut known));
             for brush in &library {
