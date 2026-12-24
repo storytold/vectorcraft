@@ -11282,10 +11282,14 @@ Layers panel menu) saves the tile art into the pattern and leaves the mode, as `
 An edit that would make the tile art paint the pattern being edited is refused with "a pattern can't paint its own
 tile" and changes nothing: `paint.setFill {swatch}` with the pattern's own swatch, for example, or art that uses the
 pattern through another pattern, a symbol (an inline graphic in type or a graphic on a 3D object included), a graph
-design or a brush. New art in the tile is refused the same way when it would take the pattern as its fill or stroke; pick
-another paint first. Art that does not take the pattern is drawn: `shape.line` without `fill` makes an unfilled line, so
-it is refused only while the stroke for new art is the pattern. Art outside the tile can take the pattern. A tile that
-already paints its own pattern when it is opened can still be edited, so the paint can be taken out.
+design or a brush. New art in the tile is refused the same way when any fill, stroke or effect it takes would paint the
+pattern, directly or through one of these. A fill or stroke picked for new art replaces only the paint of the top fill or
+stroke of a new path. When new art takes its look from a graphic style, or from the selected object with New Art Has
+Basic Appearance off, the brushes, the effects and the lower fills and strokes of that look stay, and new type takes the
+look without the picked paints. `paint.default` with nothing selected goes back to the document's default look (see New
+art). `shape.line` without `fill` leaves out only the top fill, so it is drawn when that fill is all that uses the
+pattern. Art outside the tile can take the pattern. A tile that already paints its own pattern when it is opened can
+still be edited, so the paint can be taken out.
 
 `object.pattern.make {name?}`, `object.pattern.saveCopy {name?}` and `pattern.options {newName?}` trim the white space
 around the name they are given. The first two number a name that a pattern, a swatch or a color group has ("Dots 2"),
