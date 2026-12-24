@@ -308,7 +308,9 @@ fn a_leading_off_by_rounding_marks_no_override() {
     let set = |app: &mut VectorcraftApp, leading: f64| {
         app.run("text.setStyle", json!({"leading": leading})).unwrap();
         let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
-        assert!(t.runs.iter().all(|r| r.style.leading == Some(leading)), "{leading} is stored as given");
+        let mut leadings: Vec<_> = t.runs.iter().map(|r| r.style.leading).collect();
+        leadings.dedup();
+        assert_eq!(leadings, [Some(leading)], "{leading} is stored as given");
     };
     let rounded = 30.0_f64.next_up();
     for (leading, expected) in [(rounded, false), (30.01, true)] {
