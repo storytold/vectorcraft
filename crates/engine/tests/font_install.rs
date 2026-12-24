@@ -122,6 +122,13 @@ fn refusals(dir: &Path) {
     for id in [INSTALL, REMOVE] {
         assert!(vectorcraft_engine::script::refused_to_scripts(id), "{id}");
     }
+    // What a dialog previews may still be canceled, and is not installed.
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 0, "dy": 30})).unwrap();
+    assert_eq!(s.execute(INSTALL, &json!({})).unwrap()["changed"], false);
+    if s.in_interaction() {
+        s.cancel_interaction().unwrap();
+    }
     assert_eq!(files(dir), before);
 
     // Another style whose file was changed outside the app is not dropped by an install.

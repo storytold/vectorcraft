@@ -271,7 +271,7 @@ impl OwnFonts {
 const LOCK: &str = ".vectorcraft.lock";
 
 /// How long [`lock`] waits, and how often it looks.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+const LOCK_WAIT: Duration = Duration::from_secs(3);
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// Waits for another process of this app that installs or removes a font: an install reads the family's other styles and
@@ -405,13 +405,14 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     check_option_names(p)?;
     not_confined(INSTALL)?;
     let fonts = own_fonts(session, INSTALL)?;
-    let st = session.doc()?;
+    // Not what a dialog previews: the preview may still be canceled.
+    let doc = session.doc()?.history_document();
     let FontOptions { family, sequence, pairs, baseline, auto_space, margin, features, .. } =
-        parse_font_options(p, st.doc.unknown.get(KEY), INSTALL, false, false)?;
+        parse_font_options(p, doc.unknown.get(KEY), INSTALL, false, false)?;
     let family = family.filter(|name| !name.trim().is_empty()).ok_or_else(|| bad(INSTALL, "Specify a font family."))?;
     let (style, bearings) = (features.style, features.true_type_bearings);
     let (build, glyphs) = (|| {
-        let mut letters = collect_with_metrics(&st.doc, sequence, baseline, auto_space, margin, &features, format_of(bearings))?;
+        let mut letters = collect_with_metrics(doc, sequence, baseline, auto_space, margin, &features, format_of(bearings))?;
         features.apply(&mut letters)?;
         let glyphs = letters.len() + letters.named_glyphs.len();
         Ok((Build::new(&letters, family, pairs, style, bearings)?, glyphs))
@@ -422,8 +423,10 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     let mut report = json!({
         "family": build.family, "style": style, "format": build.format, "glyphs": glyphs, "changed": installed == Ok(Installed::Changed),
     });
-    // A failed update can still have changed the store, for one when only the copies for other programs failed.
-    if installed == Ok(Installed::Changed) || (installed.is_err() && fonts.generation() != before) {
+    // A failed update can still have changed the store, for one when only the copies for other programs failed. The same
+    // build may have been installed by another process after the last scan.
+    let unlisted = installed.is_ok() && !vectorcraft_text::FontDb::global().has_family(&build.family);
+    if unlisted || fonts.generation() != before {
         take_up_fonts(session, &mut report)?;
     }
     if fonts.copies_are_behind(&build.family) {

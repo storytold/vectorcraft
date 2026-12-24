@@ -235,11 +235,13 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
         studio.install.keep = None;
         return;
     };
-    // Without worker threads an update would stop the window.
-    if studio.install.running.is_some() || !studio.install.changed || app.jobs().runs_inline() {
+    if !studio.install.installed(&fonts, &studio.family, studio.features.style) {
+        // Removed by a command or from another drawing.
+        studio.install.keep = None;
         return;
     }
-    if !studio.install.installed(&fonts, &studio.family, studio.features.style) {
+    // Without worker threads an update would stop the window.
+    if studio.install.running.is_some() || !studio.install.changed || app.jobs().runs_inline() {
         return;
     }
     // A dialog's preview may still be canceled.
@@ -263,7 +265,8 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
 /// when the app quits.
 fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, job: Asked, caller: Caller, automatic: bool) {
     let Some(state) = app.session.active().filter(|state| studio.uid == Some(state.uid)) else { return };
-    let (uid, doc) = (state.uid, state.doc.clone());
+    // Not what a dialog previews: the preview may still be canceled.
+    let (uid, doc) = (state.uid, state.history_document().clone());
     let updated = studio.install.installed(&fonts, &studio.family, studio.features.style);
     let ticket = Arc::new(AtomicBool::new(false));
     let report = Report { uid, ticket: Arc::downgrade(&ticket), automatic, updated, generation: fonts.generation(), fonts: fonts.clone() };
@@ -676,6 +679,15 @@ mod tests {
         settle(&mut panel);
         assert!(!fonts.installed("Proof", Style::Regular));
         assert!(panel.shows("Install") && !panel.shows(KEEP));
+
+        // Installed again, and removed by this process outside the window: the checkbox does not come back checked.
+        click(&mut panel, "Install");
+        panel.click(KEEP);
+        settle(&mut panel);
+        fonts.remove(Caller::User, "Proof", Style::Regular).unwrap();
+        settle(&mut panel);
+        click(&mut panel, "Install");
+        assert!(panel.app().ui.font_studio.as_ref().unwrap().install.keep.is_none());
     }
 
     #[test]

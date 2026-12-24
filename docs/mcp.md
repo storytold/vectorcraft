@@ -501,6 +501,7 @@ in the other apps that read the store. It is a TTF, or an OTF when the drawing k
 - **Remove Installed Font** takes the font out of the store.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
+- A change that a dialog previews is left out until you confirm it.
 - A font that does not pass the checks is not installed, and the font installed before stays.
 - A family name that another installed font has is refused.
 - Each drawing installs one style of its family, and the family's other installed styles stay. After a change of
