@@ -62,6 +62,7 @@ mod import_scan;
 mod import_shading;
 mod import_syllables;
 mod import_text;
+mod import_transfer;
 mod lab_spot;
 mod linearize;
 mod marks;

@@ -170,11 +170,17 @@ pub(crate) fn transfer_pdf(low: &str, high: &str) -> Vec<u8> {
 }
 
 pub(crate) fn transfer_contract() {
-    for (low, high, expected) in [("0.5001", "0.5", false), ("1", "0", true), ("0", "1", false)] {
+    for (low, high, expected) in [("0.5001", "0.5", None), ("1", "0", Some(true)), ("0", "1", Some(false))] {
         let report = import_with_report(&transfer_pdf(low, high), &ImportOptions::default()).unwrap();
-        let mut inverted = vec![];
-        report.document.walk(|node| inverted.extend(node.extras().mask.as_ref().map(|mask| mask.invert)));
-        assert_eq!(inverted, [expected], "sampled endpoints C0={low}, C1={high}");
+        let (mut inverted, mut opacity) = (vec![], 1.0);
+        report.document.walk(|node| {
+            inverted.extend(node.extras().mask.as_ref().map(|mask| mask.invert));
+            opacity *= node.opacity;
+        });
+        assert_eq!(inverted, Vec::from_iter(expected), "sampled endpoints C0={low}, C1={high}");
+        // One value for all is not a mask but an opacity.
+        let shown = if expected.is_none() { 0.5 } else { 1.0 };
+        assert!((opacity - shown).abs() < 0.01, "C0={low}, C1={high}: {opacity}");
     }
 }
 
