@@ -492,6 +492,28 @@ fn hidden_rendered_members_give_no_warning() {
     }
 }
 
+/// A rendered 3D effect on a hidden fill draws nothing, so neither the member nor the group around it has a
+/// warning for it.
+#[test]
+fn a_rendered_effect_on_a_hidden_fill_gives_no_warning() {
+    let params = serde_json::json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let doc_with = |shown: bool| {
+        let mut member = square_with(3, vec![]);
+        let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut member.appearance.items[0] else { panic!("the fill") };
+        fill.effects.push(effect(crate::solids::EXTRUDE, params.clone()));
+        fill.visible = shown;
+        let mut d = doc();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), offset_10())).unwrap();
+        d
+    };
+    let of_group = |d: &Document| crate::members_rendered_warning(d, d.node(NodeId(10)).unwrap());
+    assert_eq!(of_group(&doc_with(true)).as_deref(), Some(crate::rendered::PATHS_ONLY));
+    let hidden = doc_with(false);
+    assert_eq!(of_group(&hidden), None);
+    assert_eq!(crate::rendered_warning(&hidden, hidden.node(NodeId(3)).unwrap()), None);
+}
+
 /// The 3D art of the members keeps to one total of objects. When a member has no room, no more 3D art is built
 /// and the group draws as it does with its members' 3D effects after its own.
 #[test]

@@ -61,10 +61,10 @@ pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Op
     (holds_members && doc.is_visible(n.id) && draws_faces(doc, n)).then(|| PATHS_ONLY.into())
 }
 
-/// Does `n` or a fill or stroke of it have a visible 3D effect in rendered mode?
+/// Does `n` or a visible fill or stroke of it have a visible 3D effect in rendered mode?
 fn renders(n: &Node) -> bool {
     let rendered = |fx: &vectorcraft_doc::Effect| fx.visible && crate::renders_image(fx);
-    n.appearance.effects.iter().any(rendered) || n.appearance.items.iter().any(|i| i.effects().iter().any(rendered))
+    n.appearance.effects.iter().any(rendered) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(rendered))
 }
 
 /// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.

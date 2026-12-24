@@ -11627,8 +11627,8 @@ in opacity masks, in `linkedSampledSymbols` and include a `warning` when this ha
 final IDs after applying effects that make copies. When Object Expand also expands a group around the Repeater that has
 a geometry effect, a sampled copy with a geometry effect on its own topmost fill or stroke becomes the editable art it
 draws there, provided that fill or stroke is visible and above 0% opacity; it stays linked when only the Repeater is
-expanded. In such a group these copies still stay linked: a copy with geometry effects on hidden or 0% opacity fills and
-strokes only; a copy
+expanded. In such a group these copies still stay linked: a copy whose geometry effects are on fills and strokes at 0%
+opacity (one whose effects are all on hidden fills and strokes becomes editable art without them in either case); a copy
 whose linked opacity mask, or that of an object in its art, holds an image, a symbol instance, a live object or type
 with inline graphics (a disabled mask counts too); a copy with an image in its art that has a linked opacity mask; a
 copy of a symbol inside that symbol's own art; and the copies past the 262,144 objects that the art of such copies and
