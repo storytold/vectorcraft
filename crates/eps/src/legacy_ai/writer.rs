@@ -1039,7 +1039,8 @@ impl<'a> Writer<'a> {
     /// rotated characters among them, which keeps their rotation). The node supplies the type
     /// path and excludes its paint when the text is attached to perspective.
     fn text(&mut self, n: &Node, t: &TextObject) {
-        if !invertible(t.xf) {
+        // A tile's placement can enlarge type whose own transform is nearly flat.
+        if !invertible(t.xf) && !invertible(self.to_art * t.xf) {
             return;
         }
         // Written as text or as outlines, the type keeps its drawn sizes but not the setting.
