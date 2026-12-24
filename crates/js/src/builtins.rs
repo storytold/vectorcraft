@@ -72,15 +72,21 @@ fn native_with_prefix(
     Ok(o)
 }
 
-/// A built-in function object that may wait for the host ([`crate::interp::Pause`]), defined as
-/// `name` on `on` the way [`method`] defines one.
-pub(crate) fn pausable_method(interp: &mut Interp, on: ObjId, name: &'static str, f: crate::interp::PausableFn, length: u32) -> JsResult<()> {
+/// A built-in function object that may call the host or a script's function partway
+/// ([`crate::interp::Pause`]).
+pub(crate) fn pausable(interp: &mut Interp, name: &'static str, f: crate::interp::PausableFn, length: u32) -> JsResult<ObjId> {
     let proto = interp.intrinsics.function_proto;
-    let m = alloc(interp, Class::Function(Func::Pausable { f, name }), Some(proto));
-    interp.define(m, key("length"), Prop::Data { value: Value::Number(f64::from(length)), flags: 0 })?;
+    let o = alloc(interp, Class::Function(Func::Pausable { f, name }), Some(proto));
+    interp.define(o, key("length"), Prop::Data { value: Value::Number(f64::from(length)), flags: 0 })?;
     if interp.builtin_names {
-        es2015_native(interp, m, Some(name))?;
+        es2015_native(interp, o, Some(name))?;
     }
+    Ok(o)
+}
+
+/// A [`pausable`] function defined as `name` on `on` the way [`method`] defines one.
+pub(crate) fn pausable_method(interp: &mut Interp, on: ObjId, name: &'static str, f: crate::interp::PausableFn, length: u32) -> JsResult<()> {
+    let m = pausable(interp, name, f, length)?;
     interp.define(on, key(name), Prop::Data { value: Value::Object(m), flags: HIDDEN })
 }
 
@@ -89,7 +95,7 @@ pub(crate) fn pausable_method(interp: &mut Interp, on: ObjId, name: &'static str
 /// configurable: the name it is installed under, with `get ` or `set ` before it for an accessor's
 /// function, and `""` for `Function.prototype`. A realm does this once, at the start of its first
 /// run with [`crate::Options::es2015`], under the limits set for that run; [`native`] and
-/// [`pausable_method`] do it for the functions made after that. The bytes of the new properties
+/// [`pausable`] do it for the functions made after that. The bytes of the new properties
 /// are checked against the heap limit first: when they do not fit, nothing changes and the error
 /// is returned, and the next run with the option tries again.
 pub(crate) fn es2015_names(interp: &mut Interp) -> JsResult<()> {

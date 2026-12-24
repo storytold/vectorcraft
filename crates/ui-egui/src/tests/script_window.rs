@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_engine::script::{UiEvent, UiKind, UiValue};
 
 use super::script_dialogs::{app, frame, is_open, key, open_id, pump};
-use crate::dialogs::script_run::{CLOSE_KIND, CloseQuestion, GROWTH_KIND, GrowthQuestion, ScriptNotice, with_host};
+use crate::dialogs::color_picker;
+use crate::dialogs::script_run::{CLOSE_KIND, CloseQuestion, GROWTH_KIND, GrowthQuestion, NOTICE_KIND, ScriptNotice, with_host};
 use crate::dialogs::script_window::{self, KIND, Queued, ScriptWindow, with_window};
 use crate::{VectorcraftApp, menus, script_runs};
 
@@ -221,25 +222,65 @@ fn a_dialog_function_after_show_opens_its_own_dialog() {
     assert!(app.session.script_dialog().is_some());
 }
 
+/// Polls the run until `open` finds the question it waits at.
+fn until_open(app: &mut VectorcraftApp, open: impl Fn(&VectorcraftApp) -> bool) {
+    for _ in 0..10_000 {
+        script_runs::poll(app);
+        if open(app) {
+            return;
+        }
+        assert!(app.session.script_running(), "the run ended without its question");
+    }
+    panic!("the run's question did not open");
+}
+
 #[test]
-fn an_alert_from_a_handler_ends_the_run_and_closes_the_dialog() {
+fn an_alert_from_a_handler_opens_over_the_dialog_which_then_goes_on() {
     let mut app = app();
     start(
         &mut app,
         "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var b = w.add('button', undefined, 'Tell'); \
-        b.onClick = function () { alert('told'); }; w.add('button', undefined, 'OK'); vc.log([w.show(), e.text]);",
+        b.onClick = function () { alert('told'); e.text += '!'; }; w.add('button', undefined, 'OK'); vc.log([w.show(), e.text]);",
     );
     assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
     type_text(&app, 1, "typed");
     give(&mut app, json!({"event": "click", "control": "Tell"})).unwrap();
     assert!(until_window(&mut app), "the script takes the typed text first");
     step(&mut app, Vec::new());
-    assert!(!until_window(&mut app), "the handler's alert ends the run");
-    let report = app.session.script_report().unwrap();
-    assert!(report["message"].as_str().is_some_and(|m| m.contains("alert: a dialog cannot open inside a callback")), "{report}");
-    assert!(!is_open::<ScriptWindow>(&app) && !is_open::<ScriptNotice>(&app), "no dialog of the run stays open");
+    until_open(&mut app, is_open::<ScriptNotice>);
+    assert!(is_open::<ScriptWindow>(&app), "the dialog stays open under the alert");
+    assert!(app.session.script_window().is_none(), "the dialog takes no event while its handler waits");
+    assert!(super::script_dialogs::confirm(&mut app, NOTICE_KIND));
+    assert!(until_window(&mut app), "the dialog waits again once the handler has returned");
+    assert!(!is_open::<ScriptNotice>(&app));
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "typed!"]]));
+    assert!(!is_open::<ScriptWindow>(&app));
+}
+
+#[test]
+fn the_color_picker_of_a_handler_opens_over_the_dialog() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'Pick'); var c = new RGBColor(); c.red = 255; \
+        b.onClick = function () { b.text = 'red ' + app.showColorPicker(c).red; }; w.add('button', undefined, 'OK'); vc.log([w.show(), b.text]);",
+    );
+    assert!(until_window(&mut app));
     step(&mut app, Vec::new());
-    assert!(!crate::dialogs::script_run::busy(&app), "the next frame takes down the dialog's window");
+    give(&mut app, json!({"event": "click", "control": "Pick"})).unwrap();
+    until_open(&mut app, |app| color_picker::script_picker(app).is_some());
+    assert!(is_open::<ScriptWindow>(&app), "the dialog stays open under the picker");
+    let id = color_picker::script_picker(&app).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+    color_picker::pump(&mut app, &ctx);
+    assert!(until_window(&mut app), "the dialog waits again");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "red 255"]]));
 }
 
 #[test]

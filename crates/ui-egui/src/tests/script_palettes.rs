@@ -5,8 +5,8 @@
 use serde_json::json;
 use vectorcraft_engine::script::{UiEvent, UiKind, UiValue};
 
-use super::script_dialogs::{app, is_open};
-use crate::dialogs::script_run::ScriptNotice;
+use super::script_dialogs::{app, confirm, is_open};
+use crate::dialogs::script_run::{NOTICE_KIND, ScriptNotice};
 use crate::script_palettes::{self, PaletteWindow, with_palette};
 use crate::{VectorcraftApp, menus, script_runs};
 
@@ -719,6 +719,30 @@ fn a_click_waiting_behind_a_run_at_its_dialog_asks_for_no_frames() {
     let delay = settled_delay(&mut app);
     assert_eq!(delay, std::time::Duration::MAX, "the waiting click asks for no frames, now or later, while the run waits for its answer");
     assert_eq!(app.session.script_palette_events_waiting(), 1, "the click still waits");
+}
+
+#[test]
+fn a_confirm_from_a_palette_s_button_opens_and_answers_the_handler() {
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine tools\nvar p = new Window('palette'); var go = p.add('button', undefined, 'Go'); \
+         go.onClick = function () { vc.log(confirm('Go?')); }; p.show();",
+    );
+    give(&app, id, UiEvent::Click(1));
+    follow(&mut app);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if is_open::<ScriptNotice>(&app) {
+            break;
+        }
+    }
+    assert!(is_open::<ScriptNotice>(&app), "the confirm opens beside the palette");
+    assert!(confirm(&mut app, NOTICE_KIND));
+    run_to_end(&mut app);
+    follow(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!([true]));
+    assert!(with_palette(&app, id, |_| ()).is_some(), "the palette stays open");
 }
 
 /// Runs the app's ticks until one asks for no later frame, at most five. → the last one's delay.

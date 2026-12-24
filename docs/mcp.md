@@ -6459,7 +6459,8 @@ gives the default button's answer. Escape gives Cancel for a prompt, No for a co
 dialog also has Stop, which ends the run as `script.stop` does and puts back every document. A dialog can open only
 from the script's own code: called inside a callback of a built-in function such as `Array.prototype.forEach`, a
 getter, a `toString` conversion or a file `$.evalFile` runs, it throws an `Error`. The code of an `#include` file
-is part of the script's own code, and its dialogs open as the script's do. Quitting while a dialog waits asks whether to stop the
+is part of the script's own code, and its dialogs open as the script's do. So are the handlers and listeners of a
+ScriptUI window or control, unless one of those callbacks started them. Quitting while a dialog waits asks whether to stop the
 script, and Cancel shows the dialog again with the text typed so far. In the app, `ui.dialog.confirm` answers the
 open dialog (kind `scriptDialog`) with its `answer` field (`ok`, `yes`, `no`, `cancel` or `stop`), or with the
 default button's answer when `answer` is left out. A prompt's `value` longer than 16 KiB is an error, and the
@@ -6549,8 +6550,8 @@ controls. `vc.api.has("scriptui")` is true. A script builds a modal dialog and s
   getter changes the list or container while `remove(text)` looks for a match, `remove` throws an `Error` and
   removes nothing. The dialog has `defaultElement`, `cancelElement`, `close([result])`, `hide()` and `update()`.
   `center()`, `layout.layout()` and `layout.resize()` do nothing.
-- `update()` on the showing dialog, or on a group or panel in it, runs without an error and does nothing more: a handler
-  runs to its end before the app draws again, so the dialog shows the handler's changes when the handler
+- `update()` on the showing dialog, or on a group or panel in it, runs without an error and does nothing more: the
+  dialog shows a handler's changes when the handler
   returns, and a progress bar that a handler moves shows only its last value. On a window that is not showing
   it throws an `Error`, and on a control that is not a container it throws a `TypeError`. It does not take the
   person's clicks or changes: the dialog takes them once the running handler returns, so a loop that waits for
@@ -6590,9 +6591,11 @@ capture do not keep it from closing (VectorCraft's own rule). `onClose` runs bef
 returning `false` keeps it open. The default button is `defaultElement`, else a button named or titled OK, and the
 cancel button is `cancelElement`, else a button named or titled Cancel, in any case; a button found by its name or
 title counts only while it is enabled and visible. A `show()` inside a handler while a dialog is showing, or of a
-dialog that is showing, throws an `Error`. In the app, a `show()` inside a callback of a built-in function, a handler
-that `notify` runs included, also throws an `Error`, and so do `alert`, `confirm`, `prompt` and the file dialogs called
-from a handler; in a run with nobody to ask, such a `show()` takes a `window` answer, and `alert`, `confirm` and
+dialog that is showing, throws an `Error`. A handler can call `alert`, `confirm`, `prompt`, `app.showColorPicker` and
+the file dialogs: in the app each opens over the dialog, which takes no event until the handler has returned
+(https://web.archive.org/web/20140717092236/http://wwwimages.adobe.com/content/dam/Adobe/en/devnet/scripting/pdfs/javascript_tools_guide.pdf,
+pages 74 and 75). In the app, a `show()` inside a callback of a built-in function such as `forEach` throws an `Error`;
+in a run with nobody to ask, it takes a `window` answer, and `alert`, `confirm` and
 `prompt` in a handler take their answers from `answers`. A shown dialog can be shown again after it closes.
 
 `show()` checks the dialog: at most 512 controls, nested at most 16 deep, 1,024 list items in all and 16 KiB of
@@ -6706,10 +6709,10 @@ the same controls, handlers and limits:
   hands it to the engine under different automation roots. Each deferred event runs in its recorded scope within
   the scope in force when its run starts. Each one is checked against the palette as the script and the
   handlers before it left it, as an event's own run would be, so a click on a control that an earlier handler
-  disabled, hid or removed runs no handler. In the app, an `update()` in the script's own code then
-  pauses the run so the app draws the palette as it is, at most once every 16 ms of the run's time
+  disabled, hid or removed runs no handler. In the app, an `update()` in the script's own code, the handler of an
+  event that has a run of its own included, then pauses the run so the app draws the palette as it is, at most once every 16 ms of the run's time
   (VectorCraft's own interval); an `update()` within the same 16 ms does not pause the run, and the app draws
-  its changes at the next pause or when the run ends. An `update()` in a handler, in a callback of a built-in
+  its changes at the next pause or when the run ends. An `update()` in a handler that another `update()` runs, in a callback of a built-in
   function such as `forEach`, in a getter or in a conversion does not pause the run, since the run cannot
   pause there, and on the web `update()` does not pause the run; the app draws those changes when the run ends.
   On a palette that `hide()` hid, or that is not shown, it throws an `Error`; setting the palette's `visible`
@@ -6743,8 +6746,11 @@ the same controls, handlers and limits:
   plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and the click or close
   given with it is dropped: correct the text, then click or close again. An error in a handler that ends its run fails that run like any failed run, puts the
   documents back, and leaves the palette open. A handler that a palette's `update()` runs throws its error from
-  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
-  handler; with nobody to ask, a handler's run has no `answers` and ends at the first of them.
+  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, a handler can open
+  `alert`, `confirm`, `prompt`, `app.showColorPicker`, a file dialog and a dialog's `show()`: its run waits for the
+  answer, and the events given to a palette meanwhile, a close included, wait until that run ends. The Stop button of
+  a dialog that has one, and `script.stop`, end the run and put its documents back. A handler that a palette's `update()` runs cannot wait, and those
+  calls throw an `Error` there. With nobody to ask, a handler's run has no `answers` and ends at the first dialog.
 - A session keeps at most 16 palettes, shown or hidden, past which `show()` throws a `RangeError`, and at most 64
   waiting events, past which an event is refused. Hiding or closing a palette drops its waiting events. These
   limits are VectorCraft's own.

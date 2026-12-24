@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::script::files::{PickAnswer, PickerKind};
 use crate::script::palettes::{MAX_PALETTES, MAX_WAITING};
 use crate::script::scriptui::PALETTE_NEEDS_ENGINE;
-use crate::script::{DialogAnswer, SETTLE_FAILS, TEST_ELAPSED, UiEvent, Waiting};
+use crate::script::{DialogAnswer, SETTLE_FAILS, TEST_ELAPSED, UiEvent, UiValue, Waiting};
 use crate::*;
 
 /// One open document with one rectangle.
@@ -55,6 +56,31 @@ fn only_palette(s: &Session) -> u64 {
     let list = s.script_palettes();
     assert_eq!(list.len(), 1, "{list:?}");
     list[0].id
+}
+
+const RECTANGLE: &str = "vc.run('shape.rectangle', {x: 20, y: 0, width: 5, height: 5});";
+
+/// Shows a palette `p` in the engine `asks`, whose button `b` (control 1) runs `handler`, in the app.
+fn asking(s: &mut Session, handler: &str) -> u64 {
+    run_in_app(
+        s,
+        &format!(
+            "#targetengine asks\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); b.onClick = function () {{ {handler} }}; p.show();"
+        ),
+    );
+    only_palette(s)
+}
+
+/// Clicks control 1 of the palette `id` and pumps its run to its end, or to a dialog (`None`).
+fn click(s: &mut Session, id: u64) -> Option<Result<Value>> {
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+    pump(s)
+}
+
+/// The art of the document, to compare.
+fn art(s: &Session) -> String {
+    format!("{:?}", s.documents()[0].doc.layers)
 }
 
 #[test]
@@ -216,7 +242,7 @@ fn update_drops_a_waiting_click_on_a_control_an_earlier_handler_disabled() {
 }
 
 #[test]
-fn update_in_a_handler_does_not_pause_the_run() {
+fn update_in_a_handler_pauses_the_run_so_the_app_draws_the_palette() {
     TEST_ELAPSED.set(Some(Duration::ZERO));
     let mut s = one_doc();
     run_in_app(
@@ -228,8 +254,17 @@ fn update_in_a_handler_does_not_pause_the_run() {
     let id = only_palette(&s);
     assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added));
     assert!(s.script_palette_start().expect("the click starts its run").is_ok());
-    let report = s.script_pump().expect("the handler's run ends without a pause after the handler").unwrap();
+    let bar = |s: &Session| s.script_palettes()[0].dialog.nodes[1].value;
+    for _ in 0..100 {
+        assert!(s.script_pump().is_none(), "the handler pauses at its first update()");
+        if bar(&s) > 0.0 {
+            break;
+        }
+    }
+    assert_eq!(bar(&s), 1.0);
+    let report = pump(&mut s).expect("the handler ended").unwrap();
     assert_eq!(report["log"], json!(["done"]));
+    assert_eq!(bar(&s), 3.0);
     TEST_ELAPSED.set(None);
 }
 
@@ -1036,19 +1071,184 @@ fn an_erroring_handler_ends_its_run_and_leaves_the_palette_open() {
 }
 
 #[test]
-fn a_dialog_in_a_handler_throws_in_the_app() {
+fn a_confirm_in_a_handler_waits_and_its_answer_reaches_the_script() {
+    for answer in [true, false] {
+        let mut s = one_doc();
+        let id = asking(&mut s, "vc.log(confirm('Sure?')); vc.log(prompt('Name', 'a')); vc.log(this === b);");
+        assert!(click(&mut s, id).is_none());
+        assert_eq!(s.script_dialog().unwrap().message, "Sure?");
+        assert!(s.script_answer(DialogAnswer::Confirm(answer)));
+        assert!(pump(&mut s).is_none(), "the prompt waits too");
+        assert!(s.script_answer(DialogAnswer::Prompt(Some("Ann".into()))));
+        assert_eq!(pump(&mut s).expect("the handler ended").unwrap()["log"], json!([answer, "Ann", true]));
+        assert_eq!(only_palette(&s), id, "the palette stays open");
+    }
+}
+
+#[test]
+fn a_dialog_window_in_a_handler_opens_and_takes_its_events() {
     let mut s = one_doc();
-    run_in_app(
+    let id = asking(
         &mut s,
-        "#targetengine tools\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
-         b.onClick = function () { try { confirm('Sure?'); } catch (e) { vc.log('confirm'); } \
-         try { var d = new Window('dialog'); d.add('button', undefined, 'OK'); d.show(); } catch (e) { vc.log('dialog'); } }; p.show();",
+        "var d = new Window('dialog'); var name = d.add('edittext', undefined, 'a'); var ok = d.add('button', undefined, 'OK'); \
+         name.onChange = function () { vc.log(confirm('Use ' + name.text + '?')); }; b.text = d.show() + ' ' + name.text;",
     );
+    assert!(click(&mut s, id).is_none());
+    s.script_window_answer(UiEvent::Change(1, UiValue::Text("Ann".into()))).unwrap();
+    assert!(pump(&mut s).is_none(), "the dialog's own handler asks as well");
+    assert_eq!(s.script_dialog().unwrap().message, "Use Ann?");
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    assert!(pump(&mut s).is_none());
+    s.script_window_answer(UiEvent::Click(2)).unwrap();
+    assert_eq!(pump(&mut s).expect("the handler ended").unwrap()["log"], json!([true]));
+    assert_eq!(s.script_palettes()[0].dialog.nodes[1].text, "1 Ann", "the palette shows what the handler left");
+}
+
+#[test]
+fn a_file_dialog_in_a_handler_allows_only_what_is_picked_and_only_for_that_event() {
+    let base = std::env::temp_dir().join(format!("vc-script-palette-pick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("main")).unwrap();
+    std::fs::create_dir_all(base.join("away")).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
+    let path = |name: &str| base.join("away").join(name).to_string_lossy().into_owned();
+    std::fs::write(path("a.txt"), "hello").unwrap();
+    std::fs::write(path("b.txt"), "other").unwrap();
+    let main = base.join("main/main.jsx");
+    let source = format!(
+        "#targetengine picks\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Read'); \
+         function read(path) {{ var f = new File(path); return f.open('r') ? f.read() : 'refused'; }} \
+         b.onClick = function () {{ var before = read({a:?}); var f = File.openDialog('p'); \
+         vc.log([before, f && read(f.fsName), read({b:?}), Folder.selectDialog('q')]); }}; p.show();",
+        a = path("a.txt"),
+        b = path("b.txt"),
+    );
+    std::fs::write(&main, source).unwrap();
+    let mut s = Session::new();
+    s.attach_script_data(base.join("settings/Script Data"));
+    s.script_frames = true;
+    assert_eq!(s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap()["running"], true);
+    pump(&mut s).expect("the run ended").unwrap();
     let id = only_palette(&s);
+    let until_picker = |s: &mut Session| {
+        for _ in 0..10_000 {
+            if s.script_picker().is_some() {
+                return;
+            }
+            assert!(s.script_pump().is_none(), "the handler waits at its file dialog");
+        }
+        panic!("the file dialog did not open");
+    };
+    for (answer, read) in [(PickAnswer::Allow { paths: vec![path("a.txt")], always: false }, json!("hello")), (PickAnswer::Deny, Value::Null)] {
+        assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+        assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+        until_picker(&mut s);
+        assert_eq!(s.script_picker().unwrap().kind, PickerKind::Open);
+        assert!(s.script_pick(answer));
+        until_picker(&mut s);
+        assert_eq!(s.script_picker().unwrap().kind, PickerKind::Folder);
+        assert!(s.script_pick(PickAnswer::Deny));
+        let report = pump(&mut s).expect("the handler ended").unwrap();
+        assert_eq!(report["log"], json!([["refused", read, "refused", null]]));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_handler_with_a_dialog_is_one_undo_step() {
+    let mut s = one_doc();
+    let id = asking(&mut s, &format!("{RECTANGLE} if (confirm('More?')) {{ {RECTANGLE} }}"));
+    let (steps, before) = (s.documents()[0].history.undo.len(), art(&s));
+    assert!(click(&mut s, id).is_none());
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    pump(&mut s).expect("the handler ended").unwrap();
+    assert_eq!(s.documents()[0].doc.layers[0].children().unwrap().len(), 3);
+    assert_eq!(s.documents()[0].history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(art(&s), before, "one undo takes back both rectangles");
+}
+
+#[test]
+fn a_handler_that_fails_after_a_dialog_puts_the_document_back() {
+    let mut s = one_doc();
+    let id = asking(&mut s, &format!("{RECTANGLE} alert('hi'); {RECTANGLE} throw new Error('broken');"));
+    let (steps, before) = (s.documents()[0].history.undo.len(), art(&s));
+    assert!(click(&mut s, id).is_none());
+    assert!(s.script_answer(DialogAnswer::Ok));
+    let e = pump(&mut s).expect("the handler ended").unwrap_err().to_string();
+    assert!(e.contains("broken"), "{e}");
+    assert_eq!(art(&s), before);
+    assert_eq!(s.documents()[0].history.undo.len(), steps, "the failed handler adds no undo step");
+    assert_eq!(only_palette(&s), id, "the palette stays open");
+}
+
+#[test]
+fn stop_ends_a_handler_that_keeps_opening_dialogs_and_the_palette_goes_on() {
+    let mut s = one_doc();
+    let id = asking(&mut s, &format!("if (typeof n == 'undefined') {{ n = 0; {RECTANGLE} while (true) alert(++n); }} vc.log('later');"));
+    let before = art(&s);
+    assert!(click(&mut s, id).is_none());
+    for _ in 0..3 {
+        assert!(s.script_answer(DialogAnswer::Ok));
+        assert!(pump(&mut s).is_none(), "the next alert waits");
+    }
+    assert!(s.script_request_stop());
+    assert!(s.script_dialog().is_none(), "a run asked to stop no longer waits");
+    assert!(pump(&mut s).expect("the run ended").is_err());
+    assert_eq!(s.script_report().unwrap()["kind"], "stopped");
+    assert_eq!(art(&s), before);
+    assert_eq!(click(&mut s, id).expect("the next click runs its handler").unwrap()["log"], json!(["later"]));
+}
+
+#[test]
+fn events_given_while_a_handler_waits_at_its_dialog_run_after_it_in_order() {
+    let mut s = one_doc();
+    let id = asking(&mut s, "alert('hi'); vc.log('a');");
+    run_in_app(&mut s, "#targetengine asks\nvar other = p.add('button', undefined, 'B'); other.onClick = function () { alert('b'); vc.log('b'); };");
+    assert!(click(&mut s, id).is_none());
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Close), Ok(Waiting::Added));
+    assert!(s.script_palette_start().is_none(), "no event runs while the handler waits");
+    assert_eq!(only_palette(&s), id, "the palette stays open under the dialog");
+    assert!(s.script_answer(DialogAnswer::Ok));
+    assert_eq!(pump(&mut s).expect("the first handler ended").unwrap()["log"], json!(["a"]));
+    assert_eq!(s.script_palette_events_waiting(), 2);
+    assert!(s.script_palette_start().expect("the second click starts its run").is_ok());
+    assert!(pump(&mut s).is_none(), "the second handler waits at its dialog");
+    assert!(s.script_answer(DialogAnswer::Ok));
+    assert_eq!(pump(&mut s).expect("the second handler ended").unwrap()["log"], json!(["b"]));
+    assert!(s.script_palette_start().expect("the close starts its run").is_ok());
+    pump(&mut s).expect("the close ended").unwrap();
+    assert!(s.script_palettes().is_empty(), "the close box closed the palette");
+}
+
+#[test]
+fn a_palette_s_on_close_asks_and_false_keeps_it_open() {
+    let mut s = one_doc();
+    let id = asking(&mut s, "");
+    run_in_app(&mut s, "#targetengine asks\np.onClose = function () { return confirm('Close?'); };");
+    for close in [false, true] {
+        assert_eq!(s.script_palette_event(id, UiEvent::Close), Ok(Waiting::Added));
+        assert!(s.script_palette_start().expect("the close starts its run").is_ok());
+        assert!(pump(&mut s).is_none(), "onClose waits at its confirm");
+        assert!(s.script_answer(DialogAnswer::Confirm(close)));
+        pump(&mut s).expect("the close ended").unwrap();
+        assert_eq!(s.script_palettes().is_empty(), close);
+    }
+}
+
+#[test]
+fn a_dialog_in_a_handler_that_update_runs_throws() {
+    let mut s = one_doc();
+    let id = asking(&mut s, "try { confirm('Sure?'); } catch (e) { vc.log(e.message); }");
+    s.script_frames = true;
+    assert_eq!(run(&mut s, "#targetengine asks\nalert('wait'); p.update(); vc.log('updated');").unwrap()["running"], true);
+    assert!(pump(&mut s).is_none());
     assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
-    assert!(s.script_palette_start().expect("the click starts its run").is_ok());
-    assert_eq!(pump(&mut s).expect("no dialog waits").unwrap()["log"], json!(["confirm", "dialog"]));
-    assert_eq!(only_palette(&s), id);
+    assert!(s.script_answer(DialogAnswer::Ok));
+    let report = pump(&mut s).expect("no dialog waits in the handler").unwrap();
+    assert!(report["log"][0].as_str().is_some_and(|m| m.contains("cannot open inside a callback")), "{report}");
+    assert_eq!(report["log"][1], "updated");
 }
 
 #[test]

@@ -13,6 +13,9 @@
 //! a run of the palette's engine takes the events that wait for that engine's palettes and runs their
 //! handlers in that run instead ([`Palettes::take_for`]).
 //!
+//! In the app, a handler in a run of its own may open a dialog, and its run waits until the person
+//! answers; the events given meanwhile wait here. A handler that `update()` runs cannot wait.
+//!
 //! A palette closes when its script calls `close()` or the person closes it, unless `onClose`
 //! returns `false`; when its engine is dropped or ends with an internal error; and with the session.
 //! Hiding or closing a palette drops the events that wait for it. An error in a handler ends that

@@ -416,8 +416,7 @@ impl Realm {
         interp.waiting_hosted = false;
         interp.answer_throws = false;
         interp.constructing = false;
-        interp.resuming = None;
-        interp.again = None;
+        interp.resuming.clear();
         crate::scriptui::end_run(interp);
         interp.error_tag = UNKNOWN_SOURCE;
         interp.thrown_mark = None;
@@ -476,8 +475,6 @@ impl Realm {
         interp.waiting_hosted = false;
         interp.answer_throws = false;
         interp.constructing = false;
-        interp.resuming = None;
-        interp.again = None;
         crate::scriptui::end_run(interp);
         interp.passing = Value::Undefined;
         interp.end_jobs(result.is_ok());
@@ -646,8 +643,8 @@ impl Realm {
             // thrown.
             Err(Abrupt::Throw(thrown)) => {
                 interp.stack.pop();
-                let stop = match interp.resuming.take() {
-                    Some(r) => r.fail(interp, &thrown),
+                let stop = match interp.take_resumption() {
+                    Some(r) => r.fail(interp, Some(&thrown)),
                     None => Ok(()),
                 };
                 stop.and_then(|()| {
