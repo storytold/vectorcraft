@@ -304,6 +304,92 @@ fn symbol_art_whose_root_is_hidden_keeps_its_raster_effects() {
     }
 }
 
+/// An instance of `symbol` placed by `xf`.
+fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+}
+
+/// A 200 × 200 document with the symbol "Mark": a 20 × 20 square around the origin with `fx`.
+fn marked(fx: Effect) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let art = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), Color::rgb(0.9, 0.2, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(with(art, fx)) });
+    d
+}
+
+/// The offset and the blur of an effect in a symbol's art don't scale, turn or flip with an
+/// instance, as on the canvas (#14634). So it is in a symbol inside another one.
+#[test]
+fn effects_in_symbol_art_keep_their_size_in_scaled_instances() {
+    let at = Affine::translate((100.0, 100.0));
+    for (what, xf) in [
+        ("scaled", at * Affine::scale(5.0)),
+        ("stretched and turned", at * Affine::rotate(0.6) * Affine::scale_non_uniform(6.0, 3.0)),
+        ("reflected", at * Affine::scale_non_uniform(-5.0, 5.0)),
+        ("sheared", at * Affine::new([5.0, 0.0, 2.0, 5.0, 0.0, 0.0])),
+    ] {
+        for (effect, fx) in [("shadow", shadow()), ("blur", blur())] {
+            let mut d = marked(fx.clone());
+            let inst = instance(&mut d, "Mark", xf);
+            add(&mut d, inst);
+            assert_written(&format!("{what}, {effect}"), &d);
+
+            let mut d = marked(fx);
+            let half = instance(&mut d, "Mark", Affine::scale(0.5));
+            d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(half) });
+            let inst = instance(&mut d, "Outer", xf * Affine::scale(2.0));
+            add(&mut d, inst);
+            assert_written(&format!("{what}, {effect}, nested"), &d);
+        }
+    }
+}
+
+/// The effect of an instance of a symbol with 9-slice guides goes around the art as the guides
+/// place it.
+#[test]
+fn an_effect_on_a_sliced_instance_follows_its_guides() {
+    let mut d = Document::new(200.0, 200.0);
+    // A square in each corner of a 100 × 100 box.
+    let corners = [(0.0, 0.0), (76.0, 0.0), (0.0, 76.0), (76.0, 76.0)].map(|(x, y)| Rect::new(x, y, x + 24.0, y + 24.0));
+    let squares = corners.map(|r| Arc::new(rect(&mut d, r, Color::rgb(0.9, 0.2, 0.0)))).to_vec();
+    let art = Node::group(d.alloc_id(), squares);
+    d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let inst = instance(&mut d, "Panel", Affine::translate((20.0, 20.0)) * Affine::scale_non_uniform(1.6, 1.3));
+    add(&mut d, with(inst, shadow()));
+    assert_written("sliced", &d);
+}
+
+/// Instances of one size share the image of their effect, wherever they are.
+#[test]
+fn instances_of_one_size_share_the_images_of_their_art() {
+    let images = |xfs: &[Affine]| {
+        let mut d = marked(shadow());
+        for &xf in xfs {
+            let inst = instance(&mut d, "Mark", xf);
+            add(&mut d, inst);
+        }
+        crate::flatten_raster_effects(&d).unwrap().images.len()
+    };
+    let at = |x: f64, scale: f64| Affine::translate((x, 100.0)) * Affine::scale(scale);
+    let one = images(&[at(40.0, 2.0)]);
+    assert_eq!(images(&[at(40.0, 2.0), at(90.5, 2.0), at(140.0, 2.0)]), one);
+    assert_eq!(images(&[at(40.0, 2.0), at(90.0, 3.0)]), one + 1);
+}
+
+/// Art that holds smaller instances of its own symbol ends.
+#[test]
+fn a_symbol_with_an_effect_that_holds_itself_exports() {
+    let mut d = marked(shadow());
+    let own = instance(&mut d, "Mark", Affine::scale(0.9));
+    let art = Node::group(d.alloc_id(), vec![d.symbols[0].art.clone(), Arc::new(own.clone()), Arc::new(own)]);
+    d.symbols[0].art = Arc::new(art);
+    let inst = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+    add(&mut d, inst);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!((2..5).contains(&flat.symbols.len()), "{} symbols", flat.symbols.len());
+}
+
 #[test]
 fn live_objects_and_single_fills_and_strokes_keep_their_raster_effects() {
     // A blend with a shadow.

@@ -20,7 +20,8 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// Encode `doc` as `kind`: the chosen artboard (default the first), or with `use_artboards` one
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
-    encode_flattening(doc, p, use_artboards, kind, crate::flatten_raster_effects)
+    let flatten = if kind == Kind::Emf { crate::flatten_raster_effects } else { crate::cmd::rasterfx::flatten_raster_effects_unclipped };
+    encode_flattening(doc, p, use_artboards, kind, flatten)
 }
 
 /// [`encode`] with `flatten` turning raster effects into images. The chosen artboards are checked

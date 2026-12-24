@@ -36,6 +36,7 @@ use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 mod report;
 mod shadow_cache;
+mod sized;
 mod spots;
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
@@ -931,13 +932,14 @@ fn splits_items(n: &Node) -> bool {
         && items.iter().filter(|i| effects::paints(i)).any(|i| !effects::raster_effects(i.effects()).is_empty())
 }
 
-/// Symbol instance `n` as a group of its symbol's art (placed, and tinted as the instance tints
-/// it) with the instance's appearance and transparency, which PDF export draws the same: the
-/// instance alone has no size to render its effects' image over. `None` for other objects.
+/// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it
+/// has them, and tinted as the instance tints it) with the instance's appearance and transparency,
+/// which PDF export draws the same: the instance alone has no size to render its effects' image
+/// over. `None` for other objects.
 fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
-    art.transform(*xf, false);
+    let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
+    let art = d.place_symbol_art(symbol, &art, *xf)?;
     let mut g = n.clone();
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
     Some(g)
@@ -1382,6 +1384,13 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document) -> (Option<Document>
     (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
 }
 
+/// [`flatten_raster_effects`] for a writer that can't clip art, such as WMF's.
+pub(super) fn flatten_raster_effects_unclipped(doc: &Document) -> Option<Document> {
+    let mut report = FlattenReport::new(Which::All, doc);
+    report.clips = false;
+    flatten(doc, &mut report)
+}
+
 pub(super) struct RasterImageNotes {
     pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
     pub staged_images: Vec<ImageBlob>,
@@ -1424,7 +1433,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
         return None;
     }
     let shown = symbol_roots_shown(doc);
-    let doc = &*shown;
+    let sized = sized::sized_symbols(&shown, report);
+    let doc = sized.as_ref().unwrap_or(&shown);
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);
