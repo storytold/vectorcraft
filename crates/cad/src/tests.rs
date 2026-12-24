@@ -1425,6 +1425,31 @@ fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
     }
 }
 
+/// The shadow of a group of brushed paths is reported when they are close enough to the artboard for
+/// their brush art to be tried, and none of it reaches it: the art of a round nib, and the fill of a
+/// path too short for its brush's first copy. A clear fill on such a path draws nothing.
+#[test]
+fn the_shadow_of_brushed_art_cropped_off_the_drawing_gives_a_warning() {
+    for (brush, side, fill, draws) in [("3 pt. Round", 30.0, 0.0, true), ("Leaves", 1.0, 1.0, true), ("Leaves", 1.0, 0.0, false)] {
+        let d = doc_with(|d| {
+            let sides = [-5.0 - side, 205.0].map(|x| {
+                let (black, square) = (Paint::solid(Color::BLACK), shapes::rectangle(Rect::new(x, 40.0, x + side, 40.0 + side)));
+                let mut n = path(d, square, black.clone(), black, 1.0);
+                n.appearance.fill_mut().unwrap().opacity = fill;
+                n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+                Arc::new(n)
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let what = format!("{brush}, side {side}, fill {fill}");
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), draws, "{what}: {:?}", out.warnings);
+    }
+}
+
 /// The steps of a blend with hidden keys draw, so the shadow of such blends cropped off the drawing
 /// is reported.
 #[test]
@@ -1915,6 +1940,292 @@ fn crop_keeps_an_instance_whose_art_reaches_the_region() {
     let o = DxfOptions { crop: true, ..opts(&d) };
     // The red fill: its outline and its hatch.
     assert_eq!(kinds(&export(&d, &o).unwrap()), ["LWPOLYLINE", "HATCH"]);
+}
+
+/// Type left of the region whose character stroke's miter spike reaches onto it is written as
+/// outlines, alone and in a group and a symbol. As a clipping path, its stroke is written without
+/// the art it clips. Without the stroke, and as a text entity, which has no stroke, the type is
+/// left out.
+#[test]
+fn crop_keeps_type_whose_miter_spike_reaches_the_region() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mitered_cases = ["type", "group", "symbol", "clip group"].map(|what| (what, true));
+    for (what, mitered) in mitered_cases.into_iter().chain(["type", "group", "symbol"].map(|what| (what, false))) {
+        let stroke = if mitered { red.clone() } else { Paint::None };
+        let style = CharStyle { fill: red.clone(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let mut d = Document::new(200.0, 100.0);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let n = match what {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "clip group" => {
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let member = path(&mut d, shapes::rectangle(Rect::new(-80.0, 0.0, 150.0, 100.0)), green, Paint::None, 0.0);
+                Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(text), Arc::new(member)], clip: true })
+            }
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        // Alter Paths writes the 8 pt stroke, too wide for a lineweight, as its outline.
+        let outlined = DxfOptions { crop: true, alter_paths: true, ..opts(&d) };
+        let out = export(&d, &outlined).unwrap();
+        let right = entities(&out).iter().flat_map(|e| all(e, 10)).reduce(f64::max);
+        assert_eq!(right.is_some_and(|x| x > 10.0), mitered, "{what}: {right:?}");
+        assert_eq!(right.is_some(), mitered, "{what}: {right:?}");
+
+        if what == "clip group" {
+            assert!(right.is_some_and(|x| x < 20.0), "{right:?}");
+            assert!(entities(&out).iter().filter_map(|e| get(e, 420)).all(|c| c.trim() == "16711680"));
+            assert!(!out.warnings.iter().any(|w| w.contains("clipping masks")), "{:?}", out.warnings);
+            continue;
+        }
+
+        let editable = DxfOptions { preserve: Preserve::Editability, ..opts(&d) };
+        assert_eq!(kinds(&export(&d, &editable).unwrap()), ["TEXT"], "{what}");
+        let cropped = kinds(&export(&d, &DxfOptions { crop: true, ..editable }).unwrap());
+        assert!(cropped.is_empty(), "{what}: {cropped:?}");
+    }
+}
+
+/// Area type whose frame is right of the region, and whose negative left indent sets its characters
+/// on it, is written as a text entity and as outlines.
+#[test]
+fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
+    let mut d = text_doc("Plan A", 20.0);
+    let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+    for (indent, written) in [(-60.0, true), (0.0, false)] {
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+            t.para.left_indent = indent;
+            t.cached_bounds = None;
+        }
+        for preserve in [Preserve::Editability, Preserve::Appearance] {
+            let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, indent {indent}");
+        }
+    }
+}
+
+/// Area type whose frame is right of the region and whose glyphs reach onto it clips a rectangle. The
+/// note about clipping masks is given when the rectangle is written, and not when it is off the
+/// region and left out.
+#[test]
+fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
+    for (left, written) in [(150.0, true), (220.0, false)] {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut text = d.remove(id).unwrap();
+        if let NodeKind::Text(t) = &mut Arc::make_mut(&mut text).kind {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+            t.para.left_indent = -60.0;
+            t.cached_bounds = None;
+        }
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let member = path(&mut d, shapes::rectangle(Rect::new(left, 10.0, 290.0, 60.0)), red, Paint::None, 0.0);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![text, Arc::new(member)], clip: true });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let red_entities = entities(&out).iter().filter(|e| get(e, 420).is_some_and(|c| c.trim() == "16711680")).count();
+        assert!(!entities(&out).is_empty(), "the glyphs' fill, from {left}");
+        assert_eq!(red_entities > 0, written, "from {left}: {:?}", kinds(&out));
+        assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "from {left}: {:?}", out.warnings);
+    }
+}
+
+/// A green path on the region, with a fill and a stroke, clips a red rectangle. The path is written
+/// either way, and the note about clipping masks is given only when the rectangle is written too.
+#[test]
+fn a_painted_clip_on_the_region_gives_the_clipping_note_only_with_clipped_art() {
+    for (left, written) in [(30.0, true), (220.0, false)] {
+        let d = doc_with(|d| {
+            let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+            let clip = path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), green(), green(), 2.0);
+            let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+            let member = path(d, shapes::rectangle(Rect::new(left, 10.0, left + 60.0, 60.0)), red, Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for group_blocks in [false, true] {
+            let out = export(&d, &DxfOptions { crop: true, group_blocks, ..opts(&d) }).unwrap();
+            let what = format!("from {left}, blocks {group_blocks}");
+            assert!(!entities(&out).is_empty(), "{what}: the clipping path's paint");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("clipping masks")), written, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// Area type whose glyphs are outside the region is written when its brush art reaches the region,
+/// both alone and as a symbol's art.
+#[test]
+fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
+    let mut d = text_doc("Plan A", 20.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 40.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let n = d.node_mut(id).unwrap();
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.xf = Affine::IDENTITY;
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0)) };
+        t.para.left_indent = -50.0;
+        t.cached_bounds = None;
+    }
+    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0).into();
+    for brushed in [true, false] {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+        for what in ["type", "symbol"] {
+            let mut d = d.clone();
+            if what == "symbol" {
+                let art = d.remove(id).unwrap();
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art });
+                let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            }
+            let out = export(&d, &DxfOptions { preserve: Preserve::Appearance, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), brushed, "{what}, brushed={brushed}");
+        }
+    }
+}
+
+/// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
+/// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
+/// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
+/// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
+/// brush art. As the clipping path of a clip group it is written the same way, without the art it
+/// clips, which shows inside it alone, off the region. An image with that stroke, which paints no
+/// brush art on it, is left out. An object left out gives no note about its blending mode.
+#[test]
+fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
+    let cases = [
+        ("path", -7.0, true, true),
+        ("group", -7.0, true, true),
+        ("compound path", -7.0, true, true),
+        ("symbol", -7.0, true, true),
+        ("clip group", -7.0, true, true),
+        ("unbrushed path", -7.0, false, false),
+        ("short path", -15.0, true, false),
+        ("short group", -15.0, true, false),
+        ("short symbol", -15.0, true, false),
+        ("short instance", -15.0, true, false),
+        ("short clip group", -15.0, true, false),
+        ("image", -7.0, true, false),
+        ("distorted image", -7.0, true, false),
+    ];
+    for (what, right, brushed, written) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let mut n = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue, red, 1.0);
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        if brushed {
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        let n = match what {
+            "group" | "short group" => {
+                let blend = n.blend;
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                g.blend = blend;
+                g
+            }
+            "compound path" => {
+                let (blend, appearance) = (n.blend, n.appearance.clone());
+                let rule = craft_geom::FillRule::NonZero;
+                let mut c = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(n)], rule });
+                (c.blend, c.appearance) = (blend, appearance);
+                c
+            }
+            "symbol" | "short symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
+            }
+            // The instance blends, and its art does not.
+            "short instance" => {
+                let blend = std::mem::take(&mut n.blend);
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                let mut i = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+                i.blend = blend;
+                i
+            }
+            // The path clips a green rectangle that crosses the region.
+            "clip group" | "short clip group" => {
+                let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+                let member = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, 150.0, 60.0)), green, Paint::None, 0.0);
+                Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n), Arc::new(member)], clip: true })
+            }
+            // An image with the path's fill and stroke, which paint nothing on it.
+            "image" | "distorted image" => {
+                let placed = image_and_fill_doc(Paint::None);
+                let mut im = placed.layers[0].children().unwrap()[1].as_ref().clone();
+                d.images = placed.images;
+                if let NodeKind::Image(im) = &mut im.kind {
+                    im.xf = Affine::translate((right - 20.0, 40.0)) * Affine::scale(5.0);
+                }
+                if what == "distorted image" {
+                    let q = [(right - 18.0, 40.0), (right - 2.0, 40.0), (right, 50.0), (right - 20.0, 50.0)].map(|(x, y)| Point::new(x, y));
+                    im.set_image_corners(q).unwrap();
+                }
+                (im.id, im.blend, im.appearance) = (d.alloc_id(), n.blend, n.appearance.clone());
+                im
+            }
+            _ => n,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        if what.ends_with("image") {
+            assert_eq!(kinds(&export(&d, &opts(&d)).unwrap()), ["IMAGE"], "{what}, not cropped");
+        }
+
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let colors: std::collections::BTreeSet<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+        assert_eq!(colors.iter().map(String::as_str).collect::<Vec<_>>(), if written { vec!["16711680"] } else { vec![] }, "{what}");
+        assert_eq!(!entities(&out).is_empty(), written, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("blending modes")), written, "{what}: {:?}", out.warnings);
+        // No clipped art is written, so nothing is written unclipped.
+        assert!(!out.warnings.iter().any(|w| w.contains("clipping masks")), "{what}: {:?}", out.warnings);
+
+        // A group written as a block is an INSERT, and one that writes nothing gives no note.
+        let blocks = export(&d, &DxfOptions { crop: true, group_blocks: true, ..opts(&d) }).unwrap();
+        assert_eq!(!entities(&blocks).is_empty(), written, "{what}, as a block");
+        assert_eq!(blocks.warnings.iter().any(|w| w.contains("blending modes")), written, "{what}, as a block: {:?}", blocks.warnings);
+
+        let editable = export(&d, &DxfOptions { crop: true, preserve: Preserve::Editability, ..opts(&d) }).unwrap();
+        assert!(entities(&editable).is_empty(), "{what}: {:?}", kinds(&editable));
+    }
+}
+
+/// An open path that Document Setup leaves unfilled is written as plain lines when nothing else paints
+/// it. Left of the region it is left out, even where the brush of a stroke at 0% opacity has room to
+/// reach the region.
+#[test]
+fn crop_leaves_out_an_unpainted_open_path_whose_clear_brush_could_reach_the_region() {
+    let mut d = Document::new(200.0, 100.0);
+    d.setup.dont_fill_open_paths = true;
+    let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let open = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M-27 40 L-7 40 L-7 60").unwrap());
+    let mut n = path(&mut d, open, blue, red, 1.0);
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.opacity) = (Some("3 pt. Round".into()), 0.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    for crop in [false, true] {
+        let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+        assert_eq!(entities(&out).is_empty(), crop, "crop={crop}: {:?}", kinds(&out));
+    }
 }
 
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
