@@ -519,8 +519,9 @@ fn rasterize_before_a_transform_keeps_its_options() {
 
 /// The Transform effects at the end of the list move or copy the image of a Rasterize effect listed
 /// before them when none of them moves at random and the Transform effects after the last Rasterize
-/// effect ask for at most 1001 places in all, the original's included. Hidden ones, and ones with
-/// Transform Objects off, leave the image where it is.
+/// effect ask for at most 1001 places in all, the original's included, that draw the images placed
+/// in it at most 4004 times. Hidden ones, and ones with Transform Objects off, leave the image where
+/// it is.
 #[test]
 fn rasterize_following_ignores_hidden_and_objects_off() {
     let rasterize = || fx(crate::RASTERIZE, json!({}));
@@ -567,8 +568,19 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
         (vec![scale(), rasterize(), rasterize(), scale()], Some(vec![3])),
         // A later Rasterize effect makes one image of all the copies before it.
         (vec![rasterize(), copies(1000), rasterize(), scale()], Some(vec![3])),
-        (vec![rasterize(), copies(1000), rasterize(), copies(1000)], Some(vec![3])),
+        // The copies in that image are drawn in each of its own places, twice: 45 × 2 × 44 = 3960
+        // draws fit in 4004, and 45 × 2 × 45 = 4050 do not.
+        (vec![rasterize(), copies(44), rasterize(), copies(43)], Some(vec![3])),
+        (vec![rasterize(), copies(44), rasterize(), copies(44)], None),
+        (vec![rasterize(), copies(1000), rasterize(), copies(1000)], None),
+        (vec![rasterize(), copies(10), rasterize(), copies(10), rasterize(), copies(10)], None),
+        // Copies past the limits by themselves, or at random, go into the image as art.
+        (vec![rasterize(), copies(1000), rasterize(), copies(1000), rasterize(), copies(1000)], Some(vec![5])),
         (vec![rasterize(), copies(1000), copies(1), rasterize(), copies(1)], Some(vec![4])),
+        (vec![rasterize(), copies(1000), transform(json!({"moveH": 10, "random": true})), rasterize(), copies(1000)], Some(vec![4])),
+        (vec![rasterize(), transform(json!({"moveH": 10, "random": true})), copies(1000), rasterize(), copies(1000)], Some(vec![4])),
+        // Rasterize effects before any Transform effect draw one image.
+        (vec![rasterize(), rasterize(), rasterize(), rasterize(), rasterize(), copies(1000)], Some(vec![5])),
         (vec![rasterize(), copies(1000), fx("distort.roughen", json!({})), rasterize(), copies(1000)], Some(vec![4])),
     ];
     for (effects, want) in cases {
@@ -622,10 +634,10 @@ fn raster_effects_after_the_transform_split_the_list() {
         // Eight placed images inside the last one, and nine.
         (std::iter::repeat_with(|| [rasterize(), scale()]).take(9).flatten().chain([shadow()]).collect(), Some(18)),
         (std::iter::repeat_with(|| [rasterize(), scale()]).take(10).flatten().chain([shadow()]).collect(), None),
-        // The image of an earlier Rasterize effect is drawn in its 1001 places again for each of
-        // the shadows around the later one.
-        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow(), shadow()], Some(4)),
-        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow(), shadow(), shadow()], None),
+        // The image of an earlier Rasterize effect is drawn in its 1001 places again for the later
+        // Rasterize effect, and all of that again for each of the shadows around it.
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow()], Some(4)),
+        (vec![rasterize(), copies(1000), rasterize(), scale(), shadow(), shadow()], None),
     ];
     for (effects, want) in cases {
         let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();

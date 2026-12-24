@@ -2759,6 +2759,33 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
     }
 }
 
+/// The outline of the images on white that Transform effects place holds each place inside every
+/// place of the image around it. Past the limit on those places it is the box of the one image that
+/// Rasterize makes of the copies.
+#[test]
+fn the_outline_of_nested_placed_images_stays_within_the_limit() {
+    let subpaths = |n: u32| {
+        let mut d = Document::new(200.0, 200.0);
+        let ap = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), ap);
+        path.appearance.effects = [
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white"})),
+            ("distort.transform", json!({"moveH": 1, "copies": n})),
+            ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent"})),
+            ("distort.transform", json!({"moveV": 1, "copies": n})),
+        ]
+        .into_iter()
+        .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+        .collect();
+        d.insert(Some(d.layers[0].id), 0, path.clone()).unwrap();
+        let outline = super::bounds::white_image_outline(&d.symbol_boxes(), &path).unwrap();
+        outline.elements().iter().filter(|e| matches!(e, craft_geom::PathEl::MoveTo(_))).count()
+    };
+    assert_eq!(subpaths(10), 11 * 11);
+    // 61 places of an image that holds 61 are 3721, drawn twice.
+    assert_eq!(subpaths(60), 1);
+}
+
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
 /// raster kept from that draw counts the images the bands could not decode: later frames drawn
 /// from it count them too.

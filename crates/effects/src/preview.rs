@@ -1349,6 +1349,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(
             maps.iter()
                 .filter_map(|m| {
+                    #[cfg(test)]
+                    STAGED_PAINTS.set(STAGED_PAINTS.get() + 1);
                     let frame = a * *m;
                     let measure = |c: &Node| self.bounds_in(c, frame);
                     self.paint(&stage, frame, &mut || measure(&stage), &measure, true).bounds
@@ -1824,10 +1826,69 @@ fn path_art(n: &Node) -> Option<Node> {
     Some(Node::group(n.id, pieces))
 }
 
-/// Tests for measuring trimmed strokes.
+#[cfg(test)]
+thread_local! {
+    /// How many placements of a Rasterize image this thread measured ([`Drawn::staged_paint`]).
+    static STAGED_PAINTS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Tests for measuring trimmed strokes and nested placed images.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bounds of a 50 pt square with `effects`, given as ids with their params, with Use Preview
+    /// Bounds: the box, the placements measured for it, and the subpaths of the outline of its white
+    /// images.
+    fn measured_stages(effects: &[(&str, serde_json::Value)]) -> (Rect, usize, usize) {
+        use craft_geom::shapes;
+        use vectorcraft_doc::Effect;
+        use vectorcraft_doc::color::Color;
+
+        let mut doc = Document::new(400.0, 300.0);
+        let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+        let mut n = Node::path(id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        doc.insert(Some(layer), 0, n.clone()).unwrap();
+        let before = STAGED_PAINTS.get();
+        let bounds = bounds_of(&doc, &[id], true).unwrap();
+        let measured = STAGED_PAINTS.get() - before;
+        let symbols = doc.symbol_boxes();
+        let outline = Drawn::new(&symbols).white_image_outline(&n);
+        let subpaths = outline.map_or(0, |g| g.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count());
+        (bounds, measured, subpaths)
+    }
+
+    /// Placed images inside the places of a later one are measured in every one of those places. The
+    /// limit on their draws counts them all, and past it Rasterize makes one image of the moved art,
+    /// which has no places to measure or to outline.
+    #[test]
+    fn nested_placed_images_are_measured_within_the_limit_on_their_draws() {
+        use serde_json::json;
+
+        let raster = |background: &str| ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+        let copies = |key: &str, n: u32| ("distort.transform", json!({key: 1, "copies": n}));
+        let grid = |n: u32| [raster("white"), copies("moveH", n), raster("transparent"), copies("moveV", n)];
+        let near = |b: Rect, side: f64| (b.width() - side).abs() < 3.0 && (b.height() - side).abs() < 3.0;
+        // 11 places of an image that holds 11.
+        let (bounds, measured, subpaths) = measured_stages(&grid(10));
+        assert!((22..=crate::MAX_IMAGE_DRAWS).contains(&measured), "{measured}");
+        assert_eq!(subpaths, 11 * 11);
+        assert!(near(bounds, 60.0), "{bounds:?}");
+        // 61 places of an image that holds 61 are 3721, drawn twice.
+        let (bounds, measured, subpaths) = measured_stages(&grid(60));
+        assert_eq!((measured, subpaths), (0, 1));
+        assert!(near(bounds, 110.0), "{bounds:?}");
+        // Many more placed images, each in the next: at most eight are nested.
+        let mut long: Vec<_> = std::iter::repeat_with(|| [raster("white"), ("distort.transform", json!({"moveH": 1}))]).take(39).flatten().collect();
+        long.push(("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0})));
+        let (bounds, measured, subpaths) = measured_stages(&long);
+        assert!((1..=crate::MAX_IMAGE_DRAWS).contains(&measured), "{measured}");
+        assert_eq!(subpaths, 1);
+        // Moved by 39 pt, with its shadow.
+        assert!(bounds.inflate(1.0, 1.0).contains_rect(Rect::new(39.0, 0.0, 94.0, 55.0)), "{bounds:?}");
+    }
 
     #[test]
     fn symbol_instance_fill_effect_changes_preview_bounds() {

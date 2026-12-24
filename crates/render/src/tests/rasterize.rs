@@ -805,11 +805,59 @@ fn a_transform_after_the_shadow_copies_the_placed_image_with_it() {
     assert_eq!((pixel(&r, 180, 80)[3], pixel(&r, 350, 150), pixel(&r, 364, 80)), (0, [255; 4], [0, 0, 255, 255]));
 }
 
+/// Transform effects that copy an image which itself holds the copies of an earlier one draw every
+/// image inside every place. The limit on those draws counts them all: past it, Rasterize makes one
+/// image of the copies.
+#[test]
+fn copies_of_an_image_of_copies_are_drawn_within_the_limit() {
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    let most = crate::effects::MAX_IMAGE_DRAWS as u64;
+    let copied = |n: u32| {
+        let raster = ("rasterize", hard(json!({"background": "white"})));
+        let copies = |key: &str| ("distort.transform", json!({key: 1, "copies": n}));
+        doc(triangle(), &[raster.clone(), copies("moveH"), raster.clone(), copies("moveV")], 72.0)
+    };
+    // 11 places of an image that holds 11, over 10..40 pt.
+    let before = drawn();
+    let r = draw(&copied(10), 1.0, 100);
+    let images = drawn() - before;
+    assert!((2..=most).contains(&images), "{images}");
+    assert_eq!((pixel(&r, 38, 38)[3], pixel(&r, 45, 45)[3]), (255, 0));
+    // 61 places of an image that holds 61: 3721, drawn twice. One image over 10..90 pt.
+    let before = drawn();
+    let r = draw(&copied(60), 1.0, 100);
+    let images = drawn() - before;
+    assert!((1..=4).contains(&images), "{images}");
+    assert_eq!((pixel(&r, 85, 85)[3], pixel(&r, 95, 95)[3]), (255, 0));
+}
+
+/// A long list of Rasterize effects, each followed by a Transform effect, nests eight placed images
+/// at most. The canvas draws the path where the last one puts it, and Use Preview Bounds measures it
+/// there.
+#[test]
+fn a_long_list_of_placed_images_is_drawn_and_measured() {
+    let drawn = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    let raster = || ("rasterize", hard(json!({"background": "white"})));
+    let mut fx: Vec<_> = std::iter::repeat_with(|| [raster(), ("distort.transform", json!({"moveH": 1}))]).take(39).flatten().collect();
+    fx.push(("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 4, "y": 4, "blur": 0, "color": "#0000ff"})));
+    let d = doc(triangle(), &fx, 72.0);
+    let before = drawn();
+    let r = draw(&d, 1.0, 100);
+    let images = drawn() - before;
+    assert!((1..=crate::effects::MAX_IMAGE_DRAWS as u64).contains(&images), "{images}");
+    // The white image over 49..69 by 10..30 pt, and its shadow.
+    assert_eq!((pixel(&r, 66, 27), pixel(&r, 71, 32), pixel(&r, 40, 20)[3]), ([255; 4], [0, 0, 255, 255], 0));
+    let n = d.layers[0].children().unwrap()[0].id;
+    let b = crate::effects::preview::bounds_of(&d, &[n], true).unwrap();
+    assert!((b.x0 - 49.0).abs() < 1.0 && (b.y0 - 10.0).abs() < 1.0 && b.x1 > 72.0 && b.y1 > 33.0, "{b:?}");
+}
+
 /// A Feather after the Transform effect works on the edge of the image on white that it places,
 /// not on the outline of the path.
 #[test]
 fn a_feather_after_the_transform_follows_the_placed_image_on_white() {
-    let feather = ("stylize.feather", json!({"radius": 1}));
+    // Narrow enough that the points below lie well inside the fade.
+    let feather = ("stylize.feather", json!({"radius": 0.2}));
     // Two points in one of the image's 2 pt pixels, on either side of the triangle's long edge: on
     // pixels 1 pt wide one of them would be red and the other white.
     let cases = [

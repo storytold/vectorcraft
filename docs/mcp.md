@@ -17284,7 +17284,11 @@ is left. An image that keeps spot inks is a group of images in each place, as de
 the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
 When only raster effects follow those Transform effects, such as a Drop Shadow, a blur or another Rasterize, they
 paint around the placed images, each on its own pixel grid. Such a list can draw the image up to 4,004 times: once
-in each place, and again in each place for every raster effect after the Transform effects. PDF and SVG export keep
+in each place, and again in each place for every raster effect after the Transform effects. When Transform effects
+follow a later Rasterize too, they place its image with the earlier ones inside it. The 1,001 places are then
+counted from that Rasterize, and the 4,004 draws through every image an earlier one is inside, with each Rasterize
+after a Transform effect counted as a raster effect. At most eight placed images are nested this way. Past any of
+these limits, Rasterize makes one image of all the copies. PDF and SVG export keep
 the placed images and put shadows and outer glows under them, and make one image of the object when any other raster
 effect follows. Expand Appearance and `object.rasterize` make one image of the object. When a geometry effect such
 as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art.

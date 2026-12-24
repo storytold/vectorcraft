@@ -730,9 +730,11 @@ const MAX_IMAGE_PLACES: usize = 1001;
 /// Most times the image of a Rasterize effect is drawn for the Transform and raster effects after
 /// it: once in each of its places ([`MAX_IMAGE_PLACES`]) for the art, and once more for each raster
 /// effect listed after a run of those Transform effects, which paints around all the places
-/// ([`placed_image_end`]). A later run draws all of that again. Also the most times the images of
-/// earlier Rasterize effects are drawn again for the raster effects after a later one.
-const MAX_IMAGE_DRAWS: usize = 4 * MAX_IMAGE_PLACES;
+/// ([`placed_image_end`]). A later run draws all of that again in each of its own places, also when
+/// it moves the image a later Rasterize effect makes of it: that image is made, measured and
+/// outlined in each place. So no placed image is in more places than this, counted through the
+/// placed images around it.
+pub const MAX_IMAGE_DRAWS: usize = 4 * MAX_IMAGE_PLACES;
 
 /// Most images that Transform effects place inside one another, each made by a Rasterize effect of
 /// what the one before it places: each is measured and drawn within the next.
@@ -753,66 +755,84 @@ enum ImageStep {
     Other,
 }
 
-/// How often the image of a Rasterize effect is drawn for the effects after it.
+/// How often the images of the Rasterize effects are drawn for the effects after them.
 struct ImageDraws {
-    /// The places the Transform effects put it in.
+    /// The places the Transform effects put the image of the last Rasterize effect before them in.
     places: usize,
-    /// Its draws for the runs of Transform effects.
+    /// The draws of the innermost placed image for the runs of Transform effects, counted through
+    /// all the placed images around it. Every other placed image is drawn less often.
     draws: usize,
-    /// How often the raster effects between those runs have the image made.
-    made: usize,
-    /// The raster effects after the last of those runs.
+    /// The raster effects after the last of those runs, Rasterize effects included.
     paints: usize,
-    /// Whether a Transform effect puts it anywhere.
+    /// Whether a Transform effect puts an image anywhere.
     moved: bool,
-    /// How many earlier placed images are nested in it.
+    /// How many placed images are nested in the last one.
     depth: usize,
-    /// Draws of the images of earlier Rasterize effects each time this image is made, at most
-    /// [`MAX_IMAGE_DRAWS`].
-    earlier: usize,
+    /// Whether a Rasterize effect is listed after the last run.
+    imaged: bool,
+    /// Whether the last effect is one of a run.
+    in_run: bool,
+    /// Whether the last run moves art at random, which its image does not follow.
+    random: bool,
 }
 
 impl ImageDraws {
     fn new() -> Self {
-        ImageDraws { places: 1, draws: 1, made: 1, paints: 0, moved: false, depth: 0, earlier: 0 }
+        ImageDraws { places: 1, draws: 1, paints: 0, moved: false, depth: 0, imaged: false, in_run: false, random: false }
     }
 
-    /// The draws of the image, and those of the images of earlier Rasterize effects, for the raster
-    /// effects after the last run too.
-    fn drawn(&self) -> (usize, usize) {
-        let again = self.paints.saturating_add(1);
-        (self.draws.saturating_mul(again), self.earlier.saturating_mul(self.made).saturating_mul(again))
+    /// The draws of the innermost placed image, for the raster effects after the last run too.
+    fn drawn(&self) -> usize {
+        self.draws.saturating_mul(self.paints.saturating_add(1))
     }
 
     /// Whether these stay within [`MAX_IMAGE_DEPTH`], [`MAX_IMAGE_PLACES`] and [`MAX_IMAGE_DRAWS`].
     fn fit(&self) -> bool {
-        let (draws, earlier) = self.drawn();
-        self.depth <= MAX_IMAGE_DEPTH && self.places <= MAX_IMAGE_PLACES && draws <= MAX_IMAGE_DRAWS && earlier <= MAX_IMAGE_DRAWS
+        self.depth <= MAX_IMAGE_DEPTH && self.places <= MAX_IMAGE_PLACES && self.drawn() <= MAX_IMAGE_DRAWS
     }
 
-    /// The draws of the image that a later Rasterize effect makes of all this one draws. Past the
-    /// limits that image is made of the moved art instead.
-    fn imaged(&self) -> Self {
-        let (draws, earlier) = self.drawn();
-        let (depth, earlier) =
-            if self.fit() { (self.depth + usize::from(self.moved), draws.saturating_add(earlier).min(MAX_IMAGE_DRAWS)) } else { (0, 1) };
-        ImageDraws { depth, earlier, ..Self::new() }
+    /// A Transform effect that moves the art follows. The first one of a run moves what the effects
+    /// before it draw: one image that a Rasterize effect made of the images placed before, or of the
+    /// moved art when an earlier run moves at random or passes the limits by itself.
+    fn enter_run(&mut self) {
+        if std::mem::replace(&mut self.in_run, true) {
+            return;
+        }
+        if self.random || (self.imaged && !self.fit()) {
+            *self = ImageDraws { in_run: true, ..Self::new() };
+        } else if std::mem::take(&mut self.imaged) {
+            self.depth += 1;
+            self.places = 1;
+        }
     }
 
     /// A Transform effect puts the image in `n` places for each of its own.
     fn place(&mut self, n: usize) {
-        // Each raster effect after an earlier run draws all that run places.
-        let again = 1 + std::mem::take(&mut self.paints);
+        self.enter_run();
+        // Each place draws all that the effects before the run draw.
+        self.draws = self.drawn().saturating_mul(n);
+        self.paints = 0;
         self.places = self.places.saturating_mul(n);
-        self.draws = self.draws.saturating_mul(again).saturating_mul(n);
-        self.made = self.made.saturating_mul(again);
         self.moved = true;
+    }
+
+    /// A Transform effect moves the art at random.
+    fn scatter(&mut self) {
+        self.enter_run();
+        self.random = true;
     }
 
     /// A raster effect paints around the places of the image. Before any Transform effect it paints
     /// around the image itself, which draws no place again.
     fn paint(&mut self) {
+        self.in_run = false;
         self.paints += usize::from(self.moved);
+    }
+
+    /// A Rasterize effect makes one image of the places of the image, and paints around them.
+    fn image(&mut self) {
+        self.paint();
+        self.imaged = self.moved;
     }
 }
 
@@ -853,12 +873,12 @@ fn last_image_run(effects: &[Effect]) -> Option<(Vec<usize>, Vec<ImageStep>)> {
     for (i, (_, s)) in steps.iter().enumerate() {
         match s {
             ImageStep::Move(n) => draws.place(*n),
-            // What the last run moves is one image from the last Rasterize effect before it on, and
-            // an image of the art from an effect that reshapes the art on.
-            ImageStep::Image if i < end => draws = draws.imaged(),
+            ImageStep::Random => draws.scatter(),
+            ImageStep::Paint => draws.paint(),
+            ImageStep::Image => draws.image(),
+            // From an effect that reshapes the art on, the image is made of the reshaped art.
             ImageStep::Other if i < end => draws = ImageDraws::new(),
-            ImageStep::Paint | ImageStep::Image => draws.paint(),
-            ImageStep::Random | ImageStep::Other => {}
+            ImageStep::Other => {}
         }
     }
     if !draws.fit() {
@@ -879,8 +899,8 @@ fn last_image_run(effects: &[Effect]) -> Option<(Vec<usize>, Vec<ImageStep>)> {
 /// made of the art before those Transform effects and moves with them, its pixel grid and room
 /// around the art included, with what the raster effects between the two paint; each copy, and each
 /// copy of a copy, carries the same image ([`stage_maps`]). `None` when there is no such Transform
-/// effect, when another visible effect is listed after them ([`placed_image_end`]), or when their copies pass
-/// that limit.
+/// effect, when another visible effect is listed after them ([`placed_image_end`]), or when their
+/// copies pass that limit or, with the images placed in that image, [`MAX_IMAGE_DRAWS`].
 pub fn rasterize_stage(effects: &[Effect]) -> Option<Vec<usize>> {
     last_image_run(effects).and_then(|(at, tail)| tail.is_empty().then_some(at))
 }

@@ -28,6 +28,10 @@ thread_local! {
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
 
+/// Placements inside one another count through ([`Renderer::draw_staged`]), and each one has slots
+/// of its own where a `usize` has 32 bits.
+const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
+
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
         let before = uncut_strokes();
