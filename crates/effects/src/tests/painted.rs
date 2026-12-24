@@ -37,6 +37,39 @@ fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
     }
 }
 
+/// An object whose painted effect returns no pieces takes part in a Pathfinder operation as a shape
+/// without area: Crop to it and Intersect with it leave nothing, and Minus Front takes nothing away.
+#[test]
+fn an_object_whose_painted_effect_returns_nothing_takes_part_without_area() {
+    let id = "test.effects.nothing";
+    install_painting(id, &json!({"objects": []}));
+    let bar = |node: u64, x1: f64| {
+        Node::path(NodeId(node), shapes::rectangle(Rect::new(0.0, 0.0, x1, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let mut emptied = bar(2, 20.0);
+    emptied.appearance.effects.push(Effect { id: format!("plugin.{id}"), params: json!({}), visible: true });
+    let mut pieces = 0;
+    reshape(None, &emptied, None).unwrap().walk(&mut |c| pieces += usize::from(c.path_data().is_some()));
+    assert_eq!(pieces, 0, "the plug-in returns no pieces");
+    for (op, front, want) in [
+        ("pathfinder.crop", None, None),
+        ("pathfinder.intersect", None, None),
+        ("pathfinder.subtract", None, Some(Rect::new(30.0, 0.0, 40.0, 10.0))),
+        // Behind the object that Crop cuts to, it does not count.
+        ("pathfinder.crop", Some(bar(3, 15.0)), Some(Rect::new(0.0, 0.0, 15.0, 10.0))),
+    ] {
+        let name = format!("{op}, {} in front", if front.is_some() { "a path" } else { "nothing" });
+        let members = [bar(1, 40.0), bar(4, 30.0), emptied.clone()].into_iter().chain(front).map(std::sync::Arc::new).collect();
+        let mut g = Node::group(NodeId(10), members);
+        g.appearance.effects.push(Effect { id: op.into(), params: json!({}), visible: true });
+        let out = crate::pathfinder_children(None, &g, None).unwrap();
+        let got = out.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b));
+        let near = |a: Rect, b: Rect| (a.x0 - b.x0).abs() < 0.01 && (a.x1 - b.x1).abs() < 0.01;
+        assert!(got.zip(want).map_or(got == want, |(got, want)| near(got, want)), "{name}: {got:?}, not {want:?}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;

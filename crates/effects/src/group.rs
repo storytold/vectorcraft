@@ -231,11 +231,13 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         }
         let first = out.len();
         leaves(doc, &art, hook, nodes, paint, out);
-        // Visible geometry that a Pathfinder or geometry effect removes still takes part.
+        // Visible geometry that a Pathfinder or geometry effect removes still takes part. The art of a
+        // path is without leaves only when a live-effect plug-in that paints its pieces returns none.
         let drawn = out.get(first..).unwrap_or_default();
+        let shape = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !drawn.is_empty();
         if !nodes.spent()
             && drawn.iter().all(has_no_points)
-            && ((!drawn.is_empty() && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
+            && ((shape && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
         {
             out.truncate(first);
             if let Some(paint) = paint {
