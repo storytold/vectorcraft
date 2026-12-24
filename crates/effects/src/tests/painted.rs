@@ -307,6 +307,34 @@ fn a_painted_effect_without_pieces_keeps_its_place_in_a_compound_shape() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// Compound shapes in one another past the limits give the pieces of a member's painting plug-in once,
+/// each in its own paint, and nothing for a member whose plug-in returns no pieces: with and without a
+/// Transform effect on the group around them.
+#[test]
+fn nested_compound_shapes_past_the_limits_give_the_pieces_of_a_painted_effect_once() {
+    let (pieces, none) = ("test.effects.pastlimits", "test.effects.pastlimitsnone");
+    let mut painted = Node::path(NodeId(2), square_at(0.0), green());
+    painted.appearance.effects.push(two_squares(pieces));
+    install_painting(none, &json!({"objects": []}));
+    let mut emptied = Node::path(NodeId(3), square_at(0.0), green());
+    emptied.appearance.effects.push(visible(&format!("plugin.{none}"), json!({})));
+    // 200 squares in one place overlap in 19,900 pairs.
+    let squares = (100..300).map(|id| Node::path(NodeId(id), square_at(0.0), green()));
+    let inner = compound_shape_of(4, squares.chain([painted, emptied]).collect());
+    let outer = compound_shape_of(5, vec![inner, Node::path(NodeId(6), square_at(60.0), green())]);
+    for (what, moved, n) in
+        [("alone", 0.0, outer.clone()), ("in a group", 5.0, grouped(vec![outer], visible("distort.transform", json!({"moveH": 5}))))]
+    {
+        let looks = looks(&crate::member_leaves(None, &n, None));
+        assert_eq!(looks.len(), 203, "{what}");
+        let green = Some(Color::rgb(0.0, 1.0, 0.0));
+        let at = |color, x: f64| (color, 1.0, [x + moved, 0.0, x + moved + 20.0, 20.0]);
+        assert_eq!(looks[199..], [at(green, 0.0), at(Some(Color::BLACK), 0.0), at(Some(Color::rgb(1.0, 0.0, 0.0)), 30.0), at(green, 60.0)], "{what}");
+    }
+    vectorcraft_plugins::registry::remove(pieces);
+    vectorcraft_plugins::registry::remove(none);
+}
+
 /// Without a document, a compound shape whose painting plug-in names a swatch takes part as its area,
 /// left to the evaluation that has one, and one whose plug-in fails is an incomplete effect.
 #[test]

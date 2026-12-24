@@ -169,11 +169,14 @@ pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>
 /// symbols that `n` names ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     let _operand = OperandArt::enter();
+    let _refused = RefusedScope::enter(doc);
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
 
 fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    #[cfg(test)]
+    OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
     // An image drawn with its own effects adds nothing, as one without effects does.
     if !n.visible || crate::reshape::is_drawn_image(n) {
         return;
@@ -201,8 +204,10 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.push(n.clone()),
         // A compound shape takes part as its area, styled like it.
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
-            Some(art) => out.push(art),
-            None => {
+            Ok(art) => out.push(art),
+            // Past the budget its members take part, as those of a group do.
+            Err(Some(members)) => out.extend(members),
+            Err(None) => {
                 for c in children {
                     leaves(doc, c, hook, nodes, out);
                 }
@@ -416,6 +421,7 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 /// [`shape_art`], with the symbol art given so far counted in `nodes`.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let _paths = crate::reshape::PathShapes::enter();
+    let _refused = RefusedScope::enter(doc);
     let mut art = reshaped_art(doc, n, hook, nodes)?;
     if let Some(h) = hook {
         in_symbol_of(n, || draw_left_instances(doc, &mut art, h, nodes));
@@ -435,7 +441,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             let painted = crate::reshape::has_painted_effects(n).then(|| crate::reshape::reshape(doc, n, None)).flatten();
             Some(painted.unwrap_or_else(|| reshaped(n, n, doc)))
         }
-        NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => match compound_shape_art_in(doc, n, hook, nodes) {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => match compound_shape_art_in(doc, n, hook, nodes).ok() {
             // An empty area adds nothing, whatever a plug-in makes of an empty path.
             Some(area) if area.path_data().is_some_and(PathData::is_empty) => Some(area),
             // With a plug-in in its own list that paints its pieces, as a path takes part (above). One
@@ -593,40 +599,46 @@ fn shape_op(mode: ShapeMode) -> po::BoolOp {
 /// compound shape, or its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)).
 pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<PathData> {
-    compound_shape_area_in(doc, n, hook, &SymbolNodes::default())
+    compound_shape_area_in(doc, n, hook, &SymbolNodes::default()).ok()
 }
 
-/// [`compound_shape_area`], with the symbol art given so far counted in `nodes`.
-fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<PathData> {
-    if !n.is_compound_shape() {
-        return None;
+/// [`compound_shape_area`], with the symbol art given so far counted in `nodes`. Where that gives
+/// `None`, this gives what [`leaves`] gives for the members one after another, or nothing when they
+/// were not all gathered here: for an object that is not a compound shape, for one refused before
+/// ([`refused_before`]), and once `nodes` has refused symbol art, which it then does for all the
+/// members.
+fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<PathData, Option<Vec<Node>>> {
+    let _refused = RefusedScope::enter(doc);
+    let Some(children) = n.children().filter(|_| n.is_compound_shape() && !nodes.spent()) else { return Err(None) };
+    if refused_before(n, None, hook.is_some(), nodes) {
+        return Err(None);
     }
+    let (counted, emptied_before) = (CountedArt::now(nodes), nodes.emptied());
     let mut all: Vec<Node> = vec![];
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
-    for c in n.children()? {
+    for c in children {
         let (before, emptied) = (all.len(), nodes.emptied());
         leaves(doc, c, hook, nodes, &mut all);
         // A member left without a shape because the live-effect plug-in of a path or compound shape
-        // returned no pieces to paint has no area, and its shape mode counts. Inside a group or symbol
-        // instance with geometry effects of its own, such a shape is not counted: the art of that
-        // object no longer holds it ([`members_as_drawn`]).
-        if all.len() == before && nodes.emptied() > emptied {
-            all.push(Node::path(c.id, PathData::default(), Appearance::default()));
-        }
-        if all.len() > before {
+        // returned no pieces to paint has no area and no leaf, and its shape mode counts. Inside a
+        // group or symbol instance with geometry effects of its own, such a shape is not counted: the
+        // art of that object no longer holds it ([`members_as_drawn`]).
+        if all.len() > before || nodes.emptied() > emptied {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    if nodes.spent() || !within_budget(&all) {
-        return None;
+    let spent = nodes.spent();
+    if spent || !within_budget(&all) {
+        note_refused(n, None, hook.is_some(), nodes, counted, nodes.emptied() > emptied_before);
+        return Err((!spent).then_some(all));
     }
     if all.is_empty() {
-        return Some(PathData::default());
+        return Ok(PathData::default());
     }
     let parts: Vec<(PathData, FillRule)> = all.iter().map(|l| geometry(l).unwrap_or_default()).collect();
     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
-    Some(po::boolean_n(&refs, |inside| {
+    Ok(po::boolean_n(&refs, |inside| {
         let (mut start, mut area) = (0, false);
         for (k, (op, count)) in members.iter().enumerate() {
             // `inside` is ascending: the first leaf at or after `start` tells whether one of this member's is in it.
@@ -641,15 +653,195 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
 /// Compound shape `n` as one path of its area ([`compound_shape_area`]) with its appearance,
 /// opacity and blend mode: how it takes part in a Pathfinder operation.
 pub fn compound_shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
-    compound_shape_art_in(doc, n, hook, &SymbolNodes::default())
+    compound_shape_art_in(doc, n, hook, &SymbolNodes::default()).ok()
 }
 
-/// [`compound_shape_art`], with the symbol art given so far counted in `nodes`.
-fn compound_shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
+/// [`compound_shape_art`], with the symbol art given so far counted in `nodes`, or the members' leaves
+/// where [`compound_shape_area_in`] gives them.
+fn compound_shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<Node, Option<Vec<Node>>> {
     let area = compound_shape_area_in(doc, n, hook, nodes)?;
     let mut art = Node::path(n.id, area, Appearance { items: n.appearance.items.clone(), ..Default::default() });
     (art.opacity, art.blend) = (n.opacity, n.blend);
-    Some(art)
+    Ok(art)
+}
+
+/// A compound shape, or a group or layer with Pathfinder effects, past the budget of a live
+/// Pathfinder, with what its answer depends on.
+struct RefusedShape {
+    members: Vec<Arc<Node>>,
+    /// The effects of a group or layer, `None` for the area of a compound shape.
+    effects: Option<Vec<vectorcraft_doc::Effect>>,
+    /// Did the group or layer have a visible fill of its own, which keeps unpainted pieces?
+    own_fill: bool,
+    /// Were type and symbol instances given as art?
+    hooked: bool,
+    /// Was it found while art was drawn ([`RefusedScope::enter_drawing`])?
+    drawing: bool,
+    /// Was it in the art that an envelope maps ([`SymbolNodes::in_envelope`])?
+    in_envelope: bool,
+    /// The symbols around it ([`SHOWN`]).
+    around: Vec<String>,
+    /// The art counted before its members were gathered.
+    counted: CountedArt,
+    /// Did its symbol art pass [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)?
+    spent: bool,
+    /// Did a live-effect plug-in leave a shape in it without a piece ([`SymbolNodes::note_emptied`])?
+    emptied: bool,
+}
+
+/// How much of the room for symbol art is taken at one moment.
+#[derive(Clone, Copy)]
+struct CountedArt {
+    /// Counted in the [`SymbolNodes`] of the operation.
+    nodes: u64,
+    /// Counted by the [`members_as_drawn`] calls around it ([`DrawnPlaced::around`]).
+    placed: u64,
+}
+
+impl CountedArt {
+    fn now(nodes: &SymbolNodes) -> Self {
+        Self { nodes: crate::SYMBOL_ART_MAX_NODES.saturating_sub(nodes.left()), placed: DrawnPlaced::around() }
+    }
+
+    /// Is a shape refused with `self` counted refused with `now` counted too? One whose symbol art did
+    /// not fit (`spent`) is when no more room is left now. A total that is past the limit leaves symbol
+    /// art out without refusing the shape ([`counted_in`]), so it needs an answer found with one.
+    fn refuses(self, now: Self, spent: bool) -> bool {
+        (now.placed != u64::MAX || self.placed == u64::MAX) && (!spent || self.nodes <= now.nodes && self.placed <= now.placed)
+    }
+}
+
+/// The [`RefusedShape`]s of one evaluation with `doc`, by their id and how many objects they hold.
+pub(crate) struct RefusedShapes {
+    doc: Option<*const Document>,
+    /// Is art being drawn now ([`RefusedScope::enter_drawing`])?
+    drawing: bool,
+    shapes: HashMap<(NodeId, usize), Vec<RefusedShape>>,
+}
+
+thread_local! {
+    /// The shapes past the budget found by the evaluation that is running ([`RefusedScope`]).
+    static REFUSED: RefCell<Option<RefusedShapes>> = const { RefCell::new(None) };
+}
+
+/// Until it is dropped, a shape found past the budget is not gathered again to find the same
+/// ([`refused_before`]). The members of such a shape are evaluated once more, for their art, and what is
+/// nested in them would be gathered twice at each level without this.
+pub(crate) enum RefusedScope {
+    /// An evaluation of its own, and the one around it, which goes on after it.
+    Own(Option<RefusedShapes>),
+    /// A part of the evaluation that is running, and whether that was drawing before it.
+    Part { drawing: bool },
+}
+
+impl RefusedScope {
+    /// Start an evaluation with `doc`, or go on with the one running when it has the same document.
+    fn enter(doc: Option<&Document>) -> Self {
+        Self::enter_as(doc, false)
+    }
+
+    /// [`Self::enter`] to draw art: type and symbol instances are then given as [`crate::outline_object`]
+    /// gives them, which the hook of the caller of [`member_leaves`] and the like can do in another way.
+    fn enter_drawing(doc: Option<&Document>) -> Self {
+        Self::enter_as(doc, true)
+    }
+
+    fn enter_as(doc: Option<&Document>, drawing: bool) -> Self {
+        let part = REFUSED.with_borrow_mut(|refused| {
+            let running = refused.as_mut().filter(|r| r.doc == doc.map(std::ptr::from_ref))?;
+            let before = running.drawing;
+            running.drawing |= drawing;
+            Some(Self::Part { drawing: before })
+        });
+        part.unwrap_or_else(|| Self::start(doc, drawing))
+    }
+
+    fn start(doc: Option<&Document>, drawing: bool) -> Self {
+        Self::Own(REFUSED.replace(Some(RefusedShapes { doc: doc.map(std::ptr::from_ref), drawing, shapes: HashMap::new() })))
+    }
+
+    /// Start an evaluation without a document and with an outline hook of its own, also inside another.
+    pub(crate) fn with_own_hook() -> Self {
+        Self::start(None, false)
+    }
+}
+
+impl Drop for RefusedScope {
+    fn drop(&mut self) {
+        match self {
+            Self::Own(outer) => drop(REFUSED.replace(outer.take())),
+            Self::Part { drawing } => REFUSED.with_borrow_mut(|refused| {
+                if let Some(running) = refused {
+                    running.drawing = *drawing;
+                }
+            }),
+        }
+    }
+}
+
+/// The key of `n` in [`RefusedShapes`].
+fn refused_key(n: &Node) -> (NodeId, usize) {
+    (n.id, n.children().into_iter().flatten().map(|c| c.count()).sum())
+}
+
+/// Did the evaluation that is running find `n`, with the same members, past the budget already: its area
+/// as a compound shape, or with `effects`, the result of its Pathfinder effects? Counts in `nodes` that
+/// its symbol art passed the limit and that a plug-in left a shape in it without a piece, as gathering
+/// its members does.
+fn refused_before(n: &Node, effects: Option<&[vectorcraft_doc::Effect]>, hooked: bool, nodes: &SymbolNodes) -> bool {
+    let found = REFUSED.with_borrow(|refused| {
+        let RefusedShapes { drawing, shapes, .. } = refused.as_ref().filter(|r| !r.shapes.is_empty())?;
+        let members = n.children()?;
+        let counted = CountedArt::now(nodes);
+        let same = |r: &&RefusedShape| {
+            r.counted.refuses(counted, r.spent)
+                && r.effects.as_deref() == effects
+                && r.own_fill == (effects.is_some() && has_visible_fill(n))
+                && (r.hooked, r.drawing) == (hooked, *drawing)
+                && r.in_envelope == nodes.in_envelope()
+                && SHOWN.with_borrow(|shown| r.around == *shown)
+                && r.members == *members
+        };
+        shapes.get(&refused_key(n))?.iter().find(same).map(|r| (r.spent, r.emptied))
+    });
+    let Some((spent, emptied)) = found else { return false };
+    if spent {
+        nodes.charge_count(u64::MAX);
+    }
+    if emptied {
+        nodes.note_emptied();
+    }
+    true
+}
+
+/// Keep `n` for [`refused_before`]. `nodes` counted the symbol art of its members, starting with
+/// `counted`, and `emptied` tells whether a plug-in left a shape in it without a piece.
+fn note_refused(n: &Node, effects: Option<&[vectorcraft_doc::Effect]>, hooked: bool, nodes: &SymbolNodes, counted: CountedArt, emptied: bool) {
+    let Some(members) = n.children().cloned() else { return };
+    let shape = RefusedShape {
+        members,
+        effects: effects.map(<[_]>::to_vec),
+        own_fill: effects.is_some() && has_visible_fill(n),
+        hooked,
+        drawing: false,
+        in_envelope: nodes.in_envelope(),
+        around: SHOWN.with_borrow(Vec::clone),
+        counted,
+        spent: nodes.spent(),
+        emptied,
+    };
+    REFUSED.with_borrow_mut(|refused| {
+        if let Some(refused) = refused {
+            let drawing = refused.drawing;
+            refused.shapes.entry(refused_key(n)).or_default().push(RefusedShape { drawing, ..shape });
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`leaves`] and [`members_as_drawn`] have looked at on this thread.
+    static OBJECTS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -846,7 +1038,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         return None;
     }
     let source: &[Arc<Node>] = group.children()?;
-    let past_budget = || {
+    let as_they_are = || {
         crate::note_incomplete_effect();
         Some(source.to_vec())
     };
@@ -861,6 +1053,19 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         out.extend(source.iter().skip(art).cloned());
         return Some(out);
     }
+    // The area of a compound shape is looked up on its own ([`compound_shape_area_in`]).
+    let _refused = RefusedScope::enter(doc);
+    let effects = (!group.is_compound_shape()).then_some(group.appearance.effects.as_slice());
+    if effects.is_some() && refused_before(group, effects, hook.is_some(), &SymbolNodes::default()) {
+        return as_they_are();
+    }
+    let counted = CountedArt::now(&SymbolNodes::default());
+    let past_budget = |nodes: &SymbolNodes| {
+        if effects.is_some() {
+            note_refused(group, effects, hook.is_some(), nodes, counted, false);
+        }
+        as_they_are()
+    };
     // When the group has a visible fill of its own, that fill paints its members' geometry, a
     // compound shape's area included ([`evaluate_container`]), so Remove Unpainted Artwork keeps
     // every Divide piece. Outline's open segments still go by their source's fill.
@@ -884,7 +1089,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         match compound_shape_area(doc, group, hook) {
             Some(area) if area.is_empty() => vec![],
             Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
-            None => return past_budget(),
+            None => return as_they_are(),
         }
     } else {
         source.to_vec()
@@ -896,7 +1101,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 leaves(doc, c, hook, &nodes, &mut lv);
             }
             if nodes.spent() || !within_budget(&lv) {
-                return past_budget();
+                return past_budget(&nodes);
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
@@ -927,7 +1132,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
             })
             .collect();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
-            return past_budget();
+            return past_budget(&nodes);
         }
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
@@ -1174,6 +1379,7 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
             push(doc, c, out);
         }
     }
+    let _refused = RefusedScope::enter_drawing(doc);
     let _paths = crate::reshape::PathShapes::enter();
     let mut out = vec![];
     members(doc, n, &mut out);
@@ -1473,6 +1679,7 @@ fn evaluate_container_carrying(doc: Option<&Document>, n: &Node) -> Option<(Node
     if !is_container(n) {
         return None;
     }
+    let _refused = RefusedScope::enter_drawing(doc);
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t));
     }
@@ -1652,6 +1859,7 @@ pub(crate) fn members_as_drawn_without_masks(doc: Option<&Document>, n: &mut Nod
 
 /// [`members_as_drawn`], or with `masks` off [`members_as_drawn_without_masks`].
 fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
+    let _refused = RefusedScope::enter_drawing(doc);
     let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
     let frame = if refused() { None } else { DrawnFrame::enter() };
     let Some(_frame) = frame else {
@@ -1681,6 +1889,8 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
+        #[cfg(test)]
+        OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
         let image = matches!(c.kind, NodeKind::Image(_)) && crate::reshape::has_own_effects_art(c);
         let instance = matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::reshape::has_own_effects_art(c);
         if (image || instance) && (doc.is_none() || DrawnPlaced::stays(c)) {
@@ -1981,8 +2191,7 @@ thread_local! {
 /// more once that total has refused an instance. That count stands in for the export's
 /// ([`crate::bake::uncounted`]).
 pub(crate) fn counted_in<T>(nodes: &SymbolNodes, f: impl FnOnce() -> T) -> T {
-    let (made, stay) = DrawnPlaced::state();
-    let before = if DrawnPlaced::counting() { made } else { 0 };
+    let (stay, before) = (DrawnPlaced::state().1, DrawnPlaced::around());
     let start = (crate::SYMBOL_ART_MAX_NODES - nodes.left()).max(before);
     let added = start - before;
     DRAWN_PLACED.set((start, stay));
@@ -2090,6 +2299,11 @@ impl DrawnPlaced {
     /// Is a [`members_as_drawn`] call running or a [`PlacedTotal`] held?
     fn counting() -> bool {
         DRAWN.get().0 > 0 || PLACED_TOTAL.get()
+    }
+
+    /// The count so far, or 0 where none runs.
+    fn around() -> u64 {
+        if Self::counting() { Self::state().0 } else { 0 }
     }
 
     /// Start the count again.

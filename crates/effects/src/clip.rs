@@ -259,7 +259,10 @@ fn members_cut(n: &Node) -> Option<Node> {
         ch.remove(0);
     }
     clear_paint_beside_glyphs(&mut m);
+    // With underlined type a shape can be past the budget that is within it by its glyphs.
+    let refused = crate::group::RefusedScope::with_own_hook();
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
+    drop(refused);
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
     if shapes.len() == members.len() && shapes.iter().zip(members.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
