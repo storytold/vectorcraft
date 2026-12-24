@@ -8933,11 +8933,15 @@ already walks Image Trace. Short agent entry points:
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
   format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
-  source file's extension (`.vectorcraft` over data sets). Override Export gives a `document.exportForScreens`,
-  `assets.export` or `assets.export3D` step the `folder` `destinationFolder/<stem>`, in place of the step's own folder or an export
+  source file's extension (`.vectorcraft` over data sets). With a `destinationFolder`, Override Export gives a
+  `document.exportForScreens`, `assets.export` or `assets.export3D` step the `folder` `destinationFolder/<stem>`, in
+  place of the step's own folder or an export
   preset's: one folder for each source file, named after the file without its extension, or for each data set,
   named as its files are (`datasetFileNaming`). Both names drop trailing periods and spaces (`a..svg` gives `a`). The export names
-  the files in it as it does outside Batch. When two source files have the same name without the extension
+  the files in it as it does outside Batch. All such steps of one source file or data set share the folder, and a later
+  step replaces a file of the same name that an earlier one wrote there; the `-2`, `-3`… of repeated exports are only
+  for exports to a `path`. Without a `destinationFolder` nothing is redirected: a step keeps its own folder, where each
+  source file or data set replaces the files of the same name from the one before. When two source files have the same name without the extension
   (`a.svg` and `sub/a.svg`, `a.svg` and `a.ai`, or `a.svg` and `a..svg`), the folder destination and the overrides
   add `-2`, `-3`… to the name for each later file (compared without case), as for data sets. They also add it when a
   later file's folder or file would have the name of a file or folder an earlier one wrote: with the folder

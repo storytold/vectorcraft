@@ -4125,8 +4125,8 @@ mod tests {
     #[test]
     fn batch_override_export_sends_3d_asset_files_to_the_destination_folder() {
         for redirected in [true, false] {
-            let own = tmp(&format!("assets-3d-own-{redirected}"));
-            let dest = tmp(&format!("assets-3d-out-{redirected}"));
+            let own = vectorcraft_testkit::TempDir::new("batch-assets-3d-own");
+            let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-out");
             let mut s = with_3d_asset(&["a", "b"]);
             let r = s
                 .execute(
@@ -4164,11 +4164,11 @@ mod tests {
     /// contents: the source file's folder is numbered.
     #[test]
     fn batch_override_export_gives_each_source_file_a_folder_of_3d_assets() {
-        let src = tmp("assets-3d-src");
+        let src = vectorcraft_testkit::TempDir::new("batch-assets-3d-src");
         for name in ["a.vectorcraft", "b.vectorcraft"] {
             with_3d_asset(&[]).execute("document.save", &json!({"path": src.join(name).to_string_lossy()})).unwrap();
         }
-        let dest = tmp("assets-3d-src-out");
+        let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-src-out");
         std::fs::create_dir(dest.join("a")).unwrap();
         std::fs::write(dest.join("a").join("Box.obj"), b"keep").unwrap();
         let r = batch_into(&src, &dest, json!({}), json!([{"command": "assets.export3D", "params": {}}]));
@@ -4178,6 +4178,31 @@ mod tests {
         for folder in ["a-2", "b"] {
             assert_eq!(file_names(&dest.join(folder)), ["Box.mtl", "Box.obj"], "{r}");
         }
+    }
+
+    /// Two Export 3D Assets steps with folders of their own share the data set's folder, and the
+    /// later one writes over the files of the earlier one instead of numbering its own.
+    #[test]
+    fn batch_override_export_gives_two_3d_asset_steps_one_folder() {
+        let first = vectorcraft_testkit::TempDir::new("batch-assets-3d-first");
+        let second = vectorcraft_testkit::TempDir::new("batch-assets-3d-second");
+        let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-shared");
+        let r = with_3d_asset(&["a"])
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "assets.export3D", "params": {"folder": first.to_string_lossy()}},
+                        {"command": "assets.export3D", "params": {"folder": second.to_string_lossy()}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["Untitled_a"], "{r}");
+        assert_eq!(file_names(&dest.join("Untitled_a")), ["Box.mtl", "Box.obj"], "{r}");
     }
 
     /// Override Save names each file with the extension of the format the step names, also over
