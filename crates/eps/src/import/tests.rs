@@ -8,7 +8,7 @@ use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, Node, NodeKind};
 
 use crate::import::data::{max_data, measured, with_data_limit};
-use crate::import::graphics::{GState, Out, tilings_compared};
+use crate::import::graphics::{GState, Out, dashed_lines_measured, tilings_compared};
 use crate::import::interp::{Interp, max_ops, with_ops_limit};
 use crate::import::obj::Obj;
 use crate::import::{Dsc, import};
@@ -395,6 +395,15 @@ fn a_straight_line_under_a_stretch_takes_the_weight_across_it() {
         d.pattern.len() == 2 && [d.pattern[0], d.pattern[1], d.offset].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
     };
     assert!(close(down_dash, [3.0, 1.0, 1.0]) && close(level_dash, [12.0, 4.0, 4.0]), "{down_dash:?} {level_dash:?}");
+    // So does one of several segments that go on in one direction, dashes over its points included.
+    let r = read("2 setlinewidth [3 1] 1 setdash 4 1 scale 10 10 moveto 10 40 lineto 10 40 lineto 10 90 lineto stroke");
+    let o = objects(&r.document);
+    let st = stroke(&o[0]).unwrap();
+    assert!((st.width - 8.0).abs() < 1e-9 && close(st.dash.as_ref().unwrap(), [3.0, 1.0, 1.0]), "{st:?}");
+    // One that turns back has a round join at its tip, 1 pt past it and 4 pt to each side.
+    let r = read("2 setlinewidth 1 setlinejoin 4 1 scale 10 10 moveto 10 90 lineto 10 40 lineto stroke");
+    let line = &objects(&r.document)[0];
+    assert!(stroke(line).is_none() && near(bounds(line), Rect::new(36.0, 9.0, 44.0, 90.0)), "{line:?}");
     // The matrix of `ustroke` applies to the line alone.
     let r = read("2 setlinewidth { 20 20 80 80 setbbox 50 20 moveto 50 80 lineto } [4 0 0 1 0 0] ustroke");
     let n = &objects(&r.document)[0];
@@ -535,6 +544,44 @@ fn lines_past_the_limit_on_outlines_keep_a_mean_weight() {
     let r = read("0 0 10 10 rectfill 4 1 scale 2 setlinewidth 0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto stroke");
     assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
     assert!(r.warnings.iter().any(|w| w.contains("have one weight")), "{:?}", r.warnings);
+}
+
+/// The length of a line, which counts its dashes, is measured only when its curves are on the page
+/// and few enough to outline: the work of measuring a curve grows with its size. `strokepath`
+/// outlines a line without its dashes only when a curve is further than any page.
+#[test]
+fn curves_out_of_the_limits_are_not_measured_for_their_dashes() {
+    let measured = |body: &str| {
+        let before = dashed_lines_measured();
+        let r = read(&format!("4 1 scale 2 setlinewidth [5 5] 0 setdash {body} 0 0 1 1 rectfill"));
+        (dashed_lines_measured() - before, r.warnings.iter().any(|w| w.contains("have one weight")))
+    };
+    assert_eq!(measured("5 50 moveto 5 80 20 80 20 50 curveto stroke"), (1, false));
+    assert_eq!(measured("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto stroke"), (0, true));
+    assert_eq!(measured("5 50 moveto 10000 { 5 80 20 80 20 50 curveto 20 20 5 20 5 50 curveto } repeat stroke"), (0, true));
+    assert_eq!(measured("5 50 moveto 5 80 20 80 20 50 curveto strokepath fill"), (1, false));
+    assert_eq!(measured("0 0 moveto 1e6 0 1e6 3e6 0 2e6 curveto strokepath fill"), (1, false));
+    assert_eq!(measured("0 0 moveto 1e15 0 1e15 3e15 0 2e15 curveto strokepath fill"), (0, false));
+    // A straight line is measured at once however long it is, beside a curve on the page too.
+    assert_eq!(measured("5 50 moveto 5 80 20 80 20 50 curveto 2e6 50 lineto strokepath fill"), (1, false));
+}
+
+/// The outline of a stretched line comes with the line as a stroke of its mean weight, along the
+/// whole path whatever its dashes show, for the text object it may be a part of.
+#[test]
+fn the_outline_of_a_line_comes_with_its_stroke() {
+    let r = read("4 1 scale 2 setlinewidth [2 100] 0 setdash 1 setlinejoin 5 20 moveto 5 80 lineto 20 80 lineto gsave fill grestore stroke");
+    let o = objects(&r.document);
+    let [_, line] = &o[..] else { panic!("a fill and an outline: {o:?}") };
+    assert!(bounds(line).height() < 10.0, "one dash: {:?}", bounds(line));
+    // 4 pt wide on the mean.
+    let b = r.line_strokes[&line.id].visual_bounds().unwrap();
+    assert!(near(b, Rect::new(18.0, 18.0, 80.0, 80.0)), "{b:?}");
+    // The spike of a sharp corner is no part of it: how long it is depends on the stretch.
+    let r = read("1 3 scale 1 setlinewidth 10 5 moveto 15 25 lineto 20 5 lineto stroke");
+    let line = &objects(&r.document)[0];
+    let b = r.line_strokes[&line.id].visual_bounds().unwrap();
+    assert!(b.y0 > 24.0 && b.y0 < 24.2, "a round join of 1.73 pt at y = 25: {b:?}");
 }
 
 /// The matrix `rectstroke` takes applies to the line, not to the rectangle, and what follows is

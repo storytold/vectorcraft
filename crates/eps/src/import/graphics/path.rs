@@ -6,6 +6,18 @@ use super::{
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_effects::stroke::{OUTLINE_TOL, dash, line_outline_untrimmed};
 
+#[cfg(test)]
+thread_local! {
+    /// How many lines the outlines made on this thread measured to count their dashes.
+    static DASHED_LINES_MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`DASHED_LINES_MEASURED`] of this thread.
+#[cfg(test)]
+pub(crate) fn dashed_lines_measured() -> u64 {
+    DASHED_LINES_MEASURED.get()
+}
+
 /// `bp` with a moveto wherever it goes on after a `closepath` without one: from the start of the
 /// subpath just closed (PLRM 3rd ed., `closepath` in chapter 8).
 fn reopened(bp: BezPath) -> BezPath {
@@ -257,8 +269,8 @@ impl Interp<'_> {
                         return Ok(());
                     }
                     if points < MAX_PATH {
-                        let (paint, overprint) = (self.g.paint.stroke_as_fill(), self.g.overprint);
-                        self.out.line_outline(&bp, outline, paint, overprint, &self.g.clips);
+                        let mean = self.stroke_layer(self.scale(), self.scale())?;
+                        self.out.line_outline(bp, mean, outline, &self.g.clips);
                         return Ok(());
                     }
                 }
@@ -311,19 +323,26 @@ impl Interp<'_> {
     /// [`Self::one_weight`] for straight lines along a direction that the transform, which
     /// stretches `most` at most, keeps square to the one across it: each is as wide as the
     /// transform stretches what is across it, and its dashes as long as it stretches what is along
-    /// it. `None` for any other path, or lines whose weights differ.
+    /// it. A line may be made of several segments that go on in one direction. `None` for any other
+    /// path, or lines whose weights differ.
     fn straight_scales(&self, bp: &BezPath, most: f64) -> Option<(f64, f64)> {
         let [a, b, c, d, ..] = self.xf().as_coeffs();
         let xf = Affine::new([a, b, c, d, 0.0, 0.0]);
         let inv = xf.inverse();
         let (mut scales, mut from): (Option<(f64, f64)>, Option<Point>) = (None, None);
+        // The direction of the segment before, in the same subpath.
+        let mut before: Option<Vec2> = None;
         for el in bp.elements() {
             match *el {
-                PathEl::MoveTo(p) => from = Some(p),
+                PathEl::MoveTo(p) => (from, before) = (Some(p), None),
                 PathEl::LineTo(p) => {
-                    let along = p - from.take()?;
+                    let along = p - from.replace(p)?;
                     if along == Vec2::ZERO {
                         continue;
+                    }
+                    // A line that turns back has a join at its tip, which can reach past it.
+                    if before.replace(along).is_some_and(|b| b.dot(along) <= 0.0) {
+                        return None;
                     }
                     let user = (inv * along.to_point()).to_vec2();
                     let across = (xf * Point::new(-user.y, user.x)).to_vec2();
@@ -343,7 +362,8 @@ impl Interp<'_> {
 
     /// The outline of the graphics state's line along `bp` (document space), to be filled by the
     /// non-zero rule. The path, the dashes and the outline count against the operation budget. A
-    /// line with too many dashes to cut is outlined without them.
+    /// line with too many dashes to cut, or with curves too far away to measure, is outlined
+    /// without them.
     pub(super) fn stroke_outline(&mut self, bp: &BezPath) -> Res<BezPath> {
         Ok(self.outline_of_line(bp, false)?.unwrap_or_default())
     }
@@ -362,29 +382,50 @@ impl Interp<'_> {
         let (k, placed) = (k * self.out.enlarged, placed * Affine::scale(self.out.enlarged.recip()));
         let line = reopened(if placed == Affine::IDENTITY { bp.clone() } else { placed.inverse() * bp });
         let mut st = self.stroke_layer(k, k)?;
-        // A dash pattern far finer than the path would make countless pieces.
-        let period: f64 = st.dash.as_ref().map_or(0.0, |d| d.pattern.iter().sum());
-        let periods = if st.dash.is_some() && period > 0.0 { line.perimeter(1e-3) / period } else { 0.0 };
-        // Each entry of the dash pattern in each period.
-        let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
-        if within_limits {
-            let curves = bp.elements().iter().filter(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).count();
-            let near = |p: Point| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT;
+        let near = |p: Point| p.x.abs() <= LIMIT && p.y.abs() <= LIMIT;
+        // The work of measuring a curve grows with its size: one too far away, or with a point
+        // that is no number, is not measured. The lines of `strokepath` keep their dashes further
+        // out, as they are only a clip or a path to paint.
+        let far = if within_limits { LIMIT } else { LIMIT * LIMIT };
+        let (mut curves, mut measurable) = (0usize, true);
+        for seg in bp.segments().filter(|seg| !matches!(seg, kurbo::PathSeg::Line(_))) {
+            let c = seg.to_cubic();
+            curves += 1;
+            measurable &= [c.p0, c.p1, c.p2, c.p3].into_iter().all(|p| p.x.abs() <= far && p.y.abs() <= far);
+        }
+        if within_limits && curves > 0 {
             let b = bp.control_box();
-            let curves_fit =
-                curves == 0 || (curves.saturating_add(dashes) <= MAX_OUTLINED_CURVES && near(b.origin()) && near(Point::new(b.x1, b.y1)));
-            if !curves_fit || st.dash.as_ref().is_some_and(|d| dash(&line, d).is_none()) {
+            if !(measurable && curves <= MAX_OUTLINED_CURVES && near(b.origin()) && near(Point::new(b.x1, b.y1))) {
                 return Ok(None);
             }
+        }
+        // The path, the dashes and the outline count as elements, the path before it is measured.
+        self.spend_elements(line.elements().len())?;
+        // A dash pattern far finer than the path would make countless pieces.
+        let period: f64 = st.dash.as_ref().map_or(0.0, |d| d.pattern.iter().sum());
+        let periods = if st.dash.is_none() || period <= 0.0 {
+            0.0
+        } else if measurable {
+            #[cfg(test)]
+            DASHED_LINES_MEASURED.set(DASHED_LINES_MEASURED.get().saturating_add(1));
+            line.perimeter(1e-3) / period
+        } else {
+            f64::INFINITY
+        };
+        // Each entry of the dash pattern in each period.
+        let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
+        if within_limits
+            && ((curves > 0 && curves.saturating_add(dashes) > MAX_OUTLINED_CURVES) || st.dash.as_ref().is_some_and(|d| dash(&line, d).is_none()))
+        {
+            return Ok(None);
         }
         if st.dash.is_some() && !(period > 0.0 && periods < MAX_DASHES) {
             st.dash = None;
         }
         // The file's own stroke geometry: Trim Inner Stroke Lobes on Tight Curves does not apply.
         let mut outline = line_outline_untrimmed(&line, &st, st.width, OUTLINE_TOL);
-        // The path, the dashes and the outline count as elements.
         let dashes = if st.dash.is_some() { dashes } else { 0 };
-        self.spend_elements(line.elements().len().saturating_add(dashes).saturating_add(outline.elements().len()))?;
+        self.spend_elements(dashes.saturating_add(outline.elements().len()))?;
         if placed != Affine::IDENTITY {
             outline.apply_affine(placed);
         }

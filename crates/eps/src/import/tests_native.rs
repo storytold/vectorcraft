@@ -267,6 +267,22 @@ fn stretched_strokes_of_type_stay_with_it() {
         assert_eq!(kinds(&r.document.layers[1]), want, "{body}: {:?}", r.warnings);
         assert!(r.document.layers[1].children().unwrap().iter().all(|n| n.appearance.stroke().is_none()), "{body}");
     }
+    // A line that a strong stretch makes reach 16 pt past the letters, and one of its mean weight
+    // less than 6 pt.
+    let (show, path) = ("2 50 moveto (H) show", "2 50 moveto (H) false charpath");
+    for (body, want) in [
+        (format!("{show} {path} 4 setlinewidth stroke"), &["text", "path"][..]),
+        (format!("{path} gsave fill grestore 4 setlinewidth stroke {show}"), &["path", "path", "text"]),
+    ] {
+        let page = format!("{}\n8 1 scale /Helvetica findfont 8 scalefont setfont {body}", page_square(10, 10));
+        let r = import(&eps(&page, &art)).unwrap();
+        assert_eq!(names(&r.document), ["Art", "Words"], "{body}: {:?}", r.warnings);
+        assert_eq!(kinds(&r.document.layers[1]), want, "{body}: {:?}", r.warnings);
+        // It comes in as the page draws it, not as the even stroke it is matched by.
+        let words = r.document.layers[1].children().unwrap();
+        let widest = words.iter().filter(|n| n.appearance.stroke().is_none()).filter_map(|n| n.geometric_bounds()).map(|b| b.width());
+        assert!(widest.fold(0.0, f64::max) > 70.0, "{body}: {words:?}");
+    }
 }
 
 /// A point type object in the legacy format (`To` … `TO`), as an EPS saved for Illustrator 10
