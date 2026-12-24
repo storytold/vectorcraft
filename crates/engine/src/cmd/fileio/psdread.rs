@@ -16,6 +16,7 @@ use std::io::Read;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
 use vectorcraft_color::cms::{Lab, lab::lab_to_srgb};
+use vectorcraft_doc::cmyk::{TooLarge, copied, reserved, zeroed};
 
 /// Photoshop's colour modes (the header's numbers), as far as the merged image is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +52,12 @@ pub fn is_psb(bytes: &[u8]) -> bool {
 
 pub(super) const TRUNCATED: &str = "the PSD file is cut short";
 const DAMAGED: &str = "the PSD file's header is damaged";
+
+/// Is `error` the one the channel readers give when there isn't enough memory, rather than one about
+/// the file's data?
+pub(super) fn no_memory(error: &str) -> bool {
+    error == TooLarge::MESSAGE
+}
 
 /// Big-endian reads through `b`, each checked against its end.
 pub(super) struct Reader<'a> {
@@ -457,14 +464,15 @@ pub(super) fn unpack_bits(mut src: &[u8], dst: &mut [u8]) {
 }
 
 /// The first `channels` channels of the image data (after its compression method), each as
-/// `height` rows of `row` bytes, one after the other.
+/// `height` rows of `row` bytes, one after the other. An error when there isn't enough memory for
+/// them.
 fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize) -> Result<Vec<u8>, String> {
     let (rows, all) = (h.height as usize, h.channels);
     let mut r = Reader::new(data);
     let method = r.u16()?;
     let wanted = channels * rows * row;
     match method {
-        0 => r.take(wanted).map(<[u8]>::to_vec),
+        0 => copied(r.take(wanted)?).map_err(|e| e.to_string()),
         1 => {
             // Every row's byte count (4 bytes each in a PSB), channel by channel: those of the
             // channels read, then the others'.
@@ -472,7 +480,7 @@ fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize) -> Res
             let counts = r.take(channels * rows * size)?;
             r.take((all - channels) * rows * size)?;
             let counts = counts.chunks_exact(size).map(|c| c.iter().fold(0usize, |n, &b| n << 8 | usize::from(b)));
-            let mut out = vec![0; wanted];
+            let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
             for (dst, n) in out.chunks_exact_mut(row).zip(counts) {
                 unpack_bits(r.take(n)?, dst);
             }
@@ -490,7 +498,7 @@ fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize) -> Res
 fn inflate(src: &[u8], wanted: usize, predicted: bool, depth: u16, row: usize) -> Result<Vec<u8>, String> {
     // Keep each decoded plane within the byte count admitted by the caller's memory budget.
     // Growing a Vec while reading can retain substantially more capacity than that count.
-    let mut out = vec![0; wanted];
+    let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
     flate2::read::ZlibDecoder::new(src).read_exact(&mut out).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof { TRUNCATED.into() } else { format!("the PSD file's image data can't be read: {e}") }
     })?;
@@ -534,11 +542,11 @@ pub(super) fn layer_channel(data: &[u8], rows: usize, row: usize, psb: bool, dep
     let method = r.u16()?;
     let wanted = rows.checked_mul(row).ok_or(TRUNCATED)?;
     match method {
-        0 => r.take(wanted).map(<[u8]>::to_vec),
+        0 => copied(r.take(wanted)?).map_err(|e| e.to_string()),
         1 => {
             let size = if psb { 4 } else { 2 };
             let counts = r.take(rows.checked_mul(size).ok_or(TRUNCATED)?)?;
-            let mut out = vec![0; wanted];
+            let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
             for (dst, n) in out.chunks_exact_mut(row.max(1)).zip(counts.chunks_exact(size)) {
                 let n = n.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
                 unpack_bits(r.take(n)?, dst);
@@ -622,7 +630,7 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     }
     let count = pixels as usize;
     let data = channel_data(r.rest(), &h, 4, row_bytes(h.width as usize, h.depth))?;
-    let mut out = Vec::with_capacity(samples as usize);
+    let mut out = reserved(samples as usize).map_err(|e| e.to_string())?;
     for i in 0..count {
         for channel in 0..4 {
             let at = (channel * count + i) * sample_bytes;
@@ -653,11 +661,13 @@ pub fn decode(bytes: &[u8], max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3])
     let row = row_bytes(w, h.depth);
     // The channels read and the RGBA image made of them.
     let need = (channels as u64 * row as u64).saturating_add(4 * w as u64).saturating_mul(rows as u64);
+    let too_large = || format!("the PSD image is too large to read ({} × {} pixels)", h.width, h.height);
     if need > max_alloc {
-        return Err(format!("the PSD image is too large to read ({} × {} pixels)", h.width, h.height));
+        return Err(too_large());
     }
     let data = channel_data(r.rest(), &h, channels, row)?;
-    let mut out = image::RgbaImage::new(h.width, h.height);
+    let rgba = zeroed(w * rows * 4).map_err(|_| too_large())?;
+    let mut out = image::RgbaImage::from_raw(h.width, h.height, rgba).ok_or_else(too_large)?;
     let linear = h.depth == 32;
     for (y, line) in out.rows_mut().enumerate() {
         let planes: Vec<&[u8]> = (0..channels).map(|c| data.get((c * rows + y) * row..(c * rows + y + 1) * row).unwrap_or_default()).collect();

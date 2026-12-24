@@ -131,7 +131,7 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
             // inks, the pixels become sRGB in the active color settings.
             if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
                 let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
-                let tiff = ImageBlob::cmyk_tiff(&inks).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
+                let tiff = inks.into_cmyk_tiff(None, None).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
                 return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
             }
             let cms = vectorcraft_color::cms::active();

@@ -1305,6 +1305,28 @@ mod tests {
         assert!(objects.iter().all(|o| o.key == objects[0].key));
     }
 
+    /// A CMYK TIFF without the memory for its inks is left out, not shown as RGB without them.
+    #[test]
+    fn a_cmyk_image_without_the_memory_for_its_inks_is_left_out() {
+        let href = data_url("image/tiff", &cmyk_tiff([255, 0, 0, 0]));
+        let svg = svg_of(&format!(r#"<image href="{href}" width="10" height="10"/><rect width="5" height="5"/>"#));
+        let read = |room| {
+            let (doc, warnings) =
+                vectorcraft_doc::cmyk::with_image_room(room, || crate::import::import(&svg, &crate::ImportOptions::default(), crate::MAX_NODES))
+                    .unwrap();
+            let kept = image_objects(&doc).iter().map(|o| doc.images[&o.key].is_cmyk()).collect::<Vec<_>>();
+            let noted = warnings.iter().any(|w| w == "images were left out: they are too large for the available memory");
+            (kept, noted, doc.node_count())
+        };
+        let (left_out, noted, nodes) = read(3);
+        assert!(left_out.is_empty(), "{left_out:?}");
+        assert!(noted, "with a warning");
+        assert!(nodes >= 2, "the rectangle after it is read");
+        let (kept, noted, _) = read(usize::MAX);
+        assert_eq!(kept, [true], "with the memory, it keeps its inks");
+        assert!(!noted, "and nothing is left out");
+    }
+
     /// This thread's CPU time in seconds where the system reports it, else the time since a first
     /// call.
     fn cpu_seconds() -> f64 {

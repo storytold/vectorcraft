@@ -18,7 +18,7 @@ use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model, swatch};
-use vectorcraft_doc::cmyk::{extra_samples_tiff_inks, tiff_icc_profile};
+use vectorcraft_doc::cmyk::{TooLarge, extra_samples_tiff_inks, tiff_icc_profile};
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
@@ -297,15 +297,16 @@ struct InkImages<'a> {
 
 impl InkImages<'_> {
     /// The CMYK copy of `blob`, `Ok(None)` when it prints no black already and `Err` when it stays
-    /// as it is because it can't be stored without black.
-    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<ImageBlob>, ()> {
-        match blob.map_colors(use_embedded_profile, self.pixel) {
+    /// as it is because it can't be stored without black. [`TooLarge`] when there isn't enough
+    /// memory for its inks.
+    fn convert(self, blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<std::result::Result<Option<ImageBlob>, ()>, TooLarge> {
+        Ok(match blob.try_map_colors(use_embedded_profile, self.pixel)? {
             Some(new) if new.is_cmyk() => Ok(Some(new)),
             // Transparent pixels made it an RGB copy.
             Some(_) => Err(()),
             None if blob.has_black() == Some(false) => Ok(None),
             None => Self::without_faint_black(blob).map(Some).ok_or(()),
-        }
+        })
     }
 
     /// The copy of an opaque CMYK image whose black is too faint for 8-bit inks, which have none of
@@ -394,6 +395,8 @@ pub(crate) struct Recolor<'a> {
     /// Objects inside the recolored ones that keep their colors, with everything inside them.
     skip: HashSet<NodeId>,
     changed: usize,
+    /// There wasn't enough memory for the inks of one of the images: [`Self::run`] refuses.
+    too_large: Option<TooLarge>,
 }
 
 impl<'a> Recolor<'a> {
@@ -411,6 +414,7 @@ impl<'a> Recolor<'a> {
             new_patterns: vec![],
             skip: HashSet::new(),
             changed: 0,
+            too_large: None,
         }
     }
 
@@ -476,10 +480,14 @@ impl<'a> Recolor<'a> {
     }
 
     /// Recolour the objects `ids` and everything inside them (each once), add the new images and
-    /// pattern swatches, and return the number of paints, meshes and images changed.
-    pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> usize {
+    /// pattern swatches, and return the number of paints, meshes and images changed. An error, the
+    /// document left as it is, when there isn't enough memory for the inks of one of the images.
+    pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
+        if let Some(e) = self.too_large {
+            return Err(EngineError::Other(e.to_string()));
+        }
         for (i, l) in layers {
             d.layers[i] = Arc::new(l);
         }
@@ -490,7 +498,7 @@ impl<'a> Recolor<'a> {
             def.art = def.art.iter().map(|n| Arc::new(d.reid(n))).collect();
             super::patterncmds::add_pattern(d, def);
         }
-        self.changed
+        Ok(self.changed)
     }
 
     /// `n` with the targets inside it recoloured, or `None` when nothing changed.
@@ -555,7 +563,11 @@ impl<'a> Recolor<'a> {
         let new = if let Some(remake) = self.remake {
             remake(blob)
         } else if let Some(images) = self.ink_images {
-            let new = if masked { Err(()) } else { images.convert(blob, use_embedded_profile) };
+            let converted = if masked { Ok(Err(())) } else { images.convert(blob, use_embedded_profile) };
+            let new = converted.unwrap_or_else(|e| {
+                self.too_large = Some(e);
+                Ok(None)
+            });
             stays = new.is_err();
             if stays {
                 images.keep();
@@ -565,9 +577,13 @@ impl<'a> Recolor<'a> {
             // The pass makes grays, so it takes each pixel as the gray of the display color it is.
             blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
         } else {
-            blob.map_colors(use_embedded_profile, |c| match f(c) {
+            let mapped = blob.try_map_colors(use_embedded_profile, |c| match f(c) {
                 ink @ Color::Cmyk { .. } if masked => ink.in_model(Model::Rgb),
                 new => new,
+            });
+            mapped.unwrap_or_else(|e| {
+                self.too_large = Some(e);
+                None
             })
         };
         let new = new.map(|blob| {
@@ -696,7 +712,7 @@ fn run_pass(s: &mut Session, p: &Value, cmd: &str, label: &str, pass: Recolor) -
     let (n, not_changed) = edit_if_changed(s, label, |_, d| {
         let not_changed = NotChanged::of(pass.again().would_change(d, &left).into_iter().map(|(_, hidden)| hidden));
         let n = keeping_series_paint(d, &ids, |d| {
-            let n = pass.run(d, &ids);
+            let n = pass.run(d, &ids)?;
             super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
             Ok(n)
         })?;
@@ -867,7 +883,7 @@ fn to_indexed(s: &mut Session, p: &Value) -> Result<Value> {
         let not_changed = NotChanged::of(
             Recolor { remake: Some(&would), ..Recolor::new(images, &same) }.would_change(now, &left).into_iter().map(|(_, hidden)| hidden),
         );
-        let n = pass.run(doc, &ids);
+        let n = pass.run(doc, &ids)?;
         if let Some((w, h)) = indexing.too_large.get() {
             return Err(bad(C, format!("an image of {w} × {h} pixels is too large to convert (at most {} pixels)", Indexing::MAX_PIXELS)));
         }
@@ -1185,7 +1201,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
                 }
                 _ => Box::new(move |_| c),
             };
-            changed += Recolor::new(fills, &*f).run(d, &[*id]);
+            changed += Recolor::new(fills, &*f).run(d, &[*id])?;
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(label, e))?;
         Ok(changed)

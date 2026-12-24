@@ -1192,7 +1192,7 @@ impl Interp<'_> {
         // CMYK samples keep their ink amounts as a CMYK TIFF, as the PDF importer keeps an 8- or
         // 16-bit CMYK image's samples, and transparent pixels (`MaskColor`, an ImageType 3 mask)
         // become its opacity mask.
-        if let Some(blob) = img.inks.and_then(|i| Inks::new(img.w, img.h, i)).and_then(|i| ImageBlob::cmyk_tiff(&i)) {
+        if let Some(blob) = img.inks.and_then(|i| Inks::new(img.w, img.h, i)).and_then(|i| i.into_cmyk_tiff(None, None)) {
             let alpha: Vec<u8> = img.rgba.iter().skip(3).step_by(4).copied().collect();
             let mask = self.alpha_mask(&alpha, img.w, img.h, xf);
             return self.add_image(blob, img.w, img.h, xf, mask);

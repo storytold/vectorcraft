@@ -94,7 +94,7 @@ use vectorcraft_doc::{Document, ImageObject, LAYER_COLORS, LayerColor, Node, Nod
 
 use super::load::{RasterImage, as_png, stored};
 use super::psdcomps::{LayerComp, layer_settings};
-use super::psdread::{Header, Mode, Reader, byte, cmyk_profile, header, layer_channel, layer_info, long_key, row_bytes, sample, to_rgb};
+use super::psdread::{Header, Mode, Reader, byte, cmyk_profile, header, layer_channel, layer_info, long_key, no_memory, row_bytes, sample, to_rgb};
 use crate::cmd::Session;
 use crate::cmd::place::text::mac_roman;
 
@@ -1344,6 +1344,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                     Ok(plane) => {
                         (0..rows).all(|y| plane.get(y * row..(y + 1) * row).is_some_and(|r| (0..w).all(|x| byte(sample(r, x, depth, false)) == 0)))
                     }
+                    Err(e) if no_memory(&e) => return Ok(false),
                     Err(_) => false,
                 }
             }
@@ -1471,7 +1472,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let alpha = match rec.channels.iter().find(|(c, _)| *c == -1) {
             Some((_, data)) if fits && !rec.draws_nothing() && !rec.color_over_canvas() => {
                 if self.mask_fits(i, (row as u64).saturating_mul(rows as u64))? {
-                    layer_channel(data, rows, row, self.h.psb, self.h.depth).ok()
+                    let plane = layer_channel(data, rows, row, self.h.psb, self.h.depth);
+                    *squeezed |= plane.as_ref().is_err_and(|e| no_memory(e));
+                    plane.ok()
                 } else {
                     *squeezed = true;
                     None

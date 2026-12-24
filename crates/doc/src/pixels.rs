@@ -8,7 +8,7 @@ use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_color::{Color, cms};
 
 use crate::ImageBlob;
-use crate::cmyk::{Inks, extra_samples_tiff_inks, tiff_icc_profile};
+use crate::cmyk::{Inks, TooLarge, extra_samples_tiff_inks, tiff_icc_profile};
 
 /// The ink bytes of `c` when it is a CMYK color, each amount 0 to 1 rounded to 0 to 255; `None`
 /// for other colors.
@@ -163,15 +163,33 @@ impl ImageBlob {
     /// 32-bit samples included; otherwise it is a PNG of each result's RGB with the alpha kept.
     /// Either one declares the resolution the file declares. If `use_embedded_profile` is set, the
     /// map sees the source's CMYK profile ([`Self::cmyk_icc_profile`]) as active when it converts
-    /// inks to another color model. `None` when the image can't be decoded, or when nothing
-    /// changed: a CMYK image whose inks all stay, or an RGB image that stays RGB with the same
-    /// pixels.
-    pub fn map_colors(&self, use_embedded_profile: bool, mut f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
-        let (inks, alpha) = match extra_samples_tiff_inks(&self.bytes).ok()? {
-            Some((inks, alpha)) => (Some(inks), Some(alpha)),
-            None => (self.cmyk(), None),
+    /// inks to another color model. `None` when the image can't be decoded, when there isn't enough
+    /// memory for a CMYK image's inks, or when nothing changed: a CMYK image whose inks all stay,
+    /// or an RGB image that stays RGB with the same pixels.
+    pub fn map_colors(&self, use_embedded_profile: bool, f: impl FnMut(Color) -> Color) -> Option<ImageBlob> {
+        self.try_map_colors(use_embedded_profile, f).ok().flatten()
+    }
+
+    /// [`Self::map_colors`], with an error for a CMYK image there isn't enough memory to read. It
+    /// isn't recolored as RGB, which would lose its inks.
+    pub fn try_map_colors(&self, use_embedded_profile: bool, f: impl FnMut(Color) -> Color) -> Result<Option<ImageBlob>, TooLarge> {
+        let inks = match extra_samples_tiff_inks(&self.bytes) {
+            Ok(Some((inks, alpha))) => Some((inks, Some(alpha))),
+            Ok(None) => self.try_cmyk()?.map(|inks| (inks, None)),
+            Err(TooLarge::MESSAGE) => return Err(TooLarge),
+            Err(_) => return Ok(None),
         };
-        if let Some(inks) = inks {
+        Ok(self.map_colors_of(inks, use_embedded_profile, f))
+    }
+
+    /// [`Self::map_colors`] of this image, whose inks and alpha are `inks` when it is a CMYK image.
+    fn map_colors_of(
+        &self,
+        inks: Option<(Inks, Option<Vec<u8>>)>,
+        use_embedded_profile: bool,
+        mut f: impl FnMut(Color) -> Color,
+    ) -> Option<ImageBlob> {
+        if let Some((inks, alpha)) = inks {
             let shown = self.cmyk_icc_profile();
             let own = shown.as_deref().filter(|_| use_embedded_profile).and_then(|icc| cms::active().with_cmyk_icc(icc).ok());
             // A TIFF of 32-bit samples isn't drawn through its profile, so `cmyk_icc_profile` reads
@@ -203,7 +221,7 @@ impl ImageBlob {
             // A pixel `f` gave back is still RGB, which keeps the image RGB.
             let colors = img.pixels().map(|px| map(px).unwrap_or(Color::rgb8(px.0[0], px.0[1], px.0[2])));
             if let Some(inks) = all_ink_bytes(colors).and_then(|data| Inks::new(width, height, data)) {
-                return Self::cmyk_tiff_at(&inks, crate::ppi::resolution(&self.bytes));
+                return inks.into_cmyk_tiff(None, crate::ppi::resolution(&self.bytes));
             }
         }
         let mut changed = false;
@@ -240,7 +258,7 @@ impl ImageBlob {
                 return None;
             }
             let out = Inks::new(inks.width, inks.height, data)?;
-            return Self::cmyk_tiff_with_icc_at(&out, icc, crate::ppi::resolution(&self.bytes));
+            return out.into_cmyk_tiff(icc, crate::ppi::resolution(&self.bytes));
         }
         let channels = if opaque { 3 } else { 4 };
         let mut rgb = Vec::with_capacity(pixels.len() * channels);

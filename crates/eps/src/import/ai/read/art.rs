@@ -748,7 +748,7 @@ impl<'a> Reader<'a> {
         // image's, and an alpha channel that hides part of the image becomes its opacity mask.
         if channels == 4
             && *bits == 8.0
-            && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| ImageBlob::cmyk_tiff(&i))
+            && let Some(blob) = Inks::new(w as u32, h as u32, samples.to_vec()).and_then(|i| i.into_cmyk_tiff(None, None))
         {
             return self.add_raster(blob, opacity, &m, (w as u32, h as u32), None);
         }
@@ -937,7 +937,7 @@ impl<'a> Reader<'a> {
         let inline = !cmyk && colorize.is_none();
         let (pixels, mask) = raster::reduce(samples, opacity, s, k, inline);
         let blob = if cmyk {
-            Inks::new(ow, oh, pixels).and_then(|i| ImageBlob::cmyk_tiff(&i))
+            Inks::new(ow, oh, pixels).and_then(|i| i.into_cmyk_tiff(None, None))
         } else {
             let layout = match (s.channels, inline && opacity.is_some()) {
                 (1, false) => craft_image_codecs::ChannelLayout::Gray,

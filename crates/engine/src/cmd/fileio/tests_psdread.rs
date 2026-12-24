@@ -274,6 +274,43 @@ fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     assert!(decode(&bytes, 1, naive).is_err());
 }
 
+/// PSD files and their layers are refused as too large when there isn't enough memory for their
+/// samples, however they are compressed, or for the RGBA pixels made of them. A CMYK one isn't
+/// read as RGB, without its inks.
+#[test]
+fn a_psd_without_the_memory_for_its_samples_is_refused() {
+    use vectorcraft_doc::cmyk::with_image_room;
+    // Two pixels of four inks: a sample is a row of its own.
+    let samples = [191u8, 255, 127, 0, 63, 127, 223, 0];
+    let zipped = {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut z, &samples).unwrap();
+        z.finish().unwrap()
+    };
+    // PackBits: every row's byte count, 2, then its rows of one literal byte.
+    let packed = [[0u8, 2].repeat(8), samples.iter().flat_map(|&v| [0, v]).collect()].concat();
+    for (method, data) in [(0u16, samples.to_vec()), (1, packed), (2, zipped)] {
+        let data = [method.to_be_bytes().to_vec(), data].concat();
+        let file = psd(1, 4, (1, 2), 8, 4, &[], &[], &[], &data);
+        let e = with_image_room(7, || raster_image(&file)).err().expect("refused");
+        assert_eq!(e.to_string(), "the image is too large to read", "compression {method}");
+        let read = with_image_room(8, || raster_image(&file)).unwrap();
+        assert_eq!(read.blob.cmyk().unwrap().data, [64, 128, 192, 32, 0, 255, 128, 255], "compression {method}");
+        let layer = |room| with_image_room(room, || super::psdread::layer_channel(&data, 8, 1, false, 8));
+        assert_eq!(layer(7), Err("the image is too large to read".to_string()), "layer, compression {method}");
+        assert_eq!(layer(8), Ok(samples.to_vec()), "layer, compression {method}");
+        // The layer reader tries a plane again after a lack of memory, not after damaged data.
+        assert!(super::psdread::no_memory(&layer(7).unwrap_err()), "compression {method}");
+        let cut = super::psdread::layer_channel(&data[..6], 8, 1, false, 8);
+        assert!(cut.is_err_and(|e| !super::psdread::no_memory(&e)), "compression {method}");
+    }
+    // Two gray pixels take 2 bytes, their RGBA pixels 8.
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &[], &[], &raw(&[&[10, 200]]));
+    let e = with_image_room(7, || raster_image(&gray)).err().expect("refused");
+    assert_eq!(e.to_string(), "the PSD image is too large to read (2 × 1 pixels)");
+    assert!(with_image_room(8, || raster_image(&gray)).is_ok());
+}
+
 #[test]
 fn cmyk_psd_depth_and_compression_preserve_exact_samples() {
     for version in [1, 2] {
