@@ -35,6 +35,47 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
+/// The "?" marks among `shapes`, each with the room inside the innermost outline around it: a well's inside, or the
+/// open middle of a ring. In the order fill, stroke for a pair or a row of chips: from the top left to the bottom right.
+pub(crate) fn mixed_marks(shapes: &[egui::Shape]) -> Vec<(Rect, Rect)> {
+    let opening = |mark: Rect| {
+        let outlines = shapes.iter().filter_map(|shape| match shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 => Some(r),
+            _ => None,
+        });
+        // A mark is centered in its well by its ink or by its line of text, a point or two apart.
+        let around = outlines.filter(|r| r.rect.center().distance(mark.center()) < 3.0).map(|r| r.rect.shrink(r.stroke.width));
+        around.min_by(|a, b| a.height().total_cmp(&b.height())).expect("a mark is inside an outlined well")
+    };
+    let mut marks: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "?" => Some(text.galley.mesh_bounds.translate(text.pos.to_vec2())),
+            _ => None,
+        })
+        .map(|mark| (mark, opening(mark)))
+        .collect();
+    marks.sort_by(|(a, _), (b, _)| (a.center().x + a.center().y).total_cmp(&(b.center().x + b.center().y)));
+    marks
+}
+
+/// Asserts that `shapes` show a mixed Fill and a mixed Stroke, each a "?", and that the stroke's is in the open middle
+/// of a ring, which leaves it less room than the fill's filled well.
+pub(crate) fn assert_mixed_fill_and_ring(shapes: &[egui::Shape], case: &str) {
+    let marks = mixed_marks(shapes);
+    let [(_, fill), (question, stroke)] = marks[..] else { panic!("{case}: a \"?\" for the fill and one for the stroke: {marks:?}") };
+    assert!(stroke.height() < 0.7 * fill.height(), "{case}: the stroke keeps its ring: {stroke:?} beside {fill:?}");
+    assert!(stroke.expand(1.0).contains_rect(question), "{case}: the \"?\" {question:?} is in the open middle {stroke:?}");
+}
+
+/// Asserts that `shapes` show one "?", the Stroke's: it has the room of the stroke's in `both`, the shapes of the same
+/// wells with a mixed Fill and a mixed Stroke ([`assert_mixed_fill_and_ring`]), and not that of the fill's.
+pub(crate) fn assert_only_the_stroke_mixed(shapes: &[egui::Shape], both: &[egui::Shape], case: &str) {
+    let (marks, both) = (mixed_marks(shapes), mixed_marks(both));
+    let ([(_, room)], [_, (_, stroke)]) = (&marks[..], &both[..]) else { panic!("{case}: one \"?\" beside two: {marks:?}, {both:?}") };
+    assert!((room.height() - stroke.height()).abs() < 0.5, "{case}: the \"?\" is the stroke's, in {stroke:?}: {room:?}");
+}
+
 /// The orange that [`duotone`]'s gradient starts from. Its channels are whole 8-bit values, which a preview's mesh keeps.
 const WARM: Color = Color::Rgb { r: 1.0, g: 0.2, b: 0.0 };
 
