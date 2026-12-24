@@ -2147,6 +2147,82 @@ fn baked_type_whose_transform_moves_its_copies_keeps_a_shadow_on_each() {
     assert!(near(&shadows_in(&drawn), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}", shadows_in(&drawn));
 }
 
+/// `n`, type or a symbol instance, in perspective: drawn smaller the farther right it is.
+fn in_perspective(mut n: Node) -> Node {
+    let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+    plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(plane));
+    n
+}
+
+/// Each copy that a Transform effect makes of type or a symbol instance in perspective carries the
+/// shadow listed before that effect at the offset and blur it has on a copy of the flat object, and
+/// the copies are on the plane where they are without the shadow: drawn and expanded. A shadow
+/// listed after the Transform effect paints once around all the copies. Built without fonts, only
+/// the instance is checked.
+#[test]
+fn each_copy_of_type_or_a_symbol_instance_in_perspective_carries_the_shadow_listed_before_it() {
+    let fonts = fonts();
+    if !fonts {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let objects = |effects: Vec<Effect>| {
+        let (inst, art) = instance(301, effects.clone());
+        let mut out = vec![("instance", in_perspective(inst), Some(art))];
+        if fonts {
+            out.push(("type", in_perspective(type_node(302, effects)), None));
+        }
+        out
+    };
+    for (params, want, blurs) in copying_cases() {
+        let plain = objects(vec![transform(params.clone())]);
+        for ((kind, n, symbol), (_, plain, _)) in objects(vec![shadow(10.0, 0.0, 4.0), transform(params.clone())]).into_iter().zip(plain) {
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{kind} {params}");
+            let symbol = symbol.as_ref();
+            let placed = crate::reshape(None, &plain, symbol).unwrap().geometric_bounds().unwrap();
+            for (how, drawn) in [("drawn", crate::reshape(None, &n, symbol)), ("expanded", expand_outlined(None, &n, symbol))] {
+                let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
+                let what = format!("{kind} {params}: {how}");
+                assert!(drawn.appearance.effects.is_empty(), "{what} {:?}", drawn.appearance.effects);
+                assert!(near(&shadows_in(&drawn), &want), "{what} {:?}", shadows_in(&drawn));
+                let b = shadow_blurs_in(&drawn);
+                assert!(b.len() == blurs.len() && b.iter().zip(&blurs).all(|(x, y)| (x - y).abs() < 1e-9), "{what} blurs {b:?}");
+                let at = drawn.geometric_bounds().unwrap();
+                let off = [at.x0 - placed.x0, at.y0 - placed.y0, at.x1 - placed.x1, at.y1 - placed.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {at:?}, without the shadow {placed:?}");
+            }
+        }
+    }
+    let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"rotate": 90, "copies": 1})), shadow(0.0, 5.0, 0.0)];
+    for (kind, n, symbol) in objects(effects) {
+        let drawn = crate::reshape(None, &n, symbol.as_ref()).unwrap();
+        assert!(near(&shadows_in(&drawn), &[(0.0, 5.0), (0.0, -10.0), (10.0, 0.0)]), "{kind}: {:?}", shadows_in(&drawn));
+    }
+}
+
+/// Area type in perspective does not draw the fill of its frame, with or without a shadow on each
+/// copy of its Transform effect. Built without fonts, nothing is checked.
+#[test]
+fn copies_of_area_type_in_perspective_leave_its_frame_out() {
+    if !fonts() {
+        eprintln!("skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let painted = |effects: Vec<Effect>| {
+        let mut n = type_node(303, effects);
+        if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        }
+        let drawn = crate::reshape(None, &in_perspective(n), None).unwrap();
+        (paths_in(&drawn), shadows_in(&drawn).len())
+    };
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let (plain, _) = painted(vec![copies()]);
+    assert!(plain > 0, "the letters");
+    assert_eq!(painted(vec![shadow(10.0, 0.0, 4.0), copies()]), (plain, 2), "the letters alone, with a shadow on each copy");
+}
+
 /// Type with a fill whose own geometry effects reshape it keeps one set of raster effects around
 /// all the copies.
 #[test]

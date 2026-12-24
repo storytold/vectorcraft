@@ -189,7 +189,8 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// before it and every other visible effect before it is a geometry effect or such a raster effect.
 /// `None` otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
 /// Halftone, a live-effect plug-in that paints what it returns, a fill or stroke that paints with
-/// geometry effects of its own, or (type, images and symbol instances) a perspective.
+/// geometry effects of its own. Type and symbol instances in perspective are copied flat, and the
+/// copies are then projected onto their plane ([`project_onto_plane`]).
 pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     match n.kind {
         NodeKind::Path { guide: false, clipping: false, .. }
@@ -216,8 +217,7 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || has_painted_effects(n)
-        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
-        || n.projection().is_some();
+        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()));
     (carried && !excluded).then_some(t)
 }
 
@@ -1208,7 +1208,9 @@ fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown
                 && geometry_effects(m).iter().any(|e| e.id != "distort.transform")
                 && !geometry_makes_copies(&m.appearance.effects)
                 && eager_symbol_depth(symbols, symbol, &shown.borrow(), 0, &mut HashMap::new(), &mut 0).is_some();
-            let place_first = !(transfers_rows && holds_nested_instance) && (holds_live_effects || resolve_nested) && copied_raster_at(m).is_none();
+            let place_first = !(transfers_rows && holds_nested_instance)
+                && (holds_live_effects || resolve_nested)
+                && (copied_raster_at(m).is_none() || m.projection().is_some());
             let own = SymbolNodes::default();
             let member = |c: &Node| inline_member_art(symbols, c, &own, shown, frame);
             if !place_first {
@@ -2493,7 +2495,6 @@ pub(crate) fn as_art_with(
 /// [`as_art_with`]; with `apart`, a path's or compound path's Transform effects make each copy an
 /// object of its own ([`copy_leaf`]) rather than one path of every copy. With `complete`,
 /// report incomplete object geometry effects and return `None` when they are incomplete.
-/// Callers supply `complete` only when [`copied_raster_at`] returns `None` for `n`.
 fn as_art_opts(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -2505,8 +2506,33 @@ fn as_art_opts(
 ) -> Option<Node> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
-        let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
-        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
+        let checked = complete.is_some();
+        let (whole, mut copied) = (Cell::new(true), true);
+        let outlined = |s: &Node| {
+            let mut ok = true;
+            let art = as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, checked.then_some(&mut ok)));
+            whole.set(whole.get() && ok);
+            art
+        };
+        let check = checked.then_some((Budget::EFFECTS, &mut copied));
+        // Type and symbols in perspective: the copies are made flat, as Edit Text shows the type,
+        // then projected with the art. The attachment stays, since it hides type's own frame.
+        let flat = n.projection().map(|_| {
+            let mut flat = n.clone();
+            if let Some(plane) = flat.extras_mut().perspective.as_mut() {
+                plane.editing = true;
+            }
+            flat
+        });
+        let art = copied_raster_art(paint_doc, flat.as_ref().unwrap_or(n), t, (apart, true), &outlined, check);
+        if let Some(complete) = complete.filter(|_| !(copied && whole.get())) {
+            *complete = false;
+            return None;
+        }
+        return art.map(|mut art| {
+            project_onto_plane(&mut art, n, paint_doc);
+            with_attributes(dressed_keeping_effects(art, n), n)
+        });
     }
     let fx = geometry_effects(n);
     let mut art = match &n.kind {
@@ -2605,16 +2631,20 @@ fn as_art_opts(
         hoist_copies(&mut art);
     }
     transform_items(&mut art, paint_doc);
-    // Type and symbols in perspective: the art projected onto their plane.
-    if let Some(h) = n.projection() {
-        project_leaves(&mut art, &h, paint_doc);
-        if is_type || matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            project_instances(&mut art, &h, &|_| {});
-        }
-    }
+    project_onto_plane(&mut art, n, paint_doc);
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
     Some(with_attributes(dressed(art, n), n))
+}
+
+/// Project `art`, the flat art made of type or symbol instance `n`, onto the plane `n` is on in
+/// perspective, the symbol instances in it included. The raster effects in the art keep their
+/// distances, as those of `n` do. Does nothing for an object that is not in perspective.
+fn project_onto_plane(art: &mut Node, n: &Node, doc: Option<&Document>) {
+    if let Some(h) = n.projection() {
+        project_leaves(art, &h, doc);
+        project_instances(art, &h, &|_| {});
+    }
 }
 
 /// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
