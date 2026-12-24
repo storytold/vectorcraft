@@ -430,6 +430,7 @@ fn a_double_click_applies_a_feature_value_to_one_letter_of_a_joined_word() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(glyph_ids(&app, &id), [g('B'), g('u'), g('M')]);
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+    assert!(!text.runs.is_empty());
     assert!(text.runs.iter().all(|r| r.style.features.is_empty()), "undo restores the features");
 }
 
