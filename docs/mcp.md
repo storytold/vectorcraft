@@ -17410,9 +17410,9 @@ a paragraph, and a field places as its result. Hidden and deleted text, field in
 objects, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
 text boxes that can't be read. A text box whose anchor can't be read is placed after the text boxes with an anchor, among
 the ones in a group in the order the document lists them all, even when it is anchored in hidden or deleted text, and a
-warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size or
-is missing though the main text has anchors, and otherwise for the text boxes whose own entry gives a position that holds
-no anchor; anchors in placed text that no text box takes count as pictures. A text box with only blank text places
+warning says that such text boxes were placed. That holds for every text box when the list of anchors has a wrong size,
+or is missing or empty though the main text has anchors, and otherwise for the text boxes whose own entry gives a position
+that holds no anchor; anchors in placed text that no text box takes count as pictures. A text box with only blank text places
 nothing, and no warning says that it was placed. `warnings` names the kinds of content left out or changed (pictures and
 objects, fields, tracked changes, tables, text boxes, and the other stories the document has), each warning once; when
 some text boxes were placed and others were left out, there is a warning for each, and a field with no result is left
@@ -17423,7 +17423,7 @@ are refused, and so are a stream larger than 64 MiB, a document with more than 4
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
 that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
-placed type, one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+placed type (blank paragraphs dropped at the end of the main text or of a text box count toward the text and the runs of that one alone), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.

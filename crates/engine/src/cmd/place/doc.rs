@@ -1267,6 +1267,8 @@ struct StoryStart {
     /// The runs before it, and the bytes of text in the last of them.
     spans: usize,
     last: usize,
+    /// The bytes of text before it.
+    len: usize,
     /// The paragraphs before it, and the one that has ended with its break not yet written.
     paras: usize,
     pending: Option<(Para, Chars)>,
@@ -1519,9 +1521,12 @@ impl<'a> Reader<'a> {
             self.seen.text_boxes = true;
             self.seen.unread_anchors |= text_box.unread_anchor;
         }
+        // The stories read so far, without the blank paragraphs dropped at their ends.
+        self.full |= self.len > text::MAX_TEXT || self.spans.len() > MAX_RUNS;
         self.story = StoryStart {
             spans: self.spans.len(),
             last: self.spans.last().map_or(0, |(s, _)| s.len()),
+            len: self.len,
             paras: self.paras.len(),
             pending: self.pending,
         };
@@ -1696,14 +1701,16 @@ impl<'a> Reader<'a> {
         self.push('\n', mark);
     }
 
-    /// Adds `c` to the text in formatting `chars`.
+    /// Adds `c` to the text in formatting `chars`. The limits hold for the story being read alone:
+    /// [`Self::end_story`] checks it with the ones before it, once the blank paragraphs at its end
+    /// are dropped.
     fn push(&mut self, c: char, chars: Chars) {
         self.len += c.len_utf8();
-        if self.len > text::MAX_TEXT {
+        if self.len.saturating_sub(self.story.len) > text::MAX_TEXT {
             self.full = true;
             return;
         }
-        let runs = self.spans.len();
+        let runs = self.spans.len().saturating_sub(self.story.spans);
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars => s.push(c),
             _ if runs >= MAX_RUNS => self.full = true,
@@ -1857,5 +1864,32 @@ mod tests {
             sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
         }
         assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);
+    }
+
+    #[test]
+    fn a_blank_story_past_the_limits_is_dropped_and_text_past_them_is_refused() {
+        let sheet = Sheet::default();
+        let (plain, bold) = (Chars::default(), Chars { bold: true, ..Chars::default() });
+        // Main texts two bytes and one run short of a limit, the last run bold.
+        let text = vec![("a".repeat(text::MAX_TEXT - 2), bold)];
+        let runs = (1..MAX_RUNS).map(|i| ("a".to_string(), if i % 2 == 0 { plain } else { bold })).collect();
+        for (limit, main) in [("text", text), ("runs", runs)] {
+            let mut r = Reader::new(&sheet, &[], &[]);
+            r.len = main.iter().map(|(s, _)| s.len()).sum();
+            r.spans = main;
+            let before = (r.len, r.spans.len());
+            // The end of the main text, a blank story past the limit, one that ends at it, one past it.
+            let mut full = vec![];
+            let mut blank = None;
+            for story in [&[('\r', bold)][..], &[('\u{3000}', plain), (' ', bold), ('\r', plain)], &[('b', plain), ('\r', bold)], &[('c', plain)]] {
+                story.iter().for_each(|&(c, chars)| r.character(c, chars, false));
+                r.end_story(None);
+                full.push(r.full);
+                if full.len() == 2 {
+                    blank = Some((r.len, r.spans.len()));
+                }
+            }
+            assert_eq!((blank, full), (Some(before), vec![false, false, false, true]), "{limit}");
+        }
     }
 }
