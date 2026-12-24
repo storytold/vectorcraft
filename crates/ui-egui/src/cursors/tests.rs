@@ -162,6 +162,13 @@ fn a_tools_move_resize_grab_and_not_allowed_cursors_are_drawn_like_its_own() {
     assert!(matches!(tool_cursor(Cursor::Busy), cb::Cursor::System(_)), "the wait pointer stays the system's");
 }
 
+/// The Hand cursor is an open hand and the grabbing one a closed hand, with no button held.
+#[test]
+fn the_grabbing_hand_is_closed() {
+    let (open, closed) = (app_image(Cursor::Hand, 2.0, false), app_image(Cursor::HandGrab, 2.0, false));
+    assert_ne!(open.rgba, closed.rgba);
+}
+
 /// The Selection and Direct Selection arrows, the Hand, the drawing crosshair and a tool cursor draw in black and
 /// white only, in the Modern and Classic color schemes and in light and dark interfaces: no pixel takes the accent or
 /// another hue over the artwork.

@@ -505,9 +505,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 format!("{inner}fn outer(s: &mut Session) -> Result<()> {{\n    {asked}\n}}\n#[test]\nfn t() {{\n    outer(&mut s).unwrap();\n}}\n");
             let lines: Vec<usize> = (1..=12).filter(|&line| touches(&hits(&src)[0], Some(&[line].into()))).collect();
             assert_eq!(lines, [2, 6, 11], "a change of the run or of a call that leads to it");
-            let more = format!(
-                "{src}#[test]\nfn u() {{\n    outer(&mut s).unwrap();\n}}\n#[test]\nfn v() {{\n    assert!(outer(&mut s).is_err());\n}}\n"
-            );
+            let more =
+                format!("{src}#[test]\nfn u() {{\n    outer(&mut s).unwrap();\n}}\n#[test]\nfn v() {{\n    assert!(outer(&mut s).is_err());\n}}\n");
             let lines: Vec<usize> = (9..=20).filter(|&line| touches(&hits(&more)[0], Some(&[line].into()))).collect();
             assert_eq!(lines, [11, 15], "each test that needs the run to succeed, and not the one that expects a refusal");
         }
