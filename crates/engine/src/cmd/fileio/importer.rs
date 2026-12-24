@@ -330,6 +330,7 @@ pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin
     }
     doc.title = file_name(name);
     Ok(Loaded {
+        visual_mismatch: false,
         doc,
         format,
         warnings,

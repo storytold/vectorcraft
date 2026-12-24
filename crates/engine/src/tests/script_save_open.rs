@@ -759,6 +759,34 @@ fn illustrator_save_options_start_at_illustrator19_compatibility() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `ILLUSTRATOR14` saves the version 14 form of a `.ai` file, and the default the newest one after
+/// it; an EPS has no such version.
+#[test]
+fn illustrator14_compatibility_saves_version_14() {
+    let base = folder("aicompat14");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let path = dir.join("a.ai");
+    let mut save = |set: &str| {
+        let script =
+            format!("Folder.userData; var o = new IllustratorSaveOptions(); {set}app.activeDocument.saveAs(new File({}), o);", quoted(&path));
+        logged(&mut s, &base, &script);
+        let data = vectorcraft_pdf::illustrator_data(&std::fs::read(&path).unwrap(), None).unwrap();
+        let program = vectorcraft_eps::decode_ai_private(data.as_slice()).unwrap();
+        String::from_utf8_lossy(&program).contains("(CropAreaArray)")
+    };
+    assert!(save("o.compatibility = Compatibility.ILLUSTRATOR14;"));
+    assert!(!save(""));
+    let eps = format!(
+        "Folder.userData; var o = new EPSSaveOptions(); o.compatibility = Compatibility.ILLUSTRATOR14; app.activeDocument.saveAs(new File({}), o);",
+        quoted(&dir.join("a.eps"))
+    );
+    let e = failure(&mut s, &base, &eps);
+    assert!(e.contains("is not available yet"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A path that resolves to a name that is not valid UTF-8 is refused before anything is written or
 /// opened, so no file with a lossy copy of the name is touched.
 #[cfg(unix)]
