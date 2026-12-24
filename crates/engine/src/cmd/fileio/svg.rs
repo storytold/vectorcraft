@@ -29,7 +29,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "styling",
         ty: "string",
         default: "\"presentation\"",
-        description: "presentation (attributes) | style (style attributes) | entities (style attributes as DOCTYPE entities) | css (internal <style> classes)",
+        description: "presentation (attributes) | style (style attributes) | entities (style attributes as DOCTYPE entities) | css (internal <style> classes, with the fill, stroke, opacity and display also as attributes)",
     },
     FormatOption {
         name: "outlineText",
@@ -220,6 +220,7 @@ fn encode_flattening(
     base: LinkBase<'_>,
     flatten: impl Fn(&Document, bool) -> Option<Document>,
 ) -> Result<Encoded, String> {
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
     let native = opts.preserve_editing.then(|| native_attachment(doc));
@@ -284,15 +285,26 @@ fn encode_flattening(
             enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
     }
+    let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
         // The SVG writes the art over its artboards, and only the symbols and patterns that art
         // uses: the warning covers the images made for them.
-        let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
         let written_band = super::export::band_fallback_over(doc, regions, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
         enc.warnings.extend(band.filter(|_| written_band).map(str::to_owned));
     }
-    let doc = flat.as_ref().unwrap_or(doc);
+    // Outlines and embedded fonts use the fallback font. Check the source while it still
+    // contains type that the raster preparation turns into images. A chosen artboard's file shows
+    // only the type of the art over it: an image that reaches the artboard with nothing but its
+    // padding shows none.
+    let substitution_warning = (opts.outline_text || opts.embed_fonts)
+        .then(|| {
+            let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
+            crate::cmd::fonts::substitution_warning(doc, &over.as_ref().unwrap_or(doc).layers, None, hidden)
+        })
+        .flatten();
+    let source = doc;
+    let doc = flat.as_ref().unwrap_or(source);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
     let observe = |source: &Document, key: &str, image: vectorcraft_svg::ImageSource<'_>| match image {
@@ -328,10 +340,7 @@ fn encode_flattening(
     if let Some(previews) = previews {
         previews.warn(&mut enc.warnings);
     }
-    // Live type names its fonts; outlines and embedded fonts are the fallback font's.
-    if (opts.outline_text || opts.embed_fonts)
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
-    {
+    if let Some(w) = substitution_warning {
         enc.warnings.push(w);
     }
     for warning in text_warnings {
@@ -339,7 +348,32 @@ fn encode_flattening(
             enc.warnings.push(warning);
         }
     }
+    let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
+    enc.warnings.extend(uncut.map(str::to_owned));
     Ok(enc)
+}
+
+/// The warning for white strokes left in halftone dots since the count was `before`, in the art of
+/// `doc` over `regions` that an SVG with options `opts` writes ([`warning_art`]). Preparing the
+/// effects makes the dots of the whole document: other artboards, hidden objects and unused symbols
+/// too. An empty region list means the whole document. SVG Tiny 1.2 has no masks, but the images and
+/// halftones that preparation makes hold the masked art inside their objects.
+fn written_strokes_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, before: u64) -> Option<&'static str> {
+    use vectorcraft_render::effects::stroke::without_lobe_fallback;
+
+    crate::cmd::rasterfx::uncut_strokes_warning(before)?;
+    let written = |over: &Document| {
+        if opts.profile == vectorcraft_svg::Profile::Tiny12 {
+            art_written_as(over, |art| crate::cmd::links::svg_tiny_source_art(art, opts.hidden_layers))
+        } else {
+            warning_art(over, &[], opts)
+        }
+    };
+    // Placed files are drawn again to look at their art, which reports nothing of its own.
+    let artwork =
+        without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| written(&super::export::raster_art_over_any(doc, regions))));
+    // The hidden objects still in that art are the ones the file keeps.
+    super::export::uncut_strokes_warning_over(&artwork, &[], super::export::HiddenArtwork::Included, before)
 }
 
 #[cfg(test)]
@@ -641,13 +675,16 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
 /// sources that reach `regions` only through raster padding are checked by
 /// [`padding_sources_report_outline`], which crops their prepared art as the writer does.
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
-    use std::sync::Arc;
-
     let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
-    let mut artwork = over.with_placed_art().into_owned();
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
-    let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
-    artwork.layers = written.nodes.into_iter().map(Arc::new).collect();
+    art_written_as(&over, |art| crate::cmd::links::svg_written_art(art, opts.hidden_layers, tiny))
+}
+
+/// `doc` with its placed files mounted, holding only the art and resources that `written` returns.
+fn art_written_as(doc: &Document, written: impl FnOnce(&Document) -> crate::cmd::clipboard::Clipboard) -> Document {
+    let mut artwork = doc.with_placed_art().into_owned();
+    let written = written(&artwork);
+    artwork.layers = written.nodes.into_iter().map(std::sync::Arc::new).collect();
     artwork.symbols = written.symbols;
     artwork.patterns = written.patterns;
     artwork.graph_designs = written.graph_designs;

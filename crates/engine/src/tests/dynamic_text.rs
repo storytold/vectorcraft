@@ -222,10 +222,10 @@ fn svg_export_writes_the_drawn_size() {
     assert!(svg.contains("<textPath"), "{svg}");
     let sizes: Vec<f64> = svg
         .match_indices("font-size")
-        .filter_map(|(at, m)| {
+        .map(|(at, m)| {
             let rest = svg[at + m.len()..].trim_start_matches(['=', ':', '"', ' ']);
             let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
-            rest[..end].parse().ok()
+            rest[..end].parse().unwrap_or_else(|e| panic!("a font size: {e} in {:.40}", &svg[at..]))
         })
         .collect();
     assert!(sizes.iter().any(|v| (v - size).abs() < 1e-3), "{size} in {sizes:?}");

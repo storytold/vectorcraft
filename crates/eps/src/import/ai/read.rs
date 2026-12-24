@@ -21,8 +21,8 @@
 //! - State: hidden `Xw`, locked `A`, transparency `mode opacity isolate knockout shape Xy`.
 //! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id.
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
-//!   options, else `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default,
-//!   US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
+//!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
+//!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
 //!   `%%TemplateBox` in older files), which the version 7 specification (§2.2) puts at the
 //!   artboard's center, else (a file in the legacy format another app wrote) the bounding box.
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
@@ -180,7 +180,7 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, read_parsed_style, read_style_list};
+pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
@@ -249,7 +249,8 @@ pub struct Structure {
     /// The live envelopes read from the editing data, by id, with the drawn art each took the place
     /// of: the importer puts that art back when the layers with the envelopes don't draw as the page.
     pub envelopes_drawn: Vec<(NodeId, Node)>,
-    /// The warped text objects, checked against their drawn looks once their type is laid out.
+    /// The warped text objects and those with dashes aligned to corners, checked against their drawn
+    /// looks once their type is laid out.
     pub warped_type: super::envelope::WarpedType,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
@@ -383,13 +384,16 @@ pub(crate) fn objects_read(data: &[u8]) -> Result<usize, String> {
 
 /// [`read`] for editing data kept apart from the program `ps` it came with (an EPS's private
 /// data): the program's header gives the author and the custom colors the editing data's header
-/// doesn't. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names that
-/// aren't UTF-8.
+/// doesn't, and the version that decides whether crop areas are artboards when the editing data has
+/// no creator line. `page_art`: as [`read_over_page`] reads a file. `names`: the encoding of names
+/// that aren't UTF-8.
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     let header = Reader::header_of(ps, names);
     let mut r = Reader::boxed(data, names);
     r.large_canvas = large_canvas.then_some(1.0);
     r.page_art = page_art;
+    // A creator line of the editing data's own replaces this as it is read.
+    r.crops_are_artboards = header.crops_are_artboards;
     // The program's custom colors have swatches of their names, which no gradient or pattern takes.
     for n in &header.custom_colors {
         r.global_names.reserve(&n.name);
@@ -592,8 +596,9 @@ struct Reader<'a> {
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
     images_incomplete: bool,
-    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
-    /// a styled object there, as the other objects on those lines are.
+    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`, or hex digits up to
+    /// `%_%AI5_EndRaster`): it is the copy of a styled object there, as the other objects on those
+    /// lines are.
     image_hidden: bool,
     /// The file `XG` names for the image after it (`XF`), until an image is read.
     image_link: Option<String>,
@@ -689,8 +694,8 @@ struct Reader<'a> {
     envelope_spent: super::envelope::Spent,
     /// [`Self::pages_in_doc`] as last worked out, with what it was worked out from.
     page_cache: Option<(PageSources, Arc<[Rect]>)>,
-    /// How many more strokes with dashes aligned to corners this import may draw to check
-    /// ([`super::MAX_DASH_CHECKS`]).
+    /// How many more objects whose strokes have dashes aligned to corners or one centered width
+    /// array this import may draw to check ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
@@ -698,6 +703,9 @@ struct Reader<'a> {
     defs_only: bool,
     /// The text objects read with a Warp ([`super::envelope::WarpedType`]).
     warped_type: Vec<super::envelope::WarpedLook>,
+    /// The text objects whose style has dashes aligned to corners, no more than there were checks
+    /// left for ([`super::envelope::WarpedType::settle_dashed`]).
+    dashed_type: Vec<super::envelope::DashedLook>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -784,10 +792,21 @@ struct Reader<'a> {
     painted_frame: Option<(Node, bool)>,
     /// [`Self::painted_frame`] of each text object, by its slot's id.
     painted_frames: HashMap<NodeId, (Node, bool)>,
+    /// The transparency (opacity, blending mode, isolation and knockout shape) that each text object of
+    /// `painted_frames` had before it took on its groups' ([`Self::ungrouped_type`]), by its slot's id.
+    ungrouped_looks: HashMap<NodeId, (f32, BlendMode, bool, bool)>,
     /// [`Structure::slot_frames`].
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// The groups (`u` … `U`) whose only object is a text object, or another such group.
+    type_groups: HashSet<NodeId>,
+    /// The groups whose type took their place, each with that type's slot id
+    /// ([`Self::ungrouped_type`]).
+    ungrouped: HashMap<NodeId, NodeId>,
+    /// The joined objects (groups and type) that were individually hidden before their visibility
+    /// was combined, by the type's slot id ([`Self::ungrouped_type`]).
+    ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
     /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
@@ -830,6 +849,8 @@ struct Reader<'a> {
     symbols_own_size: bool,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
+    /// The header's `%%Creator` names a version whose crop areas are its artboards.
+    crops_are_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
     /// [`Structure::template_layers_flagged`].
@@ -863,6 +884,9 @@ struct Reader<'a> {
     brush_art_colors: HashMap<String, BrushArtColors>,
     /// The brush art sections read so far, repeated names included.
     brush_art_sections: usize,
+    /// Whether this reader reads a brush's art, where a stroke with one centered width array keeps
+    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]).
+    in_brush_art: bool,
     /// What the brushes and brush art read so far give a brushed stroke.
     brushes_kept: BrushesKept,
     /// Brush objects that weren't read.
@@ -1021,6 +1045,7 @@ impl<'a> Reader<'a> {
             dash_checks: super::MAX_DASH_CHECKS,
             defs_only: false,
             warped_type: Vec::new(),
+            dashed_type: Vec::new(),
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),
@@ -1057,8 +1082,12 @@ impl<'a> Reader<'a> {
             slot_names: HashMap::new(),
             painted_frame: None,
             painted_frames: HashMap::new(),
+            ungrouped_looks: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            type_groups: HashSet::new(),
+            ungrouped: HashMap::new(),
+            ungrouped_hidden: HashMap::new(),
             legacy_slot_groups: HashSet::new(),
             legacy_slot_ids: HashMap::new(),
             legacy_left_out: HashSet::new(),
@@ -1077,6 +1106,7 @@ impl<'a> Reader<'a> {
             canvas_scale: 1.0,
             symbols_own_size: false,
             illustrator_creator: false,
+            crops_are_artboards: false,
             pattern_raster_canvas: false,
             template_layers_flagged: false,
             tile_images_about_canvas: false,
@@ -1093,6 +1123,7 @@ impl<'a> Reader<'a> {
             brush_art: HashMap::new(),
             brush_art_colors: HashMap::new(),
             brush_art_sections: 0,
+            in_brush_art: false,
             brushes_kept: BrushesKept::default(),
             brushes_unread: 0,
             graph: None,
