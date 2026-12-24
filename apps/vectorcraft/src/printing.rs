@@ -837,14 +837,27 @@ mod paper_lookup_tests {
         *START.get_or_init(std::time::Instant::now) + std::time::Duration::from_secs(secs)
     }
 
+    /// Wait until `done` gives true, and fail when it is still false after two minutes.
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            if start.elapsed().as_secs() >= 120 {
+                panic!("waited two minutes for {what}");
+            }
+            std::thread::yield_now();
+        }
+    }
+
     /// Poll the lookup of `printer` at `now` until it answers.
     fn settle(lookup: &mut PaperLookup, printer: &str, now: std::time::Instant) -> Vec<Paper> {
-        loop {
-            match lookup.poll(printer, false, now, |_| panic!("polling starts no lookup")) {
-                Papers::Ready(papers) => return papers,
-                Papers::Pending => std::thread::yield_now(),
+        let mut found = None;
+        wait_until(&format!("the papers of {printer}"), || {
+            if let Papers::Ready(papers) = lookup.poll(printer, false, now, |_| panic!("polling starts no lookup")) {
+                found = Some(papers);
             }
-        }
+            found.is_some()
+        });
+        found.expect("the wait ends with the papers")
     }
 
     /// Start a fresh lookup of `printer` that answers `key`, and poll it until it answers.
@@ -920,9 +933,7 @@ mod paper_lookup_tests {
         let _ = office.send(());
         assert_eq!(settle(&mut lookup, "Office", at(15)), paper("Office"));
         // The worker that answered counts itself down once its thread ends.
-        while lookup.workers.load(Ordering::SeqCst) > 1 {
-            std::thread::yield_now();
-        }
+        wait_until("the worker that answered to end", || lookup.workers.load(Ordering::SeqCst) <= 1);
         // The older worker has stalled long enough for another read to start immediately.
         let (next, began) = std::sync::mpsc::channel();
         let (open, read) = gated("Next");
