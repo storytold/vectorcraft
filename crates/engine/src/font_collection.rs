@@ -181,14 +181,15 @@ mod tests {
         Ok(())
     }
 
-    fn faces(data: &[u8]) -> Vec<(String, usize)> {
+    fn faces(data: &[u8]) -> crate::Result<Vec<(String, usize)>> {
         let count = ttf_parser::fonts_in_collection(data).unwrap_or(0);
         (0..count)
-            .filter_map(|index| {
-                let face = ttf_parser::Face::parse(data, index).ok()?;
-                let name = face.names().into_iter().find(|record| record.name_id == 4).and_then(|record| record.to_string())?;
+            .map(|index| {
+                let face = ttf_parser::Face::parse(data, index).map_err(|e| bad(CMD, e.to_string()))?;
+                let name = face.names().into_iter().find(|record| record.name_id == 4).and_then(|record| record.to_string());
+                let name = name.ok_or_else(|| bad(CMD, "a face without a full name"))?;
                 let glyf = face.raw_face().table(ttf_parser::Tag::from_bytes(b"glyf")).map_or(0, |table| table.as_ptr() as usize);
-                Some((name, glyf))
+                Ok((name, glyf))
             })
             .collect()
     }
@@ -207,7 +208,7 @@ mod tests {
         assert_eq!(result["documents"], json!([1, 0]));
         let data = decoded(&result);
         assert!(data.starts_with(b"ttcf"));
-        let faces = faces(&data);
+        let faces = faces(&data)?;
         let names: Vec<_> = faces.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["Poster Regular", "Poster Bold"]);
         assert_ne!(faces[0].1, 0);
@@ -244,7 +245,7 @@ mod tests {
         // Played with a drawing of another family active, the step exports that family.
         session.set_active(3);
         assert_eq!(session.execute(CMD, &step)?["documents"], json!([2, 3]));
-        let names: Vec<_> = faces(&std::fs::read(&path).map_err(|e| bad(CMD, e.to_string()))?).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<_> = faces(&std::fs::read(&path).map_err(|e| bad(CMD, e.to_string()))?)?.into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["Other Regular", "Other Bold"]);
         Ok(())
     }
@@ -258,7 +259,7 @@ mod tests {
         let result = session.execute(CMD, &json!({"format":"otc","documents":[2, 0]}))?;
         assert_eq!(result["styles"], json!(["Bold Italic", "Regular"]));
         let data = decoded(&result);
-        let names: Vec<_> = faces(&data).into_iter().map(|(name, _)| name).collect();
+        let names: Vec<_> = faces(&data)?.into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, ["Poster Bold Italic", "Poster Regular"]);
         for index in 0..2 {
             let face = ttf_parser::Face::parse(&data, index).map_err(|e| bad(CMD, e.to_string()))?;

@@ -384,6 +384,40 @@ fn slices_give_one_image_each_and_a_page() {
     assert!(html.contains(">A&amp;B<br>C</div>"), "{html}");
 }
 
+/// An image of the art's bounds holds the slice of an object in a template sublayer of a filled layer,
+/// blank, as the image leaves the object out.
+#[test]
+fn a_slice_on_template_art_is_in_the_image() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node, NodeKind};
+
+    let mut s = session(300.0, 200.0);
+    rect(&mut s, [0.0, 0.0, 10.0, 10.0], "#ff8800");
+    let notes = rect(&mut s, [200.0, 0.0, 30.0, 20.0], "#336699");
+    run(&mut s, "object.slice.make", json!({"ids": [notes]}));
+    s.edit("Template", |d, _| {
+        let id = d.alloc_id();
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+        let children = layer.children_mut().unwrap();
+        let at = children.iter().position(|c| c.id.0 == notes).unwrap();
+        let mut sublayer = Node::layer(id, "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children: held, template, .. } = &mut sublayer.kind {
+            *template = true;
+            held.push(children.remove(at));
+        }
+        children.push(Arc::new(sublayer));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "object.slice.select", json!({"slices": [notes]}));
+    let f = files(&run(&mut s, "document.exportForWeb", json!({"slices": "selected", "clipToArtboard": false, "format": "png24"})));
+    assert_eq!(f.len(), 1);
+    let image = pixels(&f[0].1);
+    assert_eq!(image.dimensions(), (30, 20));
+    assert_eq!(image.pixels().filter(|p| p.0[3] != 0).count(), 0, "the slice shows no template art");
+}
+
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)
 /// with a `-` after the device name, on every platform.
 #[test]
