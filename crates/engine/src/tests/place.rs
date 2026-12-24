@@ -187,6 +187,41 @@ fn a_300_px_png_at_300_ppi_places_as_72_pt_centred_selected_and_undoable() {
     assert!(top_children(&s).is_empty(), "each Place is one undo step");
 }
 
+/// `parent` names the layer or group the art goes on top of, whatever is isolated; `replace`,
+/// `template` and an id that is no layer or group are refused with the document unchanged.
+#[test]
+fn parent_places_the_art_on_top_of_the_named_layer_or_group() {
+    let mut s = session();
+    let square = |s: &mut Session, x: f64| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let inner = square(&mut s, 10.0);
+    s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    let other = square(&mut s, 40.0);
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let isolated = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+    s.execute("object.isolate", &json!({"id": isolated})).unwrap();
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0000ff"/></svg>"##;
+    let layer = json!(s.doc().unwrap().doc.layers[0].id.0);
+    for parent in [&group, &layer] {
+        let r = place(&mut s, "art.svg", svg, json!({"parent": parent}));
+        let kids: Vec<u64> = node(&s, parent).children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(kids.last(), r["ids"][0].as_u64().as_ref(), "{parent}");
+    }
+    assert_eq!(node(&s, &isolated).children().unwrap().len(), 1);
+    let before = s.doc().unwrap().doc.clone();
+    for (extra, message) in [
+        (json!({"parent": group, "template": true}), "drop parent"),
+        (json!({"parent": other}), "is not a layer or group"),
+        (json!({"parent": 999_999}), "no layer or group 999999"),
+    ] {
+        let mut p = file("art.svg", svg);
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("file.place", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{extra}: {e}");
+        assert!(s.doc().unwrap().doc == before, "{extra}: the document changed");
+    }
+}
+
 #[test]
 fn rect_fits_the_art_inside_keeping_its_aspect() {
     let mut s = session();
@@ -486,6 +521,68 @@ fn a_file_read_apart_from_the_session_replaces_what_was_selected_when_place_star
         assert!(err.to_string().contains("the object to replace was changed or deleted"), "undone {undone}: {err}");
         let st = s.doc().unwrap();
         assert!(*st.doc == *doc && st.history.undo.len() == undo && s.journal.len() == journal, "undone {undone}: nothing placed or journaled");
+    }
+}
+
+/// Opens the art of a new symbol for editing → the layer that shows it.
+fn symbol_layer(s: &mut Session) -> Value {
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap()["id"].clone();
+    s.execute("symbol.edit", &json!({"id": instance})).unwrap()["layer"].clone()
+}
+
+/// A blue image read for `parent`.
+fn read_for(s: &mut Session, parent: &Value) -> crate::cmd::place::PlaceRead {
+    let p = with(file("blue.png", &png(8, 8, [0, 0, 255, 255], None)), json!({"parent": parent}));
+    s.prepare_place(&p).unwrap().read().unwrap()
+}
+
+/// A file read apart from the session for a `parent` goes into that group, or into the layer of the
+/// symbol being edited, after an ordinary drag: its second preview takes back what the first one
+/// drew, and the parent stays.
+#[test]
+fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
+    for symbol in [false, true] {
+        let mut s = session();
+        let parent = if symbol { symbol_layer(&mut s) } else { s.execute("object.newGroup", &json!({})).unwrap()["id"].clone() };
+        let read = read_for(&mut s, &parent);
+        let rollbacks = s.doc().unwrap().rollbacks;
+        s.begin_interaction("Rectangle").unwrap();
+        for width in [10, 20] {
+            s.preview("shape.rectangle", &json!({"x": 50, "y": 50, "width": width, "height": 10})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert!(s.doc().unwrap().rollbacks > rollbacks, "symbol {symbol}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "symbol {symbol}");
+    }
+}
+
+/// An undo, a canceled preview and symbol editing left with no change take back the group or layer
+/// they made: a file read for it goes nowhere, even when a new group has its id.
+#[test]
+fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
+    for made_by in ["a step", "a preview", "symbol editing"] {
+        let mut s = session();
+        let parent = match made_by {
+            "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
+            "a preview" => {
+                s.begin_interaction("Group").unwrap();
+                s.preview("object.newGroup", &json!({})).unwrap()["id"].clone()
+            }
+            _ => symbol_layer(&mut s),
+        };
+        let read = read_for(&mut s, &parent);
+        match made_by {
+            "a step" => drop(s.execute("edit.undo", &json!({})).unwrap()),
+            "a preview" => s.cancel_interaction().unwrap(),
+            _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
+        }
+        assert_eq!(s.execute("object.newGroup", &json!({})).unwrap()["id"], parent, "{made_by}: the next group takes the id");
+        let before = snapshot(&s);
+        let err = s.place_read(read).unwrap_err();
+        assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
+        assert!(snapshot(&s) == before, "{made_by}: nothing placed, selected or journaled");
     }
 }
 

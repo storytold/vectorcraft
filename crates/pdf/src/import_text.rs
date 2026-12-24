@@ -56,7 +56,7 @@ impl Placement {
         let up = Vec2::new(dir.y, -dir.x);
         let size = ey.dot(up);
         let slant = ey.dot(dir) / size;
-        (origin.is_finite() && size.is_finite() && slant.is_finite() && size > 0.01 && size < 1e5 && upright).then(|| Self {
+        (origin.is_finite() && size.is_finite() && slant.is_finite() && size > 0.01 && size < 1e5 && upright).then_some(Self {
             origin,
             dir,
             size,
@@ -1157,6 +1157,7 @@ impl TextLine {
             t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
             t.xf = Affine::IDENTITY;
         }
+        place_paints(&mut t);
         // The spaces read from gaps or drawn between glyphs keep their own place only in a line
         // left in the file's order (not along a path).
         let total: usize = t.runs.iter().map(|r| r.text.len()).sum();
@@ -1181,6 +1182,18 @@ impl TextLine {
             facts.as_drawn = Some(Box::new(s));
         }
         Some((t, self.opacity, facts))
+    }
+}
+
+/// Gives the characters of `t`, painted as on the page, the same paint in the type's own space,
+/// where the gradients and patterns of characters are placed.
+fn place_paints(t: &mut TextObject) {
+    let to_type = t.xf.inverse();
+    if t.xf == Affine::IDENTITY || !to_type.is_finite() {
+        return;
+    }
+    for run in &mut t.runs {
+        run.style.transform_placed_paints(to_type);
     }
 }
 
@@ -1903,6 +1916,16 @@ pub(crate) struct Families(HashMap<String, String>);
 impl Families {
     pub fn available() -> Self {
         Self(vectorcraft_text::FontDb::global().families().into_iter().map(|f| (norm(&f), f)).collect())
+    }
+
+    /// The available families, excluding only those provided solely by a document's own font files.
+    pub fn installed() -> Self {
+        let db = vectorcraft_text::FontDb::global();
+        if !db.has_document_faces() {
+            return Self::available();
+        }
+        let names = db.families().into_iter().filter(|f| db.has_installed_family(f) || db.composite_font(f).is_some());
+        Self(names.map(|f| (norm(&f), f)).collect())
     }
 
     /// Just the families `names`, for tests that mustn't depend on the fonts installed.
