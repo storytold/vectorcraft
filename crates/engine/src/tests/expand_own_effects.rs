@@ -130,6 +130,30 @@ fn expand_keeps_the_solid_of_a_repeat_or_an_envelope() {
     }
 }
 
+/// Each 3D effect draws a gradient mesh as the solids of its pieces, and Expand Gradient Mesh, which
+/// leaves the effect on a group of them, leaves the drawing as it was.
+#[test]
+fn expand_keeps_the_solids_of_a_gradient_mesh() {
+    for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let id = rect(&mut s, 30, 30, 30, 20);
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#2060c0"})).unwrap();
+        select(&mut s, &[id]);
+        s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+        let flat = render(&s);
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        let before = render(&s);
+        assert!(apart(&flat, &before) > 20, "{effect} draws solids");
+        s.execute("object.mesh.expand", &json!({})).unwrap();
+        let group = node(&s, id);
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "{effect}: {:?}", group.kind);
+        assert!(group.appearance.effects.iter().any(|e| e.id == effect), "the group keeps {effect}");
+        let off = apart(&before, &render(&s));
+        assert!(off <= 1, "expanding the mesh changes {effect} by {off}");
+    }
+}
+
 /// A Repeat in a Repeat: Object › Expand expands both, and the effects of the inner one stay with
 /// its copies.
 #[test]

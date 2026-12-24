@@ -8,6 +8,7 @@ use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::oncanvas::{holding, stored_offset};
@@ -1724,7 +1725,10 @@ fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Res
 /// are free in `d`. The pieces are cut and colored as in SVG export, and those of an opaque mesh
 /// reach under the pieces painted after them ([`GradientMesh::overlapping_pieces`]). Text wraps
 /// around the outlines of a wrap object's members together by the even-odd rule, so in a mesh that
-/// wraps text, or is in a group that does, the pieces meet without overlapping. The mesh's effects
+/// wraps text, or is in a group that does, the pieces meet without overlapping. So do those of a
+/// mesh with a 3D effect, or in a group with one, which builds a solid of each piece: the live mesh
+/// builds its solids from meeting pieces ([`GradientMesh::pieces_within`]). A mesh of more pieces
+/// than a 3D effect takes draws flat with one and keeps the overlap. The mesh's effects
 /// and other object attributes, including its perspective plane and text wrap, stay on the group,
 /// which is one element of a knockout group around it, as the mesh was. The pieces are taken from
 /// `left` before any path is made.
@@ -1735,14 +1739,22 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
     if !m.is_valid() {
         return Err(EngineError::Other("Expand Gradient Mesh: the gradient mesh is damaged; nothing was expanded".into()));
     }
-    let (mut wraps, mut knocked_out) = (false, d.page_knockout);
+    let (mut wraps, mut solid, mut knocked_out) = (false, false, d.page_knockout);
     for p in d.ancestry(n.id).unwrap_or_default().iter().filter_map(|i| d.node(*i)) {
         wraps |= p.extras().wrap.is_some();
+        solid |= exports_three_d(p);
         if p.id != n.id {
             knocked_out = p.knocks_out(knocked_out);
         }
     }
-    let pieces = if wraps { m.pieces(8) } else { m.overlapping_pieces(8) };
+    let meeting = if wraps {
+        Some(m.pieces(8))
+    } else if solid {
+        m.pieces_within(8, MAX_THREE_D_MEMBERS)
+    } else {
+        None
+    };
+    let pieces = meeting.unwrap_or_else(|| m.overlapping_pieces(8));
     left.take(&pieces)?;
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
     // A mesh is one element. An explicit knockout setting on the leaf cannot become active
@@ -2271,6 +2283,57 @@ mod tests {
         let outline = vectorcraft_doc::text::wrap_outline(d.node(group).unwrap_or_else(|| panic!("the group")));
         let anchors = |pieces: Vec<live::MeshPiece>| pieces.iter().map(|p| p.pts.len()).sum::<usize>();
         assert_eq!(outline.subpaths.iter().map(|sp| sp.anchors.len()).sum::<usize>(), anchors(m.pieces(8)));
+    }
+
+    /// A mesh with a 3D effect, or in a group with one, expands into pieces that meet, as the live mesh
+    /// builds its solids from; one with another effect keeps the overlap.
+    #[test]
+    fn a_mesh_with_a_3d_effect_expands_without_overlap() {
+        for (effect, on_group, meets) in
+            [("threeD.extrude", false, true), ("threeD.revolve", false, true), ("threeD.rotate", true, true), ("stylize.feather", false, false)]
+        {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            if on_group {
+                run(&mut s, "object.group", json!({}));
+            }
+            run(&mut s, "effect.apply", json!({"effect": effect, "item": null}));
+            run(&mut s, "select.set", json!({"ids": [a.0]}));
+            let NodeKind::Mesh(m) = s.doc().unwrap().doc.node(a).unwrap().kind.clone() else { panic!("a mesh") };
+            let (meeting, overlapping) = (m.pieces(8), m.overlapping_pieces(8));
+            assert_ne!(meeting, overlapping);
+            run(&mut s, "object.mesh.expand", json!({}));
+            let group = s.doc().unwrap().doc.node(a).unwrap().clone();
+            let made: Vec<PathData> = group.children().unwrap().iter().filter_map(|c| c.path_data().cloned()).collect();
+            let pieces = if meets { meeting } else { overlapping };
+            let expected: Vec<PathData> = live::mesh_piece_nodes(&m, pieces).iter().filter_map(|c| c.path_data().cloned()).collect();
+            assert!(!expected.is_empty(), "{effect}");
+            assert_eq!(made, expected, "{effect}, on the group: {on_group}");
+        }
+    }
+
+    /// A mesh of more pieces than a 3D effect takes draws flat with one, so it expands with the overlap.
+    #[test]
+    fn a_mesh_too_large_for_its_3d_effect_expands_with_the_overlap() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+        let m = GradientMesh::for_path_with(&square, 9, 9, &|p| (Color::rgb((p.x / 90.0) as f32, 0.5, 0.5), 1.0)).unwrap();
+        assert!(m.pieces(8).len() > MAX_THREE_D_MEMBERS);
+        let effect = vectorcraft_render::effects::new_effect("threeD.extrude", &json!({})).unwrap();
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let a = mesh(&mut s, 10.0);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let n = d.node_mut(a).unwrap();
+        n.kind = NodeKind::Mesh(m.clone());
+        n.appearance.effects.push(effect);
+        let budget = mesh_budget(&d);
+        assert_eq!(expand_meshes(&mut d, &[a], budget).unwrap(), 1);
+        let outlines = |pieces: Vec<&Node>| pieces.iter().filter_map(|c| c.path_data().cloned()).collect::<Vec<PathData>>();
+        let made = outlines(d.node(a).unwrap().children().unwrap().iter().map(|c| &**c).collect());
+        let nodes = live::mesh_piece_nodes(&m, m.overlapping_pieces(8));
+        assert!(!made.is_empty());
+        assert!(made == outlines(nodes.iter().collect()), "the overlapping pieces");
     }
 
     #[test]

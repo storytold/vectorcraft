@@ -1,7 +1,7 @@
 use craft_geom::{Affine, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::Color;
-use vectorcraft_doc::live::EnvelopeKind;
+use vectorcraft_doc::live::{EnvelopeKind, GradientMesh};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
     AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
@@ -303,8 +303,42 @@ fn repeat(spec: RepeatSpec) -> Node {
     Node::new(NodeId(20), NodeKind::Repeat(spec))
 }
 
+/// A gradient mesh of `rows` by `cols` patches of 10 pt a side with its top left corner at (100, 100),
+/// `red` giving the red of the point at an x coordinate.
+fn mesh(id: u64, rows: u32, cols: u32, red: impl Fn(f64) -> f32) -> Node {
+    let square = shapes::rectangle(Rect::new(100.0, 100.0, 100.0 + 10.0 * f64::from(cols), 100.0 + 10.0 * f64::from(rows)));
+    let mesh = GradientMesh::for_path_with(&square, rows, cols, &|p| (Color::rgb(red(p.x), 0.5, 0.5), 1.0)).unwrap();
+    assert_eq!((mesh.rows, mesh.cols), (rows, cols));
+    Node::new(NodeId(id), NodeKind::Mesh(mesh))
+}
+
+/// An Intertwine of two rectangles, the back one raised over the front one where they overlap.
+fn intertwine(id: u64) -> Node {
+    let mut back = rect(id + 1, 100.0, 100.0, 140.0, 130.0, 0.0);
+    back.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(120.0, 110.0, 140.0, 130.0))));
+    Node::new(NodeId(id), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(rect(id + 2, 120.0, 110.0, 160.0, 140.0, 0.0))] })
+}
+
+/// A placed document that shows a rectangle.
+fn placed_document(id: u64) -> Node {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/solid-source.vectorcraft"),
+        key: "solid-source".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 30.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]), Rect::new(0.0, 0.0, 40.0, 30.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
 /// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
-/// effect of its boundary) and an envelope, each showing a rectangle.
+/// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
+/// one of them graded, and an Intertwine with a raised part.
 fn live_sources() -> Vec<(&'static str, Node)> {
     let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
     let repeater = |clipped: bool, effects: Vec<Effect>| {
@@ -332,6 +366,8 @@ fn live_sources() -> Vec<(&'static str, Node)> {
         ("clipped Repeater", repeater(true, vec![])),
         ("distorted Repeater", repeater(false, vec![turned])),
         ("envelope", Node::new(NodeId(20), envelope)),
+        ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
+        ("Intertwine", intertwine(20)),
     ]
 }
 
@@ -346,10 +382,11 @@ fn faces(n: &Node) -> Vec<Rect> {
     out
 }
 
-/// Every 3D effect draws an envelope or a Repeat as it draws the group Expand makes of it (a clipping
-/// group for a clipped Repeater), the faces and their order included, alone and in a group.
+/// Every 3D effect draws an envelope, a Repeat, a gradient mesh or an Intertwine as it draws the group
+/// Expand makes of it (a clipping group for a clipped Repeater), the faces and their order included,
+/// alone and in a group.
 #[test]
-fn an_envelopes_and_a_repeats_solid_is_that_of_the_group_expand_makes() {
+fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
     let d = document();
     for (what, live) in live_sources() {
         let expanded = crate::expanded_live_group(Some(&d), &live);
@@ -418,6 +455,81 @@ fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
         let work = source::WORK.with(std::cell::Cell::get);
         assert!(work <= source::MAX_WORK, "{id}: {work}");
         assert!(art(&d, &n, id).is_none(), "{id}");
+    }
+}
+
+/// Each piece of a gradient mesh builds a solid of its own: a patch whose color hardly changes gives a
+/// few pieces and a uniform one a single piece, all with the paint of the mesh there.
+#[test]
+fn a_gradient_meshs_solids_are_those_of_its_pieces() {
+    let d = document();
+    let n = with(mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 }), ROTATE, front());
+    let faces = faces(&solid_art_in(Some(&d), &n).unwrap());
+    let is = |b: Rect| faces.iter().filter(|f| close(**f, b, 0.1)).count();
+    for (x, y) in [(100.0, 100.0), (105.0, 100.0), (100.0, 105.0), (105.0, 105.0)] {
+        assert!(is(Rect::new(x, y, x + 5.0, y + 5.0)) > 0, "a quarter of the graded patch at ({x}, {y}): {faces:?}");
+    }
+    assert!(is(Rect::new(110.0, 100.0, 120.0, 110.0)) > 0, "the uniform patch: {faces:?}");
+}
+
+/// A gradient mesh of more pieces than a 3D effect takes is refused before any piece is made, whether
+/// its patches alone or only the pieces they are cut into pass the limit, and so is the group it
+/// expands into. The meshes of a group share the limit.
+#[test]
+fn a_gradient_mesh_past_the_limit_is_refused_before_its_pieces_are_made() {
+    let d = document();
+    let patches = mesh(20, 65, 64, |_| 0.5);
+    let pieces = mesh(20, 9, 9, |x| ((x - 100.0) / 90.0) as f32);
+    let half = |id: u64| Arc::new(mesh(id, 40, 60, |_| 0.5));
+    let shared = Node::group(NodeId(30), vec![half(31), half(32)]);
+    for id in TYPES {
+        for (what, n, most) in [("patches", &patches, 1), ("pieces", &pieces, 1), ("two meshes", &shared, 2 * 2400 + 5)] {
+            let n = with(n.clone(), id, json!({}));
+            let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+            assert!(err.contains("takes at most 4096 objects"), "{id}, {what}: {err}");
+            let work = source::WORK.with(std::cell::Cell::get);
+            assert!(work <= most, "{id}, {what}: {work}");
+            assert!(art(&d, &n, id).is_none(), "{id}, {what}");
+        }
+        let expanded = with(crate::expanded_live_group(Some(&d), &pieces), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &expanded, id, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{id}: {err}");
+    }
+}
+
+/// An Intertwine whose members and raised copies hold more objects than the work limit is refused
+/// before any of them is copied.
+#[test]
+fn an_intertwine_past_the_work_limit_is_refused_before_its_members_are_copied() {
+    let d = document();
+    let mut member = Node::group(NodeId(21), (0..100).map(|i| Arc::new(rect(100 + i, 0.0, 0.0, 10.0, 10.0, 0.0))).collect());
+    member.extras_mut().intertwine_tiers = (0..2700).map(|_| shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0))).collect();
+    let n = with(Node::new(NodeId(20), NodeKind::Intertwine { children: vec![Arc::new(member)] }), EXTRUDE, json!({}));
+    let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
+    assert!(err.contains("hold too many objects"), "{err}");
+    let work = source::WORK.with(std::cell::Cell::get);
+    assert_eq!(work, 1, "only the Intertwine itself is visited");
+    assert!(solid_art_in(Some(&d), &n).is_none());
+}
+
+/// A placed document draws flat with a 3D effect: the refusal names it, alone, in a group and in an
+/// Intertwine.
+#[test]
+fn a_placed_document_is_refused_by_name() {
+    let d = document();
+    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed_document(42))]);
+    let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed_document(42))] });
+    for id in TYPES {
+        for (n, message) in [
+            (placed_document(42), "a placed document: expand it first"),
+            (group.clone(), "release or expand its placed documents first"),
+            (woven.clone(), "release or expand its placed documents first"),
+        ] {
+            let n = with(n, id, json!({}));
+            let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+            assert!(err.contains(message), "{id}: {err}");
+            assert!(art(&d, &n, id).is_none(), "{id}");
+        }
     }
 }
 
