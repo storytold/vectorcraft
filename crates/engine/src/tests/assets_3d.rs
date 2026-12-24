@@ -437,7 +437,8 @@ fn export_3d_paints_graphics_mapped_onto_an_extrudes_side_in_every_format() {
     let (mut s, _) = wrapped("gltf", 0.0);
     let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
     let g: Value = serde_json::from_slice(&out[0].1).unwrap();
-    assert_eq!((g["images"].as_array().map(Vec::len), g["meshes"].as_array().map(Vec::len)), (Some(1), Some(2)));
+    let parts = &g["meshes"][0]["primitives"];
+    assert_eq!((g["images"].as_array().map(Vec::len), parts.as_array().map(Vec::len)), (Some(1), Some(2)));
     let (mut s, _) = wrapped("usdz", 0.0);
     let out = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128})));
     assert!(out[0].1.windows(4).any(|w| w == b"\x89PNG"));
@@ -525,7 +526,8 @@ fn export_3d_paints_map_art_on_the_surfaces_of_a_classic_solid_in_every_format()
             "usdz" => assert_eq!(out[0].1.windows(4).filter(|w| *w == b"\x89PNG").count(), 3),
             "gltf" => {
                 let g: Value = serde_json::from_str(&text).unwrap();
-                assert_eq!((g["images"].as_array().map(Vec::len), g["meshes"].as_array().map(Vec::len)), (Some(3), Some(4)));
+                let parts = &g["meshes"][0]["primitives"];
+                assert_eq!((g["images"].as_array().map(Vec::len), parts.as_array().map(Vec::len)), (Some(3), Some(4)));
             }
             _ => assert_eq!(String::from_utf8_lossy(&out[1].1).matches("map_Kd").count(), 3),
         }
