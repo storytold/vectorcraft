@@ -67,6 +67,7 @@ proptest! {
     fn any_docx_places_without_panics(
         body in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..120), 3 => prop::collection::vec(arb_docx_paragraph(), 0..12)],
         styles in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 3 => prop::collection::vec(arb_docx_style(), 0..6)],
+        numbering in prop_oneof![1 => prop::collection::vec(arb_docx_token(), 0..40), 6 => prop::collection::vec(arb_docx_list(), 0..4)],
         changes in prop_oneof![
             3 => Just(vec![]),
             1 => prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..3),
@@ -77,7 +78,9 @@ proptest! {
         let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
         let document = format!("<w:document {w}><w:body>{}</w:body></w:document>", body.concat());
         let styles = format!("<w:styles {w}>{}</w:styles>", styles.concat());
-        let files = [("word/document.xml", document.as_bytes()), ("word/styles.xml", styles.as_bytes())];
+        let numbering = format!("<w:numbering {w}>{}</w:numbering>", numbering.concat());
+        let files =
+            [("word/document.xml", document.as_bytes()), ("word/styles.xml", styles.as_bytes()), ("word/numbering.xml", numbering.as_bytes())];
         let mut data = vectorcraft_engine::cmd::fileio::zip::store(&files).unwrap();
         // A changed byte anywhere: in a header, a size, the directory or the XML.
         for (at, byte) in changes {
@@ -516,6 +519,32 @@ fn arb_docx_style() -> impl Strategy<Value = String> {
     ]
 }
 
+/// A list definition of up to four levels, and an instance of it that may start a level at a number
+/// of its own, their numbers in or out of range.
+fn arb_docx_list() -> impl Strategy<Value = String> {
+    let value = || prop::sample::select(vec!["0", "1", "2", "8", "9", "3999", "999999999", "4294967295", "99999999999", "-1", "x"]);
+    let format = prop::sample::select(vec!["decimal", "bullet", "none", "upperLetter", "lowerRoman", "decimalZero", "custom", "chicago"]);
+    let text = prop::sample::select(vec!["%1.", "%2.", "%1.%2.%3", "%9%0%", "", "o", "\u{F0B7}", "&#10;%1)&#9;", "\u{2713}"]);
+    let suffix = prop::sample::select(vec!["tab", "space", "nothing"]);
+    let leaves = || prop::collection::vec(arb_docx_leaf(), 0..3).prop_map(|l| l.concat());
+    let level = ((value(), value(), value()), format, text, suffix, any::<bool>(), leaves(), leaves()).prop_map(
+        |((index, start, restart), format, text, suffix, legal, ppr, rpr)| {
+            let legal = if legal { "<w:isLgl/><w:lvlJc w:val=\"right\"/>" } else { "" };
+            format!(
+                "<w:lvl w:ilvl=\"{index}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{format}\"/><w:lvlRestart w:val=\"{restart}\"/>\
+                 <w:pStyle w:val=\"S\"/>{legal}<w:suff w:val=\"{suffix}\"/><w:lvlText w:val=\"{text}\"/><w:pPr>{ppr}</w:pPr><w:rPr>{rpr}</w:rPr></w:lvl>"
+            )
+        },
+    );
+    (value(), value(), value(), value(), prop::collection::vec(level, 0..4)).prop_map(|(definition, num, index, start, levels)| {
+        format!(
+            "<w:abstractNum w:abstractNumId=\"{definition}\">{}</w:abstractNum><w:num w:numId=\"{num}\"><w:abstractNumId w:val=\"{definition}\"/>\
+             <w:lvlOverride w:ilvl=\"{index}\"><w:startOverride w:val=\"{start}\"/></w:lvlOverride></w:num>",
+            levels.concat()
+        )
+    })
+}
+
 /// Pieces of WordprocessingML the Word document reader knows (paragraphs, runs, properties,
 /// tables, fields, styles), a cut-off tag, entities and text.
 fn arb_docx_token() -> impl Strategy<Value = String> {
@@ -557,6 +586,7 @@ fn arb_docx_leaf() -> impl Strategy<Value = String> {
     prop_oneof![
         empty.prop_map(|e| format!("<w:{e}/>")),
         valued.prop_map(|(e, a, v)| format!("<w:{e} w:{a}=\"{v}\"/>")),
+        (0u8..10, 0u8..4).prop_map(|(level, num)| format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{num}\"/></w:numPr>")),
         Just("&amp;&#x1F600;&lt;".to_string()),
         "[a-z ]{0,6}",
     ]

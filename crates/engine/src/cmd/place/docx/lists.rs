@@ -1,0 +1,548 @@
+//! The lists of a Word document (ECMA-376 Part 1, §17.9): the numbering part's definitions, the
+//! number each paragraph of a list has, and the marker (the number or bullet) it is placed with.
+//!
+//! A marker that a VectorCraft list draws too makes its paragraph one of a list
+//! ([`ParaList`]): a number in Arabic digits, letters, roman numerals or two or three digits with
+//! a period after it, or a dot, circle, square or dash bullet, followed by a tab. Every other
+//! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most
+//! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
+
+use std::collections::HashMap;
+
+use craft_xml::El;
+use vectorcraft_doc::text::{Bullet, LIST_LEVELS, MAX_LIST_START, NumberStyle, ParaList};
+
+use super::{MAX_STYLE_ID, NumProps, ParaProps, Reader, RunProps, attr, child, local, on, para_props};
+
+/// The most bytes the list definitions kept from one Word document take, counting every
+/// definition, number instance and level and their text; the ones after that are ignored.
+const MAX_LISTS: usize = 16 << 20;
+/// The most bytes of a list level's text read, and of the marker written from it.
+const MAX_MARKER: usize = 256;
+
+/// How a list level writes its number (`w:numFmt`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Format {
+    /// The level's text is the marker.
+    Bullet,
+    /// The number is left out of the marker.
+    None,
+    Number(NumberStyle),
+    /// A format VectorCraft's lists don't have, written in Arabic digits.
+    Other,
+}
+
+/// A level of a list definition (`w:lvl`).
+struct Level {
+    /// 0 to 8.
+    index: usize,
+    start: u32,
+    format: Format,
+    /// The marker, `%1` to `%9` standing for the numbers of levels 1 to 9.
+    text: String,
+    /// What is between the marker and the paragraph's text: a tab, a space or nothing.
+    suffix: &'static str,
+    /// The marker ends at the first line's start instead of starting there.
+    right: bool,
+    /// Every number in the marker is in Arabic digits (`w:isLgl`).
+    legal: bool,
+    /// The level starts again after a paragraph at one of this many first levels.
+    restart: Option<usize>,
+    /// The paragraph style that puts its paragraphs at this level.
+    style: Option<String>,
+    para: ParaProps,
+    run: RunProps,
+}
+
+/// A list definition (`w:abstractNum`).
+#[derive(Default)]
+struct Definition {
+    levels: Vec<Level>,
+    /// The numbering style whose list this definition stands for.
+    stands_for: Option<String>,
+    /// The number of the last paragraph at each level.
+    counts: [Option<u32>; LIST_LEVELS],
+}
+
+/// A list instance (`w:num`), which paragraphs name.
+struct Num {
+    /// Its definition's place in [`Lists::definitions`].
+    definition: usize,
+    /// The number each level starts at in this instance instead of its definition's.
+    starts: [Option<u32>; LIST_LEVELS],
+    /// The levels of [`Self::starts`] a paragraph has started at.
+    started: [bool; LIST_LEVELS],
+    /// The levels it replaces.
+    levels: Vec<Level>,
+}
+
+/// The numbering part.
+#[derive(Default)]
+pub(super) struct Lists {
+    definitions: Vec<Definition>,
+    nums: Vec<Num>,
+    /// The place in [`Self::nums`] of each `w:numId`.
+    num_ids: HashMap<u32, usize>,
+    /// The bytes `definitions` and `nums` take.
+    kept: usize,
+    /// A marker's number is in Arabic digits instead of its own format ([`Format::Other`]).
+    other_numbers: bool,
+    /// A symbol font's bullet that no list bullet is like is a dot.
+    other_bullets: bool,
+}
+
+/// The marker of a paragraph of a list.
+pub(super) struct Marker {
+    /// The list that draws this marker, when VectorCraft has one; a numbered one starts at the
+    /// paragraph's number.
+    pub(super) list: Option<ParaList>,
+    pub(super) text: String,
+    /// What is between the marker and the paragraph's text.
+    pub(super) suffix: &'static str,
+    /// The marker ends at the first line's start instead of starting there.
+    pub(super) right: bool,
+    /// The level's run properties, which apply over the paragraph mark's.
+    pub(super) run: RunProps,
+    /// The paragraph mark's font is a symbol font, which doesn't have the text's characters.
+    pub(super) not_in_mark_font: bool,
+}
+
+impl Lists {
+    /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`].
+    fn keep(&mut self, bytes: usize) -> bool {
+        let kept = self.kept.saturating_add(bytes);
+        if kept > MAX_LISTS {
+            return false;
+        }
+        self.kept = kept;
+        true
+    }
+
+    /// What the markers written changed.
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let numbers = "the Word document's list numbers in a format VectorCraft doesn't have were written in Arabic digits";
+        let bullets = "the Word document's list bullets from a symbol font that no list bullet is like were placed as dots";
+        [(self.other_numbers, numbers), (self.other_bullets, bullets)].into_iter().filter(|(told, _)| *told).map(|(_, w)| w.to_string()).collect()
+    }
+
+    /// Level `index` of list instance `num`.
+    fn level(&self, num: usize, index: usize) -> Option<&Level> {
+        let num = self.nums.get(num)?;
+        let defined = || self.definitions.get(num.definition)?.levels.iter().find(|l| l.index == index);
+        num.levels.iter().find(|l| l.index == index).or_else(defined)
+    }
+
+    /// The paragraph properties of level `index` of list instance `num`.
+    pub(super) fn para(&self, num: usize, index: usize) -> Option<&ParaProps> {
+        self.level(num, index).map(|l| &l.para)
+    }
+
+    /// The number a paragraph at level `index` of list instance `num` starts the level at.
+    fn start(&self, num: usize, index: usize) -> u32 {
+        let given = self.nums.get(num).and_then(|n| n.starts.get(index).copied().flatten());
+        given.or_else(|| self.level(num, index).map(|l| l.start)).unwrap_or(1)
+    }
+
+    /// Counts a paragraph at level `index` of list instance `num`, and its number. The instances of
+    /// one definition count on from each other, except that one which gives the level a start takes
+    /// it at its first paragraph there. A level before this one that no paragraph has counted is at
+    /// its start, and the next paragraph there counts on from it. The levels after this one start
+    /// again, unless their `w:lvlRestart` says otherwise.
+    fn count(&mut self, num: usize, index: usize) -> Option<u32> {
+        let start = self.start(num, index);
+        let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));
+        let restarts: [bool; LIST_LEVELS] =
+            std::array::from_fn(|l| l > index && index < self.level(num, l).and_then(|v| v.restart).filter(|&r| r <= l).unwrap_or(l));
+        let n = self.nums.get_mut(num)?;
+        let starts = n.starts.get(index)?.is_some() && !std::mem::replace(n.started.get_mut(index)?, true);
+        let counts = &mut self.definitions.get_mut(n.definition)?.counts;
+        let count = counts.get_mut(index)?;
+        let number = match *count {
+            Some(c) if !starts => c.saturating_add(1),
+            _ => start,
+        };
+        *count = Some(number);
+        for ((count, started), start) in counts.iter_mut().zip(&mut n.started).zip(level_starts).take(index) {
+            if count.is_none() {
+                (*count, *started) = (Some(start), true);
+            }
+        }
+        for (count, _) in counts.iter_mut().zip(restarts).filter(|(_, restart)| *restart) {
+            *count = None;
+        }
+        Some(number)
+    }
+
+    /// The marker of a paragraph at level `index` of list instance `num`, which it counts. `fonts`
+    /// is [`Reader::fonts`] and `mark` the number there of the paragraph mark's font, which a level
+    /// without a font of its own has. Its text is empty when the level is blank or hidden. None:
+    /// the list has no such level.
+    pub(super) fn marker(&mut self, num: usize, index: usize, mark: Option<usize>, fonts: &[String]) -> Option<Marker> {
+        let number = self.count(num, index)?;
+        let level = self.level(num, index)?;
+        let mut run = level.run;
+        if run.hidden == Some(true) {
+            return Some(Marker { list: None, text: String::new(), suffix: level.suffix, right: false, run, not_in_mark_font: false });
+        }
+        let list_level = u8::try_from(index + 1).ok()?;
+        let (mut other_number, mut other_bullet) = (false, false);
+        let name = |font: Option<usize>| font.and_then(|i| fonts.get(i)).map_or("", String::as_str);
+        let (list, text) = if level.format == Format::Bullet {
+            match bullet(&level.text, name(run.font.or(mark))) {
+                _ if blank(&level.text) => (None, String::new()),
+                Some((b, alike)) => {
+                    // The bullet's own character is in the text's font.
+                    run.font = None;
+                    other_bullet = !alike;
+                    (Some(ParaList::bulleted(b)), b.character().to_string())
+                }
+                None => (None, level.text.clone()),
+            }
+        } else {
+            let (text, other) = self.number_text(num, level, index, number);
+            other_number = other;
+            let style = match level.format {
+                Format::Number(style) if !level.legal => style,
+                _ => NumberStyle::Arabic,
+            };
+            let list = ParaList::numbered(style).starting_at(Some(number));
+            let drawn = (1..=MAX_LIST_START).contains(&number) && list.marker(number) == text;
+            (drawn.then_some(list), if blank(&text) { String::new() } else { text })
+        };
+        let list = list.filter(|_| level.suffix == "\t").map(|l| l.at_level(list_level));
+        // A symbol font has only the characters at its own codes.
+        let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
+        run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
+        let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
+        let marker = Marker { list, text, suffix: level.suffix, right: level.right, run, not_in_mark_font };
+        self.other_numbers |= other_number;
+        self.other_bullets |= other_bullet;
+        Some(marker)
+    }
+
+    /// The marker of a paragraph numbered `number` at `level`, level `index` of list instance
+    /// `num`, cut before the character or number that would take it past [`MAX_MARKER`] bytes, and
+    /// whether a number in it is in Arabic digits instead of its own format.
+    fn number_text(&self, num: usize, level: &Level, index: usize, number: u32) -> (String, bool) {
+        let counts = self.nums.get(num).and_then(|n| self.definitions.get(n.definition)).map(|d| d.counts).unwrap_or_default();
+        let (mut out, mut other) = (String::new(), false);
+        let mut chars = level.text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let placeholder = if c == '%' { chars.peek().and_then(|d| d.to_digit(10)).filter(|d| *d > 0) } else { None };
+            let (piece, in_arabic) = if let Some(digit) = placeholder {
+                chars.next();
+                let of = digit as usize - 1;
+                // A level's marker holds its own number and those of the levels before it.
+                let Some(l) = (if of == index { Some(level) } else { self.level(num, of) }).filter(|_| of <= index) else { continue };
+                let n = if of == index { number } else { counts.get(of).copied().flatten().unwrap_or_else(|| self.start(num, of)) };
+                match l.format {
+                    Format::Number(_) | Format::Other if level.legal => (n.to_string(), false),
+                    Format::Number(style) => (style.format(n), false),
+                    Format::Other => (n.to_string(), true),
+                    Format::Bullet | Format::None => continue,
+                }
+            } else {
+                (c.to_string(), false)
+            };
+            if out.len() + piece.len() > MAX_MARKER {
+                break;
+            }
+            out.push_str(&piece);
+            other |= in_arabic;
+        }
+        (out, other)
+    }
+}
+
+/// The symbol font that `font` names. Wingdings 2 and 3 are both "Wingdings 2": [`bullet`] knows no
+/// code of either.
+pub(super) fn symbol_font(font: &str) -> Option<&'static str> {
+    Some(match font.to_ascii_lowercase().as_str() {
+        "symbol" | "symbolmt" | "symbol mt" => "Symbol",
+        "wingdings" | "wingdings-regular" => "Wingdings",
+        "wingdings 2" | "wingdings2" | "wingdings 3" | "wingdings3" => "Wingdings 2",
+        "webdings" => "Webdings",
+        _ => return None,
+    })
+}
+
+/// Does the marker `text` hold only spaces (no-break spaces and a symbol font's code for one
+/// included), or nothing?
+fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{F020}')
+}
+
+/// The bullet of VectorCraft's lists that stands for the bullet character `text` in font `font`,
+/// and whether they are alike; None: the character is placed as it is. The characters of symbol
+/// fonts, whose codes are not what they draw (Symbol's and Wingdings' dots, circles and squares),
+/// are looked up by font and code, and the ones without a bullet of their own (arrows, check marks,
+/// Symbol's letters and card suits, Wingdings 2 and 3) are dots.
+fn bullet(text: &str, font: &str) -> Option<(Bullet, bool)> {
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    let private = ('\u{F000}'..='\u{F0FF}').contains(&c);
+    let family = symbol_font(font);
+    if private || (u32::from(c) < 0x100 && family.is_some()) {
+        // A code whose symbol font isn't named is Symbol's dot or dash, or one of Wingdings'.
+        let bullet = match (family, u32::from(c) & 0xFF) {
+            (Some("Symbol") | None, 0xB7) => Some(Bullet::Dot),
+            (Some("Symbol") | None, 0x2D) => Some(Bullet::Dash),
+            (Some("Wingdings") | None, 0x6E | 0x6F | 0x71 | 0xA7 | 0xA8) => Some(Bullet::Square),
+            (Some("Wingdings") | None, 0xA1) => Some(Bullet::Circle),
+            (Some("Wingdings") | None, 0x6C | 0x9E | 0x9F) | (Some("Webdings"), 0x6E) => Some(Bullet::Dot),
+            _ => None,
+        };
+        return Some(bullet.map_or((Bullet::Dot, false), |b| (b, true)));
+    }
+    let bullet = match c {
+        '\u{2022}' | '\u{25CF}' | '\u{B7}' => Bullet::Dot,
+        '\u{25E6}' | '\u{25CB}' => Bullet::Circle,
+        // Word's second-level bullet.
+        'o' if font.get(.."Courier New".len()).is_some_and(|f| f.eq_ignore_ascii_case("Courier New")) => Bullet::Circle,
+        '\u{25AA}' | '\u{25A0}' => Bullet::Square,
+        '-' | '\u{2013}' | '\u{2014}' => Bullet::Dash,
+        _ => return None,
+    };
+    Some((bullet, true))
+}
+
+/// `n`'s child `name`'s value as a whole number.
+fn number(n: &El, name: &str) -> Option<u32> {
+    child(n, name).and_then(|c| attr(c, "val")).and_then(|v| v.trim().parse().ok())
+}
+
+/// `n`'s child `name`'s value as a style id.
+fn style_id(n: &El, name: &str) -> Option<String> {
+    child(n, name).and_then(|c| attr(c, "val")).filter(|v| v.len() <= MAX_STYLE_ID).map(str::to_string)
+}
+
+/// The list level `n`'s attribute `w:ilvl` gives, 0 to 8.
+fn level_index(n: &El) -> Option<usize> {
+    attr(n, "ilvl").and_then(|v| v.trim().parse::<usize>().ok()).filter(|l| *l < LIST_LEVELS)
+}
+
+/// The number format of level `lvl`: its first `w:numFmt`, which is inside a compatibility block
+/// when the format is `custom` (001, 002, 003).
+fn format(lvl: &El) -> Format {
+    let Some(n) = lvl.descendants().find(|n| local(n) == Some("numFmt")) else { return Format::Number(NumberStyle::Arabic) };
+    Format::Number(match attr(n, "val") {
+        Some("bullet") => return Format::Bullet,
+        Some("none") => return Format::None,
+        Some("upperLetter") => NumberStyle::UpperLetters,
+        Some("lowerLetter") => NumberStyle::LowerLetters,
+        Some("upperRoman") => NumberStyle::UpperRoman,
+        Some("lowerRoman") => NumberStyle::LowerRoman,
+        Some("decimalZero") => NumberStyle::TwoDigits,
+        Some("custom") if attr(n, "format").is_some_and(|f| f.starts_with("001,")) => NumberStyle::ThreeDigits,
+        Some("decimal") | None => NumberStyle::Arabic,
+        Some(_) => return Format::Other,
+    })
+}
+
+/// The text of level `lvl` without control characters, cut at the last character, or `%` and its
+/// digit, that ends within [`MAX_MARKER`] bytes.
+fn level_text(lvl: &El) -> String {
+    let mut out = String::new();
+    for c in child(lvl, "lvlText").and_then(|t| attr(t, "val")).unwrap_or_default().chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_MARKER {
+            if matches!(c, '1'..='9') && out.ends_with('%') {
+                out.pop();
+            }
+            break;
+        }
+        out.push(c);
+    }
+    out.shrink_to_fit();
+    out
+}
+
+impl Reader {
+    /// The list definitions and instances of the numbering part.
+    pub(super) fn numbering(&mut self, doc: &El) {
+        let id = |n: &El, name: &str| attr(n, name).and_then(|v| v.trim().parse::<u32>().ok());
+        let mut ids: HashMap<u32, usize> = HashMap::new();
+        // The definition of each numbering style.
+        let mut styles: HashMap<String, usize> = HashMap::new();
+        for n in doc.elements().filter(|n| local(n) == Some("abstractNum")) {
+            let Some(id) = id(n, "abstractNumId").filter(|id| !ids.contains_key(id)) else { continue };
+            let (style, stands_for) = (style_id(n, "styleLink"), style_id(n, "numStyleLink"));
+            let text = [&style, &stands_for].into_iter().flatten().map(String::len).sum::<usize>();
+            if !self.lists.keep(size_of::<(Definition, u32, usize, String, usize)>() + text) {
+                break;
+            }
+            let levels = self.levels(n);
+            let at = self.lists.definitions.len();
+            if let Some(s) = style {
+                styles.entry(s).or_insert(at);
+            }
+            ids.insert(id, at);
+            self.lists.definitions.push(Definition { levels, stands_for, ..Definition::default() });
+        }
+        for n in doc.elements().filter(|n| local(n) == Some("num")) {
+            // Paragraphs in no list name number 0.
+            let Some(num_id) = id(n, "numId").filter(|id| *id != 0 && !self.lists.num_ids.contains_key(id)) else { continue };
+            let Some(&definition) = number(n, "abstractNumId").and_then(|d| ids.get(&d)) else { continue };
+            // A definition that stands for a numbering style's list has no levels of its own.
+            let of_style = self.lists.definitions.get(definition).filter(|d| d.levels.is_empty()).and_then(|d| d.stands_for.as_ref());
+            let definition = of_style.and_then(|s| styles.get(s)).copied().unwrap_or(definition);
+            if !self.lists.keep(size_of::<(Num, u32, usize)>()) {
+                break;
+            }
+            let mut num = Num { definition, starts: [None; LIST_LEVELS], started: [false; LIST_LEVELS], levels: vec![] };
+            for over in n.elements().filter(|n| local(n) == Some("lvlOverride")) {
+                if let Some(start) = level_index(over).and_then(|i| num.starts.get_mut(i)) {
+                    *start = start.or(number(over, "startOverride"));
+                }
+                for level in self.levels(over) {
+                    if !num.levels.iter().any(|l| l.index == level.index) {
+                        num.levels.push(level);
+                    }
+                }
+            }
+            num.levels.shrink_to_fit();
+            self.lists.num_ids.insert(num_id, self.lists.nums.len());
+            self.lists.nums.push(num);
+        }
+    }
+
+    /// The levels that are `n`'s children, the first of each index.
+    fn levels(&mut self, n: &El) -> Vec<Level> {
+        let mut levels: Vec<Level> = vec![];
+        for lvl in n.elements().filter(|n| local(n) == Some("lvl")) {
+            let Some(index) = level_index(lvl).filter(|i| !levels.iter().any(|l| l.index == *i)) else { continue };
+            let (text, style) = (level_text(lvl), style_id(lvl, "pStyle"));
+            if !self.lists.keep(size_of::<Level>() + text.len() + style.as_ref().map_or(0, String::len)) {
+                break;
+            }
+            levels.push(Level {
+                index,
+                start: number(lvl, "start").unwrap_or(0),
+                format: format(lvl),
+                text,
+                suffix: match child(lvl, "suff").and_then(|s| attr(s, "val")) {
+                    Some("space") => " ",
+                    Some("nothing") => "",
+                    _ => "\t",
+                },
+                right: child(lvl, "lvlJc").and_then(|j| attr(j, "val")).is_some_and(|v| matches!(v, "right" | "end")),
+                legal: child(lvl, "isLgl").is_some_and(on),
+                restart: number(lvl, "lvlRestart").map(|r| r as usize),
+                style,
+                para: child(lvl, "pPr").map(para_props).unwrap_or_default(),
+                run: child(lvl, "rPr").map(|r| self.run_props(r)).unwrap_or_default(),
+            });
+        }
+        // Only the levels counted by [`Lists::keep`] take memory.
+        levels.shrink_to_fit();
+        levels
+    }
+
+    /// The list the paragraph properties `ppr` give: a paragraph style's (`style`: its id), whose
+    /// level is the one that names the style, or a paragraph's own.
+    pub(super) fn num_props(&self, ppr: &El, style: Option<&str>) -> NumProps {
+        let Some(n) = child(ppr, "numPr") else { return NumProps::default() };
+        let level = number(n, "ilvl").map(|l| (l as usize).min(LIST_LEVELS - 1));
+        let Some(id) = child(n, "numId").map(|_| number(n, "numId").and_then(|id| self.lists.num_ids.get(&id)).copied()) else {
+            return NumProps { num: None, level };
+        };
+        let of_style = style
+            .zip(id)
+            .and_then(|(style, id)| (0..LIST_LEVELS).find(|&l| self.lists.level(id, l).is_some_and(|l| l.style.as_deref() == Some(style))));
+        NumProps { num: Some(id), level: of_style.or(level) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader with the lists of a numbering part holding `inside`.
+    fn reader(inside: &str) -> Reader {
+        let xml = format!(r#"<w:numbering xmlns:w="{}">{inside}</w:numbering>"#, super::super::W[0]);
+        let mut r = Reader::default();
+        r.numbering(&super::super::parse(&xml, "word/numbering.xml", "file.place").unwrap());
+        r
+    }
+
+    #[test]
+    fn list_definitions_past_the_bytes_kept_are_ignored() {
+        let definition = |i: usize| format!(r#"<w:abstractNum w:abstractNumId="{i}"><w:lvl w:ilvl="0"/></w:abstractNum>"#);
+        // One definition more than fits, each taking at least a level.
+        let many = MAX_LISTS / size_of::<Level>() + 1;
+        let r = reader(&(0..many).map(definition).collect::<String>());
+        assert!(r.lists.kept <= MAX_LISTS, "{} bytes kept", r.lists.kept);
+        assert!(!r.lists.definitions.is_empty() && r.lists.definitions.len() < many, "{} of {many} definitions", r.lists.definitions.len());
+        let spare = |levels: &Vec<Level>| levels.capacity() - levels.len();
+        assert_eq!(r.lists.definitions.iter().map(|d| spare(&d.levels)).sum::<usize>(), 0, "room for levels that aren't counted");
+        // The levels that list instances replace count toward the same total.
+        let num = |i: usize| {
+            format!(r#"<w:num w:numId="{i}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"/></w:lvlOverride></w:num>"#)
+        };
+        let r = reader(&format!("{}{}", definition(0), (1..=many).map(num).collect::<String>()));
+        assert!(r.lists.kept <= MAX_LISTS, "{} bytes kept", r.lists.kept);
+        assert!(!r.lists.nums.is_empty() && r.lists.nums.len() < many, "{} of {many} instances", r.lists.nums.len());
+        assert_eq!(r.lists.nums.iter().map(|n| spare(&n.levels)).sum::<usize>(), 0, "room for levels that aren't counted");
+    }
+
+    #[test]
+    fn level_text_and_markers_are_cut_and_levels_past_the_ninth_are_ignored() {
+        let long = "é".repeat(1000);
+        let mut r = reader(&format!(
+            concat!(
+                r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="{}"/></w:lvl>"#,
+                r#"<w:lvl w:ilvl="1"><w:start w:val="3999"/><w:numFmt w:val="upperLetter"/><w:lvlText w:val="{}"/></w:lvl>"#,
+                r#"<w:lvl w:ilvl="9"><w:lvlText w:val="%1."/></w:lvl><w:lvl w:ilvl="99999999999999999999"/></w:abstractNum>"#,
+                r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#
+            ),
+            long,
+            "%2".repeat(1000)
+        ));
+        assert_eq!(r.lists.definitions[0].levels.len(), 2);
+        assert_eq!(r.lists.marker(0, 0, None, &[]).unwrap().text, "é".repeat(MAX_MARKER / 2));
+        let letters = NumberStyle::UpperLetters.format(3999);
+        assert_eq!(r.lists.marker(0, 1, None, &[]).unwrap().text, letters.repeat(MAX_MARKER / letters.len()), "only whole numbers that fit");
+        assert!(r.lists.marker(0, 9, None, &[]).is_none());
+        // The last byte that fits is the `%` of a number.
+        let filler = "x".repeat(MAX_MARKER - 1);
+        let mut r = reader(&format!(
+            concat!(
+                r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:lvlText w:val="{}%1"/></w:lvl></w:abstractNum>"#,
+                r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#
+            ),
+            filler
+        ));
+        assert_eq!(r.lists.marker(0, 0, None, &[]).unwrap().text, filler, "a number is cut with its `%`");
+    }
+
+    #[test]
+    fn bullet_characters_are_the_nearest_list_bullet() {
+        for (text, font, expected) in [
+            ("\u{F0B7}", "Symbol", Some((Bullet::Dot, true))),
+            ("o", "Courier New", Some((Bullet::Circle, true))),
+            ("\u{F0A7}", "Wingdings", Some((Bullet::Square, true))),
+            ("\u{A7}", "Wingdings", Some((Bullet::Square, true))),
+            ("\u{F0D8}", "Wingdings", Some((Bullet::Dot, false))),
+            ("n", "Wingdings", Some((Bullet::Square, true))),
+            ("\u{F0A1}", "Wingdings", Some((Bullet::Circle, true))),
+            ("\u{F0A7}", "Calibri", Some((Bullet::Square, true))),
+            // A clock face, a club, a diamond, a Greek letter, a triangle and a disk.
+            ("\u{F0B7}", "Wingdings", Some((Bullet::Dot, false))),
+            ("\u{F0A7}", "Symbol", Some((Bullet::Dot, false))),
+            ("\u{F0A8}", "Symbol", Some((Bullet::Dot, false))),
+            ("l", "Symbol", Some((Bullet::Dot, false))),
+            ("\u{F071}", "Wingdings 3", Some((Bullet::Dot, false))),
+            ("n", "Webdings", Some((Bullet::Dot, true))),
+            ("*", "Symbola", None),
+            ("-", "Symbol", Some((Bullet::Dash, true))),
+            ("\u{F0B7}", "", Some((Bullet::Dot, true))),
+            ("-", "Calibri", Some((Bullet::Dash, true))),
+            ("\u{25CB}", "", Some((Bullet::Circle, true))),
+            ("o", "Arial", None),
+            ("\u{2713}", "Arial", None),
+            ("--", "Arial", None),
+            ("", "Symbol", None),
+        ] {
+            assert_eq!(bullet(text, font), expected, "{text:?} in {font}");
+        }
+    }
+}

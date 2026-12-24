@@ -2,6 +2,7 @@
 //! platform, extra returns and spaces cleaned up, the text set as area type.
 
 use serde_json::Value;
+use vectorcraft_doc::text::{LIST_HANGING_INDENT, MAX_PARA_DISTANCE};
 
 use super::super::{text_param, utf16_order_without_mark};
 use super::{Point, Rect, Result, bad, fileio, shapes, switch_or};
@@ -21,6 +22,10 @@ pub(super) const FORMAT: fileio::Format = fileio::Format {
 /// The most bytes a text or RTF file placed as type may have, and the most bytes of text a Word
 /// document may give.
 pub(super) const MAX_TEXT: usize = 4 << 20;
+/// The most bytes of right-aligned list markers laid out to measure them.
+const MAX_MEASURED: usize = 1 << 20;
+/// The most of those markers laid out at once, since a layout holds each glyph's outline.
+const MEASURED_AT_ONCE: usize = 64;
 
 /// A character set of Text Import Options (`text.characterSet`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -260,12 +265,15 @@ pub(super) struct Story {
     pub(super) runs: Vec<vectorcraft_doc::TextRun>,
     /// Each paragraph's attributes; empty: the defaults.
     pub(super) paras: Vec<vectorcraft_doc::ParaStyle>,
+    /// The list markers that end where their paragraph's first line starts in the file, each with
+    /// the index of its paragraph and in the formatting it is drawn in.
+    pub(super) right_markers: Vec<(usize, vectorcraft_doc::TextRun)>,
 }
 
 impl Story {
     /// `text` in the default character and paragraph attributes.
     pub(super) fn plain(text: String) -> Self {
-        Self { runs: vec![vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle::default())], paras: vec![] }
+        Self { runs: vec![vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle::default())], paras: vec![], right_markers: vec![] }
     }
 
     /// The text without its formatting.
@@ -276,17 +284,27 @@ impl Story {
 
 /// The area type of `story` filling `frame` (at the origin; placing moves it), its superscripts,
 /// subscripts and small caps in the proportions of `setup` (Document Setup).
-pub(super) fn area_text(story: Story, frame: Rect, setup: &vectorcraft_doc::DocSetup) -> vectorcraft_doc::TextObject {
+pub(super) fn area_text(mut story: Story, frame: Rect, setup: &vectorcraft_doc::DocSetup) -> vectorcraft_doc::TextObject {
     let mut t = vectorcraft_doc::TextObject::point(Point::ORIGIN, "", vectorcraft_doc::CharStyle::default());
+    // Each right-aligned marker ends where the first line starts in the file. Before the start
+    // indent it has at least a quarter of an em before the text and [`LIST_HANGING_INDENT`] in all,
+    // so that its tab always goes to that indent; at the start indent or after it, the marker ends
+    // a hair further on, so that rounding never sets its tab to a stop where the marker ends. A
+    // marker too wide for the range of the indent ends further on.
+    let (indexes, mut markers): (Vec<usize>, Vec<_>) = story.right_markers.into_iter().unzip();
+    in_setup(&mut markers, setup);
+    let widths = marker_widths(&markers, setup.system_layout, MAX_MEASURED);
+    for ((i, marker), width) in indexes.into_iter().zip(&markers).zip(widths) {
+        if let Some(para) = story.paras.get_mut(i) {
+            let first = para.first_line_indent;
+            let start = if first < 0.0 { -(width + (-first).max(marker.style.size / 4.0)).max(LIST_HANGING_INDENT) } else { first - width + 0.001 };
+            para.first_line_indent = start.clamp(-MAX_PARA_DISTANCE, MAX_PARA_DISTANCE);
+        }
+    }
     if !story.runs.is_empty() {
         t.runs = story.runs;
     }
-    for run in &mut t.runs {
-        run.style.position = crate::cmd::docsetup::position_in(setup, run.style.position);
-        if run.style.small_caps.is_some() {
-            run.style.small_caps = Some(setup.small_caps_size);
-        }
-    }
+    in_setup(&mut t.runs, setup);
     if !story.paras.is_empty() {
         t.set_paragraph_styles(story.paras);
     }
@@ -296,12 +314,100 @@ pub(super) fn area_text(story: Story, frame: Rect, setup: &vectorcraft_doc::DocS
     t
 }
 
+/// Gives the superscripts, subscripts and small caps of `runs` the proportions of `setup`.
+fn in_setup(runs: &mut [vectorcraft_doc::TextRun], setup: &vectorcraft_doc::DocSetup) {
+    for run in runs {
+        run.style.position = crate::cmd::docsetup::position_in(setup, run.style.position);
+        if run.style.small_caps.is_some() {
+            run.style.small_caps = Some(setup.small_caps_size);
+        }
+    }
+}
+
+/// The width in points of each of `markers`: measured for the first `max` bytes of them, and an em
+/// for each character of the ones after that.
+fn marker_widths(markers: &[vectorcraft_doc::TextRun], system_layout: bool, max: usize) -> Vec<f64> {
+    let mut bytes = 0;
+    let within = markers.iter().take_while(|m| {
+        bytes += m.text.len();
+        bytes <= max
+    });
+    let (measured, rest) = markers.split_at_checked(within.count()).unwrap_or((markers, &[]));
+    let ems = rest.iter().map(|m| m.text.chars().count() as f64 * m.style.size);
+    measured.chunks(MEASURED_AT_ONCE).flat_map(|m| measured_widths(m, system_layout)).chain(ems).collect()
+}
+
+/// The width in points of each of `markers`, laid out on lines of their own.
+fn measured_widths(markers: &[vectorcraft_doc::TextRun], system_layout: bool) -> Vec<f64> {
+    let mut widths = vec![0.0; markers.len()];
+    let (mut starts, mut at) = (vec![], 0);
+    let mut t = vectorcraft_doc::TextObject::point(Point::ORIGIN, "", vectorcraft_doc::CharStyle::default());
+    t.system_layout = system_layout;
+    t.runs = markers.to_vec();
+    for run in &mut t.runs {
+        starts.push(at);
+        run.text.push('\n');
+        at += run.text.len();
+    }
+    for glyph in vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs {
+        let marker = starts.partition_point(|&start| start <= glyph.byte).checked_sub(1);
+        if let Some(width) = marker.and_then(|i| widths.get_mut(i)) {
+            *width += glyph.advance;
+        }
+    }
+    widths
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn opts(lines: bool, paras: bool) -> TextOptions {
         TextOptions { remove_line_returns: lines, remove_paragraph_returns: paras, ..TextOptions::default() }
+    }
+
+    fn marker(text: &str, style: vectorcraft_doc::CharStyle) -> vectorcraft_doc::TextRun {
+        vectorcraft_doc::TextRun::new(text, vectorcraft_doc::CharStyle { size: 10.0, ..style })
+    }
+
+    #[test]
+    fn markers_are_measured_up_to_a_total_and_then_take_an_em_a_character() {
+        // One more marker than is laid out at once, and one past the total.
+        let mut markers = vec![marker("iii.", vectorcraft_doc::CharStyle::default()); MEASURED_AT_ONCE + 1];
+        markers.push(marker("ii", vectorcraft_doc::CharStyle::default()));
+        let widths = marker_widths(&markers, false, 4 * (MEASURED_AT_ONCE + 1));
+        assert_eq!(widths.len(), markers.len());
+        assert!(widths[0] > 0.0 && widths[0] < 40.0, "{}", widths[0]);
+        assert_eq!(widths[MEASURED_AT_ONCE], widths[0], "the last marker measured, in a layout of its own");
+        assert_eq!(widths.last(), Some(&20.0));
+    }
+
+    #[test]
+    fn right_aligned_markers_are_measured_in_the_proportions_of_document_setup() {
+        let first_line_indent = |small_caps_size: f64| {
+            let small_caps = vectorcraft_doc::CharStyle { small_caps: Some(70.0), ..vectorcraft_doc::CharStyle::default() };
+            let mut story = Story::plain("text".into());
+            story.paras = vec![vectorcraft_doc::ParaStyle { first_line_indent: -9.0, ..vectorcraft_doc::ParaStyle::default() }];
+            story.right_markers = vec![(0, marker("lxxxviii.", small_caps))];
+            let setup = vectorcraft_doc::DocSetup { small_caps_size, ..vectorcraft_doc::DocSetup::default() };
+            area_text(story, Rect::new(0.0, 0.0, 200.0, 200.0), &setup).paragraph_styles()[0].first_line_indent
+        };
+        let (small, full) = (first_line_indent(70.0), first_line_indent(100.0));
+        assert!(full < small && small < -LIST_HANGING_INDENT, "{full} {small}");
+    }
+
+    #[test]
+    fn right_aligned_markers_keep_the_first_line_indent_in_its_range() {
+        let mut story = Story::plain("one\ntwo\n".into());
+        // A wide marker with a hanging indent and without one, and an empty list paragraph, which
+        // has no marker, at the greatest indent.
+        story.paras =
+            [-9.0, 0.0, MAX_PARA_DISTANCE].map(|first_line_indent| vectorcraft_doc::ParaStyle { first_line_indent, ..Default::default() }).into();
+        let wide = vectorcraft_doc::TextRun::new("M".repeat(200), vectorcraft_doc::CharStyle { size: 100.0, ..Default::default() });
+        story.right_markers = vec![(0, wide.clone()), (1, wide), (2, marker("", vectorcraft_doc::CharStyle::default()))];
+        let t = area_text(story, Rect::new(0.0, 0.0, 200.0, 200.0), &vectorcraft_doc::DocSetup::default());
+        let indents: Vec<f64> = t.paragraph_styles().iter().map(|p| p.first_line_indent).collect();
+        assert_eq!(indents, [-MAX_PARA_DISTANCE, -MAX_PARA_DISTANCE, MAX_PARA_DISTANCE]);
     }
 
     #[test]
