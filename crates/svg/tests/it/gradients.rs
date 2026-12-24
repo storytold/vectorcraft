@@ -177,6 +177,18 @@ fn circles_nothing_read_links_into_keep_their_links() {
     }
 }
 
+/// An id given twice refers to the last element that has it. The link of the first `x` closes no
+/// circle, so `y` keeps its own, and takes its stops and spread from `q` through the second `x`.
+#[test]
+fn links_to_an_id_given_twice_lead_to_the_last() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><linearGradient id='x' href='#y'/>\
+               <linearGradient id='x' href='#q'/><linearGradient id='y' href='#x'/><linearGradient id='q' spreadMethod='reflect'>\
+               <stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='10' height='10' fill='url(#y)'/></svg>";
+    let read = imported_gradients(svg);
+    assert_eq!(read.len(), 1);
+    assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect));
+}
+
 /// SVG 1.1 §11.7.1 (https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationProperty):
 /// `color-interpolation="linearRGB"` mixes a gradient's stops in linear light (#5878).
 #[test]

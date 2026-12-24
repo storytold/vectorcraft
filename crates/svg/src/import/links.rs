@@ -27,117 +27,116 @@ enum Kind {
     Filter,
 }
 
-/// An id, among the elements of one kind.
-type Id<'a> = (Kind, &'a str);
+fn kind(n: XNode) -> Option<Kind> {
+    match budget::svg_name(n)? {
+        "linearGradient" | "radialGradient" => Some(Kind::Gradient),
+        "pattern" => Some(Kind::Pattern),
+        "filter" => Some(Kind::Filter),
+        _ => None,
+    }
+}
 
-/// The links of `xml` that lead from one gradient, pattern or filter to another, by the id they are
-/// on, and those ids in document order. An id given to several elements has the links of each.
+/// The link of a gradient, pattern or filter.
+struct Link<'a, 'i> {
+    kind: Kind,
+    /// The id it leads to.
+    target: &'a str,
+    at: roxmltree::Attribute<'a, 'i>,
+    /// Does the element it is on have stops or content of its own?
+    filled: bool,
+}
+
+/// The links of the gradients, patterns and filters of `xml`, by the id of the element they are on,
+/// and those ids in document order.
 #[derive(Default)]
 struct Links<'a, 'i> {
-    of: HashMap<Id<'a>, Vec<(&'a str, roxmltree::Attribute<'a, 'i>)>>,
-    order: Vec<Id<'a>>,
-    /// The ids of the elements that have stops or content of their own.
-    filled: HashSet<Id<'a>>,
+    of: HashMap<&'a str, Link<'a, 'i>>,
+    order: Vec<&'a str>,
 }
 
 impl<'a, 'i> Links<'a, 'i> {
     fn read(xml: &'a roxmltree::Document<'i>) -> Self {
+        // An id refers to the last element usvg keeps with it
+        // (`usvg-0.48.1/src/parser/svgtree/parse.rs:116`), so the links of the others aren't followed.
+        let mut named = HashMap::new();
+        for n in elements(xml) {
+            if let Some(id) = id(n).filter(|id| kind(n).is_some() || keeps_id(n, id)) {
+                named.insert(id, n);
+            }
+        }
         let mut links = Links::default();
         for n in elements(xml) {
-            let kind = match budget::svg_name(n) {
-                Some("linearGradient" | "radialGradient") => Kind::Gradient,
-                Some("pattern") => Kind::Pattern,
-                Some("filter") => Kind::Filter,
-                _ => continue,
-            };
-            let (Some(id), Some((link, target))) = (id(n), budget::link(n)) else { continue };
+            let (Some(kind), Some(id), Some((at, target))) = (kind(n), id(n), budget::link(n)) else { continue };
             // usvg stops at a link of an element to itself.
-            if id == target {
+            if id == target || named.get(id) != Some(&n) {
                 continue;
             }
-            let of = links.of.entry((kind, id)).or_default();
-            if of.is_empty() {
-                links.order.push((kind, id));
-            }
-            of.push((target, link));
-            if n.children().any(|c| budget::is_part(&c) && (kind != Kind::Gradient || c.tag_name().name() == "stop")) {
-                links.filled.insert((kind, id));
-            }
+            let filled = n.children().any(|c| budget::is_part(&c) && (kind != Kind::Gradient || c.tag_name().name() == "stop"));
+            links.of.insert(id, Link { kind, target, at, filled });
+            links.order.push(id);
         }
         links
     }
 
-    /// The only link of `id`, by what it leads to.
-    fn only(&self, id: Id<'a>) -> Option<Id<'a>> {
-        match self.of.get(&id)?.as_slice() {
-            [(target, _)] => Some((id.0, *target)),
-            _ => None,
-        }
+    /// The id the link of `id` leads to, when the element there has a link that usvg follows on.
+    fn next(&self, id: &str) -> Option<&'a str> {
+        let link = self.of.get(id)?;
+        self.of.get(link.target).filter(|to| to.kind == link.kind).map(|_| link.target)
     }
 
-    /// The ids on circles of links with one link for each id. From one of them usvg goes around once.
-    fn on_circles(&self) -> HashSet<Id<'a>> {
+    /// The ids on circles of links. From one of them usvg goes around once.
+    fn on_circles(&self) -> HashSet<&'a str> {
         let mut circles = HashSet::new();
         // The ids come to, each with the id the walk that came to it started from.
-        let mut seen: HashMap<Id, Id> = HashMap::new();
+        let mut seen: HashMap<&str, &str> = HashMap::new();
         for &start in &self.order {
             let mut at = Some(start);
             while let Some(id) = at.filter(|id| !seen.contains_key(id)) {
                 seen.insert(id, start);
-                at = self.only(id);
+                at = self.next(id);
             }
             // Back at an id of this walk: once around from it.
             let Some(entry) = at.filter(|id| seen.get(id) == Some(&start)) else { continue };
             let mut on = Some(entry);
             while let Some(id) = on.filter(|id| circles.insert(*id)) {
-                on = self.only(id);
+                on = self.next(id);
             }
         }
         circles
     }
 
-    /// The links to leave out, so that usvg comes to an end from every id. Each link is followed once.
+    /// The links to leave out, so that usvg comes to an end from every id: one of each circle that
+    /// something leads into. Each link is followed once.
     fn closing(&self) -> Vec<roxmltree::Attribute<'a, 'i>> {
         let circles = self.on_circles();
         let mut closing = vec![];
-        // The ids come to, each with whether it is on the way to where the walk is.
-        let mut seen: HashMap<Id, bool> = HashMap::new();
+        let mut seen = HashSet::new();
         // Not from the circles themselves: one that nothing leads into stays, so each element of it
         // still takes what it lacks from the others.
         for &start in self.order.iter().filter(|id| !circles.contains(*id)) {
-            if seen.contains_key(&start) {
-                continue;
+            let mut at = Some(start);
+            while let Some(id) = at.filter(|id| !circles.contains(id) && seen.insert(*id)) {
+                at = self.next(id);
             }
-            seen.insert(start, true);
-            // The way there: each id with how many of its links were followed.
-            let mut way = vec![(start, 0)];
-            while let Some((id, followed)) = way.last_mut() {
-                let Some(&(target, at)) = self.of.get(id).and_then(|of| of.get(*followed)) else {
-                    seen.insert(*id, false);
-                    way.pop();
-                    continue;
-                };
-                *followed += 1;
-                let to = (id.0, target);
-                match seen.get(&to) {
-                    // Each element of the circle still comes to its stops or content when the link that
-                    // goes is on an element that has them.
-                    Some(true) if circles.contains(&to) => {
-                        let circle = way.iter().rev().map(|(id, _)| *id).take_while(|id| *id != to).chain([to]);
-                        let link = circle.filter(|id| self.filled.contains(id)).find_map(|id| self.of.get(&id)?.first());
-                        closing.push(link.map_or(at, |(_, at)| *at));
-                    }
-                    Some(true) => closing.push(at),
-                    Some(false) => {}
-                    None => {
-                        seen.insert(to, true);
-                        way.push((to, 0));
-                    }
-                }
+            // Once around the circle this leads into, unless it is open already.
+            let mut circle = vec![];
+            while let Some(id) = at.filter(|id| circles.contains(id) && seen.insert(*id)) {
+                circle.extend(self.of.get(id));
+                at = self.next(id);
             }
+            // Each element of the circle still comes to its stops or content when the link that goes is
+            // on an element that has them.
+            closing.extend(circle.iter().rev().find(|link| link.filled).or(circle.last()).map(|link| link.at));
         }
         closing
     }
+}
+
+/// Does `id` surely still refer to `n`, an element with no link that is followed on, in the text
+/// usvg reads? A `<text>` or a `<use>` can be replaced before that ([`super::text::prepare`]), and an
+/// object without an `id` gets one made up ([`Edits::id`]). Then an element before it has the id.
+fn keeps_id(n: XNode, id: &str) -> bool {
+    !matches!(budget::svg_name(n), Some("text" | "use")) && n.attribute("id") == Some(id)
 }
 
 /// The elements of `xml` that usvg keeps with their ids, in document order. It skips an element it
@@ -277,12 +276,27 @@ mod tests {
         }
     }
 
+    /// An id refers to the last element that has it: only that one's link counts.
     #[test]
-    fn an_id_given_twice_leaves_no_circle() {
+    fn an_id_given_twice_has_the_last_link() {
         let body = "<pattern id='a' href='#b'/><pattern id='b' href='#a'/><pattern id='b' href='#c'/><pattern id='c' href='#b'/>";
-        let svg = opened(body);
-        assert_eq!(svg.matches("href=''").count(), 2, "{svg}");
-        assert!(Links::read(&roxmltree::Document::parse(&svg).unwrap()).closing().is_empty(), "{svg}");
+        assert_eq!(opened(body), svg(&body.replace("id='c' href='#b'", "id='c' href=''")));
+        for last in [
+            "<filter id='x' href='#q'/><filter id='q'/>",
+            "<filter id='x'/>",
+            // An element of another kind, where usvg stops.
+            "<pattern id='x' href='#y'/>",
+            "<rect id='x'/>",
+        ] {
+            let body = format!("<filter id='a' href='#y'/><filter id='x' href='#y'/><filter id='y' href='#x'/>{last}");
+            assert_eq!(opened(&body), svg(&body));
+        }
+        // These can be replaced, or get another id, before usvg reads the text. An element that usvg
+        // skips doesn't have the id at all.
+        for last in ["<text id='x'/>", "<use id='x'/>", "<rect q:id='' xml:id='x' xmlns:q='urn:test'/>", "<foreignObject id='x'/>"] {
+            let body = |x: &str| format!("<filter id='a' href='#y'/><filter id='x' href='{x}'/><filter id='y' href='#x'/>{last}");
+            assert_eq!(opened(&body("#y")), svg(&body("")));
+        }
     }
 
     #[test]
