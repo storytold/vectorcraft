@@ -339,6 +339,12 @@ fn past_the_effects_budget_the_members_take_part() {
         shown_pf_leaves(d, &g, &mut lv);
         assert_eq!(lv.len(), 259, "compound: {compound}");
     }
+    // The members that come back for a Shaper group do not hold its original shapes.
+    let originals = std::sync::Arc::new(Node::group(NodeId(998), vec![bars(0)]));
+    let mut g = Node::group(NodeId(999), std::iter::once(originals).chain((0..260).map(bars)).collect());
+    g.extras_mut().shaper = Some(Box::default());
+    g.appearance.effects.push(Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true });
+    assert!(operated_leaves(d, &g).is_none(), "Shaper group");
 }
 
 /// A clipping layer in a group takes part as its effect leaves it: the canvas combines the clipping

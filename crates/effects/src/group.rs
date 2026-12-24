@@ -230,7 +230,8 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
             None => {
-                for c in children {
+                // The original shapes of a Shaper group are not drawn, so they take no part.
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some() && !n.clips())) {
                     leaves(doc, c, hook, nodes, out);
                 }
             }
@@ -391,15 +392,7 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
         return None;
     }
     let mut m = n.clone();
-    // The original shapes of a Shaper group are not drawn, so they take no part.
-    if m.extras().shaper.is_some() {
-        m.extras_mut().shaper = None;
-        if !m.clips()
-            && let Some(members) = m.children_mut().filter(|members| !members.is_empty())
-        {
-            members.remove(0);
-        }
-    }
+    drop_shaper_sources(&mut m);
     m.appearance.effects.retain(|e| e.id != crate::trap::TRAP);
     let pieces = pathfinder_pieces(doc, &m, hook, Some(nodes)).unwrap_or_else(|shapes| shapes.into_iter().map(Arc::new).collect());
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
@@ -561,6 +554,12 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     if let Some(m) = operated(doc, n, hook, nodes) {
         return if fx.is_empty() { Some(m) } else { reshaped_art(doc, &m, hook, nodes) };
     }
+    // The geometry effects of a Shaper group work about what it draws, without its original shapes.
+    let mut shown = std::borrow::Cow::Borrowed(n);
+    if !fx.is_empty() && n.extras().shaper.is_some() {
+        drop_shaper_sources(shown.to_mut());
+    }
+    let n: &Node = &shown;
     let outline = hook.unwrap_or(&crate::outline_text);
     match &n.kind {
         // A path with a live-effect plug-in that paints its pieces: the group of its pieces, each
@@ -841,6 +840,12 @@ fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
     if !has_pathfinder(group) {
         return None;
+    }
+    // The original shapes of a Shaper group are not drawn, so the operation leaves them out.
+    if group.extras().shaper.is_some() {
+        let mut shown = group.clone();
+        drop_shaper_sources(&mut shown);
+        return pathfinder_children(doc, &shown, hook);
     }
     let source: &[Arc<Node>] = group.children()?;
     // A layer's ruler guides take no part in the operation: they stay above its result.
@@ -1310,6 +1315,24 @@ fn take_sublayer_guides(n: &mut Node, out: &mut Vec<Arc<Node>>, is_guide: &impl 
     take_held_guides(n, held, out, false, false);
 }
 
+/// Take the original shapes that a Shaper group keeps as its first member out of `art`, that group
+/// or art made from it: they are not drawn. `art` then holds only what the group draws and is no
+/// Shaper group. Other art stays as it is, the Shaper groups among its members included.
+pub(crate) fn drop_shaper_sources(art: &mut Node) {
+    if art.extras().shaper.is_none() {
+        return;
+    }
+    art.extras_mut().shaper = None;
+    if !art.clips()
+        && let Some(ch) = art.children_mut().filter(|ch| !ch.is_empty())
+    {
+        ch.remove(0);
+    }
+}
+
+/// What [`prepare_container`] makes of a container: `m`, its art, in which a Shaper group with own
+/// fills or strokes that become art (`paint`) still has its original shapes, whose geometry they
+/// paint too.
 struct PreparedContainer {
     m: Node,
     guides: Vec<Arc<Node>>,
@@ -1324,6 +1347,13 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
         return None;
     }
     let pathfinder = has_pathfinder(n);
+    // The original shapes of a Shaper group take no part in its operation, and the art that leaves is
+    // no Shaper group, whose first member would not be drawn.
+    let mut shown = std::borrow::Cow::Borrowed(n);
+    if pathfinder && n.extras().shaper.is_some() {
+        drop_shaper_sources(shown.to_mut());
+    }
+    let n: &Node = &shown;
     let fx = crate::reshape::geometry_effects(n);
     let paint = has_own_paint(n);
     if !pathfinder && fx.is_empty() && !paint {
@@ -1397,6 +1427,8 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
             |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
+        // Art below the contents takes the place of a Shaper group's original shapes.
+        drop_shaper_sources(&mut m);
         let at = usize::from(wrapped || m.clips());
         let inner_id = wrapped.then(|| crate::reshape::painted_clip_inner(&m).map(|inner| inner.id)).flatten();
         let target = if let Some(id) = inner_id {

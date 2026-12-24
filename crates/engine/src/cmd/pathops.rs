@@ -437,8 +437,10 @@ pub(crate) fn operated_leaves(d: &Document, n: &Node) -> Option<Vec<Node>> {
     m.appearance.effects.truncate(last + 1);
     let hook = |c: &Node| effects::outline_object(Some(d), c);
     let pieces = effects::pathfinder_children(Some(d), &m, Some(&hook))?;
-    // Past the budget the members themselves come back; an operation makes new shapes.
-    if let (Some(piece), Some(member)) = (pieces.first(), n.children().and_then(|ch| ch.first()))
+    // Past the budget the members themselves come back, without the original shapes of a Shaper group;
+    // an operation makes new shapes.
+    let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+    if let (Some(piece), Some(member)) = (pieces.first(), n.children().and_then(|ch| ch.get(sources)))
         && Arc::ptr_eq(piece, member)
     {
         return None;
@@ -469,7 +471,8 @@ fn name_pieces(n: &Node, pieces: &mut [Node]) {
             _ => n.name.as_ref(),
         }
     }
-    let members = || n.children().into_iter().flatten();
+    // The original shapes of a Shaper group give no name.
+    let members = || n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some() && !n.clips()));
     let joins = |e: &Effect| matches!(e.id.as_str(), "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude");
     if n.appearance.effects.iter().filter(|e| operates(e)).all(joins) {
         let name = members().find_map(|c| backmost_name(c));

@@ -764,7 +764,9 @@ pub(crate) fn members(n: &Node, label: &str) -> Result<Vec<Profile>, String> {
     }
     fn walk(n: &Node, opacity: f32, scopes: &[Scope], w: &mut Walk) -> Result<(), String> {
         let label = w.label;
-        for c in n.children().into_iter().flatten() {
+        // The original shapes of a Shaper group are not drawn, so they make no solid.
+        let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
+        for c in n.children().into_iter().flatten().skip(sources) {
             if !c.visible || c.is_guide() {
                 continue;
             }
@@ -3040,6 +3042,8 @@ fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
+    // The first piece of the art is drawn, unlike a Shaper group's first member.
+    art.extras_mut().shaper = None;
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
     Some(art)

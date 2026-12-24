@@ -4503,8 +4503,10 @@ fn without_guides(n: &mut Node) {
 /// group, without its guides. The copies stop where [`copy_leaf`]'s would, before they pass `budget` or
 /// [`crate::distort::MAX_COPY_OBJECTS`] nodes in all, the art of opacity masks counted. Fewer copies
 /// than asked of art that has bounds fail an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]). Returns what the art costs after.
+/// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
+/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
 fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget) -> Budget {
+    crate::group::drop_shaper_sources(art);
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));
