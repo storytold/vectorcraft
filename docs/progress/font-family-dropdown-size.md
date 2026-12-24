@@ -1,0 +1,1 @@
+The font family dropdowns of the Control bar, the Character panel, the Properties panel and the Contextual Task Bar can be resized and share one remembered size (#10798). The Composite Fonts table keeps its own layout. Headline numbers unchanged.
