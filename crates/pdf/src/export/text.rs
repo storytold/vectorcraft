@@ -5,7 +5,7 @@ use craft_geom::Point;
 use super::MAX_INLINE_DEPTH;
 use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
 use super::images::embed;
-use super::nodes::PaintOverprint;
+use super::nodes::{PaintOverprint, opaque_paint};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
     ListMarker, Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
@@ -128,13 +128,13 @@ impl Exporter<'_> {
                     None => Cow::Borrowed(&bp),
                 };
                 let style = (1.0, BlendMode::Normal, overprint);
+                let rule = krilla::paint::FillRule::NonZero;
+                let page = text_page.unwrap_or(page);
                 if let Some(path) = to_path(s, &outlines)
-                    && !ex.area(s, (&path, &outlines), krilla::paint::FillRule::NonZero, fill, style, layout.bounds, outlines.bounding_box(), true)
+                    && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
                     && let Some(paint) = ex.paint(s, fill, layout.bounds)
                 {
-                    s.set_stroke(None);
-                    s.set_fill(Some(Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
-                    s.draw_path(&path);
+                    ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
                 }
                 s.pop();
             });
@@ -331,16 +331,15 @@ impl Exporter<'_> {
                     let overprint = PaintOverprint::Object(fl.overprint);
                     overprint.draw_non_contour(self, s, &fl.paint, |ex, s| {
                         let style = (fl.opacity, fl.blend, overprint);
-                        if !ex.area(s, (path, bp), krilla::paint::FillRule::NonZero, &fl.paint, style, tb, bp.bounding_box(), true)
+                        let rule = krilla::paint::FillRule::NonZero;
+                        if !ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page)
                             && let Some(paint) = ex.paint(s, &fl.paint, tb)
                         {
                             let bl = fl.blend != BlendMode::Normal;
                             if bl {
                                 s.push_blend_mode(blend(fl.blend));
                             }
-                            s.set_stroke(None);
-                            s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: krilla::paint::FillRule::NonZero }));
-                            s.draw_path(path);
+                            ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(&fl.paint), page);
                             if bl {
                                 s.pop();
                             }
