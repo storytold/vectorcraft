@@ -1106,7 +1106,7 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Sy
     // The canvas draws an inline graphic whatever the visibility of its symbol's art.
     placed.visible = true;
     placed.transform(xf, true);
-    let nodes = SymbolNodes::default();
+    let nodes = SymbolNodes::with_drawn_instances();
     // `shown` starts with the graphic's own symbol, which finds the cycles back to it. The depth
     // limit counts the symbols nested in it, so the names given to `resolved` leave it out.
     let inside = std::slice::from_ref(&symbol.name);
@@ -1231,7 +1231,7 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 && !geometry_makes_copies(&m.appearance.effects)
                 && eager_symbol_depth(symbols, symbol, &shown.borrow(), 0, &mut HashMap::new(), &mut 0).is_some();
             let place_first = !(transfers_rows && holds_nested_instance) && (holds_live_effects || resolve_nested) && copied_raster_at(m).is_none();
-            let own = SymbolNodes::default();
+            let own = SymbolNodes::with_drawn_instances();
             let member = |c: &Node| inline_member_art(symbols, c, &own, shown, frame);
             if !place_first {
                 if m.visible
@@ -1863,58 +1863,96 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 /// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
 /// that hold several instances of others multiply at each level, which the depth limit does not stop.
 #[derive(Debug, Default)]
-pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
+pub(crate) struct SymbolNodes {
+    count: Cell<u64>,
+    /// The outline hook of the art gives a symbol instance with the geometry effects of its own
+    /// applied ([`Self::with_drawn_instances`]). Without it, evaluation leaves those effects to the
+    /// caller ([`InstanceEffects`]).
+    drawn_instances: bool,
+    /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
+    in_envelope: Cell<bool>,
+}
+
+/// What [`resolved`] does with the geometry effects of the visible symbol instances
+/// ([`has_instance_geometry`]) in the art it evaluates.
+#[derive(Clone, Copy)]
+enum InstanceEffects<'a> {
+    /// The art of the outline hook stands for the instance as it is.
+    InArt,
+    /// The instance stays an instance, for the caller to draw.
+    Stay,
+    /// The art that this gives replaces the instance, and an empty group does when it gives none.
+    Draw(OutlineHook<'a>),
+    /// The art carries the instance's own effects, for the caller to apply after what a live object
+    /// around the instance does to it: the map of an envelope, or the effects of a blend.
+    Carry,
+}
 
 impl SymbolNodes {
+    /// A count for art whose outline hook applies the geometry effects of the instances it gives.
+    fn with_drawn_instances() -> Self {
+        Self { drawn_instances: true, ..Default::default() }
+    }
+
+    /// Run `f`, which gives an envelope the art of an object in its contents.
+    fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.in_envelope.replace(true);
+        let out = f();
+        self.in_envelope.set(before);
+        out
+    }
+
+    /// Does the outline hook give art for an envelope to map, at any depth of the symbols in its
+    /// contents? The canvas maps symbol instances there without the geometry effects of their fills
+    /// and strokes.
+    pub(crate) fn in_envelope(&self) -> bool {
+        self.in_envelope.get()
+    }
+
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
     pub(crate) fn restart_with(&self, left: u64) {
-        self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
+        self.count.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
     }
 
     /// The number of objects the count still takes, or zero after it refuses art.
     pub(crate) fn left(&self) -> u64 {
-        SYMBOL_ART_MAX_NODES.saturating_sub(self.0.get())
+        SYMBOL_ART_MAX_NODES.saturating_sub(self.count.get())
     }
 
     /// Save the current symbol art count before an attempt that may be discarded.
     fn count(&self) -> u64 {
-        self.0.get()
+        self.count.get()
     }
 
     /// Restore a saved count from before a discarded attempt if it was within the allowance.
     fn restore(&self, count: u64) {
         if count <= SYMBOL_ART_MAX_NODES {
-            self.0.set(count);
+            self.count.set(count);
         }
     }
 
-    /// Count `art`'s objects: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then
-    /// on for all art.
-    pub(crate) fn charge(&self, art: &Node) -> bool {
-        self.charge_count(art.count() as u64)
-    }
-
-    /// Counts the objects of `art`, including its opacity mask art.
+    /// Count the objects of `art`, including its opacity mask art: `false` once they would pass
+    /// [`SYMBOL_ART_MAX_NODES`], and from then on for all art.
     pub(crate) fn charge_with_masks(&self, art: &Node) -> bool {
         self.charge_count(art.count_with_masks() as u64)
     }
 
-    /// [`Self::charge`] of `count` objects.
+    /// [`Self::charge_with_masks`] of `count` objects.
     pub(crate) fn charge_count(&self, count: u64) -> bool {
-        let total = self.0.get().saturating_add(count);
+        let total = self.count.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
-        self.0.set(if fits { total } else { u64::MAX });
+        self.count.set(if fits { total } else { u64::MAX });
         fits
     }
 
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?
     pub(crate) fn spent(&self) -> bool {
-        self.0.get() > SYMBOL_ART_MAX_NODES
+        self.count.get() > SYMBOL_ART_MAX_NODES
     }
 
     /// Mark the symbol art allowance as exceeded so this counter refuses further art.
     fn spend(&self) {
-        self.0.set(u64::MAX);
+        self.count.set(u64::MAX);
     }
 }
 
@@ -1925,35 +1963,66 @@ impl SymbolNodes {
 /// turn, except an instance of a symbol that holds an instance of itself, of a symbol nested
 /// more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep, or whose art would take `nodes` past
 /// [`SYMBOL_ART_MAX_NODES`], which stays as it is. With [`outline_text`], symbol instances stay as
-/// they are. Type in the clipping path of a clip group that an envelope maps is outlined without its
-/// inline graphics, laid out with the room they take, so the group clips to its letters.
+/// they are. A visible instance with geometry effects of its own stays too, unless `nodes` says
+/// that `outline` applies them ([`SymbolNodes::with_drawn_instances`]). When `n` is a live object,
+/// and inside an envelope, its art carries them, so that they run after those of `n`, as the effects
+/// of a path in it do. Type in the clipping path of a clip group that an envelope maps is outlined
+/// without its inline graphics, laid out with the room they take, so the group clips to its letters.
 pub(crate) fn evaluated_with(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
     resolved(doc, n, outline, nodes, &[])
 }
 
-/// `art`, the art `outline` gave an instance of the symbol named `symbol`, with the live objects
-/// and symbol instances inside it given as their art as [`evaluated_with`] does.
-pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNodes, symbol: &str) -> Node {
-    resolved(None, art, outline, nodes, &[symbol.to_string()])
+/// `art`, the art `outline` gave an instance inside the art of the symbols named in `shown`, its own
+/// symbol last, with the live objects and symbol instances inside it given as their art as
+/// [`evaluated_with`] does. `draw` gives the art of each visible instance with geometry effects of
+/// its own ([`has_instance_geometry`]) or in perspective outside the envelopes, called inside the art
+/// of the symbols around the instance ([`crate::group::in_symbols`]). One without art draws nothing.
+pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, draw: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
+    resolved_with(None, art, outline, nodes, shown, InstanceEffects::Draw(draw))
+}
+
+/// Is `n` a symbol instance with visible geometry effects of its own, or of its active fill or
+/// stroke ([`has_item_geometry`])?
+pub(crate) fn has_instance_geometry(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (has_item_geometry(n) || !geometry_effects(n).is_empty())
 }
 
 /// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first. A placed
 /// document whose file shows symbol instances or effects gives the art they draw at the file's
 /// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
 fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
+    let effects = match n.kind {
+        _ if nodes.drawn_instances => InstanceEffects::InArt,
+        _ if vectorcraft_doc::live::is_live(n) => InstanceEffects::Carry,
+        _ => InstanceEffects::Stay,
+    };
+    resolved_with(doc, n, outline, nodes, shown, effects)
+}
+
+/// [`resolved`], with `effects` for the instances outside the envelopes in `n`.
+fn resolved_with(
+    doc: Option<&Document>,
+    n: &Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    shown: &[String],
+    effects: InstanceEffects<'_>,
+) -> Node {
+    // Only the contents of an envelope reach the outline hook of live evaluation.
+    let mapped = if matches!(effects, InstanceEffects::InArt) { effects } else { InstanceEffects::Carry };
     let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
         // The letters keep the room their inline graphics take at the current size of the symbols.
         NodeKind::Text(t) if clipping && t.runs.iter().any(|r| r.inline.is_some()) => match doc.map(|d| d.inline_resolved(t)) {
             Some(Cow::Owned(t)) => outline_text(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
             _ => outline_text(m),
         },
-        _ => art_of(doc, m, outline, nodes, shown),
+        _ => nodes.for_envelope(|| art_of(doc, m, outline, nodes, shown, mapped)),
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
     let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
     crate::group::in_symbols(shown, || {
         let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
-        instances_as_art(doc, &mut art, outline, nodes, shown);
+        instances_as_art(doc, &mut art, outline, nodes, shown, effects);
         art
     })
 }
@@ -1966,14 +2035,27 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
 /// ([`SymbolNodes::charge_with_masks`]). In an inline graphic, the depth limit records a dropped
 /// graphic ([`note_inline_instance_past_depth`]). When `outline` itself gives nested instances as
 /// their art ([`inline_member_art`]) and stops at that limit, the instances left in its art stay as
-/// they are.
-fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
+/// they are. `effects` is for the instances inside the art. When the art carries the effects of `n`
+/// ([`InstanceEffects::Carry`]), the copies that its Transform effects ask for count toward `nodes`
+/// too, multiplied with those the art inside carries.
+fn art_of(
+    doc: Option<&Document>,
+    n: &Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    shown: &[String],
+    effects: InstanceEffects<'_>,
+) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return outline(n) };
     if shown.contains(symbol) {
         return None;
     }
     if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH {
         note_inline_instance_past_depth();
+        return None;
+    }
+    // The hook of an inline graphic records the graphics it leaves out itself.
+    if nodes.spent() && !nodes.drawn_instances {
         return None;
     }
     let past_depth = INSTANCES_PAST_DEPTH.get();
@@ -1984,22 +2066,66 @@ fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symbol
         // An instance the limit left in `art` is nearer the top here than where it was refused.
         inside.resize(vectorcraft_doc::depth::MAX_DEPTH, symbol.clone());
     }
-    Some(resolved(doc, &art, outline, nodes, &inside))
+    let art = resolved_with(doc, &art, outline, nodes, &inside, effects);
+    if matches!(effects, InstanceEffects::Carry) && own_transform_copies(n) > 1 {
+        let count = copied_count(&art);
+        if !nodes.charge_count(copied_art_nodes(n, &art, count).saturating_sub(count)) {
+            return None;
+        }
+    }
+    Some(art)
 }
 
-/// Replace every symbol instance under `n` for which [`art_of`] gives art by that art. `shown`
-/// names the symbols whose art `n` is in, outermost first.
-fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) {
+/// How many objects `n` holds, itself and opacity masks included, once the visible Transform effects
+/// of the groups and layers in it, such as those the art of symbol instances carries
+/// ([`InstanceEffects::Carry`]), have made their copies ([`copied_art_nodes`]).
+fn copied_count(n: &Node) -> u64 {
+    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return n.count_with_masks() as u64 };
+    let mask = n.extras().mask.as_deref().map_or(0, |m| m.art.count_with_masks()) as u64;
+    let count = children.iter().fold(mask.saturating_add(1), |count, c| count.saturating_add(copied_count(c)));
+    if own_transform_copies(n) > 1 { copied_art_nodes(n, n, count) } else { count }
+}
+
+/// `art`, the art of symbol instance `n`, in the place of `n`: with its name, visibility and
+/// transparency, and its shape mode in a compound shape.
+pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
+    art.name = n.name.clone();
+    (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
+    if art.extras().shape_mode != n.extras().shape_mode {
+        art.extras_mut().shape_mode = n.extras().shape_mode;
+    }
+    art
+}
+
+/// Replace every symbol instance under `n` for which [`art_of`] gives art by that art, with the
+/// instances' own geometry effects as `effects` says. Nothing draws those of an instance in a hidden
+/// object, so its art stands for it. `shown` names the symbols whose art `n` is in, outermost first.
+fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String], effects: InstanceEffects<'_>) {
     let Some(ch) = n.children_mut() else { return };
     for c in ch.iter_mut() {
+        let effects = if c.visible { effects } else { InstanceEffects::InArt };
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
-            if let Some(mut o) = art_of(doc, c, outline, nodes, shown) {
-                o.name = c.name.clone();
-                (o.visible, o.opacity, o.blend, o.isolate) = (c.visible, c.opacity, c.blend, c.isolate);
-                *c = Arc::new(o);
+            let art = match effects {
+                InstanceEffects::Stay if has_instance_geometry(c) => continue,
+                InstanceEffects::Draw(draw) if has_instance_geometry(c) || c.projection().is_some() => {
+                    Some(draw(c).unwrap_or_else(|| Node::group(c.id, vec![])))
+                }
+                _ => art_of(doc, c, outline, nodes, shown, effects),
+            };
+            if let Some(art) = art {
+                let mut art = in_place_of(art, c);
+                if matches!(effects, InstanceEffects::Draw(_)) {
+                    // A Pathfinder effect around it takes the objects of a group without the
+                    // group's transparency.
+                    crate::group::transparency_onto_members(&mut art);
+                }
+                if matches!(effects, InstanceEffects::Carry) && !geometry_effects(c).is_empty() {
+                    art.appearance.effects = c.appearance.effects.clone();
+                }
+                *c = Arc::new(art);
             }
         } else if c.children().is_some() {
-            instances_as_art(doc, Arc::make_mut(c), outline, nodes, shown);
+            instances_as_art(doc, Arc::make_mut(c), outline, nodes, shown, effects);
         }
     }
 }
@@ -2619,11 +2745,10 @@ fn as_art_opts(
     }
     transform_items(&mut art, paint_doc);
     // Type and symbols in perspective: the art projected onto their plane.
-    if let Some(h) = n.projection() {
+    if is_type || matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        project_instance_art(paint_doc, n, &mut art);
+    } else if let Some(h) = n.projection() {
         project_leaves(&mut art, &h, paint_doc);
-        if is_type || matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            project_instances(&mut art, &h, &|_| {});
-        }
     }
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
@@ -2936,6 +3061,13 @@ pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
         return None;
     }
     let placed = doc.symbol_slice_map(symbol, *xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(art, doc));
+    Some(copied_art_nodes(n, art, placed))
+}
+
+/// How many objects the visible Transform effects of symbol instance `n` make at first of `art`,
+/// `placed` objects of its symbol's art, in one group, before the limits on copies
+/// ([`instance_art_nodes`]).
+pub(crate) fn copied_art_nodes(n: &Node, art: &Node, placed: u64) -> u64 {
     /// How many objects other than groups and layers does `n` hold, itself included?
     fn objects(n: &Node) -> usize {
         match &n.kind {
@@ -2946,10 +3078,10 @@ pub(crate) fn instance_art_nodes(doc: &Document, n: &Node) -> Option<u64> {
     let copies = own_transform_copies(n);
     if copies > 1 && (objects(art) > 1 || copied_raster_at(n).is_some()) {
         // Each copy, the original included, is in a group of its own.
-        return Some(copies.saturating_mul(placed.saturating_add(1)).saturating_add(1));
+        return copies.saturating_mul(placed.saturating_add(1)).saturating_add(1);
     }
-    let copied = (copies - 1).saturating_mul(u64::from(is_placed(art)) + placed_count(art) as u64);
-    Some(placed.saturating_add(copied).saturating_add(1))
+    let copied = copies.saturating_sub(1).saturating_mul(u64::from(is_placed(art)) + placed_count(art) as u64);
+    placed.saturating_add(copied).saturating_add(1)
 }
 
 /// Does `n`, the art of a symbol instance, hold an image that has a linked opacity mask, or another
@@ -3151,6 +3283,15 @@ fn projection_through(n: &Node, h: &craft_geom::Homography) -> Option<craft_geom
     match n.projection() {
         Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
         None => Some(*h),
+    }
+}
+
+/// Project `art`, the art of symbol instance `n`, onto the plane of `n` when it is in perspective, as
+/// [`reshape`] does after the effects of `n`: its paths, and the instances left in it.
+pub(crate) fn project_instance_art(doc: Option<&Document>, n: &Node, art: &mut Node) {
+    if let Some(h) = n.projection() {
+        project_leaves(art, &h, doc);
+        project_instances(art, &h, &|_| {});
     }
 }
 
@@ -8008,7 +8149,7 @@ mod inline_member_tests {
         let (nodes, shown) = (SymbolNodes::default(), RefCell::new(vec![]));
         let frame = InlineFrame::enter().unwrap();
         let member = |m: &Node| inline_member_art(&symbols, m, &nodes, &shown, &frame);
-        let art = art_of(Some(&doc), &holder, &member, &nodes, &[]).unwrap();
+        let art = art_of(Some(&doc), &holder, &member, &nodes, &[], InstanceEffects::InArt).unwrap();
         let masks = art.count_with_masks() - art.count();
         assert!(masks >= 4, "the group and its three squares are in the drawn mask, not {masks} objects");
         assert_eq!(nodes.count(), art.count_with_masks() as u64);

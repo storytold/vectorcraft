@@ -16,7 +16,8 @@
 //! ([`Appearance::contents_at`]); its geometry effects reshape the members as one piece; its raster
 //! effects (one combined shadow) apply to the composite and stay for the renderer and exporters.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
@@ -197,24 +198,12 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         },
         _ => {
             // Every path of the outline art, at any depth, is drawn inside the object's opacity
-            // and blend mode. A symbol's art comes with the live objects and the instances of
-            // other symbols inside it given as their art, and the type inside it outlined, so the
-            // art has nothing left for `hook` to give. Its fills and strokes carry the geometry
-            // effects of the instance's active fill and stroke, as the canvas draws them.
-            if let Some(h) = hook
-                && let Some(art) = h(n)
-            {
-                let art = match &n.kind {
-                    NodeKind::SymbolInstance { symbol, .. } if nodes.charge(&art) => {
-                        let mut art = instance_art(doc, &art, h, nodes, symbol, &HashSet::new());
-                        crate::reshape::add_instance_row_effects(doc, n, &mut art);
-                        crate::reshape::outline_nested_text(doc, &mut art, false);
-                        transparency_into_members(&mut art);
-                        art
-                    }
-                    NodeKind::SymbolInstance { .. } => return,
-                    _ => art,
-                };
+            // and blend mode. A symbol's art has nothing left for `hook` to give.
+            let art = |h: OutlineHook| match &n.kind {
+                NodeKind::SymbolInstance { .. } => plain_instance_art(doc, n, h, nodes),
+                _ => h(n),
+            };
+            if let Some(art) = hook.and_then(art) {
                 let first = out.len();
                 in_symbol_of(n, || leaves(doc, &art, None, nodes, out));
                 for l in out.iter_mut().skip(first) {
@@ -225,41 +214,111 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
     }
 }
 
-/// `art`, the art `hook` gave an instance of the symbol named `symbol`, with the live objects and
-/// the instances of other symbols inside it given as their art
-/// ([`crate::reshape::symbol_art_with`]). The art of each of those instances carries the geometry
-/// effects of its own active fill and stroke ([`crate::reshape::add_instance_row_effects`]). The
-/// instances in `own` stay as they are.
-fn instance_art(doc: Option<&Document>, art: &Node, hook: OutlineHook, nodes: &SymbolNodes, symbol: &str, own: &HashSet<NodeId>) -> Node {
-    let drawn = |m: &Node| {
-        if own.contains(&m.id) {
-            return None;
-        }
-        let mut a = hook(m)?;
-        crate::reshape::add_instance_row_effects(doc, m, &mut a);
-        Some(a)
+/// The art `hook` gives symbol instance `n`, with the live objects and the instances of other symbols
+/// inside it given as their art ([`crate::reshape::symbol_art_with`]). The art of each of those
+/// instances carries the geometry effects of its own active fill and stroke ([`art_with_rows`]), and
+/// one with geometry effects of its own or in perspective is drawn with them, as it is outside a
+/// symbol ([`instance_as_drawn`]). An instance that [`stays_with_effects`] stays in the art, for
+/// [`draw_left_instances`]. `None` when `n` is inside the art of its own symbol
+/// or [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep ([`SHOWN`]), and when `nodes` has no room
+/// for the art, its opacity masks included.
+fn instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let mut shown = SHOWN.with_borrow(Vec::clone);
+    if nodes.spent() || shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
+        return None;
+    }
+    let art = hook(n).filter(|art| nodes.charge_with_masks(art))?;
+    shown.push(symbol.clone());
+    let masked = RefCell::new(HashMap::new());
+    let draw = |m: &Node| {
+        let stays = !nodes.spent() && stays_with_effects(doc, m, &mut masked.borrow_mut());
+        if stays { Some(m.clone()) } else { instance_as_drawn(doc, m, hook, nodes) }
     };
-    crate::reshape::symbol_art_with(art, &drawn, nodes, symbol)
+    Some(crate::reshape::symbol_art_with(&art, &|m: &Node| art_with_rows(doc, m, hook, nodes), &draw, nodes, &shown))
 }
 
-/// The symbol instances with geometry effects of their own among the members of `n`, at every depth of
-/// its groups and layers: [`members_as_drawn`] gives them as the art they draw, which it needs `doc`
-/// for. The instances inside live objects are not among them.
-fn instances_with_effects(doc: Option<&Document>, n: &Node) -> HashSet<NodeId> {
-    fn walk(n: &Node, out: &mut HashSet<NodeId>) {
-        for c in n.children().into_iter().flatten().skip(usize::from(n.clips())).filter(|c| c.visible) {
-            if is_container(c) {
-                walk(c, out);
-            } else if matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::reshape::has_own_effects_art(c) {
-                out.insert(c.id);
+/// The art `hook` gives `m`. That of a symbol instance carries the geometry effects of the instance's
+/// active fill and stroke ([`crate::reshape::add_instance_row_effects`]), except for an envelope
+/// ([`SymbolNodes::in_envelope`]).
+fn art_with_rows(doc: Option<&Document>, m: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    let mut art = hook(m)?;
+    if !nodes.in_envelope() {
+        crate::reshape::add_instance_row_effects(doc, m, &mut art);
+    }
+    Some(art)
+}
+
+/// The art of symbol instance `n` before its own geometry effects ([`instance_art`]), with the type
+/// inside it outlined, projected onto the plane of `n` when it is in perspective, and the opacity and
+/// blend mode of its groups moved onto the objects they hold. Its fills and strokes carry the geometry
+/// effects of the instance's active fill and stroke, as the canvas draws them.
+fn plain_instance_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    let mut art = instance_art(doc, n, hook, nodes)?;
+    crate::reshape::add_instance_row_effects(doc, n, &mut art);
+    crate::reshape::outline_nested_text(doc, &mut art, false);
+    crate::reshape::project_instance_art(doc, n, &mut art);
+    in_symbol_of(n, || draw_left_instances(doc, &mut art, hook, nodes));
+    transparency_into_members(&mut art);
+    Some(art)
+}
+
+/// The art symbol instance `n` takes part in a Pathfinder operation as, its own geometry effects
+/// applied ([`shape_art_in`]).
+fn instance_as_drawn(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolNodes) -> Option<Node> {
+    if crate::reshape::geometry_effects(n).is_empty() { plain_instance_art(doc, n, hook, nodes) } else { shape_art_in(doc, n, Some(hook), nodes) }
+}
+
+/// Replace the visible symbol instances with geometry effects of their own that evaluation left in the
+/// groups and layers of `n` by the art they draw ([`instance_as_drawn`]): those whose effects run
+/// after the ones of the group or instance around them. A group or layer with geometry effects that
+/// holds one is reshaped by them first.
+fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
+    fn holds_left(n: &Node) -> bool {
+        let mut members = n.children().into_iter().flatten().filter(|c| c.visible);
+        is_container(n) && members.any(|c| crate::reshape::has_instance_geometry(c) || holds_left(c))
+    }
+    if !is_container(n) {
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten().filter(|c| c.visible) {
+        if is_container(c)
+            && !c.is_compound_shape()
+            && !crate::reshape::geometry_effects(c).is_empty()
+            && holds_left(c)
+            && let Some(art) = reshaped_art(doc, c, None, nodes)
+        {
+            *c = Arc::new(art);
+        }
+        if crate::reshape::has_instance_geometry(c) {
+            if let Some(art) = instance_as_drawn(doc, c, hook, nodes) {
+                let mut art = crate::reshape::in_place_of(art, c);
+                transparency_onto_members(&mut art);
+                *c = Arc::new(art);
             }
+        } else if is_container(c) {
+            draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
         }
     }
-    let mut out = HashSet::new();
-    if doc.is_some() && is_container(n) {
-        walk(n, &mut out);
+}
+
+/// Does [`members_as_drawn`] leave symbol instance `n` with its own geometry effects for a mask: its
+/// own ([`has_placed_mask`]), or one in the art of its symbol in `doc`
+/// ([`crate::reshape::holds_placed_mask`])? `masked` keeps the answer for each symbol looked at.
+fn stays_with_effects(doc: Option<&Document>, n: &Node, masked: &mut HashMap<String, bool>) -> bool {
+    let (Some(doc), NodeKind::SymbolInstance { symbol, .. }) = (doc, &n.kind) else { return false };
+    if !crate::reshape::has_own_effects_art(n) {
+        return false;
     }
-    out
+    if has_placed_mask(n) {
+        return true;
+    }
+    if let Some(masked) = masked.get(symbol) {
+        return *masked;
+    }
+    let holds = doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| crate::reshape::holds_placed_mask(&s.art));
+    masked.insert(symbol.clone(), holds);
+    holds
 }
 
 /// `l`, a path drawn inside `n`: its opacity multiplied by `n`'s, and `n`'s blend mode when it is
@@ -287,15 +346,22 @@ fn transparency_into_members(n: &mut Node) {
             continue;
         }
         let c = Arc::make_mut(c);
-        let (opacity, blend) = (c.opacity, c.blend);
-        if let Some(inner) = c.children_mut() {
-            for g in inner.iter_mut() {
-                drawn_in(Arc::make_mut(g), opacity, blend);
-            }
-        }
-        (c.opacity, c.blend) = (1.0, BlendMode::Normal);
+        transparency_onto_members(c);
         transparency_into_members(c);
     }
+}
+
+/// Move the opacity and blend mode of group or layer `n` onto its members ([`drawn_in`]). A compound
+/// shape takes part with its own.
+pub(crate) fn transparency_onto_members(n: &mut Node) {
+    if !is_container(n) || n.is_compound_shape() {
+        return;
+    }
+    let (opacity, blend) = (n.opacity, n.blend);
+    for c in n.children_mut().into_iter().flatten() {
+        drawn_in(Arc::make_mut(c), opacity, blend);
+    }
+    (n.opacity, n.blend) = (1.0, BlendMode::Normal);
 }
 
 /// `n` as the art its visible geometry gives a compound shape or a Pathfinder operation, where that
@@ -318,6 +384,9 @@ pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) ->
 /// [`shape_art`], with the symbol art given so far counted in `nodes`.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let mut art = reshaped_art(doc, n, hook, nodes)?;
+    if let Some(h) = hook {
+        in_symbol_of(n, || draw_left_instances(doc, &mut art, h, nodes));
+    }
     transparency_into_members(&mut art);
     Some(art)
 }
@@ -336,9 +405,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         NodeKind::Group { .. } | NodeKind::Layer { .. } if !fx.is_empty() => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(area) => Some(reshaped(&area, n, doc)),
             None => {
-                let own = instances_with_effects(doc, n);
-                let outline = |m: &Node| if own.contains(&m.id) { None } else { outline(m) };
-                let mut m = crate::reshape::outlined_members_with(None, doc, n, &outline, nodes);
+                let mut m = crate::reshape::outlined_members_with(None, doc, n, outline, nodes);
                 // The members' own effects run first, as on the canvas.
                 counted_in(nodes, || members_as_drawn(doc, &mut m));
                 let carry = crate::reshape::reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, doc);
@@ -352,15 +419,29 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         },
         // A symbol instance with a warp: its symbol's art placed by the instance, with the type
         // inside it outlined, reshaped as one piece, as the renderer draws it. The fills and strokes
-        // of the art then carry the geometry effects of the instance's active fill and stroke.
-        NodeKind::SymbolInstance { symbol, .. } if !fx.is_empty() => {
-            let h = hook?;
-            let art = h(n).filter(|art| nodes.charge(art))?;
-            let mut art = instance_art(doc, &art, h, nodes, symbol, &instances_with_effects(doc, &art));
+        // of the art then carry the geometry effects of the instance's active fill and stroke. In the
+        // art of another symbol, where copies multiply at each level, those that its Transform
+        // effects ask for are counted before they are made.
+        NodeKind::SymbolInstance { .. } if !fx.is_empty() => {
+            let mut art = instance_art(doc, n, hook?, nodes)?;
             crate::reshape::outline_nested_text(doc, &mut art, false);
             counted_in(nodes, || instance_members_as_drawn(doc, n, &mut art));
             crate::reshape::add_instance_row_effects(doc, n, &mut art);
+            let nested = SHOWN.with_borrow(|shown| !shown.is_empty());
+            let copied = nested.then(|| {
+                let count = art.count_with_masks() as u64;
+                let copied = crate::reshape::copied_art_nodes(n, &art, count);
+                nodes.charge_count(copied.saturating_sub(count));
+                copied
+            });
+            if nested && nodes.spent() {
+                return None;
+            }
             let carry = crate::reshape::reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
+            if let Some(copied) = copied {
+                nodes.charge_count((art.count_with_masks() as u64).saturating_sub(copied));
+            }
+            crate::reshape::project_instance_art(doc, n, &mut art);
             // The art's own fills and strokes follow the effects as its members do.
             if carry.moves(&art.appearance) {
                 carry.apply(&mut art.appearance);
@@ -372,7 +453,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
         }
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
         _ if crate::needs_outline(n) && (vectorcraft_doc::live::is_live(n) || !fx.is_empty()) => {
-            crate::reshape::as_art_with(None, doc, n, None, outline, nodes)
+            crate::reshape::as_art_with(None, doc, n, None, &|m: &Node| art_with_rows(doc, m, outline, nodes), nodes)
         }
         _ => None,
     }
