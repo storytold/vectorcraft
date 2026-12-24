@@ -11617,10 +11617,39 @@ fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
         let group = &back.layers[0].children().unwrap()[0];
         let parts: Vec<usize> = group.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
         assert_eq!(parts, members, "scale {scale}");
-        assert!(group.children().unwrap().iter().all(|c| c.clips()), "scale {scale}");
+        let clips: Vec<bool> = group.children().unwrap().iter().map(|c| c.clips()).collect();
+        assert_eq!(clips, vec![true; members.len()], "scale {scale}");
         let hidden: Vec<usize> = group.children().unwrap().iter().enumerate().filter(|(_, c)| !c.visible).map(|(i, _)| i).collect();
         assert_eq!(hidden, if reshaped { vec![1] } else { vec![] }, "scale {scale}");
         assert!(group.locked && group.children().unwrap().iter().all(|c| !c.locked), "scale {scale}");
+    }
+}
+
+/// The masked pieces inside a warped image keep their opacity masks in the clipping group around them,
+/// as deep as a clipping path may be, and one group deeper, where they are written without it.
+#[test]
+fn the_masked_pieces_of_a_deep_warped_image_keep_their_masks() {
+    // GUARDS: with the clipping group one level deeper, the masks are past the limit and are left out.
+    for (around, members) in [(27, 9), (28, 8)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, true);
+            // The two pieces of each cell away from the image's edges: only those may be joined.
+            let pieces = std::mem::take(warped.children_mut().unwrap());
+            let inside = pieces.into_iter().enumerate().filter(|(i, _)| [10, 11, 12, 13, 18, 19, 20, 21].contains(i));
+            warped.children_mut().unwrap().extend(inside.map(|(_, p)| p));
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut group = &back.layers[0];
+        while let Some([only]) = group.children().map(Vec::as_slice) {
+            group = only;
+        }
+        let parts = group.children().unwrap();
+        assert_eq!(parts.len(), members, "inside {around} groups");
+        let masked = parts.iter().filter(|c| matches!(c.kind, NodeKind::Image(_)) && c.extras().mask.is_some()).count();
+        assert_eq!(masked, 8, "inside {around} groups");
     }
 }
 
