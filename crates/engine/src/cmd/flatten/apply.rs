@@ -238,8 +238,9 @@ fn plan_keeping(
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let mut tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Effects and envelopes replace the placed documents in them with their files' art, whose
-    // colors name the files' swatches.
+    // colors name the files' swatches and whose strokes name the files' brushes.
     tmp.separate_placed_swatches();
+    vectorcraft_brush::scope_placed_brushes(&mut tmp);
     let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);

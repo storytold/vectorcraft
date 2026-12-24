@@ -3900,6 +3900,108 @@ fn flattening_a_reshaped_placed_document_keeps_its_links_to_swatches_that_agree(
     }
 }
 
+/// Art that a geometry effect or an envelope makes of a placed document takes the brushes of its
+/// file, also when the document has another brush of that name or none, in paths, symbols and
+/// pattern tiles. The colors of the brush link to swatches as the file's other art does.
+#[test]
+fn flattening_a_reshaped_placed_document_paints_its_strokes_with_the_brushes_of_its_file() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-reshaped-brushes");
+    let spot = |name: &str, c: Color| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true };
+    let (gold, mint) = (Color::rgb8(200, 160, 30), Color::rgb8(60, 200, 150));
+    let band = |art: Node| vectorcraft_brush::Brush {
+        name: "Band".into(),
+        kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush {
+            art,
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        }),
+    };
+    let kinds = ["path", "symbol", "tile"];
+    let made = ["own effect", "group effect", "envelope"];
+    // Whether the file is placed in another placed file, and whether the document has a "Band" too.
+    let places = [(false, true), (true, true), (true, false)];
+    for ((kind, made), (nested, same_name)) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| places.map(|p| (c, p))) {
+        let case = format!("{kind}, {made}, nested {nested}, brush of that name {same_name}");
+        let mut d = Document::new(100.0, 50.0);
+        d.swatches.extend([spot("Gold", gold), spot("Mint", mint)]);
+        // The brush is 40 pt across: gold along the first half of a stroke and mint along the other.
+        let halves = [("Gold", gold, 0.0), ("Mint", mint, 50.0)].map(|(name, color, x)| {
+            let paint = Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 };
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 40.0)), look))
+        });
+        let art = Node::group(d.alloc_id(), halves.to_vec());
+        vectorcraft_brush::store(&mut d, &[band(art)]);
+        let mut look_brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look_brushed.stroke_mut().unwrap().brush = Some("Band".into());
+        let mut art = Node::path(d.alloc_id(), shapes::line((0.0, 25.0).into(), (100.0, 25.0).into()), look_brushed);
+        if kind == "tile" {
+            let mut pattern = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(art)]);
+            pattern.tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+            d.patterns.push(pattern);
+            let paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+            let look = Appearance::basic(paint, Paint::None, 0.0);
+            art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look);
+        }
+        let mut src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, if kind == "symbol" { kind } else { "path" });
+        if nested {
+            let mut outer = session();
+            place(&mut outer, &src);
+            src = dir.file(&format!("outer-{kind}.vectorcraft"));
+            write(&src, &vectorcraft_format::save_file(&outer.doc().unwrap().doc));
+        }
+        let mut s = session();
+        // The document has a Mint of its own, of another color, and may have a red brush named as the
+        // file's.
+        let own = spot("Mint", Color::rgb8(0, 80, 0));
+        let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        host.swatches.push(own.clone());
+        if same_name {
+            let art = Node::path(host.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)), look(RED));
+            vectorcraft_brush::store(host, &[band(art)]);
+        }
+        let mut id = place(&mut s, &src).0;
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        // The live object or group around the placed document, if any.
+        let around = match made {
+            "group effect" => Some(("object.group", json!({}))),
+            "envelope" => Some(("object.envelope.makeWithWarp", json!({"style": "arch", "bend": 0}))),
+            _ => None,
+        };
+        if let Some((command, params)) = around {
+            id = s.execute(command, &params).unwrap()["id"].as_u64().unwrap();
+        }
+        if made.ends_with("effect") {
+            s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+        }
+        let over = see_through_rect(&mut s, 240.0);
+        s.execute("object.flattenTransparency", &json!({"ids": [id, over], "balance": 100})).unwrap();
+        // The colors meet at x 200, or at x 210 where the effect moves them, and reach from y 130
+        // to 170. The points are clear of the 1 pt line that a stroke without its brush draws.
+        let after = picture(&s);
+        let halves = (picture_at(&after, 180, 140), picture_at(&after, 225, 140));
+        assert!(near(halves.0, [200, 160, 30]) && near(halves.1, [60, 200, 150]), "{case}: {halves:?}");
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "{case}");
+        assert_eq!(doc.swatch("Mint"), Some(&own), "{case}");
+        let mut links = std::collections::BTreeSet::new();
+        doc.walk(|n| {
+            for i in &n.appearance.items {
+                if let Paint::Solid { swatch: Some(name), .. } = i.paint() {
+                    links.insert(name.clone());
+                }
+            }
+        });
+        // Pattern fills can become part of an image, which has no links.
+        if kind != "tile" {
+            assert_eq!(links.into_iter().collect::<Vec<_>>(), ["Gold"], "{case}: the mint half keeps its color, unlinked");
+            assert_eq!(doc.swatch("Gold"), Some(&spot("Gold", gold)), "{case}: the swatch joins the document");
+        }
+    }
+}
+
 #[test]
 fn transparency_inside_a_placed_document_flattens_in_files_without_transparency() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
