@@ -6905,6 +6905,17 @@ impl WarpedImages {
     /// Does the art `n` have room, within `max` nodes, for the pieces of every image under it that
     /// this table lists?
     fn fits(&self, n: &Node, max: usize) -> bool {
+        self.pieces(n) <= max.saturating_sub(n.count())
+    }
+
+    /// Can `art` be measured by the pieces of the images under it that this table lists: does it have
+    /// room for them, as a limit on the work does ([`vectorcraft_doc::live::has_work_room`])?
+    fn measures(&self, art: &Node) -> bool {
+        !self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS) && vectorcraft_doc::live::has_work_room(self.pieces(art))
+    }
+
+    /// How many objects the pieces of the images under `n` that this table lists are.
+    fn pieces(&self, n: &Node) -> usize {
         let mut count = 0usize;
         n.walk(&mut |c| {
             if let NodeKind::Image(im) = &c.kind
@@ -6913,7 +6924,7 @@ impl WarpedImages {
                 count += 1;
             }
         });
-        vectorcraft_doc::live::mesh_warp_cost(WARP_IMAGE_CELLS).saturating_mul(count) <= max.saturating_sub(n.count())
+        vectorcraft_doc::live::mesh_warp_cost(WARP_IMAGE_CELLS).saturating_mul(count)
     }
 
     /// The geometric bounds of `art` as it draws after the effects so far: each image this table
@@ -6921,7 +6932,7 @@ impl WarpedImages {
     /// has room for them ([`cut_warped_images`]). The strokes of clipping type outside its clip
     /// are left out ([`clip_bounds`]).
     pub(crate) fn bounds(&self, art: &Node) -> Option<Rect> {
-        if self.images.is_empty() || !self.fits(art, crate::distort::MAX_COPY_OBJECTS) {
+        if !self.measures(art) {
             return clip_bounds(art);
         }
         // The pieces the images would be cut into now: each group of pieces is shown or hidden as
@@ -6946,7 +6957,7 @@ impl WarpedImages {
     /// This table when the art `art` has room for the pieces of the images it lists, so that a
     /// measure of the art takes them bent ([`WarpedImages::bounds`]); `None` otherwise.
     fn when_cut(&self, art: &Node) -> Option<&Self> {
-        (!self.images.is_empty() && self.fits(art, crate::distort::MAX_COPY_OBJECTS)).then_some(self)
+        self.measures(art).then_some(self)
     }
 }
 
@@ -6995,8 +7006,10 @@ fn mark_warped_within(n: &mut Node, f: &WarpMap, kept: &HashSet<usize>, (held, d
 /// a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`], each piece drawn as the image
 /// is, smoothed or not) through the warps it took and the moves between and after them
 /// ([`warped_map`]). The art keeps to [`crate::distort::MAX_COPY_OBJECTS`] nodes: when the pieces
-/// would pass it, no image is cut and `false` is returned. An image whose placement has no inverse
-/// is not cut either.
+/// would pass it, no image is cut and `false` is returned. A limit on the work takes the pieces before
+/// they are made, and no image is cut when it refuses them
+/// ([`vectorcraft_doc::live::reserve_copy_work`]). An image whose placement has no inverse is not cut
+/// either.
 fn cut_warped_images(n: &mut Node, warped: &WarpedImages) -> bool {
     cut_warped_images_within(n, warped, crate::distort::MAX_COPY_OBJECTS)
 }
@@ -7006,7 +7019,7 @@ pub(crate) fn cut_warped_images_within(n: &mut Node, warped: &WarpedImages, max:
     if warped.images.is_empty() {
         return true;
     }
-    let cut = warped.fits(n, max);
+    let cut = warped.fits(n, max) && vectorcraft_doc::live::reserve_copy_work(warped.pieces(n));
     restore_warped_images(n, warped, cut);
     cut
 }

@@ -436,6 +436,17 @@ fn warped_images_stay_within_the_object_budget() {
     let max = art.count() + 2 * cost;
     assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
+    // A limit on the work takes the pieces of both before they are made, or refuses them.
+    for (room, images) in [(2 * cost - 1, 2), (2 * cost, 400)] {
+        let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
+        let warped = warp(&mut art, 1);
+        let mut left = room;
+        let cut = || (crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX), 0);
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, cut);
+        assert_eq!(made, (images == 400).then_some((true, 0)), "room for {room} objects");
+        assert_eq!(warp_test_images(&art), (images, k()), "room for {room} objects");
+        assert!(images == 2 || left == 0, "{left} of {room} objects left");
+    }
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
     // second of them kept, with an image after them, and its image sits in a group of its own:
