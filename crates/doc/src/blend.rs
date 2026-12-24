@@ -2443,7 +2443,7 @@ fn miter_ratios(sp: &SubPath) -> Vec<Option<f64>> {
         let (back, ahead) = (back?, ahead?);
         // The sine of half the angle between the two sides.
         let sine = ((1.0 - back.dot(ahead) / (back.hypot() * ahead.hypot())) / 2.0).max(0.0).sqrt();
-        (sine > 1e-9).then(|| 1.0 / sine)
+        (sine > 1e-9).then_some(1.0 / sine)
     };
     back.into_iter().zip(ahead).map(ratio).collect()
 }
@@ -12759,6 +12759,7 @@ mod tests {
         for (b, t) in [(&flipped, 0.5), (&mirror, 0.5), (&mirror, 0.45)] {
             let got = Lerp::new(&a, b, (None, None)).at(t).image_corners().unwrap();
             let near = (if t < 0.5 { &a } else { b }).image_corners().unwrap();
+            // test-lint: allow all-unguarded image_corners gives [Point; 4]
             assert!(got.iter().zip(near).all(|(g, w)| g.distance(w) < 1e-9), "{t}: {got:?} against {near:?}");
         }
         // Toward an image whose transform has no height, neither the step's corners nor the
@@ -13381,6 +13382,7 @@ mod tests {
                 let mut path = spine.clone();
                 assert_eq!(spread_anchors(&mut path, k), None, "closed {closed}, {k} keys");
                 assert_eq!(path, spine);
+                assert_eq!(path.subpaths[0].anchors.len(), 3);
                 assert!(path.subpaths[0].anchors.iter().all(|a| a.p.x.is_finite() && a.h_in.x.is_finite() && a.h_out.x.is_finite()));
             }
         }
@@ -13411,6 +13413,7 @@ mod tests {
                 let e = BlendEase { kind, ramp };
                 assert_eq!((e.apply(0.0), e.apply(1.0)), (0.0, 1.0));
                 let ys: Vec<f64> = (0..=100).map(|i| e.apply(i as f64 / 100.0)).collect();
+                // test-lint: allow all-unguarded ys holds the 101 values of the range above
                 assert!(ys.windows(2).all(|w| w[0] <= w[1]));
                 assert_eq!(e.apply(f64::NAN), 0.0);
                 if ramp == 0.0 {

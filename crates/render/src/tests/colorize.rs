@@ -225,6 +225,7 @@ fn shrunk_copies_are_kept_per_color() {
         let px = r.render(&d, 16, 16, view, &opts).pixel(8, 8);
         assert!(px[2] >= 250 && px[0] <= 5 && px[1] <= 5, "blue, got {px:?}");
         let px = r.render(&plain, 16, 16, view, &opts).pixel(8, 8);
+        // test-lint: allow all-unguarded a pixel always has three color channels
         assert!(px[..3].iter().all(|v| *v <= 5), "black, got {px:?}");
     }
 }
@@ -293,6 +294,7 @@ fn ink_planes_keep_the_colors_own_inks() {
         let opts = RenderOptions { smooth_images: false, ..Default::default() };
         let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 40.0, 20.0), 1.0, &opts);
         let at = |x: usize| inks[(10 * 40 + x) * 4..][..4].to_vec();
+        // test-lint: allow all-unguarded a pixel is always four inks
         assert!(at(10).iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{color:?}: the black pixel, got {:?}", at(10));
         assert_eq!(at(30), [0, 0, 0, 0], "{color:?}: the white pixel has no ink");
     }
@@ -378,8 +380,10 @@ fn separations_preview_shows_the_image_on_its_spot_plate() {
     let shown = |plates: &[&str]| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(plates)).pixel(10, 10);
     let on = shown(&["Ink"]);
     // One plate shows as black ink.
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(on[..3].iter().all(|v| *v < 128), "the Ink plate shows the image, got {on:?}");
     let off = shown(&["Cyan", "Magenta", "Yellow", "Black"]);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(off[..3].iter().all(|v| *v >= 250), "the process plates show paper, got {off:?}");
 }
 
@@ -412,10 +416,13 @@ fn an_overprinting_colorized_image_keeps_the_ink_below_in_the_previews() {
         Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10)
     };
     let knocked = shown(false, Some(&["Cyan"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(knocked[..3].iter().all(|v| *v >= 250), "knocking out, the Cyan plate is paper under the image, got {knocked:?}");
     let kept = shown(true, Some(&["Cyan"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(kept[..3].iter().all(|v| *v < 128), "overprinting, the Cyan plate keeps the square, got {kept:?}");
     let on = shown(true, Some(&["Ink"]));
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(on[..3].iter().all(|v| *v < 128), "the Ink plate shows the image, got {on:?}");
     // Overprint Preview alone: the red ink over cyan darkens to near black where it knocked out
     // to red.
@@ -447,9 +454,11 @@ fn separations_preview_shows_a_dcs_image_through_its_own_plates() {
     };
     let (left, right) = shown(&["Ink"]);
     assert!(left[..3].iter().all(|v| *v < 20), "the Ink plate shows the spot plate as solid ink, got {left:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(right[..3].iter().all(|v| *v >= 250), "and nothing of cyan, got {right:?}");
     let (left, right) = shown(&["Cyan"]);
     assert!(left[..3].iter().all(|v| *v >= 250), "the Cyan plate shows nothing of the spot ink, got {left:?}");
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(right[..3].iter().all(|v| *v < 20), "and the cyan plate as solid ink, got {right:?}");
     let (left, _) = shown(&["Cyan", "Magenta", "Yellow", "Black"]);
     assert!(left[..3].iter().all(|v| *v >= 250), "the process plates show paper where only the spot ink prints, got {left:?}");
@@ -463,6 +472,7 @@ fn separations_preview_shows_a_dcs_image_through_its_own_plates() {
     let process = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Cyan", "Magenta", "Yellow", "Black"])).pixel(10, 10);
     assert!(process[0] > 150 && process[1] < 100 && process[2] < 100, "the ink's magenta and yellow show, got {process:?}");
     let magenta = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &separations(&["Magenta"])).pixel(10, 10);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(magenta[..3].iter().all(|v| *v < 20), "the Magenta plate alone shows it as solid ink, got {magenta:?}");
 }
 
@@ -527,6 +537,7 @@ fn separations_preview_keeps_a_reduced_dcs_plates_coverage() {
     d.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
     let opts = RenderOptions { image_mips: true, ..separations(&["Ink"]) };
     let p = Renderer::new().render(&d, 16, 16, Affine::scale(0.25), &opts).pixel(8, 8);
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(p[..3].iter().all(|v| (100..=160).contains(v)), "half the ink, got {p:?}");
 }
 

@@ -464,8 +464,14 @@ fn seen_from(m: Affine, from: Affine) -> Affine {
 
 /// Makes the raster, Transform and Twist effects of `effects` follow `a`, the linear part of the
 /// placement. `outer` is what the Transform effects of the objects around them do to them. `seed`
-/// names the object whose Random shares the Transform effects in `effects` take.
+/// names the object whose Random shares the Transform effects in `effects` take. The raster effects
+/// stored on a Transform effect ([`crate::raster::pin_transforms`]) follow as if they were listed
+/// before it.
 pub(crate) fn follow_effects(effects: &mut [Effect], a: Affine, outer: Later, seed: u64) {
+    crate::raster::follow_stored(effects, |list| {
+        follow_effects(list, a, outer, seed);
+        true
+    });
     // `None` once a Transform effect with copies holds the effects before it back.
     let mut after = Some(Later::NONE);
     for e in effects.iter_mut().rev() {
