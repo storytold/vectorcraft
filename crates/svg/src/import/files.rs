@@ -18,6 +18,7 @@
 //! and the resolver decodes the URL once, the first time a key comes, within what the data URLs
 //! may decode to together ([`MAX_DATA_URL_BYTES`]); every later use of it gets the same image.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -867,13 +868,17 @@ impl Files {
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
-        // What the edits add counts as text read. They leave the elements and styles measured above.
+        // What the edits add counts as text read. They leave the elements measured above.
         let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
         if read > MAX_NESTED_SVG_TEXT {
             return leave_out(&self.too_much_svg_read, true);
         }
         self.svg_text.store(read, Ordering::Relaxed);
         self.set_spent(spent.add(cost));
+        if let Cow::Owned(edited) = &keyed {
+            let cost = self.measure_edited(edited, cost, spent, left)?;
+            self.set_spent(spent.add(cost));
+        }
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
@@ -908,6 +913,31 @@ impl Files {
             all.insert(children_at(&tree), groups);
         }
         Some(ImageKind::SVG(tree))
+    }
+
+    /// What usvg would make of SVG image `edited`, the text with [`Files::svg_tree`]'s edits, in place
+    /// of `cost`, what it would make of the text without them: the edits can write what the style sheets
+    /// give in `style`s, which every copy of an element gets, and add a clip path. Of the selector tests
+    /// of the two texts, the most counts. `None` when the image isn't shown: it nests deeper than `left`,
+    /// or it is past another limit after `spent`, which refuses the whole SVG.
+    fn measure_edited(&self, edited: &str, cost: budget::Cost, spent: budget::Cost, left: usize) -> Option<budget::Cost> {
+        let most = |c: budget::Cost| budget::Cost { tests: c.tests.max(cost.tests), rule_tests: c.rule_tests.max(cost.rule_tests), ..c };
+        // Until it is measured, and when it isn't shown, only the tests count.
+        self.set_spent(spent.add(most(budget::Cost::default())));
+        let xml = super::parse(edited).ok()?;
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+        self.set_spent(spent.add(most(tests)));
+        match result {
+            Ok(edited) => Some(most(edited)),
+            Err(e) => {
+                if matches!(e, SvgError::TooDeep(_)) {
+                    self.too_deep.store(true, Ordering::Relaxed);
+                } else if let Ok(mut refused) = self.refused.lock() {
+                    refused.get_or_insert(e);
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1595,6 +1625,42 @@ mod tests {
                 MAX_NESTED_SVG_TEXT >> 20
             )]
         );
+    }
+
+    /// An SVG image's copied styles are measured in the text usvg reads: with a group marked as not
+    /// isolated ([`crate::export::MIXES`]), every rule goes in the `style`s of the elements it matches,
+    /// one after a comment in the style sheet too, which usvg doesn't read there. The selector tests of
+    /// the image's own text still count.
+    #[test]
+    fn styles_written_in_svg_images_count_toward_the_copied_style_limit() {
+        let svg = |mark: &str| {
+            let sheet = format!("g{{fill:red}}<!-- -->rect{{font-family:{}!important}}", "a".repeat(1000));
+            let uses = r##"<use href="#r"/>"##.repeat(10);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>{sheet}</style><defs><rect id="r" width="1" height="1"/></defs><g{mark}>{uses}</g></svg>"#
+            )
+        };
+        // Whether the image of `svg` is shown with `room` bytes of copied styles left, the files, and
+        // the bytes it took.
+        let show = |svg: String, room: u64| {
+            let files = Files::default();
+            let before = budget::MAX_COPIED_STYLES - room;
+            files.set_spent(budget::Cost { bytes: before, ..budget::Cost::default() });
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            let bytes = files.spent().bytes - before;
+            (matches!(kind, Some(ImageKind::SVG(_))), files, bytes)
+        };
+        let marked = svg(&format!(r#" {}="true""#, crate::export::MIXES));
+        // Not marked: usvg reads no `font-family`.
+        let (shown, files, bytes) = show(svg(""), 5_000);
+        assert!(shown && bytes < 5_000 && files.refused().is_none(), "{bytes}");
+        // Marked: each of the ten copies gets one.
+        let (shown, files, bytes) = show(marked.clone(), 1 << 20);
+        assert!(shown && bytes >= 10_000, "{bytes}");
+        assert!(files.spent().rule_tests >= 20, "{:?}", files.spent());
+        let (shown, files, bytes) = show(marked, 5_000);
+        assert!(!shown && bytes == 0, "{bytes}");
+        assert!(matches!(files.refused(), Some(SvgError::StylesTooLarge(64))), "{:?}", files.refused());
     }
 
     /// The transforms written for linked gradients ([`super::super::server_transform`]) count toward
