@@ -200,8 +200,8 @@ struct Core {
     y: usize,
     color: Rgb,
     ground: Rgb,
-    /// Whether the stroke lies on transparency.
-    clear: bool,
+    /// Whether the pixel is as strong as the stroke's color, with nothing beside it that thins it.
+    full: bool,
 }
 
 /// What lies across a thin stroke.
@@ -292,9 +292,12 @@ impl<'a> Image<'a> {
                     Some(Some(q)) if dist2(q, c) < GROUND_APART.powi(2) => None,
                     Some(q) => Some(Some((k, q))),
                 })??;
+                if first.is_none() {
+                    return Some((end, None, end));
+                }
                 match (end..end + SOFT_EDGE).find_map(|k| Some((k, self.known_step(x, y, way, s * k)?))) {
                     Some((k, q)) => Some((end, Some(q), k)),
-                    None => (noisy || first.is_none()).then_some((end, first, end)),
+                    None => noisy.then_some((end, first, end)),
                 }
             };
             let ((before, a, from), (after, b, to)) = (side(-1)?, side(1)?);
@@ -425,7 +428,7 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
             {
                 continue;
             }
-            cores.push(Core { x, y, color, ground, clear });
+            cores.push(Core { x, y, color, ground, full: full || clear });
         }
     }
     let cores = joined(&cores, w, h, one2);
@@ -468,8 +471,9 @@ pub(crate) fn thin_colours(pix: &[Px], w: usize, h: usize, known: &[[u8; 3]], mo
         let part_of = |o: Rgb| along(color, ground, o).0 < 1.0 && off_blend2(color, ground, o) < off2;
         let of = |c: &&Core| dist2(c.color, color) < one2;
         let count = cores.iter().filter(of).count();
-        let clear = 2 * cores.iter().filter(of).filter(|c| c.clear).count() > count;
-        let thinned = !clear && groups.iter().enumerate().any(|(j, (o, _))| j != i && part_of(*o));
+        // (Only the middle one of three pixels across a stroke can be told to be full.)
+        let full = 4 * cores.iter().filter(of).filter(|c| c.full).count() > count;
+        let thinned = !full && groups.iter().enumerate().any(|(j, (o, _))| j != i && part_of(*o));
         if !thinned && found.iter().all(|q| dist2(*q, color) >= apart2) {
             found.push(color);
         }
@@ -697,6 +701,27 @@ mod tests {
         assert_eq!(thin_colours(&ruled(18, 3, GRAY), 60, 40, &[BLACK], 8), vec![GRAY], "on white");
         assert_eq!(thin_colours(&clear(ruled(18, 2, GRAY)), 60, 40, &[BLACK], 8), vec![GRAY], "on transparency");
         assert!(thin_colours(&ruled(28, 1, [20; 3]), 60, 40, &[BLACK], 8).is_empty(), "off the grid");
+    }
+
+    /// Gray rules at full strength keep their color beside black ones that are found with them, and on
+    /// transparency a pixel or two from solid black art.
+    #[test]
+    fn a_rule_at_full_strength_keeps_its_color_beside_black() {
+        const GRAY: [u8; 3] = [128, 128, 128];
+        let rules = image(|_, y| match y {
+            8..11 => GRAY,
+            20..23 => [0; 3],
+            _ => [255; 3],
+        });
+        let found = thin_colours(&rules, 60, 40, &[INK], 8);
+        assert!(found.contains(&GRAY) && found.contains(&[0; 3]), "{found:?}");
+        for gap in [1, 2] {
+            let mut pix = image(|_, y| if y < 15 { [0; 3] } else { GRAY });
+            for (_, p) in pix.iter_mut().enumerate().filter(|(i, _)| i / 60 >= 15 && !(15 + gap..17 + gap).contains(&(i / 60))) {
+                *p = [0.0; 4];
+            }
+            assert_eq!(thin_colours(&pix, 60, 40, &[[0; 3]], 8), vec![GRAY], "{gap} from the art");
+        }
     }
 
     /// The narrow corner of a shape adds no color when a gradient fills the shape, unless it is too

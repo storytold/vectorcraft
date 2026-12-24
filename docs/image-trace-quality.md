@@ -76,12 +76,14 @@ A flat pixel, or one on a transparent ground, skips the blend tests when the str
 same color for four times its width. A color found more often in shaded areas wider than a stroke
 than in strokes is a gradient's, and is added only when enough of its strokes lie away from there. A
 picture that had blended edges before the thin colors were added is not softened as a hard-edged one.
-An even opaque area wider than a stroke is not drawn as a mix with a thin stroke's color. In an uneven
-image, neither is an opaque pixel more than two pixels from such a stroke, or one close to another color.
+A line a pixel wide is still lost in a hard-edged picture that is softened to smooth its outlines.
+An even opaque area at least seven pixels across is not drawn as a mix with a thin stroke's color. In
+an uneven image, neither is an opaque pixel more than two pixels from such a stroke, or one close to
+another color.
 
 A color needs at least eight joined pixels, and up to 0.1% of the picture as the image gets more
-uneven. The colors added this way never go past the Colors setting. The rules and their numbers are
-VectorCraft's own.
+uneven. The colors added this way never go past the Colors setting, which white is not counted in. The
+rules and their numbers are VectorCraft's own.
 
 Tests (code-drawn): `thin_rings_beside_solid_art_keep_their_colors`, `thin_rings_in_a_jpeg_keep_their_colors`,
 `edges_faint_strokes_and_jpeg_speckle_add_no_color`, `hairlines_gaps_and_subpixel_stems_add_no_color`,
