@@ -459,6 +459,7 @@ fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
             }
             NodeKind::SymbolInstance { symbol, .. } => {
                 paints.extend(n.extras().symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten());
+                paints.extend(n.extras().repeater_color.as_deref());
                 if symbols.insert(symbol) {
                     left.extend(doc.symbol(symbol).map(|s| &*s.art));
                 }
