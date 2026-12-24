@@ -40,7 +40,8 @@ fn vector(v: &Value) -> [f64; 3] {
 
 /// The middle of the bounds of the points of SVG path data `d` (absolute moves and lines only).
 fn middle(d: &str) -> [f64; 2] {
-    let n: Vec<f64> = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|t| t.parse().ok()).collect();
+    let parts = d.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'));
+    let n: Vec<f64> = parts.filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect();
     let span = |k: usize| n.iter().skip(k).step_by(2).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &t| (lo.min(t), hi.max(t)));
     let ((x0, x1), (y0, y1)) = (span(0), span(1));
     [(x0 + x1) / 2.0, (y0 + y1) / 2.0]
