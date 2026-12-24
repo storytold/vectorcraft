@@ -9,7 +9,8 @@
 //! nodes and the attributes. The `rdf:Description` elements under `rdf:RDF` give the properties:
 //! a simple value (text, or a URI in `rdf:resource`), an array of simple items (`rdf:Bag`,
 //! `rdf:Seq` or `rdf:Alt`, each item with an optional `xml:lang`), or any other value (a structure,
-//! a value with qualifiers, an array of structures), which is kept as the XML it was written in and
+//! a value with qualifiers, an array of structures), which is kept as the XML it was written in,
+//! without the blank text between its elements ([`write_rest`]), and
 //! written back with the namespace declarations it uses; a value with qualifiers in the `rdf:value`
 //! form gives the text and the options of its `rdf:value`. [`tree`] reads and changes the parts of a
 //! value, [`path`] names them, [`alias`] holds the names that stand for a property in another
@@ -217,8 +218,8 @@ pub(crate) enum Value {
         form: Form,
         items: Vec<Item>,
     },
-    /// A value kept as the XML element it was read as, with the namespace declarations it uses, its
-    /// options and its text when it has one.
+    /// A value kept as the XML element it was read as, without the blank text between its elements
+    /// and with the namespace declarations it uses, its options and its text when it has one.
     Other {
         xml: String,
         /// Validation counts the expanded XML without retaining it.
@@ -1070,7 +1071,7 @@ fn write_fragment(p: &El, scope: &Scope, mark: usize, out: &mut Fragment) -> Res
             out.push("\"")?;
         }
     }
-    write_rest(p, out)?;
+    write_rest(p, false, out)?;
     Ok(added)
 }
 
@@ -1094,8 +1095,18 @@ fn collect_prefixes(el: &El, scope: &Scope, used: &mut Vec<String>) {
     }
 }
 
-/// Writes the attributes, the children and the end tag of `el`, whose name is already written.
-fn write_rest(el: &El, out: &mut Fragment) -> Result<(), XmpError> {
+/// Does the attribute `name` keep the blank text inside its element: an `xml:space="preserve"`, or an
+/// `rdf:parseType` other than `Resource`, whose content is not RDF? A `parseType` counts with any
+/// prefix, since a packet can give the RDF namespace another one.
+fn keeps_blanks(name: &str, value: &str) -> bool {
+    name == "xml:space" && value == "preserve" || name.rsplit(':').next() == Some("parseType") && value != "Resource"
+}
+
+/// Writes the attributes, the children and the end tag of `el`, whose name is already written. Blank
+/// text between elements is left out, unless `whole` or the element keeps it: one that holds
+/// other text as well keeps all the text inside it, and so does one with an attribute
+/// [`keeps_blanks`] names. The text of an element without elements is its value and stays.
+fn write_rest(el: &El, whole: bool, out: &mut Fragment) -> Result<(), XmpError> {
     for (k, v) in &el.attrs {
         out.push(" ")?;
         out.push(k)?;
@@ -1107,13 +1118,16 @@ fn write_rest(el: &El, out: &mut Fragment) -> Result<(), XmpError> {
         return out.push("/>");
     }
     out.push(">")?;
+    let parent = el.elements().next().is_some();
+    let whole = whole || el.attrs.iter().any(|(k, v)| keeps_blanks(k, v)) || parent && el.children.iter().any(is_stray_text);
     for n in &el.children {
         match n {
             Node::El(c) => {
                 out.push("<")?;
                 out.push(&c.name)?;
-                write_rest(c, out)?;
+                write_rest(c, whole, out)?;
             }
+            Node::Text(_) | Node::CData(_) if parent && !whole => {}
             Node::Text(t) | Node::CData(t) => out.escaped(t, false)?,
             Node::Pi { .. } | Node::Comment(_) => {}
         }

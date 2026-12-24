@@ -6825,7 +6825,7 @@ rules for these objects:
   `XMPConst.ARRAY_LAST_ITEM` inserts before the last existing item and rejects an empty array. `insertArrayItem`
   and `setArrayItem` store `null` as an empty item value. An array item can be a structure or an array
   (`appendArrayItem(ns, name, XMPConst.PROP_IS_STRUCT, null, XMPConst.PROP_IS_ARRAY)`). A structure
-  or a value with qualifiers that a packet holds is kept as it was written until a member changes it, and `getProperty` gives its options. An
+  or a value with qualifiers that a packet holds is kept as it was written, without the indentation inside it, until a member changes it, and `getProperty` gives its options. An
   array item with an `xml:lang` qualifier has the qualifier and language options in `getProperty` and `getArrayItem`.
   `getLocalizedText` returns an `XMPProperty` with the selected text, locale and options; its `namespace` and `path` are empty strings.
   VectorCraft returns `undefined` when the property is absent or its language alternative array is empty.
@@ -6875,10 +6875,10 @@ rules for these objects:
 - `serialize(options?, padding?, indent?, newline?, baseIndent?)` and `serializeToArray` write the elements two spaces deeper at
   each level, with a line feed after each, unless `indent` and `newline` give other text. `''` gives no indents or no line
   ends. Each holds at most 64 spaces, tabs, carriage returns and line feeds. `baseIndent`, a whole number from 0 to 1,000,
-  is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply to simple values and arrays of
-  simple texts, with no qualifier but the language of an item. Any other value, such as a structure or an array in an
-  array, keeps the spaces and the line ends between its elements as they were read, each line end as a line feed, and one
-  a script has set or changed is on one line. `padding` is the number of whitespace characters to add
+  is the level of `x:xmpmeta`; the packet wrapper is not indented. The indents and line ends apply at every depth of a
+  structure, an array or a value with qualifiers, in place of the spaces and line ends it was read with. A text keeps its spaces, and an
+  element inside a value keeps all the text in it when it holds both text and elements, has `xml:space="preserve"`, or
+  has a `parseType` other than `Resource`, such as an XML literal. `padding` is the number of whitespace characters to add
   before the wrapper's trailer, from 0 to 8,388,608, in lines of 100. Without it, or with 0, a writable packet gets 2,000,
   or as many as fit in 8 MiB, and a read-only packet gets none. `putXMP(meta)` writes the packet `meta.serialize()` gives.
   An argument of `null` is one left out, and an argument of another type or out of range throws. Indents, padding and
