@@ -355,6 +355,7 @@ impl Clipboard {
     }
 
     /// A PNG of the objects over `b` at `scale` pixels per point, as [`Self::png`].
+    #[cfg(feature = "craft-objects")]
     pub(super) fn png_over(&self, b: Rect, scale: f64) -> Result<Png> {
         png_of(&fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b, scale)
     }
