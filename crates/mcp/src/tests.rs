@@ -967,6 +967,8 @@ enum SetAnswer {
     DialogAndResult,
     /// Confirms or cancels the dialog and replies null, the answer's own result, as 0.25.0 to 0.25.2 did.
     Null,
+    /// Presses the button and replies with the dialog as it left it, as Find and Replace did in 0.25.3 to 0.27.0.
+    Pressed,
     /// Ignores it and replies with the dialog alone, as an app that predates it does.
     Ignored,
 }
@@ -990,6 +992,9 @@ fn fake_app_with(refusal: Option<&'static str>, set_answer: SetAnswer) -> (Strin
                 "ui.inspect" => json!({"ok": true, "result": {"tool": "selection"}}),
                 "ui.dialog.set" if !dialog_open => json!({"ok": false, "error": "no dialog open"}),
                 "ui.dialog.set" if set_answer == SetAnswer::Null && msg["params"].get("action").is_some() => json!({"ok": true, "result": null}),
+                "ui.dialog.set" if set_answer == SetAnswer::Pressed && msg["params"].get("action").is_some() => {
+                    json!({"ok": true, "result": {"id": "7", "fields": {"action": "find"}}})
+                }
                 "ui.dialog.set" if set_answer == SetAnswer::DialogAndResult && msg["params"].get("action").is_some() => {
                     let dialog = json!({"echo": {"fields": msg["params"]["fields"]}});
                     match msg["params"]["action"].as_str() {
@@ -1118,6 +1123,23 @@ fn answer_dialog_answers_once_when_the_app_set_replies_null() {
         let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
         assert_eq!(methods, ["ui.dialog.set"], "{action}");
     }
+}
+
+/// Find and Replace in releases 0.25.3 to 0.27.0 pressed the button in the set and replied with the
+/// dialog alone: no second confirm follows, which would run Find.
+#[test]
+fn answer_dialog_presses_once_when_the_app_set_replies_with_the_pressed_dialog() {
+    let (addr, h) = fake_app_with(None, SetAnswer::Pressed);
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
+    let set = json!([{"field": "action", "value": "replaceAll"}]);
+    let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let reply: Value = serde_json::from_str(&text_of(&r)).unwrap();
+    assert_eq!(reply, json!({"dialog": null, "result": {"id": "7", "fields": {"action": "find"}}}));
+    drop(s);
+    let seen = h.join().unwrap();
+    let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap()).collect();
+    assert_eq!(methods, ["ui.dialog.set"]);
 }
 
 /// When the app refuses the `ui.dialog.set`, the call is an error and nothing is confirmed.

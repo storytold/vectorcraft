@@ -513,7 +513,8 @@ fn alias_tools_name_their_pair() {
 }
 
 /// answer_dialog's description gives the save-changes answers that docs/mcp.md gives: Don't Save
-/// sets `choice` and confirms in one call, and `applyToAll` answers every waiting document.
+/// sets `choice` and confirms in one call, and `applyToAll` answers every waiting document. Both say
+/// that an app older than 0.24.0 gets the answer in a second request.
 #[test]
 fn answer_dialog_describes_the_save_changes_answers() {
     let tools = tool_definitions();
@@ -526,6 +527,13 @@ fn answer_dialog_describes_the_save_changes_answers() {
         assert!(description.contains(snippet), "answer_dialog's description is missing {snippet}: {description}");
     }
     assert!(!description.contains("discard"), "the save-changes dialog takes choice, not discard: {description}");
+    let docs = include_str!("../../../../docs/mcp.md");
+    let row = docs.lines().find(|l| l.starts_with("| `answer_dialog` |")).unwrap();
+    for (name, text) in [("the description", description.as_str()), ("docs/mcp.md", row)] {
+        for snippet in ["older than 0.24.0 ignores", "whichever dialog is open when it arrives"] {
+            assert!(text.contains(snippet), "{name} is missing {snippet}: {text}");
+        }
+    }
 }
 
 #[test]
