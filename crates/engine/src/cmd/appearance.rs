@@ -1394,7 +1394,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
                 }
             }
         }
-        super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        capture_series_look_changes(&before, d, &ids);
         let lines: Vec<NodeId> = added.iter().map(|(id, _)| *id).collect();
         let mut rows = top_paint_changed(&before, d, &ids);
         rows.extend(painted_rows(d, added));
@@ -1426,7 +1426,7 @@ fn clear_appearance(s: &mut Session, p: &Value) -> Result<Value> {
                 super::object::snap_if_aligned(n);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &both_kinds(&ids));
+        let kept = capture_series_looks(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let object = super::graph::capture_series_object_opacity(d, &ids);
         let labels = super::graph::capture_label_rows(d, &ids);
@@ -1447,6 +1447,48 @@ fn object_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_do
 /// edit that replaces whole stacks.
 fn both_kinds(ids: &[NodeId]) -> Vec<(NodeId, bool)> {
     ids.iter().flat_map(|id| [(*id, true), (*id, false)]).collect()
+}
+
+/// Store on the graph the opacity, blend mode and overprint of the topmost visible fill and stroke of the series marks
+/// among `ids`, for an edit (from `before` to `d`) that replaces whole stacks. A row without paint both before and after
+/// it leaves the stored overprint alone. Returns whether a stored value changed.
+fn capture_series_looks(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
+    let rows = both_kinds(ids);
+    let opacity = super::graph::capture_series_opacity(d, &rows);
+    let mut painted = painted_rows(before, rows.iter().copied());
+    painted.extend(painted_rows(d, rows));
+    super::graph::capture_series_overprint(d, &painted) || opacity
+}
+
+/// Store on the graph the opacity, blend mode and overprint that differ between `before` and `d` on the topmost visible
+/// fill and stroke of the series marks among `ids`. Returns whether a stored value changed.
+fn capture_series_look_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
+    let opacity = super::graph::capture_series_opacity(d, &top_opacity_changed(before, d, ids));
+    super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, ids)) || opacity
+}
+
+/// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row overprints in only one of
+/// `before` and `d` (no row counts as knocking out) and has paint in at least one of them, for
+/// [`super::graph::capture_series_overprint`]. The overprint of a row without paint is not kept, so a mark whose row has
+/// paint only in `d` counts too when no path of its series had paint in that kind of row before.
+pub(super) fn top_overprint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
+    // Whether the row overprints, and whether it has paint.
+    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| {
+        let row = d.node(id).and_then(|n| n.appearance.items.iter().rev().find(|it| it.is_fill() == fill && it.visible()));
+        (row.is_some_and(AppearanceItem::overprint), row.is_some_and(|it| !it.paint().is_none()))
+    };
+    // Whether a series group had paint in that kind of row, looked up once per group.
+    let mut series_painted: HashMap<(NodeId, bool), bool> = HashMap::new();
+    let mut first_paint = |id: NodeId, fill: bool| {
+        let Some(group) = before.parent_of(id).and_then(|p| before.node(p)).filter(|g| g.extras().series_index.is_some()) else { return false };
+        let had = || group.children().into_iter().flatten().any(|n| top(before, n.id, fill).1);
+        !*series_painted.entry((group.id, fill)).or_insert_with(had)
+    };
+    let mut changed = |id: NodeId, fill: bool| {
+        let ((was, painted_before), (is, painted)) = (top(before, id, fill), top(d, id, fill));
+        (was != is && (painted_before || painted)) || (painted && !painted_before && first_paint(id, fill))
+    };
+    both_kinds(ids).into_iter().filter(|(id, fill)| changed(*id, *fill)).collect()
 }
 
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another opacity or blend
@@ -1476,8 +1518,8 @@ fn painted_rows(d: &vectorcraft_doc::Document, rows: impl IntoIterator<Item = (N
 }
 
 /// Store on the graph what an edit of `ids` (from `before` to `d`) leaves on the topmost visible fill and stroke of the
-/// series marks among them: a paint, weight, opacity or blend mode that changed, and the paint (`paints`) and opacity and
-/// blend mode (`opacities`) of the kinds of row the edit wrote, as (fill, stroke). With `top_only` the edit wrote the
+/// series marks among them: a paint, weight, opacity, blend mode or overprint that changed, and the paint (`paints`) and
+/// the rest of the row (`looks`) of the kinds of row the edit wrote, as (fill, stroke). With `top_only` the edit wrote the
 /// topmost row of each kind, which counts only when it is visible. It also stores the marks' object opacity and blend mode
 /// when they changed, or on every mark when the edit wrote them (`object`). Returns whether the stored paint changed.
 pub(super) fn capture_series_writes(
@@ -1485,7 +1527,7 @@ pub(super) fn capture_series_writes(
     d: &mut vectorcraft_doc::Document,
     ids: &[NodeId],
     paints: (bool, bool),
-    opacities: (bool, bool),
+    looks: (bool, bool),
     top_only: bool,
     object: bool,
 ) -> bool {
@@ -1498,14 +1540,16 @@ pub(super) fn capture_series_writes(
         rows.filter(|(id, kind)| !top_only || top_shows(d, *id, *kind)).collect()
     };
     let written = |d: &vectorcraft_doc::Document, rows: (bool, bool)| painted_rows(d, kinds(rows));
-    let mut opacity_rows = top_opacity_changed(before, d, ids);
     // A written row that had paint before the edit counts too when the edit left it without paint: only a row without
     // paint both before and after keeps what the graph stores.
-    opacity_rows.extend(painted_rows(before, kinds(opacities)));
-    opacity_rows.extend(written(d, opacities));
+    let look_rows: Vec<(NodeId, bool)> = painted_rows(before, kinds(looks)).into_iter().chain(written(d, looks)).collect();
+    let mut opacity_rows = top_opacity_changed(before, d, ids);
+    opacity_rows.extend(look_rows.iter().copied());
+    let mut overprint_rows = top_overprint_changed(before, d, ids);
+    overprint_rows.extend(look_rows);
     let mut rows = top_paint_changed(before, d, ids);
     rows.extend(written(d, paints));
-    let kept = super::graph::capture_series_opacity(d, &opacity_rows);
+    let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
     let painted = super::graph::capture_series_top_paints(d, &rows);
     let objects = if object { ids.to_vec() } else { object_opacity_changed(before, d, ids) };
     let stored = super::graph::capture_series_object_opacity(d, &objects);
@@ -1513,10 +1557,10 @@ pub(super) fn capture_series_writes(
 }
 
 /// Store on the graph what an edit of `ids` (from `before` to `d`) changed on the series marks among them: the paint,
-/// weight, caps, joins, miter limit, dashes, opacity or blend mode of the topmost visible fill and stroke, and the object
-/// opacity and blend mode. Rows and objects the edit left as they were keep what the graph stores. When the edit changes
-/// several marks of one series, the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether
-/// the stored paint changed.
+/// weight, caps, joins, miter limit, dashes, opacity, blend mode or overprint of the topmost visible fill and stroke, and
+/// the object opacity and blend mode. Rows and objects the edit left as they were keep what the graph stores. When the
+/// edit changes several marks of one series, the frontmost one sets what the graph stores, whatever order `ids` are in.
+/// Returns whether the stored paint changed.
 pub(crate) fn capture_series_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
     let marks = series_children_in_paint_order(d, ids);
     !marks.is_empty() && capture_series_writes(before, d, &marks, (false, false), (false, false), false, false)
@@ -1536,8 +1580,8 @@ pub(crate) fn series_children_in_paint_order(d: &vectorcraft_doc::Document, ids:
 /// of the series marks among them: a paint or stroke weight that changed, and the paint of each row the edit wrote
 /// (`written`: an object with the index of the row) when that row is the topmost visible one of its kind and has paint.
 /// A row written under that one, and a hidden one, keep what the graph stores. When the edit reaches several marks of one
-/// series, the frontmost one sets what the graph stores, whatever order `ids` are in. Returns whether the stored paint
-/// changed.
+/// series, the frontmost one sets what the graph stores, whatever order `ids` are in. A row that had no paint before the
+/// edit gives the graph its overprint as well ([`top_overprint_changed`]). Returns whether the stored paint changed.
 pub(crate) fn capture_series_paint_writes(
     before: &vectorcraft_doc::Document,
     d: &mut vectorcraft_doc::Document,
@@ -1556,7 +1600,8 @@ pub(crate) fn capture_series_paint_writes(
         let shown = written.iter().filter(|(w, _)| w == id).filter_map(|(_, at)| Some((*id, top_row_kind(&d.node(*id)?.appearance, *at)?)));
         rows.extend(painted_rows(d, shown.collect::<Vec<_>>()));
     }
-    super::graph::capture_series_top_paints(d, &rows)
+    let overprint = super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, &marks));
+    super::graph::capture_series_top_paints(d, &rows) || overprint
 }
 
 /// Store on the graph the opacity and blend mode of each row an edit wrote (`written`: an object with the index of the
@@ -1654,7 +1699,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let changed: Vec<NodeId> = cleared.iter().chain(&targets).copied().collect();
-        let kept = super::graph::capture_series_opacity(d, &both_kinds(&changed));
+        let kept = capture_series_looks(&before, d, &changed);
         // The targets last: on marks of one series, their paint is the one the series keeps.
         let mut rows = top_paint_changed(&before, d, &changed);
         rows.extend(painted_rows(d, both_kinds(&targets)));
@@ -1720,7 +1765,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 super::object::snap_if_aligned(n);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &both_kinds(&ids));
+        let kept = capture_series_looks(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &ids);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
@@ -1808,7 +1853,8 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         if p.get("opacity").and_then(Value::as_f64).is_some() || blend.is_some() {
             opacities.extend(edited.iter().copied());
         }
-        let kept = super::graph::capture_series_opacity(d, &opacities);
+        let kept =
+            super::graph::capture_series_opacity(d, &opacities) | super::graph::capture_series_overprint(d, &top_overprint_changed(&before, d, &ids));
         // A weight goes with the paint of its stroke; a stroke without paint leaves the series' paint alone.
         let written = edited.iter().copied().filter(|(_, fill)| paint.is_some() || (!*fill && p.get("weight").is_some()));
         let mut rows = top_paint_changed(&before, d, &ids);
@@ -1825,6 +1871,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
             weight: p.get("weight").and_then(Value::as_f64).is_some(),
             opacity: p.get("opacity").and_then(Value::as_f64).is_some(),
             blend: blend.is_some(),
+            overprint: false,
         };
         let lines = super::graph::capture_line_row_writes(d, &tops, super::graph::RowWrites { weight: false, ..writes }, writes);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels || lines))
@@ -1920,7 +1967,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
                 super::object::snap_if_aligned(n);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        let kept = capture_series_look_changes(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let labels = capture_row_edits(&before, d, &shown_rows_edited(&before, d, reached, |_| false));
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
@@ -2018,7 +2065,7 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
         if !any {
             return Err(bad(C, format!("no item at index {}", idx[0])));
         }
-        super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        capture_series_look_changes(&before, d, &ids);
         let mut rows = top_paint_changed(&before, d, &ids);
         let top_copies: HashSet<NodeId> = added.iter().map(|(id, _)| *id).collect();
         rows.extend(painted_rows(d, added));
@@ -2061,7 +2108,7 @@ fn show_all_hidden(s: &mut Session, p: &Value) -> Result<Value> {
         if shown.is_empty() {
             return Err(EngineError::Other("Show All Hidden Attributes: nothing is hidden".into()));
         }
-        super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &shown));
+        capture_series_look_changes(&before, d, &shown);
         super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &shown));
         capture_row_edits(&before, d, &shown);
         Ok(shown)
@@ -2117,7 +2164,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
                 n.appearance.set_contents_at(k);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, &ids));
+        let kept = capture_series_look_changes(&before, d, &ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, &ids));
         let labels = super::graph::capture_label_changes(&before, d, &ids, true, None);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
@@ -2164,7 +2211,7 @@ fn move_items(s: &mut Session, p: &Value, ids: &[NodeId], to: usize) -> Result<V
                 n.appearance.set_contents_at(k);
             }
         }
-        let kept = super::graph::capture_series_opacity(d, &top_opacity_changed(&before, d, ids));
+        let kept = capture_series_look_changes(&before, d, ids);
         let painted = super::graph::capture_series_top_paints(d, &top_paint_changed(&before, d, ids));
         let labels = super::graph::capture_label_changes(&before, d, ids, true, None);
         Ok(count_changed(d, &before, ids) + usize::from(kept || painted || labels))
@@ -2569,14 +2616,21 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|(id, kind)| rows_written || top_shows(*id, *kind))
                 .collect()
         };
+        // A pick of the overprint writes it on the rows of the kinds the source has; `append` and a whole pick write it with
+        // their rows.
+        let overprints =
+            if append { paints } else { (fill.overprint && (whole || source_has(true)), stroke.overprint && (whole || source_has(false))) };
         let mut opacity_rows = top_opacity_changed(&before, d, &targets);
         // A written row that had paint before the pick counts too when the pick left it without paint, as in
         // `capture_series_writes`.
         opacity_rows.extend(painted_rows(&before, written(opacities)));
         opacity_rows.extend(painted_rows(d, written(opacities)));
+        let mut overprint_rows = top_overprint_changed(&before, d, &targets);
+        overprint_rows.extend(painted_rows(&before, written(overprints)));
+        overprint_rows.extend(painted_rows(d, written(overprints)));
         let mut rows = top_paint_changed(&before, d, &targets);
         rows.extend(painted_rows(d, written(paints)));
-        let kept = super::graph::capture_series_opacity(d, &opacity_rows);
+        let kept = super::graph::capture_series_opacity(d, &opacity_rows) | super::graph::capture_series_overprint(d, &overprint_rows);
         let painted = super::graph::capture_series_top_paints(d, &rows);
         // A pick of the object's transparency writes it on every target.
         let objects = if attrs.appearance.transparency { targets.clone() } else { object_opacity_changed(&before, d, &targets) };
@@ -2596,7 +2650,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let text = !append && super::graph::capture_label_text(d, &targets, kept_text, kept_para)?;
         // A graph line is a path: a whole pick and `append` write its rows. A pick of some attributes keeps those it
         // changed, and the rest stay as its kind keeps them, which the line may not show yet. Row attributes the graph
-        // does not keep (overprint, caps, joins, miter limit, dashes) leave what its kind keeps as it is.
+        // does not keep for its lines (caps, joins, miter limit, dashes) leave what its kind keeps as it is.
         let lines = match (rows_written, transparency) {
             _ if append => super::graph::capture_line_kind_rows(d, &targets, paints, transparency),
             (true, true) => super::graph::capture_line_rows(d, &targets),
@@ -2611,12 +2665,14 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
                     })
                     .collect();
                 // A transparency pick applies the row's opacity and blend mode together.
-                let on_fill = super::graph::RowWrites { paint: fill.color, weight: false, opacity: opacities.0, blend: opacities.0 };
+                let on_fill =
+                    super::graph::RowWrites { paint: fill.color, weight: false, opacity: opacities.0, blend: opacities.0, overprint: overprints.0 };
                 let on_stroke = super::graph::RowWrites {
                     paint: stroke.color,
                     weight: stroke.weight && source_has(false),
                     opacity: opacities.1,
                     blend: opacities.1,
+                    overprint: overprints.1,
                 };
                 super::graph::capture_line_changes(&before, d, &targets) | super::graph::capture_line_row_writes(d, &tops, on_fill, on_stroke)
             }

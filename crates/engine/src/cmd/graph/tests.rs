@@ -1,5 +1,5 @@
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{
     CharStyle, ColumnDesign, ColumnType, Dash, Fractions, GraphKind, GraphSpec, LineCap, LineJoin, NodeKind, SeriesPaint, SeriesStrokeStyle,
 };
@@ -12093,6 +12093,439 @@ fn a_dashed_series_saved_as_ai_is_dashed_after_a_data_change() {
         assert_eq!(g.series_paints[1].stroke_style, None, "{name}");
         again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
         assert_eq!(looks(&series_parts(&again, *gid, 0)), vec![Some(dashed_look()); 4], "{name}");
+    }
+}
+
+/// Whether the fill and the stroke of each of `marks` overprint; one it does not have counts as knocking out.
+fn overprints<'a>(marks: impl IntoIterator<Item = &'a vectorcraft_doc::Node>) -> Vec<(bool, bool)> {
+    let on = |m: &vectorcraft_doc::Node, fill: bool| m.appearance.items.iter().any(|it| it.is_fill() == fill && it.overprint());
+    marks.into_iter().map(|m| (on(m, true), on(m, false))).collect()
+}
+
+/// A column graph of three categories and two series in a CMYK document, the first column of series 0 black with a red 2 pt
+/// stroke. Returns the graph and that column.
+fn black_columns() -> (Session, NodeId, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let id = make(&mut s, "column", ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6");
+    let mark = series_parts(&s, id, 0)[0].id;
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    let row = top_row(&s, mark, false);
+    s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": row, "color": "#ff0000", "weight": 2})).unwrap();
+    (s, id, mark)
+}
+
+/// The overprint the graph keeps for the fill and stroke of series `i`.
+fn kept_overprint(s: &Session, id: NodeId, i: usize) -> (bool, bool) {
+    spec(s, id).series_paints.get(i).map_or((false, false), |p| (p.fill_overprint, p.stroke_overprint))
+}
+
+/// The graphs of the open document.
+fn graph_ids(s: &Session) -> Vec<NodeId> {
+    let mut ids = vec![];
+    s.doc().unwrap().doc.walk(|n| ids.extend(n.extras().graph.is_some().then_some(n.id)));
+    ids
+}
+
+/// Overprint set on one column of a series by each command that can set it is kept by the graph as one undo step, and every
+/// mark of that series, the legend swatch included, has it after a data change, a type change and a change of a graph
+/// setting. The other series does not.
+#[test]
+fn a_series_keeps_the_overprint_each_command_sets_on_a_mark() {
+    let both = (true, true);
+    let fill = (true, false);
+    let cases = [
+        ("object.setOverprint", json!({"fill": true, "stroke": true}), both),
+        ("attributes.set", json!({"overprintFill": true, "overprintStroke": true}), both),
+        ("edit.colors.overprintBlack", json!({}), fill),
+        ("addon.color.printFixes", json!({"overprintBlack": 100}), fill),
+        ("graphicStyle.apply", json!({"name": "Over"}), both),
+        ("appearance.copyFrom", json!({}), both),
+        ("appearance.transfer", json!({"copy": true}), both),
+    ];
+    for (command, mut params, kept) in cases {
+        let (mut s, id, mark) = black_columns();
+        let source = NodeId(s.execute("shape.rectangle", &json!({"x": 700, "y": 700, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [source.0], "color": "#00ff00"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [source.0], "color": "#0000ff"})).unwrap();
+        s.execute("object.setOverprint", &json!({"ids": [source.0], "fill": true, "stroke": true})).unwrap();
+        s.execute("graphicStyle.new", &json!({"id": source.0, "name": "Over"})).unwrap();
+        match command {
+            "appearance.transfer" => (params["source"], params["target"]) = (json!(source.0), json!(mark.0)),
+            _ => params["ids"] = json!([mark.0]),
+        }
+        if command == "appearance.copyFrom" {
+            params["source"] = json!(source.0);
+        }
+        let steps = undo_len(&s);
+        s.execute(command, &params).unwrap();
+        assert_eq!((undo_len(&s), kept_overprint(&s, id, 0)), (steps + 1, kept), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command} undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+
+        for (redraw, params) in [
+            ("graph.setData", json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})),
+            ("graph.setType", json!({"id": id.0, "type": "bar"})),
+            ("graph.setType", json!({"id": id.0, "columnWidth": 50, "legendAcrossTop": true})),
+        ] {
+            s.execute(redraw, &params).unwrap();
+            assert_eq!(overprints(&series_parts(&s, id, 0)), vec![kept; 4], "{command}, {redraw} {params}: three marks and the swatch");
+            assert_eq!(overprints(&series_parts(&s, id, 1)), vec![(false, false); 4], "{command}, {redraw} {params}: the other series");
+        }
+        // The redraw replaced the first column.
+        let mark = series_parts(&s, id, 0)[0].id;
+        s.execute("object.setOverprint", &json!({"ids": [mark.0], "fill": false, "stroke": false})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command} turned off");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(false, false); 4], "{command} turned off");
+    }
+}
+
+/// A mark that already shows an overprint sets what its series keeps, although no object changes: the edit is an undo step.
+/// Repeating it is none. Only the topmost visible row of a kind counts.
+#[test]
+fn overprint_a_mark_already_shows_still_sets_what_its_series_keeps() {
+    let (mut s, id, _) = black_columns();
+    let marks: Vec<NodeId> = series_parts(&s, id, 0).iter().map(|m| m.id).collect();
+    s.execute("object.setOverprint", &json!({"ids": [marks[0].0], "fill": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (true, false));
+    let steps = undo_len(&s);
+    let set = json!({"ids": [marks[1].0], "fill": false});
+    assert_eq!(s.execute("object.setOverprint", &set).unwrap()["changed"], json!(0));
+    assert_eq!((kept_overprint(&s, id, 0), undo_len(&s)), ((false, false), steps + 1));
+    s.execute("object.setOverprint", &set).unwrap();
+    s.execute("attributes.set", &json!({"ids": [marks[1].0], "overprintFill": false})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1, "nothing changes");
+
+    // A second fill on top knocks out: the overprint of the fill under it is not the series'.
+    s.execute("appearance.addFill", &json!({"ids": [marks[2].0]})).unwrap();
+    let under = s.doc().unwrap().doc.node(marks[2]).unwrap().appearance.items.iter().position(|it| it.is_fill()).unwrap();
+    assert_ne!(under, top_row(&s, marks[2], true));
+    s.execute("object.setOverprint", &json!({"ids": [marks[2].0], "item": under, "fill": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (false, false));
+}
+
+/// An Eyedropper pick of the overprint alone gives a series the overprint of the source's fill, and a pick without it leaves
+/// what the series keeps.
+#[test]
+fn an_eyedropper_pick_of_the_overprint_is_kept_for_the_series() {
+    let (mut s, id, mark) = black_columns();
+    let other = series_parts(&s, id, 1)[0].id;
+    s.execute("object.setOverprint", &json!({"ids": [mark.0], "fill": true})).unwrap();
+    let only =
+        |overprint: bool| json!({"appearance": {"transparency": false, "fill": {"color": !overprint, "overprint": overprint}, "stroke": false}});
+    s.execute("appearance.copyFrom", &json!({"source": mark.0, "ids": [other.0], "pickUp": only(false)})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, false), "the color alone");
+    s.execute("appearance.copyFrom", &json!({"source": mark.0, "ids": [other.0], "pickUp": only(true)})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (true, false), "the overprint alone");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(overprints(&series_parts(&s, id, 1)), vec![(true, false); 4]);
+}
+
+/// Hiding the overprinting fill on top of a mark, or removing it, leaves the series the overprint of the fill that shows then.
+#[test]
+fn a_series_keeps_the_overprint_of_the_row_that_shows_on_top() {
+    for command in ["appearance.setItem", "appearance.removeItem"] {
+        let (mut s, id, mark) = black_columns();
+        s.execute("appearance.addFill", &json!({"ids": [mark.0]})).unwrap();
+        let top = top_row(&s, mark, true);
+        s.execute("object.setOverprint", &json!({"ids": [mark.0], "item": top, "fill": true})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (true, false), "{command}");
+        let mut params = json!({"ids": [mark.0], "index": top});
+        if command == "appearance.setItem" {
+            params["visible"] = json!(false);
+        }
+        s.execute(command, &params).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command}");
+    }
+}
+
+/// Overprint set on one axis line is kept for every axis line and tick mark, and on one label's characters and rows for every
+/// label of its kind. The other kinds of label do not take it.
+#[test]
+fn axis_lines_and_labels_keep_their_overprint() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let redraw = |s: &mut Session| s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,-2,6"})).unwrap();
+    let line = line_nodes(&s, id)[0].id;
+    let steps = undo_len(&s);
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "stroke": true})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    redraw(&mut s);
+    let lines = overprints(&line_nodes(&s, id));
+    assert!(lines.len() > 3, "axes and tick marks: {lines:?}");
+    assert_eq!(lines, vec![(false, true); lines.len()]);
+    let line = line_nodes(&s, id)[1].id;
+    s.execute("attributes.set", &json!({"ids": [line.0], "overprintStroke": false})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.axis_rows, None, "back to the default lines");
+
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "fill": true})).unwrap();
+    redraw(&mut s);
+    for (grp, text, on) in [("Axes", "Q1", true), ("Axes", "Q3", true), ("Axes", "0", false), ("Legend", "2024", false)] {
+        assert_eq!(label_run_style(&s, id, grp, text).overprint_fill, on, "{text}");
+    }
+    let label = text_id(&s, id, "Legend", "2025");
+    s.execute("appearance.addFill", &json!({"ids": [label.0]})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "item": 0, "fill": true})).unwrap();
+    redraw(&mut s);
+    assert_eq!(overprints([&label_node(&s, id, "Legend", "2024")]), [(true, false)], "the row");
+    assert!(!label_run_style(&s, id, "Legend", "2024").overprint_fill, "its characters");
+}
+
+/// Overprint set on the whole graph is kept for its series, lines and labels alike.
+#[test]
+fn overprint_on_a_whole_graph_is_kept_for_all_of_it() {
+    let (mut s, id, _) = black_columns();
+    s.execute("object.setOverprint", &json!({"ids": [id.0], "fill": true, "stroke": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(true, true); 4]);
+    let strokes: Vec<bool> = overprints(&line_nodes(&s, id)).into_iter().map(|(_, stroke)| stroke).collect();
+    assert!(strokes.len() > 3, "axes and tick marks: {strokes:?}");
+    assert_eq!(strokes, vec![true; strokes.len()]);
+    for (grp, text) in [("Axes", "Q1"), ("Axes", "0"), ("Legend", "2024")] {
+        let st = label_run_style(&s, id, grp, text);
+        assert!(st.overprint_fill && st.overprint_stroke, "{text}");
+    }
+}
+
+/// Overprint set on a label that still shows an older fill row is kept with the paint its kind keeps, not with the older one.
+#[test]
+fn overprint_on_a_label_keeps_the_paint_its_kind_keeps() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let (a, b) = (text_id(&s, id, "Axes", "Q1"), text_id(&s, id, "Axes", "Q2"));
+    s.execute("appearance.addFill", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [a.0, b.0], "index": 0, "color": "#ff0000"})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [a.0], "index": 0, "color": "#0000ff"})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [b.0], "item": 0, "fill": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,-2,6"})).unwrap();
+    for text in ["Q1", "Q2"] {
+        let n = label_node(&s, id, "Axes", text);
+        assert_eq!(n.appearance.fill_paint().color().map(|c| c.to_hex()).as_deref(), Some("#0000ff"), "{text}");
+        assert_eq!(overprints([&n]), [(true, false)], "{text}");
+    }
+}
+
+/// The line of a line graph has no fill: Overprint Fill on it leaves the overprint its series keeps for the fill of its markers,
+/// on or off.
+#[test]
+fn overprint_on_a_line_without_a_fill_leaves_that_of_the_markers() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "line");
+    let parts = series_parts(&s, id, 0);
+    let filled = |on: bool| parts.iter().find(|n| n.appearance.fill_paint().is_none() != on).unwrap().id;
+    let (marker, line) = (filled(true), filled(false));
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "fill": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (false, false), "off before");
+    s.execute("object.setOverprint", &json!({"ids": [marker.0], "fill": true})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "fill": false, "stroke": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (true, true), "on before");
+    // The line behind the markers takes the fill too, without the overprint of the markers.
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#0000ff"})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (true, true), "after a recolor");
+}
+
+/// Overprint Black on a graph whose series keeps a blue, set on one of its columns, does not make the blue overprint, although
+/// the other columns are still black.
+#[test]
+fn overprint_black_leaves_a_series_that_keeps_another_color() {
+    for (command, params) in [("edit.colors.overprintBlack", json!({})), ("addon.color.printFixes", json!({"overprintBlack": 100}))] {
+        let (mut s, id, _) = black_columns();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        let column = series_parts(&s, id, 0)[0].id;
+        s.execute("paint.setFill", &json!({"ids": [column.0], "color": "#0000ff"})).unwrap();
+        let mut p = params.clone();
+        p["ids"] = json!([id.0]);
+        s.execute(command, &p).unwrap();
+        let shown: Vec<bool> = overprints(&series_parts(&s, id, 0)).into_iter().map(|(fill, _)| fill).collect();
+        assert_eq!(shown, [false, true, true, true], "{command}: the black columns and swatch");
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command}");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(false, false); 4], "{command}: blue columns");
+    }
+}
+
+/// On a pie with Legends in Wedges, the overprint kept for the legend labels is drawn on the black ones. The labels the graph
+/// draws white on dark wedges knock out.
+#[test]
+fn white_legend_labels_on_dark_wedges_knock_out() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    let black = text_id(&s, id, "Legend", "b");
+    s.execute("object.setOverprint", &json!({"ids": [black.0], "fill": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+    for (text, fill, overprint) in [("a", Color::WHITE, false), ("b", Color::BLACK, true)] {
+        let st = label_run_style(&s, id, "Legend", text);
+        assert_eq!((st.fill, st.overprint_fill), (Paint::solid(fill), overprint), "{text}");
+    }
+}
+
+/// Overprint Black reaches the default black labels and lines that Document Color Mode turned into 100% black ink, and Remove
+/// takes the kept overprint away again. The legend labels keep the default black fill beside a size of their own.
+#[test]
+fn overprint_black_is_kept_and_removed_after_a_color_mode_change() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let legend = text_id(&s, id, "Legend", "2024");
+    s.execute("text.setStyle", &json!({"ids": [legend.0], "size": 14})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    for (remove, on) in [(false, true), (true, false)] {
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "remove": remove})).unwrap();
+        let styles = spec(&s, id).label_styles;
+        for (kind, style) in [("values", &styles.values), ("categories", &styles.categories), ("legend", &styles.legend)] {
+            assert_eq!(style.as_ref().is_some_and(|st| st.overprint_fill), on, "{kind}, remove {remove}");
+        }
+        assert_eq!(styles.axis_rows.is_some_and(|rows| rows.paint.stroke_overprint), on, "axis lines, remove {remove}");
+    }
+}
+
+/// Overprint Stroke on a graph without strokes stores nothing, and the stroke color set after it brings the overprint along.
+#[test]
+fn a_stroke_painted_after_its_overprint_is_set_overprints() {
+    let (mut s, id, _) = black_columns();
+    s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, false), "no stroke yet");
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, true));
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, false), "a stroke of none takes its overprint with it");
+}
+
+/// Overprint Fill on an axis line without a fill stores nothing, and the fill color the Appearance panel sets after it brings
+/// the overprint along.
+#[test]
+fn an_axis_line_filled_after_its_overprint_is_set_overprints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let line = line_nodes(&s, id)[0].id;
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "fill": true})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.axis_rows, None, "no fill yet");
+    let row = top_row(&s, line, true);
+    s.execute("appearance.setItem", &json!({"ids": [line.0], "index": row, "color": "#ff0000"})).unwrap();
+    assert!(spec(&s, id).label_styles.axis_rows.unwrap().paint.fill_overprint);
+}
+
+/// Overprint Black with a lower percentage reaches the default gray rings of a radar graph that Document Color Mode turned into
+/// black ink, and Remove takes the kept overprint away again.
+#[test]
+fn overprint_black_is_kept_and_removed_on_converted_radar_rings() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "radar");
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    for (remove, on) in [(false, true), (true, false)] {
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "percentage": 10, "remove": remove})).unwrap();
+        assert_eq!(spec(&s, id).label_styles.ring_rows.is_some_and(|rows| rows.paint.stroke_overprint), on, "remove {remove}");
+    }
+}
+
+/// The overprint of a line does not move to the white separators of a pie or of stacked columns, and stays through a type
+/// that has neither.
+#[test]
+fn the_overprint_of_a_line_stays_off_white_separators() {
+    for (kind, kept) in [("pie", false), ("stackedColumn", false), ("column", true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "line");
+        s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, true));
+        s.execute("graph.setType", &json!({"id": id.0, "type": kind})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, kept), "{kind}");
+    }
+}
+
+/// Overprint Black on Filled Lines bands reaches their black outlines. It is kept for a series whose line is black, not for the
+/// gray one.
+#[test]
+fn overprint_black_on_band_outlines_leaves_a_gray_line() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0]})).unwrap();
+    let gray = overprints(&series_parts(&s, id, 1));
+    assert!(gray.contains(&(false, true)), "the outline of the gray band: {gray:?}");
+    assert!(kept_overprint(&s, id, 0).1, "the black line");
+    assert!(!kept_overprint(&s, id, 1).1, "the gray line");
+    s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+    assert!(kept_overprint(&s, id, 0).1 && kept_overprint(&s, id, 1).1, "set on every outline");
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "remove": true})).unwrap();
+    assert!(!kept_overprint(&s, id, 0).1 && !kept_overprint(&s, id, 1).1, "removed from every outline");
+}
+
+/// The graph's file holds a series' overprint only while it is on: a graph without it is saved without the names, and a file
+/// without them opens with marks that knock out.
+#[test]
+fn a_native_file_keeps_a_series_overprint() {
+    let (mut s, id, mark) = black_columns();
+    let off = spec(&s, id);
+    let text = serde_json::to_string(&off).unwrap();
+    assert!(text.contains("seriesPaints") && !text.contains("verprint"), "{text}");
+    s.execute("object.setOverprint", &json!({"ids": [mark.0], "fill": true})).unwrap();
+    let kept = spec(&s, id);
+    let mut file = serde_json::to_value(&kept).unwrap();
+    let slot = &file["seriesPaints"][0];
+    assert_eq!((&slot["fillOverprint"], slot.get("strokeOverprint")), (&json!(true), None));
+    assert_eq!(serde_json::from_value::<GraphSpec>(file.clone()).unwrap().series_paints, kept.series_paints);
+    file["seriesPaints"][0].as_object_mut().unwrap().remove("fillOverprint");
+    assert_eq!(serde_json::from_value::<GraphSpec>(file).unwrap().series_paints, off.series_paints);
+
+    let path = vectorcraft_testkit::temp_dir("graph-overprint").join("graph.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let mut again = Session::new();
+    again.execute("document.open", &json!({"path": path})).unwrap();
+    let id = graph_ids(&again)[0];
+    assert_eq!(kept_overprint(&again, id, 0), (true, false));
+    again.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(overprints(&series_parts(&again, id, 0)), vec![(true, false); 4]);
+}
+
+/// A graph whose series overprints, saved as `.ai` in either form, opens as the same graph, and a data change draws the series
+/// with it again. One whose marks differ opens as plain art. Overprint on the axis lines and labels leaves it a graph.
+#[test]
+fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-overprint");
+    for (what, whole) in [("series", false), ("graph", true)] {
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            for redrawn in [true, false] {
+                let case = format!("{what} {name} redrawn {redrawn}");
+                let (mut s, id, _) = black_columns();
+                // Every mark takes the first one's paint, so only their overprint can differ.
+                s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+                let mark = series_parts(&s, id, 0)[0].id;
+                let target = if whole { id } else { mark };
+                s.execute("object.setOverprint", &json!({"ids": [target.0], "fill": true, "stroke": true})).unwrap();
+                if redrawn {
+                    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+                }
+                let path = dir.join(format!("{what}-{redrawn}-{name}"));
+                let mut p = json!({"path": path, "format": "ai"});
+                if let Some(v) = version {
+                    p["aiVersion"] = json!(v);
+                }
+                s.execute("file.saveAs", &p).unwrap();
+                let mut again = Session::new();
+                again.execute("document.open", &json!({"path": path})).unwrap();
+                let graphs = graph_ids(&again);
+                // Without a redraw only the first of the series' marks overprints, unless the whole graph was set.
+                assert_eq!(graphs.len(), usize::from(redrawn || whole), "{case}");
+                let Some(gid) = graphs.first().copied() else { continue };
+                assert_eq!(kept_overprint(&again, gid, 0), (true, true), "{case}");
+                again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+                assert_eq!(overprints(&series_parts(&again, gid, 0)), vec![(true, true); 4], "{case}");
+                assert_eq!(overprints(&series_parts(&again, gid, 1))[0].0, whole, "{case}: the other series");
+            }
+        }
     }
 }
 
