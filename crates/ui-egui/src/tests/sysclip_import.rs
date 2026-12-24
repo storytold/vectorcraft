@@ -329,7 +329,7 @@ fn text_copied_through_egui_in_the_imports_frame_keeps_its_order() {
         copy_text(&board, "Older words");
         let ctx = egui::Context::default();
         app.ui_ctx = Some(ctx.clone());
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             if copied_first {
                 ui.ctx().copy_text("Color".into());
             }
@@ -339,8 +339,33 @@ fn text_copied_through_egui_in_the_imports_frame_keeps_its_order() {
             }
             app.drop_formats_after_egui_copy(ui.ctx());
         });
-        copy_text(&board, "Color");
+        out.textures_delta.clear();
+        // The host writes the frame's text once the frame has ended.
+        let [egui::OutputCommand::CopyText(text)] = &out.platform_output.commands[..] else { panic!("one text is copied") };
+        copy_text(&board, text);
         assert_eq!(app.import_is_newest(), Ok(copied_first));
+    }
+}
+
+/// An import a key runs after the frame's copies were counted is newer than them, and older than the same
+/// text copied in a later frame.
+#[test]
+fn text_copied_through_egui_in_a_later_frame_replaces_the_import() {
+    let (mut app, board) = app_with_counter(false);
+    copy_text(&board, "Older words");
+    let ctx = egui::Context::default();
+    app.ui_ctx = Some(ctx.clone());
+    for (imports, newest) in [(true, true), (false, false)] {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().copy_text("Color".into());
+            app.drop_formats_after_egui_copy(ui.ctx());
+            if imports {
+                import_square(&mut app);
+            }
+        });
+        out.textures_delta.clear();
+        copy_text(&board, "Color");
+        assert_eq!(app.import_is_newest(), Ok(newest));
     }
 }
 
@@ -423,6 +448,11 @@ fn an_unreadable_offer_of_other_formats_is_a_new_copy() {
         answers.lock().unwrap()[0] = later;
         assert_eq!(app.import_is_newest(), Ok(false));
     }
+    // Whatever comes after an empty clipboard is a new copy.
+    let (mut app, board, _answers) = app_with_check(Ok(None), Ok(None), Ok(None));
+    import_square(&mut app);
+    copy_elsewhere(&board, vec![(PNG, blue_png())]);
+    assert_eq!(app.import_is_newest(), Ok(false));
 }
 
 /// When a Copy's write fails while another app starts to copy, the clipboard can't be read then: what

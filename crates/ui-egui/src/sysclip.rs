@@ -756,9 +756,9 @@ struct Imported {
     system: SystemState,
     /// The formats on offer then, by name, on a host without a change counter; empty when not known.
     offer: Vec<String>,
-    /// How many copies through egui ([`egui_copies`]) the frame of the import held before it: they are
-    /// written as the frame ends, but are older. 0 once that frame has ended.
-    queued_before: usize,
+    /// The number of the egui pass the import ran in, and how many copies through egui
+    /// ([`egui_copies`]) that pass held before it: they are written as it ends, but are older.
+    queued_before: (u64, usize),
     /// Something was copied after the import: Paste reads the system clipboard again.
     replaced: bool,
 }
@@ -843,12 +843,13 @@ impl Publishing {
         Ok(false)
     }
 
-    /// The frame ends with `copies` copies through egui, which are written now. One made after the last
-    /// import replaces it. Ones made before it in the same frame are older: the import is then compared
-    /// with what the clipboard holds once they are written.
-    fn end_frame_with_copies(&mut self, copies: usize) {
+    /// The egui pass number `pass` ends with `copies` copies through egui, which are written now. One
+    /// made after the last import replaces it. Ones made before it in the same pass are older: the
+    /// import is then compared with what the clipboard holds once they are written.
+    fn end_frame_with_copies(&mut self, pass: u64, copies: usize) {
         let Some(imported) = &mut self.imported else { return };
-        if copies > std::mem::take(&mut imported.queued_before) {
+        let (import_pass, before) = imported.queued_before;
+        if import_pass != pass || copies > before {
             imported.replaced = true;
         } else {
             (imported.system, imported.offer) = (SystemState::Unread, vec![]);
@@ -1230,7 +1231,7 @@ impl VectorcraftApp {
         self.drop_formats_after_direct_editor_copy(ctx);
         if copied > 0 {
             self.drop_unwritten_formats();
-            self.clipboard_publishing.end_frame_with_copies(copied);
+            self.clipboard_publishing.end_frame_with_copies(ctx.cumulative_pass_nr(), copied);
         }
     }
 
@@ -1516,9 +1517,13 @@ impl VectorcraftApp {
         if self.clipboard_out.is_some() {
             self.flush_clipboard_out();
         }
-        let system = self.system_state().unwrap_or(SystemState::Unread);
-        let offer = self.offered_formats();
-        let queued_before = self.ui_ctx.as_ref().map_or(0, egui_copies);
+        let queued_before = self.ui_ctx.as_ref().map_or((0, 0), |ctx| (ctx.cumulative_pass_nr(), egui_copies(ctx)));
+        // Copies queued in this pass replace what the clipboard holds now as the pass ends.
+        let (system, offer) = if queued_before.1 > 0 {
+            (SystemState::Unread, vec![])
+        } else {
+            (self.system_state().unwrap_or(SystemState::Unread), self.offered_formats())
+        };
         self.clipboard_publishing.imported = Some(Imported { number, system, offer, queued_before, replaced: false });
     }
 
@@ -1554,6 +1559,7 @@ impl VectorcraftApp {
         let other_formats = !offer.is_empty() && !imported.offer.is_empty() && offer != imported.offer;
         match (&imported.system, &now) {
             (_, SystemState::Nothing) => {}
+            (SystemState::Nothing, _) => imported.replaced = true,
             (SystemState::Unread, _) | (_, SystemState::Unread) if other_formats => imported.replaced = true,
             (SystemState::Unread, _) => {}
             (_, SystemState::Unread) => return Err(UNREADABLE.to_string()),
