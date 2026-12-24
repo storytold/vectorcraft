@@ -159,7 +159,8 @@
 //!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
-//!   lines. The styles are written in a non-printing block after the symbols
+//!   lines. The style holds its linear and radial gradients, on fills and within strokes (`1 Bb`), which
+//!   the reader places as the drawn look has them, by their names. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).

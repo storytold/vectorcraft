@@ -1290,7 +1290,7 @@ fn tick(vals: &[V]) -> Option<(Affine, Rect, String)> {
 /// The gradients and patterns `look` paints with, placed as it draws them, by their swatch's name
 /// (the first of each; a pattern's name after `PATTERN_KEY`). With `fill_patterns`, a pattern only
 /// where the look fills with it: a style's pattern is a fill, so a path's stack takes it from the
-/// look's fills alone (type keeps taking it from either). `moved` gets each pattern that the look
+/// look's fills alone (type keeps taking it from either). `moved` gets each of them that the look
 /// also places elsewhere than its first placement.
 fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut HashSet<String>, fill_patterns: bool, depth: usize) {
     if depth > MAX_DEPTH {
@@ -1305,7 +1305,11 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
         if let Some(key) = key {
             match out.get(&key) {
                 Some(first) => {
-                    if matches!(first, Paint::Pattern { .. }) && first != item.paint() {
+                    let same = match (first, item.paint()) {
+                        (Paint::Gradient(a), Paint::Gradient(b)) => same_place(a, b),
+                        (first, paint) => first == paint,
+                    };
+                    if !same {
                         moved.insert(key);
                     }
                 }
@@ -1318,6 +1322,23 @@ fn placed_paints(look: &Node, out: &mut HashMap<String, Paint>, moved: &mut Hash
     for c in look.children().into_iter().flatten() {
         placed_paints(c, out, moved, fill_patterns, depth + 1);
     }
+}
+
+/// Do placed gradients `a` and `b` lie at the same place, within what the file's numbers round to (a
+/// hundredth of a point and a ten-thousandth of the gradient's length)?
+fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+    let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
+    let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() };
+    let within = 1e-2 + 1e-4 * a.length();
+    let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
+    let focal = match (a.focal, b.focal) {
+        (Some(p), Some(q)) => near(p, q),
+        (p, q) => p.is_none() && q.is_none(),
+    };
+    // A radial gradient's end is on either side of its center, and on a circle anywhere around it.
+    let end = near(a.end, b.end)
+        || radial && (near(a.end, b.start + (b.start - b.end)) || (a.aspect - 1.0).abs() <= 1e-3 && (a.length() - b.length()).abs() <= within);
+    focal && near(a.start, b.start) && end && (a.aspect - b.aspect).abs() <= 1e-3
 }
 
 /// Is `n` a path, a compound path or a group without a clip, with no opacity mask, the objects
@@ -1570,10 +1591,12 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         || (st.pathfinder
             && (slot || !st.items.is_empty() || object.is_compound_shape() || !matches!(object.kind, NodeKind::Group { clip: false, .. })))
         || (!slot && st.moves_outline() && !moves_with(object, st))
+        || (slot && st.unplaced_gradient_stroke())
     {
         return None;
     }
-    // A style with one gradient fill: the object's own gradient, placed as the object's fill is.
+    // A style with one gradient fill: the object's own gradient, placed as the object's fill is. (A
+    // gradient on a stroke is read on type alone, placed by the drawn look below.)
     let gradients = st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count();
     let own_gradient = object.appearance.fill().filter(|f| matches!(f.paint, Paint::Gradient(_)));
     // A style's gradients are written in a space of the object's bounds that isn't documented; its
@@ -1607,6 +1630,16 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         Some(p) => Some(p.clone()),
         None => style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space),
     };
+    // A gradient that the drawn look doesn't have (hidden, say): fitted to the object's bounds at its
+    // angle (art space turns counter-clockwise, as the document's angles do), linked to its swatch as
+    // one that the look has is.
+    let fitted = |name: &str, angle: f64| {
+        let mut paint = named_gradient(name, angle, paints.gradients)?;
+        if let Paint::Gradient(g) = &mut paint {
+            g.swatch = Some(paints.names.get(Global::Gradient, name).to_string());
+        }
+        Some(paint)
+    };
     let mut items = vec![];
     for (n, item) in st.items.iter().enumerate() {
         let mut layer = match item {
@@ -1619,13 +1652,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     (_, 1, Some(own)) if !slot && !stacked => own.paint.clone(),
                     (Some(p), ..) => p.clone(),
                     (None, 1, Some(own)) => own.paint.clone(),
-                    _ => {
-                        let gradient = name.as_ref().and_then(|n| paints.gradients.get(n))?;
-                        let mut g = vectorcraft_color::gradient::GradientPaint::new(gradient.clone());
-                        // Fitted to the object's bounds at its angle (art space turns counter-clockwise, as the document's angles do).
-                        g.angle = *angle;
-                        Paint::Gradient(Box::new(g))
-                    }
+                    _ => fitted(name.as_ref()?, *angle)?,
                 };
                 AppearanceItem::Fill(FillLayer::new(paint))
             }
@@ -1652,6 +1679,25 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 let mut layer = stroke_layer(item, paints.arrowheads)?;
                 if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, pattern) {
                     s.paint = place_pattern(name, *matrix, controls)?;
+                }
+                // A gradient stroke names its swatch (`style::stroke_item`): it is placed as the
+                // drawn look has it, else fitted at its angle, as a fill's is.
+                if let AppearanceItem::Stroke(s) = &mut layer
+                    && let Paint::Gradient(g) = &s.paint
+                {
+                    let name = g.swatch.as_deref()?;
+                    let shown = paints.names.get(Global::Gradient, name);
+                    // At more than one place in the look, which one is the stroke's isn't known.
+                    if moved.contains(shown) {
+                        return None;
+                    }
+                    s.paint = match placed.get(shown) {
+                        Some(p) => p.clone(),
+                        // A stroke that shows has its gradient in the look, unless the look draws it
+                        // another way (along the stroke, say) or draws nothing (type of spaces).
+                        None if s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible) && look.visual_bounds().is_some() => return None,
+                        None => fitted(name, g.angle)?,
+                    };
                 }
                 layer
             }
@@ -1919,7 +1965,7 @@ pub(super) fn appearance_from_art_style(
             StyleItem::Gradient { name, angle } => AppearanceItem::Fill(FillLayer::new(named_gradient(name.as_deref()?, *angle, gradients)?)),
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(pattern(name, *matrix, controls)?)),
         };
-        // A one-paint style's gradient stroke names its swatch (`style::OnePaint::items`).
+        // A gradient stroke names its swatch (`style::stroke_item`, `style::OnePaint::items`).
         if let AppearanceItem::Stroke(s) = &mut layer
             && let Paint::Gradient(g) = &s.paint
         {
@@ -1945,7 +1991,7 @@ fn named_gradient(name: &str, angle: f64, gradients: &HashMap<String, Gradient>)
 /// and its end), for writers that check a style before they write it.
 #[derive(Clone, Debug)]
 pub(crate) struct StyleRead {
-    /// The style's appearance: a gradient fill is the object's own gradient.
+    /// The style's appearance: its gradients are the object's own.
     pub appearance: Appearance,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
@@ -1956,6 +2002,9 @@ pub(crate) struct StyleRead {
     pub image_warp: bool,
     /// It has Effect › Pathfinder effects, which only a group with no fills or strokes is read with.
     pub pathfinder: bool,
+    /// It has a gradient on a stroke whose place the drawn look can't tell, which type isn't read with
+    /// ([`crate::import::ai::style::ArtStyle::unplaced_gradient_stroke`]).
+    pub unplaced_gradient_stroke: bool,
     /// The opacity, blending mode, isolation and knockout its blend filter gives.
     pub transparency: Option<(f32, BlendMode, bool, Knockout)>,
 }
@@ -1998,38 +2047,49 @@ pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
 }
 
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
-/// style's one gradient fill as `own_gradient`, the object's own gradient, as [`styled`] reads it on
-/// objects other than type. A stroke that names a brush is read with that brush's name, as [`styled`]
+/// style's gradient fills and strokes, bottom first, as `own_gradients`, the object's own, as
+/// [`styled`] reads one gradient fill on objects other than type, and each gradient on type where the
+/// drawn look places it. A stroke that names a brush is read with that brush's name, as [`styled`]
 /// reads it on a path or compound path when the Brushes panel keeps that brush at those settings,
 /// which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. `None` when the reader doesn't
-/// read it, or it paints with a pattern or a gradient that isn't the object's own. `parsed` is left as
-/// it is, for the next object.
-pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Paint>) -> Option<StyleRead> {
+/// read it, it paints with a pattern, or it has more or fewer gradients than `own_gradients`.
+/// `parsed` is left as it is, for the next object.
+pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradients: &[&Paint]) -> Option<StyleRead> {
     use crate::import::ai::style::StyleItem;
     let mut st = parsed.style.clone();
-    if st.items.iter().filter(|i| matches!(i, StyleItem::Gradient { .. })).count() == 1 {
-        let own = own_gradient?;
-        for item in &mut st.items {
-            if matches!(item, StyleItem::Gradient { .. }) {
-                *item = StyleItem::Fill(own.clone());
+    let mut own = own_gradients.iter().copied();
+    // The brush names and gradients of strokes, by item; `appearance_from_art_style` reads a style's
+    // items in order.
+    let mut strokes: Vec<(Option<String>, Option<Paint>)> = vec![];
+    for item in &mut st.items {
+        let mut stroke = (None, None);
+        match item {
+            StyleItem::Gradient { .. } => *item = StyleItem::Fill(own.next()?.clone()),
+            StyleItem::Stroke { brush, paint, .. } => {
+                stroke.0 = brush.take().map(|(name, _)| name);
+                if matches!(paint, Paint::Gradient(_)) {
+                    *paint = Paint::None;
+                    stroke.1 = Some(own.next()?.clone());
+                }
             }
+            _ => {}
         }
+        strokes.push(stroke);
     }
-    // The brush names, by item; `appearance_from_art_style` reads a style's items in order.
-    let brushes: Vec<Option<String>> = st
-        .items
-        .iter_mut()
-        .map(|item| match item {
-            StyleItem::Stroke { brush, .. } => brush.take().map(|(name, _)| name),
-            _ => None,
-        })
-        .collect();
+    if own.next().is_some() {
+        return None;
+    }
     // No gradient is taken by name: on an object, one that isn't its own is placed where its drawn
     // look has it.
     let mut appearance = appearance_from_art_style(&st, &HashMap::new(), &HashMap::new(), |_, _, _| None)?;
-    for (item, brush) in appearance.items.iter_mut().zip(brushes) {
-        if let (AppearanceItem::Stroke(s), Some(brush)) = (item, brush) {
-            s.brush = Some(brush);
+    for (item, (brush, paint)) in appearance.items.iter_mut().zip(strokes) {
+        if let AppearanceItem::Stroke(s) = item {
+            if let Some(brush) = brush {
+                s.brush = Some(brush);
+            }
+            if let Some(paint) = paint {
+                s.paint = paint;
+            }
         }
     }
     Some(StyleRead {
@@ -2038,6 +2098,7 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
         stacked: st.stacked,
         image_warp: st.image_warp,
         pathfinder: st.pathfinder,
+        unplaced_gradient_stroke: parsed.style.unplaced_gradient_stroke(),
         transparency: st.transparency,
     })
 }

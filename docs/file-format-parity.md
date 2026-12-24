@@ -214,7 +214,7 @@ private editing data. VectorCraft:
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
-  object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
+  object names the style, which holds solid, linear gradient and radial gradient fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. Other objects with
   live effects are written as their vector art with their geometry effects applied, and their other effects, such as
   Drop Shadow, the glows and Feather, are left out with a warning. A path, compound path, group or type object linked to a graphic style names it when it has the style's
@@ -287,8 +287,8 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, pattern-painted type in a symbol's definition or an envelope's
   contents or with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
-  brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
+  is in perspective, a graph, an envelope, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (patterns,
+  brushes, dashes aligned to corners, Warps, and gradients that are freeform, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke or lie at more than one place among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and freeform gradients, gradients along
   or across a stroke and gradients without stops, with more than 256 stops or without extent as their average

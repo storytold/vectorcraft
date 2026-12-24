@@ -9751,6 +9751,98 @@ fn listed_styles_replace_the_default_graphic_styles_and_link_their_objects() {
     assert_eq!(a[0].extras().graphic_style, Some(2));
 }
 
+/// A graphic style whose stroke filter paints with a gradient comes in with that gradient on its
+/// stroke, at its angle; a path with the style keeps its drawn look.
+#[test]
+fn a_graphic_style_with_a_gradient_stroke_comes_in() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let rim = "/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+               2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+               1 Bb\n2 (Sky) 0 0 90 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+               /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n;\n";
+    let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[rim.to_string()], &["Rim"]), layer(&styled_square("Rim"))));
+    assert_eq!(style_names(&r.doc), [("Rim".to_string(), 1)]);
+    let stroke = r.doc.graphic_styles[0].appearance.stroke().expect("the style's stroke");
+    let Paint::Gradient(g) = &stroke.paint else { panic!("{stroke:?}") };
+    assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.angle, g.geom, stroke.width), (GradientKind::Linear, 2, 90.0, None, 2.0));
+    let graded = |n: &Node| n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
+    assert!(!r.doc.any_node(graded), "{:#?}", art(&r.doc));
+    assert!(r.doc.any_node(|n| fill(n).color() == Some(Color::rgb(1.0, 0.0, 0.0))), "the drawn look's red square: {:#?}", art(&r.doc));
+}
+
+/// Type takes a gradient stroke of its art style where its drawn look has the gradient, linked to its
+/// swatch, and a hidden one, which the look doesn't have, fitted to the type. When the look has the
+/// gradient at two places, a fill has it too or an effect of the style moves it, the stroke's place
+/// isn't known, and a look without it draws a stroke that shows another way: the type takes no style
+/// and the look stays.
+#[test]
+fn type_takes_a_gradient_stroke_only_from_a_look_that_places_it_once() {
+    let sky = "%AI5_BeginGradient: (Sky)\n(Sky) 0 2 Bd\n[\n%_1 0 50 0 Bs\n%_0 0 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let own = on_hidden_lines("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n");
+    let graded = |x: f64| format!("Bb\n1 (Sky) {x} 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let moved = |visible: u8| {
+        format!(
+            "/BasicFilter :\n(Adobe Transform) 1 0 /Filter ,\n{visible} /Visible ,\n/Dictionary : /NotRecorded ,\n\
+             5 /Real (moveH_Pts) ,\n0 /Bool (transformPatterns) ,\n; /Dict ;\n /Part ,\n"
+        )
+    };
+    // `under`: the paint of a fill under the stroke, when it has one.
+    let read_stroke = |shown: u8, effect: &str, under: Option<&str>, look: &str| {
+        let under = under.map_or(String::new(), |paint| {
+            format!(
+                "/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+                 /FillStyle : 0 O\n{paint}0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n"
+            )
+        });
+        let edge = format!(
+            "/KnownStyle :\n(Edge) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{effect}\
+             /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n{shown} /Visible ,\n\
+             2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n0 J 0 j 2 w 10 M []0 d\n0 XR\n1 0 Xd\n\
+             1 Bb\n2 (Sky) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n\
+             /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n{under};\n /Part ,\n;\n"
+        );
+        let object = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n{own}1 (Edge) XW\n");
+        let r = read_ok(&format!("{sky}{}{}", styles_and_list(&[edge], &["Edge"]), layer(&object)));
+        let mut slots = vec![];
+        r.doc.walk(|n| {
+            if slot_of(n.name.as_deref()).is_some() {
+                slots.push(n.clone());
+            }
+        });
+        let [slot] = slots.as_slice() else { panic!("one text object: {:#?}", art(&r.doc)) };
+        // Fitted, the stroke is the panel style's own, and the type links to it.
+        let fitted = slot.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(g) if g.geom.is_none()));
+        assert_eq!(slot.extras().graphic_style.is_some(), fitted, "{slot:?}");
+        slot.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()
+    };
+    let read = |effect: &str, look: &str| read_stroke(1, effect, None, look);
+    let one = |paints: Vec<Paint>, what: &str| match paints.as_slice() {
+        [Paint::Gradient(g)] => (g.swatch.clone(), g.geom),
+        other => panic!("{what}: {other:?}"),
+    };
+    let sky_link = Some("Sky".to_string());
+    let (link, place) = one(read("", &graded(20.0)), "placed once");
+    assert_eq!(link, sky_link);
+    assert!(place.is_some_and(|p| (p.start.x - 20.0).abs() < 1e-6 && (p.end.x - 30.0).abs() < 1e-6), "{place:?}");
+    assert_eq!(one(read("", &format!("{0}{0}", graded(20.0))), "twice at one place").1, place);
+    assert_eq!(one(read(&moved(0), &graded(20.0)), "a hidden effect").1, place);
+    let red = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(one(read_stroke(0, "", None, &red), "a hidden stroke"), (sky_link, None));
+    let otherwise = read("", &red);
+    assert!(otherwise.is_empty(), "drawn without the gradient: {otherwise:?}");
+    let apart = read("", &format!("{}{}", graded(20.0), graded(50.0)));
+    assert!(apart.is_empty(), "at two places: {apart:?}");
+    let effect = read(&moved(1), &graded(20.0));
+    assert!(effect.is_empty(), "moved by an effect: {effect:?}");
+    // Over a solid fill the stroke is still read; the one place of a gradient that a fill has too may
+    // be the fill's.
+    let over_blue = read_stroke(1, "", Some("0 0 0 0 0 0 1 Xa\n"), &graded(20.0));
+    assert!(matches!(over_blue.as_slice(), [Paint::Solid { .. }, Paint::Gradient(g)] if g.geom == place), "{over_blue:?}");
+    let shared = read_stroke(1, "", Some("1 (Sky) 0 0 0 1 1 0 0 1 0 0 Bg\n"), &graded(20.0));
+    assert!(shared.is_empty(), "the fill's gradient too: {shared:?}");
+}
+
 #[test]
 fn only_listed_styles_that_are_defined_and_read_come_in_once() {
     // `Lit` paints with a gradient placed on each object; `Missing` has no definition.

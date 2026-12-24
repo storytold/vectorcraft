@@ -84,6 +84,21 @@ fn type_symbols_and_blends_stay_live() {
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
 }
 
+/// Type with a gradient fill of its own stays type; type with a gradient stroke, which this form
+/// writes as its filled outline, is written as its outlines.
+#[test]
+fn type_with_a_gradient_fill_stays_type_and_with_a_gradient_stroke_does_not() {
+    for (item, typed) in [(graded_fill(sunset()), true), (graded_stroke(sunset(), 2.0), false)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 60.0, "Graded");
+        n.appearance = Appearance { items: vec![item], ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let (program, back, warnings) = written(&doc);
+        assert_eq!(any(&back.layers, &|n| matches!(n.kind, NodeKind::Text(_))), typed, "{program}");
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), !typed, "{warnings:?}");
+    }
+}
+
 /// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
 /// comes back live with its shape.
 #[test]
