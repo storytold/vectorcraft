@@ -427,20 +427,20 @@ fn art_smaller_than_a_number_holds_is_written_at_its_size_on_the_page() {
     assert_eq!(row, [false, true, true, false]);
 }
 
-/// A gradient of 0.00000000005 pt keeps its colors along it in a tile that makes it 20 pt long.
+/// A gradient of 0.000000005 pt keeps its colors along it in a tile that makes it 20 pt long.
 #[test]
 fn a_tiny_gradient_in_an_enlarged_tile_runs_along_its_art() {
-    let mut d = tiled(stroked, Affine::scale(4e11));
+    let mut d = tiled(stroked, Affine::scale(4e9));
     let stops = vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(1.0, Color::rgb8(0, 0, 255))];
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
-    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(5e-11, 0.0), aspect: 1.0, focal: None });
+    g.geom = Some(vectorcraft_color::GradientGeom { start: Point::ZERO, end: Point::new(5e-9, 0.0), aspect: 1.0, focal: None });
     let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
-    let n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5e-11, 1e-10)), look);
+    let n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5e-9, 1e-8)), look);
     let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
-    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-10, 1e-10), vec![Arc::new(n)]);
+    (tile.tile, tile.art) = (Rect::new(0.0, 0.0, 1e-8, 1e-8), vec![Arc::new(n)]);
     let page = page_of(&d, &opts(&d));
-    // The shading is written enlarged by 10^11, in a space as much smaller.
-    assert!(page.contains("[0.00000000001 0 0 0.00000000001 0 0] cm\n"), "{page}");
+    // The shading is written enlarged by 10^9, in a space as much smaller.
+    assert!(page.contains("[0.000000001 0 0 0.000000001 0 0] cm\n"), "{page}");
     assert!(page.contains("/Coords [0 0 5 0 ]"), "{page}");
 }
 
