@@ -429,6 +429,7 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
+    ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or

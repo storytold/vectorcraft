@@ -36,6 +36,35 @@ fn a_press_where_a_mask_hides_a_selected_object_drags_it() {
     }
 }
 
+/// The document is searched for shared points on the press and as the drag begins, not on each move
+/// after that, and never while the option is off.
+#[test]
+fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
+    let (d, id) = doc_with_rect();
+    let p = paint();
+    let mut sel = Selection::default();
+    sel.add(id);
+    sel.anchors.insert(id, [(0, 0)].into());
+    let searches = |on: bool| {
+        let c = ToolContext { move_shared_points: on, ..cx(&d, &sel, &p) };
+        let mut t = DirectSelectionTool::new(false);
+        let mut count = |kind: PointerKind, x: f64| {
+            let before = shared::SEARCHES.get();
+            t.pointer(&c, &PointerEvent::new(kind, x, 100.0));
+            shared::SEARCHES.get() - before
+        };
+        [count(PointerKind::Down, 100.0), count(PointerKind::Drag, 120.0), count(PointerKind::Drag, 130.0), count(PointerKind::Drag, 140.0)]
+    };
+    // The pressed anchor is selected already, so the press has nothing to pick.
+    assert_eq!(searches(true), [0, 1, 0, 0]);
+    assert_eq!(searches(false), [0; 4]);
+    let none = Selection::default();
+    let c = ToolContext { move_shared_points: true, ..cx(&d, &none, &p) };
+    let before = shared::SEARCHES.get();
+    DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+    assert_eq!(shared::SEARCHES.get(), before + 1, "a press that picks an anchor");
+}
+
 /// #414: a ruler guide is picked over the art, but an anchor on it is picked first.
 #[test]
 fn direct_and_group_selection_pick_ruler_guides() {

@@ -4,7 +4,7 @@ use super::freehand::{blob, freehand};
 use super::quickpen::{quick_pen, quick_pen_length};
 use super::smooth::{join_scrub, smooth_region};
 use super::{CommandSpec, cmd, has_anchors, has_doc, has_selection};
-use crate::cmd::oncanvas::{holding, keeping_turn, on_canvas, with_whole_offset};
+use crate::cmd::oncanvas::{holding, keeping_turn, on_canvas};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -88,9 +88,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape Segment",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t, dx, dy, perpendicular?: bool, keepAngles?: bool (Keep Handle Angles: both handles keep their directions and only change length; default: prefs reshapeKeepsHandleAngles), drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} bend a segment so the point at t moves by (dx, dy); with perpendicular (Shift, which wins over keepAngles), both handles stand at right angles to the line between its anchors at one length, and the point at t lies as far from that line as the moved point does; with keepAngles, the point lands within a fraction of a percent of the drag (handles that are nearly parallel let it lag across them instead of growing without bound), and a straight segment bends as without it",
+            "{id (a path, or type on a path), subpath?, segment, t, dx, dy, perpendicular?: bool, keepAngles?: bool (Keep Handle Angles: both handles keep their directions and only change length; default: prefs reshapeKeepsHandleAngles), with?: [{id, subpath?, segment, reversed?: bool (false; true: that segment runs the other way, so it bends at 1 - t)}, ...] (other segments bent the same way in the same undo step, as Direct Selection sends with prefs moveSharedPointsTogether; one listed twice, or the segment itself, bends once), drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} bend a segment so the point at t moves by (dx, dy); with perpendicular (Shift, which wins over keepAngles), both handles stand at right angles to the line between its anchors at one length, and the point at t lies as far from that line as the moved point does; with keepAngles, the point lands within a fraction of a percent of the drag (handles that are nearly parallel let it lag across them instead of growing without bound), and a straight segment bends as without it",
             has_doc,
-            |s, p| on_canvas(s, &with_whole_offset(p), "path.reshapeSegment", reshape_segment)
+            reshape_segment
         ),
         cmd!(
             "path.split",

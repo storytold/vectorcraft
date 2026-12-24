@@ -901,6 +901,7 @@ impl Session {
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
             highlight_nearest_scissors_cut: self.prefs.highlight_nearest_scissors_cut,
             snap_tolerance: self.prefs.snap_to_point_tolerance,
+            move_shared_points: self.prefs.move_shared_points_together,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,

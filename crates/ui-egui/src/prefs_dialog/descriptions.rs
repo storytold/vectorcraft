@@ -286,6 +286,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
     ),
     (
+        "moveSharedPointsTogether",
+        "With the Direct Selection tool, a press on an anchor point or a segment also selects the points or segments of other shapes that lie exactly on it, and a drag moves them together, so shapes that share an edge stay joined.",
+    ),
+    (
         "reshapeKeepsHandleAngles",
         "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
     ),

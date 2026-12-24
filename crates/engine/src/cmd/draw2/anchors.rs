@@ -3,6 +3,7 @@ use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
     add_look, bad, check_numbers, f64_or, json, number_or, object_param, ok, po, str_param, switch_or,
 };
+use crate::cmd::oncanvas::{holding, stored_offset};
 
 // ---------- Curvature ----------
 
@@ -420,8 +421,31 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The segments `path.reshapeSegment`'s `with` lists: object, subpath, segment, and whether it runs
+/// the other way.
+fn reshaped_with(p: &Value, cmd: &str) -> Result<Vec<(NodeId, usize, usize, bool)>> {
+    let list = match p.get("with") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(v) => v.as_array().ok_or_else(|| bad(cmd, "`with` must be an array"))?,
+    };
+    list.iter()
+        .enumerate()
+        .map(|(i, w)| {
+            if !w.is_object() {
+                return Err(bad(cmd, format!("with[{i}] must be an object")));
+            }
+            let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
+            let segment = usize_opt(w, "segment", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing segment")))?;
+            Ok((id, usize_opt(w, "subpath", cmd)?.unwrap_or(0), segment, switch_or(w, "reversed", false, cmd)?))
+        })
+        .collect()
+}
+
+/// `path.reshapeSegment`: bends a segment so that its point at `t` moves by `(dx, dy)`, and the
+/// segments `with` lists alike, as one undo step.
 pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.reshapeSegment";
+    let drawn = switch_or(p, "drawn", false, C)?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = usize_req(p, "segment", C)?;
@@ -432,22 +456,50 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
     let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
-    s.edit("Reshape", |d, _| {
-        with_anchor_path(d, id, |path| {
-            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            let bent = if perpendicular {
-                sp.bend_segment_perpendicular(seg, t, dv)
-            } else if keep_angles {
-                sp.bend_segment_keeping_angles(seg, t, dv)
-            } else {
-                sp.bend_segment(seg, t, dv)
-            };
-            if !bent {
-                return Err(EngineError::Other("no such segment".into()));
+    let mut listed = BTreeSet::from([(id, si, seg)]);
+    // Each segment once, with where on it the point that moves is and the move as its path is stored.
+    let mut bends = vec![(id, si, seg, t, dv)];
+    for (id, si, seg, reversed) in reshaped_with(p, C)? {
+        if listed.insert((id, si, seg)) {
+            bends.push((id, si, seg, if reversed { 1.0 - t } else { t }, dv));
+        }
+    }
+    if drawn {
+        let doc = &s.doc()?.doc;
+        for (id, .., dv) in &mut bends {
+            *dv = stored_offset(doc, *id, *dv);
+            let within = dv.hypot() < MAX_INPUT;
+            if !within {
+                return Err(bad(C, "invalid delta"));
+            }
+        }
+    }
+    let edit = |s: &mut Session| {
+        s.edit("Reshape", |d, _| {
+            for &(id, si, seg, t, dv) in &bends {
+                with_anchor_path(d, id, |path| {
+                    let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                    let bent = if perpendicular {
+                        sp.bend_segment_perpendicular(seg, t, dv)
+                    } else if keep_angles {
+                        sp.bend_segment_keeping_angles(seg, t, dv)
+                    } else {
+                        sp.bend_segment(seg, t, dv)
+                    };
+                    if !bent {
+                        return Err(EngineError::Other("no such segment".into()));
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         })
-    })?;
+    };
+    if drawn {
+        holding(s, bends.iter().map(|b| b.0), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 

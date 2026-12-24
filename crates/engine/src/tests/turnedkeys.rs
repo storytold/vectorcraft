@@ -874,6 +874,22 @@ fn half_an_offset_on_a_turned_key_is_read_as_without_the_turn() {
     assert!((bottom(&s) - from - 12.0).abs() < 1e-3, "the edge drawn lowest bends down by 12, not {}", bottom(&s) - from);
 }
 
+/// `path.reshapeSegment` with `drawn` bends the segments `with` lists by the offset the canvas shows,
+/// those of a turned key too.
+#[test]
+fn segments_bent_together_move_alike_on_the_canvas() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (400.0, 400.0), (60.0, 20.0));
+    let bottom = |s: &Session, id: NodeId| drawn_object(&s.doc().unwrap().doc, id).unwrap().path_data().unwrap().bounds().unwrap().y1;
+    let from = [bottom(&s, plain), bottom(&s, bar)];
+    let p = json!({"id": plain.0, "segment": 2, "t": 0.5, "dy": 12, "drawn": true, "with": [{"id": bar.0, "segment": 1}]});
+    s.execute("path.reshapeSegment", &p).unwrap();
+    for (id, from) in [plain, bar].into_iter().zip(from) {
+        assert!((bottom(&s, id) - from - 12.0).abs() < 1e-3, "object {id} bends down by {}", bottom(&s, id) - from);
+    }
+}
+
 /// A mesh point of a turned key slides to the canvas place it is sent to, along its line.
 #[test]
 fn a_mesh_point_of_a_turned_key_slides_to_where_it_is_sent() {

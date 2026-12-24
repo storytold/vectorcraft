@@ -50,6 +50,7 @@ pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
+pub mod shared;
 pub mod sidewidget;
 pub mod slice;
 pub mod symbolism;
@@ -1010,6 +1011,7 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            move_shared_points: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,

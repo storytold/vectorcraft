@@ -68,6 +68,10 @@
 //! A press on the stroke of a path that isn't selected as a whole selects that segment's two anchors
 //! (the fill, or Alt, selects the whole path); dragging the segment bends it if it's curved, else
 //! moves its anchors.
+//!
+//! With [`ToolContext::move_shared_points`] on, a press on an anchor or a segment also picks the
+//! anchors or segments of other paths that lie on it, and a drag moves or bends them together
+//! ([`crate::shared`]).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -89,6 +93,7 @@ use crate::rulerguide::GuideEdit;
 use crate::select::{
     MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds, unselected_center_at,
 };
+use crate::shared::{self, SharedSegment};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
@@ -203,6 +208,8 @@ enum State {
         t: f64,
         start: Point,
         began: bool,
+        /// The segments of other paths that bend with it ([`shared::segments_with`]).
+        with: Vec<SharedSegment>,
     },
     Handle {
         id: NodeId,
@@ -378,6 +385,9 @@ pub struct DirectSelectionTool {
     click: Option<(NodeId, usize, usize)>,
     /// A click on a whole path picks the segment on release; a drag still moves the whole path.
     click_segment: Option<(NodeId, usize, usize)>,
+    /// What puts the selection back when Escape cancels a move that shared points joined as it began
+    /// ([`shared::take_along`]).
+    joined: Vec<Action>,
     /// A Group Selection click, or an Alt-click on a path selected whole, adds this enclosing
     /// group on release. A drag keeps the selection; an Alt-drag still copies it.
     click_group: Option<NodeId>,
@@ -487,6 +497,7 @@ impl DirectSelectionTool {
             guide: GuideEdit::default(),
             click: None,
             click_segment: None,
+            joined: vec![],
             click_group: None,
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
@@ -1254,7 +1265,7 @@ pub(crate) fn in_selection(cx: &ToolContext, id: NodeId) -> bool {
 
 /// The selected objects and the objects inside them that Direct Selection may pick: the objects
 /// among those [`walk_pickable`] visits that [`in_selection`] accepts.
-fn in_selection_all(cx: &ToolContext) -> HashSet<NodeId> {
+pub(crate) fn in_selection_all(cx: &ToolContext) -> HashSet<NodeId> {
     let mut set = HashSet::new();
     for root in cx.selection.objects.iter().filter_map(|&id| cx.doc.node(id)) {
         walk_pickable_from(root, &mut |n| {
@@ -1482,7 +1493,7 @@ impl Tool for DirectSelectionTool {
         match (frame, handles) {
             (true, _) => vec![Action::Cancel, Action::Notify(FRAME_PICKED.into())],
             (_, true) => vec![Action::Cancel, Action::Notify(HANDLES_PICKED.into())],
-            _ => vec![Action::Cancel],
+            _ => std::iter::once(Action::Cancel).chain(std::mem::take(&mut self.joined)).collect(),
         }
     }
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
@@ -1539,6 +1550,9 @@ impl Tool for DirectSelectionTool {
         // A press may move the highlighted point: the next hover marks it again.
         self.hover = self.hover.filter(|_| ev.kind == PointerKind::Move);
         self.spine_pin = self.spine_pin.take().filter(|_| ev.kind != PointerKind::Down);
+        if ev.kind == PointerKind::Down {
+            self.joined.clear();
+        }
         match (ev.kind, self.state.clone()) {
             (PointerKind::Down, _) if self.group => self.press_group(cx, ev, p, tol),
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
@@ -1659,18 +1673,23 @@ impl Tool for DirectSelectionTool {
             (PointerKind::Drag, State::MoveAnchors { start, grab, began, segment }) => {
                 self.drag_move_anchors(cx, ev, p, (start, grab, began, segment))
             }
-            (PointerKind::Drag, State::Segment { id, si, seg, t, start, began }) => {
+            (PointerKind::Drag, State::Segment { id, si, seg, t, start, began, with }) => {
                 let mut out = vec![];
                 if !began {
                     if p.distance(start) < cx.tol(3.0) {
                         return out;
                     }
                     out.push(Action::Begin("Reshape".into()));
-                    self.state = State::Segment { id, si, seg, t, start, began: true };
                 }
                 let d = p - start;
-                let params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
-                out.push(Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, [id], params)));
+                let mut params = json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": d.x, "dy": d.y, "perpendicular": ev.mods.shift});
+                if !with.is_empty() {
+                    let others = with.iter().map(|s| json!({"id": s.id.0, "subpath": s.subpath, "segment": s.segment, "reversed": s.reversed}));
+                    params["with"] = others.collect();
+                }
+                let ids = std::iter::once(id).chain(with.iter().map(|s| s.id));
+                out.push(Action::Preview("path.reshapeSegment".into(), drawn::on_canvas(cx, ids, params)));
+                self.state = State::Segment { id, si, seg, t, start, began: true, with };
                 out
             }
             (PointerKind::Drag, State::MoveObject { start, grab, hold, edge, began, .. }) => {
@@ -2468,15 +2487,27 @@ impl DirectSelectionTool {
             State::MoveAnchors { start: p, grab, began: false, segment: false }
         };
         if ev.mods.shift {
-            return vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[si, ai]], "mode": "toggle"}))];
+            let toggle = Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[si, ai]], "mode": "toggle"}));
+            return shared::toggle_anchors(cx, id, (si, ai), toggle);
         }
         // Pressed among other selected anchors: a click selects this one alone (the
         // drag, which moves them all, keeps them).
         self.click = already.then_some((id, si, ai));
         if !already {
-            return vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[si, ai]], "mode": "set"}))];
+            return Self::select_anchor(cx, id, (si, ai));
         }
         vec![]
+    }
+    /// Select anchor `(si, ai)` of path `id` alone, with the anchors that share its place while
+    /// [`ToolContext::move_shared_points`] is on.
+    fn select_anchor(cx: &ToolContext, id: NodeId, (si, ai): AnchorRef) -> Vec<Action> {
+        let select = Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[si, ai]], "mode": "set"}));
+        std::iter::once(select).chain(shared::pick_anchors(cx, id, (si, ai))).collect()
+    }
+    /// Select segment `seg` of subpath `si` of path `id` alone, with the segments `with` that lie on it.
+    fn select_segment(id: NodeId, (si, seg): (usize, usize), with: &[SharedSegment]) -> Vec<Action> {
+        let select = Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[si, seg]]}));
+        std::iter::once(select).chain(shared::pick_segments(with)).collect()
     }
     /// Press on the centre point of object `id`: it selects the object whole (Shift toggles it),
     /// as a press on its fill does, and a drag moves it held by that point (#4891).
@@ -2557,20 +2588,23 @@ impl DirectSelectionTool {
                 self.click_segment = Some((h.leaf, s.si, s.seg));
             } else {
                 let selected = cx.selection.segments.get(&h.leaf).is_some_and(|sel| sel.contains(&(s.si, s.seg)));
+                let with = shared::segments_with(cx, h.leaf, (s.si, s.seg));
+                let out = if ev.mods.shift {
+                    let toggle = Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}));
+                    std::iter::once(toggle).chain(shared::toggle_segments(cx, h.leaf, &with, selected)).collect()
+                } else if selected {
+                    vec![]
+                } else {
+                    Self::select_segment(h.leaf, (s.si, s.seg), &with)
+                };
                 self.state = if s.curved && !ev.mods.shift {
-                    State::Segment { id: h.leaf, si: s.si, seg: s.seg, t: s.t, start: p, began: false }
+                    State::Segment { id: h.leaf, si: s.si, seg: s.seg, t: s.t, start: p, began: false, with }
                 } else {
                     // Held by the segment itself, so the segment is what lands on a
                     // ruler guide or lines up, not the pressed spot beside it (#3701).
                     State::MoveAnchors { start: p, grab: hold_point(cx, &h, p), began: false, segment: true }
                 };
-                if ev.mods.shift {
-                    return vec![Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]], "mode": "toggle"}))];
-                }
-                if selected {
-                    return vec![];
-                }
-                return vec![Action::Exec("select.segments".into(), json!({"id": h.leaf.0, "segments": [[s.si, s.seg]]}))];
+                return out;
             }
         }
         // Clicking the fill selects the whole leaf path (all anchors). With Alt, a click
@@ -2790,11 +2824,22 @@ impl DirectSelectionTool {
         p: Point,
         (start, grab, began, segment): (Point, Point, bool, bool),
     ) -> Vec<Action> {
+        if !began && p.distance(start) < cx.tol(3.0) {
+            return vec![];
+        }
         let mut out = vec![];
+        // The anchors that share a place with a moving one join the selection as the move begins.
+        let along = if began { None } else { shared::take_along(cx) };
+        let joined;
+        let cx = if let Some(shared::TakenAlong { select, selection, back }) = &along {
+            out.push(select.clone());
+            self.joined.clone_from(back);
+            joined = ToolContext { selection, ..*cx };
+            &joined
+        } else {
+            cx
+        };
         if !began {
-            if p.distance(start) < cx.tol(3.0) {
-                return out;
-            }
             out.push(Action::Begin("Move".into()));
             self.state = State::MoveAnchors { start, grab, began: true, segment };
             self.anchor_snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
@@ -2847,11 +2892,21 @@ impl DirectSelectionTool {
         p: Point,
         (start, grab, hold, edge, began): (Point, Option<Point>, Point, bool, bool),
     ) -> Vec<Action> {
+        if !began && p.distance(start) < cx.tol(3.0) {
+            return vec![];
+        }
         let mut out = vec![];
+        let along = if began || ev.mods.alt { None } else { shared::take_along(cx) };
+        let joined;
+        let cx = if let Some(shared::TakenAlong { select, selection, back }) = &along {
+            out.push(select.clone());
+            self.joined.clone_from(back);
+            joined = ToolContext { selection, ..*cx };
+            &joined
+        } else {
+            cx
+        };
         if !began {
-            if p.distance(start) < cx.tol(3.0) {
-                return out;
-            }
             // With direct-selected anchors or segments in the selection, the drag moves
             // them and the objects selected whole (`path.moveAnchors`), as an anchor drag
             // does, while Alt is up; the other anchors of a partly selected path stay in
@@ -2961,19 +3016,17 @@ impl DirectSelectionTool {
             (false, None, Some((id, si, ai)), _) => {
                 // The key anchor is on a path selected itself (`select.key`); a click on an anchor of
                 // a path inside a selected group selects that anchor alone.
-                if cx.selection.contains(id) && has_multiple_selected_anchors(cx) {
+                if cx.selection.contains(id) && has_multiple_selected_anchors(cx) && !shared::one_point_selected(cx, id, (si, ai)) {
                     if cx.selection.key_anchor == Some((id, (si, ai))) {
                         vec![Action::Exec("select.key".into(), json!({}))]
                     } else {
                         vec![Action::Exec("select.key".into(), json!({"id": id.0, "anchor": [si, ai]}))]
                     }
                 } else {
-                    vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[si, ai]], "mode": "set"}))]
+                    Self::select_anchor(cx, id, (si, ai))
                 }
             }
-            (false, None, None, Some((id, si, seg))) => {
-                vec![Action::Exec("select.segments".into(), json!({"id": id.0, "segments": [[si, seg]]}))]
-            }
+            (false, None, None, Some((id, si, seg))) => Self::select_segment(id, (si, seg), &shared::segments_with(cx, id, (si, seg))),
             (false, None, None, None) => group.map(|g| Action::Exec("select.add".into(), json!({"ids": [g.0]}))).into_iter().collect(),
         }
     }

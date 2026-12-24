@@ -60,6 +60,7 @@ mod scissors_snap;
 mod script_host_vs_scriptcheck;
 mod selection_commands;
 mod several_handles;
+mod shared_points;
 mod stroke_visibility;
 mod text_stroke_scale;
 mod three_d_light_color;

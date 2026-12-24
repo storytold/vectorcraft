@@ -9,6 +9,7 @@ use craft_pathops::addons::pathtools as pt;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{AnchorRef, Document, NodeId, NodeKind};
 use vectorcraft_tools::addons::shared_edge::{DIAMETER, DIAMETER_RANGE, ID};
+use vectorcraft_tools::shared::PointIndex;
 
 use super::super::super::{CommandSpec, always, bad, checked_id, cmd, finite_numbers, has_doc, number_or, switch_or, text_param};
 use super::{edit_whole, set_path};
@@ -150,7 +151,7 @@ pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (
     if from.is_empty() {
         return Ok(out);
     }
-    from.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    let from = PointIndex::new(from);
     let editable = st.editable_in_isolation();
     d.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
@@ -158,9 +159,7 @@ pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (
             return;
         }
         for (si, ai, a) in path.anchors() {
-            let start = from.partition_point(|(p, _)| p.x < a.p.x - tol);
-            let mut near = from.iter().skip(start).take_while(|(p, _)| p.x <= a.p.x + tol);
-            if let Some((_, by)) = near.find(|(p, _)| p.distance(a.p) <= tol)
+            if let Some(by) = from.within(a.p, tol)
                 && !moved.contains(&(n.id, (si, ai)))
             {
                 out.push((n.id, (si, ai), *by));
