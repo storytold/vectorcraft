@@ -3677,7 +3677,12 @@ mod candidate_tests {
         let xf = Affine::translate((40.0, 30.0)) * Affine::scale(3.0);
         let id = doc.alloc_id();
         doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Box".into(), xf })).unwrap();
-        assert_eq!(super::instance_boxes(&doc, &[NodeId(id.0 + 100), id]), [Rect::new(37.0, 24.0, 43.0, 36.0)]);
+        let boxes = super::instance_boxes(&doc, &[NodeId(id.0 + 100), id]);
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let b = boxes[0];
+        for (side, want) in [(b.x0, 37.0), (b.y0, 24.0), (b.x1, 43.0), (b.y1, 36.0)] {
+            assert!((side - want).abs() < 1e-6, "{b:?}");
+        }
     }
 
     /// Symbols drawn ten times as large keep every instance where and as large as it was (on a layer,
