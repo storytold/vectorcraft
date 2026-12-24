@@ -677,14 +677,18 @@ fn a_miter_that_comes_or_goes_with_a_moved_anchor_changes() {
 #[test]
 fn moving_an_anchor_changes_the_line_after_a_slight_turn() {
     let start = [(10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (100.0, 20.0)];
-    for (weight, whole_line) in [(1.0, true), (4.0, false)] {
+    for (weight, px, whole_line) in [(1.0, 1.0, true), (4.0, 1.0, false), (4e-4, 1e-5, true)] {
         let (old, id) = path_with_a_run(&start, [(100.0, 25.0), (100.0, 70.0)], false, |st| st.width = weight);
         // The turn at (30, 20) has a sine of 0.37. A quarter pixel of tolerance leaves out the join up
-        // to a sine of 0.5 at a weight of 1 and of 0.125 at a weight of 4.
+        // to a sine of 0.5 at a weight of 1 and of 0.125 at a weight of 4. At 1e-5 points per pixel the
+        // tolerance stays at 1e-4 points, which leaves it out up to 0.5 at a weight of 4e-4.
         let new = move_anchor(&old, id, 1, Vec2::new(0.0, 4.0));
-        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), px));
         assert_eq!(a.x1 >= 100.0, whole_line, "{weight} pt wide: {a:?}");
-        redraw(&old, &new);
+        // The view draws the thinnest one wider than the area at its own weight.
+        if px == 1.0 {
+            redraw(&old, &new);
+        }
     }
 }
 
@@ -710,17 +714,152 @@ fn moving_an_anchor_beside_a_thin_curves_corner_leaves_room_for_its_miter() {
     }
 }
 
-/// An object smaller than a quarter pixel changes whole when an anchor of it moves, which can decide
-/// whether it is drawn at all.
+/// Two anchors on one point are a corner of a thin stroke's curves even where the curves meet
+/// smoothly, so the point gets all the room the miter limit allows. One smooth anchor gets none.
+#[test]
+fn moving_an_anchor_beside_a_repeated_smooth_anchor_leaves_room_for_a_miter() {
+    for repeats in [1, 2] {
+        let mut start = vec![(20.0, 75.0), (20.0, 60.0)];
+        start.extend(std::iter::repeat_n((60.0, 60.0), repeats));
+        start.push((20.0, 50.0));
+        let (mut old, id) = path_with_a_run(&start, [(20.0, 48.0), (20.0, 10.0)], false, |st| {
+            long_miters(st);
+            st.width = 0.5;
+        });
+        if let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+            let anchors = &mut path.subpaths[0].anchors;
+            anchors[2].h_in = Point::new(59.9, 60.0);
+            anchors[1 + repeats].h_out = Point::new(60.1, 60.0);
+        }
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        // Half the weight times the limit is 25.
+        assert_eq!(a.x1 > 84.0, repeats == 2, "{repeats} anchors on the point: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// A curve that runs on from a moved segment changes along its whole length.
+#[test]
+fn moving_an_anchor_changes_all_of_the_curve_its_segment_runs_on_into() {
+    let start = [(10.0, 20.0), (10.0, 40.0), (30.0, 40.0), (90.0, 40.0)];
+    let (mut old, id) = path_with_a_run(&start, [(90.0, 38.0), (90.0, 10.0)], false, |st| st.width = 0.75);
+    if let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+        let anchors = &mut path.subpaths[0].anchors;
+        anchors[1].h_out = Point::new(15.0, 44.0);
+        // Smooth, so that the second curve's lines depend on the first curve.
+        (anchors[2].h_in, anchors[2].h_out) = (Point::new(25.0, 40.0), Point::new(45.0, 40.0));
+        anchors[3].h_in = Point::new(75.0, 60.0);
+    }
+    let new = move_anchor(&old, id, 1, Vec2::new(0.0, -4.0));
+    let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+    assert!(a.x1 >= 90.0, "{a:?}");
+    redraw(&old, &new);
+}
+
+/// A corner whose handle lies closer to it than a millionth of a point, so that its direction can be
+/// read in two ways, gets all the room the miter limit allows, and one with a longer handle no more
+/// than its miter.
+#[test]
+fn moving_an_anchor_beside_a_corner_with_a_tiny_handle_leaves_room_for_any_miter() {
+    let start = [(20.0, 75.0), (20.0, 60.0), (60.0, 60.0), (60.0, 40.0)];
+    for (handle, room) in [(5e-7, true), (5.0, false)] {
+        let (mut old, id) = path_with_a_run(&start, [(60.0, 38.0), (60.0, 10.0)], false, long_miters);
+        if let NodeKind::Path { path, .. } = &mut old.node_mut(id).unwrap().kind {
+            path.subpaths[0].anchors[2].h_in = Point::new(60.0 - handle, 60.0);
+        }
+        let new = move_anchor(&old, id, 1, Vec2::new(0.0, 1.0));
+        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), 1.0));
+        // Half the weight times the limit is 100.
+        assert_eq!(a.x1 > 159.0, room, "handle {handle}: {a:?}");
+        redraw(&old, &new);
+    }
+}
+
+/// The sharp corner where a closed path starts and ends changes as far as its miter reaches, when it
+/// moves itself or an anchor on either side of it does.
+#[test]
+fn moving_an_anchor_at_the_seam_of_a_closed_path_changes_the_miter_there() {
+    // The corner at (60, 60) points right, and its miter ends 20 points from it.
+    let start = [(60.0, 60.0), (20.0, 62.0), (10.0, 62.0)];
+    let (old, id) = path_with_a_run(&start, [(10.0, 10.0), (20.0, 58.0)], true, long_miters);
+    let last = start.len() + 1_100 - 1;
+    for i in [0, 1, last] {
+        let a = area(redraw(&old, &move_anchor(&old, id, i, Vec2::new(0.0, 1.0))));
+        assert!(a.x1 > 79.5 && a.x1 < 90.0, "anchor {i}: {a:?}");
+    }
+}
+
+/// Many moved anchors change the whole path when they span most of it, and only what is round them
+/// when they lie close together, however many of its anchors they are.
+#[test]
+fn moving_many_anchors_changes_the_whole_path_only_where_they_span_most_of_it() {
+    let across = [(10.0, 10.0), (90.0, 70.0)];
+    let short = [(90.0, 20.0), (90.0, 30.0)];
+    // The first anchor and the last one stay, the first `count` of the run move, and `far` is on the
+    // path away from them.
+    for (what, start, run, count, far, whole) in [
+        ("over most of the path", (6.0, 7.0), across, 950, Point::new(89.0, 69.0), true),
+        ("over part of the path", (6.0, 7.0), across, 700, Point::new(89.0, 69.0), false),
+        ("close together", (10.0, 20.0), short, 1_099, Point::new(11.0, 20.0), false),
+    ] {
+        // A second anchor at the start keeps the line from there on out of the segments that move.
+        let start = [start, Point::from(start).lerp(Point::from(run[0]), 0.9).into()];
+        let (old, id) = path_with_a_run(&start, run, false, |_| {});
+        let mut new = old.clone();
+        if let NodeKind::Path { path, .. } = &mut new.node_mut(id).unwrap().kind {
+            for i in 0..count {
+                path.subpaths[0].anchors[start.len() + i].translate(Vec2::new(3.0, 0.0));
+            }
+        }
+        let a = area(redraw(&old, &new));
+        assert_eq!(a.contains(far), whole, "{count} anchors {what}: {a:?}");
+    }
+}
+
+/// A member of a compound path that moves changes only where it was and is, though all its anchors
+/// move, while the larger member that stays keeps its place.
+#[test]
+fn moving_all_anchors_of_a_small_member_changes_only_round_it() {
+    let mut old = Document::new(110.0, 80.0);
+    let l = old.layers[0].id;
+    let (outer, inner) = (old.alloc_id(), old.alloc_id());
+    let members = vec![
+        Arc::new(Node::path(outer, shapes::rectangle(Rect::new(10.0, 10.0, 100.0, 70.0)), Appearance::default())),
+        Arc::new(Node::path(inner, PathData::single(wavy(100, 8.0, 5.0)), Appearance::default())),
+    ];
+    let mut compound = Node::new(old.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::EvenOdd });
+    compound.appearance = Appearance::basic(Paint::solid(Color::rgb(0.8, 0.3, 0.1)), Paint::None, 0.0).into();
+    old.insert(Some(l), 0, compound).unwrap();
+    let mut new = old.clone();
+    if let NodeKind::Path { path, .. } = &mut new.node_mut(inner).unwrap().kind {
+        for i in 0..100 {
+            path.subpaths[0].anchors[i].translate(Vec2::new(3.0, 0.0));
+        }
+    }
+    let a = area(redraw(&old, &new));
+    assert!(a.width() < 25.0 && a.height() < 15.0, "{a:?}");
+}
+
+/// An object smaller than a quarter pixel, before or after an anchor of it moves, changes whole: the
+/// anchor can decide whether it is drawn at all.
 #[test]
 fn moving_an_anchor_of_an_object_too_small_to_see_changes_all_of_it() {
-    let top: Vec<_> = (1..9).map(|i| (f64::from(i) * 10.0, 20.0)).collect();
-    let (old, id) = path_with_a_run(&top, [(90.0, 20.0), (90.0, 70.0)], false, long_miters);
-    let new = move_anchor(&old, id, 1, Vec2::new(0.0, 3.0));
-    let far = Point::new(90.0, 69.0);
-    for (px, whole) in [(1.0, false), (1_000.0, true)] {
-        let a = area(Renderer::new().changed_at(&old, &new, &RenderOptions::default(), px));
-        assert_eq!(a.contains(far), whole, "at {px} points per pixel: {a:?}");
+    // The corner at (60, 60) points right. Half an output pixel of 1,000 points wide, the stroke has
+    // a miter there that ends 5,006 points from it, within the limit.
+    let start = [(10.0, 20.0), (20.0, 20.0), (30.0, 20.0), (40.0, 20.0), (20.0, 58.0), (60.0, 60.0), (20.0, 62.0)];
+    let (old, id) = path_with_a_run(&start, [(20.0, 64.0), (20.0, 75.0)], false, long_miters);
+    let near = move_anchor(&old, id, 1, Vec2::new(0.0, 3.0));
+    // Taller than a quarter of 1,000 points.
+    let tall = move_anchor(&old, id, 1, Vec2::new(0.0, 400.0));
+    let (end, tip) = (Point::new(20.0, 74.0), Point::new(5_000.0, 60.0));
+    for (before, after, px, whole) in
+        [(&old, &near, 1.0, false), (&old, &near, 1_000.0, true), (&old, &tall, 1_000.0, true), (&tall, &old, 1_000.0, true)]
+    {
+        let a = area(Renderer::new().changed_at(before, after, &RenderOptions::default(), px));
+        for far in [end, tip] {
+            assert_eq!(a.contains(far), whole, "{far:?} at {px} points per pixel: {a:?}");
+        }
     }
 }
 

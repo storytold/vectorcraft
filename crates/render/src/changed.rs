@@ -972,8 +972,8 @@ impl Diff<'_, '_> {
 
     /// A group or layer that only its members changed in, without a clipping mask or effects of
     /// its own that draw from all of them, changed where they did. A path or compound path that
-    /// only had anchors moved changed around them ([`moved_anchors`]). Any other object that
-    /// changed counts whole, before and after.
+    /// only had anchors moved, and not many that span most of it, changed around those
+    /// ([`moved_anchors`]). Any other object that changed counts whole, before and after.
     fn node_in(&mut self, old: &Arc<Node>, new: &Arc<Node>) {
         if Arc::ptr_eq(old, new) || self.unseen(Side::Old, old) && self.unseen(Side::New, new) {
             return;
@@ -1145,6 +1145,10 @@ const FEW_MOVED: usize = 64;
 /// [`FEW_MOVED`] of them moved.
 const MANY_ANCHORS: usize = 1024;
 
+/// An object that more than [`FEW_MOVED`] anchors moved in counts whole when their box is at least
+/// this share as wide and as tall as the box of all its anchors.
+const MOST_SPANNED: f64 = 0.75;
+
 /// The longest miter spike [`MovedAnchors`] measures, in points: past every view, and short enough
 /// that a box grown by it stays finite in the view's pixels.
 const LONGEST_SPIKE: f64 = 1e9;
@@ -1155,8 +1159,13 @@ const MOST_PASSED: usize = 64;
 /// The largest sine of a turn that a stroke draws without a join, with the fill tolerance at most a
 /// quarter of an output pixel, for a stroke at least four tolerances wide
 /// (`vectorcraft_doc::stroke_geometry::expand`). Thinner ones take a finer tolerance
-/// ([`crate::stroke::outline`]).
+/// ([`crate::stroke::outline`]). Only a stroke for which [`FINEST_TOLERANCE`] is coarser than that
+/// draws larger turns without one.
 const NO_JOIN: f64 = 0.5;
+
+/// The finest tolerance, in points, that strokes are outlined with at any zoom
+/// (`vectorcraft_doc::stroke_geometry`).
+const FINEST_TOLERANCE: f64 = 1e-4;
 
 /// Do all anchors of path or compound path `n` lie within a quarter of an output pixel, at `px`
 /// points per pixel, across and down? The renderer draws an object that small only when its strokes
@@ -1185,31 +1194,58 @@ fn within_a_pixel(n: &Node, px: f64) -> bool {
 /// and [`MovedAnchors::room`] the path's segments, their fill and their strokes' joints stay as they
 /// were. None when anything else changed, when it paints with something its whole shape decides
 /// (effects, an opacity mask, a paint other than a solid color, dashes, a width profile, arrowheads
-/// or a brush), when a coordinate measured is not finite or larger in size than [`MOVED_LIMIT`], or
-/// when more than [`MOST_PASSED`] segments without length lie beside a moved anchor.
+/// or a brush), when more than [`FEW_MOVED`] anchors that span most of it moved ([`MOST_SPANNED`]),
+/// when a coordinate measured is not finite or larger in size than [`MOVED_LIMIT`], or when more than
+/// [`MOST_PASSED`] segments without length lie beside a moved anchor.
 fn moved_anchors(old: &Node, new: &Node, px: f64) -> Option<MovedAnchors> {
     if !same_but_anchors(old, new) || !local_paint(old) {
         return None;
     }
-    let closed = ends_closed(old);
-    let drawn = |st: &StrokeLayer| StrokeLayer { width: drawn_width(st, px, closed), align: StrokeAlign::Center, ..st.clone() };
-    let strokes = old.appearance.painted_strokes().filter(|st| st.width > 0.0).map(drawn).collect();
-    let mut m = MovedAnchors { px, strokes, points: None, spikes: None, room: None, moved: 0, anchors: 0 };
+    // The paths that can have moved anchors, before and after, and those that stay.
+    let (mut paths, mut kept, mut anchors) = (Vec::new(), Vec::new(), 0);
     match (&old.kind, &new.kind) {
-        (NodeKind::Path { path: a, .. }, NodeKind::Path { path: b, .. }) => m.add(a, b)?,
+        (NodeKind::Path { path: a, .. }, NodeKind::Path { path: b, .. }) => {
+            anchors = b.anchor_count();
+            paths.push((a, b));
+        }
         (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
             for (x, y) in a.iter().zip(b) {
+                anchors += y.path_data().map_or(0, |p| p.anchor_count());
                 if Arc::ptr_eq(x, y) {
-                    m.anchors += y.path_data().map_or(0, |p| p.anchor_count());
+                    kept.extend(y.path_data());
                     continue;
                 }
                 match (&x.kind, &y.kind) {
-                    (NodeKind::Path { path: p, .. }, NodeKind::Path { path: q, .. }) if same_but_anchors(x, y) => m.add(p, q)?,
+                    (NodeKind::Path { path: p, .. }, NodeKind::Path { path: q, .. }) if same_but_anchors(x, y) => paths.push((p, q)),
                     _ => return None,
                 }
             }
         }
         _ => return None,
+    }
+    // Comparing the anchors costs little beside measuring round those that moved, which gains little
+    // where they span most of the object.
+    let subpaths = || paths.iter().flat_map(|(a, b)| a.subpaths.iter().zip(&b.subpaths));
+    let pairs = || subpaths().flat_map(|(x, y)| x.anchors.iter().zip(y.anchors.iter()));
+    let moved = pairs().filter(|(p, q)| p != q).count();
+    if moved > FEW_MOVED {
+        let around = |all: Option<Rect>, r: Rect| Some(all.map_or(r, |a| a.union(r)));
+        let across = pairs().filter(|(p, q)| p != q).map(|(p, q)| Rect::from_points(p.p, q.p)).fold(None, around);
+        let stay = kept.iter().flat_map(|p| &p.subpaths).flat_map(|s| s.anchors.iter()).chain(pairs().filter(|(p, q)| p == q).map(|(p, _)| p));
+        let whole = stay.map(|a| Rect::from_points(a.p, a.p)).fold(across, around);
+        if let (Some(r), Some(w)) = (across, whole)
+            && r.width() >= w.width() * MOST_SPANNED
+            && r.height() >= w.height() * MOST_SPANNED
+        {
+            return None;
+        }
+    }
+    let closed = ends_closed(old);
+    let drawn = |st: &StrokeLayer| StrokeLayer { width: drawn_width(st, px, closed), align: StrokeAlign::Center, ..st.clone() };
+    let strokes = old.appearance.painted_strokes().filter(|st| st.width > 0.0).map(drawn).collect();
+    let mut m = MovedAnchors { px, strokes, points: None, spikes: None, room: None, moved, anchors };
+    for (a, b) in paths {
+        m.add(a, b)?;
     }
     Some(m)
 }
@@ -1324,9 +1360,7 @@ impl MovedAnchors {
     fn add(&mut self, a: &craft_geom::PathData, b: &craft_geom::PathData) -> Option<()> {
         for (x, y) in a.subpaths.iter().zip(&b.subpaths) {
             let n = x.anchors.len();
-            self.anchors += n;
             for i in (0..n).filter(|&i| x.anchors[i] != y.anchors[i]) {
-                self.moved += 1;
                 // The anchors before and after it, round the end of an open subpath too: its fill
                 // closes it with a line from the last anchor to the first.
                 let (before, after) = ((i + n - 1) % n, (i + 1) % n);
@@ -1362,14 +1396,15 @@ impl MovedAnchors {
         if self.strokes.is_empty() || segs == 0 {
             return Some(());
         }
-        let mut beside = drawn_from(sp, segment_before(sp, i), segment_before)?;
+        let (mut beside, passed_before) = drawn_from(sp, segment_before(sp, i), segment_before)?;
+        let (after, passed_after) = drawn_from(sp, (i < segs).then_some(i), segment_after)?;
         beside.reverse();
-        beside.extend(drawn_from(sp, (i < segs).then_some(i), segment_after)?);
+        beside.extend(after);
         for s in beside.iter().filter(|s| !matches!(s, PathSeg::Line(_))) {
             self.whole(s)?;
         }
         for (a, b) in beside.iter().zip(beside.iter().skip(1)) {
-            self.joint(a, b)?;
+            self.joint(a, b, passed_before || passed_after)?;
         }
         Some(())
     }
@@ -1381,8 +1416,9 @@ impl MovedAnchors {
     }
 
     /// Measure where segment `b` follows segment `a`, both with length: the miter spikes, and all of
-    /// `b` when it follows without a join.
-    fn joint(&mut self, a: &PathSeg, b: &PathSeg) -> Option<()> {
+    /// `b` when it follows without a join. `repeated` says whether segments without length can lie
+    /// between the two.
+    fn joint(&mut self, a: &PathSeg, b: &PathSeg, repeated: bool) -> Option<()> {
         let at = a.end();
         let curved = [a, b].iter().any(|s| !matches!(s, PathSeg::Line(_)));
         let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
@@ -1392,13 +1428,15 @@ impl MovedAnchors {
         for st in &self.strokes {
             // Below 1e-4 the sides move by less than a millionth of the width.
             let slight = if self.px > 0.0 { NO_JOIN.min(self.px / (2.0 * st.width)) } else { NO_JOIN };
+            let slight = slight.max(2.0 * FINEST_TOLERANCE / st.width);
             joined &= !(ahead && sine > 1e-4 && sine <= slight);
             if st.join != LineJoin::Miter {
                 continue;
             }
             // The curves of a stroke thinner than a pixel are drawn as lines ([`crate::stroke::outline`]),
-            // which can meet at a sharper angle than the curves do.
-            let corner = !ahead || sine > crate::stroke::SMOOTH;
+            // which can meet at a sharper angle than the curves do. An anchor beside a segment without
+            // length counts as a corner there, however the curves meet.
+            let corner = repeated || !ahead || sine > crate::stroke::SMOOTH;
             let as_lines = curved && corner && (self.px <= 0.0 || st.width < self.px);
             if as_lines || hardly_directed(a) || hardly_directed(b) {
                 room = room.max(st.reach());
@@ -1427,9 +1465,14 @@ fn segment_after(sp: &craft_geom::SubPath, k: usize) -> Option<usize> {
 }
 
 /// The segments with length of `sp` from segment `first` on, in the order `next` gives, up to the
-/// first one other than `first`. None when that passes more than [`MOST_PASSED`] segments.
-fn drawn_from(sp: &craft_geom::SubPath, first: Option<usize>, next: fn(&craft_geom::SubPath, usize) -> Option<usize>) -> Option<Vec<PathSeg>> {
-    let (mut found, mut at) = (Vec::new(), first);
+/// first one other than `first`, and whether it passed segments without length. None when that passes
+/// more than [`MOST_PASSED`] segments.
+fn drawn_from(
+    sp: &craft_geom::SubPath,
+    first: Option<usize>,
+    next: fn(&craft_geom::SubPath, usize) -> Option<usize>,
+) -> Option<(Vec<PathSeg>, bool)> {
+    let (mut found, mut at, mut still) = (Vec::new(), first, false);
     for passed in 0..sp.segment_count() {
         let Some(k) = at else { break };
         if passed > MOST_PASSED {
@@ -1442,10 +1485,12 @@ fn drawn_from(sp: &craft_geom::SubPath, first: Option<usize>, next: fn(&craft_ge
             if at != first {
                 break;
             }
+        } else {
+            still = true;
         }
         at = next(sp, k);
     }
-    Some(found)
+    Some((found, still))
 }
 
 /// Does `s` have points so close together, without being the same, that a stroke may take its
