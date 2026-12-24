@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
+use std::time::Duration;
 
 use craft::behavior::{CancelReason, IconId};
 use craft::theme::variant::Tone;
@@ -44,7 +45,8 @@ pub(crate) struct Caught {
     drawing: Option<String>,
     /// The parts of the dock that stopped, by panel id, each with the error it shows.
     parts: BTreeMap<String, String>,
-    /// The current document's part while an error shows in place of its canvas, once its tool's work ended for it.
+    /// The current document's part while an error shows in place of its canvas, once its tool's work ended for it. None
+    /// while that work waits for an edit the tool computes.
     behind: Option<String>,
     /// The scripts' palettes closed because they panicked, by palette id, each with how many times its script had shown
     /// it then: it stays closed until the script shows it anew ([`crate::script_palettes::show`]).
@@ -87,8 +89,9 @@ impl VectorcraftApp {
         };
         match file_access::confine(confined.as_ref(), || guard::catch_panic_unlogged(pass)) {
             // What only a frame's first pass runs panics again in the next frame, however whole this frame's next pass is.
+            // A pass that egui discards is followed by another in its frame, which may still panic.
             Ok(()) => {
-                if self.caught.failed_frame != ctx.cumulative_frame_nr() {
+                if self.caught.failed_frame != ctx.cumulative_frame_nr() && !ctx.will_discard() {
                     self.caught.failed = 0;
                 }
                 self.end_work_behind_an_error(&ctx);
@@ -98,14 +101,32 @@ impl VectorcraftApp {
     }
 
     /// Ends the tool's work once when the current document comes to a part that stopped before it, such as a floating
-    /// window that docks again. What a client then does on the document with one call stays for its next call.
+    /// window that docks again, or when an edit that held the work up is applied. What a client then does on the
+    /// document with one call stays for its next call.
     fn end_work_behind_an_error(&mut self, ctx: &Context) {
         let behind = self.part_behind_an_error();
-        // A key made while the tool computes an edit waits for that edit, so the work ends in a later pass.
-        if behind == self.caught.behind || (behind.is_some() && self.session.tool_editing()) {
+        if behind == self.caught.behind {
             return;
         }
-        let ends = behind.is_some() && canvas::busy_tool(self);
+        if behind.is_some() && self.session.tool_editing() {
+            // No canvas checks on the edit the tool computes on another thread, or makes the input held for it.
+            ctx.request_repaint_after(Duration::from_millis(16));
+            let polled = guard::catch_panic_unlogged(|| {
+                let r = self.session.tool_poll(self.view_info(), false);
+                canvas::apply_requests(self, r);
+            });
+            if let Err(msg) = &polled {
+                self.caught_panic(msg);
+            }
+            if self.session.tool_editing() {
+                // An edit whose check panicked is not checked on again: it would panic in each pass.
+                if polled.is_err() {
+                    self.caught.behind = behind;
+                }
+                return;
+            }
+        }
+        let ends = behind.is_some() && (canvas::busy_tool(self) || self.session.pointer_held());
         self.caught.behind = behind;
         if ends {
             self.end_canvas_work();
@@ -114,9 +135,10 @@ impl VectorcraftApp {
         }
     }
 
-    /// The current document's part, while a part that stopped shows its error in place of the document's canvas.
+    /// The current document's part, while the window or a part that stopped shows its error in place of the document's
+    /// canvas.
     fn part_behind_an_error(&self) -> Option<String> {
-        if self.caught.parts.is_empty() || !doc_windows::current_stopped(self) {
+        if (self.caught.parts.is_empty() && !self.window_stopped()) || !doc_windows::current_stopped(self) {
             return None;
         }
         doc_windows::current(self).map(|w| doc_windows::window_part(self, w))
@@ -185,9 +207,6 @@ impl VectorcraftApp {
             None => self.caught.window = Some(error),
         }
         self.end_canvas_work();
-        if !self.session.tool_editing() {
-            self.caught.behind = self.part_behind_an_error();
-        }
         self.caught.failed = 0;
     }
 
@@ -217,15 +236,20 @@ impl VectorcraftApp {
         }
     }
 
-    /// Ends the press the tool has, and what it started between presses when the current document's canvas stopped: the
-    /// canvas may not draw again, a save waits for what the tool has open in its document, and the shortcuts wait for a
-    /// busy tool.
+    /// Ends the press the canvas gave the tool, and when the current document's canvas stopped, a client's press and what
+    /// the tool started between presses: the canvas may not draw again, a save waits for what the tool has open in its
+    /// document, and the shortcuts wait for a busy tool. While the tool computes an edit, the work behind an error waits
+    /// for it, and a later pass ends it ([`Self::end_work_behind_an_error`]).
     pub(crate) fn end_canvas_work(&mut self) {
+        let part = self.part_behind_an_error();
+        let ends = part.is_some() && !self.session.tool_editing();
+        self.caught.behind = part.filter(|_| ends);
         let ended = guard::catch_panic_unlogged(|| {
-            if self.canvas.grab.is_some() {
+            // A client's press sets no grab. It is dropped, since the Pen's Escape keeps the anchor being placed.
+            if self.canvas.grab.is_some() || (ends && self.session.pointer_held()) {
                 canvas::drop_press(self);
             }
-            if canvas::busy_tool(self) && doc_windows::current_stopped(self) {
+            if ends && canvas::busy_tool(self) {
                 canvas::end_picks(self);
             }
         });

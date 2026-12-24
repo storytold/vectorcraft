@@ -164,6 +164,29 @@ fn a_panel_that_panics_in_each_frames_first_pass_stops() {
     assert!(window.paints("Under it"), "the rest of the window draws");
 }
 
+/// A panel whose first pass of each frame is whole but discarded, and whose second one panics, stops as well: no frame
+/// was whole.
+#[test]
+fn a_panel_that_panics_after_a_discarded_pass_stops() {
+    let fails = Rc::new(Cell::new(false));
+    let discarded = Rc::new(Cell::new(0));
+    let (failing, counted) = (Rc::clone(&fails), Rc::clone(&discarded));
+    let mut window = Window::new(move |app, ui| {
+        dock_part(app, ui, "layers", |_, ui| {
+            if failing.get() {
+                assert!(ui.ctx().current_pass_index() == 0, "the second pass failed");
+                ui.ctx().request_discard("the panel lays out again");
+                counted.set(counted.get() + usize::from(ui.ctx().will_discard()));
+            }
+        });
+    });
+    fails.set(true);
+    assert_eq!(window.caught_in(5), ["the second pass failed", "the second pass failed"], "the body fails in two frames");
+    assert_eq!(discarded.get(), 2, "the first pass of both frames was whole and discarded");
+    assert!(window.app.borrow().caught.stopped("layers"));
+    assert!(window.paints("Under it"), "the rest of the window draws");
+}
+
 /// A tool rail that panics in each pass stops alone, and its button runs it again.
 #[test]
 fn a_rail_that_keeps_panicking_stops_until_its_button_is_pressed() {
@@ -301,6 +324,75 @@ fn a_document_that_stops_ends_a_circle_with_a_typed_value() {
     let mut app = window.app.borrow_mut();
     crate::shortcuts::run_fired(&mut app, &ctx, &key);
     assert!(!busy_tool(&app) && app.session.tool_id() == "selection", "a key ends what the client left, and runs");
+}
+
+/// How many objects the first layer of the current document holds.
+fn art(app: &VectorcraftApp) -> usize {
+    app.session.active().and_then(|doc| doc.doc.layers[0].children()).map_or(0, Vec::len)
+}
+
+/// A press a client holds is dropped when its document stops: the anchor the Pen was placing is not kept, and the Slice
+/// tool, whose Escape leaves a press that has not dragged, is free.
+#[test]
+fn a_document_that_stops_drops_the_press_a_client_holds() {
+    for (tool, drawn) in [("pen", 1), ("slice", 0)] {
+        let fails = Rc::new(Cell::new(false));
+        let failing = Rc::clone(&fails);
+        let mut window = Window::new(move |app, ui| {
+            let part = crate::doc_windows::docked_part(app);
+            dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
+        });
+        {
+            let mut app = window.app.borrow_mut();
+            app.select_tool(tool);
+            let view = app.view_info();
+            dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 100.0, 100.0), view);
+            assert!(app.canvas.grab.is_none() && app.session.pointer_held() && busy_tool(&app), "{tool}: the client holds the press");
+            assert_eq!(art(&app), drawn, "{tool}: what the press shows");
+        }
+        fails.set(true);
+        assert_eq!(window.caught_in(4), ["the document failed", "the document failed"], "{tool}: the document runs twice");
+        let app = window.app.borrow();
+        assert_eq!(art(&app), 0, "{tool}: what the press showed is gone with it");
+        assert!(!app.session.pointer_held() && !app.session.in_interaction() && !busy_tool(&app), "{tool}: the tool holds nothing");
+    }
+}
+
+/// The window stops while the Shape Builder computes a merge on another thread, with a client's next press waiting for
+/// it: the merge is applied, and the press ends.
+#[test]
+fn a_window_that_stops_applies_the_edit_a_tool_computes_and_ends_the_press_after_it() {
+    let fails = Rc::new(Cell::new(false));
+    let failing = Rc::clone(&fails);
+    let mut window = Window::new(move |_, _| assert!(!failing.get(), "the window failed"));
+    {
+        let mut app = window.app.borrow_mut();
+        // Enough segments for the merge to run on another thread.
+        for k in 0..40 {
+            app.run("shape.rectangle", serde_json::json!({"x": 10 * k, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app.run("select.all", serde_json::json!({})).unwrap();
+        app.select_tool("shapeBuilder");
+        let view = app.view_info();
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 15.0, 10.0), view);
+        app.session.tool_poll(view, true).unwrap();
+        click(&mut app, 15.0, 10.0);
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 105.0, 10.0), view);
+        assert!(app.session.tool_editing() && !app.session.pointer_held(), "the press waits for the merge");
+    }
+    fails.set(true);
+    assert_eq!(window.caught_in(4), ["the window failed", "the window failed"], "the content runs twice");
+    {
+        // Waits for the merge and applies it, unless a frame did.
+        let mut app = window.app.borrow_mut();
+        let view = app.view_info();
+        app.session.tool_poll(view, true).unwrap();
+    }
+    assert_eq!(window.caught_in(2), Vec::<String>::new());
+    let app = window.app.borrow();
+    assert_eq!(art(&app), 41, "the click before the stop merged");
+    assert!(!app.session.tool_editing(), "no press waits for the merge");
+    assert!(!app.session.pointer_held() && !busy_tool(&app), "the press after it ended");
 }
 
 /// The canvas panel stops while the current document shows in a floating window: what the tool started there goes on.
