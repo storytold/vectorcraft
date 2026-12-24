@@ -540,6 +540,9 @@ More about installed fonts:
 - **Remove**, and **Remove Installed Font** in the menu, take the font out of the store at once when no open document
   uses it. When type in open documents is set in it, also by its full or PostScript name, a question names up to ten
   of those documents first.
+- Quit waits for an install or a removal that you asked for. **Quit Without Waiting** gives it 2 seconds. One that has
+  not begun to change the store by then is stopped, and the store stays as it is. The app waits up to 10 more seconds
+  for one that has begun.
 - Type set in the font is laid out again after an install, an update or a removal, without an undo step and without
   marking the document as changed.
 - A change that a dialog previews is left out until you confirm it.

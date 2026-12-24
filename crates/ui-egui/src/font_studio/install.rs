@@ -597,6 +597,10 @@ fn step(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, aske
         if asked == Asked::Cancel {
             if let Some(running) = studio.install.running.as_ref().filter(|running| !running.automatic && running.work != Work::Removing) {
                 running.cancel.cancel();
+                if !running.cancel.is_cancelled() {
+                    // The font is being written.
+                    return;
+                }
                 studio.install.starts = true;
                 // Cancel loses the focus while it waits for the job.
                 let focused = ctx.memory(|memory| memory.focused());
@@ -751,7 +755,8 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     // Type in the drawing keeps the fonts next to its file until the build is done, also when the drawing closes.
     let document_fonts = state.document_fonts();
     let updated = studio.install.installed(&fonts, &studio.family, studio.features.style);
-    let cancel = Cancel::new();
+    // Once the store is written, neither Cancel nor Quit Without Waiting stops a job that was asked for.
+    let cancel = if automatic { Cancel::new() } else { Cancel::with_commit_notification(|| {}) };
     let ticket = Arc::new(Ticket(automatic.then(|| cancel.clone())));
     let font = studio.font();
     let last = studio.install.last.get(&font).cloned();
@@ -784,15 +789,18 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     let lost = Box::new(move |app: &mut VectorcraftApp| {
         lost.finish(app, Err(Failure::other(tl_later!("The font could not be installed or removed.").into())), None);
     });
+    let stop = report.cancel.clone();
     let work = move || -> crate::background::Lookup {
         let _document_fonts = document_fonts;
         // The fingerprint of the build, once the store has it.
         let mut stored = None;
         let result = if job == Job::Remove {
-            match fonts.remove(caller, &settings.family, settings.features.style) {
+            match fonts.remove_with_cancel(caller, &settings.family, settings.features.style, &report.cancel) {
+                // Only Quit Without Waiting stops a removal, and nothing shows a result any more.
+                Ok(false) => return Box::new(|_: &mut VectorcraftApp| {}),
                 // Another app removed it first.
                 Err(error) if error == vectorcraft_engine::font_install::NOT_INSTALLED => Ok(Done::Removed),
-                removed => removed.map(|()| Done::Removed).map_err(Failure::other),
+                removed => removed.map(|_| Done::Removed).map_err(Failure::other),
             }
         } else {
             let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
@@ -837,7 +845,7 @@ fn start(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFonts>, jo
     if automatic {
         crate::background::look_up(app, "vectorcraft-font-install", lost, work);
     } else {
-        crate::background::look_up_to_the_end(app, "vectorcraft-font-install", lost, work);
+        crate::background::look_up_to_the_end(app, "vectorcraft-font-install", lost, stop, work);
     }
 }
 
@@ -1985,6 +1993,44 @@ mod tests {
         crate::background::wait_before_quit(&mut panel.app());
         assert!(fonts.installed("Proof", Style::Regular));
         assert_eq!(panel.app().ui.status, "The font was installed.");
+    }
+
+    /// Quit Without Waiting stops a job that has not begun to write, and the store stays as it is.
+    #[test]
+    fn quit_without_waiting_stops_a_job_before_it_writes() {
+        for name in ["Install", "Remove"] {
+            let (mut panel, fonts, _dir) = window();
+            if name == "Remove" {
+                click(&mut panel, "Install");
+            }
+            let store = || (fonts.generation(), fonts.installed("Proof", Style::Regular));
+            let before = store();
+            let held = fonts.take_turn();
+            press(&mut panel, name);
+            assert!(updating(&panel), "{name}");
+            crate::background::wait_awaited_within(&mut panel.app(), std::time::Duration::ZERO);
+            drop(held);
+            crate::background::wait_lookups(&mut panel.app());
+            assert_eq!(store(), before, "{name}");
+        }
+    }
+
+    /// Cancel does not stop an install that writes the store already, and the status line does not say that it does.
+    #[test]
+    fn cancel_leaves_an_install_that_writes() {
+        let (mut panel, fonts, _dir) = window();
+        let held = fonts.take_turn();
+        press(&mut panel, "Install");
+        // As when the store begins to write.
+        let running = panel.app().ui.font_studio.as_ref().unwrap().install.running.clone().unwrap();
+        assert!(running.cancel.begin_commit());
+        drop(running);
+        press(&mut panel, "Cancel");
+        assert!(panel.shows("Installing Proof…") && !panel.shows("Canceling…"));
+        drop(held);
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        assert!(fonts.installed("Proof", Style::Regular));
     }
 
     /// Two drawings hold two styles of a family, and the updates of one leave the other's font.

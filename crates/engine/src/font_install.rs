@@ -367,19 +367,31 @@ impl OwnFonts {
 
     /// Removes the installed `style` of `family`; the family's other styles stay. It blocks.
     pub fn remove(&self, caller: Caller, family: &str, style: Style) -> Result<(), String> {
+        self.remove_with_cancel(caller, family, style, &Cancel::new()).map(|_| ())
+    }
+
+    /// [`Self::remove`] that `cancel` stops until the store is asked to take the font out: a wait for another app that
+    /// keeps the store locked is part of the removal then. → whether the font was removed.
+    pub fn remove_with_cancel(&self, caller: Caller, family: &str, style: Style, cancel: &Cancel) -> Result<bool, String> {
         let store = self.store(caller)?;
         let _turn = self.take_turn();
         if !store.dir().is_dir() {
             return Err(NOT_INSTALLED.to_owned());
         }
-        let _lock = lock(store.dir(), &Cancel::new()).map_err(|error| format!("The font could not be removed.\n{error}"))?;
+        let Some(_lock) = lock(store.dir(), cancel).map_err(|error| format!("The font could not be removed.\n{error}"))? else {
+            return Ok(false);
+        };
         let files = own_family(store, family)?.map(|installed| files_of(&installed, family, style)).unwrap_or_default();
         if files.is_empty() {
             return Err(NOT_INSTALLED.to_owned());
         }
-        let result = store.remove_files(&source()?, family.trim(), &files);
+        let source = source()?;
+        if !cancel.begin_commit() {
+            return Ok(false);
+        }
+        let result = store.remove_files(&source, family.trim(), &files);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        result.map_err(|error| match error {
+        result.map(|()| true).map_err(|error| match error {
             Error::NotInstalled(_) => NOT_INSTALLED.to_owned(),
             Error::NotAllowed => ONLY_THE_PERSON.to_owned(),
             error => format!("The font could not be removed.\n{error}"),
