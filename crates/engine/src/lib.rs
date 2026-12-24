@@ -461,6 +461,10 @@ pub struct Session {
     /// `links.relink` refuses a file that holds no image before the document changes, setting it to
     /// `Some(false)`; `None` otherwise.
     pub(crate) image_only: std::cell::Cell<Option<bool>>,
+    /// While a script places a file as a group of vector art: `Some(true)`, and `file.place` refuses
+    /// a file before the document changes when it holds an image or text, setting this to
+    /// `Some(false)`, or when its first page or artboard shows no art; `None` otherwise.
+    pub(crate) vector_only: std::cell::Cell<Option<bool>>,
     /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
     /// the command loads the place cursor with instead of reading them; `None` otherwise.
     pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,
@@ -621,6 +625,9 @@ pub struct Session {
     /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
     /// press ends.
     pub(crate) ended_gesture: bool,
+    /// The press under way, from its press to its release, also after a move that shows the button
+    /// was let go elsewhere ([`Self::pointer_held`] is false from there on).
+    pub(crate) press_drag: Option<tooling::PressDrag>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,

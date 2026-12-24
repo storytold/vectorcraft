@@ -263,7 +263,7 @@ impl Session {
         if self.depth == 0
             && let Some(uid) = self.active().map(|st| st.uid)
             && self.font_reflow_selection_lost.contains(&uid)
-            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+            && (cmd::changes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {
@@ -647,7 +647,7 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = unchanged_font_settings(id, &r);
+        let unchanged_settings = unchanged_font_settings(id, &r) || (id == cmd::newtype::ID && cmd::newtype::only_reads(params));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled

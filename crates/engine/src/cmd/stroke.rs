@@ -477,8 +477,8 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     {
         s.choose_new_art_weight(w);
     }
-    if new_art && let Some(st) = s.new_art_stroke_mut() {
-        set(st);
+    if new_art {
+        s.edit_new_art_stroke(set);
     }
     Ok(json!({"objects": ids.iter().collect::<std::collections::BTreeSet<_>>().len()}))
 }
@@ -1059,11 +1059,8 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     // The art of a graph design in a series keeps the design's stroke.
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;
     // As stroke.set: with nothing selected, for the next object drawn.
-    if new_art
-        && (scale.is_some() || swap || flip.is_some())
-        && let Some(st) = s.new_art_stroke_mut()
-    {
-        arrows_and_profile(st);
+    if new_art && (scale.is_some() || swap || flip.is_some()) {
+        s.edit_new_art_stroke(arrows_and_profile);
     }
     let of = super::appearance::reference_of(s, p, &ids, item, C)?;
     edit_items(s, &ids, item, of, C, "Stroke", false, |n, index| {

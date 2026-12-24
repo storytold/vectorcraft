@@ -665,7 +665,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let (character, paragraph) = (group_on(app, "character"), group_on(app, "paragraph"));
     let typed = (character || paragraph) && crate::panels::character::text_style(app).is_some();
-    if typed && character {
+    // With a Type tool and no type selected, the Character group shows the settings new type gets.
+    let type_tool = crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id());
+    let new_type = character && !typed && type_tool && crate::panels::character::sets_new_type(app);
+    if (typed && character) || new_type {
         ranked(ui, rank::TYPE, |ui| {
             crate::panels::character::control_bar(app, ui);
         });
@@ -686,9 +689,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         return;
     }
+    let type_groups = typed || new_type || vertical;
     if group_on(app, "alignDistribute") {
         // After the type groups, the Align buttons take their rank and, coming last, leave first.
-        let rank = if typed || vertical { rank::TYPE } else { rank::GROUP };
+        let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
     if transform {
@@ -701,8 +705,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             position.position = true;
             size.size = true;
             // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
-            let [reference_rank, position_rank, size_rank] =
-                if typed || vertical { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
+            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
             let groups = [
                 ("transform-reference", reference_rank, reference),
                 ("transform-position", position_rank, position),

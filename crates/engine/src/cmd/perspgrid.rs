@@ -594,6 +594,8 @@ impl Session {
     pub(crate) fn plane_widget_pointer(&mut self, ev: &PointerEvent, view: crate::ViewInfo) -> Option<Result<Vec<crate::UiRequest>>> {
         match ev.kind {
             PointerKind::Down => {
+                // A press on the widget whose release never came is over.
+                self.plane_widget_press = false;
                 let w = self.prefs.perspective_widget;
                 let st = self.active().filter(|_| w.show)?;
                 let g = PerspectiveGrid::current(&st.doc);
@@ -602,12 +604,15 @@ impl Session {
                 }
                 let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
                 let hit = g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, ev.pos)?;
+                // The tool sees neither this press nor its release.
+                let released = self.release_lost_press(view);
+                self.pointer_held = true;
                 self.plane_widget_press = true;
                 let r = match hit {
                     WidgetHit::Plane(plane) => self.execute("perspective.plane.set", &json!({ "plane": plane.id() })),
                     WidgetHit::HideGrid => self.execute("perspective.grid.show", &json!({ "visible": false })),
                 };
-                Some(r.map(|_| vec![]))
+                Some(r.and(released))
             }
             PointerKind::Drag if self.plane_widget_press => Some(Ok(vec![])),
             PointerKind::Up if std::mem::take(&mut self.plane_widget_press) => Some(Ok(vec![])),
