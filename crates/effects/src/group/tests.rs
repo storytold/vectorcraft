@@ -2166,17 +2166,19 @@ fn the_images_in_live_objects_in_a_symbol_share_one_total() {
     }
 }
 
-/// The images in the repeats with effects of a repeat without effects share one total, on the canvas and
-/// in an opacity mask, whether or not a limit is charged for the mask: with room for the art of one image,
-/// the other keeps its own effect.
+/// The images in the repeats with effects of a repeat without geometry effects share one total when that
+/// repeat has a raster effect, on the canvas, and when it is the art of an opacity mask that the effects
+/// around the mask reshape, whether or not a limit is charged for the mask: with room for the art of one
+/// image, the other keeps its own effect.
 #[test]
 fn the_images_in_the_live_members_of_a_plain_live_object_share_one_total() {
     let doc = doc_with_symbols(vec![]);
     let plain = one_cell(Node::group(NodeId(10), images_in_repeats()));
-    let canvas = || crate::reshape::evaluated(Some(&doc), &plain);
+    let feathered = with_effect(plain.clone(), effect("stylize.feather", serde_json::json!({"radius": 5})));
+    let raster = || crate::outline_art(Some(&doc), &feathered, None).unwrap();
     let mask = || crate::reshape::outlined_mask_art(Some(&doc), &plain, None);
     let charged_mask = || crate::reshape::outlined_mask_art(Some(&doc), &plain, Some(&|_| true));
-    let cases: [(&str, &dyn Fn() -> Node); 3] = [("canvas", &canvas), ("mask", &mask), ("charged mask", &charged_mask)];
+    let cases: [(&str, &dyn Fn() -> Node); 3] = [("raster effect", &raster), ("mask", &mask), ("charged mask", &charged_mask)];
     for (what, drawn) in cases {
         let left = |room: u64| images_and_effects(&starting_with_placed_room(room, drawn));
         assert_eq!(left(crate::SYMBOL_ART_MAX_NODES), (2, 0), "{what}: room for both");
@@ -2235,10 +2237,9 @@ fn the_images_in_the_live_members_of_a_pathfinder_operand_share_one_total() {
     }
 }
 
-/// The images in the live objects that a distorted Repeater copies share one total with the art its
-/// boundary's effects reshape: with room for the art of one image, the others keep their own effect. The
-/// same goes for such a Repeater with a raster effect in a symbol whose instance takes part in a
-/// Pathfinder operation.
+/// The images in the live objects that a distorted Repeater with a raster effect copies share one total
+/// with the art its boundary's effects reshape, on the canvas and in a symbol whose instance takes part in
+/// a Pathfinder operation: with room for the art of one image, the others keep their own effect.
 #[test]
 fn the_images_in_the_live_members_of_a_distorted_repeater_share_one_total() {
     let copied = Node::group(NodeId(10), images_in_repeats());
@@ -2249,10 +2250,10 @@ fn the_images_in_the_live_members_of_a_distorted_repeater_share_one_total() {
     let effects = vec![effect("distort.transform", serde_json::json!({"moveH": 20}))];
     grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
     let repeater = Node::new(NodeId(30), NodeKind::Repeat(spec));
-    let feathered = with_effect(repeater.clone(), effect("stylize.feather", serde_json::json!({"radius": 5})));
-    let doc = doc_with_symbols(vec![("outer", Node::group(NodeId(20), vec![Arc::new(feathered)]))]);
+    let feathered = with_effect(repeater, effect("stylize.feather", serde_json::json!({"radius": 5})));
+    let doc = doc_with_symbols(vec![("outer", Node::group(NodeId(20), vec![Arc::new(feathered.clone())]))]);
     let hook = |c: &Node| crate::outline_object(Some(&doc), c);
-    let canvas = || crate::outline_art(Some(&doc), &repeater, None).unwrap();
+    let canvas = || crate::outline_art(Some(&doc), &feathered, None).unwrap();
     let operand = || plain_instance_art(Some(&doc), &instance_of(8, "outer"), &hook, &SymbolNodes::default()).unwrap();
     let cases: [(&str, &dyn Fn() -> Node); 2] = [("canvas", &canvas), ("Pathfinder operand", &operand)];
     for (what, drawn) in cases {

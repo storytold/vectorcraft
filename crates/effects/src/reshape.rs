@@ -622,7 +622,8 @@ fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
 /// Held while `n` is evaluated and, where the effects of the objects in it are applied after that, until
 /// they are. `None` for a placed document without geometry effects: the images in its file take no room
 /// from its symbol instances, which all stay instances once their count refuses one
-/// ([`crate::placed::file_art`]).
+/// ([`crate::placed::file_art`]). A caller that evaluates `n` one level at a time
+/// ([`crate::expand_live_for_drawing`]) holds no such total: each live object in `n` has its own.
 fn live_total(n: &Node) -> Option<crate::group::PlacedTotal> {
     let apart = matches!(n.kind, NodeKind::PlacedDocument(_)) && geometry_effects(n).is_empty();
     if vectorcraft_doc::live::is_live(n) && !apart { crate::group::PlacedTotal::enter() } else { None }
