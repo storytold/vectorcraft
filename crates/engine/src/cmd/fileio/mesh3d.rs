@@ -116,12 +116,14 @@ pub(crate) fn mesh_file_names(stem: &str, format: &str, images: &[bool]) -> Resu
 
 /// A picture painted on one part of a 3D object ([`SolidMesh`]): a PNG, and for each corner of the
 /// part's mesh where it falls on the picture (0 to 1 across from the left, 0 to 1 down from the
-/// top). `opacity` is a grayscale PNG of the picture's alpha when some of it is not opaque.
+/// top). `opacity` is a grayscale PNG of the picture's alpha when some of it is not opaque. `map_art`:
+/// the picture shows the symbol that Map Art maps onto the part, over its surface laid out flat.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Texture {
     pub png: Arc<Vec<u8>>,
     pub opacity: Option<Arc<Vec<u8>>>,
     pub uv: Vec<[f64; 2]>,
+    pub map_art: bool,
 }
 
 /// A distinct picture of a 3D object: the PNG and its opacity map.
@@ -638,6 +640,7 @@ pub(crate) fn textures<'a>(
         let read = g.map_or_else(Vec::new, |g| vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g));
         let on_face: Vec<&MappedGraphic> = g.into_iter().flat_map(|g| g.graphics.iter().filter(|m| m.face == g.face)).collect();
         let map = g.and_then(mapped);
+        let map_art = map.is_some();
         let (opacity, object) = g.map(|g| (g.opacity, g.object)).or(paint.map(|p| (p.opacity, p.object))).unwrap_or((1.0, 1.0));
         let colors = (part.color, opacity, object);
         let center = g.map_or(craft_geom::Point::ZERO, |g| g.center);
@@ -663,7 +666,7 @@ pub(crate) fn textures<'a>(
                 if graphics || paint.is_some() {
                     if budget.draw(u64::from(w) * u64::from(h), graphics) {
                         let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
-                        let (png, opacity) = picture(doc, renderer, (colors, paint, map.is_some()), art, (frame, scale), (w, h))?;
+                        let (png, opacity) = picture(doc, renderer, (colors, paint, map_art), art, (frame, scale), (w, h))?;
                         let bytes = png.len().saturating_add(opacity.as_ref().map_or(0, |o| o.len()));
                         if budget.keep(bytes, graphics) {
                             made = Some((png, opacity));
@@ -686,7 +689,7 @@ pub(crate) fn textures<'a>(
         let art = g.map(|g| &g.art).or(part.paint.as_ref().map(|p| &p.art));
         out.push(png.zip(art).map(|((png, opacity), art)| {
             let uv = art.iter().map(|p| [(p.x - frame.x0) * scale / f64::from(w), (p.y - frame.y0) * scale / f64::from(h)]).collect();
-            Texture { png, opacity, uv }
+            Texture { png, opacity, uv, map_art }
         }));
     }
     Ok(out)
