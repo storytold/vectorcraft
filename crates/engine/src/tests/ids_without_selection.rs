@@ -371,6 +371,7 @@ fn ids_cases(d: u64) -> Vec<(&'static str, &'static str, serde_json::Value, Unse
     vec![
         ("appearance.copyFrom", "ids", json!({ "source": d }), Selected),
         ("edit.colors.invert", "ids", json!({}), Selected),
+        ("edit.colors.toCMY", "ids", json!({}), Selected),
         ("edit.colors.toCMYK", "ids", json!({}), Selected),
         ("edit.colors.toGrayscale", "ids", json!({}), Selected),
         ("edit.colors.toIndexed", "ids", json!({}), Selected),
