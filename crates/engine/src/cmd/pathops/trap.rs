@@ -70,7 +70,7 @@ fn stay_outside(n: &Node) -> bool {
 struct Object {
     /// Its [`Step`]s, from its top-level layer to the object itself.
     place: Vec<usize>,
-    /// Which of those is the selected object.
+    /// Which of those is the selected object, or the group around a selected one that is not drawn.
     root: usize,
 }
 
@@ -105,7 +105,8 @@ fn shared(a: &[usize], b: &[usize]) -> usize {
 impl TrapArt {
     /// The shown shapes of `roots`, objects in paint order. The clipping path of a clip group is not
     /// among them, nor are the source shapes of a Shaper Group, which are not drawn: not even when a
-    /// root is one of them or lies inside one.
+    /// root is one of them or lies inside one. The group around it then counts as the selected object
+    /// that traps go above.
     pub(super) fn of(d: &Document, roots: &[NodeId]) -> Result<Self> {
         let mut art = TrapArt::default();
         let mut known: HashMap<NodeId, usize> = HashMap::new();
@@ -117,24 +118,39 @@ impl TrapArt {
                 let around = place.last().copied();
                 place.push(*known.entry(a.id).or_insert_with(|| art.holder(d, a, around)));
             }
-            let undrawn = place.iter().zip(&up).zip(up.iter().skip(1).copied().chain([n])).any(|((step, holder), member)| {
+            let undrawn = place.iter().zip(&up).zip(up.iter().skip(1).copied().chain([n])).position(|((step, holder), member)| {
                 let sources = holder.children().filter(|_| holder.extras().shaper.is_some()).and_then(|c| c.first());
                 let clip = art.steps.get(*step).and_then(|s| s.clip.as_ref());
                 sources.into_iter().chain(clip).any(|c| c.id == member.id)
             });
-            if !undrawn {
-                let root = place.len();
-                art.add(d, n, &mut place, root);
+            match undrawn {
+                Some(holder) => {
+                    place.truncate(holder + 1);
+                    art.object_at(&place, holder, vec![]);
+                }
+                None => {
+                    let root = place.len();
+                    art.add(d, n, &mut place, root);
+                }
             }
         }
         Ok(art)
     }
 
-    /// The step of `n`, which holds a selected object and is directly in step `around`. A clipping
-    /// path in an object whose live Pathfinder effect combines its members is one of the shapes it
-    /// combines, and clips nothing.
+    /// Does a live Pathfinder effect of `step`, or of an object around it, combine its members?
+    fn combines(&self, step: Option<usize>) -> bool {
+        step.and_then(|s| self.steps.get(s)).is_some_and(|s| s.combined)
+    }
+
+    /// The step of `n`, which holds a selected object and is directly in step `around`.
     fn holder(&mut self, d: &Document, n: &Node, around: Option<usize>) -> usize {
-        let combined = around.and_then(|s| self.steps.get(s)).is_some_and(|s| s.combined) || operated_leaves(d, n).is_some();
+        let combined = self.combines(around) || operated_leaves(d, n).is_some();
+        self.step(n, combined)
+    }
+
+    /// The step of `n`. `combined` is whether a live Pathfinder effect combines its members: a
+    /// clipping path among them is then one of the shapes the effect combines, and clips nothing.
+    fn step(&mut self, n: &Node, combined: bool) -> usize {
         let mut step = Step::of(n);
         if combined {
             (step.combined, step.clip) = (true, None);
@@ -143,14 +159,18 @@ impl TrapArt {
         self.steps.len() - 1
     }
 
-    fn step(&mut self, n: &Node) -> usize {
-        self.steps.push(Step::of(n));
-        self.steps.len() - 1
+    /// Adds an object with `shapes` at `place`, whose selected object is at `root` in it.
+    fn object_at(&mut self, place: &[usize], root: usize, shapes: Vec<Node>) {
+        let object = self.objects.len();
+        self.topmost.extend(place.iter().map(|s| Some(*s)).chain([None]).map(|s| (s, object)));
+        self.shapes.extend(shapes.into_iter().map(|s| (s, object)));
+        self.objects.push(Object { place: place.to_vec(), root });
     }
 
     /// Adds `n`, which is in the last step of `place`.
     fn add(&mut self, d: &Document, n: &Node, place: &mut Vec<usize>, root: usize) {
-        place.push(self.step(n));
+        let combined = self.combines(place.last().copied());
+        place.push(self.step(n, combined));
         let hook = |c: &Node| effects::outline_object(Some(d), c);
         let mut shapes = vec![];
         if !n.visible {
@@ -165,7 +185,11 @@ impl TrapArt {
             shapes.push(area);
         } else if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &n.kind {
             let before = self.objects.len();
-            for (_, c) in children.iter().enumerate().filter(|(i, c)| takes_offsets(n, *i, c, true)) {
+            // The source shapes of a Shaper Group are not drawn even where a clipping path is.
+            let shown = |i: usize, c: &Node| {
+                if combined { c.visible && !(i == 0 && n.extras().shaper.is_some()) } else { takes_offsets(n, i, c, true) }
+            };
+            for (_, c) in children.iter().enumerate().filter(|(i, c)| shown(*i, c)) {
                 self.add(d, c, place, root);
             }
             if self.objects.len() > before {
@@ -173,13 +197,12 @@ impl TrapArt {
                 return;
             }
             // A group with nothing to trap can still be the topmost selected object.
+        } else if combined && matches!(n.kind, NodeKind::Path { clipping: true, guide: false, .. }) {
+            shapes.push(n.clone());
         } else {
             leaves(n, &mut shapes);
         }
-        let object = self.objects.len();
-        self.topmost.extend(place.iter().map(|s| Some(*s)).chain([None]).map(|s| (s, object)));
-        self.shapes.extend(shapes.into_iter().map(|s| (s, object)));
-        self.objects.push(Object { place: place.clone(), root });
+        self.object_at(place, root, shapes);
         place.pop();
     }
 

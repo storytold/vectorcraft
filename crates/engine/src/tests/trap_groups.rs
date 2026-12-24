@@ -389,6 +389,59 @@ fn clipping_shapes_that_an_effect_combines_make_traps_when_selected_themselves()
     assert_eq!(top(&s), [outer, new[0]]);
 }
 
+/// A clip group inside a group with a live Pathfinder effect, which combines the clipping path with
+/// the other members: a clipping path that is one path makes traps when it is selected itself, and any
+/// clipping path does when its clip group is selected.
+#[test]
+fn a_clipping_path_that_an_effect_combines_makes_traps_with_its_clip_group() {
+    let cases = [("path itself", false, false), ("clip group of a path", false, true), ("clip group of a group", true, true)];
+    for (name, grouped, selects_group) in cases {
+        let mut s = session();
+        let [yellow, blue] = pair(&mut s);
+        let mask = if grouped { made(&mut s, "object.group", &[yellow, blue]) } else { blue };
+        let red = rect(&mut s, Rect::new(80.0, 20.0, 95.0, 80.0), RED);
+        let clip = made(&mut s, "object.group", &[mask, red]);
+        change(&mut s, clip, |g| {
+            g.set_clips(true);
+            if !grouped {
+                g.children_mut().unwrap().iter_mut().take(1).for_each(|c| std::sync::Arc::make_mut(c).set_clipping_path(true));
+            }
+        });
+        assert_eq!(node(&s, blue).is_clipping_path(), !grouped, "{name}");
+        let outer = made(&mut s, "object.group", &[clip]);
+        change(&mut s, outer, |g| effect(g, "pathfinder.merge", json!({})));
+
+        let ids = if selects_group { vec![clip] } else { vec![blue, red] };
+        let new = trap(&mut s, &ids);
+        assert_eq!(top(&s).last(), Some(&new[0]), "{name}");
+        assert!(top(&s).contains(&outer), "{name}");
+        let made: Vec<Rect> = traps(&s, new[0]).iter().filter_map(|t| t.geometric_bounds()).collect();
+        let edges = if grouped { vec![50.0, 80.0] } else { vec![80.0] };
+        for edge in edges {
+            assert!(made.iter().any(|b| b.x0 < edge + 0.1 && b.x1 > edge - 0.1), "{name}: no trap at the edge at {edge}: {made:?}");
+        }
+    }
+}
+
+/// A selected clipping path or Shaper source makes no traps, but when it is the topmost selected object
+/// the traps go above the group around it, so the art below that group doesn't cover them.
+#[test]
+fn traps_go_above_the_group_around_an_undrawn_selected_shape() {
+    for name in ["clipping path", "shaper source"] {
+        let mut s = session();
+        let [yellow, blue] = pair(&mut s);
+        let between = rect(&mut s, Rect::new(10.0, 10.0, 90.0, 90.0), RED);
+        let undrawn = rect(&mut s, Rect::new(0.0, 0.0, 5.0, 5.0), RED);
+        let drawn = rect(&mut s, Rect::new(0.0, 0.0, 5.0, 5.0), RED);
+        let group = made(&mut s, "object.group", &[undrawn, drawn]);
+        change(&mut s, group, |g| if name == "clipping path" { g.set_clips(true) } else { g.extras_mut().shaper = Some(Box::default()) });
+
+        let new = trap(&mut s, &[yellow, blue, undrawn]);
+        assert_eq!(members(&s, group), [undrawn, drawn], "{name}");
+        assert_eq!(top(&s), [yellow, blue, between, group, new[0]], "{name}");
+    }
+}
+
 /// A blue square in the back layer and a yellow one, smaller, above it in a front layer with
 /// `look`: the layer and the two squares.
 fn layers(s: &mut Session, look: impl FnOnce(&mut Session, NodeId)) -> [NodeId; 3] {

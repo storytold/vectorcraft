@@ -11823,7 +11823,10 @@ its own shape: compound shapes, graphs and other live or generated art, and grou
 have a Pathfinder, 3D or other effect that reshapes their members, or have fills or strokes of their own and no clipping
 path. Their traps go above them, which ends isolation mode when such a group is isolated. When the topmost selected object is in a top-level layer that clips or has one of the
 other settings above, a trap in the area of art in another layer goes in the layer of that art. Clipping paths and the
-source shapes of a Shaper Group make no traps, also when they are selected themselves. These are VectorCraft's own rules.
+source shapes of a Shaper Group make no traps, also when they are selected themselves; when such a shape is the topmost
+selected object, the traps go above the group around it. A clipping path that a live Pathfinder effect of an object
+around it combines with other shapes is drawn, so the shapes in it do make traps, selected themselves or with the clip
+group they are in. These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
