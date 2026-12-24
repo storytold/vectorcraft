@@ -527,6 +527,27 @@ fn a_symbol_drawn_in_another_place_keeps_its_own_art() {
     }
 }
 
+/// Type that shows a deleted symbol inline draws nothing for it: the art made for an instance of
+/// another symbol doesn't take that name.
+#[test]
+fn art_made_for_an_instance_takes_no_name_of_a_deleted_symbol() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    let mut d = marked(blur());
+    let style = CharStyle::default();
+    let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", style.clone());
+    // The name that the first copy of "Mark" would get.
+    t.runs.push(TextRun::inline(InlineArt::new("Mark 2"), style));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    add(&mut d, text);
+    let inst = instance(&mut d, "Mark", Affine::translate((120.0, 120.0)) * Affine::scale(3.0));
+    add(&mut d, inst);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let names: Vec<&str> = flat.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 1, "one copy, {names:?}");
+    assert_ne!(names, ["Mark 2"]);
+}
+
 /// Instances of one size share the image of their effect, wherever they are.
 #[test]
 fn instances_of_one_size_share_the_images_of_their_art() {

@@ -32,7 +32,9 @@ pub(super) fn sized_symbols(doc: &Document, report: &mut FlattenReport) -> Optio
         return None;
     }
     let anchored = symbols_with(doc, &holds_anchored_paint);
-    let names = doc.symbols.iter().map(|s| s.name.clone()).collect();
+    // Type can still show a deleted symbol inline, which draws nothing: no new symbol takes its name.
+    let mut names = drawn_symbols(doc);
+    names.extend(doc.symbols.iter().map(|s| s.name.clone()));
     let mut sizing = Sizing {
         out: doc.clone(),
         imaged,
@@ -147,7 +149,8 @@ struct Sizing {
     imaged: HashSet<String>,
     /// The symbols whose images are right in one place only ([`holds_anchored_paint`]).
     anchored: HashSet<String>,
-    /// The names of all symbols, those made here included.
+    /// The names of all symbols, those made here included, and the names of deleted ones that something
+    /// still refers to.
     names: HashSet<String>,
     /// Whether the writer clips the cells of 9-slice art ([`FlattenReport::clips`]).
     clips: bool,
