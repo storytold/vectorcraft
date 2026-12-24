@@ -207,13 +207,7 @@ fn baseline(n: &Node) -> Option<f64> {
 /// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`. Nodes that show
 /// and nodes that don't are never one text object. The outlines of lines in `lines` are their
 /// strokes there, in the objects too, so that a stretched line is matched as an even one is.
-pub(super) fn text_objects(
-    nodes: &[Arc<Node>],
-    on: bool,
-    lines: &LineStrokes,
-    shown: &mut Vec<Vec<Arc<Node>>>,
-    hidden: &mut Vec<Vec<Arc<Node>>>,
-) {
+pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, lines: &LineStrokes, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
     let with_strokes: Vec<Arc<Node>>;
     let nodes = if nodes.iter().any(|n| lines.contains_key(&n.id)) {
         with_strokes = nodes.iter().map(|n| lines.get(&n.id).unwrap_or(n).clone()).collect();

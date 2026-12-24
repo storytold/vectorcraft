@@ -453,8 +453,8 @@ pub struct Brushes {
     pub patterns: Vec<PatternDef>,
     /// The image blobs the art of `patterns` shows, by key.
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The note for the brushes left out.
-    pub note: Option<String>,
+    /// The notes for the brushes left out and the Pattern brushes with settings that aren't read.
+    pub notes: Vec<String>,
 }
 
 /// The brushes of the editing data `data`, for a file whose layers aren't read (a brush library
@@ -469,7 +469,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     r.defs_only = true;
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
-    let (mut lib, unread) = r.brush_library()?;
+    let (mut lib, notes) = r.brush_library()?;
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), patterns);
     if !renamed.is_empty() {
         for a in lib.iter_mut().flat_map(|b| b.art_mut()) {
@@ -507,7 +507,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
         .chain(art_names(lib.iter().flat_map(|b| b.art())))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Brushes { brushes: lib, patterns: added, images, note: (unread > 0).then(|| brush::left_out_note(unread)) })
+    Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
 #[derive(Default)]
@@ -1441,14 +1441,16 @@ impl<'a> Reader<'a> {
         renamed
     }
 
-    /// The brushes read ([`brush::finish_brushes`]) and how many weren't; `None` when the file has
-    /// no brush objects (the document keeps the default brushes). The objects read as their drawn
-    /// look in the art the brushes use count toward the note on drawn looks, once for each art.
-    fn brush_library(&mut self) -> Option<(Vec<vectorcraft_brush::Brush>, usize)> {
+    /// The brushes read ([`brush::finish_brushes`]) and the notes for those that weren't and for the
+    /// settings that weren't; `None` when the file has no brush objects (the document keeps the
+    /// default brushes). The objects read as their drawn look in the art the brushes use count toward
+    /// the note on drawn looks, once for each art.
+    fn brush_library(&mut self) -> Option<(Vec<vectorcraft_brush::Brush>, Vec<String>)> {
         if !self.brush_objects {
             return None;
         }
         let drafts = std::mem::take(&mut self.brush_drafts);
+        let settings_unread = brush::settings_unread(&drafts, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         for (name, art) in &self.brush_art {
@@ -1456,7 +1458,15 @@ impl<'a> Reader<'a> {
                 self.drawn_looks += self.brush_art_looks.get(name).copied().unwrap_or(0);
             }
         }
-        Some((lib, left_out + self.brushes_unread))
+        let left_out = left_out + self.brushes_unread;
+        let mut notes = vec![];
+        if left_out > 0 {
+            notes.push(brush::left_out_note(left_out));
+        }
+        if settings_unread > 0 {
+            notes.push(brush::settings_unread_note(settings_unread));
+        }
+        Some((lib, notes))
     }
 
     /// Count the colors of the brush art that the brushes `lib` use after the colors read so far,
@@ -1715,6 +1725,10 @@ impl<'a> Reader<'a> {
                     link_styles(&mut pattern.art, &links, &styles, 0);
                 }
             }
+            self.dashed_type.iter_mut().for_each(|d| {
+                let links = ids.get(&d.style).map(|id| (d.slot, *id)).into_iter().collect();
+                link_styles(std::slice::from_mut(&mut d.styled), &links, &styles, 0);
+            });
             doc.graphic_styles = styles.into();
         } else if self.style_list_filled == Some(true) && !self.warnings.iter().any(|w| w == STYLES_UNREAD) {
             self.warnings.push(STYLES_UNREAD.to_string());
@@ -1730,8 +1744,9 @@ impl<'a> Reader<'a> {
             for a in brushes.iter_mut().flat_map(|(lib, _)| lib.iter_mut().flat_map(|b| b.art_mut())) {
                 vectorcraft_doc::swatches::map_node_solid_paints(a, &mut follow);
             }
-            for w in &mut self.warped_type {
-                vectorcraft_doc::swatches::map_node_solid_paints(&mut w.look, &mut follow);
+            let dashed = self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled));
+            for look in self.warped_type.iter_mut().map(|w| &mut w.look).chain(dashed) {
+                vectorcraft_doc::swatches::map_node_solid_paints(look, &mut follow);
             }
             for e in &mut self.typed_envelopes {
                 for n in e.before.iter_mut().chain(e.inner.iter_mut()) {
@@ -1740,11 +1755,9 @@ impl<'a> Reader<'a> {
             }
         }
         let mut warnings = self.warnings;
-        if let Some((lib, unread)) = brushes {
+        if let Some((lib, notes)) = brushes {
             vectorcraft_brush::store(&mut doc, &lib);
-            if unread > 0 {
-                warnings.push(brush::left_out_note(unread));
-            }
+            warnings.extend(notes);
         }
         self.drawn_looks += self.pattern_looks.values().sum::<usize>();
         if self.drawn_looks > 0 {
@@ -1799,6 +1812,8 @@ impl<'a> Reader<'a> {
             envelopes_drawn: self.envelopes_drawn,
             warped_type: super::super::envelope::WarpedType {
                 looks: self.warped_type,
+                dashed: self.dashed_type,
+                dash_checks: self.dash_checks,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,
