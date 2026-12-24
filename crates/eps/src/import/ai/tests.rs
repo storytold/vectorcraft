@@ -6496,6 +6496,79 @@ fn legacy_type_path_consumes_its_gradient_paint() {
     }
 }
 
+/// Two placements of [`pattern7`]'s "Grid" that differ in every coefficient.
+const GRID_OPS: [&str; 2] = ["25 30 1.5 .75 30 1 45 10 0 [.8 .1 -.2 1.1 4 -6]", "3 -4 1.2 .8 20 0 0 0 0 [1 0 0 1 0 0]"];
+
+/// A legacy-format file with the pattern "Grid" defined, whose layer holds `art`.
+fn legacy_grid(art: &str) -> Structure {
+    let setup = pattern7("Grid", "(0 g) @ _ &\n");
+    let r = read(type_stream7(art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup")).as_bytes());
+    r.unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Where the pattern `p` paints with is placed.
+fn placement(p: &Paint) -> Affine {
+    let Paint::Pattern { pattern, xf } = p else { panic!("not a pattern: {p:?}") };
+    assert_eq!(pattern, "Grid");
+    *xf
+}
+
+/// Where a path filled with "Grid" by the operands `ops` has its tiles in the document.
+fn path_placement(ops: &str) -> Affine {
+    placement(&fill(&art(&legacy_grid(&format!("(Grid) {ops} p\n{}f\n", rect_path(10.0, 10.0, 90.0, 90.0))).doc)[0]))
+}
+
+/// The characters of legacy type keep a pattern fill and a pattern stroke where a path with the same
+/// operands has them in the document, whatever the type's matrix: point type, area type and type on a
+/// path. The pattern its frame or path is filled with is placed in the document as it is.
+#[test]
+fn legacy_type_keeps_its_patterns_where_a_path_has_them() {
+    let [first, second] = GRID_OPS;
+    let (a, b) = (path_placement(first), path_placement(second));
+    assert!(!same_matrix(a, b));
+    let frame = rect_path(20.0, 10.0, 120.0, 90.0);
+    let painted = format!("(Grid) {second} p\n{frame}f\n");
+    for matrix in ["1 0 0 1 10 50", "0 1 -1 0 60 20", "2 0 0 .5 -5 3", "-1 0 .3 1 90 40"] {
+        for (kind, path) in [(0, ""), (1, painted.as_str()), (2, painted.as_str())] {
+            let case = format!("{matrix}, type {kind}");
+            let r = legacy_grid(&format!(
+                "{kind} To\n{matrix} 0 Tp\n{path}TP\n2 Tr\n/_Helvetica 12 Tf\n(Grid) {first} p\n(Grid) {second} P\n(One) Tx\n(Grid) {second} p\n(Two) Tx\nTO\n"
+            ));
+            let texts = art_texts(&r.doc);
+            let [t] = texts.as_slice() else { panic!("{case}: one text object: {texts:?}") };
+            let [one, two] = t.runs.as_slice() else { panic!("{case}: two runs: {:?}", t.runs) };
+            assert!(same_matrix(t.xf * placement(&one.style.fill), a), "{case}: the first run's fill");
+            assert!(same_matrix(t.xf * placement(&one.style.stroke), b), "{case}: the first run's stroke");
+            assert!(same_matrix(t.xf * placement(&two.style.fill), b), "{case}: the second run's fill");
+            assert!(same_matrix(t.xf * placement(&two.style.stroke), b), "{case}: the second run's stroke");
+            if kind != 0 {
+                let own = t.type_path_appearance().unwrap_or_else(|| panic!("{case}: the frame lost its fill"));
+                assert!(same_matrix(placement(&own.fill_paint()), b), "{case}: the frame's own fill");
+            }
+        }
+    }
+}
+
+/// The story of linked areas has its patterns placed by the first frame, which holds it, and the
+/// style that each later frame starts with has them in the same place in the document.
+#[test]
+fn legacy_linked_areas_keep_their_patterns_in_the_document() {
+    let want = path_placement(GRID_OPS[0]);
+    let r = legacy_grid(&format!(
+        "1 To\n1 0 0 1 0 40 0 Tp\n{}n\nTP\n0 Tr\n/_Helvetica 12 Tf\n(Grid) {} p\n(Linked ) Tx\n0 1 -1 0 150 20 0 Tp\n{}n\nTP\n(areas) Tx\nTO\n",
+        rect_path(0.0, 0.0, 50.0, 40.0),
+        GRID_OPS[0],
+        rect_path(110.0, 20.0, 150.0, 80.0)
+    ));
+    let frames = art_frames(&r.doc);
+    let [(_, first), (_, second)] = frames.as_slice() else { panic!("two frames: {frames:?} {:?}", r.warnings) };
+    assert!(!same_matrix(first.xf, second.xf));
+    for t in [first, second] {
+        assert!(!t.runs.is_empty());
+        assert!(t.runs.iter().all(|r| same_matrix(t.xf * placement(&r.style.fill), want)), "{:?}", t.runs);
+    }
+}
+
 /// Legacy type is set in the installed face of exactly the PostScript name its `Tf` gives, as type
 /// from a text document is: not a face whose name differs only in case and loads first, nor the
 /// copy the family and style resolve to when the name's own is another (it names its version).

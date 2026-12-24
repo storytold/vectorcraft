@@ -1273,6 +1273,20 @@ pub(super) fn style_pattern(
     Some(Paint::Pattern { pattern: names.get(Global::Pattern, name).to_string(), xf })
 }
 
+/// Take the pattern fills and strokes of the characters `runs`, placed in the document as they were
+/// read, to the type's own space, where characters keep them, by `to_type` (the document → that
+/// space). A pattern whose placement there isn't finite stays as it was read.
+pub(super) fn place_character_patterns(runs: &mut [vectorcraft_doc::TextRun], to_type: Affine) {
+    for paint in runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]) {
+        if let Paint::Pattern { xf, .. } = paint {
+            let placed = to_type * *xf;
+            if placed.is_finite() {
+                *xf = placed;
+            }
+        }
+    }
+}
+
 /// A pattern fill's `x y scaleX scaleY angle reflect axis shear shearAxis` as one transform of the
 /// pattern's space, applied before its initial matrix: the shear (by `shear` degrees along the line
 /// at `shearAxis` degrees), the reflection about the line at `axis` degrees when `reflect` isn't
@@ -2313,6 +2327,20 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    /// A character's pattern that the type's space can't place with finite numbers stays as it was
+    /// read, and the others are still placed there.
+    #[test]
+    fn a_pattern_without_a_finite_place_in_the_type_stays_as_read() {
+        let pattern = |xf: Affine| Paint::Pattern { pattern: "Dots".into(), xf };
+        let (far, near) = (Affine::scale(1e10), Affine::translate((3.0, 4.0)));
+        let style = vectorcraft_doc::CharStyle { fill: pattern(far), stroke: pattern(near), ..Default::default() };
+        let mut runs = [vectorcraft_doc::TextRun::new("A", style)];
+        let to_type = Affine::scale(1e300);
+        place_character_patterns(&mut runs, to_type);
+        assert_eq!(runs[0].style.fill, pattern(far));
+        assert_eq!(runs[0].style.stroke, pattern(to_type * near));
     }
 
     /// A lone anchor, which a fill does not paint, does not move what the fill paints when the

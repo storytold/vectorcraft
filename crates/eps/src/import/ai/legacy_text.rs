@@ -1094,6 +1094,8 @@ impl Reader<'_> {
                 }
                 None => obj.set_all_paras(within_tabs(&last_para, &mut copied, &mut t.tabs_left_out)),
             }
+            // The story of linked areas is all in the first frame, which places its patterns.
+            super::ops::place_character_patterns(&mut obj.runs, obj.xf.inverse());
             nodes.push((self.new_node(NodeKind::Text(Box::new(obj)), &t.gs), unread));
         }
         if t.tabs_left_out {
