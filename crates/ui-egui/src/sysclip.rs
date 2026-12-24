@@ -238,9 +238,14 @@ fn is_cells(f: &Flavor) -> bool {
 /// it is read already.
 fn cells_before_picture<E>(first: Option<Flavor>, text: impl FnOnce() -> Result<Option<Flavor>, E>) -> Option<Flavor> {
     match first {
-        Some(picture) if [PDF, EPS, EMF].contains(&&*picture.mime) => text().ok().flatten().filter(is_cells).or(Some(picture)),
+        Some(picture) if may_picture_cells(&picture) => text().ok().flatten().filter(is_cells).or(Some(picture)),
         first => first,
     }
+}
+
+/// Whether `f` is a picture that a spreadsheet puts beside the cells it copies.
+fn may_picture_cells(f: &Flavor) -> bool {
+    [PDF, EPS, EMF].contains(&&*f.mime)
 }
 
 /// The forms of [`pasted_with_losses`] for one dropped feature and for any other count. `{first}`
@@ -542,7 +547,8 @@ fn held_text(cb: &mut Clipboard) -> Held {
     cb.read(&[TEXT]).ok().flatten().map(|f| f.data)
 }
 
-/// Evidence collected while reading a picture in place of the text beside it.
+/// Evidence that a picture and the text beside it are one copy, before one of them pastes in place
+/// of the other.
 enum CopyCheck {
     Unchanged,
     Copied,
@@ -1754,8 +1760,9 @@ impl VectorcraftApp {
                     // Art and text load at once, so a paste that waits behind another takes them as it was given; only a
                     // picture is read off the UI thread.
                     let at_once: Vec<&str> = non_bitmap_paste_order().into_iter().filter(|m| !COPIES.contains(m)).collect();
+                    let before = self.clipboard_change_count();
                     let now = unless_busy(self.clipboard.read(&at_once)).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
-                    let now = cells_before_picture(now, || self.clipboard.read(&[TEXT]));
+                    let now = cells_before_picture(now, || self.cells_beside_picture(before));
                     now.and_then(engine_flavour).filter(|f| !is_picture_stand_in(f)).map(SystemPaste::Flavour)
                 } else {
                     self.read_system_flavour().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?
@@ -1875,7 +1882,7 @@ impl VectorcraftApp {
             Got::Undecodable => return Err(unreadable("no copy on offer decodes")),
             Got::Other(first) => first,
         };
-        let Some(f) = cells_before_picture(first, || self.clipboard.read(&[TEXT])) else { return Ok(None) };
+        let Some(f) = cells_before_picture(first, || self.cells_beside_picture(before)) else { return Ok(None) };
         let Some(f) = pasted_flavour(f)? else { return Ok(None) };
         if !is_picture_stand_in(&f) {
             return Ok(Some(SystemPaste::Flavour(f)));
@@ -1886,6 +1893,20 @@ impl VectorcraftApp {
         };
         self.copy_check(before, asking).verify(&f.data)?;
         Ok(Some(SystemPaste::Flavour(picture)))
+    }
+
+    /// The cells ([`is_cells`]) beside a picture read after the change counter gave `before`; `None`
+    /// when they may be from a later copy than the picture. A counter that has not moved shows one
+    /// copy. Otherwise the cells count only when a picture still comes first and the text after it is
+    /// the same: that picture and the cells are then one copy.
+    fn cells_beside_picture(&mut self, before: Option<u64>) -> Result<Option<Flavor>, ClipboardError> {
+        let Some(cells) = self.clipboard.read(&[TEXT])?.filter(is_cells) else { return Ok(None) };
+        if before.is_some() && before == self.clipboard_change_count() {
+            return Ok(Some(cells));
+        }
+        let one_copy = self.clipboard.read(PUBLIC_ORDER)?.is_some_and(|f| may_picture_cells(&f))
+            && self.clipboard.read(&[TEXT])?.is_some_and(|now| now.data == cells.data);
+        Ok(one_copy.then_some(cells))
     }
 
     fn clipboard_destination(&self) -> Arc<Cms> {
@@ -1919,7 +1940,7 @@ impl VectorcraftApp {
     /// its remaining reads on the paste worker.
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
         let before = self.clipboard_change_count();
-        let Some(first) = self.clipboard.try_read_later(PUBLIC_ORDER).map_err(read_failed)? else { return Ok(None) };
+        let Some(mut first) = self.clipboard.try_read_later(PUBLIC_ORDER).map_err(read_failed)? else { return Ok(None) };
 
         // A busy text read may still finish with text that names a picture.
         let text = self.clipboard.read(&[TEXT]);
@@ -1928,7 +1949,18 @@ impl VectorcraftApp {
             Err(ClipboardError::Busy) => true,
             _ => false,
         };
-        let cells = text.as_ref().ok().and_then(Option::as_ref).filter(|f| is_cells(f)).cloned();
+        // Another app can copy between the reads. The formats are asked for again after the cells, and
+        // the text again after the formats: the same text both times is from the copy the picture is
+        // from, whether the picture is read here or on the worker. Other text beside the picture is a
+        // later copy: that, or text that can't be read again, fails the paste.
+        let mut cells = None;
+        if let Some(held) = text.as_ref().ok().and_then(Option::as_ref).filter(|f| is_cells(f)).cloned()
+            && let Some(formats) = self.clipboard.try_read_later(PUBLIC_ORDER).map_err(read_failed)?
+            && let Some(again) = self.clipboard.try_read_later(&[TEXT]).map_err(read_failed)?
+        {
+            first = formats;
+            cells = Some((held, again));
+        }
         let asking = self.clipboard_change_count();
         let picture = if asked { self.clipboard.try_read_later_with_text(&[BITMAP]) } else { Ok(None) };
         // Hosts with a counter capture the bitmap bytes during the request. Other hosts can
@@ -1947,7 +1979,14 @@ impl VectorcraftApp {
         };
         Ok(Some(Box::new(move || {
             let result = first().map_err(read_failed).and_then(|first| {
-                let first = cells_before_picture(first, || Ok::<_, String>(cells));
+                let mut same_copy = Ok(());
+                let first = cells_before_picture(first, || {
+                    let Some((held, again)) = cells else { return Ok(None) };
+                    let check = again().map_or_else(CopyCheck::Unreadable, |now| CopyCheck::Text(now.map(|f| f.data)));
+                    same_copy = check.verify(&held.data);
+                    Ok::<_, String>(Some(held))
+                });
+                same_copy?;
                 if first.is_none() && matches!(picture, Err(ClipboardError::Busy)) {
                     return Err(BUSY.to_string());
                 }

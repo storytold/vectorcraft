@@ -17671,7 +17671,7 @@ tab-separated rows with the same number of cells, become a group `Table` of poin
 Cut publish the formats to the system clipboard, and a Paste outside text editing first reads what another app
 copied (SVG, then PDF, EPS, EMF, text, then a bitmap; SVG markup in text counts as SVG; text that
 `clipboard.importText` pastes as a table of two or more rows is taken in place of the PDF, EPS or EMF beside it, and one
-row of cells leaves the picture). A background thread makes the
+row of cells leaves the picture, as does text that another app copied after it). A background thread makes the
 formats and they are published when they are ready. While that thread has a save, an export, a print or a recovery
 copy to finish, Copy and Cut make and publish them at once. When another Copy or Cut, or a copy of text in
 VectorCraft, comes first, they are dropped. Pasting what VectorCraft copied keeps the lossless internal clipboard,
@@ -17711,7 +17711,7 @@ text, and vector formats from other clipboard offers. If a recoverable error occ
 the clipboard text saved after a failed Copy or Cut, the worker tries the available formats. It clears the
 failed write record when a later read returns different text, including when no text was saved. A text read
 error or a bitmap alone leaves the record in place. The worker uses the internal copy if a later read confirms
-the saved text and the search finishes without another usable format. It reports the first recoverable error if
+the saved text and the search finishes without another usable format, or if that text is beside a PDF, EPS or EMF. It reports the first recoverable error if
 the search finishes without reading a usable format or confirming the saved text. VectorCraft records the
 clipboard sequence and owner at each native paste key press. A paste key without a native receipt checks the
 clipboard when VectorCraft routes the event.

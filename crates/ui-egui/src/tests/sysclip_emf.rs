@@ -11,7 +11,9 @@ use vectorcraft_testkit::ai;
 
 use crate::VectorcraftApp;
 use crate::sysclip::{engine_flavour, import_command, imports_as_image};
-use crate::tests_sysclip::{app, blue_png, copy_elsewhere, host_paste, pasted, run, set_busy, system_read};
+use crate::tests_sysclip::{
+    app, blue_png, copy_before_next_text_read, copy_elsewhere, defer_public_reads, host_paste, pasted, run, set_busy, system_read,
+};
 
 /// A 30 pt ellipse, exported as `format`: the picture another app copied.
 fn ellipse(format: &str) -> Vec<u8> {
@@ -244,6 +246,84 @@ fn an_svg_beside_cells_pastes_as_the_svg() {
         let p = pasted(&app);
         assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{route:?}: {p:?}");
     }
+}
+
+/// Without a change counter, cells paste as a table once the picture and the text have both been
+/// read again.
+#[test]
+fn cells_ahead_of_their_picture_need_no_change_counter() {
+    for route in [Route::AtOnce, Route::ArtAtOnce, Route::AfterACopy] {
+        let (mut app, board) = app();
+        app.services.clipboard_changes = None;
+        let mut flavours = vec![(EMF, ellipse("emf")), (TEXT, b"a\tb\nc\td".to_vec())];
+        flavours.extend((route == Route::AfterACopy).then(|| (OBJECTS, b"not a bundle".to_vec())));
+        copy_elsewhere(&board, flavours);
+        if let Some(flavour) = system_read(&mut app, route != Route::AtOnce).unwrap() {
+            app.adopt_flavour(&flavour, None).unwrap();
+        }
+        app.session.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(pasted_type(&app), ["a", "b", "c", "d"], "{route:?}");
+    }
+}
+
+/// Another app copies an SVG with cells beside it after Paste read a vector picture and before it
+/// reads the text. The cells are not that picture's, and alone they would come after the SVG: Paste
+/// takes the picture it read, or the SVG when the worker reads the formats again, and no table.
+#[test]
+fn cells_copied_after_the_picture_was_read_do_not_replace_it() {
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30"/></svg>"#;
+    for counter in [true, false] {
+        for route in [Route::AtOnce, Route::ArtAtOnce, Route::AfterACopy] {
+            let at = format!("counter {counter}, {route:?}");
+            let (mut app, board) = app();
+            if !counter {
+                app.services.clipboard_changes = None;
+            }
+            let mut flavours = vec![(EMF, ellipse("emf"))];
+            flavours.extend((route == Route::AfterACopy).then(|| (OBJECTS, b"not a bundle".to_vec())));
+            copy_elsewhere(&board, flavours);
+            copy_before_next_text_read(&board, vec![(SVG, svg.to_vec()), (TEXT, b"a\tb\nc\td".to_vec())]);
+            let flavour = system_read(&mut app, route != Route::AtOnce).unwrap();
+            if route == Route::AfterACopy {
+                assert_eq!(flavour.map(|f| f.mime), Some(SVG), "{at}");
+                continue;
+            }
+            assert!(flavour.is_none(), "{at}: the picture was read at once");
+            app.session.execute("edit.paste", &json!({})).unwrap();
+            assert_pasted_the_picture(&app, &at);
+        }
+    }
+}
+
+/// The worker reads the picture after the cells: after a copy made in between, neither those cells
+/// nor the later copy's picture pastes. With nothing copied in between, the cells paste.
+#[test]
+fn cells_read_before_a_later_copys_picture_paste_nothing() {
+    for copied_text in [None, Some(None), Some(Some("Ellipse")), Some(Some("e\tf\ng\th"))] {
+        let (mut app, board) = app();
+        defer_public_reads(&board);
+        copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (EMF, ellipse("emf")), (TEXT, b"a\tb\nc\td".to_vec())]);
+        let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+        if let Some(text) = copied_text {
+            let beside = text.map(|t: &str| (TEXT, t.as_bytes().to_vec()));
+            copy_elsewhere(&board, [(EMF, ellipse("emf"))].into_iter().chain(beside).collect());
+        }
+        let read = work().0.map(|f| f.map(|f| f.into_flavour().mime));
+        if copied_text.is_none() {
+            assert_eq!(read, Ok(Some(TEXT)));
+        } else {
+            let error = read.expect_err("a later copy's picture");
+            assert_eq!(error, "the system clipboard changed. Try pasting again.", "{copied_text:?}");
+        }
+    }
+    // When the text can't be read again, nothing shows whose picture it is.
+    let (mut app, board) = app();
+    defer_public_reads(&board);
+    copy_elsewhere(&board, vec![(OBJECTS, b"not a bundle".to_vec()), (EMF, ellipse("emf")), (TEXT, b"a\tb\nc\td".to_vec())]);
+    let work = app.adopt_system_clipboard_or_defer(true).unwrap().expect("work for the worker");
+    set_busy(&board, true);
+    let error = work().0.map(|f| f.map(|f| f.into_flavour().mime)).expect_err("the text is busy");
+    assert_eq!(error, "another app is using the clipboard. Try pasting again.");
 }
 
 /// When another app keeps the text beside a vector picture from being read, the picture, which is

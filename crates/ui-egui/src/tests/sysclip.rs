@@ -62,6 +62,9 @@ pub(super) struct Board {
     render_on_bitmap_read: bool,
     /// Start the bitmap transfer only when the returned work runs.
     defer_bitmap_read: bool,
+    /// The other apps' formats and the text are read only when the returned work runs, as the
+    /// clipboards of macOS and Linux read them.
+    defer_public_reads: bool,
     /// The file-list transfer started by the deferred paste still occupies the text reader.
     busy_text_probe: bool,
     /// Text observation made after a deferred bitmap transfer fails.
@@ -176,6 +179,15 @@ impl ClipboardBackend for Fake {
         if mimes == [BITMAP] && self.board().defer_bitmap_read {
             let mut backend = Fake(Arc::clone(&self.0));
             return Ok(Some(Box::new(move || backend.read(&[BITMAP], limit))));
+        }
+        let defer = self.board().defer_public_reads;
+        if defer && (mimes == PUBLIC_ORDER || mimes == [TEXT]) {
+            if self.find(mimes).is_none() {
+                return Ok(None);
+            }
+            let order = if mimes == PUBLIC_ORDER { PUBLIC_ORDER } else { &[TEXT] };
+            let mut backend = Fake(Arc::clone(&self.0));
+            return Ok(Some(Box::new(move || backend.read(order, limit))));
         }
         Ok(self.read(mimes, limit)?.map(|f| -> TryLaterRead { Box::new(move || Ok(Some(f))) }))
     }
@@ -293,6 +305,17 @@ pub(super) fn refuse_writes(board: &Arc<Mutex<Board>>, refuse: bool) {
 /// Another app holds the clipboard open (`true`), so a read of its text is busy, or closes it.
 pub(super) fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
     board.lock().unwrap().busy_text_probe = busy;
+}
+
+/// Another app copies `flavours` right before the app's next read of text alone.
+pub(super) fn copy_before_next_text_read(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
+    let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
+    board.lock().unwrap().copy_before_text_read = Some(flavours);
+}
+
+/// The other apps' formats and the text are read only when the work of a deferred read runs.
+pub(super) fn defer_public_reads(board: &Arc<Mutex<Board>>) {
+    board.lock().unwrap().defer_public_reads = true;
 }
 
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with
