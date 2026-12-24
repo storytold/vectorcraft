@@ -217,6 +217,21 @@ fn a_change_leaves_the_workspace_the_person_renamed() {
     }
 }
 
+/// The person sets the units of Mine, which it saves, while a script that deletes it runs: the delete
+/// is left out.
+#[test]
+fn a_delete_leaves_the_workspace_the_person_gave_other_units() {
+    let mut app = app();
+    app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+    start(&mut app, "vc.log([app.switchWorkspace('Essentials'), app.deleteWorkspace('Mine')]);");
+    app.run("window.workspace.setUnits", json!({"type": "millimeters"})).unwrap();
+    finish(&mut app);
+    assert_eq!(log(&app), json!([[true, true]]));
+    assert_eq!(current_name(&app.ui), "Essentials");
+    assert!(find(&app.ui, "Mine").is_some());
+    assert!(app.session.script_report().unwrap()["workspaceError"].is_string());
+}
+
 /// A rename to the name a workspace already has changes nothing, so the script's change is made.
 #[test]
 fn a_rename_to_the_same_name_keeps_the_scripts_change() {

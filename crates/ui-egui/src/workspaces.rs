@@ -552,6 +552,7 @@ pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, S
     let id = app.ui.workspaces.set.current.clone();
     if let Some(saved) = app.ui.workspaces.records.get_mut(&id) {
         saved.units = units;
+        app.ui.workspace_saves.mark(&id);
     }
     sync_units(app);
     Ok(units)
@@ -755,8 +756,8 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
 
 // ---------- scripts ----------
 
-/// The saves, imports and renames of workspaces in this window, numbered from 1: the number of the
-/// last one of each workspace, by id.
+/// The saves, imports and renames of workspaces in this window, and the units saved in them, numbered
+/// from 1: the number of the last one of each workspace, by id.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Saves {
     count: u64,
