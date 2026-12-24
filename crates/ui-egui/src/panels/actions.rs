@@ -106,7 +106,10 @@ impl ActionsHost for ActionHost {
             STOP_STEP => crate::i18n::fmt(tl!("Stop: {message}"), &[("message", first_line("message"))]),
             SELECT_PATH_STEP => tl!("Select Path").to_string(),
             SELECT_OBJECT_STEP => crate::i18n::fmt(tl!("Select Object: {note}"), &[("note", first_line("note"))]),
-            id => vectorcraft_engine::find_command(id).map_or_else(|| id.to_string(), |c| crate::i18n::t_id(id, c.label).to_string()),
+            id => vectorcraft_engine::find_command(id)
+                .map(|c| crate::i18n::t_id(id, c.label).to_string())
+                .or_else(|| crate::menus::app_step_label(crate::i18n::current(), id, &step.params))
+                .unwrap_or_else(|| id.to_string()),
         }
     }
 

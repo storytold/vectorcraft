@@ -204,15 +204,18 @@ pub fn open(app: &mut VectorcraftApp, set: usize, action: usize) -> Result<Value
 }
 
 /// Err when the included steps `commands` hold a step that Batch does not play: a stop, or a View
-/// menu step, which acts on a document window ([`is_ui_step`]).
+/// or Window menu step, which acts on the app's windows ([`is_ui_step`]).
 fn refuse_steps(commands: &[Value]) -> Result<(), String> {
     if has_stop(commands) {
         return Err("Batch cannot play an action with a stop".into());
     }
-    if commands.iter().any(is_ui_step) {
-        return Err("Batch cannot play an action with a View menu step".into());
+    match commands.iter().find(|step| is_ui_step(step)) {
+        Some(step) if step.get("command").and_then(Value::as_str).is_some_and(crate::menus::plays_from_window_menu) => {
+            Err("Batch cannot play an action with a Window menu step".into())
+        }
+        Some(_) => Err("Batch cannot play an action with a View menu step".into()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether the batch the dialog would run saves every data set over the same file

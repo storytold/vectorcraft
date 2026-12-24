@@ -673,6 +673,147 @@ fn an_inserted_view_item_plays_in_its_place_at_accelerated() {
     assert!(app.outline_view(), "and leaves the view as it is");
 }
 
+/// Every Window menu item that can be a step plays as choosing the item runs it: the playback leaves
+/// the bars, the workspace and the panel layout as the item leaves them in another app that starts
+/// alike, and adds no undo step.
+#[test]
+fn every_inserted_window_item_plays_what_its_item_runs() {
+    fn state(app: &VectorcraftApp) -> String {
+        let u = &app.ui;
+        let bars = (u.control_bar, u.help_bar, u.task_bar, u.quick_pen_bar, u.toolbar_advanced, u.toolbar_compact, crate::toolbar::shown(u));
+        let toolbars: Vec<_> = u.custom_toolbars.iter().map(|b| b.name.as_str()).collect();
+        let libraries: Vec<_> = u.library_panels.iter().map(|l| l.id.as_str()).collect();
+        let workspace = crate::workspaces::current_name(u);
+        format!("{bars:?} {toolbars:?} {libraries:?} {workspace} {:?} {:?}", u.open_panel, crate::panel_docking::layout_of(u))
+    }
+    let window = crate::testing::window_context();
+    let start = || {
+        let (mut app, _) = three_moves_in(new_app_in(&window));
+        crate::custom_toolbars::create(&mut app, "Mine").unwrap();
+        crate::workspaces::save_as(&mut app.ui, "My Layout").unwrap();
+        edit_set(&mut app, 0, |actions| actions[0].steps.clear());
+        app
+    };
+    let app = start();
+    // One library of each kind: the others run the same command.
+    let mut kinds = std::collections::BTreeSet::new();
+    let items: Vec<_> = crate::menus::insertable_items(true, &crate::menus::Listed::of(&app))
+        .into_iter()
+        .filter(|item| crate::menus::plays_from_window_menu(&item.command))
+        .filter(|item| !item.command.ends_with("Library") || kinds.insert(item.command.clone()))
+        .collect();
+    assert_eq!(kinds.len(), 4, "a brush, graphic style, swatch and symbol library: {kinds:?}");
+    let before = state(&app);
+    drop(app);
+    for item in items {
+        let params = json!({"set": 0, "action": 0, "command": item.command, "params": item.params});
+        let mut played = start();
+        assert_eq!(state(&played), before, "each app starts alike");
+        played.run(INSERT_MENU_ITEM, params).unwrap();
+        assert_eq!(state(&played), before, "{item:?}: inserting runs nothing");
+        let undo = undo_steps(&played);
+        play(&mut played, 0, 0).unwrap_or_else(|e| panic!("{item:?}: {e}"));
+        assert_eq!(undo_steps(&played), undo, "{item:?}");
+        let mut clicked = start();
+        crate::menus::invoke(&mut clicked, &item.command, item.params.clone());
+        assert_eq!(state(&played), state(&clicked), "{item:?}");
+    }
+}
+
+/// A Window panel step hides a panel that shows and shows one that is hidden, in its place among
+/// the steps around it.
+#[test]
+fn an_inserted_panel_item_toggles_the_panel_in_its_place() {
+    let (mut app, x) = app_with_three_moves();
+    let layers = json!({"panel": "layers", "toggle": true});
+    app.run("window.panel.close", json!({"panel": "layers"})).unwrap();
+    app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "step": 0, "command": "window.panel", "params": layers})).unwrap();
+    let before = undo_steps(&app);
+    for shown in [true, false] {
+        play(&mut app, 0, 0).unwrap();
+        assert_eq!(crate::panel_docking::visible(&app, "layers"), shown);
+    }
+    assert_eq!(x(&app), 14.0, "the moves around the step ran both times");
+    assert_eq!(undo_steps(&app), before + 4, "the moves on each side of the step are one undo step each");
+}
+
+/// Play in the panel runs while the dock draws, which puts off panel changes. An action with Window
+/// steps then plays in the next frame, each step on what the step before it left, as it plays at once
+/// from outside the panel. One with no such step still plays at once.
+#[test]
+fn window_steps_played_from_the_panel_wait_for_the_dock_to_finish_drawing() {
+    use craft::ui::docking::{close_requests, open_requests};
+    let window = crate::testing::window_context();
+    let start = || {
+        let (mut app, x) = three_moves_in(new_app_in(&window));
+        app.run("window.panel.close", json!({"panel": "layers"})).unwrap();
+        let layers = json!({"panel": "layers", "toggle": true});
+        let steps = [
+            ("object.move", json!({"dx": 8, "dy": 0})),
+            ("window.panel", layers.clone()),
+            ("window.workspace", json!({"name": "Painting"})),
+            ("window.panel", layers),
+        ];
+        push_set(&mut app, "Windows", vec![action("Windows", &steps)]);
+        (app, x)
+    };
+    let layout = |app: &VectorcraftApp| (crate::workspaces::current_name(&app.ui).to_string(), crate::panel_docking::layout_of(&app.ui).clone());
+    let (mut outside, _) = start();
+    play(&mut outside, 1, 0).unwrap();
+    let want = layout(&outside);
+    assert_eq!(want.0, "Painting");
+
+    let (mut app, x) = start();
+    let before = layout(&app);
+    open_requests::<String>(&window);
+    let played = play(&mut app, 0, 0).unwrap();
+    let waiting = play(&mut app, 1, 0).unwrap();
+    let requested = close_requests::<String>(&window);
+    assert_eq!((&played["pending"], x(&app)), (&json!(0), 7.0), "the moves play at once");
+    assert_eq!(waiting, json!({"results": [], "pending": 4}));
+    assert!(requested.is_empty(), "no step asked the dock for a change");
+    assert_eq!(layout(&app), before);
+    frame(&mut app, 0.0);
+    assert!(app.ui.action_playing.is_none(), "every step played in the next frame");
+    assert_eq!(x(&app), 15.0);
+    assert_eq!(layout(&app), want);
+}
+
+/// With the panels hidden by Tab, a Window panel step shows them in the next UI pass, and the Window
+/// step after it plays on what that pass shows: the second of two Layers steps hides Layers.
+#[test]
+fn a_window_step_after_one_that_shows_hidden_panels_waits_for_them() {
+    let (mut app, _) = app_with_three_moves();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let draw = |app: &mut VectorcraftApp| drop(crate::testing::app_frame(app, &ctx, egui::RawInput::default()));
+    let layers = ("window.panel", json!({"panel": "layers", "toggle": true}));
+    push_set(&mut app, "Windows", vec![action("Twice", &[layers.clone(), layers])]);
+    app.run("window.dock", json!({})).unwrap();
+    draw(&mut app);
+    assert!(!crate::panel_docking::panels_shown(&app), "Tab hides the panels");
+    let played = play(&mut app, 1, 0).unwrap();
+    assert_eq!(played["pending"], json!(1), "the second step waits for the panels");
+    draw(&mut app);
+    assert!(crate::panel_docking::visible(&app, "layers"), "the first step shows Layers");
+    draw(&mut app);
+    draw(&mut app);
+    assert!(app.ui.action_playing.is_none(), "the second step played");
+    assert!(crate::panel_docking::panels_shown(&app));
+    assert!(!crate::panel_docking::visible(&app, "layers"), "and hides Layers");
+}
+
+/// A step for a workspace deleted since it was inserted ends the playback with an error that names
+/// the step, and the move before it stays.
+#[test]
+fn a_workspace_step_whose_workspace_is_gone_names_the_step() {
+    let (mut app, x) = app_with_three_moves();
+    crate::workspaces::save_as(&mut app.ui, "My Layout").unwrap();
+    app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "step": 0, "command": "window.workspace", "params": {"name": "My Layout"}})).unwrap();
+    app.run("window.workspace.delete", json!({"name": "My Layout"})).unwrap();
+    assert_names_step(&play(&mut app, 0, 0).unwrap_err(), 2, "window.workspace");
+    assert_eq!(x(&app), 1.0);
+}
+
 /// A step that fails after a View menu step ends the playback: the steps before it stay done and
 /// the batch it is in changes nothing.
 #[test]

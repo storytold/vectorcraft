@@ -1021,6 +1021,40 @@ fn a_saved_view_step_survives_as_version_6() {
     assert_eq!(serde_json::from_str::<Value>(&files::write_set("Nested", &set)).unwrap()["version"], json!(6), "a step in a recorded batch counts");
 }
 
+/// An action set with a Window menu step saves as version 12, excluded or in a recorded batch too,
+/// and loads back with the step and no unknown command; one whose Window menu step has params that
+/// are not an object is not an action set file.
+#[test]
+fn a_saved_window_step_survives_as_version_12() {
+    let layers = json!({"panel": "layers", "toggle": true});
+    let mut excluded = action("Excluded", &[("window.panel", layers.clone())]);
+    excluded.disabled.insert(0);
+    let nested = action("Nested", &[("command.batch", json!({"commands": [{"command": "window.workspace", "params": {"name": "Painting"}}]}))]);
+    let plain = action("Plain", &[("window.panel", layers), ("view.outline", json!({}))]);
+    for a in [plain, excluded, nested] {
+        let saved = files::write_set("Windows", std::slice::from_ref(&a));
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["version"], json!(12), "older builds must refuse the step: {}", a.name);
+        let (_, loaded) = files::read_set(&saved, "Test").unwrap();
+        assert_eq!((&loaded[0].steps, &loaded[0].disabled), (&a.steps, &a.disabled), "{}", a.name);
+        let r = new_app().run(LOAD_SET, json!({"data": saved})).unwrap();
+        assert!(r.get("unknownCommands").is_none(), "{r}");
+    }
+    // A file saved before Window menu commands were steps can hold one with no params.
+    let old = json!({"format": "vcactions", "version": 1, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "window.control"}]}]});
+    let mut app = new_app();
+    app.run("file.new", json!({})).unwrap();
+    let set = app.run(LOAD_SET, json!({"data": old.to_string()})).unwrap()["set"].as_u64().unwrap() as usize;
+    let shown = app.ui.control_bar;
+    play(&mut app, set, 0).unwrap();
+    assert_eq!(app.ui.control_bar, !shown, "the step plays as the item runs");
+    files::read_set(&set_file(&app, set), "Test").expect("and the set loads again after a save");
+    for params in [json!(5), json!(["layers"])] {
+        let steps = json!([{"command": "window.panel", "params": params}]);
+        let bad = json!({"format": "vcactions", "version": 12, "name": "Bad", "actions": [{"name": "A", "steps": steps}]});
+        assert_eq!(files::read_set(&bad.to_string(), "Test").unwrap_err(), "not an action set file", "{steps}");
+    }
+}
+
 #[test]
 fn a_saved_select_path_step_survives_and_a_damaged_one_is_refused() {
     let (mut app, _, _) = app_with_two_rectangles();
@@ -1120,7 +1154,7 @@ fn a_saved_stop_survives_and_older_files_still_load() {
             json!({"format": "vcactions", "version": version, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "object.move"}]}]});
         assert_eq!(files::read_set(&old.to_string(), "Test").unwrap().1[0].steps.len(), 1, "version {version}");
     }
-    let later = json!({"format": "vcactions", "version": 11, "name": "New", "actions": []});
+    let later = json!({"format": "vcactions", "version": 13, "name": "New", "actions": []});
     assert_eq!(files::read_set(&later.to_string(), "Test").unwrap_err(), "the action set file needs a later version of VectorCraft");
     for params in [json!({"message": 5}), json!({"allowContinue": "yes"}), json!(42)] {
         let stop = json!({"command": "action.stop", "params": params});

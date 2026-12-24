@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 10, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 10 or 12, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -19,7 +19,9 @@
 //! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
 //! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
 //! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
-//! and recorded batches.
+//! and recorded batches. A Window menu step ([`crate::menus::plays_from_window_menu`]), whose params
+//! are an object or left out, uses version 12 in the same places. A file of version 11, which no build with
+//! this reader writes, is refused as one of a later version.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
@@ -181,19 +183,21 @@ fn select_paths_in<'a>(command: &str, params: &'a Value) -> Vec<&'a Value> {
     steps_in(super::SELECT_PATH_STEP, command, params)
 }
 
-/// The params of the View menu steps ([`crate::menus::plays_in_app`]) in a step, as [`stops_in`]
-/// finds stops.
-fn ui_steps_in<'a>(command: &str, params: &'a Value) -> Vec<&'a Value> {
+/// The command and params of the View and Window menu steps ([`crate::menus::plays_in_app`]) in a
+/// step, as [`stops_in`] finds stops.
+fn ui_steps_in<'a>(command: &'a str, params: &'a Value) -> Vec<(&'a str, &'a Value)> {
     if crate::menus::plays_in_app(command) {
-        return vec![params];
+        return vec![(command, params)];
     }
     if command != "command.batch" {
         return vec![];
     }
     let steps = params.get("commands").and_then(Value::as_array).into_iter().flatten();
     steps
-        .filter(|step| step.get("command").and_then(Value::as_str).is_some_and(crate::menus::plays_in_app))
-        .map(|step| step.get("params").unwrap_or(&Value::Null))
+        .filter_map(|step| {
+            let id = step.get("command").and_then(Value::as_str).filter(|id| crate::menus::plays_in_app(id))?;
+            Some((id, step.get("params").unwrap_or(&Value::Null)))
+        })
         .collect()
 }
 
@@ -237,6 +241,7 @@ fn step_version(command: &str, params: &Value) -> u32 {
             .map(|step| step_version(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null)))
             .max()
             .unwrap_or(1),
+        id if crate::menus::plays_from_window_menu(id) => 12,
         _ => 1,
     }
 }
@@ -265,6 +270,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
     let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
+        _ if step_version == 12 => 12,
         _ if step_version == 10 => 10,
         _ if step_version == 9 => 9,
         _ if step_version == 8 => 8,
@@ -290,7 +296,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=10) {
+    if !matches!(f.version, 1..=10 | 12) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
@@ -312,7 +318,8 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
         return Err("not an action set file".into());
     }
     let mut ui_steps = f.actions.iter().flat_map(|a| &a.steps).flat_map(|s| ui_steps_in(&s.command, &s.params));
-    if ui_steps.any(|p| !p.is_object()) {
+    // Files from before Window menu steps can hold such a command with no params, which play as `{}`.
+    if ui_steps.any(|(id, p)| !p.is_object() && !(p.is_null() && crate::menus::plays_from_window_menu(id))) {
         return Err("not an action set file".into());
     }
     let actions = f

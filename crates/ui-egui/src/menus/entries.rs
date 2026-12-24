@@ -56,16 +56,38 @@ pub fn context_entries(app: &VectorcraftApp) -> Vec<MenuEntry> {
 pub struct InsertableItem {
     /// The menu title and the submenus that hold the item, as the tree names them in English.
     pub path: Vec<String>,
-    /// The item's label in the tree, in English.
+    /// The item's label in the tree, in English. The item that resets the current workspace is
+    /// [`RESET_WORKSPACE`], since its label in the menus names the workspace in use.
     pub label: String,
     pub command: String,
     /// The item's params; `{}` for an item that has none.
     pub params: Value,
 }
 
+/// The label of Window › Workspace › Reset as a step of an action, which resets the workspace that
+/// is current when it plays.
+const RESET_WORKSPACE: &str = "Reset Workspace";
+
+impl InsertableItem {
+    /// The menu path and label in `lang` (`Object › Group`). The name of a proof setup, a workspace
+    /// or a toolbar that the user saved is shown as it is.
+    pub fn shown(&self, lang: crate::i18n::Lang) -> String {
+        let id = self.command.as_str();
+        let own_name = id == crate::dialogs::proof_setup::LOAD || (plays_from_window_menu(id) && super::shows_a_name(id, &self.label));
+        let label = if own_name {
+            self.label.clone()
+        } else if self.label == RESET_WORKSPACE {
+            crate::i18n::fmt(crate::i18n::tr(lang, "Reset {name}"), &[("name", crate::i18n::tr(lang, "Workspace"))])
+        } else {
+            crate::i18n::tr(lang, &self.label).to_string()
+        };
+        self.path.iter().map(|s| crate::i18n::tr(lang, s)).chain(std::iter::once(label.as_str())).collect::<Vec<_>>().join(" › ")
+    }
+}
+
 /// The menus whose items are not added to actions: the application menu, File (documents and
-/// files), Window (panels and workspaces) and Help.
-const NOT_INSERTED_MENUS: [&str; 4] = ["VectorCraft", "File", "Window", "Help"];
+/// files) and Help.
+const NOT_INSERTED_MENUS: [&str; 3] = ["VectorCraft", "File", "Help"];
 
 /// Commands whose menu items do more than run the command, which action playback does not do:
 /// Object › Image Trace › Make and Make and Expand trace off the UI thread with progress and Cancel
@@ -113,16 +135,80 @@ const UI_STEP_COMMANDS: [&str; 32] = [
     super::snapping_presets::COMMAND,
 ];
 
-/// Whether a step that runs command `id` is a View menu command that the app runs itself
-/// ([`UI_STEP_COMMANDS`]). Action playback runs such a step on its own, as its menu item runs it,
-/// and not inside `command.batch`.
+/// The Window menu commands that can be steps of an action: the items that show or hide a panel, the
+/// Control bar, the Help Bar, the Contextual Task Bar and the toolbars, the Toolbars layout items,
+/// and the items that switch to a workspace, reset it or open a built-in library. New Window, the
+/// Arrange items and the User Defined library slots are not among them.
+const WINDOW_STEP_COMMANDS: [&str; 17] = [
+    "window.panel",
+    "window.learn",
+    "window.control",
+    "window.helpBar",
+    "window.taskBar",
+    "window.quickPenToolbar",
+    "window.toolbar",
+    "window.toolbarAdvanced",
+    "window.toolbarColumns",
+    "window.toolbarCompact",
+    "window.toolbar.custom",
+    "window.workspace",
+    "window.workspace.reset",
+    "window.brushLibrary",
+    "window.graphicStyleLibrary",
+    "window.swatchLibrary",
+    "window.symbolLibrary",
+];
+
+/// Whether a step that runs command `id` is a Window menu command ([`WINDOW_STEP_COMMANDS`]).
+pub fn plays_from_window_menu(id: &str) -> bool {
+    WINDOW_STEP_COMMANDS.contains(&id)
+}
+
+/// Whether a step that runs command `id` is a View or Window menu command that the app runs itself
+/// ([`UI_STEP_COMMANDS`], [`WINDOW_STEP_COMMANDS`]). Action playback runs such a step on its own,
+/// as its menu item runs it, and not inside `command.batch`.
 pub fn plays_in_app(id: &str) -> bool {
-    UI_STEP_COMMANDS.contains(&id)
+    UI_STEP_COMMANDS.contains(&id) || plays_from_window_menu(id)
+}
+
+/// The menu path and label, in `lang`, of the View or Window menu item that a step running `id` with
+/// `p` stands for ([`plays_in_app`]); the command's own label for params that no item has, and `None`
+/// for any other command.
+pub fn app_step_label(lang: crate::i18n::Lang, id: &str, p: &Value) -> Option<String> {
+    /// The items by command id. The saved workspaces and toolbars, which the user can rename, are
+    /// not among them.
+    static ITEMS: std::sync::LazyLock<std::collections::HashMap<String, Vec<InsertableItem>>> = std::sync::LazyLock::new(|| {
+        let mut items = std::collections::HashMap::<String, Vec<InsertableItem>>::new();
+        for item in insertable_items(true, &Listed::default()) {
+            if plays_in_app(&item.command) {
+                items.entry(item.command.clone()).or_default().push(item);
+            }
+        }
+        items
+    });
+    if !plays_in_app(id) {
+        return None;
+    }
+    // A step with no params plays with `{}`.
+    let stands_for = |item: &&InsertableItem| item.params == *p || (p.is_null() && item.params.as_object().is_some_and(serde_json::Map::is_empty));
+    if let Some(item) = ITEMS.get(id).and_then(|items| items.iter().find(stands_for)) {
+        return Some(item.shown(lang));
+    }
+    let menu = match id {
+        "window.workspace" => Some("Workspace"),
+        "window.toolbar.custom" => Some("Toolbars"),
+        _ => None,
+    };
+    if let (Some(menu), Some(name)) = (menu, p.get("name").and_then(Value::as_str)) {
+        let path = vec!["Window".to_string(), menu.to_string()];
+        return Some(InsertableItem { path, label: name.to_string(), command: id.to_string(), params: Value::Null }.shown(lang));
+    }
+    super::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| crate::i18n::tr_id(lang, id, c.1).to_string())
 }
 
 /// Whether the item labeled `label` in menu `title`, which runs command `id` with `p`, can be a step
 /// of an action. It can when it runs an engine command, which action playback runs as the menu
-/// does, or is a View menu item that the app runs itself ([`plays_in_app`]); its label does not end
+/// does, or is a View or Window menu item that the app runs itself ([`plays_in_app`]); its label does not end
 /// with "…", the mark of an item that asks for values first; it is not in a menu of
 /// [`NOT_INSERTED_MENUS`]; and it is not Undo, Redo, a Paste, an item that stands for a saved
 /// selection, a saved view or a recent font, a plug-in's item, an action's own command or another
@@ -131,8 +217,15 @@ pub fn plays_in_app(id: &str) -> bool {
 /// ([`crate::panels::align::with_align_to`]).
 pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
     use super::slots::{RECENT_FONT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
-    (vectorcraft_engine::find_command(id).is_some() || (title == "View" && plays_in_app(id)))
-        && !label.ends_with('…')
+    let in_app = match title {
+        "View" => UI_STEP_COMMANDS.contains(&id),
+        "Window" => plays_from_window_menu(id),
+        _ => false,
+    };
+    // A workspace or toolbar the user named can end with "…" too.
+    let own_name = plays_from_window_menu(id) && super::shows_a_name(id, label);
+    (vectorcraft_engine::find_command(id).is_some() || in_app)
+        && (own_name || !label.ends_with('…'))
         && !NOT_INSERTED_MENUS.contains(&title)
         && !matches!(id, "edit.undo" | "edit.redo" | "command.batch")
         && !MENU_ONLY_COMMANDS.contains(&id)
@@ -160,7 +253,7 @@ pub fn insertable_items(english_names: bool, listed: &Listed) -> Vec<InsertableI
                     if insertable(title, &it.label, id, &it.command.params) {
                         out.push(InsertableItem {
                             path: path.clone(),
-                            label: it.label.clone(),
+                            label: if id == "window.workspace.reset" { RESET_WORKSPACE.to_string() } else { it.label.clone() },
                             command: id.to_string(),
                             params: if it.command.params.is_null() { serde_json::json!({}) } else { it.command.params.clone() },
                         });

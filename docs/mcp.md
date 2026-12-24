@@ -5998,7 +5998,7 @@ through `$`:
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
   one throws an error before any step runs, as does an action with no included step. A stop, and a step whose command a script may not run or the engine does not have
-  (a View menu step, or a step that plays an action or runs a script), throw an error that names the step before any
+  (a View or Window menu step, or a step that plays an action or runs a script), throw an error that names the step before any
   step runs, as does such a command among the commands a Batch step (`action.batch`) plays on each file, so an
   action cannot play itself.
   Each step then runs as `vc.run` runs a command: it joins the run's one undo step for each changed document, counts
@@ -8905,21 +8905,23 @@ already walks Image Trace. Short agent entry points:
   the file at `path`, else a picked one, or the file's text `data`, adds its set after the other sets and returns
   `{set, name, actions}`. A set named like one already in the panel gets the next free number (`Print 2`), and the
   other sets and the current set stay as they are. A step whose command is not a built-in command, a command of an
-  installed plug-in, a View menu step or a stop, and such a command of a `command.batch` step, loads as it is, excluded
+  installed plug-in, a View or Window menu step or a stop, and such a command of a `command.batch` step, loads as it is, excluded
   or not, and `ui.actionSet.save` writes it back. The answer then also has `unknownCommands: [{action, actionIndex, step,
   stepIndex, batchStep?, command}]`, the first 1,000 such steps (`step` and `batchStep` count from 1, `actionIndex` and
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 10, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 10 or 12, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
-  wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
-  the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
-  `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
-  an absent or false flag includes the step. Files with an `object.repeater.make` step whose `data` is non-null
-  use version 10 so older builds refuse the file. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Both versions count excluded steps and steps inside `command.batch` or `action.batch`.
+  wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
+  menu step is the id of a View or Window menu command that the app runs itself (`view.outline`, `view.zoomIn`,
+  `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
+  `excluded: true` preserves a step but omits it from playback;
+  an absent or false flag includes the step. Files with a Window menu step use version 12 so older builds refuse the
+  file. Other files with an `object.repeater.make` step whose `data` is non-null
+  use version 10. Other files with an `edit.clear` step that has `meshPoints`
+  use version 9. These versions count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
@@ -8928,7 +8930,7 @@ already walks Image Trace. Short agent entry points:
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 10, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 10 or 12, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object nor left out, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -9068,8 +9070,8 @@ already walks Image Trace. Short agent entry points:
   makes another document active itself does not end it. A name that no
   action has, or that more than one action in the sets looked in has, or whose every step is excluded, is an error, and
   then nothing plays. So is an action played while another is still playing at Step by Step or Pause For. So is an
-  action with an included step whose command is not a built-in command, a command of an installed plug-in, a View menu
-  step or a stop at the time it plays, at every speed: the error names the first such step, as in step 2 of “Print”
+  action with an included step whose command is not a built-in command, a command of an installed plug-in, a View or
+  Window menu step or a stop at the time it plays, at every speed: the error names the first such step, as in step 2 of “Print”
   runs the unknown command `example.finish`, and a command of a `command.batch` step by its place in the batch, as in
   step 2.3. An excluded step is not checked.
   A `command.batch` step, which an action played or a panel operation run as one batch records, plays as its own steps,
@@ -9077,14 +9079,18 @@ already walks Image Trace. Short agent entry points:
   message box open, until `ui.action.continue` or `ui.action.stop`. At Accelerated the steps between two stops are one
   undoable batch each. The result is then `{results, pending, atStop?}`, with `atStop: true` when the action already
   waits. Batch… refuses an action with an included stop, and a stop that is excluded does not hold playback. A View
-  menu step (`ui.action.insertMenuItem`) plays at every speed in its place among the steps, as its menu item runs, and
+  or Window menu step (`ui.action.insertMenuItem`) plays at every speed in its place among the steps, as its menu item runs, and
   adds no undo step. At Accelerated the steps before it and the steps after it are one undoable batch each, and the
   result is `{results}` with every step's result in order. A step that fails ends the playback with its error: the
   batch it is in changes nothing, and the steps before that batch stay done. At every speed, and after
   `ui.action.continue`, the error names the step by its place in the action, 1 for the first step, counting excluded
   steps and stops (``action step 4 (`object.align`) failed: …``). A failing step of a recorded `command.batch` is
   named by the batch's place and its own command. An error about the whole batch names no step. While another action
-  records, the View menu step is recorded too. Batch… refuses an action with an included View menu step.
+  records, the View or Window menu step is recorded too. Batch… refuses an action with an included one. A
+  `window.workspace` or `window.toolbar.custom` step names its workspace or toolbar, and playback fails at the step when
+  none has that name then. `window.workspace.reset` resets the workspace that is current when it plays.
+  When a Window menu step shows the panels that Tab or Shift+Tab hid and another Window menu step follows, the steps
+  after it play once the window has drawn the panels, at Accelerated too, and `pending` counts them.
 - Actions: `ui.action.playAt {set, action}` plays the action at `action` in set `set` (0 is the top set) as
   `ui.action.play` plays it and returns what `ui.action.play` returns. A click on an action's button in Button Mode
   runs this. A missing index, or one that is not a whole number or is past the last set or action, is an error, and
@@ -9114,8 +9120,11 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.insertMenuItem {set?, action?, step?, command, params?}` inserts a menu item's command as a step
   without running it. `command` and `params` (default: `{}`) must be those of an item in the menus that can be a step:
   an item that runs a document command, or a View menu item that the app runs itself (Outline, Pixel Preview, Trim
-  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, and the show, hide and snap items), without
-  opening a dialog first, outside the File, Window and Help menus, and not Undo, Redo, a Paste command, Object › Image
+  View, Presentation Mode, Screen Mode, the zoom, fit and Rotate View items, and the show, hide and snap items), or a
+  Window menu item that shows or hides a panel (`window.panel {panel, toggle: true}`), a bar or a toolbar, changes the
+  toolbar's layout, switches to or resets a workspace, or opens a built-in library, without
+  opening a dialog first, outside the File and Help menus, and not New Window, a Window › Arrange item, a User Defined
+  library, a plug-in's item, Undo, Redo, a Paste command, Object › Image
   Trace › Make or Make and Expand (the menu traces off the UI thread, with progress and Cancel), Object › Pattern ›
   Make or Edit Pattern (the menu also opens the Pattern Options panel), a preference
   toggle, an Actions command, a Perspective Grid preset of the preferences or a recent-font, saved-selection or saved-view slot. Disabled items are listed, and playback checks the step when it runs. An Object › Align item's step
@@ -9125,7 +9134,7 @@ already walks Image Trace. Short agent entry points:
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
   sends no `to`, and neither does the step. A command such as Outline Stroke that journals
   `trimInnerStrokeLobes` also keeps the value in force at insertion for playback. These are VectorCraft's own rules. A
-  View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
+  View or Window menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
   Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
   current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
   step goes into that action, after step `step`, else after its last step, becomes the panel's selected step, and the

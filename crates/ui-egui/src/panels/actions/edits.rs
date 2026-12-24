@@ -499,7 +499,7 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
 /// the Shapes When Releasing a Repeater sets it then, and a Convert to Artboards step holds `offset` as
 /// General › Artboards › Convert to Artboards Offset sets it then. The step keeps these values for playback.
-/// A View menu item that the app runs itself
+/// A View or Window menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
 /// item has, a param of another type, params that are not an object, or a place [`insert_stop`]

@@ -97,11 +97,7 @@ pub(crate) fn build(lang: Lang, english_names: bool, listed: &menus::Listed) -> 
         .into_iter()
         .map(|item| {
             let english = item.path.iter().chain(std::iter::once(&item.label)).map(String::as_str).collect::<Vec<_>>().join(" › ");
-            // A saved proof setup keeps its file's name.
-            let own_name = item.command == crate::dialogs::proof_setup::LOAD;
-            let path = item.path.iter().map(|s| crate::i18n::tr(lang, s));
-            let name = if own_name { item.label.as_str() } else { crate::i18n::tr(lang, &item.label) };
-            let shown = path.chain(std::iter::once(name)).collect::<Vec<_>>().join(" › ");
+            let shown = item.shown(lang);
             let haystack = format!("{}\n{}\n{}", english.to_lowercase(), shown.to_lowercase(), item.command.to_lowercase());
             Row { command: item.command, params: item.params, shown, haystack }
         })
@@ -325,7 +321,7 @@ impl StackDialog for InsertMenuItemDialog {
                 Field::new(label("Menu Item:")).show(ui, |ui, _| {
                     Text::new(current.clone()).show(ui);
                 });
-                Text::new(label("Items that open a dialog, and File, Window and Help menu items, are not listed.")).shade(Shade::Muted).show(ui);
+                Text::new(label("Items that open a dialog, and File and Help menu items, are not listed.")).shade(Shade::Muted).show(ui);
             });
         })
     }
@@ -470,10 +466,11 @@ mod tests {
         }
     }
 
-    /// The list holds the menu items that run an engine command, and the View menu items that the
-    /// app runs itself, without asking for values first, outside the application, File, Window and
-    /// Help menus, and leaves out Undo, Redo, the Pastes, Image Trace's Make and Make and Expand,
-    /// Pattern's Make and Edit Pattern and the saved-selection, saved-view and recent-font items.
+    /// The list holds the menu items that run an engine command, and the View and Window menu
+    /// items that the app runs itself, without asking for values first, outside the application, File
+    /// and Help menus. It leaves out Undo, Redo, the Pastes, Image Trace's Make and Make and Expand,
+    /// Pattern's Make and Edit Pattern, Window's New Window, Arrange and User Defined library items,
+    /// and the saved-selection, saved-view and recent-font items.
     #[test]
     fn the_list_holds_only_menu_items_that_can_be_steps() {
         let items = menus::insertable_items(true, &menus::Listed::default());
@@ -481,9 +478,10 @@ mod tests {
         for item in &items {
             let in_app = menus::plays_in_app(&item.command);
             assert!(vectorcraft_engine::find_command(&item.command).is_some() != in_app, "{item:?}");
-            assert!(!in_app || item.path[0] == "View", "{item:?}");
+            let window = menus::plays_from_window_menu(&item.command);
+            assert!(!in_app || item.path[0] == if window { "Window" } else { "View" }, "{item:?}");
             assert!(!item.label.ends_with('…'), "{item:?}");
-            assert!(!["VectorCraft", "File", "Window", "Help"].contains(&item.path[0].as_str()), "{item:?}");
+            assert!(!["VectorCraft", "File", "Help"].contains(&item.path[0].as_str()), "{item:?}");
             assert!(item.params.is_object(), "{item:?}");
         }
         let has = |command: &str| items.iter().any(|i| i.command == command);
@@ -499,11 +497,28 @@ mod tests {
             "view.rulers",
             "view.snapToGrid",
             "view.guides.lock",
+            "window.learn",
+            "window.control",
+            "window.helpBar",
+            "window.taskBar",
+            "window.quickPenToolbar",
+            "window.toolbar",
+            "window.toolbarAdvanced",
+            "window.toolbarColumns",
+            "window.toolbarCompact",
+            "window.workspace.reset",
+            "window.brushLibrary",
+            "window.graphicStyleLibrary",
+            "window.swatchLibrary",
+            "window.symbolLibrary",
         ] {
             assert!(has(command), "{command}");
         }
         let aligns = items.iter().filter(|i| i.command == "object.align").count();
         assert_eq!(aligns, 7, "each Object › Align item, by its params");
+        let layers = items.iter().find(|i| i.command == "window.panel" && i.params["panel"] == "layers").unwrap();
+        assert_eq!((layers.path.as_slice(), layers.label.as_str()), (&["Window".to_string()][..], "Layers"));
+        assert!(items.iter().any(|i| i.command == "window.workspace" && i.params == json!({"name": "Painting"})));
         for command in [
             "edit.undo",
             "edit.redo",
@@ -515,7 +530,10 @@ mod tests {
             "object.pattern.make",
             "object.pattern.edit",
             "file.save",
-            "window.panel",
+            "window.newWindow",
+            "window.arrange.cascade",
+            "window.workspace.new",
+            "window.userSwatchLibrary1",
             "view.goto1",
             "view.saved.new",
             "select.recall1",
@@ -564,6 +582,30 @@ mod tests {
         }
         let shared = rows.iter().any(|r| rows.iter().any(|o| o.command == r.command && o.params != r.params));
         assert!(shared, "items that share a command are listed apart, by their params");
+    }
+
+    /// A workspace or toolbar that the user saved is listed by its own name in every language, one
+    /// named like a panel too; the built-in items of the same menus are translated, and Reset
+    /// names no workspace.
+    #[test]
+    fn saved_workspaces_and_toolbars_keep_their_names() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        crate::workspaces::save_as(&mut app.ui, "Layers").unwrap();
+        crate::custom_toolbars::create(&mut app, "Swatches").unwrap();
+        crate::custom_toolbars::create(&mut app, "Pens…").unwrap();
+        let de = Lang::from_code("de").unwrap();
+        let tr = |s: &str| crate::i18n::tr(de, s).to_string();
+        let rows = build(de, true, &menus::Listed::of(&app));
+        let shown = |command: &str, params: Value| rows.iter().find(|r| r.command == command && r.params == params).unwrap().shown.clone();
+        let workspaces = format!("{} › {}", tr("Window"), tr("Workspace"));
+        assert_ne!(tr("Layers"), "Layers", "the test needs a translated name");
+        assert_eq!(shown("window.workspace", json!({"name": "Layers"})), format!("{workspaces} › Layers"));
+        assert_eq!(shown("window.workspace", json!({"name": "Painting"})), format!("{workspaces} › {}", tr("Painting")));
+        assert_eq!(shown("window.toolbar.custom", json!({"name": "Swatches"})), format!("{} › {} › Swatches", tr("Window"), tr("Toolbars")));
+        assert_eq!(shown("window.toolbar.custom", json!({"name": "Pens…"})), format!("{} › {} › Pens…", tr("Window"), tr("Toolbars")));
+        assert_eq!(shown("window.panel", json!({"panel": "layers", "toggle": true})), format!("{} › {}", tr("Window"), tr("Layers")));
+        let reset = crate::i18n::fmt(&tr("Reset {name}"), &[("name", &tr("Workspace"))]);
+        assert_eq!(shown("window.workspace.reset", json!({})), format!("{workspaces} › {reset}"));
     }
 
     /// A proof setup saved while the dialog is open is listed at once, by its file's name in every
