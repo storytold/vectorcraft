@@ -418,6 +418,20 @@ impl ParagraphEdit {
         Self { start: a, head: name(paras.start), sampled: name(sampled), tail: name(paras.end - 1) }
     }
 
+    /// `st`, the look sampled for text put in place of the edited bytes, in the paragraph the text goes
+    /// into: at the start of a paragraph the look comes from the one before. `styles` is called only
+    /// where the two are in different styles.
+    pub fn inserted(&self, st: CharStyle, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+        if self.sampled == self.head {
+            return st;
+        }
+        let styles = styles();
+        if !styles.holds_chars() {
+            return st;
+        }
+        TypeChanges::new(styles.clone(), styles).follow(self.sampled.as_deref(), self.head.as_deref(), &st).unwrap_or(st)
+    }
+
     /// After the edit, which left the caret at `caret`: the characters before it, after it and, with
     /// `plain`, the inserted ones (their look came from the text around them, not with them) follow
     /// the style of the paragraph they are in now. Their character styles and overrides stay. Text
@@ -443,6 +457,12 @@ impl ParagraphEdit {
             restyle_paragraphs(runs, a, b, now, |_, to, st| if *to == from { None } else { changes.follow(from, *to, st) });
         }
     }
+}
+
+/// The look of text typed over `start..end` of `t`'s text: [`insertion_style`]'s, in the style of the
+/// paragraph the text goes into ([`ParagraphEdit::inserted`]).
+pub fn typed_style(t: &TextObject, start: usize, end: usize, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+    ParagraphEdit::of(t, start, end).inserted(insertion_style(&t.runs, start, end), styles)
 }
 
 /// [`replace_text`] with plain text, whose characters, and those the edit moves into another

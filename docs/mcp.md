@@ -22220,8 +22220,9 @@ back to `[Normal Character Style]` with the `charAttrs` of `[Normal Paragraph St
 `start`, `end`, `story`, `keepLineGap`, `fill`, `stroke`, `keepModel`, `strokeWidth`, `strokeOptions`, `kerningBefore` and
 `glyphAlternate` are refused, naming the key.
 
-It returns `{attrs, warning?}`: `attrs` holds the settings that differ from what those two styles give, by the names
-`charStyle.new` takes, and `warning` names a font or style that is not available. Each document keeps its own settings
+It returns `{attrs, warning?}`: `attrs` holds the settings chosen, by the names `charStyle.new` takes, without those that
+those two styles gave when a setting was last chosen. A setting chosen stays in it when one of the styles later gives the
+same value. `warning` names a font or style that is not available. Each document keeps its own settings
 until it closes. They are not saved and record no undo step. A plug-in may not call the command.
 
 `text.create` and `text.createInPath` take such an object as `attrs`, checked as `charStyle.new` checks its own; `size`,
@@ -22457,7 +22458,7 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
   styles.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
-  paragraph. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
+  paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.
 - A font's version, PostScript name and `fontAxes` belong to the font of the style that sets them, and a character in
   another font does not take them.
