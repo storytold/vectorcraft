@@ -104,7 +104,7 @@ const fn live(name: &'static str, make: fn(&mut Harness)) -> Change {
 }
 
 /// What the Tools rail shows that can change with no input at the dock, one thing at a time.
-const CHANGES: [Change; 35] = [
+const CHANGES: [Change; 37] = [
     once("the tool", |h| h.app.select_tool("pencil")),
     once("a tool of a group that shows another", |h| h.app.select_tool("star")),
     once("the tool a slot showed last", |h| h.app.ui.tools_last_used.set(slot_id("pen"), "addAnchor".into())),
@@ -126,6 +126,8 @@ const CHANGES: [Change; 35] = [
     once("the group labels", |h| pref(h, "toolGroupLabels", json!(true))),
     once("the density", |h| run(h, "window.toolbarCompact", json!({"on": true}))),
     once("the tool icons", |h| pref(h, "uiToolIcons", json!("current"))),
+    moving("the tool icon size", |h| pref(h, "toolIconSize", json!("large"))),
+    moving("the tool icon size set back", |h| pref(h, "toolIconSize", json!("regular"))),
     once("the language", |h| pref(h, "interfaceLanguage", json!("de"))),
     once("the language set back", |h| pref(h, "interfaceLanguage", json!("en"))),
     once("a tool taken off the toolbar", |h| run(h, "toolbar.removeTool", json!({"tool": "curvature"}))),
@@ -179,6 +181,26 @@ fn each_change_of_what_the_rail_shows_runs_it() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// At each Tool Icon Size, in one and two columns, a rail that ran for new colors replays as a fresh run shows it. The
+/// run lays the wells and the color chips out anew and the fresh run replays them, and the enlarged buttons under them
+/// keep their ids in both.
+#[test]
+fn a_replayed_rail_of_enlarged_tools_shows_what_a_fresh_run_shows() {
+    let mut h = settled();
+    for double in [false, true] {
+        run(&mut h, "window.toolbarColumns", json!({"double": double}));
+        for (size, color) in [("large", "#20c040"), ("extraLarge", "#c02080"), ("regular", "#3050f0")] {
+            pref(&mut h, "toolIconSize", json!(size));
+            h.frames(12);
+            run(&mut h, "paint.setFill", json!({"color": color}));
+            assert!(rail_runs_in(&mut h, |h| h.frames(1)) > 0, "{size}, double {double}: the new fill runs the rail");
+            h.frames(12);
+            assert_eq!(rail_runs_in(&mut h, |h| h.frames(3)), 0, "{size}, double {double}: the rail replays");
+            compare_with_a_fresh_run(&mut h);
+        }
+    }
 }
 
 /// Holding Space or Cmd/Ctrl over the canvas borrows a tool for the canvas only: the rail goes on marking the active
@@ -303,6 +325,79 @@ fn docked_toolbars_and_strips_replay_until_the_tool_changes() {
     assert_eq!(pressed_tools(&h, &strip), ["Star Tool"]);
     h.frames(12);
     compare_with_a_fresh_run(&mut h);
+}
+
+/// The best contrast against the panel of an edge the last frame drew around the button named `name`; `None` when the
+/// button has no edge. A stroke in the color of the button's own fill is no edge: a look without one paints it.
+fn edge_contrast(h: &Harness, name: &str) -> Option<f64> {
+    use craft::theme::{ColorToken, Rgba, contrast_ratio};
+    let cell = h.icon(name).unwrap_or_else(|| panic!("{name} is drawn"));
+    let panel = Env::of_root(&h.ctx).tokens.tokens().color(ColorToken::SurfacePanel);
+    let plates: Vec<_> = crate::tests_labels::flat_painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(r) => Some(r),
+            _ => None,
+        })
+        .filter(|r| cell.expand(1.0).contains_rect(r.rect) && r.rect.contains_rect(cell.shrink(cell.width() / 4.0)))
+        .collect();
+    plates
+        .iter()
+        .filter(|r| r.stroke.width > 0.0 && r.stroke.color.a() > 0)
+        .filter(|r| plates.iter().all(|plate| plate.fill != r.stroke.color))
+        .map(|r| contrast_ratio(Rgba::rgb(r.stroke.color.r(), r.stroke.color.g(), r.stroke.color.b()), panel))
+        .max_by(f64::total_cmp)
+}
+
+/// With User Interface › Contrast at High the active tool, and a toggle that is on in a panel, have an edge that stands
+/// apart from the panel on a light and on a dark interface, and the other tools have none. At Standard, before High and
+/// after it, neither has one (#14214).
+#[test]
+fn high_contrast_puts_an_edge_around_the_active_tool() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    let least = non_text_contrast_min(Contrast::High);
+    let mut h = settled();
+    h.app.ui.view.guides = true;
+    h.app.select_tool("pencil");
+    for brightness in ["mediumLight", "dark"] {
+        pref(&mut h, "uiBrightness", json!(brightness));
+        pref(&mut h, "uiContrast", json!("standard"));
+        h.frames(12);
+        for on in ["Pencil Tool", "Hide Guides"] {
+            assert_eq!(edge_contrast(&h, on), None, "{brightness}: {on} at Standard");
+        }
+
+        pref(&mut h, "uiContrast", json!("high"));
+        h.frames(12);
+        assert_eq!(pressed_tools(&h, "tools"), ["Pencil Tool"]);
+        for on in ["Pencil Tool", "Hide Guides"] {
+            let ratio = edge_contrast(&h, on).unwrap_or_else(|| panic!("{brightness}: {on} has an edge at High"));
+            assert!(ratio >= least, "{brightness}: the edge of {on} is {ratio:.2}:1 against the panel, below {least}:1");
+        }
+        assert_eq!(edge_contrast(&h, "Rectangle Tool"), None, "{brightness}: a tool that is not active at High");
+    }
+}
+
+/// In a column collapsed to icons, High contrast puts the same edge around the icon of the open panel, and none around
+/// the others.
+#[test]
+fn high_contrast_puts_an_edge_around_the_open_panels_icon() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    let mut h = settled();
+    pref(&mut h, "uiBrightness", json!("mediumLight"));
+    run(&mut h, "window.collapseDock", json!({"collapsed": true}));
+    h.frames(1);
+    h.f7();
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the Layers flyout is open");
+    assert_eq!(edge_contrast(&h, "layers"), None, "the open panel's icon at Standard");
+
+    pref(&mut h, "uiContrast", json!("high"));
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the flyout stays open");
+    let ratio = edge_contrast(&h, "layers").expect("the open panel's icon has an edge at High");
+    assert!(ratio >= non_text_contrast_min(Contrast::High), "the icon's edge is {ratio:.2}:1 against the panel");
+    assert_eq!(edge_contrast(&h, "swatches"), None, "the icon of a closed panel at High");
 }
 
 /// The names screen readers read for the toolbars that hold a button named `tool` in the last frame, sorted.
@@ -516,7 +611,7 @@ fn a_replayed_rail_shows_what_a_fresh_run_shows_after_mixed_changes() {
     for step in 0..80 {
         for _ in 0..=pick(2) {
             let on = pick(2) == 1;
-            let change = pick(16);
+            let change = pick(17);
             match change {
                 0 | 1 => h.app.select_tool(["pencil", "star", "rectangle", "pen", "zoom", "selection", "eyedropper"][pick(7)]),
                 2 => run(&mut h, "paint.setFill", json!({"color": (["#20c040", "#c02080", "#3050f0"][pick(3)])})),
@@ -532,6 +627,7 @@ fn a_replayed_rail_shows_what_a_fresh_run_shows_after_mixed_changes() {
                 12 => pref(&mut h, "interfaceLanguage", json!(["de", "en", "fr"][pick(3)])),
                 13 => h.app.session.last_solid = vectorcraft_color::Color::rgb(pick(10) as f32 / 10.0, 0.6, 0.9),
                 14 => pref(&mut h, "uiToolIcons", json!(["current", "classic"][pick(2)])),
+                15 => pref(&mut h, "toolIconSize", json!(["regular", "large", "extraLarge"][pick(3)])),
                 _ => h.app.ui.tools_last_used.set(slot_id("pen"), ["pen", "addAnchor", "deleteAnchor"][pick(3)].into()),
             }
         }

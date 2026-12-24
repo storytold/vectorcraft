@@ -55,6 +55,8 @@ struct Rec {
     /// Top, left, bottom, right.
     rect: [i32; 4],
     channels: usize,
+    /// The bytes of its channels' data.
+    data: usize,
     blend: [u8; 4],
     opacity: u8,
     hidden: bool,
@@ -91,6 +93,7 @@ fn parse(f: &[u8]) -> Parsed<'_> {
     for _ in 0..out.count.unsigned_abs() {
         let rect: [i32; 4] = std::array::from_fn(|i| u32_at(f, p + i * 4) as i32);
         let channels = u16_at(f, p + 16) as usize;
+        let data = (0..channels).map(|c| u32_at(f, p + 20 + c * 6)).sum();
         p += 18 + channels * 6;
         assert_eq!(&f[p..p + 4], b"8BIM");
         let blend: [u8; 4] = f[p + 4..p + 8].try_into().unwrap();
@@ -111,7 +114,7 @@ fn parse(f: &[u8]) -> Parsed<'_> {
             }
             q += 12 + len;
         }
-        out.records.push(Rec { name, rect, channels, blend, opacity, hidden: flags & 2 != 0, divider, type_tool });
+        out.records.push(Rec { name, rect, channels, data, blend, opacity, hidden: flags & 2 != 0, divider, type_tool });
         p = end;
     }
     out
@@ -361,6 +364,24 @@ fn the_profile_and_the_size_limit() {
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
 }
 
+/// The limit is given, so the test needs no picture of 4 GB.
+#[test]
+fn layers_past_the_limit_are_an_error_when_they_are_added() {
+    let doc = doc();
+    let o = opts(PsdOptions { max_editability: true, ..PsdOptions::default() });
+    let within = |o: &RasterExportOptions, limit: u64| psd::export_within(&mut Renderer::new(), &doc, doc.artboards[0].rect, o, limit);
+    let records = parse(&export(&doc, &o)).records;
+    let held: u64 = records.iter().map(|r| r.data as u64).sum();
+    assert!(records.len() > 1, "the document has several layers");
+    assert!(records.iter().all(|r| (r.data as u64) < held), "no record alone holds it all");
+    assert_eq!(within(&o, held).ok(), Some(export(&doc, &o)), "what fits is written as before");
+    let e = within(&o, held - 1).err().unwrap_or_default();
+    assert!(e.contains("4 GB"), "{e}");
+    // Without layers there is nothing to count.
+    let flat = opts(PsdOptions { layers: false, ..PsdOptions::default() });
+    assert_eq!(within(&flat, 0).ok(), Some(export(&doc, &flat)));
+}
+
 /// A descriptor value as the format's specification lays it out.
 #[derive(Debug, PartialEq)]
 enum Item {
@@ -581,6 +602,9 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     // Drawn partly with a fallback font: the bundled fonts have no 縦.
     let fallback = type_node(&mut b, (40.0, 58.0), "A縦", |_| {});
     b.add(fallback);
+    // Drawn wholly with a fallback font: its own isn't available.
+    let missing = type_node(&mut b, (70.0, 20.0), "Ab", |t| t.runs[0].style.font_family = "Nonexistent Sans Probe".into());
+    b.add(missing);
     let mut doc = b.build();
     let with = |o: PsdOptions| export(&doc, &opts(o));
     assert_eq!(with(PsdOptions { preserve_text: true, ..PsdOptions::default() }), with(PsdOptions::default()), "one pixel layer either way");
@@ -752,6 +776,31 @@ fn blending_art_keeps_its_layer_whole() {
         assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()), "multiplied art (above: {above}, fill: {fill}): one pixel layer");
         assert_eq!(file, export(&doc, &opts(PsdOptions::default())));
     }
+}
+
+/// The pixel layer of a layer whose Pathfinder effect reads a template sublayer holds all that the
+/// document given draws, as the merged image does.
+#[test]
+fn a_pixel_layer_holds_what_a_pathfinder_effect_makes_of_a_template_sublayer() {
+    let rect = |template: bool| {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let art = b.layer("Art");
+        b.rect(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb8(255, 0, 0), |_| {});
+        let square = b.rect_node(Rect::new(70.0, 30.0, 90.0, 50.0), Color::rgb8(0, 0, 255));
+        let mut notes = Node::layer(b.alloc(), "Notes", LayerColor::Preset(2));
+        if let vectorcraft_doc::NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(Arc::new(square));
+        }
+        b.doc.insert(Some(art), usize::MAX, notes).unwrap();
+        let united = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
+        b.doc.node_mut(art).unwrap().appearance.effects.push(united);
+        let file = export(&b.build(), &opts(PsdOptions::default()));
+        parse(&file).records.iter().find(|r| r.name == "Art").expect("the layer").rect
+    };
+    let [top, left, bottom, right] = rect(true);
+    assert!(top <= 10 && left <= 10 && bottom >= 50 && right >= 90, "both squares: {:?}", [top, left, bottom, right]);
+    assert_eq!(rect(true), rect(false));
 }
 
 #[test]

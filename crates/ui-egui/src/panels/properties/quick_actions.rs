@@ -248,6 +248,9 @@ const SELECTION_TARGETS: &[(&str, Without, HasTarget)] = &[
     ("livePaint.expand", Without::Fails, has_live_paint),
     ("text.setStyle", Without::Fails, |app| has_selected_roots(app) && has_selected_text(app)),
     ("type.smartPunctuation", Without::Runs, has_selected_text),
+    ("type.bold", Without::Runs, has_text_style),
+    ("type.italic", Without::Runs, has_text_style),
+    ("type.highlightFontSize", Without::Runs, has_text_style),
     ("text.insertInline", Without::Fails, |app| {
         crate::panels::character::text_editing(app).is_some()
             && app.session.active().is_some_and(|st| vectorcraft_engine::cmd::current_symbol(&st.doc).is_some())
@@ -350,6 +353,11 @@ fn has_paint_copy_target(app: &VectorcraftApp) -> bool {
 /// Whether the selection holds type.
 fn has_selected_text(app: &VectorcraftApp) -> bool {
     crate::panels::character::first_selected_text(app).is_some()
+}
+
+/// Whether type is selected or edited: with none, Bold, Italic and Other… (Size) set new type.
+fn has_text_style(app: &VectorcraftApp) -> bool {
+    crate::panels::character::text_style(app).is_some()
 }
 
 /// Whether Add to Quick Actions can add a command of the More Quick Actions menu.
