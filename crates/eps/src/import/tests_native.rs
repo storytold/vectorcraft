@@ -11552,6 +11552,34 @@ fn a_group_whose_look_holds_unread_art_keeps_the_look() {
     }
 }
 
+/// So does a path whose stroke is checked against its look (widths in one centered array, dashes
+/// aligned to corners), which then takes no check, and one whose stroke isn't.
+#[test]
+fn a_path_whose_look_holds_unread_art_keeps_the_look() {
+    // GUARDS: the path came in live and its look went, with the object the page's art was to replace,
+    // so the layers couldn't be used.
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    let dashed = |aligned: bool| format!("u\n{}\nU\n9 () XW\n{own}1 (Dashed) XW\n", aligned_dash_look(aligned));
+    for (what, styles, art, checks) in [
+        ("widths", tapered_style(8.0, &TAPER, None), tapered_object(&tapered_look(8.0, &TAPER)), 1),
+        ("aligned dashes", aligned_dash_style(), dashed(true), 1),
+        ("dashes", aligned_dash_style().replace("1 /Bool (BSDashAdj)", "0 /Bool (BSDashAdj)"), dashed(false), 0),
+    ] {
+        let read = |art: &str| {
+            crate::import::ai::DASH_CHECKS_MADE.set(0);
+            let read = crate::import::ai::read(native(&(styles.clone() + &layer("Art", true, art))).as_bytes(), false).unwrap();
+            (read, crate::import::ai::DASH_CHECKS_MADE.get())
+        };
+        let (live, made) = read(&art);
+        assert_eq!((kinds(&live.doc.layers[0]), live.unread.len(), made), (vec!["path"], 0, checks), "{what}");
+        let (kept, made) = read(&art.replacen("U\n9 () XW\n", "ZZ\nU\n9 () XW\n", 1));
+        let [look] = kept.doc.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", kept.doc.layers) };
+        let unread: Vec<_> = kept.unread.iter().map(|(id, _)| *id).collect();
+        assert!(matches!(look.kind, NodeKind::Group { .. }), "{what}: {look:#?}");
+        assert_eq!((unread, made), (vec![look.id], 0), "{what}");
+    }
+}
+
 /// A Transform that only moves is read over a live stroke, which then stays live.
 #[test]
 fn a_group_that_only_moves_keeps_its_members_stroke_live() {

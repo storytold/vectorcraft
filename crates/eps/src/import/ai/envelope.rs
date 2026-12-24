@@ -662,10 +662,11 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 /// the same way (`read::member_looks`): then they are what `with` has and `without` doesn't paint,
 /// under the group's effects, and `width` is infinite.
 pub(super) struct VariedStroke {
-    /// The object, shown, with its fills and strokes and no effects, this stroke without arrowheads
-    /// and at half its opacity, so that one too faint for its edges to be compared doesn't show.
+    /// The object, shown, with its fills and strokes and only the effects of its own that reshape it,
+    /// so that the stroke is where they draw it, this stroke without arrowheads and at half its
+    /// opacity, so that one too faint for its edges to be compared doesn't show.
     pub(super) with: Node,
-    /// The same without this stroke.
+    /// The same with this stroke at no opacity.
     pub(super) without: Node,
     /// The stroke's width where it is widest.
     pub(super) width: f64,

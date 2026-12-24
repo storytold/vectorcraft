@@ -947,15 +947,16 @@ impl<'a> Reader<'a> {
                 appearance
             })
         });
+        // A drawn look with something in it that isn't read stays, whatever the style: the page's art
+        // comes in in place of the look, and without it the layers can't be used.
+        let appearance = appearance.filter(|_| !holds_unread(look, &self.unread));
         // A group with drawn looks put back in it is read only where it draws as its own drawn look:
         // the file can draw its effect unlike VectorCraft's on outlines. The check is paid for in
         // [`super::member_looks::MAX_WORK`].
         let appearance = appearance.filter(|ap| {
-            put_back.as_ref().is_none_or(|p| {
-                !unread_around
-                    && !holds_unread(look, &self.unread)
-                    && put_back_alike(p, ap, look, (&self.hidden_ids, &self.kept_type), hidden, self.doc.alloc_id())
-            })
+            put_back
+                .as_ref()
+                .is_none_or(|p| !unread_around && put_back_alike(p, ap, look, (&self.hidden_ids, &self.kept_type), hidden, self.doc.alloc_id()))
         });
         // An image with a Warp is the object only where its live warp draws as its drawn look, and
         // while the import has a check left for it; otherwise its drawn look stays. So is a stroke
@@ -1523,7 +1524,7 @@ fn with_member_looks(
     in_brush_art: bool,
 ) -> Option<PutBack> {
     let moved = st.simple && st.items.is_empty() && st.moves_outline() && matches!(object.kind, NodeKind::Group { .. });
-    if in_brush_art || !moved || moves_with(object, st) {
+    if in_brush_art || !moved || !looks.can_put_back() || moves_with(object, st) {
         return None;
     }
     looks.put_back(object, moves_of(st), !look.visible).filter(|p| moves_with(&p.group, st) && looks.can_check(look))
@@ -1531,10 +1532,19 @@ fn with_member_looks(
 
 /// Is `n` or anything in it one of the objects `unread`, which the page's art comes in in place of?
 fn holds_unread(n: &Node, unread: &[(NodeId, Vec<String>)]) -> bool {
-    fn holds(n: &Node, ids: &HashSet<NodeId>) -> bool {
-        ids.contains(&n.id) || n.children().into_iter().flatten().any(|c| holds(c, ids))
+    fn ids_in(n: &Node, ids: &mut HashSet<NodeId>) {
+        ids.insert(n.id);
+        n.children().into_iter().flatten().for_each(|c| ids_in(c, ids));
     }
-    !unread.is_empty() && holds(n, &unread.iter().map(|(id, _)| *id).collect())
+    if unread.is_empty() {
+        return false;
+    }
+    let mut ids = HashSet::new();
+    ids_in(n, &mut ids);
+    // Ids are given out in order, so an object listed before `n` was begun has a lower one than all
+    // in `n`: the list isn't gone through again for each object.
+    let first = ids.iter().min().copied();
+    unread.iter().rev().take_while(|(id, _)| Some(*id) >= first).any(|(id, _)| ids.contains(id))
 }
 
 /// What the effects of style `st` that move the outline are read over, as [`moves_with`] says of
@@ -1607,25 +1617,28 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<VariedStroke>
         _ => None,
     });
     let (Some((item, width)), None) = (varied.next(), varied.next()) else { return None };
+    // Effects that reshape the object stay: one that makes it smaller leaves fewer pixels to weigh the
+    // differences against. A glow or shadow doesn't: its pixels aren't the stroke's.
+    let effects: Vec<_> = appearance.effects.iter().filter(|e| vectorcraft_effects::is_geometry(&e.id)).cloned().collect();
     let painted = |items: Vec<AppearanceItem>| {
         let mut node = object.clone();
-        node.appearance = Appearance { items, ..Appearance::default() }.into();
+        node.appearance = Appearance { items, effects: effects.clone(), ..Appearance::default() }.into();
         (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
         node
     };
     // Its arrowheads don't take its widths. At half its opacity, it shows only where the comparison
-    // also tells a pixel it half covers from one it leaves.
-    let bare = |i: &AppearanceItem| match i {
-        AppearanceItem::Stroke(s) if std::ptr::eq(i, item) => {
-            AppearanceItem::Stroke(StrokeLayer { start_arrow: None, end_arrow: None, opacity: s.opacity / 2.0, ..s.clone() })
-        }
-        _ => i.clone(),
+    // also tells a pixel it half covers from one it leaves. At none it is still there for an effect
+    // that outlines the object's stroke, which gives the other paints one shape with and without it.
+    let at = |share: f32| {
+        let bare = |i: &AppearanceItem| match i {
+            AppearanceItem::Stroke(s) if std::ptr::eq(i, item) => {
+                AppearanceItem::Stroke(StrokeLayer { start_arrow: None, end_arrow: None, opacity: s.opacity * share, ..s.clone() })
+            }
+            _ => i.clone(),
+        };
+        painted(appearance.items.iter().map(bare).collect())
     };
-    let stroke = VariedStroke {
-        with: painted(appearance.items.iter().map(bare).collect()),
-        without: painted(appearance.items.iter().filter(|i| !std::ptr::eq(*i, item)).cloned().collect()),
-        width,
-    };
+    let stroke = VariedStroke { with: at(0.5), without: at(0.0), width };
     let scale = crate::import::native::compare::compare_scale(stroke.with.visual_bounds()?);
     stroke.shows_at(scale).then_some(stroke)
 }
@@ -2344,6 +2357,29 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    /// A stroke with varying widths is weighed where the object's effects draw it, not where it would
+    /// be without them, and not over a shadow's pixels.
+    #[test]
+    fn a_varied_stroke_is_weighed_under_the_effects_that_reshape_it() {
+        let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 4.0);
+        stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        let corners = serde_json::json!([[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]]);
+        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+        let effects = vec![
+            effect("distort.freeDistort", serde_json::json!({ "corners": corners })),
+            effect("stylize.dropShadow", vectorcraft_effects::default_params("stylize.dropShadow").unwrap()),
+        ];
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() };
+        let varied = varied_stroke(&square(1, Paint::None), &appearance).expect("its widths show");
+        for n in [&varied.with, &varied.without] {
+            let ids: Vec<&str> = n.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["distort.freeDistort"]);
+        }
+        // Without it, the stroke is there unseen, so that an effect that outlines it draws the same.
+        let shows = |n: &Node| n.appearance.items.iter().map(|i| i.opacity()).collect::<Vec<_>>();
+        assert_eq!((shows(&varied.with), shows(&varied.without)), (vec![0.5], vec![0.0]));
     }
 
     /// A lone anchor, which a fill does not paint, does not move what the fill paints when the

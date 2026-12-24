@@ -9,9 +9,10 @@ use super::types::MAX_DEPTH;
 use super::{Appearance, AppearanceItem, Arc, BlendMode, HashMap, HashSet, Node, NodeId, NodeKind, Paint};
 use crate::import::ai::envelope::VariedStroke;
 
-/// The most work one import does to put looks back in groups, all its groups together: one for each
-/// object, subpath and point that is looked at, and [`CHECK_WORK`] for each group drawn. Past it a
-/// group with a live stroke, gradient or effect in it keeps its drawn look.
+/// The most work one reading of a file's editing data does to put looks back in groups, all its
+/// groups together: one for each object, subpath and point that is looked at, and [`CHECK_WORK`] for
+/// each group drawn. Past it a group with a live stroke, gradient or effect in it keeps its drawn
+/// look.
 pub(crate) const MAX_WORK: usize = 1 << 18;
 
 /// What drawing one group to check it against its drawn look takes from [`MAX_WORK`], apart from the
@@ -115,13 +116,18 @@ impl MemberLooks {
         n.children().into_iter().flatten().map(|c| usize::from(self.put.contains(&c.id)) + self.put_in(c)).sum()
     }
 
+    /// Is a look kept, and work left to put it back?
+    pub(super) fn can_put_back(&self) -> bool {
+        !self.looks.is_empty() && self.left > 0
+    }
+
     /// `group`, whose effects move its outline as `moves` says, with the look of each member in it
     /// that keeps it from being read back in the member's place. `hidden`: is the group hidden, so
     /// that nothing tells which of its members show? `None` when there is no such member with a look
     /// kept, when a look isn't outlines that move with the group (it is an image, it has a gradient,
     /// it draws nothing), and once no work is left.
     pub(super) fn put_back(&mut self, group: &Node, moves: Moves, hidden: bool) -> Option<PutBack> {
-        if self.looks.is_empty() || self.left == 0 {
+        if !self.can_put_back() {
             return None;
         }
         let mut found = Found { put: HashSet::new(), shows: hidden };
