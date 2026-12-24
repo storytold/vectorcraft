@@ -11282,9 +11282,10 @@ Layers panel menu) saves the tile art into the pattern and leaves the mode, as `
 An edit that would make the tile art paint the pattern being edited is refused with "a pattern can't paint its own
 tile" and changes nothing: `paint.setFill {swatch}` with the pattern's own swatch, for example, or art that uses the
 pattern through another pattern, a symbol (an inline graphic in type or a graphic on a 3D object included), a graph
-design or a brush. New art in the tile is refused the same way while the fill or stroke for new art is the pattern; pick
-another paint first. Art outside the tile can take the pattern. A tile that already paints its own pattern when it is
-opened can still be edited, so the paint can be taken out.
+design or a brush. New art in the tile is refused the same way when it would take the pattern as its fill or stroke; pick
+another paint first. Art that does not take the pattern is drawn: `shape.line` without `fill` makes an unfilled line, so
+it is refused only while the stroke for new art is the pattern. Art outside the tile can take the pattern. A tile that
+already paints its own pattern when it is opened can still be edited, so the paint can be taken out.
 
 `object.pattern.make {name?}`, `object.pattern.saveCopy {name?}` and `pattern.options {newName?}` trim the white space
 around the name they are given. The first two number a name that a pattern, a swatch or a color group has ("Dots 2"),

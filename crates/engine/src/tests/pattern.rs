@@ -675,7 +675,7 @@ fn the_edited_tile_cant_paint_its_own_pattern() {
 }
 
 /// A shape drawn in the tile while new art's fill is the pattern being edited is refused, and it is
-/// drawn once another fill is picked.
+/// drawn once another fill is picked. An unfilled line does not take that fill and is drawn at once.
 #[test]
 fn new_art_painted_with_the_edited_pattern_is_refused_until_another_paint_is_picked() {
     let mut s = session();
@@ -687,9 +687,12 @@ fn new_art_painted_with_the_edited_pattern_is_refused_until_another_paint_is_pic
     let err = s.execute("shape.rectangle", &square).unwrap_err().to_string();
     assert!(err.contains("a pattern can't paint its own tile"), "{err}");
     assert_eq!(tile_art(&s).len(), 1);
+    s.execute("shape.line", &json!({"x1": 1, "y1": 1, "x2": 9, "y2": 9, "fill": true})).unwrap_err();
+    s.execute("shape.line", &json!({"x1": 1, "y1": 1, "x2": 9, "y2": 9, "select": false})).unwrap();
+    assert_eq!(tile_art(&s).len(), 2, "the unfilled line alone");
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     s.execute("shape.rectangle", &square).unwrap();
-    assert_eq!(tile_art(&s).len(), 2);
+    assert_eq!(tile_art(&s).len(), 3);
 }
 
 /// A pattern whose stored tile already paints the pattern, as a file can hold through an inline
@@ -736,6 +739,50 @@ fn the_editing_layer_and_its_ruler_guides_are_not_the_tile() {
     s.execute("object.pattern.done", &json!({})).unwrap();
     let art = &doc(&s).pattern("Dots").unwrap().art;
     assert!(art.len() == 1 && !is_pattern(&art[0].appearance.fill_paint(), "Dots"), "the tile is the square alone");
+}
+
+/// A ruler guide on a sublayer of the editing layer is not tile art either: it may name the
+/// pattern, a move of the art alone moves the tile with it, and neither Save a Copy nor Done stores
+/// it. The art on that sublayer is still refused the pattern.
+#[test]
+fn a_ruler_guide_on_a_sublayer_of_the_editing_layer_is_not_the_tile() {
+    let mut s = session();
+    make_dots(&mut s);
+    s.execute("object.pattern.edit", &json!({"name": "Dots"})).unwrap();
+    let layer = doc(&s).pattern_edit.as_ref().unwrap().layer;
+    let square = tile_art(&s)[0];
+    let sub = id_of(&s.execute("layer.newSublayer", &json!({"parent": layer.0})).unwrap());
+    s.edit("Move to Sublayer", |d, _| {
+        let art = d.remove(square)?;
+        d.insert(Some(sub), usize::MAX, (*art).clone())?;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("guide.add", &json!({"vertical": false, "pos": 5, "layer": sub.0})).unwrap();
+    let guide = doc(&s).ruler_guides()[0].id.unwrap();
+    s.edit("Fill Color", |d, _| {
+        d.node_mut(guide).unwrap().appearance.set_fill(pattern_paint("Dots"));
+        Ok(())
+    })
+    .expect("the guide may name the pattern");
+    let err = s.execute("paint.setFill", &json!({"ids": [square.0], "swatch": "Dots"})).unwrap_err().to_string();
+    assert!(err.contains("a pattern can't paint its own tile"), "{err}");
+
+    s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
+    let start = doc(&s).pattern("Dots").unwrap().tile;
+    sel(&mut s, &[square]);
+    s.execute("object.move", &json!({"dx": 4, "dy": 0})).unwrap();
+    assert_eq!(doc(&s).pattern("Dots").unwrap().tile, start + craft_geom::Vec2::new(4.0, 0.0), "all of the art moved");
+
+    s.execute("object.pattern.saveCopy", &json!({"name": "Copy"})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    for name in ["Copy", "Dots"] {
+        let art = &doc(&s).pattern(name).unwrap().art;
+        assert_eq!(art.len(), 1, "{name}: the sublayer");
+        let kept = art[0].children().unwrap();
+        assert!(kept.len() == 1 && !kept[0].is_ruler_guide(), "{name}: the square without the guide");
+    }
+    assert_eq!(doc(&s).ruler_guides().len(), 1, "the guide stays in the document");
 }
 
 /// Canceling a new pattern also clears its paints in type, opacity mask art, symbol definitions,

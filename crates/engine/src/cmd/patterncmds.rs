@@ -696,14 +696,19 @@ fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
     false
 }
 
+/// The tile art on the editing layer `layer`, as Done stores it: the layer's objects without the
+/// ruler guides on the layer and on its sublayers. `None` when `d` has no such layer.
+fn edited_tile_art(d: &Document, layer: NodeId) -> Option<Vec<Arc<Node>>> {
+    let mut layer = d.node(layer)?.clone();
+    layer.strip_ruler_guides();
+    layer.children().cloned()
+}
+
 /// Does the tile art being edited in `d` paint the pattern it is the tile of ([`paints_pattern`])?
-/// Only what Done stores counts: the objects on the editing layer, not the layer's own appearance
-/// nor its ruler guides.
+/// Only what Done stores counts ([`edited_tile_art`]), not the editing layer's own appearance.
 fn tile_paints_itself(d: &Document) -> bool {
     let Some(pe) = &d.pattern_edit else { return false };
-    let art: Vec<Arc<Node>> =
-        d.node(pe.layer).into_iter().flat_map(|l| l.children().into_iter().flatten()).filter(|c| !c.is_ruler_guide()).cloned().collect();
-    paints_pattern(d, &art, &pe.pattern)
+    edited_tile_art(d, pe.layer).is_some_and(|art| paints_pattern(d, &art, &pe.pattern))
 }
 
 /// Refuse the edit from `before` to `d` when it makes the tile art being edited paint its own
@@ -812,8 +817,7 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let name = s.edit("Save a Copy", |d, _| {
         let pe = d.pattern_edit.clone().ok_or_else(|| EngineError::Other("not in pattern editing mode".into()))?;
         let mut def = d.pattern(&pe.pattern).cloned().ok_or_else(|| EngineError::Other("pattern missing".into()))?;
-        let art: Vec<Arc<Node>> =
-            d.node(pe.layer).into_iter().flat_map(|l| l.children().into_iter().flatten()).filter(|c| !c.is_ruler_guide()).cloned().collect();
+        let art = edited_tile_art(d, pe.layer).unwrap_or_default();
         let name = unique_pattern_name(d, wanted.as_deref().unwrap_or(&format!("{} copy", pe.pattern.trim())));
         def.name = name.clone();
         def.art = copies(d, &art).into_iter().map(Arc::new).collect();
@@ -883,9 +887,7 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     let edit_layer = editing(s).filter(|e| e.pattern == name).map(|e| e.layer);
     let out_name = new_name.clone().unwrap_or(name.clone());
     // While editing, the tile art is the edit layer's.
-    let live_art = |d: &Document| -> Option<Vec<Arc<Node>>> {
-        edit_layer.and_then(|l| d.node(l)).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect())
-    };
+    let live_art = |d: &Document| edit_layer.and_then(|l| edited_tile_art(d, l));
     let apply = |def: &mut PatternDef, live_art: Option<Vec<Arc<Node>>>| {
         def.tile_type = tt;
         def.overlap = overlap;
@@ -952,8 +954,7 @@ fn moving_tile_art(d: &Document) -> Option<(String, Vec<Arc<Node>>)> {
     if !d.pattern(&pe.pattern).is_some_and(|p| p.move_tile_with_art) {
         return None;
     }
-    let art = d.node(pe.layer)?.children()?.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
-    Some((pe.pattern.clone(), art))
+    Some((pe.pattern.clone(), edited_tile_art(d, pe.layer)?))
 }
 
 /// Before a move: the bounds of the tile art for [`move_tile_with_art`], `None` unless `d` edits a
