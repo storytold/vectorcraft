@@ -11312,7 +11312,9 @@ reported. The rule is the same when only an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
 and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
-objects that effects such as Transform add to them. In EPS, PDF and print output that flattens transparency, only the
+objects that effects such as Transform make in them, those that a later effect takes away again and the copies inside
+one path included. The mask of one object takes at most 262,144 of them, a limit of VectorCraft's own. In EPS, PDF
+and print output that flattens transparency, only the
 masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
 than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
 the masks of all its objects count. The same goes for the objects under such an effect inside the file. In a blend,
