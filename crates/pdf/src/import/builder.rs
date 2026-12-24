@@ -400,7 +400,7 @@ impl<'p> Builder<'p> {
                 let m = self.fresh_mask(m.clone());
                 let node = match <[Arc<Node>; 1]>::try_from(art) {
                     Ok([one]) if one.extras().mask.is_none() => {
-                        fold_stop_opacity(&one, &m).unwrap_or_else(|| Arc::unwrap_or_clone(one).with_mask(Some(Box::new(m))))
+                        self.stop_opacity(&one, &m).unwrap_or_else(|| Arc::unwrap_or_clone(one).with_mask(Some(Box::new(m))))
                     }
                     Ok([one]) => {
                         let mut g = Node::group(self.id(), vec![one]);
@@ -416,6 +416,17 @@ impl<'p> Builder<'p> {
                 self.emit(Arc::new(node), None);
             }
         }
+    }
+
+    /// `one` drawn through `mask`, when the mask is only the opacity of its gradient's stops
+    /// ([`fold_stop_opacity`]): it covers all of `one`, so its own shape hides none of it.
+    fn stop_opacity(&self, one: &Node, mask: &OpacityMask) -> Option<Node> {
+        // The clips still open cut `one` too.
+        let clips = self.stack.iter().rev().filter_map(|f| match &f.kind {
+            FrameKind::Clip(clip) => Some(&**clip),
+            _ => None,
+        });
+        fold_stop_opacity(one, mask).filter(|_| super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page))
     }
 
     /// A clip path node.
@@ -495,7 +506,7 @@ impl<'p> Builder<'p> {
                     }
                     if let Some(m) = mask {
                         let m = self.fresh_mask(m);
-                        only = fold_stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
+                        only = self.stop_opacity(&only, &m).unwrap_or_else(|| only.with_mask(Some(Box::new(m))));
                     }
                     Some(only)
                 } else if let [only] = children.as_slice()

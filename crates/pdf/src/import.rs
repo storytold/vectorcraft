@@ -32,6 +32,7 @@ use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 mod actual_text;
 mod builder;
 mod cid;
+mod cover;
 mod device;
 mod entry;
 mod reshaped;

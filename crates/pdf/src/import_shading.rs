@@ -1190,7 +1190,8 @@ fn same_geom(a: &GradientGeom, b: &GradientGeom) -> bool {
 /// `content` (a path painting one gradient) drawn through `mask` (clipped, not inverted, the same
 /// gradient in shades of grey: how gradient stop opacity is written) as one gradient with the
 /// mask's luminance as stop opacity. `None` too when the mask needs a stop where a gradient in
-/// spot inks has none: a stop there would be RGB, and the gradient would lose its inks.
+/// spot inks has none: a stop there would be RGB, and the gradient would lose its inks. The mask's
+/// shape isn't looked at: the caller checks that it covers `content`.
 pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<Node> {
     if !mask.clip || mask.invert || mask.disabled || content.is_container() {
         return None;
