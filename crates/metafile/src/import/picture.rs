@@ -247,7 +247,11 @@ impl Mapper {
             let made = match self.paths.get(&key) {
                 Some((_, made)) => made.clone(),
                 None => {
-                    let bp = self.path(&c.segs);
+                    let mut bp = self.path(&c.segs);
+                    // A clip to the outside of a shape has a rectangle around the whole drawing, however far that reaches.
+                    if bp.bounding_box().contains_rect(self.frame) {
+                        craft_metafile::pull_in_boxes(&mut bp, LIMIT);
+                    }
                     if !sane(bp.bounding_box()) {
                         self.warn(FAR_AWAY);
                         return None;

@@ -168,7 +168,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Contrast",
             [],
             None,
-            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides; with `color` omitted or null, an active fill or stroke row of a targeted layer is measured at the layer's center, including when the layer has measurable bounds but no objects selected, with Contents and the layer's other rows classified by paint order; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs artwork to measure), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a measured layer row or a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
+            "{color?: a color (#rrggbbaa and #rgba are refused; default the active Fill or Stroke proxy's color, or its selected gradient stop or freeform point, or a gradient mesh's first picked point; a picked object's solid color mixed towards the fill that stains its dynamic symbol instance; recolored by the live color adjustments of its fill or stroke row, the object, and its groups and layer, as the canvas draws it; with nothing selected, new art's paint, drawn as a new path would draw it: its appearance, opacity and blend mode, in the group or layer it would go into), against?: a color or \"below\" (default: the color VectorCraft draws at the center of the selection's bounds with the selected objects hidden, as the canvas shows it without template layers and guides, also in the fills, strokes and effects of the layers around a template sublayer; with `color` omitted or null, an active fill or stroke row of a targeted layer is measured at the layer's center (without its template sublayers, unless it holds nothing else), including when the layer has measurable bounds but no objects selected, with Contents and the layer's other rows classified by paint order; a picked object of a dynamic symbol instance hides only itself and is measured at its own center; needs artwork to measure), opacity?: 0..100 (default the opacity the proxy's color is drawn with: the object's opacity times that of its groups and layer (for a picked symbol object, also of its instance and the groups of the symbol's art around it), its fill's or stroke's row (not for type's character paint) and a stop's or point's own, a colorized image's color as strongly as its pixels are dark (averaged over the 1 pt square the background is read in; an error for one picked in a symbol instance), a translucent group or layer drawing the art inside it, the art behind the object included, over what is outside it; 100 for a given `color` or while the active tool paints with the proxy's color), for?: normalText|largeText|graphics (default normalText: the category `fix` answers for)} (with \"below\", a color drawn with a blend mode other than Normal over art that is not one color where it is read is an error, and so is art drawn after the topmost selected object (or after a measured layer row or a picked object in its instance's art) that draws where the background is read) the WCAG 2 contrast ratio (https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio) of the color, drawn at that opacity over the background with the blend modes the proxy's color is drawn with (its row's, the object's and those of its groups and layer, innermost first, each blending the result with the art below it inside the object, groups and layer around it, the object's rows below its row included, and not with the paper, which the canvas puts under the art afterwards (with `against` or `opacity` given, with the background); inside an object, group or layer that isolates its blending, the modes blend only with the art it holds; Normal for a given `color` or while the active tool paints with the proxy's color), against the background, in display sRGB (in a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws the document; sampled pixels convert to display colors before averaging): normal text needs 4.5:1 for AA and 7:1 for AAA, large text 3:1 and 4.5:1, and graphics 3:1 for AA; a level passes when it is met both by the unrounded ratio and by the ratio with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel, as the canvas paints them; `ratio` is the unrounded one → {ratio, against: \"#rrggbb\" (the background in working RGB, as `against` takes it; the sampled one rounded to 8 bits (CMYK measures the display average before that rounding), so giving it back answers the same ratio unless `opacity` is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, or a blend mode mixes with transparent art, or the measured row is translucent or blends over rows below it, since a given background includes the paper and stands for the art below each such level, or in a CMYK document, since the given background loses the individual pixels and is separated into inks again), normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}, for, fix: {aa, aaa (not for graphics)}: for each level of `for`, the closest color that meets it, drawn the same way, in the model of the measured color (as the Color Wheel stores a pick): the same OKLCH hue with the lightness raised or lowered, whichever takes the smaller step, and the chroma lowered where sRGB cannot show it, that also meets the level with the color, the background, the art below each group or layer, the opacities, and the color and alpha each level gives rounded to 8 bits per channel (16 lightnesses are tested on each side and the first that passes is narrowed down, so where the passing ones fall apart in more than one stretch, a nearer one between two tested can be missed); null when the color already meets the level, or when no lightness of its hue does}",
             always,
             contrast
         ),
@@ -2231,13 +2231,17 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
         return Err("the active fill is a colorized image's color, which each pixel draws as strongly as it is dark: give `color`".into());
     }
     let center = st.doc.bounds_of(&st.selection.objects, false).ok_or("nothing selected")?.center();
-    // Only the image draws, fully opaque in Normal mode, with the objects around it likewise.
+    // Only the image draws, fully opaque in Normal mode, with the objects around it likewise and
+    // without the fills and strokes of their own, which paint the shapes of hidden members too.
     let on_way = st.doc.ancestry(n.id).unwrap_or_default();
     let mut doc = Document::clone(&st.doc);
     for id in &on_way {
         if let Some(a) = doc.node_mut(*id) {
             a.opacity = 1.0;
             a.blend = BlendMode::Normal;
+            if *id != n.id {
+                (0..a.appearance.items.len()).for_each(|row| hide_row(a, row));
+            }
         }
     }
     let mut hidden = HashSet::new();
@@ -2248,7 +2252,7 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     let opts = vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, skip_templates: true, ..Default::default() };
-    let img = vectorcraft_render::Renderer::new().render_region_with(&doc, region, BELOW_SCALE, &opts);
+    let img = vectorcraft_render::Renderer::new().render_region_with(&doc.without_template_sublayers(), region, BELOW_SCALE, &opts);
     let px = img.pixels.as_chunks::<4>().0;
     if px.is_empty() {
         return Ok(0.0);
@@ -2486,12 +2490,13 @@ fn color_below(
     }
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
-    // Template layers and guides are aids to drawing, not artwork: left out as exports leave them.
+    // Template layers and guides are aids to drawing, not artwork: left out as exports leave them,
+    // also of the fills, strokes and effects of the layers around them.
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
-    let doc = copy.as_ref().unwrap_or(&st.doc);
-    let sample = renderer.render_region_sample(doc, region, BELOW_SCALE, &opts);
+    let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let sample = renderer.render_region_sample(&doc, region, BELOW_SCALE, &opts);
     let (img, inks, coverage_px) = (sample.display, sample.inks, sample.black_coverage);
     let px = img.pixels.as_chunks::<4>().0;
     let ink_px = inks.as_deref().map(|i| i.as_chunks::<4>().0);
@@ -2562,8 +2567,8 @@ struct Sample {
     uniform: bool,
 }
 
-/// The point [`color_below`] reads: the center of the selection's bounds, of the measured row's layer,
-/// or of a picked symbol object. The pick is shortened to its outermost compound owner.
+/// The point [`color_below`] reads: the center of the selection's bounds, of the measured row's layer
+/// without its template sublayers, or of a picked symbol object. The pick is shortened to its outermost compound owner.
 fn read_point(
     doc: &Document,
     selection: &vectorcraft_doc::Selection,
@@ -2590,8 +2595,13 @@ fn read_point(
     match picked {
         Some((sp, center)) => Ok((center, Some(sp))),
         None => {
-            let ids = layer_row.as_ref().map_or(selection.objects.as_slice(), |row| std::slice::from_ref(&row.layer));
-            Ok((doc.bounds_of(ids, false).ok_or("nothing selected")?.center(), None))
+            let bounds = match layer_row {
+                // The row does not paint the layer's template sublayers. A layer that holds
+                // nothing else is measured with them.
+                Some(row) => doc.without_template_sublayers().bounds_of(&[row.layer], false).or_else(|| doc.bounds_of(&[row.layer], false)),
+                None => doc.bounds_of(&selection.objects, false),
+            };
+            Ok((bounds.ok_or("nothing selected")?.center(), None))
         }
     }
 }
@@ -2877,7 +2887,8 @@ fn covered(
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     exclude_hidden_effect_sources(&st.doc, &mut copy, &opts.hidden);
-    let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
+    let doc = copy.as_ref().unwrap_or(&st.doc).without_template_sublayers();
+    let img = renderer.render_region_with(&doc, region, BELOW_SCALE, &opts);
     Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
 }
 

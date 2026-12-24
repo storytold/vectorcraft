@@ -385,7 +385,9 @@ fn nurbs_splines_stay_within_a_hundredth() {
     let doc = open(&entities(&e), &points()).document;
     let [circle] = &leaves(&doc)[..] else { panic!() };
     let h = height(&doc);
-    let worst = path_points(circle).iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
+    let outline = path_points(circle);
+    assert!(!outline.is_empty(), "the circle has no points");
+    let worst = outline.iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
     assert!(worst < 0.01, "NURBS error {worst}");
     // A spline given by fit points alone passes through them.
     let e = [(0, "SPLINE"), (71, "3"), (74, "3"), (11, "0"), (21, "0"), (11, "50"), (21, "40"), (11, "100"), (21, "0")];
