@@ -55,7 +55,8 @@ const MAX_PATTERNS: usize = 1000;
 /// Most pixels of brush tiles read into patterns in one file, tiles that share a pattern included.
 const MAX_TILE_PIXELS: usize = 1 << 24;
 /// Most colors of a tile whose pixels keep hard edges: a hatch or a bitmap of a few colors. One of
-/// more colors, such as a shade or a photo, is smoothed as images are.
+/// more colors, such as a photo, is smoothed as images are, and so is a gradient or a texture
+/// sampled over the shape it fills, whatever its colors.
 const HARD_COLORS: usize = 16;
 
 const PATTERNS: &str = "pattern brushes that can't be kept as patterns are filled with their average color";
@@ -161,9 +162,9 @@ struct Mapper {
     region: Option<MadeRegion>,
     pending: Option<Pending>,
     fills: TileFills,
-    /// The names of the patterns made, by the key of their image and the size of its pixels (the
-    /// bits of the width and height in points).
-    patterns: HashMap<(String, [u64; 2]), String>,
+    /// The names of the patterns made, by the key of their image, the size of its pixels (the bits
+    /// of the width and height in points) and whether the pixels keep hard edges.
+    patterns: HashMap<(String, [u64; 2], bool), String>,
     /// Pixels of brush tiles that may still be read into patterns.
     tile_pixels: usize,
 }
@@ -496,7 +497,8 @@ impl Mapper {
         self.tile_pixels -= pixels;
         let blob = ImageBlob::new("image/png", Rgba { width, height, pixels: tile.rgba.clone() }.to_png().ok()?);
         let key = blob.content_key();
-        let shared = (key.clone(), [x.to_bits(), y.to_bits()]);
+        let hard = !tile.sampled && few_colors(&tile.rgba);
+        let shared = (key.clone(), [x.to_bits(), y.to_bits()], hard);
         let xf = Affine::translate(at.to_vec2());
         if let Some(name) = self.patterns.get(&shared) {
             return Some(Paint::Pattern { pattern: name.clone(), xf });
@@ -508,7 +510,7 @@ impl Mapper {
         let scale = Affine::scale_non_uniform(x, y);
         let im = ImageObject { key, width, height, xf: scale, link: None, placement: Default::default(), pixels: None };
         let mut art = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(im)));
-        if few_colors(&tile.rgba) {
+        if hard {
             art.extras_mut().pixelated = true;
         }
         let name = format!("Pattern {}", self.patterns.len() + 1);
@@ -1278,6 +1280,17 @@ mod tests {
             let (name, _) = placed(&mut m, &tile(&shade(colors), u32::from(colors), [0.0, 0.0]));
             assert_eq!(m.doc.pattern(&name).map(|p| p.art[0].extras().pixelated), Some(hard), "{colors} colors");
         }
+    }
+
+    #[test]
+    fn a_sampled_tile_of_few_colors_is_smoothed_and_not_shared_with_a_hatch() {
+        let mut m = Mapper::new(100.0, 100.0, (1.0, 1.0));
+        let hatch = tile(&[RED, BLUE], 2, [0.0, 0.0]);
+        let mut shade = hatch.clone();
+        Arc::make_mut(&mut shade).sampled = true;
+        let names = [hatch, shade].map(|t| placed(&mut m, &t).0);
+        assert_ne!(names[0], names[1]);
+        assert_eq!(names.map(|name| m.doc.pattern(&name).map(|p| p.art[0].extras().pixelated)), [Some(true), Some(false)]);
     }
 
     #[test]
