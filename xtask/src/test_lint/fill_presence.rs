@@ -26,19 +26,25 @@ use super::{File, Hit, PLAIN_ASSERTS, Rule, TestFn, calls_at, contains, is_ident
 /// The names of a tuple's entry that says whether its path is filled.
 const FLAGS: &[&str] = &["fill", "filled", "is_filled", "has_fill"];
 
-/// An `.any(…)` that asks only whether an entry is filled.
-struct Asked {
+/// An `.any(…)` over the entries of a list.
+pub(super) struct Asked {
     /// The list, without its `iter()`.
-    list: Span,
+    pub(super) list: Span,
     /// From the list to the end of the `.any(…)`.
-    whole: Span,
+    pub(super) whole: Span,
 }
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
-    let m = &file.m;
-    if !contains(m, b"any(") {
+    if !contains(&file.m, b"any(") {
         return vec![];
     }
+    only_asked(file, Rule::FillPresence, "a filled path of any shape passes this check", asked)
+}
+
+/// The assertions of the file's tests that need an `.any(…)` that `asked` finds, when the test does not
+/// use the list again.
+pub(super) fn only_asked(file: &File, rule: Rule, note: &str, asked: fn(&[u8], Span) -> Option<Asked>) -> Vec<Hit> {
+    let m = &file.m;
     let all = callables(m);
     let mut hits = vec![];
     for t in &file.tests {
@@ -48,7 +54,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let Some(&condition) = a.args.first() else { continue };
             found.extend(parts(m, condition).into_iter().filter_map(|part| Some((a.at, condition, asked(m, part)?))));
         }
-        // What does not look at the filled path: these assertions and the messages of every assertion.
+        // What does not look at the entry: these assertions and the messages of every assertion.
         let mut idle: Vec<Span> = found.iter().map(|(.., asked)| asked.whole).collect();
         for a in &calls {
             let operands = match a.name.as_str() {
@@ -62,9 +68,9 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             if used_again(file, &all, t, asked.list, &idle) {
                 continue;
             }
-            let mut hit = file.hit(*at, Rule::FillPresence, &t.name, "a filled path of any shape passes this check".to_owned());
+            let mut hit = file.hit(*at, rule, &t.name, note.to_owned());
             hit.last = file.lines.of(condition.0 + m[condition.0..condition.1].trim_ascii_end().len());
-            // A check of the filled path can go from anywhere in the test.
+            // A check of the entry can go from anywhere in the test.
             hit.gates.extend(file.lines.of(t.attr)..=file.lines.of(t.close));
             if !hits.contains(&hit) {
                 hits.push(hit);
@@ -116,12 +122,12 @@ fn is_no_paint(text: &str, layer: &str) -> bool {
 }
 
 /// Where the name of the method is, when `span` as a whole is a call of one of `names`.
-fn last_call(m: &[u8], span: Span, names: &[&str]) -> Option<usize> {
+pub(super) fn last_call(m: &[u8], span: Span, names: &[&str]) -> Option<usize> {
     let is_last = |(at, name, method): &(usize, String, bool)| *method && names.contains(&name.as_str()) && call_end(m, *at) == Some(span.1);
     calls_at(m, span.0, span.1).into_iter().find(is_last).map(|(at, ..)| at).filter(|&at| receiver(m, at).0 == span.0)
 }
 
-/// Whether the test can check the filled path elsewhere: it uses `list` outside the `idle` code for more
+/// Whether the test can check the entry elsewhere: it uses `list` outside the `idle` code for more
 /// than its length, or a `filter` narrows it. Also when the rule cannot tell what the list holds.
 fn used_again(file: &File, all: &[Callable], t: &TestFn, list: Span, idle: &[Span]) -> bool {
     let m = &file.m;
@@ -176,7 +182,7 @@ fn binds(m: &[u8], at: usize) -> bool {
 }
 
 /// The end of the code at `at` when it is `text`, which has no whitespace.
-fn repeats(m: &[u8], at: usize, text: &str) -> Option<usize> {
+pub(super) fn repeats(m: &[u8], at: usize, text: &str) -> Option<usize> {
     let mut end = at;
     for &c in text.as_bytes() {
         if end > at {

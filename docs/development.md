@@ -563,6 +563,18 @@ The rule follows the maximum through a local and through a function or a closure
 
 The rule does not report a list that a `filter` narrows. It does not report a test that uses the list for more than its length or a second such check, for example one that loops over it, reads `paths[0]` or passes it to a function. An assertion inside a function that the test calls is not checked. When any filled path is enough, write `// test-lint: allow fill-presence <reason>` above the assertion.
 
+### Checks that a picture has a color
+
+`assert!(img.pixels().any(|p| p.0 == [255, 0, 0, 255]))` passes when the code under test draws the red in the wrong place. The lint also fails on a hit of `color-presence`, which reports an `assert!` of an `.any(…)` over every pixel of a picture, when the closure compares the whole pixel with a color or limits two or more of its red, green and blue. Look at the pixels where the color belongs instead: `assert_eq!(img.get_pixel(20, 30).0, [255, 0, 0, 255])`.
+
+The rule does not report a check for any ink (`p[3] > 0`, `*p != Color32::WHITE`) or for one channel. It does not report a test that uses the picture again, for example one that reads a pixel of it or compares it with another picture, or a check of the paints in a list of paths or swatches. An assertion inside a function that the test calls is not checked. When the place is not known, as with random sprinkles, write `// test-lint: allow color-presence <reason>` above the assertion.
+
+### Edits of a stroke that is not there
+
+`Appearance::basic(fill, stroke, width)` puts the fill in `items[0]` and the stroke in `items[1]`, also when the stroke is `Paint::None`. An effect on that `items[1]` draws nothing, so a test that means a second fill checks nothing. The lint also fails on a hit of `unpainted-stroke`, which reports `n.appearance.items[1].effects_mut()` and `edit(&mut n.appearance.items[1])` when the rule can follow `n` to an `Appearance::basic` with a fill and with `Paint::None` for the stroke. Edit the entry that has the paint, or give the object a stroke.
+
+The rule does not report an object that has no fill either, because a symbol instance has its effects on such a row. It does not report a test that sets the stroke or replaces the entries, or an `edit` that names a paint. When the missing stroke is the point of the test, write `// test-lint: allow unpainted-stroke <reason>` above the edit.
+
 ### Objects a test looks up by id
 
 A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:

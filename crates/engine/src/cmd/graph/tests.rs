@@ -4947,14 +4947,15 @@ fn series_colours_survive_native_save_open_and_export() {
     assert_eq!(swatch.appearance.fill_paint().color().unwrap().to_hex(), "#008080");
     let third = group(n, "Series 3").children().unwrap().first().unwrap();
     assert_eq!(third.appearance.fill_paint().color().unwrap().to_hex(), "#cccccc");
-    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+    let [red, teal] = ["2024", "2025"].map(|series| group(n, series).children().unwrap()[0].geometric_bounds().unwrap().center());
+    let svg =s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
     let svg = svg["text"].as_str().unwrap();
     assert!(svg.contains("#ff0000") && svg.contains("#008080"));
     let png = dir.join("palette.png");
     s.execute("document.export", &json!({"format": "png", "path": png})).unwrap();
     let pixels = image::open(&png).unwrap().to_rgba8();
-    assert!(pixels.pixels().any(|p| p.0 == [255, 0, 0, 255]));
-    assert!(pixels.pixels().any(|p| p.0 == [0, 128, 128, 255]));
+    let bars = [red, teal].map(|at| pixels.get_pixel(at.x as u32, at.y as u32).0);
+    assert_eq!(bars, [[255, 0, 0, 255], [0, 128, 128, 255]]);
     let old: GraphSpec = serde_json::from_value(json!({"rows": [[1.0]]})).unwrap();
     assert!(old.series_paints.is_empty(), "older files keep the greyscale default");
 }
