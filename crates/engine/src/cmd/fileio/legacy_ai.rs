@@ -173,7 +173,8 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
 /// `range`; default all).
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<Encoded> {
-    use super::super::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+    use super::super::rasterfx::rasterize_band_warning;
+    use vectorcraft_render::addons::halftone::uncut_strokes;
 
     let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
     let mut enc = Encoded { warnings: vec![FIDELITY.to_string()], ..Encoded::default() };
@@ -183,12 +184,16 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let mut uncut = None;
     for b in boards {
+        let uncut_before = uncut_strokes();
         let one = super::save::artboard_doc(doc, b);
+        // Before its appearances are expanded: an open path without a fill is written without one.
+        let one = one.with_open_fills_hidden();
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
-        let mut d = full.into_owned();
+        let source = full.into_owned();
+        let mut d = source.clone();
         let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
         if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
@@ -228,16 +233,60 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
+        uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     // Expanding raster effects and flattening images draw the art, and an image the renderer
     // couldn't decode drew nothing there.
     if let Some(w) = super::super::rasterfx::undecoded_warning(failed) {
         note(&mut enc.warnings, w);
     }
-    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
+    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut) {
         note(&mut enc.warnings, w);
     }
     Ok(enc)
+}
+
+/// The warning for white strokes left in halftone dots since the count was `before`, in the art of
+/// `d` that its file holds. Expanding appearances also makes the dots of the hidden objects that
+/// `hidden` leaves out and of the objects at opacity 0.
+fn written_strokes_warning(mut d: Document, hidden: vectorcraft_eps::HiddenObjects, before: u64) -> Option<&'static str> {
+    super::super::rasterfx::uncut_strokes_warning(before)?;
+    let omit = matches!(hidden, vectorcraft_eps::HiddenObjects::Omit);
+    d.layers.retain(|l| paints(l));
+    for layer in &mut d.layers {
+        // A hidden layer is written with the hidden objects in it.
+        let omit = omit && layer.visible;
+        drop_unwritten(Arc::make_mut(layer), omit, false);
+    }
+    super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
+}
+
+/// Whether `n` is not at opacity 0, where the writer leaves it out.
+fn paints(n: &Node) -> bool {
+    n.opacity > 0.0
+}
+
+/// Take the members the writer leaves out ([`paints`], and hidden ones with `omit`) out of layer or
+/// group `n`. The fills, strokes and effects of a layer or group (`n`'s own, or with `shaping` those
+/// of one around it) can take in the shapes of members at opacity 0, which stay then.
+fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
+    let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
+    let clips = n.clips();
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
+    let mut at = 0;
+    children.retain(|c| {
+        // The clipping path always stays first.
+        let clipping = clips && at == 0;
+        at += 1;
+        clipping || ((shaping || paints(c)) && (c.visible || !omit))
+    });
+    // One that paints nothing in the file still clips.
+    if let Some(clip) = children.first_mut().filter(|c| clips && (!c.visible && omit || !paints(c))) {
+        super::export::keep_clip_outline(Arc::make_mut(clip));
+    }
+    for c in children {
+        drop_unwritten(Arc::make_mut(c), omit, shaping);
+    }
 }
 
 /// Expand Appearance of every layer's art whose appearance the format can't hold.
