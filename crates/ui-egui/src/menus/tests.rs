@@ -1396,7 +1396,7 @@ fn center_on_top_and_bottom_are_type_on_a_path_items() {
 }
 
 /// Type › Size ends with a separator and Other…, which runs `type.highlightFontSize`: dimmed
-/// without selected type, enabled with it, and never checked.
+/// without a document, enabled with one, for the selected type or new type, and never checked.
 #[test]
 fn type_size_ends_with_other() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -1413,10 +1413,10 @@ fn type_size_ends_with_other() {
         "Other… comes last"
     );
     assert!(items[..n - 2].iter().all(|i| matches!(i, Node::Item(it) if it.command.id == "text.setStyle")), "the sizes come first");
-    assert!(!enabled(&app, id), "nothing selected");
+    assert!(enabled(&app, id), "nothing selected");
     let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [path]})).unwrap();
-    assert!(!enabled(&app, id), "a path selected");
+    assert!(enabled(&app, id), "a path selected");
     let text = app.run("text.create", json!({"x": 10, "y": 100, "text": "Size"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [text]})).unwrap();
     assert!(enabled(&app, id), "type selected");
