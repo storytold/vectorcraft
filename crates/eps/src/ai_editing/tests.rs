@@ -16277,6 +16277,48 @@ fn a_large_canvas_inline_graphic_keeps_its_stroke_widths_and_dashes() {
     }
 }
 
+/// An inline graphic is as tall as its art with its strokes. On a large canvas, one whose stroke is
+/// its outermost edge comes back as large as on a plain canvas, with its stroke as wide and the
+/// letter after it in its place: on a layer, and in the art of a symbol.
+#[test]
+fn a_large_canvas_inline_graphic_with_an_outermost_stroke_keeps_its_size_and_its_room() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    for in_symbol in [false, true] {
+        for scale in [1.0, 2.0] {
+            let what = format!("in a symbol: {in_symbol}, scale: {scale}");
+            let mut doc = Document::new(400.0, 100.0);
+            let art = dashed(&mut doc, Rect::new(0.0, 0.0, 40.0, 10.0), 2.0);
+            doc.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+            let height = doc.symbol_art_bounds("Mark").unwrap().height();
+            assert!(height > 11.0, "the stroke is part of the height: {height}");
+            let style = CharStyle { size: 18.0, fill: solid(Color::BLACK), ..CharStyle::default() };
+            let mut t = TextObject::point(craft_geom::Point::new(10.0, 70.0), "A", style.clone());
+            t.xf *= Affine::scale(scale);
+            t.runs.push(TextRun::inline(InlineArt::new("Mark"), style.clone()));
+            t.runs.push(TextRun::new("A", style));
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            // A plain canvas writes an instance as one: the same type on its layer is what it draws.
+            let mut large = on_large_canvas(doc.clone());
+            if in_symbol {
+                large.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(text.clone()), dynamic: false });
+                let outer = instance(&mut large, "Outer", Affine::IDENTITY);
+                put(&mut large, outer);
+            } else {
+                put(&mut large, text.clone());
+            }
+            put(&mut doc, text);
+            let plain = paths_drawn(&read_back(&doc).layers);
+            // The graphic's path is the only one with a stroke, which follows its bounds.
+            let at = plain.iter().position(|(what, _)| *what == "stroke").unwrap_or_else(|| panic!("{what}: {plain:?}"));
+            let (bounds, width, k) = (&plain[at - 1].1, plain[at].1[0], scale * 18.0 / height);
+            assert!((width - 2.0 * k).abs() < 0.02 && (bounds[2] - bounds[0] - 40.0 * k).abs() < 0.02, "{what}: {k}, {plain:?}");
+            let after = plain.iter().filter(|(what, v)| *what == "bounds" && v[0] > (bounds[0] + bounds[2]) / 2.0).count();
+            assert!(after > 0, "{what}: the letter after the graphic: {plain:?}");
+            assert_drawn(&paths_drawn(&read_back(&large).layers), &plain, &what);
+        }
+    }
+}
+
 /// A pattern's definition holds the tile's art at its own size on a large canvas: its strokes, dashes
 /// and opacity masks come back as they are on a plain canvas.
 #[test]

@@ -2042,7 +2042,9 @@ impl<'a> Writer<'a> {
                 self.warn(DYNAMIC_TEXT);
             }
         }
-        let doc = self.doc;
+        // An inline graphic is as tall as its symbol's art with its strokes, which only the symbols at
+        // their own size give: a large canvas's reduced symbols have full-size paths and thin strokes.
+        let doc = self.symbol_doc;
         let resolved = match &n.kind {
             NodeKind::Text(t) => Some(doc.inline_resolved(t).into_owned()),
             _ => None,
