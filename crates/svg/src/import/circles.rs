@@ -690,13 +690,28 @@ fn longest(elements: &[XNode], rules: &[simplecss::Rule]) -> (Longest, HashMap<r
     for n in elements.iter().filter(|n| svg_name(**n) == Some("use")) {
         let _ = n.ancestors().find(|a| !around_use.insert(a.id()));
     }
+    // The kinds an element may take from around it, whatever it gives itself: a rule gives `inherit`.
+    let mut inherited = [false; 3];
+    for d in rules.iter().flat_map(|rule| &rule.declarations).filter(|d| d.value.trim() == "inherit") {
+        if let Some(kind) = copied_kind(d.name).and_then(|kind| inherited.get_mut(kind)) {
+            *kind = true;
+        }
+    }
     for n in elements {
-        let mut own = Longest::default();
-        for a in n.attributes() {
+        let (mut own, mut gives, mut takes) = (Longest::default(), [false; 3], inherited);
+        let mut give = |property: &str, value: &str| {
+            add(&mut own, property, value);
+            // usvg leaves out a `font` it can't read.
+            let kinds = if value.trim() == "inherit" { &mut takes } else { &mut gives };
+            if let Some(kind) = copied_kind(property).filter(|_| property != "font").and_then(|kind| kinds.get_mut(kind)) {
+                *kind = true;
+            }
+        };
+        for a in n.attributes().filter(|a| read_ns(a.namespace())) {
             if a.name() == "style" {
-                simplecss::DeclarationTokenizer::from(a.value()).for_each(|d| add(&mut own, d.name, d.value));
+                simplecss::DeclarationTokenizer::from(a.value()).for_each(|d| give(d.name, d.value));
             } else {
-                add(&mut own, a.name(), a.value());
+                give(a.name(), a.value());
             }
         }
         for (_, most) in long_rules.iter().filter(|(rule, _)| rule_matches(rule, *n)) {
@@ -705,7 +720,13 @@ fn longest(elements: &[XNode], rules: &[simplecss::Rule]) -> (Longest, HashMap<r
         if around_use.contains(&n.id()) {
             any = longer(any, own);
         }
-        let around = n.parent().and_then(|p| at.get(&p.id())).copied().unwrap_or_default();
+        let mut around: Longest = n.parent().and_then(|p| at.get(&p.id())).copied().unwrap_or_default();
+        // Its own value, or that of a rule for it, is used instead of the one around it.
+        for ((most, gives), takes) in around.iter_mut().zip(gives).zip(takes) {
+            if gives && !takes {
+                *most = 0;
+            }
+        }
         let most = longer(around, own);
         if most != Longest::default() {
             at.insert(n.id(), most);
@@ -2906,10 +2927,10 @@ mod tests {
         assert_eq!(given(&rect, ""), with_shapes(1 + 2, 2));
         assert_eq!(given("", &rect), twice(1 + 1));
         assert_eq!(given("<use href='#g'/>", &rect), twice(1 + 2));
-        // The longest of those around a shape counts, whichever gives it.
+        // Of those around a shape the nearest counts, also when it isn't the longest.
         let longer = |inside: &str| format!("<g stroke-dasharray='{}'>{inside}</g>", "1 ".repeat(1536));
         assert_eq!(given(&longer(&rect), ""), with_shapes(1 + 3, 3));
-        assert_eq!(counted(&longer(&format!("<g stroke-dasharray='{dashes}'>{rect}</g>"))), with_shapes(1 + 3, 3));
+        assert_eq!(counted(&longer(&format!("<g stroke-dasharray='{dashes}'>{rect}</g>"))), with_shapes(1 + 2, 2));
         // The shapes with the mask aren't what the rule is for.
         assert_eq!(counted(&format!("<style>.a{{stroke-dasharray:{dashes}1}}</style>{rect}")), twice(1 + 3));
         // Fonts count for text, and a value usvg copies into nothing doesn't.
@@ -2958,6 +2979,26 @@ mod tests {
         // Text along a path copies the path, and not its dashes.
         let along = format!("<defs><path id='p' d='M0 0h1' stroke-dasharray='{dashes}'/></defs><text><textPath href='#p'>a</textPath></text>");
         assert_eq!(counted(&along), (0, 0), "text along a path");
+    }
+
+    /// A shape or text with dashes or fonts of its own takes none from around it, unless a rule or its
+    /// own value is `inherit`.
+    #[test]
+    fn a_short_value_of_its_own_replaces_the_long_one_around_an_element() {
+        let long = "1 ".repeat(1024);
+        let rects = |sheet: &str, given: &str| {
+            let rects = format!("<rect {given}/>").repeat(5);
+            counted(&format!("<style>.a{{stroke-dasharray:{long}1}}{sheet}</style><g stroke-dasharray='{long}'>{rects}</g>"))
+        };
+        assert_eq!(rects("", "stroke-dasharray='1'"), (0, 0), "an attribute");
+        assert_eq!(rects("", "style='stroke-dasharray:none'"), (0, 0), "a style");
+        assert_eq!(rects("", "stroke-dasharray='inherit'"), (5 * 2, 0), "inherit");
+        assert_eq!(rects("", "stroke-dasharray='1' style='stroke-dasharray:inherit'"), (5 * 2, 0), "inherit in a style");
+        assert_eq!(rects("rect{stroke-dasharray:inherit}", "stroke-dasharray='1'"), (5 * 2, 0), "inherit in a rule");
+        assert_eq!(rects("", "stroke-dasharray='1' class='a'"), (5 * 2, 0), "a long rule");
+        let texts = |given: &str| counted(&format!("<g font-family='{}'><text {given}>ab</text></g>", "a".repeat(2048)));
+        assert_eq!(texts("font-family='b'"), (0, 0));
+        assert_eq!(texts("style='font:none'"), (2, 0), "a font usvg can't read");
     }
 
     /// The first assertion fails when the pieces of a text with short values don't count, the last two
