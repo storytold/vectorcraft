@@ -363,9 +363,12 @@ private editing data. VectorCraft:
   warning. A character with no width, such as a soft hyphen or a variation selector, sets no direction and, away from Kumi
   blocks, ends no horizontal block. Font names are read up to 256 bytes, and the names of color swatches up to 1,024,
   the end of a longer one replaced by a code of its own, with a warning. The font names, language, paints and dashes
-  in the styles of a file's runs of type hold at most 256 MiB, symbols and patterns included. Past it a run keeps
-  its characters, size and color, loses its swatch link, pattern and dashes, then its font and language, and a
-  kerning value that needs a run of its own is left out, with one warning. These limits are VectorCraft's own. Vertical
+  in the styles of a file's runs of type share a total of 256 MiB, symbols and patterns included. Past it a run keeps
+  its characters and size, and its paints become plain colors with no swatch link or dashes: a gradient becomes its
+  first color and a pattern black. Where that is still too much, the run also takes the default font and language,
+  and the default font's short name is the one thing kept past the total. Kerning after a character is left out when
+  it needs a run of its own, and kerning at the start of a line is kept. One warning says that parts were left out.
+  These limits are VectorCraft's own. Vertical
   point type starts at the origin of `Tp`'s matrix on the column's center line, which is VectorCraft's own placement. Its Kumi
   blocks (`Ty`, and `TY` in horizontal type) open as Tate-chu-yoko runs, which is VectorCraft's own mapping. A `TY`
   block in vertical type opens unmarked, and two blocks with nothing between them open as one block. Its upright

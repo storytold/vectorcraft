@@ -163,6 +163,13 @@ pub(crate) fn short_swatch_name(name: &str) -> Option<String> {
     Some(format!("{}{end}", &name[..start]))
 }
 
+/// Does `name` have the length and the end of one from [`short_swatch_name`]? A character is at most
+/// 4 bytes, so a shortened name is no more than 3 short of the limit.
+fn looks_shortened(name: &str) -> bool {
+    let hash = name.rsplit_once(' ').map_or("", |(_, end)| end);
+    (MAX_SWATCH_NAME - 3..=MAX_SWATCH_NAME).contains(&name.len()) && hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The names read in a [`NameEncoding`], and the notes on those that weren't UTF-8: one for each
 /// name (the first [`MAX_NAME_NOTES`]), then one counting the others (up to
 /// [`MAX_NAMES_COUNTED`]).
@@ -269,8 +276,7 @@ impl Names {
     /// Take the notes of `other` on the names in `used` (names read but then not used, such as the
     /// layers of data whose layers aren't used, left out).
     pub fn absorb_among(&mut self, other: Names, used: &[&str]) {
-        // A character is at most 4 bytes, so a shortened name is no more than 3 short of the limit.
-        self.shortened |= other.shortened && used.iter().any(|n| n.len() > MAX_SWATCH_NAME - 4);
+        self.shortened |= other.shortened && used.iter().any(|n| looks_shortened(n));
         for (name, replaced) in other.noted {
             if used.contains(&name.as_str()) {
                 self.note(&name, replaced);
@@ -521,7 +527,12 @@ mod tests {
         all.absorb(names);
         assert_eq!(all.notes(), [SWATCH_NAMES_SHORTENED]);
         // Of names read apart, the note comes with one that is used.
-        for (used, notes) in [("Red", &[][..]), (short.as_str(), &[SWATCH_NAMES_SHORTENED][..]), (accents.as_str(), &[SWATCH_NAMES_SHORTENED][..])] {
+        for (used, notes) in [
+            ("Red", &[][..]),
+            (longest.as_str(), &[][..]),
+            (short.as_str(), &[SWATCH_NAMES_SHORTENED][..]),
+            (accents.as_str(), &[SWATCH_NAMES_SHORTENED][..]),
+        ] {
             let (mut kept, mut apart) = (Names::default(), Names::default());
             apart.swatch(format!("{longest}y"));
             kept.absorb_among(apart, &[used]);

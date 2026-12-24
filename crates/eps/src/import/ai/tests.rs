@@ -3234,6 +3234,27 @@ fn the_header_gives_the_author_and_custom_colors() {
     assert!(plain.swatches.iter().all(|s| !s.name.starts_with("Ink")));
 }
 
+/// A long name of a custom color in the header is shortened as a paint's is, so that the two share
+/// one swatch, with one warning.
+#[test]
+fn long_names_of_the_headers_custom_colors_are_shortened() {
+    let long = "n".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let unlinked = layer(&format!("{RED}{square}f\n"));
+    let linked = layer(&format!("0 1 0 0 ({long}) 0 x\n{square}f\n"));
+    let (cmyk, rgb) = (Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::rgb(1.0, 0.5, 0.0));
+    let (cmyk_header, rgb_header) = (format!("%%CMYKCustomColor: 0 1 0 0 ({long})\n"), format!("%%RGBCustomColor: 1 0.5 0 ({long})\n"));
+    for (case, header, body, color) in
+        [("CMYK", &cmyk_header, &unlinked, cmyk), ("RGB", &rgb_header, &unlinked, rgb), ("linked", &cmyk_header, &linked, cmyk)]
+    {
+        let r = read(stream_with_header(header, body).as_bytes()).unwrap();
+        let named: Vec<_> = r.doc.swatches.iter().filter(|s| s.name.starts_with("nnn")).map(|s| (s.name.as_str(), s.paint.color(), s.spot)).collect();
+        assert_eq!(named, [(short.as_str(), Some(color), true)], "{case}");
+        assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED], "{case}");
+    }
+}
+
 #[test]
 fn an_older_files_template_box_places_its_artboard() {
     let old =
@@ -4034,6 +4055,21 @@ fn separation_images_are_colorized_with_their_ink() {
         assert!(art(&doc)[0].extras().colorize.is_none(), "{xc}");
         assert_eq!(pixels(&doc).0.get_pixel(1, 0).0, [200, 200, 200, 255], "{xc}");
     }
+}
+
+/// A long name of an image's ink is shortened as a paint's is: the image links to the ink's spot
+/// swatch by the short name, with one warning.
+#[test]
+fn a_long_name_of_an_images_ink_is_shortened() {
+    let long = "n".repeat(1025);
+    let short = short_swatch_name(&long).unwrap();
+    let r = read(&ink_image(&format!("1 [0 0 0 1 /DeviceCMYK ({long}) /Separation]"), 8, 0, 3, 3, &[0, 128, 255])).unwrap();
+    let a = art(&r.doc);
+    let Some(Paint::Solid { swatch: Some(swatch), .. }) = a[0].extras().colorize.as_deref() else { panic!("{:?}", a[0].extras().colorize) };
+    assert_eq!(*swatch, short);
+    let named: Vec<_> = r.doc.swatches.iter().filter(|s| s.name.starts_with("nnn")).map(|s| (s.name.as_str(), s.spot)).collect();
+    assert_eq!(named, [(short.as_str(), true)]);
+    assert_eq!(r.warnings, [SWATCH_NAMES_SHORTENED]);
 }
 
 /// Saved files write 2 after bin-ascii for most images in an ink: their samples are the gray the

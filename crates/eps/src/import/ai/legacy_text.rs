@@ -77,6 +77,7 @@ const MAX_HORIZONTAL_BLOCKS: usize = 1 << 16;
 /// Most bytes that the styles of the runs of type read in one file hold outside themselves
 /// ([`style_bytes`]), its symbols, patterns and masks included: 64 for each of [`MAX_CHARS`]
 /// characters, room for ordinary font and swatch names even when every character is a run of its own.
+/// Past it each new run still holds the default font's short name, counted beyond the total.
 /// VectorCraft's own limit.
 const MAX_STYLES: usize = MAX_CHARS * 64;
 /// The warning when [`MAX_STYLES`] leaves part of a run's style out ([`TypeTotals::kept`]).
@@ -1584,6 +1585,12 @@ mod tests {
         assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1), (true, 1), (false, 5)], &mut totals), (true, true));
         assert_eq!(runs.iter().map(|r| (r.text.as_str(), r.style.tate_chu_yoko)).collect::<Vec<_>>(), [("A1\nPhone", false)]);
         assert_eq!(totals, TypeTotals { blocks: 3, styles: MAX_STYLES });
+        // Default fonts counted past the total don't stop a block that copies nothing.
+        let mut totals = TypeTotals { blocks: 0, styles: MAX_STYLES + 1 };
+        let mut runs = vec![TextRun::new("A", style.clone()), TextRun::new("1", CharStyle { size: 9.0, ..style.clone() })];
+        assert_eq!(settle_direction(&mut runs, &[(true, 1), (false, 1)], &mut totals), (true, false));
+        assert_eq!(runs.iter().map(|r| r.style.tate_chu_yoko).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(totals, TypeTotals { blocks: 1, styles: MAX_STYLES + 1 });
         // Many blocks with room for half of them: none is marked.
         let many = "1\t".repeat(100);
         let room = TypeTotals::with_styles_left(100 * each);
