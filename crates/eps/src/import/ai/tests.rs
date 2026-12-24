@@ -14877,6 +14877,71 @@ fn a_kept_look_holds_an_envelopes_source_type() {
     }
 }
 
+/// The look kept by a hidden path or group whose style has a stroke with one centered width array
+/// shows what it draws too, and what is hidden for itself in it stays hidden: a member, and an
+/// envelope's source type beside the envelope's drawn art.
+#[test]
+fn a_hidden_look_of_centered_widths_keeps_what_is_hidden_for_itself_hidden() {
+    // GUARDS: every object in such a look was shown, whatever its own state.
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), "0 0 0 0 0 0 1 Xa\n");
+    let own_states = format!("u\n0 Xw\n{}1 Xw\n{blue}{}f\nU\n9 () XW\n", envelope_content(), rect_path(0.0, 0.0, 20.0, 10.0));
+    let group = format!("u\n{}U\n", envelope_content());
+    for (what, own) in [("a path", "0 5 m\n40 5 L\nS\n"), ("a group", group.as_str())] {
+        for editing in [false, true] {
+            let envelope = mesh_envelope(&straight_mesh(1, 1, (120.0, 60.0)), editing, &slot_object(3), &envelope_content());
+            let object = format!("0 Ae\nu\n{own_states}{envelope}U\n9 () XW\n{}1 (Tapered) XW\n", commented(own));
+            let r = read_ok(&format!("{}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.2)]), layer(&format!("1 Xw\n{object}0 Xw\n"))));
+            let a = art(&r.doc);
+            let [look] = a.as_slice() else { panic!("{what}, editing {editing}: {a:#?}") };
+            assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}, editing {editing}: {look:#?}");
+            // The shown member of the inner group and the envelope's drawn art.
+            assert_eq!(fills_when_shown(look), [red, red], "{what}, editing {editing}: {look:#?}");
+            let mut types = vec![];
+            look.walk(&mut |n| {
+                if let Some(Some(story)) = slot_of(n.name.as_deref()) {
+                    types.push((story, n.visible));
+                }
+            });
+            assert_eq!(types, [(3, false)], "{what}, editing {editing}: {look:#?}");
+        }
+    }
+}
+
+/// A stroke with one centered width array comes in live over a look whose only art is hidden for
+/// itself, on a hidden path as on a shown one: the look draws nothing to check the stroke against.
+#[test]
+fn centered_widths_over_a_look_whose_art_is_hidden_for_itself_come_in_live() {
+    // GUARDS: a hidden path's stroke was checked against the hidden art, and the look, which draws nothing, stayed.
+    let text = never_updated(&format!("1 Xw\n{RED}{}f\n", rect_path(0.0, 3.0, 40.0, 7.0)));
+    let object = format!("0 Ae\nu\n{text}U\n9 () XW\n{}1 (Tapered) XW\n", commented("0 5 m\n40 5 L\nS\n"));
+    for (hidden, body) in [(false, object.clone()), (true, format!("1 Xw\n{object}0 Xw\n"))] {
+        let r = read_ok(&format!("{}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.2)]), layer(&body)));
+        let a = art(&r.doc);
+        let [path] = a.as_slice() else { panic!("hidden {hidden}: {a:#?}") };
+        assert!(path.visible != hidden && path.appearance.stroke().is_some_and(|s| s.profile.is_some()), "hidden {hidden}: {path:#?}");
+    }
+}
+
+/// Clipping type of an older format version, in a clipping group of a hidden object's look, shows
+/// with the look unless it is hidden for itself.
+#[test]
+fn clipping_type_that_was_never_updated_keeps_its_own_state_in_a_hidden_look() {
+    // GUARDS: the text object took the place of the group its own state was kept for, and showed.
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    for (state, shown) in [("", true), ("1 Xw\n", false)] {
+        let text = never_updated(&format!("{state}0 0.5 0 0 0 Xy\n{}", slot_object(3)));
+        let own = commented(&format!("{square}f\n"));
+        let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\nq\n{RED}{square}f\n{text}Q\nU\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+        let a = art(&r.doc);
+        let [look] = a.as_slice() else { panic!("{state:?}: {a:#?}") };
+        let [clip] = look.children().unwrap().as_slice() else { panic!("{state:?}: {look:#?}") };
+        let [square, text] = clip.children().unwrap().as_slice() else { panic!("{state:?}: {clip:#?}") };
+        assert_eq!((look.visible, clip.visible, square.visible), (false, true, true), "{state:?}: {look:#?}");
+        assert_eq!((slot_of(text.name.as_deref()), text.visible), (Some(Some(3)), shown), "{state:?}: {text:#?}");
+        assert_eq!(r.type_clips.get(&clip.id), Some(&text.id), "{state:?}");
+    }
+}
+
 /// A hidden envelope, on its own or in the look a hidden object keeps, opens live where it draws as
 /// its drawn art and keeps that art where it doesn't, as a shown one does; either way showing it
 /// shows what it draws.

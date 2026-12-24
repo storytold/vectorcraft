@@ -11580,12 +11580,14 @@ fn centered_widths_too_faint_to_compare_keep_the_look() {
 }
 
 /// A hidden path's look, hidden with it, is compared as a shown one is. A look that stays shows
-/// what it draws once it is shown itself.
+/// what it draws once it is shown itself. What is hidden for itself in the look isn't compared.
 #[test]
 fn centered_widths_of_a_hidden_path_are_checked_against_its_look() {
     // GUARDS: a hidden look counted as empty, so the stroke came in live whatever the look draws.
-    for (look, live) in [(TAPER, 1), ([(0.0, 0.2), (1.0, 1.0)], 0)] {
-        let object = format!("1 Xw\n{}0 Xw\n", tapered_object(&tapered_look(8.0, &look)));
+    let own_states = |look: &str| format!("0 Xw\n{look}\n1 Xw\n0 0 0 1 0 0 0 Xa\n20 20 m\n20 70 L\n70 70 L\n70 20 L\n20 20 L\nf\n");
+    let (alike, apart) = (tapered_look(8.0, &TAPER), tapered_look(8.0, &[(0.0, 0.2), (1.0, 1.0)]));
+    for (look, live) in [(own_states(&alike), 1), (alike, 1), (own_states(&apart), 0), (apart, 0)] {
+        let object = format!("1 Xw\n{}0 Xw\n", tapered_object(&look));
         let file = native(&(tapered_style(8.0, &TAPER, None) + &layer("Art", true, &object)));
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let (d, notes) = crate::ai_alone(&private(&file)).unwrap();

@@ -807,7 +807,7 @@ pub(super) fn build_weighing(
                         // the placement that draws closer to it. The layers don't draw as the page:
                         // the envelopes of type it holds against them keep their drawn art and their
                         // type, hidden. Where no placement's differing objects can then come in as the
-                        // page's art (an object that holds type isn't replaced), every envelope of type
+                        // page's art (an object whose type shows isn't replaced), every envelope of type
                         // keeps its drawn art, and that is tried again.
                         Err(why) => {
                             let other = other.as_ref().map(|(_, other, unseen)| (&**other, *unseen));
@@ -4464,7 +4464,7 @@ mod candidate_tests {
 
     /// Where the objects that draw differently from the page are to come in as its art and the
     /// envelopes of type the page doesn't hold stay live, but one of those holds the difference in
-    /// its box (an object that holds type isn't replaced), every envelope of type gets its drawn art
+    /// its box (an object whose type shows isn't replaced), every envelope of type gets its drawn art
     /// back and that is tried again: the layers are still used.
     #[test]
     fn objects_come_in_as_the_page_art_with_every_envelope_of_type_put_back_where_a_live_one_holds_a_difference() {
