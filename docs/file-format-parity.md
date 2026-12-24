@@ -304,7 +304,7 @@ private editing data. VectorCraft:
   8,388,608 bytes in all ([variables](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/work-with-variables.html)).
 - **Writes** a PDF-compatible `.ai` whose editing copy has the form of version 14, 15 or 16 (Save As › `ai` › Version:
   PDF-compatible (version 14), `aiVersion: "14"`, and the same for 15 and 16; scripts name them
-  `Compatibility.ILLUSTRATOR14`, `ILLUSTRATOR15` and `ILLUSTRATOR16`, versions the
+  `Compatibility.ILLUSTRATOR14`, `Compatibility.ILLUSTRATOR15` and `Compatibility.ILLUSTRATOR16`, versions the
   [scripting constants](https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) list, and an older version
   can lose data ([saving in a legacy version](https://helpx.adobe.com/illustrator/using/saving-artwork.html))):
   compressed with zlib, with linked images embedded. Versions 14 and 15 have strokes with a gradient as filled outlines.
