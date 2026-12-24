@@ -2138,6 +2138,61 @@ fn a_save_during_a_dialog_preview_removes_the_copy() {
     assert!(copies(store.as_ref()).is_empty());
 }
 
+/// A copy that finishes after its changes were undone goes, with the earlier copy it was written
+/// over. The document keeps no record of that copy, so redone changes do not count as copied.
+#[test]
+fn a_copy_finished_after_undo_leaves_no_record_of_the_earlier_one() {
+    for preview in [false, true] {
+        let (mut s, store) = session();
+        s.doc_mut().unwrap().mark_saved();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        let earlier = s.doc().unwrap().recovery.as_ref().unwrap().file.clone();
+        s.execute("object.move", &json!({"dx": 0, "dy": 5})).unwrap();
+        let shared: Arc<dyn RecoveryStore> = store.clone();
+        let (mut jobs, _) = cmd::recovery::jobs(&mut s, &shared).unwrap();
+        let job = jobs.pop().unwrap();
+        assert_eq!(job.file, earlier, "written over the earlier copy");
+        job.write().unwrap();
+        while s.doc().unwrap().has_unsaved_work() {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        if preview {
+            preview_a_copy(&mut s);
+        }
+        job.finish(&mut s);
+        assert!(copies(store.as_ref()).is_empty());
+        assert!(s.doc().unwrap().recovery.is_none(), "preview: {preview}");
+        if !preview {
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert!(!cmd::recovery::nothing_to_lose(s.doc().unwrap()), "the redone change has no copy");
+        }
+    }
+}
+
+/// The artboard an SVG save remembers is named by its place in the document the copy holds, not by
+/// its place in the order a dialog previews.
+#[test]
+fn a_copy_written_during_an_artboard_preview_keeps_the_svg_artboard() {
+    let dir = crate::tests_links::Folder::new("preview-recovery-artboard");
+    let (mut s, store) = session();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 150, "height": 100, "name": "B"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.file("boards.svg"), "artboard": 1})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 310, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.begin_interaction("Reorder Artboards").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("artboard.reorder", &json!({"index": 1, "to": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards[0].name, "B", "the preview is on show");
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut recovered = relaunch(&store);
+    assert_eq!(restored(recovered.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let st = recovered.doc().unwrap();
+    let artboard = st.save_options["artboard"].as_u64().unwrap() as usize;
+    assert_eq!(st.doc.artboards[artboard].name, "B");
+}
+
 /// A copy left under another instance's lock goes once its document is saved, also while a dialog
 /// previews its values.
 #[cfg(unix)]

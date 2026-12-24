@@ -320,7 +320,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     };
     // With no options given, use the ones the document was last saved with in this format if requested.
     let from_memory = use_remembered && given.is_empty() && format.id == st.format;
-    let mut options = if from_memory { remembered_save_options_for(st, source) } else { given };
+    let mut options = if from_memory { remembered_save_options(st) } else { given };
     if is_svg(format)
         && st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard
         && use_remembered
@@ -389,7 +389,7 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
     // again.
     let mut kept = Map::new();
     if format.id == "ai" && format.id == st.format {
-        let last = remembered_save_options_for(st, source);
+        let last = remembered_save_options(st);
         for o in format.options.iter().filter(|o| !file_reads(format, legacy, o.name)) {
             let value = if from_memory {
                 options.remove(o.name)
@@ -483,12 +483,9 @@ fn native_preference(s: &Session, st: Option<&DocState>, key: &str) -> Option<bo
 /// left out, and one that moved is named by its new number. When none of the artboards the save
 /// used is left, the pick is left out, and a save without options writes the artboards it writes
 /// when none is named. `range` `"all"` stays as it is. Artboards given to a save are still checked.
+/// The artboards are those of the document a save writes ([`DocState::confirmed_doc`]).
 pub fn remembered_save_options(st: &DocState) -> Map<String, Value> {
-    remembered_save_options_for(st, &st.doc)
-}
-
-/// Resolve remembered artboard IDs in the drawing the caller will use.
-fn remembered_save_options_for(st: &DocState, source: &Document) -> Map<String, Value> {
+    let source = st.confirmed_doc();
     let mut options = st.save_options.clone();
     // Version 6 adds only the infinite canvas. A remembered version on the other side of it from the
     // canvas (below 6 for an infinite canvas, which it can't hold; 6 or later for a standard one,

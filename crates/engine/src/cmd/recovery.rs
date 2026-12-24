@@ -1519,6 +1519,11 @@ impl RecoveryJob {
             _ => {
                 if current {
                     remove_copy(s, &self.file);
+                    // An earlier copy of the document under the same name went with it. The document
+                    // forgets it, so that Redo does not find its changes copied.
+                    if let Some(st) = s.document_mut(self.uid).filter(|st| st.recovery.as_ref().is_some_and(|c| c.file == self.file)) {
+                        st.recovery = None;
+                    }
                 } else if let Err(e) = remove_left_copy(self.store.as_ref(), &self.file) {
                     log::warn!("Could not clean up displaced recovery copy {}: {e}", self.file);
                 }
