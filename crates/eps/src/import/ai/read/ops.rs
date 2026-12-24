@@ -737,9 +737,9 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         let clip = self.legacy_clip;
-        if let Some(n) =
-            self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }))
-        {
+        // A mesh whose patches don't make one grid is a group of them.
+        let mesh = |n: &Node| mesh_ended && matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Group { .. });
+        if let Some(n) = self.last_object().filter(|n| mesh(n) || matches!(n.kind, NodeKind::Blend { .. })) {
             // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
