@@ -2303,6 +2303,77 @@ fn a_fill_that_cannot_convert_into_the_profile_stays_srgb() {
     }
 }
 
+/// A merge with a fill that can't be converted into the file's profile is made in sRGB and carries
+/// no profile, whichever layer the fill is and whether it is clipped, blended, adjusted, a knockout
+/// or in a faded group. A merge without such a fill, or with one at 0 opacity, keeps the file's
+/// numbers and its profile. The profile shows (128, 40, 90) as lightness 50.2, sRGB gray 119.
+#[test]
+fn merges_with_a_fill_that_cannot_convert_into_the_profile_are_srgb() {
+    use super::tests_psdread::{icc_resource, near, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let pixels = || layer("Pixels", [0, 0, 1, 2], [128, 40, 90, 255]);
+    // A fill whose layer mask shows it on the left pixel only.
+    let fill = |values: &[(&[u8], f64)]| L {
+        blocks: vec![(*b"SoCo", descriptor(values))],
+        mask: Some(([0, 0, 1, 1], 0, 0, vec![255])),
+        ..layer("Fill", [0, 0, 0, 0], [0; 4])
+    };
+    let gray = || fill(&[(b"Gry ", 50.0)]);
+    let red = || fill(&[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]);
+    let invert = || adjustment("Invert", b"nvrt", &[]);
+    let (kept, shown) = ([128, 40, 90, 255], [119, 119, 119, 255]);
+    let cases = [
+        ("clipped", vec![pixels(), L { clipped: true, ..gray() }], false, [[128, 128, 128, 255], shown]),
+        ("Linear Dodge", vec![pixels(), L { blend: b"lddg", ..gray() }], false, [[247, 247, 247, 255], shown]),
+        ("below", vec![gray(), L { blend: b"lddg", ..pixels() }], false, [[247, 247, 247, 255], shown]),
+        ("adjusted", vec![pixels(), gray(), invert()], false, [[127, 127, 127, 255], [136, 136, 136, 255]]),
+        ("a knockout", vec![group_end(), pixels(), knockout(gray(), 1, 255), group("Group", b"norm")], false, [[128, 128, 128, 255], shown]),
+        (
+            "in a faded group",
+            vec![pixels(), group_end(), gray(), L { opacity: 128, ..group("Group", b"pass") }, invert()],
+            false,
+            [[131, 131, 131, 255], [136, 136, 136, 255]],
+        ),
+        ("an RGB fill", vec![pixels(), L { clipped: true, ..red() }], true, [[200, 40, 90, 255], kept]),
+        ("hidden by its opacity", vec![pixels(), L { clipped: true, opacity: 0, ..gray() }], true, [kept, kept]),
+        ("beside the merge", vec![pixels(), L { clipped: true, ..red() }, gray()], true, [[200, 40, 90, 255], kept]),
+    ];
+    for (what, layers, tagged, want) in cases {
+        let (s, r) = open(&file_in(2, 1, &layers, 8, (false, false), 3, &icc_resource(&icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        // The knockout's merge is in its group.
+        let merged = if what == "a knockout" { &d.layers[0].children().unwrap()[0] } else { &d.layers[0] };
+        assert!(name(merged).contains(" + "), "{what}: a merged layer: {r}");
+        let (stored, px) = tagged_png(cmyk_blob(d, &merged.children().unwrap()[0]));
+        assert!(stored.as_deref() == tagged.then_some(&icc[..]), "{what}: the profile");
+        assert_eq!(px.dimensions(), (2, 1), "{what}");
+        let got = [px.get_pixel(0, 0).0, px.get_pixel(1, 0).0];
+        assert!(near(got[0], want[0], 2) && near(got[1], want[1], 2), "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// A fill that can't be converted into the file's profile, whose merge needs more memory than
+/// allowed, leaves the merge below it with the file's numbers and profile.
+#[test]
+fn a_merge_not_made_with_an_unconvertible_fill_keeps_the_profile_below() {
+    use super::tests_psdread::{icc_resource, one_way_rgb_profile, tagged_png};
+    let icc = one_way_rgb_profile();
+    let layers = [
+        layer("Low", [0, 0, 1, 1], [128, 40, 90, 255]),
+        L { blend: b"lddg", ..layer("Dodge", [0, 0, 1, 1], [10, 0, 0, 255]) },
+        L { blend: b"lddg", blocks: vec![(*b"SoCo", descriptor(&[(b"Gry ", 50.0)]))], ..layer("Fill", [0, 0, 0, 0], [0; 4]) },
+    ];
+    // The fill's 32 × 32 canvas takes 16,384 bytes, and the merge's another 16,384 beside it.
+    let allowed = 20_000;
+    assert!(icc.len() < allowed, "the profile fits: {}", icc.len());
+    let f = file_in(32, 32, &layers, 8, (false, false), 3, &icc_resource(&icc));
+    let (doc, warnings) = psdlayers::import(&f, false, allowed as u64, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Low + Dodge", "Fill"], "{warnings:?}");
+    let (stored, px) = tagged_png(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]));
+    assert!(stored.as_deref() == Some(&icc[..]), "the merge below keeps the profile");
+    assert_eq!(px.get_pixel(0, 0).0, [138, 40, 90, 255]);
+}
+
 /// The copies of the RGB profile the layers carry take at most the memory allowed for one image:
 /// with room for two and a half, two of four layers carry it, and the others hold sRGB pixels.
 #[test]

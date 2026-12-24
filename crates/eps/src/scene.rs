@@ -2579,7 +2579,7 @@ impl<'a> Scene<'a> {
 /// height, and with `opaque` the pixels' own alpha (`None` when every pixel is opaque). An opaque
 /// image keeps darkness separate from alpha so conversion precedes flattening over paper.
 /// Another image's coverage is also its alpha, so it has none of its own.
-fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
+pub(crate) fn colorized_coverage(blob: &ImageBlob, opaque: bool) -> Option<vectorcraft_doc::DarknessAndAlpha> {
     if !opaque {
         return blob.coverage().map(|(w, h, coverage)| (w, h, coverage, None));
     }

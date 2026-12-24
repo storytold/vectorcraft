@@ -30,7 +30,9 @@
 //! Grayscale color, taken as sRGB, is converted into that profile. The images of layer masks carry
 //! none. A profile that is damaged, too large, or not one of RGB colors is left out, as is that of
 //! a 32-bit file ([`rgb_profile`]). Merges, blend modes and adjustments work on the file's color
-//! numbers, whatever its profile.
+//! numbers, whatever its profile, except where a fill whose color can't be converted into the
+//! profile is merged: what it is merged with is converted to sRGB first, and the image of the merge
+//! carries no profile.
 //!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment
@@ -703,12 +705,15 @@ struct Canvas {
     width: usize,
     height: usize,
     px: Vec<[f32; 4]>,
+    /// Its colors are sRGB in a file whose other colors are numbers of its RGB profile: a fill that
+    /// can't be converted into the profile ([`Builder::srgb_fill`]), or a merge with one.
+    srgb: bool,
 }
 
 impl Canvas {
     fn from_image(left: i64, top: i64, img: &RgbaImage) -> Self {
         let px = img.pixels().map(|p| p.0.map(|v| f32::from(v) / 255.0)).collect();
-        Self { left, top, width: img.width() as usize, height: img.height() as usize, px }
+        Self { left, top, width: img.width() as usize, height: img.height() as usize, px, srgb: false }
     }
     fn get(&self, x: i64, y: i64) -> Option<[f32; 4]> {
         let (x, y) = (usize::try_from(x - self.left).ok()?, usize::try_from(y - self.top).ok()?);
@@ -1668,7 +1673,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             self.unadjust(i);
             return Ok(true);
         }
-        let layer = match adjust {
+        let mut layer = match adjust {
             Some(_) => Canvas::default(),
             None => match self.draw_body(body, Some(i))? {
                 Drawn::Nothing => return Ok(true),
@@ -1738,11 +1743,15 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 if (20 * c.px.len() as u64).saturating_add(layer_bytes) > room {
                     return Ok(false);
                 }
+                self.same_colors(c, &mut layer, opacity);
                 clip_onto(c, &layer, blend, opacity, i);
             }
             _ => {
                 let mut acc = (!c.px.is_empty()).then(|| std::mem::take(c));
-                let laid = blend_onto(&mut acc, &layer, blend, opacity, i, room, &|n| self.spend(n));
+                let laid = match self.ready(&mut acc, &mut layer, opacity, room) {
+                    Ok(true) => blend_onto(&mut acc, &layer, blend, opacity, i, room, &|n| self.spend(n)),
+                    other => other,
+                };
                 *c = acc.unwrap_or_default();
                 if !laid? {
                     return Ok(false);
@@ -2383,7 +2392,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             let rec = self.record(top.record)?;
             (rec.fill, rec.opacity)
         };
-        let k = match self.draw_body(&top.body, top.mask_of)? {
+        let mut k = match self.draw_body(&top.body, top.mask_of)? {
             Drawn::Nothing => return Ok(Knocked::Nothing),
             Drawn::TooLarge => return Ok(Knocked::TooLarge),
             Drawn::Canvas(c) if c.px.iter().all(|p| p[3] <= 0.0) => return Ok(Knocked::Nothing),
@@ -2417,7 +2426,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         let clear = |c: &Canvas| c.px.iter().all(|p| p[3] <= 0.0);
         let below_clear = clear(below);
-        if !knock_onto(&mut acc, &k, top.blend, fill, opacity, top.record, self.room(), &|n| self.spend(n))? {
+        if !self.ready(&mut acc, &mut k, fill * opacity, self.room())?
+            || !knock_onto(&mut acc, &k, top.blend, fill, opacity, top.record, self.room(), &|n| self.spend(n))?
+        {
             return Ok(Knocked::TooLarge);
         }
         // Nothing below to cut, and nothing of its own drawn at its fill opacity.
@@ -2509,7 +2520,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 return Ok(false);
             }
             self.spend(bytes)?;
-            let below = acc.clone();
+            let mut below = acc.clone();
             self.held = self.held.saturating_add(bytes);
             let laid = self.lay(acc, items, Level::Pass);
             self.held = self.held.saturating_sub(bytes);
@@ -2520,6 +2531,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 self.laid_nothing(*g, acc, painted);
             }
             if let Some(after) = acc.as_mut() {
+                if let Some(below) = below.as_mut() {
+                    self.same_colors(after, below, 1.0);
+                }
                 fade(after, below.as_ref(), u.opacity, mask.as_ref());
             }
             return Ok(true);
@@ -2546,11 +2560,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             }
             return Ok(true);
         }
-        let c = match self.draw_body(&u.body, u.mask_of)? {
+        let mut c = match self.draw_body(&u.body, u.mask_of)? {
             Drawn::Nothing => return Ok(true),
             Drawn::Canvas(c) => c,
             Drawn::TooLarge => return Ok(false),
         };
+        if !self.ready(acc, &mut c, u.opacity, self.room())? {
+            return Ok(false);
+        }
         blend_onto(acc, &c, u.blend, u.opacity, u.record, self.room(), &|n| self.spend(n))
     }
 
@@ -2591,7 +2608,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                         return Ok(Drawn::TooLarge);
                     }
                     self.spend(bytes)?;
-                    Canvas::from_image(left, top, &img)
+                    Canvas { srgb: self.rgb.is_some() && self.srgb_fill(*i)?, ..Canvas::from_image(left, top, &img) }
                 }
                 None => return Ok(Drawn::Nothing),
             },
@@ -2650,6 +2667,53 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             }
         }
         self.png_node(name, left, top, img, icc)
+    }
+
+    /// `acc` grown to cover `src`, which goes onto it at `opacity`, and the two in the same colors
+    /// ([`Self::same_colors`]). `false`, with both as they were, when they take more than `room`
+    /// ([`cover`]).
+    fn ready(&self, acc: &mut Option<Canvas>, src: &mut Canvas, opacity: f32, room: u64) -> Result<bool, String> {
+        if !cover(acc, src, room, &|n| self.spend(n))? {
+            return Ok(false);
+        }
+        if let Some(acc) = acc.as_mut() {
+            self.same_colors(acc, src, opacity);
+        }
+        Ok(true)
+    }
+
+    /// Canvases `a` and `b`, about to be composited with `b` at `opacity`, in the same colors: when
+    /// one holds sRGB colors, the other's are converted to sRGB from the file's RGB profile, a run of
+    /// pixels at a time. sRGB colors that don't show leave the other canvas as it is.
+    fn same_colors(&self, a: &mut Canvas, b: &mut Canvas, opacity: f32) {
+        if a.srgb == b.srgb {
+            return;
+        }
+        let shows = |c: &Canvas| c.px.iter().any(|p| p[3] > 0.0);
+        if a.srgb && !shows(a) {
+            a.srgb = false;
+            return;
+        }
+        if b.srgb && (opacity <= 0.0 || !shows(b)) {
+            b.srgb = false;
+            return;
+        }
+        let c = if a.srgb { b } else { a };
+        c.srgb = true;
+        let Some((_, profile)) = &self.rgb else { return };
+        let (mut src, mut dst) = (vec![], vec![]);
+        for run in c.px.chunks_mut(4096) {
+            src.clear();
+            src.extend(run.iter().flat_map(|p| [p[0], p[1], p[2]]));
+            dst.resize(src.len(), 0.0);
+            // `rgb_profile` keeps only profiles that convert to sRGB.
+            if profile.to_srgb_pixels(&src, &mut dst, Intent::RelativeColorimetric).is_none() {
+                return;
+            }
+            for (p, rgb) in run.iter_mut().zip(dst.as_chunks::<3>().0) {
+                p[..3].copy_from_slice(rgb);
+            }
+        }
     }
 
     /// `img` at `left`, `top` on the canvas as an image of the document named `name`, with the ICC
@@ -2727,7 +2791,10 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 },
             },
             Body::Merged(c) => match c.to_image() {
-                Some((left, top, img)) => vec![Arc::new(self.image_node(&u.name, left, top, img)?)],
+                Some((left, top, img)) => {
+                    let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
+                    vec![Arc::new(image?)]
+                }
                 None => return Ok(None),
             },
             Body::Group(_, items) => self.list(items, if u.blend == Blend::Pass { Level::Pass } else { Level::Group })?,
@@ -2956,7 +3023,8 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
             return Ok(false);
         }
         spend(bytes)?;
-        let mut out = Canvas { left, top, width, height, px: vec![[0.0; 4]; width * height] };
+        let srgb = acc.as_ref().map_or(src.srgb, |a| a.srgb);
+        let mut out = Canvas { left, top, width, height, px: vec![[0.0; 4]; width * height], srgb };
         if let Some(a) = acc.take() {
             for (y, row) in a.px.chunks(a.width.max(1)).enumerate() {
                 let at = (a.top - top) as usize + y;
