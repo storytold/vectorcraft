@@ -670,6 +670,24 @@ fn output_bounds_hold_brush_art_of_inline_type() {
     assert!(b.x1 > plain.x1 && b.y0 < plain.y0, "the inline's brush art: {b:?}, plain: {plain:?}");
 }
 
+/// The nib in an inline graphic is measured at the size of the type alone: art drawn at twice its
+/// size in symbol space fills the same room in the type, with a nib half as wide.
+#[test]
+fn inline_brush_art_is_measured_without_the_natural_size_of_its_symbol() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(100.0, 60.0), "", style.clone());
+    t.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style)];
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let width = |d: &Document| fx::brush_art_bounds(&d.symbol_boxes(), &n).unwrap().width();
+    let as_drawn = width(&d);
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), serde_json::json!({ "Nib": [40.0, 40.0] }));
+    let twice = width(&d);
+    assert!((0.4..0.6).contains(&(twice / as_drawn)), "{twice} beside {as_drawn}");
+}
+
 /// A 100 pt nib paints past the estimated stroke reach of a live repeat.
 #[test]
 fn output_bounds_hold_brush_art_of_a_repeat() {

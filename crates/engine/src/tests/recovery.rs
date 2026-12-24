@@ -117,6 +117,31 @@ fn recovered_carried_fonts_bind_after_their_resources_are_restored() {
 }
 
 #[test]
+fn a_recovered_document_uses_fonts_beside_its_original_file() {
+    let dir = vectorcraft_testkit::TempDir::new("recovered-beside-font");
+    let folder = dir.join("Fonts");
+    std::fs::create_dir(&folder).unwrap();
+    let family = "Beside Recovered Sans";
+    let bytes = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "Version 1.000", "BesideRecoveredSans-Regular")).unwrap();
+    std::fs::write(folder.join("Recovered.ttf"), bytes).unwrap();
+    std::fs::write(folder.join("Broken.ttf"), b"bad font").unwrap();
+    let (mut s, store) = session();
+    s.doc_mut().unwrap().links_from = Some(dir.join("original.vectorcraft").to_string_lossy().into_owned());
+    s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Recovered", "font": family})).unwrap();
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    assert_eq!(saved["saved"].as_array().unwrap().len(), 1);
+    drop(s);
+
+    let mut s = relaunch(&store);
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    let reply = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert!(reply["restored"][0]["warnings"].to_string().contains("Broken.ttf"), "{reply}");
+    let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+    assert_eq!(fonts["fonts"][0]["family"], family);
+    assert_eq!(fonts["looked"], true);
+}
+
+#[test]
 fn recovered_missing_or_corrupt_carried_fonts_report_the_actual_refusal() {
     for missing in [true, false] {
         let (store, id) = carried_font_copy();
@@ -1920,6 +1945,89 @@ fn switching_folders_preserves_valid_drafts_but_refuses_a_stale_writer() {
     assert_eq!(previous.doc().unwrap().doc.node_count(), a.doc().unwrap().doc.node_count());
     drop(a);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A copy that waits for its turn on another thread is not written over a copy the app made of the
+/// same document since, and its completion leaves the document with the newer one.
+#[test]
+fn a_late_copy_does_not_replace_a_newer_one() {
+    let (mut s, memory) = session();
+    let store: Arc<dyn RecoveryStore> = memory.clone();
+    let (late, _) = cmd::recovery::jobs(&mut s, &store).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    for job in late {
+        assert_eq!(job.write().unwrap()["superseded"], true);
+        job.finish(&mut s);
+    }
+    assert_eq!(copies(memory.as_ref()).len(), 1);
+    let st = s.doc().unwrap();
+    let copy = st.recovery.as_ref().unwrap();
+    assert!(st.same_content(&copy.doc));
+    let stored = memory.read(&format!("{}.vectorcraft", copy.file)).unwrap();
+    assert_eq!(vectorcraft_format::load(&stored).unwrap().node_count(), st.doc.node_count());
+}
+
+/// The name of a copy that is not written yet is taken: another document of the same title gets a
+/// name of its own.
+#[test]
+fn a_copy_that_waits_keeps_its_name() {
+    let (mut s, memory) = session();
+    s.doc_mut().unwrap().path = Some("/a/poster.vectorcraft".into());
+    let store: Arc<dyn RecoveryStore> = memory.clone();
+    let (late, _) = cmd::recovery::jobs(&mut s, &store).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    s.doc_mut().unwrap().path = Some("/b/poster.vectorcraft".into());
+    let (own, _) = cmd::recovery::jobs(&mut s, &store).unwrap();
+    let second = own.iter().find(|job| job.uid != late[0].uid).unwrap();
+    assert_ne!(second.file, late[0].file);
+}
+
+/// A store in memory that can't write the copies of `bad` drawings.
+#[derive(Default)]
+struct RefusesBad(MemoryStore);
+
+impl RecoveryStore for RefusesBad {
+    fn list(&self) -> std::result::Result<Vec<String>, String> {
+        self.0.list()
+    }
+    fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+        self.0.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        if name.contains("/bad") {
+            return Err("disk error".into());
+        }
+        self.0.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> std::result::Result<(), String> {
+        self.0.remove(name)
+    }
+    fn location(&self) -> String {
+        self.0.location()
+    }
+    fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+        self.0.lock(area)
+    }
+}
+
+/// The copies made before the app closes: one that can't be written is reported, and the documents
+/// after it get theirs.
+#[test]
+fn a_copy_that_fails_before_closing_leaves_the_others_theirs() {
+    let store = Arc::new(RefusesBad::default());
+    let mut s = Session::new();
+    s.recovery.set_store(store.clone());
+    for path in ["/a/bad.vectorcraft", "/a/good.vectorcraft"] {
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.doc_mut().unwrap().path = Some(path.into());
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    }
+    let failed = cmd::recovery::save_within(&mut s, std::time::Duration::from_secs(60)).unwrap_err();
+    assert!(failed.contains("disk error"), "{failed}");
+    let copies = copies(store.as_ref());
+    assert!(copies.len() == 1 && copies[0].starts_with("good"), "{copies:?}");
 }
 
 /// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,

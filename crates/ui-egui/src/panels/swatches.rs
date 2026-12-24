@@ -943,6 +943,7 @@ fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<
             vec![
                 ("editGroup", tl!("Edit or Apply Color Group…")),
                 ("groupOptions", tl!("Color Group Options…")),
+                ("addToLibrary", tl!("Add to Library")),
                 ("ungroup", tl!("Ungroup Color Group")),
                 ("deleteGroup", tl!("Delete Swatch")),
             ],
@@ -967,6 +968,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
         (SwatchKey::Group(group), "groupOptions") => {
             app.run("ui.colorGroupOptions", json!({"group": group})).ok();
         }
+        (SwatchKey::Group(group), "addToLibrary") => actions::add_to_library(app, group),
         (SwatchKey::Group(group), "ungroup") => {
             app.run("swatch.ungroup", json!({"name": group})).ok();
         }
