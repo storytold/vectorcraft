@@ -1,8 +1,8 @@
 use super::state::{GState, Space, process, tiling_hash};
 use super::{
-    Affine, Arc, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key, LIMIT,
-    MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef, Point,
-    PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
+    Affine, Arc, CURVES_CUT, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key,
+    LIMIT, MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef,
+    Point, PsError, REGISTRATION, Rc, Rect, Res, SHADING_SAMPLES, Shared, UNKNOWN_FUNCTIONS, UNKNOWN_SHADINGS, Vec2, clamp_between, ps_err,
 };
 
 #[cfg(test)]
@@ -102,7 +102,7 @@ impl Interp<'_> {
     /// Set the colour to `comps` in the current space.
     pub(super) fn set_comps(&mut self, comps: Vec<f64>) -> Res {
         let space = self.g.space.clone();
-        self.g.mesh = None;
+        (self.g.mesh, self.g.shading) = (None, None);
         self.g.paint = self.paint_of(&space, &comps)?;
         self.g.comps = comps;
         Ok(())
@@ -187,7 +187,7 @@ impl Interp<'_> {
             }
             None => None,
         };
-        self.g.mesh = None;
+        (self.g.mesh, self.g.shading) = (None, None);
         self.g.paint = self.pattern_paint(&d, under)?;
         Ok(())
     }
@@ -205,7 +205,11 @@ impl Interp<'_> {
                 self.g.mesh = Some((sh, m));
                 Ok(Paint::None)
             }
-            (Some(2.0), Some(Obj::Dict(sh))) => Ok(self.gradient(&sh, m)?.map_or(Paint::None, |g| Paint::Gradient(Box::new(g)))),
+            (Some(2.0), Some(Obj::Dict(sh))) => {
+                let paint = self.gradient(&sh, m)?.map_or(Paint::None, |g| Paint::Gradient(Box::new(g)));
+                self.g.shading = Some((sh, m));
+                Ok(paint)
+            }
             (Some(2.0), _) => ps_err("typecheck", "Shading"),
             _ => self.tiling(d, under, m),
         }
@@ -273,6 +277,7 @@ impl Interp<'_> {
         let page = std::mem::replace(&mut self.out.page, Affine::IDENTITY);
         let frame = std::mem::replace(&mut self.out.frame, frame);
         let merge = self.out.merge.take();
+        let (last_clip, repeated) = (self.out.last_clip.take(), self.out.repeated.take());
         // The art isn't in the groups open around it.
         let groups = std::mem::take(&mut self.out.groups);
         let too_deep = std::mem::take(&mut self.out.too_deep);
@@ -282,6 +287,7 @@ impl Interp<'_> {
         let art = std::mem::replace(&mut self.out.drawn, drawn);
         (self.out.page, self.out.frame, self.out.merge) = (page, frame, merge);
         (self.out.groups, self.out.too_deep) = (groups, too_deep);
+        (self.out.last_clip, self.out.repeated) = (last_clip, repeated);
         (self.g, self.saved) = (g, saved);
         r?;
         let mut nodes = vectorcraft_doc::clipnest::nest(&mut self.out.doc, art);
@@ -303,6 +309,9 @@ impl Interp<'_> {
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
+        // Its arrays are read whole too (`Extend` by [`shading_extent`]).
+        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
+        self.spend_bytes(["Coords", "Domain", "Extend"].iter().map(read).sum())?;
         let coords = nums(get("Coords"));
         let domain = nums(get("Domain"));
         let (d0, d1) = (domain.first().copied().unwrap_or(0.0), domain.get(1).copied().unwrap_or(1.0));
@@ -314,6 +323,7 @@ impl Interp<'_> {
         // A sampled function is continuous: no hard colour changes at its samples.
         let stitched =
             points.is_some() && !matches!(&f, Obj::Dict(d) if d.borrow().get(&Key::name("FunctionType")).and_then(Obj::as_num) == Some(0.0));
+        let sampled_at_bends = points.is_some();
         let ts: Vec<f64> = match points {
             Some(mut pts) => {
                 pts.retain(|t| (d0.min(d1)..=d0.max(d1)).contains(t));
@@ -332,21 +342,52 @@ impl Interp<'_> {
             Paint::Solid { color, swatch, tint } => GradientStop { swatch, tint, ..GradientStop::new(offset as f32, color) },
             _ => GradientStop::new(offset as f32, Color::BLACK),
         };
+        let offset_of = |t: f64| if radial { (r0 + (r1 - r0) * t) / r1 } else { t };
+        // The tint transform of two inks or more need not be linear, so their colour can curve
+        // where the function is straight. (One ink's colour is a tint of it, which is straight.)
+        let curves = sampled_at_bends && matches!(&space, Space::Inks { names, .. } if names.len() > 1);
+        // Fewest steps such a stretch between two points is sampled in, fewer with many stretches.
+        let least = (MAX_STITCH_STOPS / ts.len()).clamp(4, SHADING_SAMPLES);
+        // The last point, and the colour from it on.
+        let mut last: Option<(f64, Color)> = None;
         for t in ts {
-            let comps = self.eval(&f, &[d0 + (d1 - d0) * t], 0)?;
-            let paint = self.paint_of(&space, &comps)?;
-            let offset = if radial { (r0 + (r1 - r0) * t) / r1 } else { t };
+            let after = stop(self.function_paint(&f, &space, d0 + (d1 - d0) * t)?, offset_of(t));
             // At a bound of a stitched function the pieces need not meet (a hard colour change):
             // the colour just before the bound is a stop at the same offset, ahead of the one
             // after it.
-            if stitched && t > 0.0 && t < 1.0 {
-                let comps = self.eval(&f, &[d0 + (d1 - d0) * (t - 1e-9)], 0)?;
-                let before = stop(self.paint_of(&space, &comps)?, offset);
-                if before.color != stop(paint.clone(), offset).color {
-                    stops.push(before);
+            let before = if stitched && t > 0.0 && t < 1.0 {
+                Some(stop(self.function_paint(&f, &space, d0 + (d1 - d0) * (t - 1e-9))?, offset_of(t))).filter(|b| b.color != after.color)
+            } else {
+                None
+            };
+            if let Some((from, color)) = last.filter(|_| curves) {
+                let to = before.as_ref().unwrap_or(&after).color;
+                let steps = least.max(((t - from) * SHADING_SAMPLES as f64).ceil() as usize);
+                let share = |i: usize| i as f64 / steps as f64;
+                let at = |i: usize| from + (t - from) * share(i);
+                // These are extra evaluations, so nothing the tint transform does in one is kept, for
+                // the next one either.
+                let mut spare = self.out.curve_budget;
+                let between: Option<Vec<_>> = (1..steps)
+                    .map(|i| {
+                        let paint = self.on_spare(&mut spare, |it| it.function_paint(&f, &space, d0 + (d1 - d0) * at(i)))?;
+                        Some(stop(paint, offset_of(at(i))))
+                    })
+                    .collect();
+                self.out.curve_budget = spare;
+                match between {
+                    Some(between) => {
+                        // Colours that are the mix of the ends' need no stops.
+                        if !(1..steps).zip(&between).all(|(i, s)| is_mix(&s.color, &color, &to, share(i) as f32)) {
+                            stops.extend(between);
+                        }
+                    }
+                    None => self.out.warn(CURVES_CUT),
                 }
             }
-            stops.push(stop(paint, offset));
+            last = Some((t, after.color));
+            stops.extend(before);
+            stops.push(after);
         }
         let (gk, geom) = if radial {
             let centre = Point::new(c(3), c(4));
@@ -355,11 +396,20 @@ impl Interp<'_> {
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
         } else {
-            (GradientKind::Linear, GradientGeom { start: m * Point::new(c(0), c(1)), end: m * Point::new(c(2), c(3)), aspect: 1.0, focal: None })
+            // Its lines of one color are square to its axis in its own space, not after an uneven scale.
+            let mut geom = GradientGeom { start: Point::new(c(0), c(1)), end: Point::new(c(2), c(3)), aspect: 1.0, focal: None };
+            geom.transform(m, GradientKind::Linear);
+            (GradientKind::Linear, geom)
         };
         let mut g = GradientPaint::new(Gradient::new(gk, stops));
         g.geom = Some(geom);
         Ok(Some(g))
+    }
+
+    /// The paint in `space` that function `f` of one input gives at `x`.
+    fn function_paint(&mut self, f: &Obj, space: &Space, x: f64) -> Res<Paint> {
+        let comps = self.eval(f, &[x], 0)?;
+        self.paint_of(space, &comps)
     }
 
     /// A function (types 0, 2 and 3; an array of them, one per component) at `x` (types 2 and 3
@@ -399,6 +449,9 @@ impl Interp<'_> {
             _ => return ps_err("typecheck", "Function"),
         };
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
+        // Each evaluation reads the function's arrays, whatever their length.
+        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
+        self.spend_bytes(["Domain", "Range", "Size", "Encode", "Decode", "C0", "C1", "Bounds"].iter().map(read).sum())?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
@@ -443,6 +496,19 @@ impl Interp<'_> {
             }
         }
     }
+}
+
+/// Whether `c` is `a` and `b` mixed linearly at `t` (0..1), each component to within half of an
+/// 8-bit step.
+fn is_mix(c: &Color, a: &Color, b: &Color, t: f32) -> bool {
+    let parts = |c: &Color| match *c {
+        Color::Rgb { r, g, b } => [r, g, b, 0.0],
+        Color::Cmyk { c, m, y, k } => [c, m, y, k],
+        Color::Gray { k } => [0.0, 0.0, 0.0, k],
+        Color::Lab { l, a, b } => [l, a, b, 0.0],
+    };
+    let (c, a, b) = (parts(c), parts(a), parts(b));
+    c.iter().zip(a.iter().zip(&b)).all(|(c, (a, b))| (a + (b - a) * t - c).abs() <= 0.5 / 255.0)
 }
 
 /// Is shading `sh` axial or radial (a gradient)?
@@ -650,6 +716,7 @@ pub(crate) fn collapse(nodes: &mut [Arc<Node>], shadings: &HashSet<NodeId>) {
         };
         if let [clip, fill] = children.as_slice()
             && shadings.contains(&fill.id)
+            && fill.extras().mask.is_none()
             && let (NodeKind::Path { path, rule, clipping: true, .. }, NodeKind::Path { .. }) = (&clip.kind, &fill.kind)
         {
             let mut p = Node::path(fill.id, path.clone(), (*fill.appearance).clone());

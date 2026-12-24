@@ -211,7 +211,6 @@ impl Part {
         if let Some(error) = self.refusal.as_ref().or(self.list_error.as_ref()) {
             fields["downloadError"] = json!(error);
         }
-        // A rejected batch restores these values from its snapshot.
         fields["download"] = if self.wanted.is_empty() { json!(false) } else { self.wanted.iter().map(named).collect() };
         fields["stopDownload"] = json!(self.stop);
     }
