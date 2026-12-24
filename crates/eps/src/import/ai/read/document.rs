@@ -733,7 +733,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, blends_drawn: r.symbol_blends_drawn })
+    let blends_drawn = symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
+    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size, blends_drawn })
 }
 
 impl Reader<'_> {
@@ -1272,9 +1273,11 @@ impl<'a> Reader<'a> {
     }
 
     /// Draw the symbols of `doc` `k` times as large, their instances staying as large as they were
-    /// ([`crate::import::scale_symbols`]), those in the remembered drawn steps of blends too.
+    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too.
     fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
-        crate::import::scale_symbols(doc, k);
+        if crate::import::scale_read_symbols(doc, k) {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
         for step in self.drawn_steps.objects_mut() {
             crate::import::place_instances_by(step, Affine::scale(1.0 / k));
         }

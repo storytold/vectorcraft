@@ -768,6 +768,9 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        if sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN) {
+            self.symbol_blends_drawn.insert(named.clone());
+        }
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -778,7 +781,6 @@ impl<'a> Reader<'a> {
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
-        self.symbol_blends_drawn |= sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN);
         for w in &sub.warnings {
             self.warn(w);
         }
