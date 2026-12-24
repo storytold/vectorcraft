@@ -133,9 +133,10 @@ pub(super) fn punct_half(g: &SGlyph, kind: Punct, vertical: bool) -> Option<f64>
 
 /// A quarter em of `g`'s size when it is a full-width Japanese middle dot (・, its advance an em,
 /// give or take a tenth): the space on each side of the dot that a Mojikumi set can take off, in
-/// the em [`punct_half`] takes in `vertical` type.
+/// the em [`punct_half`] takes in `vertical` type. Not inside a tate-chu-yoko or warichu block, as
+/// there.
 pub(super) fn dot_quarter(g: &SGlyph, vertical: bool) -> Option<f64> {
-    if g.ch != '・' || g.tcy.is_some() || g.proportional {
+    if g.ch != '・' || g.tcy.is_some() || g.wari.is_some() || g.proportional {
         return None;
     }
     let em = g.face.units_per_em();

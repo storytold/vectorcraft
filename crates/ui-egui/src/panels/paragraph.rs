@@ -845,12 +845,19 @@ fn current_mojikumi_entry(app: &VectorcraftApp, custom: &[vectorcraft_doc::Mojik
     .flatten()
 }
 
+/// The Mojikumi Set menu's label of the document's own set `name`: the name, marked as custom when a
+/// built-in set's label reads the same in any case.
+fn custom_mojikumi_label(name: &str) -> String {
+    let same = |label: &str| label.to_lowercase() == name.to_lowercase();
+    if mojikumi_sets().iter().any(|set| same(set.0)) { crate::i18n::fmt(tl!("{name} (custom)"), &[("name", name)]) } else { name.to_owned() }
+}
+
 /// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
 fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let builtin = mojikumi_sets();
     let custom = app.session.active().map(|st| st.doc.mojikumi_sets.clone()).unwrap_or_default();
     let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
-    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, set.name.clone())));
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, custom_mojikumi_label(&set.name))));
     let current = current_mojikumi_entry(app, &custom).map(|i| i as u32);
     let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current) else { return };
     if let Some((_, _, key)) = builtin.get(i as usize) {

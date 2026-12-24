@@ -559,8 +559,19 @@ fn mojikumi_menu_picks_the_presets_that_space_a_line() {
     }
 }
 
+/// The Mojikumi Set menu marks a document's own set that is named as a built-in set's label reads, in
+/// any case, and shows every other set by its name.
+#[test]
+fn mojikumi_menu_marks_a_custom_set_with_a_presets_label() {
+    for (name, _, _) in mojikumi_sets() {
+        assert_eq!(custom_mojikumi_label(name), format!("{name} (custom)"));
+        assert_eq!(custom_mojikumi_label(&name.to_uppercase()), format!("{} (custom)", name.to_uppercase()));
+    }
+    assert_eq!(custom_mojikumi_label("Editorial"), "Editorial");
+}
+
 /// In a document with a custom set named as a built-in set's value is, the Mojikumi Set menu's entry
-/// for each sets that one.
+/// for each has its own label and sets that one.
 #[test]
 fn mojikumi_menu_tells_a_custom_set_from_the_preset_of_its_name() {
     use crate::tests::panel_harness::Panel;
@@ -578,6 +589,9 @@ fn mojikumi_menu_tells_a_custom_set_from_the_preset_of_its_name() {
         let mut panel = Panel::new(app, show);
         panel.room(egui::vec2(400.0, 1000.0));
         panel.click_role("Mojikumi Set", Role::COMBO_BOX);
+        for label in ["BetaGumi", "betaGumi (custom)"] {
+            assert!(panel.shows_role(label, Role::LIST_BOX_OPTION), "{label}");
+        }
         for _ in 0..steps {
             panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
         }
