@@ -60,6 +60,12 @@ pub(super) fn validate(d: &Document, n: &Node, img: &ImageObject) -> Result<()> 
     Ok(())
 }
 
+/// Does image `img` (object `n` of `d`) reach into `area` (document space)?
+pub(super) fn lies_in(d: &Document, n: &Node, img: &ImageObject, area: Rect) -> bool {
+    let img = d.shown_image(n, img);
+    img.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(img.width), f64::from(img.height))).overlaps(area)
+}
+
 /// The letters of image `img` (object `n` of `d`) in reading order, as shapes in document space:
 /// rows from the top, each from the left. At most `room` letters; `truncated` is set when more
 /// were left out. Each letter takes the next id from `next`, and the first one ends any line

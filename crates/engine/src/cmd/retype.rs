@@ -116,9 +116,14 @@ fn collect(n: &Node, parent: Option<NodeId>, depth: usize, barrier: &mut bool, t
 /// take no place of [`MAX_PIECES`].
 fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>, barrier: &mut bool, truncated: &mut bool, out: &mut Vec<Piece>) {
     let outside = |path: &BezPath| area.is_some_and(|area| !area.contains(path.bounding_box().center()));
-    if out.len() >= MAX_PIECES || depth > MAX_DEPTH {
+    if depth > MAX_DEPTH {
         *barrier = true;
         *truncated = true;
+        return;
+    }
+    // Nothing more is taken, and that is known.
+    if *truncated && out.len() >= MAX_PIECES {
+        *barrier = true;
         return;
     }
     // Hidden and locked art is left as it is: a hidden glyph must not come back as visible type.
@@ -152,6 +157,10 @@ fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>
                 *barrier = true;
                 return;
             }
+            if out.len() >= MAX_PIECES {
+                (*barrier, *truncated) = (true, true);
+                return;
+            }
             out.push(piece(path, std::mem::take(barrier), *rule))
         }
         NodeKind::Compound { children, rule } => {
@@ -168,6 +177,10 @@ fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>
             }
             if outside(&path) {
                 *barrier = true;
+                return;
+            }
+            if out.len() >= MAX_PIECES {
+                (*barrier, *truncated) = (true, true);
                 return;
             }
             out.push(piece(path, std::mem::take(barrier), *rule));
@@ -2112,7 +2125,7 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                     // No letter would be taken: the image is not traced.
                     (Some(threshold), 0) => {
                         image::validate(d, n, img)?;
-                        truncated |= threshold != 0;
+                        truncated |= threshold != 0 && area.is_none_or(|area| image::lies_in(d, n, img, area));
                     }
                     (Some(threshold), room) => pieces.extend(match area {
                         Some(area) => image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?,

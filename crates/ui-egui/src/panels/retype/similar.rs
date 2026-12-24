@@ -135,9 +135,9 @@ fn here(font: &Font) -> bool {
 }
 
 /// Looks for fonts like the selection, for the list the panel was just filled with: only when no font matches every
-/// shape, and where fonts can be downloaded. With `area`, for the shapes of the selection in that marquee, and with
-/// `words`, for those in the areas of a group the scan found; both in document points.
-pub(super) fn look(app: &mut VectorcraftApp, area: Option<craft_geom::Rect>, words: &[craft_geom::Rect]) {
+/// shape, and where fonts can be downloaded. With `area`, for the shapes of the selection in that marquee, in
+/// document points, and with `members`, for those of a group the scan found, by the numbers it gave them.
+pub(super) fn look(app: &mut VectorcraftApp, area: Option<craft_geom::Rect>, members: &[usize]) {
     reset(app);
     let view = &app.ui.retype;
     // A marquee can hold no shape.
@@ -148,7 +148,7 @@ pub(super) fn look(app: &mut VectorcraftApp, area: Option<craft_geom::Rect>, wor
     if !app.similar_fonts.has_store {
         return;
     }
-    let Ok(search) = SimilarSearch::prepare_in(&app.session, area, words.to_vec()) else { return };
+    let Ok(search) = SimilarSearch::prepare_in(&app.session, area, members) else { return };
     let token = CancelToken::new();
     let (tx, done) = channel();
     let run = {

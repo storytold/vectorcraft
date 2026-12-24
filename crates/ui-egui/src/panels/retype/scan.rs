@@ -3,7 +3,8 @@
 //! Find Matching Fonts opens it: a dashed border shows around the words `type.retypeScan` found in the selection, one
 //! border around words side by side in one font, and the panel lists the fonts of the largest. A click on another
 //! word, or `retype.pick {at}`, tints every word in its font and lists its fonts; a drag draws a marquee, and
-//! `retype.pick {area}` gives one, whose shapes are searched by themselves. The canvas takes no other press meanwhile.
+//! `retype.pick {area}` gives one, whose shapes are searched by themselves. The arrow keys pick the next border and the
+//! one before it. The canvas takes no other press meanwhile.
 //! Exit in the panel, Escape and `retype.exitScan` end the mode and leave the list, showing its favorite fonts alone
 //! when it has some. The mode also ends when the document, its content or its selection changes and when another tool
 //! is chosen; the Hand, Zoom and Rotate View tools work until the next tool is chosen, and a tool whose key is held
@@ -12,7 +13,7 @@
 use std::sync::Arc;
 
 use craft::behavior::{CancelReason, Cursor, CursorIcon};
-use craft::ui::canvas::{CanvasTool, ToolAction, ToolContext, ToolPath, ToolPointer};
+use craft::ui::canvas::{CanvasTool, ToolAccess, ToolAction, ToolAnchor, ToolClaims, ToolContext, ToolKey, ToolPath, ToolPointer};
 use craft::ui::contract::{Politeness, announce};
 use craft::ui::primitives::{Draw, PaintShape, StrokeWidth};
 use craft::ui::style::DataColor;
@@ -29,6 +30,8 @@ use crate::VectorcraftApp;
 const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
 /// The opacity of the tint over the words picked, of 255.
 const TINT: u8 = 48;
+/// The most borders described to assistive technology in each pass; the arrow keys reach all of them.
+const ACCESS_BORDERS: usize = 64;
 const NOT_SCANNING: &str = "Retype is not in scan mode: run Find Matching Fonts first";
 
 /// The words in one font.
@@ -36,6 +39,8 @@ struct Group {
     /// The borders, the largest first, in document points.
     areas: Vec<Rect>,
     shapes: u64,
+    /// Those shapes, by the numbers the scan gave them.
+    members: Vec<usize>,
     fonts: Vec<Found>,
 }
 
@@ -94,13 +99,45 @@ impl On {
             Picked::Marquee(area) => Some(area),
         }
     }
+
+    /// Every border as its group and area, in the order the arrow keys go through them.
+    fn borders(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.groups.iter().enumerate().flat_map(|(g, group)| (0..group.areas.len()).map(move |a| (g, a)))
+    }
+
+    /// The number of the border picked in [`Self::borders`].
+    fn picked_border(&self) -> Option<usize> {
+        let Picked::Words { group, area } = self.picked else { return None };
+        self.borders().position(|border| border == (group, area))
+    }
+
+    /// Border `n` of `count` in words, with the best font of its group.
+    fn border_text(&self, n: usize, count: usize, group: usize) -> String {
+        let font = self.groups.get(group).and_then(|g| g.fonts.first());
+        let font = font.map_or_else(|| tl!("No matching font").to_string(), |f| format!("{} {}", f.family, f.style));
+        let (n, count) = ((n + 1).to_string(), count.to_string());
+        crate::i18n::fmt(tl!("Word area {n} of {count}, {font}"), &[("n", &n), ("count", &count), ("font", &font)])
+    }
+
+    /// What is picked, in words.
+    fn picked_text(&self) -> String {
+        match self.picked {
+            Picked::Nothing => tl!("No word picked").to_string(),
+            Picked::Words { group, .. } => self.border_text(self.picked_border().unwrap_or(0), self.borders().count(), group),
+            Picked::Marquee(_) => tl!("Marquee picked").to_string(),
+        }
+    }
 }
 
-/// What a gesture on the canvas asks for, in document points.
+/// What a gesture or a key on the canvas asks for, in document points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ask {
     Word(Point),
     Marquee(Rect),
+    /// The border after the one picked, or the one before it.
+    Next {
+        forward: bool,
+    },
 }
 
 /// The scan mode, and the gesture under way on the canvas.
@@ -110,7 +147,7 @@ pub(crate) struct Scan {
     /// Where the press went down, and where its drag is; in document points.
     from: Option<Point>,
     to: Option<Point>,
-    /// The gestures that ended in this pass, for [`run_on_canvas`] to act on.
+    /// The gestures that ended and the keys pressed in this pass, for [`run_on_canvas`] to act on.
     asked: Vec<Ask>,
     /// The marquee whose search runs.
     waiting: Option<Rect>,
@@ -149,6 +186,39 @@ impl CanvasTool for Scan {
 
     fn cancel(&mut self, _: CancelReason, _: &mut ToolContext<'_>) {
         (self.from, self.to) = (None, None);
+    }
+
+    fn claims(&self) -> ToolClaims {
+        if self.on.as_ref().is_some_and(|on| on.borders().next().is_some()) { ToolClaims::NONE.nudges() } else { ToolClaims::NONE }
+    }
+
+    /// An arrow alone picks the next border (down, or toward the reading end) or the one before it.
+    fn key(&mut self, key: &ToolKey, cx: &mut ToolContext<'_>) -> bool {
+        let ToolKey::Nudge { direction, mods, .. } = key else { return false };
+        if self.from.is_some() || !mods.is_none() {
+            return false;
+        }
+        let along = if cx.direction().is_rtl() { -direction.x } else { direction.x };
+        self.asked.push(Ask::Next { forward: along + direction.y > 0.0 });
+        true
+    }
+
+    fn access(&self, _: &ToolContext<'_>) -> Option<ToolAccess> {
+        let on = self.on.as_ref()?;
+        let (count, picked) = (on.borders().count(), on.picked_border());
+        let mut access = ToolAccess::new(tl!("Retype scan mode")).value(on.picked_text());
+        if count > 0 {
+            access = access.description(tl!("Press an arrow key to pick another word area."));
+        }
+        if let Some(area) = on.picked_area() {
+            access = access.bounds(area);
+        }
+        for (n, (group, area)) in on.borders().enumerate().take(ACCESS_BORDERS) {
+            let Some(area) = on.groups.get(group).and_then(|g| g.areas.get(area)) else { continue };
+            let anchor = ToolAnchor::new(on.border_text(n, count, group), area.center());
+            access = access.anchor(if picked == Some(n) { anchor.description(tl!("Picked")) } else { anchor });
+        }
+        Some(access)
     }
 
     fn paint(&self, draw: &Draw<'_>, cx: &ToolContext<'_>) {
@@ -215,6 +285,7 @@ pub(crate) fn run_on_canvas(app: &mut VectorcraftApp, run: impl FnOnce(&mut Vect
         let done = match ask {
             Ask::Word(at) => pick_word(app, at),
             Ask::Marquee(area) => find_in_marquee(app, area),
+            Ask::Next { forward } => pick_next(app, forward),
         };
         if let Err(e) = done {
             app.status(e);
@@ -263,6 +334,8 @@ pub(crate) fn exit(app: &mut VectorcraftApp) -> bool {
     if !on {
         return false;
     }
+    // A new search of the selection still running does not open the mode again.
+    crate::retype_runs::drop_panel_search(app);
     let favorite = app.ui.retype.fonts.iter().any(|f| app.ui.favorite_fonts.contains(&f.family));
     if favorite && !app.ui.retype.favorites_only {
         app.ui.retype.favorites_only = true;
@@ -309,6 +382,7 @@ fn groups(r: &Value) -> Vec<Group> {
     let group = |g: &Value| Group {
         areas: g["areas"].as_array().into_iter().flatten().filter_map(rect).collect(),
         shapes: g["shapes"].as_u64().unwrap_or(0),
+        members: g["members"].as_array().into_iter().flatten().filter_map(|n| usize::try_from(n.as_u64()?).ok()).collect(),
         fonts: super::found(g),
     };
     r["groups"].as_array().into_iter().flatten().map(group).collect()
@@ -331,9 +405,12 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
         if let Some(on) = &mut app.retype_scan.on {
             on.picked = Picked::Marquee(area);
         }
+        announce_pick(app);
         return;
     }
-    super::similar::look(app, None, groups.first().map_or(&[], |g| &g.areas));
+    super::similar::look(app, None, groups.first().map_or(&[], |g| &g.members));
+    // A press made on the borders before these ones picks none of these.
+    (app.retype_scan.from, app.retype_scan.to) = (None, None);
     let tool = settled_tool(app);
     app.retype_scan.on = app.session.active().map(|st| On {
         doc: st.uid,
@@ -345,23 +422,56 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
         groups,
         truncated,
     });
+    announce_pick(app);
 }
 
-/// Picks the word whose border is around `at`, tints every word in its font and lists its fonts.
+/// Tells assistive technology what is picked.
+fn announce_pick(app: &VectorcraftApp) {
+    if let (Some(ctx), Some(on)) = (&app.ui_ctx, &app.retype_scan.on) {
+        announce(ctx, on.picked_text(), Politeness::Polite);
+    }
+}
+
+/// Picks the word whose border is around `at` ([`pick_border`]).
 fn pick_word(app: &mut VectorcraftApp, at: Point) -> Result<(), String> {
-    let on = app.retype_scan.on.as_mut().ok_or(NOT_SCANNING)?;
+    let on = app.retype_scan.on.as_ref().ok_or(NOT_SCANNING)?;
     let (group, area) = on.word_at(at).ok_or("No word with a border is there: drag a marquee around it")?;
+    pick_border(app, group, area)
+}
+
+/// Picks the border after the one picked, or the one before it, going round; from none, the first or the last.
+fn pick_next(app: &mut VectorcraftApp, forward: bool) -> Result<(), String> {
+    let on = app.retype_scan.on.as_ref().ok_or(NOT_SCANNING)?;
+    let borders: Vec<(usize, usize)> = on.borders().collect();
+    let last = borders.len().saturating_sub(1);
+    let next = match (on.picked_border(), forward) {
+        (Some(at), true) if at < last => at + 1,
+        (Some(at), false) if at > 0 => at - 1,
+        (_, true) => 0,
+        (_, false) => last,
+    };
+    let Some(&(group, area)) = borders.get(next) else { return Ok(()) };
+    pick_border(app, group, area)
+}
+
+/// Picks area `area` of group `group`, tints every word in its font and lists its fonts.
+fn pick_border(app: &mut VectorcraftApp, group: usize, area: usize) -> Result<(), String> {
+    let on = app.retype_scan.on.as_mut().ok_or(NOT_SCANNING)?;
     // A word of the group listed keeps the list, and the similar fonts under it.
     let listed = matches!(on.picked, Picked::Words { group: was, .. } if was == group);
-    on.picked = Picked::Words { group, area };
+    let picked = Picked::Words { group, area };
+    let changed = std::mem::replace(&mut on.picked, picked) != picked;
     let truncated = on.truncated;
-    let words = on.groups.get(group).filter(|_| !listed).map(|g| (g.fonts.clone(), g.shapes, g.areas.clone()));
+    let words = on.groups.get(group).filter(|_| !listed).map(|g| (g.fonts.clone(), g.shapes, g.members.clone()));
     app.retype_scan.waiting = None;
-    // A marquee's search still running does not replace the list.
-    crate::retype_runs::drop_marquee_search(app);
-    if let Some((fonts, shapes, areas)) = words {
+    // A search still running, for a marquee or of the whole selection, does not replace the list.
+    crate::retype_runs::drop_panel_search(app);
+    if let Some((fonts, shapes, members)) = words {
         super::list_fonts(app, fonts, shapes, truncated);
-        super::similar::look(app, None, &areas);
+        super::similar::look(app, None, &members);
+    }
+    if changed {
+        announce_pick(app);
     }
     Ok(())
 }

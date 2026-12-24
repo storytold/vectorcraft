@@ -72,12 +72,14 @@ fn a_search_can_be_for_some_words_or_a_marquee() {
     let sans = outlined(&mut s, "Handgloves", "Source Sans 3", "Regular");
     s.execute("select.set", &json!({"ids": [sans, serif]})).unwrap();
     let [upper, lower] = [Rect::new(0.0, 0.0, 600.0, 200.0), Rect::new(0.0, 200.0, 600.0, 400.0)];
-    let first = |area, words| {
-        let run = SimilarSearch::prepare_in(&s, area, words).unwrap();
+    let first = |area, members: &[usize]| {
+        let run = SimilarSearch::prepare_in(&s, area, members).unwrap();
         run.run_in(10, FontDb::global(), &away()).unwrap().fonts[0].clone()
     };
+    let (all, _) = SimilarSearch::prepare(&s).unwrap().pieces().unwrap();
     for (part, family) in [(upper, "Sans Elsewhere"), (lower, "Serif Elsewhere")] {
-        for found in [first(None, vec![part]), first(Some(part), vec![])] {
+        let members: Vec<usize> = (0..all.len()).filter(|i| part.contains(all[*i].path.bounding_box().center())).collect();
+        for found in [first(None, &members), first(Some(part), &[])] {
             assert_eq!(found.family, family);
             assert!(found.likeness > 0.9, "{found:?}");
         }

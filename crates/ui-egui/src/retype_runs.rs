@@ -161,6 +161,16 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
     finish(app, r, done);
 }
 
+/// Waits until the search running is done, and leaves its result for [`poll`].
+#[cfg(test)]
+pub(crate) fn wait_until_done(app: &mut VectorcraftApp) {
+    let running = app.retype_runs.running.as_mut().expect("a search runs");
+    let result = running.done.recv().expect("its thread hands the result over");
+    let (tx, done) = channel();
+    tx.send(result).expect("the receiver is here");
+    running.done = done;
+}
+
 /// Runs search `r`'s command with the fonts it loaded, while its document and selection are as
 /// they were; else why not, in the status bar.
 fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Result<RetypeFound, String>>) {

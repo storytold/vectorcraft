@@ -8,7 +8,7 @@
 //! the shapes in it are compared as one group instead. How far apart the letters of a word and the
 //! words of an area may be, and how a word's font is chosen, are VectorCraft's own.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 
 use kurbo::{Affine, BezPath, Rect, Shape as _};
@@ -29,7 +29,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Scan for Words and Matching Fonts",
         [],
         None,
-        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution and at a threshold of its own, light lettering on a dark ground included; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
+        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution (scaled down past 67,108,864 pixels) and at a threshold of its own, light lettering on a dark ground included; a letter the area cuts is read whole when it ends within 16 times the area's shorter side of the area and the part of the image that holds it is within the pixel and tracing limits, and is left out or read in part otherwise; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), members (those shapes by their number, from 0 in paint order, among the shapes compared), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
         super::fonts::has_searchable_text,
         retype_scan
     )]
@@ -280,6 +280,24 @@ struct Group {
     shapes: Vec<usize>,
 }
 
+/// Each word without a font, with the font of a word beside it: every such pair once, in the order of their shapes.
+/// `word_of` gives the word of each of `marks`, and `font` the words that have one.
+fn beside(marks: &[Mark], word_of: &[usize], font: &BTreeMap<usize, usize>) -> Result<Vec<(usize, usize)>> {
+    let (mut found, mut seen) = (vec![], HashSet::new());
+    each_near(marks, WORD_GAP, |i, j| {
+        let (a, b) = (word_of[i], word_of[j]);
+        let pair = match (font.get(&a), font.get(&b)) {
+            (Some(f), None) => (b, *f),
+            (None, Some(f)) => (a, *f),
+            _ => return,
+        };
+        if seen.insert(pair) {
+            found.push(pair);
+        }
+    })?;
+    Ok(found)
+}
+
 /// The words of `marks` as groups of one font each, the one with the largest area first.
 fn groups(marks: &[Mark]) -> Result<Vec<Group>> {
     let mut words = Sets::new(marks.len());
@@ -298,16 +316,7 @@ fn groups(marks: &[Mark]) -> Result<Vec<Group>> {
         font = fonts_of(true);
     }
     // A word without one (an I, a dash) takes the font of the word beside it when that font has its shapes.
-    let mut beside: Vec<(usize, usize)> = vec![];
-    each_near(marks, WORD_GAP, |i, j| {
-        let (a, b) = (word_of[i], word_of[j]);
-        match (font.get(&a), font.get(&b)) {
-            (Some(f), None) => beside.push((b, *f)),
-            (None, Some(f)) => beside.push((a, *f)),
-            _ => {}
-        }
-    })?;
-    for (w, f) in beside {
+    for (w, f) in beside(marks, &word_of, &font)? {
         if members.get(&w).is_some_and(|m| m.iter().all(|i| marks[*i].fonts.iter().any(|(r, _)| *r == f))) {
             font.entry(w).or_insert(f);
         }
@@ -428,6 +437,7 @@ fn retype_scan_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         "groups": groups.iter().zip(fonts).map(|(g, (fonts, more))| json!({
             "areas": g.areas.iter().map(corners).collect::<Vec<_>>(),
             "shapes": g.shapes.len(),
+            "members": g.shapes,
             "fonts": fonts,
             "more": more,
         })).collect::<Vec<_>>(),

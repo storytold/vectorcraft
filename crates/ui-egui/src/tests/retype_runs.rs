@@ -225,6 +225,57 @@ fn a_marquee_is_searched_in_the_background_and_a_pick_or_exit_stops_it() {
     assert!(app.retype_runs.running.is_none(), "Exit stops the search");
 }
 
+/// A new search of the whole selection, still running, does not undo a pick or Exit made meanwhile. Outside the mode
+/// `retype.exitScan` leaves the search running.
+#[test]
+fn a_pick_or_exit_stops_a_new_search_of_the_selection() {
+    let (mut app, _) = outlined();
+    crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    let scan = |app: &mut VectorcraftApp| app.run("retype.scan", json!({})).unwrap();
+    let area = scan(&mut app)["picked"]["area"].clone();
+    let side = |i: usize| area[i].as_f64().unwrap();
+    let at = json!([(side(0) + side(2)) / 2.0, (side(1) + side(3)) / 2.0]);
+    crate::menus::invoke(&mut app, "retype.find", json!({}));
+    assert!(app.retype_runs.running.is_some());
+    assert!(app.run("retype.pick", json!({"at": [-500, -500]})).is_err());
+    assert!(app.retype_runs.running.is_some(), "a pick that is none leaves the search running");
+    app.run("retype.pick", json!({ "at": at })).unwrap();
+    assert!(app.retype_runs.running.is_none(), "the pick stops it");
+    crate::menus::invoke(&mut app, "retype.find", json!({}));
+    app.run("retype.exitScan", json!({})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "Exit stops it");
+    assert_eq!(scan(&mut app)["scanning"], json!(false));
+    crate::menus::invoke(&mut app, "retype.find", json!({}));
+    app.run("retype.exitScan", json!({})).unwrap();
+    assert!(app.retype_runs.running.is_some(), "there is no mode to end");
+    retype_runs::wait(&mut app);
+    assert_eq!(scan(&mut app)["scanning"], json!(true));
+}
+
+/// A marquee's search that is done in the frame another tool ends the mode in does not replace the list.
+#[test]
+fn a_marquee_found_after_another_tool_was_chosen_is_dropped() {
+    let (mut app, _) = outlined();
+    app.select_tool("selection");
+    crate::menus::invoke(&mut app, "retype.find", json!({"installed": false}));
+    let fonts = |app: &mut VectorcraftApp| {
+        let list = app.run("retype.list", json!({})).unwrap();
+        (list["fonts"].clone(), list["shapes"].clone())
+    };
+    let listed = fonts(&mut app);
+    let area = app.run("retype.scan", json!({})).unwrap()["picked"]["area"].clone();
+    let side = |i: usize| area[i].as_f64().unwrap();
+    // The "R" alone.
+    let marquee = json!([side(0) - 1.0, side(1) - 1.0, side(0) + 18.0, side(3) + 1.0]);
+    retype_runs::start(&mut app, "type.retypeScan", json!({"count": 96, "area": marquee}), true).unwrap();
+    retype_runs::wait_until_done(&mut app);
+    app.select_tool("rectangle");
+    app.poll_finished_work();
+    assert!(app.retype_runs.running.is_none());
+    assert_eq!(fonts(&mut app), listed, "the list is still the words'");
+    assert_eq!(app.run("retype.scan", json!({})).unwrap()["scanning"], json!(false));
+}
+
 #[test]
 fn without_a_thread_or_with_the_installed_fonts_left_out_the_command_runs_at_once() {
     let (mut app, _) = outlined();

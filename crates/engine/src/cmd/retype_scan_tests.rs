@@ -158,6 +158,75 @@ fn an_area_reaches_the_shapes_past_the_limit_of_the_whole_selection() {
     assert_eq!(r["truncated"], json!(false), "{r}");
 }
 
+/// Shapes outside the area do not count as left out once the shapes in it fill the limit.
+#[test]
+fn an_area_that_holds_as_many_shapes_as_the_limit_is_not_truncated() {
+    let mut s = session();
+    // Its counters make the B a compound path; the W is one path.
+    outlined(&mut s, 40.0, 100.0, "BW", SERIF);
+    lettering(&mut s);
+    let add = |s: &mut Session, count: usize, at: usize| {
+        s.edit("test", |d, _| {
+            let parent = d.layers[0].id;
+            for _ in 0..count {
+                let id = d.alloc_id();
+                let rect = craft_geom::shapes::rectangle(Rect::new(500.0, 300.0, 540.0, 380.0));
+                d.insert(Some(parent), at, Node::path(id, rect, Default::default())).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    // Under the word and the image, so they come after the shapes that fill the limit.
+    add(&mut s, super::super::MAX_PIECES, 0);
+    let read = |s: &mut Session| {
+        s.execute("select.all", &json!({})).unwrap();
+        let roots = super::super::selected_roots(s).unwrap();
+        let area = Some(Rect::new(450.0, 250.0, 590.0, 390.0));
+        let (pieces, truncated, _) = super::super::retype_pieces_in(&s.doc().unwrap().doc, &roots, Some(128), area).unwrap();
+        (pieces.len(), truncated)
+    };
+    assert_eq!(read(&mut s), (super::super::MAX_PIECES, false), "the word and the image lie outside the area");
+    add(&mut s, 1, usize::MAX);
+    assert_eq!(read(&mut s), (super::super::MAX_PIECES, true), "one more shape in the area is left out");
+}
+
+/// The border of a slanted word can hold the middle of another font's word: the members tell them apart.
+#[test]
+fn the_members_of_a_group_are_its_own_shapes_where_borders_overlap() {
+    use super::super::similar::SimilarSearch;
+    let mut s = session();
+    let sans = outlined(&mut s, 200.0, 200.0, "Ranking Ranking", SANS);
+    s.execute("select.set", &json!({"ids": [sans]})).unwrap();
+    // Down to the right, so the upper right corner of its border is empty.
+    s.execute("object.rotate", &json!({"angle": -45})).unwrap();
+    let own: Vec<NodeId> = SimilarSearch::prepare(&s).unwrap().pieces().unwrap().0.iter().map(|pc| pc.id).collect();
+    let slanted = rects(&scan(&mut s, &[sans], json!({}))["groups"][0])[0];
+    let serif = outlined(&mut s, slanted.x1 - 50.0, slanted.y0 + 30.0, "Wxy", SERIF);
+    let r = scan(&mut s, &[sans, serif], json!({}));
+    assert_eq!(firsts(&r), vec![("Source Sans 3".to_string(), 14, 14), ("Source Serif 4".to_string(), 3, 3)], "{r}");
+    assert!(rects(&r["groups"][0])[0].contains(rects(&r["groups"][1])[0].center()), "the borders overlap: {r}");
+    let members = |at: usize| -> Vec<usize> { r["groups"][at]["members"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap() as usize).collect() };
+    let (first, second) = (members(0), members(1));
+    assert_eq!((first.len(), second.len()), (14, 3), "{r}");
+    assert!(first.iter().all(|i| !second.contains(i)), "{r}");
+    let (compared, _) = SimilarSearch::prepare_in(&s, None, &first).unwrap().pieces().unwrap();
+    assert_eq!(compared.iter().map(|pc| pc.id).collect::<Vec<_>>(), own, "the serif word is none of the shapes compared");
+}
+
+/// Outlines stacked on each other give a word and the font beside it once.
+#[test]
+fn a_word_is_checked_once_for_each_font_beside_it() {
+    let mark = |x: f64| {
+        let level = Rect::new(x, 0.0, x + 10.0, 20.0);
+        super::Mark { bounds: level, turn: 0, level, plain: false, letter: true, fonts: vec![(7, 0.0), (9, 0.0)] }
+    };
+    // Three of one word, then two words that have a font, on either side of it.
+    let marks = [30.0, 30.0, 30.0, 45.0, 45.0, 15.0, 15.0].map(mark);
+    let font = std::collections::BTreeMap::from([(3, 7), (5, 9)]);
+    assert_eq!(super::beside(&marks, &[0, 0, 0, 3, 3, 5, 5], &font).unwrap(), vec![(0, 7), (0, 9)]);
+}
+
 #[test]
 fn bad_params_are_errors() {
     let mut s = session();

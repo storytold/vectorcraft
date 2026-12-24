@@ -5,7 +5,7 @@
 //! These are look-alikes: the font the lettering was set in may be another one. The suggestions,
 //! their order and their limits are VectorCraft's own.
 
-use std::{cell::OnceCell, sync::Arc};
+use std::{cell::OnceCell, collections::BTreeSet, sync::Arc};
 
 use kurbo::{BezPath, Line, PathEl, Point, Rect, Shape as _};
 use serde_json::{Value, json};
@@ -75,21 +75,32 @@ pub struct SimilarSearch {
     roots: Vec<NodeId>,
     /// The part of the selection it compares, in document space; all of it when `None`.
     area: Option<Rect>,
-    /// The areas of the words it compares, in document space; every shape when empty.
-    words: Vec<Rect>,
+    /// The shapes it compares, by their number among those of the selection; every shape when empty.
+    members: BTreeSet<usize>,
 }
 
 impl SimilarSearch {
     /// The search for the selection of the active document of `s`.
     pub fn prepare(s: &Session) -> Result<Self> {
-        Self::prepare_in(s, None, vec![])
+        Self::prepare_in(s, None, &[])
     }
 
     /// [`Self::prepare`] for part of the selection: the shapes whose middle lies in `area`, as
-    /// `type.retypeScan`'s `area` takes them, or the ones whose middle lies in one of `words`, the
-    /// areas of a group that command found. All the shapes for `None` and no words.
-    pub fn prepare_in(s: &Session, area: Option<Rect>, words: Vec<Rect>) -> Result<Self> {
-        Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)?, area, words })
+    /// `type.retypeScan`'s `area` takes them, or, without one, the `members` of a group that command
+    /// found. All the shapes for `None` and no members.
+    pub fn prepare_in(s: &Session, area: Option<Rect>, members: &[usize]) -> Result<Self> {
+        Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)?, area, members: members.iter().copied().collect() })
+    }
+
+    /// The shapes compared, and whether shapes past the limits were left out.
+    pub(super) fn pieces(&self) -> Result<(Vec<Piece>, bool)> {
+        let (pieces, truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
+        if self.members.is_empty() {
+            return Ok((pieces, truncated));
+        }
+        // The scan numbers the shapes in this order too.
+        let members = pieces.into_iter().enumerate().filter(|(i, _)| self.members.contains(i)).map(|(_, pc)| pc).collect();
+        Ok((members, truncated))
     }
 
     /// The families like the selection that are not here, the closest first, at most `count`.
@@ -99,14 +110,7 @@ impl SimilarSearch {
 
     /// [`Self::run`] with the fonts of `db` here and the letter shapes of `table`.
     fn run_in(&self, count: usize, db: &FontDb, table: &LetterShapes) -> Result<SimilarResult> {
-        let (mut pieces, pieces_truncated, _) = super::retype_pieces_in(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD), self.area)?;
-        if !self.words.is_empty() {
-            pieces.retain(|pc| {
-                let middle = pc.path.bounding_box().center();
-                // The last shape of a word can lie on its area's edge.
-                self.words.iter().any(|w| w.inflate(0.01, 0.01).contains(middle))
-            });
-        }
+        let (pieces, pieces_truncated) = self.pieces()?;
         let (letters, letters_truncated) = letters(&pieces)?;
         let (found, shapes_truncated) = table.similar(&letters, count, &|face| !db.has_family(&face.family))?;
         let likeness = |distance: f64| (1.0 - distance / MAX_DISTANCE).clamp(0.0, 1.0);
