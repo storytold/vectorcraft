@@ -150,15 +150,16 @@
 //!   and a gradient mesh's corners are in that space; an envelope's contents in its dictionary are
 //!   in the canvas's space with y down.
 //! - Art styles, as the reader reads them (`style.rs`, `read/ops.rs`): a path, compound path or
-//!   group with live effects or linked to a graphic style, and a path or compound path with several
-//!   solid fills or strokes or with fills or strokes that have an opacity or a blending mode of their
-//!   own (each in its filter's blend filter), is written as its drawn look (`u`, its
+//!   group with live effects or linked to a graphic style is written as its drawn look (`u`, its
 //!   vector art as its geometry effects leave it, without shadows, glows or feathers, `U`, its
 //!   transparency, `0 0 Xd`, `6 () XW`), then the object itself on `%_` lines (its points painted
 //!   with nothing, or with its gradient fill; a group with its members) with its name and opacity
-//!   mask, then `1 (style) XW`. Type on the layers with fills, strokes or live effects of its own, or
-//!   linked to a graphic style, is written the same way: its outlines as the drawn look, then its
-//!   text object on `%_` lines. The styles are written in a non-printing block after the symbols
+//!   mask, then `1 (style) XW`. So is a path or compound path without either that has several fills
+//!   or strokes, or a fill or stroke with an opacity or a blending mode of its own (in its filter's
+//!   blend filter), when their paint is solid colors and at most one gradient fill, which is shown.
+//!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
+//!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
+//!   lines. The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter), the
 //!   Graphic Styles panel's first; the panel's order follows the palette (`%AI9_BeginArtStyleList`).
