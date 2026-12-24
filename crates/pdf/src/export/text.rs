@@ -16,6 +16,15 @@ use vectorcraft_doc::text::INLINE_CHAR;
 use vectorcraft_text::{ByRun, PositionedGlyph};
 
 impl Exporter<'_> {
+    /// Paint character stroke `st` of the glyphs `bp`, drawn as `path`, in the text space `text_xf`
+    /// places, with its cap, join and dashes. `bounds` places its unplaced gradients.
+    fn character_stroke(&mut self, s: &mut Surface, (bp, path): (&BezPath, &Path), st: &StrokeLayer, page: Rect, bounds: Rect, text_xf: Affine) {
+        let overprint = PaintOverprint::Character(st.overprint);
+        if !self.enlarged_stroke(s, bp, st, page, bounds, overprint, text_xf) {
+            self.stroke(s, (bp, None), path, FillRule::NonZero, st, page, bounds, overprint, Some(&xf(text_xf)));
+        }
+    }
+
     /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
@@ -199,12 +208,7 @@ impl Exporter<'_> {
             let path = run.style.has_stroke().then(|| to_path(s, &bp)).flatten();
             s.pop();
             if let Some(path) = path {
-                // Character strokes are drawn in text space, with their cap, join and dashes.
-                let st = run.style.stroke_layer();
-                let overprint = PaintOverprint::Character(st.overprint);
-                if !self.enlarged_stroke(s, &bp, &st, page, layout.bounds, overprint, t.xf) {
-                    self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
-                }
+                self.character_stroke(s, (&bp, &path), &run.style.stroke_layer(), page, layout.bounds, t.xf);
             }
         }
         if let Some(fl) = faded {
