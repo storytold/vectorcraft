@@ -84,6 +84,16 @@ fn a_compound_member_keeps_its_picks_while_every_member_does() {
         assert_eq!(s.objects, [selected]);
         assert_eq!(s.anchors.is_empty(), selected == compound);
     }
+    // A member selected whole beside the picked one stays selected with it, also when nothing
+    // changed. Without picks on any member, the compound path is selected whole.
+    let mut beside = picked.clone();
+    beside.add(ids[2]);
+    let mut s = beside.clone();
+    s.set_keeping_picks([compound], &before, &before);
+    assert_eq!((&s.objects, &s.anchors), (&vec![ids[1], ids[2]], &beside.anchors));
+    beside.anchors.clear();
+    beside.set_keeping_picks([compound], &before, &before);
+    assert_eq!(beside.objects, [compound]);
 }
 
 /// Two subpaths of a path that trade places take their anchors' numbers with them, so the picks go,

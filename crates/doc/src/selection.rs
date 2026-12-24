@@ -214,9 +214,9 @@ impl Selection {
     /// [`Self::set`] after an edit made document `before` into `after`, keeping the direct-selected
     /// anchors and segments of each of `ids` that was selected before and is a path whose anchors
     /// still have their numbers ([`keeps_numbers`]). In place of a compound path that was not
-    /// selected itself, its members with such picks stay selected, unless any of its members was
-    /// added, removed or numbered anew: the others may then hold another's subpaths. Any other
-    /// object is selected whole.
+    /// selected itself, its selected members stay selected when any of them has such picks, unless a
+    /// member was added, removed or numbered anew: the others may then hold another's subpaths. Any
+    /// other object is selected whole.
     pub fn set_keeping_picks(&mut self, ids: impl IntoIterator<Item = NodeId>, before: &Document, after: &Document) {
         let mut anchors = std::mem::take(&mut self.anchors);
         let mut segments = std::mem::take(&mut self.segments);
@@ -240,7 +240,8 @@ impl Selection {
                 (Some(NodeKind::Compound { children: old, .. }), Some(NodeKind::Compound { children: new, .. })) if !was.contains(&id) => {
                     let members: Vec<NodeId> = new.iter().map(|c| c.id).collect();
                     let same = old.iter().map(|c| c.id).eq(members.iter().copied()) && keep(&members);
-                    members.into_iter().filter(|c| same && anchors.contains_key(c)).collect()
+                    let picked = same && members.iter().any(|c| anchors.contains_key(c));
+                    members.into_iter().filter(|c| picked && was.contains(c)).collect()
                 }
                 _ => Vec::new(),
             };

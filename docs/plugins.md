@@ -1531,9 +1531,9 @@ An **importer** gets the bytes of the file being opened, as they are (not JSON),
   After a filter's run or a tool's gesture, the anchors and segments picked on a returned path stay picked while the
   path has as many subpaths as before, each still open or closed and with as many anchors, so the next run or gesture
   is given them again. A path with other anchors, or with the same points in another order (a reversed path, or two
-  subpaths that traded places), is selected whole. The picked members of a compound path stay selected in the same way while all its members keep their
-  anchors. The host goes by the numbers: a path returned both moved and with its anchors in another order keeps the
-  picks at their old numbers.
+  subpaths that traded places), is selected whole. The picked members of a compound path, and its members selected
+  whole beside them, stay selected in the same way while all its members keep their anchors. The host goes by the
+  numbers: a path returned both moved and with its anchors in another order keeps the picks at their old numbers.
 
   Picking an anchor on a compound path's member selects the member, which a filter is not given on its own. When a
   filter is given the compound path, through `ids` or an input scope for example, its `selected` lists the picks on its
