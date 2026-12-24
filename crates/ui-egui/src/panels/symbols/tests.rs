@@ -73,6 +73,19 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
     }
 }
 
+/// Don't Fill Open Paths takes the fills of the open paths in a symbol's preview, so an unchanged symbol
+/// gets a new thumbnail key.
+#[test]
+fn symbol_thumbnail_keys_follow_dont_fill_open_paths() {
+    let mut off = Document::new(100.0, 100.0);
+    let art = Node::group(off.alloc_id(), vec![]);
+    off.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false });
+    let mut on = off.clone();
+    assert_eq!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+    on.setup.dont_fill_open_paths = true;
+    assert_ne!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+}
+
 /// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
 /// Gray fill keeps its color) gets a new thumbnail key, and its thumbnail shows the Gray fill as
 /// the CMYK page does.

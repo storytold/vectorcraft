@@ -72,6 +72,37 @@ fn the_closed_subpaths_of_a_path_keep_to_what_the_budget_allows_the_whole_path()
     assert_eq!(made(10).subpaths, square().subpaths);
 }
 
+/// The subpaths that the fills of a path keep, as an effect of the object goes on the path in art,
+/// share the budget, also where they are found in the whole path. Fills of the same ones count once,
+/// and subpaths that an effect only moves stay in it.
+#[test]
+fn the_subpaths_that_fills_keep_share_the_budget() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, NodeId, open_fills};
+    let path = open_and_closed();
+    let b = path.bounds().unwrap();
+    let mut n = Node::path(NodeId(7), path.clone(), Appearance::default());
+    n.appearance.items = [open_fills::CLOSED_PARTS, open_fills::CLOSED_PARTS, open_fills::OPEN_PARTS]
+        .map(|part| {
+            let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::WHITE)));
+            fill.effects_mut().push(fx(part, Value::Null));
+            fill
+        })
+        .to_vec();
+    crate::geometry::start_parts(&mut n);
+    let fits = |params: Value, anchors: usize| {
+        let next = apply_geometry(&[fx("distort.transform", params.clone())], &path, b);
+        let limit = Budget { anchors, lines: 1_000_000 };
+        let effect = ("distort.transform", &params, b);
+        crate::geometry::advanced_parts(&n.appearance.items, effect, (&path, &next), &GeomContext::default(), limit).is_some()
+    };
+    // Each subpath has 4 anchors, so three of each have 24.
+    let copies = json!({"moveH": 200, "copies": 2});
+    assert!(fits(copies.clone(), 24));
+    assert!(!fits(copies, 23));
+    assert!(fits(json!({"moveH": 200}), 1), "no more anchors than before");
+}
+
 /// A Transform effect that scales strokes makes art of the path, which its effects reshape one by one.
 /// The fill of its closed subpaths then has the outline that its stroke has around them.
 #[test]
@@ -174,7 +205,9 @@ fn the_closed_subpaths_of_a_path_take_an_effect_as_in_the_whole_path() {
     let cases = [
         (vec![roughen.clone()], vec![1]),
         (vec![transform(json!({"rotate": 180}))], vec![1]),
-        (vec![transform(json!({"moveH": 200, "copies": 2})), roughen], vec![1, 3, 5]),
+        (vec![transform(json!({"moveH": 200, "copies": 2})), roughen.clone()], vec![1, 3, 5]),
+        // Close Path closes the open subpath, and leaves each subpath its place.
+        (vec![fx("addon.path.close", json!({})), roughen], vec![1]),
     ];
     for (effects, at) in cases {
         let ids: Vec<_> = effects.iter().map(|e| e.id.clone()).collect();

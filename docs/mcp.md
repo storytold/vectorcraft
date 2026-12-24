@@ -14503,8 +14503,9 @@ shows, prints and exports without its fills, and a click inside it does not sele
 fills: closing the path or turning the setting off shows them again. These rules are VectorCraft's own:
 
 - A path is open when it has no closed subpath, also when its ends meet without being joined. Strokes, opacity and
-  effects stay. A compound path fills only its closed subpaths, and so do the fills of a group or layer. An open key
-  of a blend blends as a key without a fill: the closed steps have the other key's fill.
+  effects stay. A compound path fills only its closed subpaths, and so do the fills of a group or layer. A clipping path
+  with open and closed subpaths keeps its own fills whole. An open key of a blend blends as a key without a fill: the
+  closed steps have the other key's fill.
 - Blends, symbols, patterns, brushes, graph designs and opacity masks follow the document's setting. Type, a clipping
   path's clipping, the members of a compound shape or of a group with a Pathfinder effect, and placed documents do not
   change; a placed document follows the setting of its own file. A symbol instance in a compound shape or such a group
@@ -26001,7 +26002,9 @@ Edit `d` on an ordinary path with no object-level effects that carries `data-vc-
 marked `data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs
 a group. The marked path updates the geometry of the whole object. Use the canvas for paths with object-level
 effects such as Gaussian Blur, or when there is no marked path, such as artwork drawn only with conic-gradient
-wedges or images. SVG Source does not mark synthetic text outlines as editable paths. A `d` value that
+wedges or images. There is no marked path either while
+[Don't Fill Open Paths](#dont-fill-open-paths) fills only the closed subpaths of a path that also has open ones: the
+fill and the stroke are then separate paths. SVG Source does not mark synthetic text outlines as editable paths. A `d` value that
 changes only whitespace, separators or the spelling of its numbers (`10`, `10.0` or `1e1`) leaves the native path
 unchanged and adds no undo step. Any other change, including a coordinate past seven decimal places or a rewrite into
 other path commands, is a path edit. The draft and the

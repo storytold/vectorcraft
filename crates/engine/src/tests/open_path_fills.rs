@@ -1722,6 +1722,39 @@ fn expand_of_a_gradient_fill_leaves_out_an_open_subpath_that_an_effect_closes() 
     assert_eq!([TURNED_SQUARE, TURNED_CORNER].map(|p| shows(&picture(&s), p)), [true, false]);
 }
 
+/// Expand leaves a gradient or pattern fill whose path has another fill with an effect that is not
+/// available, as it does with the setting off: the other fill would lose the effect with its open subpaths.
+#[test]
+fn expand_keeps_a_path_whose_other_fill_has_an_effect_that_is_not_available() {
+    for paint in ["gradient", "pattern"] {
+        let mut s = session();
+        let tile = filled(&mut s, "M0 0 L10 0 L10 10 L0 10 Z");
+        run(&mut s, "object.pattern.make", json!({"ids": [tile.0], "name": "Tiles", "edit": false}));
+        let id = filled(&mut s, MIXED);
+        fill_effect(&mut s, id, Effect { id: "plugin.test.engine.openfillabsent".into(), params: json!({}), visible: true });
+        let paint_of = |s: &mut Session, d: &str| {
+            let other = filled(s, d);
+            let p = if paint == "gradient" { json!({"gradient": {"kind": "linear"}}) } else { json!({"swatch": "Tiles"}) };
+            let mut p = p.as_object().unwrap().clone();
+            p.insert("ids".into(), json!([other.0]));
+            run(s, "paint.setFill", Value::Object(p));
+            doc(s).node(other).unwrap().appearance.items.iter().find(|i| i.is_fill()).unwrap().clone()
+        };
+        let expandable = paint_of(&mut s, "M50 50 L60 50 L60 60 Z");
+        s.edit("t", |d, _| {
+            d.node_mut(id).unwrap().appearance.items.push(expandable);
+            Ok(())
+        })
+        .unwrap();
+        set(&mut s, true);
+        let before = doc(&s).node(id).unwrap().clone();
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let e = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err().to_string();
+        assert!(e.contains("a geometry effect could not be applied in full"), "{paint}: {e}");
+        assert_eq!(doc(&s).node(id).unwrap(), &before, "{paint}");
+    }
+}
+
 /// An effect of a path in a symbol closes it, and one of the instance does not: Expand Appearance
 /// fills nothing that was not drawn.
 #[test]

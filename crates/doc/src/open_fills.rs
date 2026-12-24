@@ -56,6 +56,9 @@ pub struct FillPart {
     /// The place of each of its subpaths among those of the whole path, while the effects keep them
     /// apart.
     pub at: Option<Vec<usize>>,
+    /// An effect that can close an open subpath made the path since: which of its subpaths are closed
+    /// no longer tells these.
+    pub reclosed: bool,
 }
 
 /// What Don't Fill Open Paths did with a fill, in the document as it is drawn. Never saved.
@@ -110,7 +113,8 @@ impl Appearance {
 }
 
 /// Does `n` draw nothing, but hold an open path that a vector file holds unpainted
-/// ([`Appearance::keeps_outline`])? Its transparency and masks then have nothing to act on.
+/// ([`Appearance::keeps_outline`])? Its transparency and masks then have nothing to act on. A hidden
+/// object in it does not count, but a hidden layer does: a file can hold it turned off.
 pub fn holds_only_outlines(n: &Node) -> bool {
     /// Can `n` draw something? `outlines`: whether an unpainted open path was found.
     fn draws(n: &Node, outlines: &mut bool) -> bool {
@@ -120,7 +124,8 @@ pub fn holds_only_outlines(n: &Node) -> bool {
                 n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
             }
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
-                n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) || children.iter().any(|c| draws(c, outlines))
+                n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
+                    || children.iter().any(|c| (c.visible || matches!(c.kind, NodeKind::Layer { .. })) && draws(c, outlines))
             }
             _ => true,
         }
@@ -491,6 +496,12 @@ pub fn keeps_ends(id: &str) -> bool {
                 | "addon.path.reverse"
                 | "addon.path.simplify"
         )
+}
+
+/// Does the geometry effect `id` make one subpath of each subpath, in their order, or whole copies of
+/// them all? Close Path does and can close an open one, unlike the effects of [`keeps_ends`].
+pub fn keeps_places(id: &str) -> bool {
+    keeps_ends(id) || id == "addon.path.close"
 }
 
 /// Does the geometry effect `id` leave each open subpath open, as one or as several (Dashes to
@@ -1263,7 +1274,7 @@ mod tests {
         let mut art = path(10, &[true], filled());
         for i in &mut art.appearance.items {
             if let AppearanceItem::Fill(f) = i {
-                f.part = Some(Arc::new(FillPart { path: PathData::single(triangle(0.0, true)), at: None }));
+                f.part = Some(Arc::new(FillPart { path: PathData::single(triangle(0.0, true)), ..Default::default() }));
             }
         }
         assert!(has_part_paths(&art.appearance));
@@ -1410,6 +1421,12 @@ mod tests {
         };
         assert!(holds(vec![path(10, &[false], filled())]));
         assert!(!holds(vec![path(10, &[false], filled()), path(11, &[true], filled())]), "a closed path draws");
+        let hidden = |n: Node| Node { visible: false, ..n };
+        assert!(holds(vec![path(10, &[false], filled()), hidden(path(11, &[true], filled()))]), "a hidden path does not draw");
+        assert!(!holds(vec![hidden(path(10, &[false], filled()))]), "a hidden open path is not in the file");
+        let mut layer = Node::layer(NodeId(12), "Layer 2", crate::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = vec![Arc::new(path(13, &[true], filled()))];
+        assert!(!holds(vec![path(10, &[false], filled()), hidden(layer)]), "a file can hold a hidden layer turned off");
         assert!(!holds(vec![path(10, &[false], stroked())]), "a stroke draws");
         assert!(!holds(vec![path(10, &[false], Appearance::default())]), "a path with no fill of its own");
     }

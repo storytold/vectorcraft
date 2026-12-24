@@ -800,8 +800,7 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, left: &mut bool) -> Re
             let (id, n) = replace_leaves(d, *r, |d, l| {
                 let drawn = d.leaf_with_open_fills_hidden(l);
                 let own_fill = drawn.appearance.items.iter().any(|i| gradient_fill(i).is_some());
-                let made = with_whole_effects(left, own_fill, || expand_fills(d, &drawn, to));
-                Ok(made.map(|art| with_open_parts(d, l, &drawn, art)))
+                Ok(with_whole_effects(left, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);
             changed += n;
@@ -1131,8 +1130,7 @@ fn expand_pattern_fills(s: &mut Session, left: &mut bool) -> Result<()> {
             let (id, n) = replace_leaves(d, *r, |d, l| {
                 let drawn = d.leaf_with_open_fills_hidden(l);
                 let own_fill = drawn.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-                let made = with_whole_effects(left, own_fill, || expand_patterns(d, &drawn));
-                Ok(made.map(|art| with_open_parts(d, l, &drawn, art)))
+                Ok(with_whole_effects(left, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art))))
             })?;
             ids.push(id);
             changed += n;

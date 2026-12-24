@@ -1285,6 +1285,9 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
     let original = preview_key(&doc, &def, vec![]).0;
     doc.unknown.insert("unrelated".into(), json!(true));
     assert_eq!(preview_key(&doc, &def, vec![]).0, original);
+    let mut unfilled = doc.clone();
+    unfilled.setup.dont_fill_open_paths = true;
+    assert_ne!(preview_key(&unfilled, &def, vec![]).0, original, "Don't Fill Open Paths takes fills of a brush's art");
     doc.color_profiles.rgb = Some("Unavailable preview RGB profile".into());
     assert_eq!(preview_key(&doc, &def, vec![]).0, original, "an unavailable profile falls back to working RGB");
     doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());

@@ -162,7 +162,8 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, super::color_key()).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::color_key()).hash(&mut h);
+            (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
         }

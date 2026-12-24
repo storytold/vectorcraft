@@ -1147,17 +1147,44 @@ struct PreparedContainer {
 fn closed_shapes(doc: Option<&Document>, n: &Node, mut m: Node) -> Vec<(PathData, FillRule)> {
     let fx = crate::reshape::geometry_effects(n);
     let first = fx.iter().position(|e| !open_fills::keeps_ends(&e.id)).unwrap_or(fx.len());
-    let (before, from) = fx.split_at(first);
-    crate::reshape::reshape_leaves_carrying(&mut m, before, &n.appearance.effects, doc);
+    let (before, rest) = fx.split_at(first);
+    // An effect can go by the place of a subpath in its path (the noise of Roughen), so a path of open
+    // and closed subpaths stays whole while the effects keep those places.
+    let along = rest.iter().position(|e| !open_fills::keeps_places(&e.id)).unwrap_or(rest.len());
+    let (along, from) = rest.split_at(along);
+    let reshape = |m: &mut Node, fx: &[&vectorcraft_doc::Effect]| {
+        crate::reshape::reshape_leaves_carrying(m, fx, &n.appearance.effects, doc);
+    };
+    reshape(&mut m, before);
     clear_open_marks(&mut m);
-    mark_open_parts(&mut m);
-    crate::reshape::reshape_leaves_carrying(&mut m, from, &n.appearance.effects, doc);
+    let mut mixed = vec![];
+    mark_open_parts(&mut m, &mut mixed);
+    reshape(&mut m, along);
+    split_mixed_paths(&mut m, &mixed);
+    reshape(&mut m, from);
     if hide_open_parts(&mut m) { member_shapes(doc, &m) } else { vec![] }
 }
 
-/// Take the name off the members of `n` whose own name is the mark of [`mark_open_parts`].
+/// The subpaths of a path of open and closed ones, as [`mark_open_parts`] finds it.
+struct Mixed {
+    count: usize,
+    /// The places of the closed ones.
+    closed: Vec<usize>,
+}
+
+/// Is `c` named with a mark of [`mark_open_parts`]?
+fn has_open_mark(c: &Node) -> bool {
+    c.name.as_deref().is_some_and(|name| name.starts_with(open_fills::OPEN_PARTS))
+}
+
+/// Which path of [`mark_open_parts`]'s `mixed` `c` is, or holds the copies of.
+fn mixed_mark(c: &Node) -> Option<usize> {
+    c.name.as_deref()?.strip_prefix(open_fills::OPEN_PARTS)?.strip_prefix('#')?.parse().ok()
+}
+
+/// Take the name off the members of `n` whose own name is a mark of [`mark_open_parts`].
 fn clear_open_marks(n: &mut Node) {
-    let marked = |c: &Node| c.name.as_deref() == Some(open_fills::OPEN_PARTS);
+    let marked = has_open_mark;
     let mut found = false;
     n.walk(&mut |c| found |= marked(c));
     if !found {
@@ -1176,42 +1203,79 @@ fn clear_open_marks(n: &mut Node) {
 /// Mark the open subpaths of the paths in `n`, for [`hide_open_parts`] to find them whatever shape an
 /// effect gives them. The mark is their name, which the group of an effect's copies or pieces takes
 /// too, so no member may have that name of its own ([`clear_open_marks`]). A path of open and closed
-/// subpaths becomes a group of the two. A group that is a clipping path stays as it is: its members
-/// make one area together.
-fn mark_open_parts(n: &mut Node) {
+/// subpaths goes to `mixed`, with its place there as its mark ([`split_mixed_paths`]). A group that is a
+/// clipping path stays as it is: its members make one area together.
+fn mark_open_parts(n: &mut Node, mixed: &mut Vec<Mixed>) {
     let clip = n.clips();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
         if is_container(c) {
             if !c.is_compound_shape() && !(clip && i == 0) {
-                mark_open_parts(Arc::make_mut(c));
+                mark_open_parts(Arc::make_mut(c), mixed);
             }
             continue;
         }
         if matches!(c.kind, NodeKind::Path { guide: true, .. }) {
             continue;
         }
-        let Some((path, rule)) = crate::reshape::leaf_geometry(c) else { continue };
-        let (Some(open), Some(closed)) = (open_fills::parts(open_fills::OPEN_PARTS, &path), open_fills::parts(open_fills::CLOSED_PARTS, &path))
-        else {
-            continue;
-        };
-        if open.subpaths.is_empty() {
+        let Some((path, _)) = crate::reshape::leaf_geometry(c) else { continue };
+        let count = path.subpaths.len();
+        let closed: Vec<usize> = path.subpaths.iter().enumerate().filter(|(_, sp)| sp.closed).map(|(i, _)| i).collect();
+        if closed.len() == count {
             continue;
         }
-        let mark = Some(open_fills::OPEN_PARTS.to_string());
-        if closed.subpaths.is_empty() {
-            Arc::make_mut(c).name = mark;
-            continue;
-        }
-        let part = |path: PathData| {
-            let mut p = shape_node(c.id, path, rule, (*c.appearance).clone());
-            p.visible = c.visible;
-            p
+        let mark = if closed.is_empty() {
+            open_fills::OPEN_PARTS.to_string()
+        } else {
+            mixed.push(Mixed { count, closed });
+            format!("{}#{}", open_fills::OPEN_PARTS, mixed.len() - 1)
         };
-        let mut open = part(open);
-        open.name = mark;
-        *c = Arc::new(Node::group(c.id, vec![Arc::new(open), Arc::new(part(closed))]));
+        Arc::make_mut(c).name = Some(mark);
     }
+}
+
+/// Make each path in `n` that [`mark_open_parts`] put in `mixed`, or each copy that an effect made of
+/// it, a group of two paths: the marked one of its open subpaths and the one of its closed ones, as they
+/// were when it was marked.
+fn split_mixed_paths(n: &mut Node, mixed: &[Mixed]) {
+    if mixed.is_empty() {
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if let Some(of) = mixed_mark(c).and_then(|i| mixed.get(i)) {
+            split_mixed_path(Arc::make_mut(c), of);
+        } else if is_container(c) {
+            split_mixed_paths(Arc::make_mut(c), mixed);
+        }
+    }
+}
+
+/// [`split_mixed_paths`] of `n`, the path `of` or art of its copies.
+fn split_mixed_path(n: &mut Node, of: &Mixed) {
+    n.name = None;
+    let Some((path, rule)) = crate::reshape::leaf_geometry(n) else {
+        for c in n.children_mut().into_iter().flatten() {
+            split_mixed_path(Arc::make_mut(c), of);
+        }
+        return;
+    };
+    let mut is_closed: Vec<bool> = path.subpaths.iter().map(|sp| sp.closed).collect();
+    if let Some(places) = crate::geometry::followed_places(Some(&of.closed), of.count, is_closed.len()) {
+        is_closed.fill(false);
+        for i in places {
+            if let Some(closed) = is_closed.get_mut(i) {
+                *closed = true;
+            }
+        }
+    }
+    let part = |closed: bool| {
+        let subpaths = path.subpaths.iter().zip(&is_closed).filter(|(_, is)| **is == closed).map(|(sp, _)| sp.clone()).collect();
+        shape_node(n.id, PathData { subpaths }, rule, (*n.appearance).clone())
+    };
+    let mut open = part(false);
+    open.name = Some(open_fills::OPEN_PARTS.to_string());
+    let mut both = Node::group(n.id, vec![Arc::new(open), Arc::new(part(true))]);
+    both.visible = n.visible;
+    *n = both;
 }
 
 /// Hide the paths in `n` that [`mark_open_parts`] marked, and the clip groups whose clipping path is

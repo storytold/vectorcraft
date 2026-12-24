@@ -255,6 +255,9 @@ fn a_repeated_clip_is_an_unpainted_path_only_when_nothing_is_between() {
     let [path] = &objects(&unpainted.document)[..] else { panic!("one object") };
     let NodeKind::Path { path: held, .. } = &path.kind else { panic!("a path") };
     assert!(!held.subpaths[0].closed && held.subpaths[0].anchors.len() == 3 && path.appearance.items.is_empty());
+    // On the null device it shows as little as anything else there.
+    let on_null = read(&format!("gsave nulldevice {PATH} clip {PATH} clip grestore {DRAW}"));
+    assert_eq!(objects(&on_null.document).len(), 1, "the rectangle alone");
     // A state saved and restored inside the clips does not end them: they hold what is drawn next.
     let nested = read(&format!("gsave {PATH} clip {PATH} clip newpath gsave 1 setlinewidth grestore {DRAW} grestore"));
     let unpainted = |n: &Arc<Node>| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && n.appearance.items.is_empty();

@@ -2779,6 +2779,9 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key").0, pattern_key(&cmyk, &cms, "Gray", 24).expect("a key").0);
     assert_eq!(a.1, b.1, "both documents hold the same art");
     assert_ne!(a, b, "the swatch is keyed by the color mode");
+    let mut unfilled = (*rgb).clone();
+    unfilled.setup.dont_fill_open_paths = true;
+    assert_ne!(pattern_key(&Arc::new(unfilled), &cms, "Gray", 24).expect("a key").0, a, "the swatch is keyed by Don't Fill Open Paths");
     let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
     let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
     assert_ne!(pattern_key(&cmyk, &other, "Gray", 24).expect("a key").0, b, "the swatch is keyed by the color settings");

@@ -527,44 +527,54 @@ struct Part {
     path: PathData,
     /// See [`open_fills::FillPart::at`].
     at: Option<Vec<usize>>,
+    /// See [`open_fills::FillPart::reclosed`].
+    reclosed: bool,
 }
 
-/// The place in `next` of each subpath that has a place `at` in `whole`, once an effect that keeps the
-/// ends of subpaths made `next` of `whole`. `None` when the subpaths of `next` are not those of
-/// `whole`, once or in copies.
-fn followed_places(at: Option<&[usize]>, whole: &PathData, next: &PathData) -> Option<Vec<usize>> {
-    let (count, made) = (whole.subpaths.len(), next.subpaths.len());
-    let at = at.filter(|_| count > 0 && made > 0 && made % count == 0)?;
+/// The place of each subpath that had a place `at` among `count`, once effects that keep the places of
+/// subpaths ([`open_fills::keeps_places`]) made `made` subpaths of them. `None` when those are not the
+/// same subpaths, once or in copies.
+pub(crate) fn followed_places(at: Option<&[usize]>, count: usize, made: usize) -> Option<Vec<usize>> {
+    let at = at.filter(|_| count > 0 && made > 0 && made.is_multiple_of(count))?;
     Some((0..made / count).flat_map(|copy| at.iter().map(move |i| copy * count + i)).collect())
 }
 
 impl Part {
     /// The part of `path` that the effect `id` keeps. `at`: the places of the subpaths of `path`.
-    fn kept(id: &str, path: &PathData, at: Option<Vec<usize>>) -> Self {
+    fn kept(id: &str, path: &PathData, at: Option<Vec<usize>>, reclosed: bool) -> Self {
         let closed = id == open_fills::CLOSED_PARTS;
         let at = at.map(|at| at.into_iter().zip(&path.subpaths).filter(|(_, sp)| sp.closed == closed).map(|(i, _)| i).collect());
-        Self { path: open_fills::parts(id, path).unwrap_or_default(), at }
+        Self { path: open_fills::parts(id, path).unwrap_or_default(), at, reclosed }
     }
 
     /// The part of `path`, a whole path, that the effect `id` keeps.
     fn of(id: &str, path: &PathData) -> Self {
-        Self::kept(id, path, Some((0..path.subpaths.len()).collect()))
+        Self::kept(id, path, Some((0..path.subpaths.len()).collect()), false)
     }
 
-    /// The part of a path with the places `at` ([`followed_places`]) once an effect that keeps the
-    /// ends of subpaths made `next` of `whole`.
-    fn followed(at: Option<&[usize]>, whole: &PathData, next: &PathData) -> Option<Self> {
-        let at = followed_places(at, whole, next)?;
+    /// The part that was at the places `at` of `whole` ([`followed_places`]) once the effect `id` made
+    /// `next` of it. `reclosed`: as it was for that part. `None` when the effect keeps no places.
+    fn followed(id: &str, (at, reclosed): (Option<&[usize]>, bool), whole: &PathData, next: &PathData) -> Option<Self> {
+        if !open_fills::keeps_places(id) {
+            return None;
+        }
+        let at = followed_places(at, whole.subpaths.len(), next.subpaths.len())?;
         let subpaths = at.iter().filter_map(|&i| next.subpaths.get(i).cloned()).collect();
-        Some(Self { path: PathData { subpaths }, at: Some(at) })
+        Some(Self { path: PathData { subpaths }, at: Some(at), reclosed: reclosed || !open_fills::keeps_ends(id) })
     }
 
     /// Keep this part on `item`, a fill whose first effect gives a part of its path: the path holds
     /// effects of the object, so that its subpaths do not tell the part.
     fn keep(self, item: &mut AppearanceItem) {
         if let AppearanceItem::Fill(f) = item {
-            f.part = Some(Arc::new(open_fills::FillPart { path: self.path, at: self.at }));
+            f.part = Some(Arc::new(self.into()));
         }
+    }
+}
+
+impl From<Part> for open_fills::FillPart {
+    fn from(part: Part) -> Self {
+        Self { path: part.path, at: part.at, reclosed: part.reclosed }
     }
 }
 
@@ -594,7 +604,7 @@ pub(crate) fn start_parts(one: &mut Node) {
 /// Does one of `items` keep the [`Part`] of its path that it paints ([`start_parts`]) and need it: does
 /// the path no longer tell the part by which of its subpaths are closed?
 pub(crate) fn needs_parts(items: &[AppearanceItem]) -> bool {
-    items.iter().filter_map(kept_part).any(|part| part.at.is_none())
+    items.iter().filter_map(kept_part).any(|part| part.reclosed || part.at.is_none())
 }
 
 /// Let the subpaths of the path of `items` tell each [`Part`] that they paint.
@@ -608,8 +618,9 @@ pub(crate) fn forget_parts(items: &mut [AppearanceItem]) {
 
 /// The fills and strokes `items` of a path, once effect `id` with params `p`, whose reference box is
 /// `b`, made `next` of the path, which was `whole`: each part they keep has taken the effect too.
-/// The parts together keep to `limit`. `None` when the effect is left out for one of them, and so for
-/// the path. The inner one is `None` when they keep no part.
+/// The parts together keep to `limit`, or to what they cost already where that is more. `None` when the
+/// effect is left out for one of them, and so for the path. The inner one is `None` when they keep no
+/// part.
 pub(crate) fn advanced_parts(
     items: &[AppearanceItem],
     (id, p, b): (&str, &Value, Rect),
@@ -620,18 +631,35 @@ pub(crate) fn advanced_parts(
     if !items.iter().any(paints_part) {
         return Some(None);
     }
-    let mut out = items.to_vec();
-    let mut left = limit;
-    for item in &mut out {
-        let Some(part) = kept_part(item) else { continue };
-        let followed = if open_fills::keeps_ends(id) { Part::followed(part.at.as_deref(), whole, next) } else { None };
-        let part = match followed {
+    // Fills that paint the same subpaths share them.
+    let mut parts: Vec<(&open_fills::FillPart, Option<Arc<open_fills::FillPart>>)> = vec![];
+    for part in items.iter().filter_map(kept_part) {
+        if parts.iter().all(|(p, _)| *p != part) {
+            parts.push((part, None));
+        }
+    }
+    let held = parts.iter().fold(Budget { anchors: 0, lines: 0 }, |all, (part, _)| all.plus(Budget::of(&part.path)));
+    let mut left = limit.at_least(held);
+    for (part, made) in &mut parts {
+        let part = match Part::followed(id, (part.at.as_deref(), part.reclosed), whole, next) {
             Some(part) => part,
             None if part.path.is_empty() => Part::default(),
-            None => Part { path: apply_one(id, p, &part.path, b, ctx, left, false)?, at: None },
+            None => Part { path: apply_one(id, p, &part.path, b, ctx, left, false)?, at: None, reclosed: true },
         };
-        left = left.minus(Budget::of(&part.path));
-        part.keep(item);
+        let cost = Budget::of(&part.path);
+        if !left.fits(cost) {
+            note_incomplete_effect();
+            return None;
+        }
+        left = left.minus(cost);
+        *made = Some(Arc::new(part.into()));
+    }
+    let mut out = items.to_vec();
+    for (item, source) in out.iter_mut().zip(items) {
+        let made = kept_part(source).and_then(|part| parts.iter().find(|(p, _)| *p == part)).and_then(|(_, made)| made.clone());
+        if let (AppearanceItem::Fill(f), Some(made)) = (item, made) {
+            f.part = Some(made);
+        }
     }
     Some(Some(out))
 }
@@ -683,7 +711,7 @@ pub(crate) fn paints_part(item: &AppearanceItem) -> bool {
 /// `showing` has no result for a live-effect plug-in in it.
 fn row_part(e: &Effect, path: &PathData, ctx: &GeomContext, budget: Budget, showing: Option<&mut Steps>) -> Option<Part> {
     if let Some(part) = ctx.part {
-        return Some(Part { path: part.path.clone(), at: part.at.clone() });
+        return Some(Part { path: part.path.clone(), at: part.at.clone(), reclosed: part.reclosed });
     }
     let source = ctx.source.filter(|n| ctx.item.is_some() && n.appearance.effects.iter().any(crate::group::can_close));
     let Some((n, (path, _))) = source.and_then(|n| Some((n, crate::reshape::leaf_geometry(n)?))) else {
@@ -740,11 +768,10 @@ impl Link<'_> {
     fn apply_part(&self, whole: &PathData, part: &Part, showing: &mut Option<Showing<'_>>) -> Option<Option<(PathData, Part)>> {
         let Some(next) = self.apply(whole, (false, false), showing)? else { return Some(None) };
         // An effect can go by the place of a subpath in the path (the noise of Roughen).
-        let followed = if open_fills::keeps_ends(&self.e.id) { Part::followed(part.at.as_deref(), whole, &next) } else { None };
-        let part = match followed {
+        let part = match Part::followed(&self.e.id, (part.at.as_deref(), part.reclosed), whole, &next) {
             Some(part) => part,
             None => match self.apply(&part.path, (true, true), showing)? {
-                Some(path) => Part { path, at: None },
+                Some(path) => Part { path, at: None, reclosed: true },
                 None => return Some(None),
             },
         };
@@ -788,7 +815,7 @@ fn run(
         }
         if open_fills::is_part_effect(&e.id) {
             part = Some(match part {
-                Some(p) => Part::kept(&e.id, &p.path, p.at),
+                Some(p) => Part::kept(&e.id, &p.path, p.at, p.reclosed),
                 None if first => row_part(e, &cur, ctx, budget, showing.as_mut().map(|(_, steps)| &mut **steps))?,
                 None => Part::of(&e.id, &cur),
             });

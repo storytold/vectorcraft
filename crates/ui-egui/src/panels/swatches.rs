@@ -1080,7 +1080,7 @@ thread_local! {
 
 /// What a pattern swatch's cached image depends on: the pattern's name, art, the resources the art uses, tiling, the
 /// document's color mode, the active color settings, profile generation and the size in pixels.
-type PatternKey = (String, Vec<usize>, u64, String, bool, u64, u64, u32);
+type PatternKey = (String, Vec<usize>, u64, String, (bool, bool), u64, u64, u32);
 
 /// The resources a pattern's art uses. It keeps the addresses a [`PatternKey`] counts from being reused: those of the art
 /// and of what the art uses.
@@ -1120,8 +1120,8 @@ fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &st
         uses.deps.key,
         format!("{:?}{:?}{:?}", def.tile, def.tile_type, def.overlap),
         // A CMYK document draws its swatches through ink planes, and a Gray color keeps its value when the mode
-        // changes, so the same art draws a different swatch in each mode.
-        doc.color_mode == vectorcraft_doc::ColorMode::Cmyk,
+        // changes, so the same art draws a different swatch in each mode. Don't Fill Open Paths takes fills of the art.
+        (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths),
         // The color settings and profiles in use decide how colors show and separate into inks.
         vectorcraft_render::color_settings_key(cms),
         // Stroke trimming changes how the tile's strokes draw.
