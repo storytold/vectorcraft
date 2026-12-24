@@ -117,6 +117,7 @@ fn type_clip(change: Change, area: bool, holder: Option<&str>, perspective: bool
         if let Some(live) = live {
             let mut n = d.remove(live)?;
             Arc::make_mut(&mut n).set_clipping_path(true);
+            d.clipping_replacements.push((clip, live));
             *d.node_mut(mask).unwrap().children_mut().unwrap().last_mut().unwrap() = n;
         }
         let Some(NodeKind::Text(t)) = d.node_mut(text).map(|n| &mut n.kind) else { panic!("type") };

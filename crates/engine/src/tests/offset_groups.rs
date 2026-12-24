@@ -410,7 +410,7 @@ fn the_copied_clipping_path_clips_as_the_original_and_paints_nothing() {
     let (own, copy) = (region(group), region(inner));
     assert!((own.x0 - copy.x0).abs() < 0.1 && (own.x1 - copy.x1).abs() < 0.1, "{own:?} {copy:?}");
     assert!(own.width() > 45.0, "the effect on the fill enlarges the region: {own:?}");
-    assert!(!vectorcraft_render::effects::clip_paints(&node(&s, inner).children().unwrap()[0]));
+    assert!(!vectorcraft_render::effects::clip_paints(node(&s, inner).clipping_path().unwrap()));
 }
 
 /// A group with knockout off, in a group with it on, gets a group of offsets with it off too, so

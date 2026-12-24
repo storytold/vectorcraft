@@ -1718,7 +1718,7 @@ fn a_clipping_path_with_effects_expands_to_the_region_it_clips_to() {
                 let after = render(&s);
                 assert!(differing(&drawn, &after, 24) < 60, "{name}: {} pixels differ", differing(&drawn, &after, 24));
                 run(&mut s, "edit.undo", json!({}));
-                assert!(vectorcraft_render::effects::clip_has_effects(&node(&s, group).children().unwrap()[0]), "{name}: one undo step");
+                assert!(vectorcraft_render::effects::clip_has_effects(node(&s, group).clipping_path().unwrap()), "{name}: one undo step");
             }
         }
     }
@@ -2279,8 +2279,9 @@ fn outlining_uneven_clipping_type_with_offset_keeps_its_region() {
     })
     .unwrap();
     let mut unstroked = node(&s, g);
-    let first = std::sync::Arc::make_mut(&mut unstroked.children_mut().unwrap()[0]);
-    let NodeKind::Text(t) = &mut first.kind else { panic!("type") };
+    let at = unstroked.clipping_path_index().unwrap();
+    let clipping = std::sync::Arc::make_mut(&mut unstroked.children_mut().unwrap()[at]);
+    let NodeKind::Text(t) = &mut clipping.kind else { panic!("type") };
     for r in &mut t.runs {
         r.style.stroke = Paint::None;
     }

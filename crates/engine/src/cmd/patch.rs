@@ -70,10 +70,7 @@ impl Ops {
                 // clipping path lies among the members of its clip.
                 let mut node = node.clone();
                 node.set_clipping_path(old.is_clipping_path());
-                if *keep {
-                    return without_children(old) == node;
-                }
-                let mut old = old.clone();
+                let mut old = if *keep { without_children(old) } else { old.clone() };
                 doc.overrides_to_file_order(&mut old);
                 old.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
                 old == node

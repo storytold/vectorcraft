@@ -1526,7 +1526,7 @@ fn an_even_odd_clipping_path_is_placed_and_matched_under_the_nonzero_rule() {
     let group = NodeId(r["ids"][0].as_u64().unwrap());
     let id = image_of(&s, &r["ids"][0]).id;
     let doc = &s.doc().unwrap().doc;
-    let clip = &doc.node(group).and_then(|g| g.children()).expect("the file's clip group")[0];
+    let clip = doc.node(group).and_then(Node::clipping_path).expect("the file's clip group");
     assert!(matches!(clip.kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, clipping: true, .. }), "{:?}", clip.kind);
     // The file without its clipping path: the group's clipping path is the file's, and goes.
     let unclipped = String::from_utf8(two_plates()).unwrap().replacen("closepath clip newpath", "closepath newpath     ", 1);

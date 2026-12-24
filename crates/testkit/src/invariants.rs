@@ -105,8 +105,8 @@ pub fn check_session(s: &Session) -> Result<(), String> {
 
 /// `.vectorcraft` save → load → the JSON of the document and of what loaded, without `images`: a
 /// save keeps only the images in use, which must come back byte for byte. The document is compared
-/// as opening it puts it: each clipping path on top of its clip's art, marked
-/// ([`Document::put_clipping_paths`]).
+/// as opening it puts it: each clipping path on top of its clip's art, marked, and the overrides in
+/// stored brushes naming their objects in that order ([`vectorcraft_format::put_clipping_paths`]).
 fn native_roundtrip(doc: &Document) -> Result<(Value, Value), String> {
     let bytes = vectorcraft_format::save(doc, false);
     let back = vectorcraft_format::load(&bytes).map_err(|e| format!("load: {e}"))?;
@@ -137,7 +137,7 @@ fn native_roundtrip(doc: &Document) -> Result<(Value, Value), String> {
         v
     };
     let mut opened = doc.clone();
-    opened.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    vectorcraft_format::put_clipping_paths(&mut opened, vectorcraft_doc::ClippingPathAt::Top);
     Ok((strip(doc_json(&opened)), strip(doc_json(&back))))
 }
 

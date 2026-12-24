@@ -1054,8 +1054,19 @@ fn a_released_shaper_group_a_masked_image_and_a_mosaic_clip_in_the_clipping_path
     select(&mut s, &[square]);
     s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
     let image = s.doc().unwrap().selection.objects[0];
-    select(&mut s, &[art, image]);
-    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    // Make Clipping Mask takes no image, so the clip group an image clips is built directly.
+    let g = s
+        .edit("Clip by the image", |d, _| {
+            let members: Vec<_> = [art, image].map(|id| d.node(id).unwrap().clone()).into_iter().map(std::sync::Arc::new).collect();
+            let mut clip = Node::group(d.alloc_id(), members);
+            std::sync::Arc::make_mut(&mut clip.children_mut().unwrap()[1]).set_clipping_path(true);
+            clip.set_clips(true);
+            d.remove(art)?;
+            d.remove(image)?;
+            Ok(d.insert(d.default_layer(), usize::MAX, clip)?)
+        })
+        .unwrap();
+    assert_eq!((child_ids(&s, g), clips_by(&s, g)), (vec![art, image], Some(image)));
     select(&mut s, &[image]);
     // Mask puts the image in a clip group of its own, which clips in its place.
     let masked = s.execute("object.maskImage", &json!({})).unwrap();

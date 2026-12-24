@@ -1370,7 +1370,8 @@ undo step:
 
 - `replace` takes objects as `document.node {id}` returns them, and `insert` such an object as `node`, with its
   `parent` and `index`. An inserted object gets new ids; the reply's `ids` lists the one of each insert, in order.
-  The clipping path of a clip sent with its children goes on top of them. A clip sent with another of its objects
+  The clipping path of a clip sent with its children goes on top of them; a clip replaced with the JSON it was read
+  as, unchanged, stays as it is, with its clipping path where it was. A clip sent with another of its objects
   first, and without its old clipping path or with that one not marked `clipping`, clips by the first. `index` counts from the bottom of the
   stacking order, where the clipping path is usually on top, and not in the order of the full JSON.
 - `remove` takes ids, and `order` a `parent` with the ids of its `children`, the bottom one first (the summary lists
@@ -7306,8 +7307,9 @@ instead, with the clipping path kept in its existing position.
 
 The clipping path stays the clipping path wherever it goes among the members of its clip group or clipping layer
 (`layer.move`, `node.move`, Object › Arrange, art pasted or drawn behind it): what shows does not change. Deleting it,
-or moving it out (into another layer or group, or into a group made of it and art inside the clip), releases the clip
-as `object.clippingMask.release` does; the object moved out is plain art and stays so if it goes back. A copy of a
+or moving it out (into another layer or group, or into a group made of it and art inside the clip), releases the clip:
+the clip group or layer stays, as a plain one with the members left in it, and is not taken apart as
+`object.clippingMask.release` does. The object moved out is plain art and stays so if it goes back. A copy of a
 clipping path alone (pasted or duplicated) is a plain object too. A release that would change an ordinary image
 group into a tracing is refused without changing the document; rename the group first. Grouping the mask alone
 transfers its role to the new group. One object made of the mask alone (Rasterize, Pathfinder, Make Compound Path, Live

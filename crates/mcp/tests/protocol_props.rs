@@ -36,10 +36,20 @@ fn call(s: &mut Server, name: &str, args: Value) -> Value {
 fn document(s: &mut Server) -> Document {
     let v = rpc(s, 2, "resources/read", json!({"uri": "vectorcraft://document/json"}));
     let text = v["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{v}"));
-    // The resource uses native file order. Compare open-document state after normalizing it.
-    let mut doc: Document = serde_json::from_str(text).expect("document JSON");
+    // The resource uses native file order.
+    paths_on_top(serde_json::from_str(text).expect("document JSON"))
+}
+
+/// `doc` with each clipping path on top of its clip's art. A command can leave one under the art in
+/// an open document, where the resource does not tell, so documents are compared in this order.
+fn paths_on_top(mut doc: Document) -> Document {
     vectorcraft_format::put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
     doc
+}
+
+/// The active document of `s` as [`document`] gives the server's.
+fn local_document(s: &vectorcraft_engine::Session) -> Document {
+    paths_on_top(Document::clone(&s.doc().unwrap().doc))
 }
 
 fn doc_uri_json(s: &mut Server) -> String {
@@ -186,7 +196,7 @@ fn clipping_resource_matches_local_state_after_offset_and_new_art() {
         let reply = call(&mut srv, "run_command", json!({"command":id,"params":params}));
         assert_eq!(ok, reply["result"]["isError"] != json!(true));
     }
-    let (remote, local) = (doc_json(&document(&mut srv)), doc_json(&local.doc().unwrap().doc));
+    let (remote, local) = (doc_json(&document(&mut srv)), doc_json(&local_document(&local)));
     assert!(
         vectorcraft_testkit::invariants::json_approx_eq(&remote, &local, 1e-12),
         "{}",
@@ -604,7 +614,7 @@ proptest! {
         let mut local = vectorcraft_engine::Session::new();
         let created = &d_remote["metadata"]["created"];
         vectorcraft_testkit::fixtures::exec(&mut local, "file.new", json!({"width": 612, "height": 792, "created": created}));
-        let d_local = doc_json(&local.doc().unwrap().doc);
+        let d_local = doc_json(&local_document(&local));
         prop_assume!(d_remote == d_local);
         for op in &ops {
             let (id, params) = op.command(&local);
@@ -615,7 +625,7 @@ proptest! {
         }
         let got = document(&mut srv);
         check_document(&got).map_err(TestCaseError::fail)?;
-        { let (g, l) = (doc_json(&got), doc_json(&local.doc().unwrap().doc)); // 1e-12: JSON text round trips aren't bit-exact (serde_json without float_roundtrip; see
+        { let (g, l) = (doc_json(&got), doc_json(&local_document(&local))); // 1e-12: JSON text round trips aren't bit-exact (serde_json without float_roundtrip; see
         // crates/format/tests/prop_format.rs::bug_f64_bit_exact_roundtrip).
         prop_assert!(vectorcraft_testkit::invariants::json_approx_eq(&g, &l, 1e-12), "MCP and local sessions diverged: {}", vectorcraft_testkit::invariants::first_diff(&l, &g, "$")); }
     }

@@ -810,7 +810,7 @@ fn pattern_auto_corners_of_a_tall_tile_meet_on_the_diagonal() {
 }
 
 /// The masks that cut sliced corner tiles at the diagonal clip a tile made of a clipping path,
-/// which keeps its own mark.
+/// whose own mark comes off. Each mask, which paints nothing, is on top of its tile.
 #[test]
 fn sliced_corner_masks_clip_a_tile_that_carries_a_clipping_mark() {
     let sq = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
@@ -820,10 +820,14 @@ fn sliced_corner_masks_clip_a_tile_that_carries_a_clipping_mark() {
     }
     let mut clips = vec![];
     for n in &stroke_pieces(&Document::new(1.0, 1.0), &b, &sq, &stroke(1.0)) {
-        n.walk(&mut |n| clips.extend(n.clips().then(|| n.clipping_path_index())));
+        n.walk(&mut |n| {
+            if n.clips() {
+                clips.push((n.clipping_path_index(), n.clipping_path().is_some_and(|c| c.appearance.items.is_empty())));
+            }
+        });
     }
     assert!(clips.len() >= 4, "each corner has a masked tile: {clips:?}");
-    assert!(clips.iter().all(|at| *at == Some(0)), "the mask clips, not the tile: {clips:?}");
+    assert!(clips.iter().all(|c| *c == (Some(1), true)), "the mask clips, not the tile: {clips:?}");
 }
 
 /// A brush read from JSON clips by the first member of each clip in its art, whatever marks other

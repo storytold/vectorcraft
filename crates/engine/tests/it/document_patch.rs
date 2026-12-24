@@ -1686,6 +1686,34 @@ fn an_override_of_an_object_in_a_clip_comes_back_from_its_json() {
     assert_eq!(tile.extras().symbol_overrides[0].path, listed);
 }
 
+/// A container sent back without its children records nothing when its opacity mask is a dynamic
+/// instance whose override names an object in a clip, which the JSON names by its place in a file.
+#[test]
+fn an_unchanged_container_masked_by_an_instance_records_nothing() {
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    let clip = id(&s.execute("object.clippingMask.make", &json!({"ids": [b, c]})).unwrap());
+    let instance = id(&s.execute("symbol.new", &json!({"name": "Box", "ids": [clip], "type": "dynamic"})).unwrap());
+    // The object under the clipping path.
+    let clip_is_root = s.active().unwrap().doc.symbol("Box").unwrap().art.clips();
+    let at = |member: u32| if clip_is_root { vec![member] } else { vec![0, member] };
+    s.execute("symbol.instance.selectPart", &json!({"id": instance, "path": at(0)})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+
+    let d = id(&s.execute("shape.rectangle", &json!({"x": 130, "y": 10, "width": 30, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, d]})).unwrap();
+    let group = id(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let group = id(&s.execute("transparency.makeOpacityMask", &json!({"ids": [group, instance]})).unwrap());
+
+    let path = |n: &vectorcraft_doc::Node| n.extras().mask.as_ref().unwrap().art.extras().symbol_overrides[0].path.clone();
+    let mut same = node(&mut s, group);
+    let read: vectorcraft_doc::Node = serde_json::from_value(same.clone()).unwrap();
+    assert_eq!((path(s.active().unwrap().doc.node(NodeId(group)).unwrap()), path(&read)), (at(0), at(1)));
+    same["kind"].as_object_mut().unwrap().remove("children");
+    assert!(patch(&mut s, &json!({"replace": [same]})).unwrap().get("step").is_none(), "nothing changed");
+}
+
 /// A locked clip whose clipping path is under its art can be unlocked, though its clipping path
 /// goes on top, and is still refused with other changes.
 #[test]

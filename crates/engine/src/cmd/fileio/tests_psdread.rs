@@ -1153,13 +1153,14 @@ fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: boo
         ("release", Some(NodeKind::Group { clip, .. }), _) => assert!(!clip, "folder: {folder}: the released mask came back"),
         ("release", _, _) => {}
         // Moved: the same clip group of the moved path holds just the image.
-        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { children: b, clip: true })) => {
+        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { clip: true, .. })) => {
             assert_eq!(a.len(), 2, "{edit}, folder: {folder}: a clip group was nested inside the edited mask");
-            let path = |c: &std::sync::Arc<vectorcraft_doc::Node>| match &c.kind {
-                NodeKind::Path { path, .. } => path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>(),
-                _ => vec![],
+            assert!(a.iter().any(|c| c.id == image), "{edit}, folder: {folder}: the clip group holds the image");
+            let path = |clip: Option<&vectorcraft_doc::Node>| match clip.and_then(|n| n.clipping_path()).map(|c| (c.id, &c.kind)) {
+                Some((id, NodeKind::Path { path, .. })) => (id, path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>()),
+                other => panic!("{edit}, folder: {folder}: the clipping mask: {other:?}"),
             };
-            assert_eq!((path(&a[0]), a[1].id), (path(&b[0]), image), "{edit}, folder: {folder}: the clipping mask");
+            assert_eq!(path(after), path(before.1.as_ref()), "{edit}, folder: {folder}: the clipping mask");
         }
         other => panic!("{edit}, folder: {folder}: {other:?}"),
     }
