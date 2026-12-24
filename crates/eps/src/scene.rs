@@ -270,24 +270,25 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// `rule`: the frame plus the shape. Where contours of a nonzero shape overlap (a strikethrough
 /// over a letter), even-odd would count the overlap as outside, so such a shape is united first.
 /// The flag is false when the union could not be made or verified; the clip then takes the
-/// unverified union, or without one the shape as it is.
-pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect) -> (BezPath, bool) {
+/// unverified union, or without one the shape as it is. `stretch` is how many times as large as here
+/// the clip is drawn.
+pub(crate) fn outside_clip(shape: &BezPath, rule: FillRule, frame: Rect, stretch: f64) -> (BezPath, bool) {
     let mut outside = frame.to_path(0.1);
     if rule != FillRule::NonZero || !contours_overlap(shape, MAX_CONTOUR_PAIRS) {
         outside.extend(shape.iter());
         return (outside, true);
     }
-    let united = united(shape);
+    let united = united(shape, stretch);
     outside.extend(united.as_ref().map_or(shape, |(path, _)| path).iter());
     (outside, united.is_some_and(|(_, verified)| verified))
 }
 
 /// The outline of `shape` filled by the nonzero rule, and whether it was verified. Uniting drops
 /// contours thinner than a fixed width, so a small shape (type of a small size in a scaled text
-/// object) is united enlarged.
-fn united(shape: &BezPath) -> Option<(BezPath, bool)> {
+/// object) is united enlarged, and one drawn `stretch` times as large at that size or larger.
+fn united(shape: &BezPath, stretch: f64) -> Option<(BezPath, bool)> {
     let b = shape.bounding_box();
-    let scale = (UNITED_SIZE / b.width().max(b.height())).max(1.0);
+    let scale = (UNITED_SIZE / b.width().max(b.height())).max(stretch).max(1.0);
     if !scale.is_finite() {
         return None;
     }
@@ -1129,7 +1130,7 @@ impl<'a> Scene<'a> {
             }
             Some(StrokeAlign::Outside) => {
                 // Everything outside the path, in a frame around all the stroke reaches.
-                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0));
+                let (outside, exact) = outside_clip(bp, rule, reach.inflate(1.0, 1.0), max_stretch(self.placed));
                 if !exact {
                     self.warn("an outside stroke may cover its fill, or stop short, where parts of a complex path overlap");
                 }

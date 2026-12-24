@@ -3321,7 +3321,7 @@ fn the_clip_outside_crossing_bars_leaves_out_the_crossing() {
         let bar = |x0: f64, y0: f64, x1: f64, y1: f64| Rect::new(x0 * size, y0 * size, x1 * size, y1 * size);
         let mut cross = bar(0.0, 0.48, 1.0, 0.52).to_path(0.1);
         cross.extend(bar(0.48, 0.0, 0.52, 1.0).to_path(0.1));
-        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0));
+        let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, bar(-1.0, -1.0, 2.0, 2.0), 1.0);
         assert!(exact, "size {size}: the bars are united");
         // By the even-odd rule.
         let open = |x: f64, y: f64| clip.winding(Point::new(x * size, y * size)) % 2 != 0;

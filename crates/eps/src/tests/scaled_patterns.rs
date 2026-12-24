@@ -166,6 +166,63 @@ fn the_dashes_of_enlarged_type_scale_with_its_outlines() {
     assert_eq!(strokes, [(2.0, Some(scaled))]);
 }
 
+/// The left half of a tile filled with a pattern that needs too many tiles of its own is red, the
+/// color of that pattern's art, over the size the tile is drawn at.
+#[test]
+fn a_dense_pattern_in_a_scaled_tile_is_written_as_one_color() {
+    let art = |d: &mut Document| {
+        let dot = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(red(), Paint::None, 0.0));
+        define(d, "Dots", dot);
+        let dense = Paint::Pattern { pattern: "Dots".into(), xf: Affine::scale(1e-3) };
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0)), Appearance::basic(dense, Paint::None, 0.0))
+    };
+    // The canvas draws the pattern's tiles, not the color that stands in for them.
+    let d = tiled(art, Affine::scale(4.0));
+    let (eps_file, ai_file) = (export(&d, &opts(&d), None, None).unwrap(), export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap());
+    for (name, bytes, warnings) in [("the EPS", eps_file.bytes, eps_file.warnings), ("the legacy file", ai_file.bytes, ai_file.warnings)] {
+        assert!(warnings.iter().any(|w| w == crate::scene::PATTERN_TILES), "{name}: {warnings:?}");
+        let image = render_artboard(&crate::import(&bytes).unwrap().document);
+        let row = [3, 17, 23, 37, 43, 57, 63, 77].map(|x| is_red(&image, x, 25, name));
+        assert_eq!(row, [true, true, false, false, true, true, false, false], "{name}");
+    }
+}
+
+/// A stroke outside two crossing bars leaves the crossing clear in a tile drawn four times as large,
+/// as on the canvas.
+#[test]
+fn an_outside_stroke_in_a_scaled_tile_stays_off_where_the_shape_crosses_itself() {
+    let art = |_: &mut Document| {
+        let mut cross = shapes::rectangle(Rect::new(1.0, 4.0, 9.0, 6.0));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(4.0, 1.0, 6.0, 9.0)).subpaths);
+        let mut look = Appearance::basic(Paint::solid(Color::WHITE), red(), 1.0);
+        look.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Outside;
+        Node::path(NodeId(0), cross, look)
+    };
+    let d = tiled(art, Affine::scale(4.0));
+    for (name, d) in [("the canvas", d.clone()), ("the EPS", eps(&d)), ("the legacy file", legacy(&d))] {
+        let image = render_artboard(&d);
+        // The left end of a bar with its stroke from x = 0 to 4, the bar, the crossing, and the
+        // stroke along the other bar.
+        let at = [(2, 20), (10, 20), (20, 20), (13, 10)].map(|(x, y)| is_red(&image, x, y, name));
+        assert_eq!(at, [true, false, false, true], "{name}");
+    }
+}
+
+/// The clip outside bars too thin to unite at their own size leaves out their crossing when it is
+/// drawn large enough to show them.
+#[test]
+fn the_clip_outside_a_shape_is_as_fine_as_its_size_on_the_page() {
+    use kurbo::Shape;
+    let mut cross = Rect::new(0.0, 499.998, 1000.0, 500.002).to_path(0.1);
+    cross.extend(Rect::new(499.998, 0.0, 500.002, 1000.0).to_path(0.1));
+    let (clip, exact) = crate::scene::outside_clip(&cross, craft_geom::FillRule::NonZero, Rect::new(-1.0, -1.0, 1001.0, 1001.0), 100.0);
+    assert!(exact, "the bars are united");
+    // By the even-odd rule.
+    let open = |x: f64, y: f64| clip.winding(Point::new(x, y)) % 2 != 0;
+    assert!(!open(500.0, 500.0) && !open(200.0, 500.0), "the crossing and a bar");
+    assert!(open(200.0, 200.0), "beside them");
+}
+
 /// A freeform gradient in a tile has the pixels its size on the page asks for, across and down:
 /// a 10 pt square is placed 40 × 2.5 pt large at 72 ppi.
 #[test]
