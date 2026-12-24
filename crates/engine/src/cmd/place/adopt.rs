@@ -785,6 +785,9 @@ struct Undecided<'a> {
     users: SwatchLinks<'a>,
     /// Those that link to no undecided swatch.
     ready: BTreeSet<&'a str>,
+    /// Where [`Self::next_group`] went, each one leading to the next: it goes on from the last that
+    /// is still undecided.
+    path: Vec<&'a str>,
 }
 
 impl<'a> Undecided<'a> {
@@ -801,7 +804,7 @@ impl<'a> Undecided<'a> {
             links.insert(*name, bases);
         }
         let ready = links.iter().filter(|(_, bases)| bases.is_empty()).map(|(name, _)| *name).collect();
-        Self { links, users, ready }
+        Self { links, users, ready, path: vec![] }
     }
 
     /// The undecided swatches that `start` leads to along `edges`, `start` included.
@@ -820,16 +823,22 @@ impl<'a> Undecided<'a> {
 
     /// The swatches to decide next: one that links to no undecided swatch, else swatches that link
     /// to each other and to no other undecided one.
-    fn next_group(&self) -> Option<BTreeSet<&'a str>> {
+    fn next_group(&mut self) -> Option<BTreeSet<&'a str>> {
         if let Some(name) = self.ready.first() {
             return Some(BTreeSet::from([*name]));
         }
-        let mut at = *self.links.keys().next()?;
+        while self.path.last().is_some_and(|name| !self.links.contains_key(name)) {
+            self.path.pop();
+        }
+        if self.path.is_empty() {
+            self.path.push(self.links.keys().next()?);
+        }
         loop {
+            let at = *self.path.last()?;
             let bases = self.reach(at, &self.links);
             let users = self.reach(at, &self.users);
             match bases.difference(&users).next() {
-                Some(base) => at = *base,
+                Some(base) => self.path.push(base),
                 None => return Some(bases),
             }
         }
@@ -1465,6 +1474,37 @@ mod linked_swatch_tests {
             assert_eq!(target.swatch("Bb").map(|w| &w.paint), Some(&Paint::solid(RED)), "time {time}");
             assert_eq!(target.swatches.len(), 2, "time {time}");
         }
+    }
+
+    /// Pairs of swatches that link to each other, each pair also to the next one: the last pair comes
+    /// first, and the walk to it isn't made again for the pairs before it.
+    #[test]
+    fn pairs_that_link_to_the_next_pair_are_walked_once() {
+        let mut swatches = vec![];
+        for pair in 0..4 {
+            let (one, two) = (format!("{pair} a"), format!("{pair} b"));
+            let mut paint = GradientPaint::new(Gradient::default());
+            paint.gradient.stops[0].set_color(RED, Some((two.clone(), 1.0)));
+            if pair < 3 {
+                paint.gradient.stops[1].set_color(RED, Some((format!("{} a", pair + 1), 1.0)));
+            }
+            swatches.push((one.clone(), Paint::Gradient(Box::new(paint))));
+            swatches.push((two, linked(&one)));
+        }
+        let held: Vec<(&str, Paint)> = swatches.iter().map(|(name, paint)| (name.as_str(), paint.clone())).collect();
+        let source = holding(&held);
+        let waiting: Vec<(&str, &Swatch)> = held.iter().map(|(name, _)| (*name, source.swatch(name).unwrap())).collect();
+        let mut undecided = Undecided::new(&waiting);
+        for pair in (0..4).rev() {
+            let group: Vec<&str> = undecided.next_group().unwrap().into_iter().collect();
+            assert_eq!(group, [format!("{pair} a"), format!("{pair} b")]);
+            // One step for each pair on the way, kept from the first walk.
+            assert_eq!(undecided.path.len(), pair + 1);
+            for name in group {
+                undecided.decided(name);
+            }
+        }
+        assert!(undecided.next_group().is_none());
     }
 
     /// A swatch is compared with the links it gets once the swatches it links to are settled,
