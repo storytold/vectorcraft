@@ -1681,40 +1681,44 @@ fn each_copy_draws_the_shadow_of_its_groups_own_offset_fill() {
 /// 10..70 down in 6 copies, each with 1,000 copies of its own fill, and a green shadow 60 pt to the
 /// right of them all. Zig Zag passes the effect budget and takes one of the 8 trials, and seven moves
 /// by 0 take the others, so the last effect, scaling to 10%, never runs. Following it, the shadow
-/// would lie 6 pt to the right.
+/// would lie 6 pt to the right. A color adjustment and a Pathfinder effect listed after the copies,
+/// which the drawn art does not carry, leave the shadow where it is.
 #[test]
 fn a_shadow_after_the_copies_is_drawn_without_a_transform_left_out_of_them() {
     let transform = |params: Value| fx("distort.transform", params);
     let shadow = |x: f64| fx("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
-    let mut effects = vec![
-        shadow(1.0),
-        transform(json!({"moveV": 10, "copies": 5})),
-        shadow(60.0),
-        fx("distort.zigZag", json!({"size": 1, "ridges": 100, "points": "corner"})),
-    ];
-    effects.extend(std::iter::repeat_with(|| transform(json!({"moveH": 0}))).take(7));
-    effects.push(transform(json!({"scaleH": 10, "scaleV": 10})));
-    let mut blue = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
-    blue.effects = vec![transform(json!({"moveH": 0.001, "copies": 1000}))];
-    let mut d = Document::new(100.0, 100.0);
-    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), red);
-    let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
-    g.appearance.items = vec![AppearanceItem::Fill(blue)];
-    g.appearance.effects = effects;
-    let l = d.layers[0].id;
-    d.insert(Some(l), 0, g).unwrap();
-    let img = render(&d);
-    assert_eq!(img.pixel(75, 40), [0, 255, 0, 255], "the shadow, 60 pt to the right");
-    assert_eq!(img.pixel(25, 40), [255, 255, 255, 255], "nothing 6 pt to the right");
-    let n = &d.layers[0].children().unwrap()[0];
-    for (what, b) in [
-        ("on the canvas", crate::brush_fx::cull_bounds(&d.symbol_boxes(), n)),
-        ("drawn", crate::drawn_bounds(&d, n)),
-        ("exported", crate::encode::drawn_bounds(&d.symbol_boxes(), n)),
-    ] {
-        let b = b.unwrap();
-        assert!((81.9..90.0).contains(&b.x1), "{what}: {b:?}");
+    for also in [None, Some("adjust.levels"), Some("pathfinder.add")] {
+        let mut effects = vec![
+            shadow(1.0),
+            transform(json!({"moveV": 10, "copies": 5})),
+            shadow(60.0),
+            fx("distort.zigZag", json!({"size": 1, "ridges": 100, "points": "corner"})),
+        ];
+        effects.extend(std::iter::repeat_with(|| transform(json!({"moveH": 0}))).take(7));
+        effects.push(transform(json!({"scaleH": 10, "scaleV": 10})));
+        effects.extend(also.map(|id| fx(id, json!({}))));
+        let mut blue = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        blue.effects = vec![transform(json!({"moveH": 0.001, "copies": 1000}))];
+        let mut d = Document::new(100.0, 100.0);
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), red);
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+        g.appearance.items = vec![AppearanceItem::Fill(blue)];
+        g.appearance.effects = effects;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, g).unwrap();
+        let img = render(&d);
+        assert_eq!(img.pixel(75, 40), [0, 255, 0, 255], "the shadow, 60 pt to the right, {also:?}");
+        assert_eq!(img.pixel(25, 40), [255, 255, 255, 255], "nothing 6 pt to the right, {also:?}");
+        let n = &d.layers[0].children().unwrap()[0];
+        for (what, b) in [
+            ("on the canvas", crate::brush_fx::cull_bounds(&d.symbol_boxes(), n)),
+            ("drawn", crate::drawn_bounds(&d, n)),
+            ("exported", crate::encode::drawn_bounds(&d.symbol_boxes(), n)),
+        ] {
+            let b = b.unwrap();
+            assert!((81.9..90.0).contains(&b.x1), "{what}, {also:?}: {b:?}");
+        }
     }
 }
 

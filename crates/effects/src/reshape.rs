@@ -3303,17 +3303,19 @@ pub fn drawn_outer_effects<'a>(n: &'a Node, art: &Node) -> Cow<'a, [Effect]> {
     if !own.iter().any(moves) || crate::has_revolve(n) || crate::has_solid(n) || art.appearance.effects.iter().any(|e| is_geometry(&e.id)) {
         return Cow::Borrowed(own);
     }
-    let mut followed = crate::raster::without_geometry(own, n.id.0);
-    if crate::is_container(n) {
-        // The art of a group or layer has no Pathfinder effects ([`crate::evaluate_container`]).
-        followed.retain(|e| !crate::is_pathfinder(&e.id));
-    }
-    let carried = &art.appearance.effects;
+    // The art of a group or layer has no Pathfinder effects ([`crate::evaluate_container`]), and the
+    // art a renderer draws has no color adjustments: neither paints around the art.
+    let around = |mut list: Vec<Effect>| {
+        list.retain(|e| !crate::is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
+        list
+    };
+    let followed = around(crate::raster::without_geometry(own, n.id.0));
+    let carried = around(art.appearance.effects.clone());
     let same = |(a, b): (&Effect, &Effect)| a.id == b.id && a.visible == b.visible;
-    if followed.len() != carried.len() || followed == *carried || !followed.iter().zip(carried).all(same) {
+    if followed.len() != carried.len() || followed == carried || !followed.iter().zip(&carried).all(same) {
         return Cow::Borrowed(own);
     }
-    let mut out = carried.clone();
+    let mut out = carried;
     for (e, was) in out.iter_mut().zip(&followed) {
         let (Some(params), Some(was)) = (e.params.as_object_mut(), was.params.as_object()) else { continue };
         for (key, value) in was.iter().filter(|(key, _)| key.to_ascii_lowercase().contains("color")) {
