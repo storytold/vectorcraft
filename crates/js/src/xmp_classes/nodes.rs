@@ -83,12 +83,13 @@ fn reach<'t>(i: &mut Interp, o: ObjId, at: usize, t: &'t Target, what: &str) -> 
     else {
         return Ok(Some((tree_at(i, o, at, t, what)?, &t.steps)));
     };
-    // Counting the languages visits each item, and a search compares them.
-    let languages = match step {
-        Step::Lang(_) => items.iter().map(|item| item.lang.as_ref().map_or(0, String::len)).fold(0, usize::saturating_add),
+    // Counting the languages visits each item, and a search compares them. A position is not searched for.
+    let scanned = match step {
+        Step::Lang(_) => {
+            items.iter().map(|item| std::mem::size_of::<Item>() + item.lang.as_ref().map_or(0, String::len)).fold(0, usize::saturating_add)
+        }
         _ => 0,
     };
-    let scanned = items.len().saturating_mul(std::mem::size_of::<Item>()).saturating_add(languages);
     spend(i, scanned)?;
     let Some(item) = Tree::simple_item(&prop_at(i, o, at)?.value, step) else { return Ok(None) };
     let copied = item.text.len() + item.lang.as_ref().map_or(0, String::len);

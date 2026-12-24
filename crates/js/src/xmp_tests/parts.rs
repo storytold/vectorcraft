@@ -663,6 +663,22 @@ fn an_item_found_by_its_language_takes_fuel_and_room_first() {
     assert_eq!(copies() - before, 0, "the item was copied");
 }
 
+/// An item given by its position takes no fuel for the other items of its array.
+#[test]
+fn an_item_found_by_its_position_takes_fuel_for_itself() {
+    let mut realm = realm();
+    let packet = list_packet("new Array(70001).join('<rdf:li>v</rdf:li>') + \"<rdf:li xml:lang='fr'>w</rdf:li>\"");
+    realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} {packet} 0")).unwrap();
+    // Looking at each of the 70,001 items takes more than 6,000 units of fuel.
+    realm.set_limits(Limits { fuel: 20_000, ..Limits::default() });
+    let read =
+        "var n, found = 0; for (n = 0; n < 10; n++) if (m.getQualifier(NS, 'list[70001]', XMPConst.NS_XML, 'lang').value === 'fr') found++; found";
+    assert_eq!(realm.run(read).unwrap(), JsValue::Number(10.0));
+    let search = "for (n = 0; n < 10; n++) m.doesPropertyExist(NS, \"list[?xml:lang='fr']\"); 0";
+    let result = realm.run(search);
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
+}
+
 /// The room the elements of a packet take is checked before the packet is read.
 #[test]
 fn reading_a_packet_checks_the_heap_first() {
