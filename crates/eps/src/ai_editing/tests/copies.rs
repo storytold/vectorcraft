@@ -148,6 +148,150 @@ fn copies_past_the_anchor_limit_are_not_placed() {
     }
 }
 
+/// How many instances of `symbol` of `count` are placed with room for `limit` anchors of copies.
+fn placed_of(doc: &mut Document, symbol: &str, count: usize, limit: usize) -> usize {
+    for i in 0..count {
+        let n = isolated(doc, symbol, i as f64);
+        put(doc, n);
+    }
+    writer::INSTANCES_PLACED.with(|c| c.set(0));
+    let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+    assert!(anchors_written(&out).1, "{symbol}: art is left out");
+    writer::INSTANCES_PLACED.with(std::cell::Cell::get)
+}
+
+/// An image beside a path of 100 anchors, or with an opacity mask of one, doesn't keep the copies past
+/// the limit being placed: with room for 450 anchors, 4 of 20 are written, 5 are placed and left out,
+/// and the last 11 aren't placed.
+#[test]
+fn copies_with_an_image_past_the_anchor_limit_are_not_placed() {
+    // GUARDS: art that isn't made of paths alone was placed again for each instance past the limit.
+    for masked in [false, true] {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+        let path = polygon(&mut doc, 100);
+        let art = if masked {
+            photo.extras_mut().mask = Some(Box::new(OpacityMask::new(path, false)));
+            photo
+        } else {
+            group(&mut doc, vec![path, photo], false)
+        };
+        add_symbol(&mut doc, "Card", art);
+        assert_eq!(placed_of(&mut doc, "Card", 20, 450), 9, "masked: {masked}");
+    }
+}
+
+/// Copies that a clipping object cuts away take no room, but the anchors made for them are bounded:
+/// a path of 100 anchors cut to a square far from it is placed 4 times in 20 with a limit of 100.
+#[test]
+fn copies_cut_away_are_placed_a_bounded_number_of_times() {
+    // GUARDS: art that is cut away was charged nothing, so it was placed for every instance.
+    let mut doc = Document::new(400.0, 100.0);
+    let path = polygon(&mut doc, 100);
+    let art = cut_by_a_group(&mut doc, &[Rect::new(300.0, 0.0, 310.0, 10.0)], path);
+    add_symbol(&mut doc, "Away", art);
+    assert_eq!(placed_of(&mut doc, "Away", 20, 100), 4);
+}
+
+/// The opacity mask of an instance with a live effect is the document's own: with no room left for
+/// anchors of copies it is still written, whether the symbol's art is an image, which has none, or a
+/// path, which is left out.
+#[test]
+fn an_instance_keeps_its_own_opacity_mask_past_the_anchor_limit() {
+    // GUARDS: the mask of an instance that baking replaced by its art counted as part of the copy.
+    for symbol in ["Photo", "Leaf"] {
+        let mut doc = Document::new(400.0, 100.0);
+        let leaf = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", leaf);
+        let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+        add_symbol(&mut doc, "Photo", photo);
+        // This copy takes all the room.
+        let first = isolated(&mut doc, "Leaf", 0.0);
+        put(&mut doc, first);
+        let mut masked = instance(&mut doc, symbol, Affine::translate((50.0, 0.0)));
+        masked.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 10.0})));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(polygon(&mut doc, 10), false)));
+        put(&mut doc, masked);
+        for limit in [writer::MAX_COPIED_ANCHORS, 100] {
+            let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+            let masks = String::from_utf8_lossy(&out.program).matches("(AI9_Mask)").count();
+            assert_eq!(masks, 1, "{symbol}, room for {limit}");
+            if symbol == "Leaf" {
+                assert_eq!(anchors_written(&out).1, limit == 100, "room for {limit}");
+            }
+        }
+    }
+}
+
+/// The definitions that the art of a clipping object's opacity mask writes stay in the data when the
+/// mask is left out, and still count: with room for 100 objects, no more than 4 of 10 symbols of 20
+/// squares in a group are defined.
+#[test]
+fn definitions_first_used_in_a_mask_left_out_count_as_objects() {
+    // GUARDS: the objects of those definitions were given back with the path that held the mask.
+    let mut doc = Document::new(400.0, 100.0);
+    let big = polygon(&mut doc, 50);
+    add_symbol(&mut doc, "Big", big);
+    for i in 0..10 {
+        let name = format!("Badge {i}");
+        let art = squares(&mut doc);
+        add_symbol(&mut doc, &name, art);
+        // The mask's second member doesn't fit, so the whole mask is left out.
+        let members = vec![instance(&mut doc, &name, Affine::IDENTITY), isolated(&mut doc, "Big", 0.0)];
+        let mask = group(&mut doc, members, false);
+        let members = vec![square(&mut doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK)];
+        let mut clipper = group(&mut doc, members, false);
+        clipper.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+        let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+        let cut = group(&mut doc, vec![clipper, photo], true);
+        put(&mut doc, cut);
+    }
+    let written = |objects: usize| {
+        let out = with_copied_anchors(10, || export_within(&doc, &opts(), objects).unwrap());
+        let badges = String::from_utf8_lossy(&out.program).replace("\r\n", "\n").matches("%AI14_BeginSymbol\n(Badge").count();
+        (badges, crate::import::objects_read(&out.program).unwrap())
+    };
+    assert_eq!(written(crate::import::MAX_EDITING_OBJECTS).0, 10);
+    let (badges, objects) = written(100);
+    assert!((1..=4).contains(&badges) && objects <= 100, "{badges} symbols, {objects} objects");
+}
+
+/// The pieces of a brush's art that are made and left out are bounded for all strokes together: with
+/// room for one anchor, no more than 5 are made for three strokes.
+#[test]
+fn pieces_of_brushes_without_room_are_not_made() {
+    // GUARDS: each stroke made as many pieces as there was room for objects.
+    let mut doc = Document::new(400.0, 100.0);
+    for y in [20.0, 50.0, 80.0] {
+        let line = shapes::line((20.0, y).into(), (180.0, y).into());
+        let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 1.0));
+        line.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+        put(&mut doc, line);
+    }
+    let made = |limit: usize| {
+        writer::PIECES_MADE.with(|c| c.set(0));
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        (writer::PIECES_MADE.with(std::cell::Cell::get), anchors_written(&out).1)
+    };
+    let (whole, left_out) = made(writer::MAX_COPIED_ANCHORS);
+    assert!(whole > 30 && !left_out, "{whole} pieces");
+    let (cut, left_out) = made(1);
+    assert!((1..=5).contains(&cut) && left_out, "{cut} pieces");
+}
+
+/// Id 0, which the pieces of brushes have, isn't taken for a symbol instance's.
+#[test]
+fn id_0_is_no_symbol_instance() {
+    let mut doc = Document::new(100.0, 100.0);
+    let n = instance(&mut doc, "Leaf", Affine::IDENTITY);
+    let id = n.id;
+    let zero = Node::new(vectorcraft_doc::NodeId(0), n.kind.clone());
+    put(&mut doc, n);
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(zero)]));
+    let ids = writer::instance_ids(&doc);
+    assert!(ids.contains(&id) && !ids.contains(&vectorcraft_doc::NodeId(0)));
+}
+
 /// The copies of a scatter brush's art along a stroke stay within the limit. The outlines of a
 /// calligraphic stroke are made from the document's own path, so they are all written.
 #[test]
@@ -184,6 +328,68 @@ fn tiles_of_detailed_art_stay_within_the_anchor_limit() {
     let (cut, warned) = anchors_written(&with_copied_anchors(200, || export_ai_editing(&doc, &opts()).unwrap()));
     let cut: usize = cut.iter().sum();
     assert!((50..=200).contains(&cut) && warned, "{cut} anchors, left out: {warned}");
+}
+
+/// The tiles of a pattern that a slanted shape cuts away whole take no room and leave no other tile
+/// out: the band crosses few of the tiles in its box, which hold many times the anchors that fit.
+#[test]
+fn tiles_a_shape_cuts_away_leave_no_others_out() {
+    // GUARDS: tiles cut away whole counted as made, so the later ones that show were left out.
+    let mut doc = Document::new(400.0, 400.0);
+    let dot = polygon(&mut doc, 50);
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile: Rect::new(0.0, 0.0, 40.0, 40.0),
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Bricks", vec![Arc::new(dot)])
+    });
+    let fill = Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY };
+    let points = [(0.0, 0.0), (200.0, 0.0), (2400.0, 2200.0), (2400.0, 2400.0), (2200.0, 2400.0), (0.0, 200.0)].map(Point::from);
+    let band = PathData::single(SubPath::polyline(&points, true));
+    let band = Node::path(doc.alloc_id(), band, Appearance::basic(fill, Paint::None, 0.0));
+    put(&mut doc, band);
+    let (whole, _) = anchors_written(&export_ai_editing(&doc, &opts()).unwrap());
+    let limit = whole.iter().sum::<usize>() + 2000;
+    assert_eq!(anchors_written(&with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap())), (whole, false));
+}
+
+/// Symbol instances that a clipping object cuts away whole aren't placed once as many anchors are
+/// made as may be written, and leave no other out: of 20 far from the square and one in it, two and
+/// that one are.
+#[test]
+fn instances_cut_away_leave_no_others_out() {
+    // GUARDS: copies cut away whole counted as made, so the last one was left out.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 100);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let mut members: Vec<Node> = (0..20).map(|i| isolated(&mut doc, "Leaf", 100.0 + f64::from(i))).collect();
+    members.push(isolated(&mut doc, "Leaf", 0.0));
+    let members = group(&mut doc, members, false);
+    let cut = cut_by_a_group(&mut doc, &[Rect::new(-5.0, -5.0, 45.0, 45.0)], members);
+    put(&mut doc, cut);
+    writer::INSTANCES_PLACED.with(|c| c.set(0));
+    let (anchors, left_out) = anchors_written(&with_copied_anchors(150, || export_ai_editing(&doc, &opts()).unwrap()));
+    assert!(anchors.iter().sum::<usize>() >= 100 && !left_out, "{anchors:?}, left out: {left_out}");
+    assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 3);
+}
+
+/// A gradient mesh holds no anchors that count, so a copy of one is written when the copies of a path
+/// have taken all the room for anchors.
+#[test]
+fn a_copy_of_a_mesh_is_written_without_room_for_anchors() {
+    // GUARDS: the points of a mesh counted against the room for anchors.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 100);
+    add_symbol(&mut doc, "Leaf", leaf);
+    let mesh = mesh_node(&mut doc, grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 4, 4, |r, c| Color::rgb(c as f32 / 4.0, 0.2, r as f32 / 4.0)));
+    add_symbol(&mut doc, "Sheet", mesh);
+    for (symbol, at) in [("Leaf", 0.0), ("Sheet", 50.0)] {
+        let n = isolated(&mut doc, symbol, at);
+        put(&mut doc, n);
+    }
+    writer::INSTANCES_PLACED.with(|c| c.set(0));
+    let out = with_copied_anchors(100, || export_ai_editing(&doc, &opts()).unwrap());
+    assert!(!anchors_written(&out).1);
+    assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 2);
 }
 
 /// The region an image is cut to counts with its anchors in each copy of the image, and not at all

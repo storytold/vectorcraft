@@ -10,18 +10,23 @@
 //! where baking gives a copy an id of its own.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
-use craft_geom::SubPath;
+use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
+use vectorcraft_doc::live::EnvelopeKind;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PatternDef, TextKind};
 
 use super::{Charges, OBJECT_LIMIT, Writer};
 
 /// The most anchors the copies of art hold in all: 400 copies of a path of 10,000 anchors, or 40 of
 /// one of 100,000. An anchor of a curve takes 63 to 75 bytes in most drawings, so the copies take up
-/// to about 300 MB of the data, of which the reader opens at least 512 MB on a 64-bit computer.
+/// to about 300 MB of the data. The reader opens at least 512 MiB of data on a 64-bit computer, and
+/// 256 MiB in a 32-bit or web build ([`crate::import::ai::MIN_DATA`]), which the copies alone can pass.
 pub(in crate::ai_editing) const MAX_COPIED_ANCHORS: usize = 4_000_000;
+
+/// The copies made hold at most this many times the anchors that may be written, and one copy more.
+/// Copies are made and not written when they don't fit, or when a clipping object cuts them away.
+const MADE_LIMITS: usize = 4;
 
 #[cfg(test)]
 thread_local! {
@@ -31,6 +36,8 @@ thread_local! {
     pub(in crate::ai_editing) static DEFINITIONS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many symbol instances have had their art placed on this thread, to be written as that art.
     pub(in crate::ai_editing) static INSTANCES_PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many pieces of the art of brushes have been made on this thread.
+    pub(in crate::ai_editing) static PIECES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`Writer::max_copied_anchors`] of a new writer.
@@ -60,14 +67,15 @@ pub(super) fn anchor_count<'a>(subpaths: impl IntoIterator<Item = &'a SubPath>) 
 
 /// The ids of `doc`'s symbol instances, on its layers and in its symbols' and patterns' art, their
 /// opacity masks' art included. Baking replaces an instance with live effects by its art, which keeps
-/// the instance's id. An id that another kind of object has too is not among them.
+/// the instance's id. An id that another kind of object has too is not among them, nor is id 0, which
+/// the pieces of a brush and the tiles of a pattern have.
 pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
     let roots = || doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| p.art.iter()));
     let instance = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
     let mut ids = HashSet::new();
     for n in roots() {
         walk_with_masks(n, &mut |n| {
-            if instance(n) {
+            if instance(n) && n.id != NodeId(0) {
                 ids.insert(n.id);
             }
         });
@@ -84,27 +92,140 @@ pub(in crate::ai_editing) fn instance_ids(doc: &Document) -> HashSet<NodeId> {
     ids
 }
 
-/// Is `n` made only of paths and groups of them, without a pattern's tiles, whose art can hold other
-/// objects?
-fn only_paths(n: &Node) -> bool {
-    match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => !vectorcraft_doc::pattern::uses_pattern(n, None),
-        NodeKind::Group { children, .. } | NodeKind::Blend { children, .. } | NodeKind::Intertwine { children } => {
-            children.iter().all(|c| only_paths(c))
+/// The most anchors of a region that copies are looked for in, and the most lines it is made into.
+const MAX_REGION_ANCHORS: usize = 1000;
+
+/// A region art is cut to (filled non-zero), as lines, to tell which boxes it reaches.
+pub(super) struct Region {
+    lines: Vec<(Point, Point)>,
+    /// How far the lines may be from the region's curves.
+    tolerance: f64,
+}
+
+impl Region {
+    /// `None` for a region of too many anchors or lines ([`MAX_REGION_ANCHORS`]), or not finite.
+    pub(super) fn new(path: &PathData) -> Option<Self> {
+        if anchor_count(&path.subpaths) > MAX_REGION_ANCHORS {
+            return None;
         }
-        NodeKind::Repeat(r) => r.source.iter().all(|c| only_paths(c)),
-        _ => false,
+        let path = path.to_bezpath();
+        let size = path.bounding_box();
+        let tolerance = size.width().max(size.height()) * 1e-3;
+        if !tolerance.is_finite() {
+            return None;
+        }
+        let (mut lines, mut start, mut at) = (vec![], Point::ZERO, Point::ZERO);
+        craft_geom::flatten(path.iter(), tolerance.max(1e-9), |el| match el {
+            PathEl::MoveTo(p) => {
+                lines.push((at, start));
+                (start, at) = (p, p);
+            }
+            PathEl::ClosePath => {
+                lines.push((at, start));
+                at = start;
+            }
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => {
+                lines.push((at, p));
+                at = p;
+            }
+        });
+        lines.push((at, start));
+        lines.retain(|(a, b)| a != b);
+        (lines.len() <= MAX_REGION_ANCHORS).then_some(Self { lines, tolerance })
+    }
+
+    /// Whether the region reaches `r`. A box that isn't finite counts as reached.
+    pub(super) fn meets(&self, r: Rect) -> bool {
+        if !r.is_finite() {
+            return true;
+        }
+        let r = r.inflate(self.tolerance, self.tolerance);
+        let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from);
+        let mut winding = 0;
+        for &(a, b) in &self.lines {
+            let side = |p: Point| (b - a).cross(p - a);
+            let near = a.x.min(b.x) <= r.x1 && a.x.max(b.x) >= r.x0 && a.y.min(b.y) <= r.y1 && a.y.max(b.y) >= r.y0;
+            let sides = corners.map(side);
+            if near && !sides.iter().all(|s| *s > 0.0) && !sides.iter().all(|s| *s < 0.0) {
+                return true;
+            }
+            // No line crosses the box unless this returns, so all of it is inside or outside, as its
+            // first corner is.
+            let c = corners[0];
+            if (a.y <= c.y) != (b.y <= c.y) && (sides[0] > 0.0) == (b.y > a.y) {
+                winding += if b.y > a.y { 1 } else { -1 };
+            }
+        }
+        winding != 0
     }
 }
 
-/// The anchors of the paths `n` is made of ([`only_paths`]).
-fn anchors_in(n: &Node) -> usize {
-    let members: &[Arc<Node>] = match &n.kind {
-        NodeKind::Path { path, .. } => return anchor_count(&path.subpaths),
-        NodeKind::Repeat(r) => &r.source,
-        _ => n.children().map(Vec::as_slice).unwrap_or_default(),
-    };
-    members.iter().map(|c| anchors_in(c)).fold(0, usize::saturating_add)
+/// The anchors and mesh points that art holds, which a copy of it copies: those of its paths and of
+/// the frames and paths its type is in or on, which the writer charges ([`Writer::take_art`]), those of
+/// its meshes, envelopes, blend spines and text wraps, which it doesn't, and all of those of its
+/// opacity masks' art. Art with more than `most` charged, or more than `all` of both, isn't counted
+/// further.
+struct Held {
+    charged: usize,
+    other: usize,
+    most: usize,
+    all: usize,
+}
+
+impl Held {
+    fn new(most: usize, all: usize) -> Self {
+        Self { charged: 0, other: 0, most, all }
+    }
+
+    /// The anchors and mesh points counted, charged or not.
+    fn made(&self) -> usize {
+        self.charged.saturating_add(self.other)
+    }
+
+    fn done(&self) -> bool {
+        self.charged > self.most || self.made() > self.all
+    }
+
+    /// Count `n` with its opacity mask.
+    fn node(&mut self, n: &Node) {
+        self.art(n);
+        if !self.done()
+            && let Some(m) = n.extras().mask.as_deref()
+        {
+            self.node(&m.art);
+        }
+    }
+
+    /// Count `n` without its own opacity mask.
+    fn art(&mut self, n: &Node) {
+        if self.done() {
+            return;
+        }
+        let (charged, other) = match &n.kind {
+            NodeKind::Path { path, .. } => (anchor_count(&path.subpaths), 0),
+            NodeKind::Mesh(m) => (0, m.points.len()),
+            NodeKind::Text(t) => {
+                let frame = match &t.kind {
+                    TextKind::Point => 0,
+                    TextKind::Area { frame } => anchor_count(&frame.subpaths),
+                    TextKind::OnPath { path, .. } => anchor_count(&path.subpaths),
+                };
+                (frame, anchor_count(t.wrap.iter().flat_map(|w| &w.path.subpaths)))
+            }
+            NodeKind::Envelope { kind, .. } => match &**kind {
+                EnvelopeKind::Warp { .. } => (0, 0),
+                EnvelopeKind::Mesh { points, .. } => (0, points.len()),
+                EnvelopeKind::TopObject { path, .. } => (0, anchor_count(&path.subpaths)),
+            },
+            NodeKind::Blend { spec, .. } => (0, spec.spine.as_ref().map_or(0, |spine| anchor_count(&spine.subpaths))),
+            _ => (0, 0),
+        };
+        self.charged = self.charged.saturating_add(charged);
+        self.other = self.other.saturating_add(other);
+        for c in n.children().into_iter().flatten() {
+            self.node(c);
+        }
+    }
 }
 
 impl Writer<'_> {
@@ -123,9 +244,15 @@ impl Writer<'_> {
         self.max_copied_anchors.saturating_sub(self.copied_anchors)
     }
 
-    /// How many objects and anchors of copies are worth making for one stroke: one more than fit.
+    /// How many more anchors of copies may be made, whether or not they are written ([`MADE_LIMITS`]).
+    fn made_room(&self) -> usize {
+        self.max_copied_anchors.saturating_mul(MADE_LIMITS).saturating_sub(self.made_anchors)
+    }
+
+    /// How many objects and anchors of copies are worth making for one stroke: one more than fit, or
+    /// than may still be made ([`Self::made_room`]).
     pub(super) fn copies_worth_making(&self) -> usize {
-        self.object_room().saturating_add(self.copied_anchor_room()).saturating_add(1)
+        self.object_room().saturating_add(self.copied_anchor_room()).min(self.made_room()).saturating_add(1)
     }
 
     /// Whether `count` more objects with paths of `anchors` anchors stay within the limits. The
@@ -151,19 +278,84 @@ impl Writer<'_> {
         true
     }
 
-    /// Whether a copy of `art` is left out before it is made: `art` has only paths, of more anchors
-    /// than fit, and there is no more room for anchors or the paths made and then left out hold as many
-    /// as may be written. It is then counted as left out.
-    pub(super) fn copies_left_out<'n>(&mut self, art: impl Iterator<Item = &'n Node> + Clone) -> bool {
+    /// The room for anchors of copies ([`Self::copied_anchor_room`]) once a copy of more anchors is no
+    /// longer tried path by path: there is none, or the paths made and then left out hold as many as
+    /// may be written.
+    fn last_room(&self) -> Option<usize> {
         let room = self.copied_anchor_room();
-        if room > 0 && self.refused_anchors < self.max_copied_anchors {
-            return false;
-        }
-        let out = art.clone().all(only_paths) && art.map(anchors_in).fold(0, usize::saturating_add) > room;
+        (room == 0 || self.refused_anchors >= self.max_copied_anchors).then_some(room)
+    }
+
+    /// Whether a path of `anchors` anchors that is made for a copy is left out before it is cut and
+    /// its strokes are outlined ([`Self::last_room`]). It is then counted as left out.
+    pub(super) fn path_left_out(&mut self, anchors: usize) -> bool {
+        let out = self.last_room().is_some_and(|room| anchors > room);
         if out {
             self.leave_out(true);
         }
         out
+    }
+
+    /// [`Self::path_left_out`] for the art `n`, which is a copy already made. Its own opacity mask is
+    /// no part of the copy and doesn't count.
+    pub(super) fn made_art_left_out(&mut self, n: &Node) -> bool {
+        let Some(room) = self.last_room() else { return false };
+        let mut held = Held::new(room, usize::MAX);
+        held.art(n);
+        self.path_left_out(held.charged)
+    }
+
+    /// The anchors and mesh points that a copy of `art` holds ([`Held`]), up to the limit on the anchors
+    /// of copies, or `None` when it is left out before it is made: its paths hold more than fit and it
+    /// is no longer tried ([`Self::last_room`]), or it holds any anchor or point once the copies made
+    /// hold [`MADE_LIMITS`] times as many as may be written. It is then counted as left out, whatever
+    /// else than paths it holds.
+    pub(super) fn copy_in_room<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>) -> Option<usize> {
+        let (all, room) = (self.max_copied_anchors, self.last_room());
+        let mut held = Held::new(room.unwrap_or(all), all);
+        for n in art {
+            held.node(n);
+        }
+        if room.is_some_and(|room| held.charged > room) || (self.made_room() == 0 && held.made() > 0) {
+            self.leave_out(true);
+            return None;
+        }
+        Some(held.made().min(all))
+    }
+
+    /// Whether the copies made hold as many anchors as may be written. From then on, copies that a
+    /// clipping object or the filled shape cuts away whole are looked for, and not made.
+    pub(super) fn made_many(&self) -> bool {
+        self.made_anchors >= self.max_copied_anchors
+    }
+
+    /// Whether the region the art is cut to cuts instance `n` away whole ([`Self::made_many`]).
+    pub(super) fn instance_cut_away(&mut self, n: &Node) -> bool {
+        if !self.made_many() {
+            return false;
+        }
+        let Some(region) = self.clip.as_ref().and_then(Region::new) else { return false };
+        let doc = self.doc;
+        let boxes = self.symbol_boxes.take().filter(|b| std::ptr::eq(b.document(), doc)).unwrap_or_else(|| doc.symbol_boxes());
+        let reach = vectorcraft_render::painted_bounds_with(&boxes, n);
+        self.symbol_boxes = Some(boxes);
+        reach.is_some_and(|r| !region.meets(r))
+    }
+
+    /// The region the art is cut to, with the box a tile of `def` can paint in, in the coordinates of
+    /// its art. `None` when either isn't known.
+    pub(super) fn tile_reach(&self, def: &PatternDef) -> Option<(Region, Rect)> {
+        let region = Region::new(self.clip.as_ref()?)?;
+        let boxes: Option<Vec<Rect>> = def.art.iter().map(|n| vectorcraft_render::painted_bounds(self.doc, n)).collect();
+        Some((region, boxes?.into_iter().reduce(|a, b| a.union(b))?))
+    }
+
+    /// Whether a copy of `art` is left out before it is made ([`Self::copy_in_room`]). Otherwise its
+    /// anchors count as made.
+    pub(super) fn copy_left_out<'n>(&mut self, art: impl IntoIterator<Item = &'n Node>) -> bool {
+        let Some(anchors) = self.copy_in_room(art) else { return true };
+        self.made_anchors = self.made_anchors.saturating_add(anchors);
+        false
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that

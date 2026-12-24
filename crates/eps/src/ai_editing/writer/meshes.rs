@@ -105,7 +105,8 @@ impl Writer<'_> {
     /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
     /// otherwise (it is then written as its drawn look). The room for its objects is checked before
     /// its corners are measured and its region is cut, and the room for all of it before its record is
-    /// built, so a copy of a mesh past the object limit costs none of them.
+    /// built, so a copy of a mesh past the object limit costs none of them. Such a copy is left out
+    /// whole, also one of a folded mesh, which is written as its drawn look when there is room.
     pub(super) fn mesh_art(&self, id: NodeId, m: &GradientMesh) -> Option<MeshArt> {
         // Meshes in a pattern's definition are written as their drawn look: the reader reads a mesh
         // there in the tile's own space and an image there about the canvas point of art space's
