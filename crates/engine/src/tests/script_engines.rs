@@ -115,6 +115,8 @@ fn an_engine_line_is_checked_before_anything_runs() {
         ("#engine \"my lib\"", identifier, 1),
         ("#engine \"9a\"", identifier, 1),
         ("#engine a\u{BD}", identifier, 1),
+        ("#engine \\u0061", identifier, 1),
+        ("#engine \"\\u0061\"", identifier, 1),
         ("#engine \"a.b\"", identifier, 1),
         ("#engine \"../lib\"", identifier, 1),
         ("#engine a\n#engine a", "the script has more than one #engine line", 2),
