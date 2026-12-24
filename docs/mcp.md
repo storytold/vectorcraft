@@ -17438,7 +17438,7 @@ are refused, and so are a stream larger than 64 MiB, a document with more than 4
 sections, property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and
 properties that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones
 and those in field instructions counted) or runs of
-placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the text and the runs of that one alone), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
+placed type (in the text and the runs that are placed, blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the limits of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one can still take a document past the most it may store, 4,194,304 UTF-16 code units), one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 `file.place` answers `format: "doc"`.
