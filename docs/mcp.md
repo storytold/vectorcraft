@@ -8969,15 +8969,16 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 10, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 11, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
-  an absent or false flag includes the step. Files with an `object.repeater.make` step whose `data` is non-null
-  use version 10 so older builds refuse the file. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Both versions count excluded steps and steps inside `command.batch` or `action.batch`.
+  an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
+  (`ui.action.stepDialogs`). Files with a step whose `dialog` is true use version 11, so older builds refuse the file.
+  Other files with an `object.repeater.make` step whose `data` is non-null use version 10. Other files with an `edit.clear` step that has `meshPoints`
+  use version 9. Versions 9 and 10 count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
@@ -8986,7 +8987,7 @@ already walks Image Trace. Short agent entry points:
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 10, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 11, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -9017,6 +9018,33 @@ already walks Image Trace. Short agent entry points:
   exclusion that would give the set's action set file more than 8 MiB, counting the steps the recording in progress
   adds to the set; it is an error. A change that leaves the file as large or makes it smaller is never refused. The
   panel's checkmarks run this command; normal playback and Batch… skip excluded steps.
+- Actions: `ui.action.stepDialogs {set, action?, step?, dialog}` turns on or off the dialog that playback shows, for
+  every step of a set, every step of one action, or one step (0 is the top set, action or step), and returns
+  `{set, action, step, dialog}`. Only the steps that have a dialog change. An `effect.apply` step has one when its
+  effect has settings, other than a 3D effect, SVG Filters and an effect with Load Texture…. Any other step has one
+  when its recorded params hold a switch, a number, a color, a listed choice or the text of a `find`, `message`, `note`,
+  `replace`, `text` or `title` param. Stops, View menu steps, recorded batches, and steps whose params are all other text
+  or only name objects or places have none. An invalid set, action or step, a `dialog`
+  that is not true or false, a step without a dialog, and an action or set with no step that has one are errors that
+  change nothing. So is turning on dialogs that would give the set's action set file more than 8 MiB, counting the steps
+  the recording in progress adds to the set. The dialogs are saved with the set. The dialog cells of the Actions
+  panel's set, action and step rows run this
+  ([the older manual, page 658](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=664)).
+
+  A playing action waits at a step whose dialog is on, at any speed, and opens the dialog `actionStep` with the step's
+  recorded values. A shape's place and size, and the distances of the steps that move, space, offset or transform
+  objects, show in the General unit, a stroke's weight in the Stroke unit, and a type size, leading and baseline shift
+  in the Type unit. A distance that the command's own dialog shows in a unit, such as the gutters of `text.areaOptions`,
+  the sliver width of `object.path.cleanUp` or the dash of `addon.pathtools.divideDashes`, shows in that unit here too;
+  other numbers show as recorded, to three decimals, and counts take whole numbers only. A color picked in place of one
+  recorded as its components keeps the recorded color model. OK runs the step with the values shown, as its own undo
+  step, and plays on; a value that the step refuses, or another active document than the action's, keeps the dialog
+  open with the reason. Cancel ends the playback, and the steps already played stay. The recorded step keeps its
+  values. A param that is not in the dialog plays as it was recorded. Batch… and scripts play the included steps with
+  their recorded values and show no dialog. Which params get a row is VectorCraft's own rule. An action that a control
+  or MCP request plays reads and writes only inside the automation roots at every step, also at the steps that play
+  after the request, at any speed and after a stop or a dialog. So do the steps left of a person's action once a request
+  answers a step's dialog or plays on from a stop.
 - Actions: `ui.action.new {set, name, key?, cmd?, shift?, color?, automaticAlignTo?}` adds an action named `name` (spaces
   trimmed) after the last action of set `set` (0 is the top set), starts recording into it and returns
   `{set, action}`; Stop Playing/Recording (`ui.action.stop`) ends the recording. `key` 1 to 15 is the function key F1 to F15 that plays the
@@ -9135,7 +9163,9 @@ already walks Image Trace. Short agent entry points:
   here and in Batch…. An action with an included stop plays up to the stop at any speed and then waits, with its
   message box open, until `ui.action.continue` or `ui.action.stop`. At Accelerated the steps between two stops are one
   undoable batch each. The result is then `{results, pending, atStop?}`, with `atStop: true` when the action already
-  waits. Batch… refuses an action with an included stop, and a stop that is excluded does not hold playback. A View
+  waits. An action with an included step whose dialog is on (`ui.action.stepDialogs`) also plays up to that step at any
+  speed and waits for its dialog, and the result has `atDialog: true` when it already waits. With no window open, such
+  an action is an error, and then nothing plays. Batch… refuses an action with an included stop, and a stop that is excluded does not hold playback. A View
   menu step (`ui.action.insertMenuItem`) plays at every speed in its place among the steps, as its menu item runs, and
   adds no undo step. At Accelerated the steps before it and the steps after it are one undoable batch each, and the
   result is `{results}` with every step's result in order. A step that fails ends the playback with its error: the
@@ -9240,8 +9270,8 @@ already walks Image Trace. Short agent entry points:
   bytes, a param of another type, or no object found is an error, and then the selection stays as it was.
 - Actions: `ui.action.continue {}` plays on from the stop the playing action waits at, on the document active now, and
   closes the stop's message box (`actionStopMessage`). The next step runs at once, or at Accelerated the steps up to
-  the next stop as one undo step. It returns `{results, pending, atStop?}`. With no action waiting at a stop it is an
-  error. The panel's Play Current Selection runs this while an action waits. In the message box, Continue (shown with
+  the next stop or step dialog as one undo step. It returns `{results, pending, atStop?, atDialog?}`. With no action
+  waiting at a stop it is an error, also while one waits at a step's dialog. The panel's Play Current Selection runs this while an action waits. In the message box, Continue (shown with
   Allow Continue) runs this, and Stop closes the box while the action keeps waiting for the manual task.
 - Actions: `ui.action.deleteStep {set, action, step}` deletes one step, a stop or a command, of the action at `action`
   in set `set` (0 is the top set, action or step), and returns `{set, action, step}`. The steps after it keep whether
@@ -9271,8 +9301,8 @@ already walks Image Trace. Short agent entry points:
   this. Batch… (`action.batch`) plays every step at once whatever the setting.
 - Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
   `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
-  `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
-  stay, and the rest do not play. With nothing
+  `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop or a step's dialog, whose
+  message box or dialog closes: the steps already played stay, and the rest do not play. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
   (0 is the top set) with their actions, by default the current set, and returns `{deleted}`. An index past the last

@@ -1,8 +1,14 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use craft::automation::actions::{Action, ActionList, ActionPlayer, ActionRunner, ActionStep, PlaybackBudget, StepOutcome};
+use craft::ui::dialog::DialogId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::model::{self, recording_room};
+use super::step_dialogs::dialog_steps;
 use crate::VectorcraftApp;
 
 /// The included steps of `action` as `command.batch` takes them. A recorded `command.batch` step
@@ -240,11 +246,19 @@ fn automatic_align(step: &mut Value) {
 /// adds no undo step ([`play_ui_step`]). At Accelerated the steps before it and the steps after it are
 /// then one undo step each.
 ///
+/// At a step whose dialog mark is on and which has a dialog
+/// ([`dialog_steps`](super::step_dialogs::dialog_steps)), the action waits at any speed and shows the
+/// step's dialog with its recorded values ([`hold_at_dialog`]). With no window, an action with such an
+/// included step does not play.
+///
 /// At every speed, the error of a step that fails names the step by its place in the action, 1 for
 /// the first, counting excluded steps and stops ([`step_error`]). → {results: the results of the
-/// steps run, pending: the steps left, stops included, atStop: true when it waits at a stop}
+/// steps run, pending: the steps left, stops included, atStop: true when it waits at a stop,
+/// atDialog: true when it waits at a step's dialog}
 pub fn play(app: &mut VectorcraftApp, set: usize, idx: usize) -> Result<Value, String> {
-    let Some(a) = model::flat(&app.ui.actions, set, idx).and_then(|i| app.ui.actions.action(i)) else { return Err("no such action".into()) };
+    let flat = model::flat(&app.ui.actions, set, idx).ok_or("no such action")?;
+    let with_dialog = dialog_steps(app);
+    let Some(a) = app.ui.actions.action(flat) else { return Err("no such action".into()) };
     let steps = playback_steps(a);
     if steps.is_empty() {
         return Err("the action has no included steps".into());
@@ -259,11 +273,18 @@ pub fn play(app: &mut VectorcraftApp, set: usize, idx: usize) -> Result<Value, S
         let (step, action, command) = (step_place(step, in_batch), shown_text(&a.name), shown_text(command));
         return Err(format!("step {step} of “{action}” runs the unknown command `{command}`"));
     }
+    let dialogs = steps.iter().enumerate().filter(|(_, s)| a.dialogs.contains(&s.row) && with_dialog.contains(&(flat, s.row))).map(|(i, _)| i);
+    let dialogs: BTreeSet<usize> = dialogs.collect();
+    if app.ui_ctx.is_none()
+        && let Some(step) = dialogs.first().and_then(|&i| steps.get(i))
+    {
+        return Err(format!("step {} of “{}” shows a dialog, and there is no window", step.row + 1, shown_text(&a.name)));
+    }
     let name = a.name.clone();
     let commands = steps.iter().map(|s| s.command.clone()).collect();
     let (rows, steps): (Vec<usize>, Vec<ActionStep>) = steps.into_iter().map(|s| (s.row, s.into_step())).unzip();
     let mut list = ActionList::new();
-    list.push(Action::new(name, steps)).map_err(|e| e.to_string())?;
+    list.push(Action { dialogs, ..Action::new(name, steps) }).map_err(|e| e.to_string())?;
     let playing = Playing {
         list,
         rows,
@@ -277,6 +298,8 @@ pub fn play(app: &mut VectorcraftApp, set: usize, idx: usize) -> Result<Value, S
         doc: None,
         played_in: pass_now(app),
         stop: None,
+        asking: None,
+        asked: (ScopeHandle::capture(), app.automation_asked()),
     };
     let results = advance(app, playing)?;
     Ok(playback_result(app, results))
@@ -304,16 +327,23 @@ struct Runner<'a> {
     results: Vec<Value>,
     /// The params of the stop the playback reached.
     stop: Option<Value>,
+    /// Whether the playback reached a step that shows its dialog.
+    dialog: bool,
 }
 
 impl ActionRunner for Runner<'_> {
-    /// A stop pauses. Otherwise a View menu step runs on its own, and any other step runs as one
-    /// batch with, at Accelerated, the steps after it up to the next stop or View menu step. At
+    /// A stop pauses, and so does a step that shows its dialog, which [`run_asked_step`] runs.
+    /// Otherwise a View menu step runs on its own, and any other step runs as one batch with, at
+    /// Accelerated, the steps after it up to the next stop, dialog or View menu step. At
     /// Step by Step and Pause For each step waits for the next one's turn. The snapshot has no
     /// excluded step, so a run covers only steps the player would reach.
-    fn run_step(&mut self, action: &Action, index: usize, step: &ActionStep, _: bool, _: &mut PlaybackBudget) -> StepOutcome {
+    fn run_step(&mut self, action: &Action, index: usize, step: &ActionStep, show_dialog: bool, _: &mut PlaybackBudget) -> StepOutcome {
         if step.command == STOP_STEP {
             self.stop = Some(step.params.clone());
+            return StepOutcome::Paused;
+        }
+        if show_dialog {
+            self.dialog = true;
             return StepOutcome::Paused;
         }
         if index < self.ran_to {
@@ -330,7 +360,7 @@ impl ActionRunner for Runner<'_> {
                     .iter()
                     .enumerate()
                     .skip(index + 1)
-                    .find(|(_, s)| s.command == STOP_STEP || crate::menus::plays_in_app(&s.command))
+                    .find(|(i, s)| s.command == STOP_STEP || action.dialogs.contains(i) || crate::menus::plays_in_app(&s.command))
                     .map_or(action.steps.len(), |(i, _)| i),
                 PlaybackSpeed::Step | PlaybackSpeed::Pause => index + 1,
             };
@@ -373,30 +403,34 @@ fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], commands: &[
 
 /// Plays `playing` on from its next step at its speed → the results of the steps that ran. The
 /// playback stays in progress ([`crate::UiState::action_playing`]) while steps are left after a
-/// Step by Step or Pause For step, and while it waits at a stop. It ends after its last step, and
-/// at a step that fails, whose error it returns: the steps before it stay done.
+/// Step by Step or Pause For step, and while it waits at a stop or at a step's dialog. It ends after
+/// its last step, and at a step that fails, whose error it returns: the steps before it stay done.
 fn advance(app: &mut VectorcraftApp, mut playing: Playing) -> Result<Vec<Value>, String> {
-    let mut runner = Runner {
-        app: &mut *app,
-        speed: playing.options.speed,
-        rows: &playing.rows,
-        commands: &playing.commands,
-        ran_to: 0,
-        results: vec![],
-        stop: None,
-    };
-    let report = ActionPlayer::play(&playing.list, 0, playing.from, &mut runner, &mut playing.budget);
-    let (results, stop) = (runner.results, runner.stop);
+    let (report, results, stop, dialog) = as_asked(app, &playing.asked, |app| {
+        let mut runner = Runner {
+            app,
+            speed: playing.options.speed,
+            rows: &playing.rows,
+            commands: &playing.commands,
+            ran_to: 0,
+            results: vec![],
+            stop: None,
+            dialog: false,
+        };
+        let report = ActionPlayer::play(&playing.list, 0, playing.from, &mut runner, &mut playing.budget);
+        (report, runner.results, runner.stop, runner.dialog)
+    });
     if let Some(failure) = report.failed {
         return Err(failure.message);
     }
     let Some(at) = report.paused_at else { return Ok(results) };
-    playing.from = at + 1;
+    playing.from = if dialog { at } else { at + 1 };
     (playing.next_at, playing.shown_in) = (None, None);
     // A step of the action may open, close or switch documents itself.
     playing.doc = active_doc(app);
     match stop {
         Some(params) => hold_at_stop(app, playing, params),
+        None if dialog => hold_at_dialog(app, playing),
         None if playing.pending() > 0 => {
             playing.hold = playing.options.speed == PlaybackSpeed::Step;
             app.ui.action_playing = Some(playing);
@@ -452,6 +486,9 @@ fn playback_result(app: &VectorcraftApp, results: Vec<Value>) -> Value {
     let mut result = json!({"results": results, "pending": pending});
     if waiting_at_stop(app) {
         result["atStop"] = json!(true);
+    }
+    if app.ui.action_playing.as_ref().is_some_and(|p| p.asking.is_some()) {
+        result["atDialog"] = json!(true);
     }
     result
 }
@@ -535,6 +572,133 @@ pub(super) fn close_stop_message(app: &mut VectorcraftApp) {
     crate::dialogs::action_stop::close_message(app);
 }
 
+/// The step dialog that a playback waits for.
+#[derive(Clone, Debug)]
+struct AtDialog {
+    /// Names this wait, so that the answer of an older dialog does not act on a later one.
+    token: Arc<()>,
+    /// The dialog, once it is open. It waits for a dialog already open to close.
+    shown: Option<DialogId>,
+}
+
+/// The status of a playback that ends because its step's dialog was canceled or went away.
+const DIALOG_CANCELED: &str = "the action stopped playing: the dialog of its step was canceled";
+
+/// The status of a paced playback whose document is no longer the active one.
+const DOCUMENT_CHANGED: &str = "the action stopped playing: its document is no longer active";
+
+/// Why OK of a step's dialog keeps the dialog open while another document is active.
+const OTHER_DOCUMENT: &str = "the step did not run: activate the document the action plays on, then try again";
+
+/// Waits at the step that `playing` reached, for its dialog: OK runs the step ([`run_asked_step`])
+/// and Cancel ends the playback ([`cancel_asked_step`]).
+fn hold_at_dialog(app: &mut VectorcraftApp, mut playing: Playing) {
+    playing.asking = Some(AtDialog { token: Arc::new(()), shown: None });
+    playing.hold = false;
+    app.ui.action_playing = Some(playing);
+    show_step_dialog(app);
+}
+
+/// Opens the dialog of the step the playback waits at, once, when no other dialog or popup is open, as
+/// [`show_stop_message`] opens a stop's. Ends the playback when the dialog cannot open.
+fn show_step_dialog(app: &mut VectorcraftApp) {
+    if app.dialog_has_keys() {
+        return;
+    }
+    let Some(playing) = app.ui.action_playing.as_ref() else { return };
+    let Some(token) = playing.asking.as_ref().filter(|asking| asking.shown.is_none()).map(|asking| Arc::clone(&asking.token)) else { return };
+    let Some(step) = playing.next_step().cloned() else { return };
+    let (confirmed, canceled) = (Arc::clone(&token), token);
+    let opened = crate::dialogs::action_step::open(
+        app,
+        step,
+        move |app, step| {
+            // An automation request that answers a person's playback runs its step, and those after it, within its roots.
+            if confirmed_by_control(app, &confirmed) {
+                app.with_control_origin(|app| run_asked_step(app, &confirmed, step)).and_then(std::convert::identity)
+            } else {
+                run_asked_step(app, &confirmed, step)
+            }
+        },
+        move |app| cancel_asked_step(app, &canceled),
+    );
+    match opened {
+        Ok(id) => {
+            if let Some(asking) = app.ui.action_playing.as_mut().and_then(|p| p.asking.as_mut()) {
+                asking.shown = Some(id);
+            }
+        }
+        Err(e) => {
+            app.ui.action_playing = None;
+            app.status(e);
+        }
+    }
+}
+
+/// Whether an automation request pressed OK of the dialog that the wait `token` names.
+fn confirmed_by_control(app: &VectorcraftApp, token: &Arc<()>) -> bool {
+    let shown = app.ui.action_playing.as_ref().filter(|p| p.asks(token)).and_then(|p| p.asking.as_ref()?.shown);
+    let opened = shown.and_then(|id| Some((id, app.dialogs()?.with(|host| host.open_serial(id))?)));
+    opened.is_some_and(|opened| app.held_confirms.iter().any(|confirm| confirm.confirms(opened)))
+}
+
+/// OK of the dialog of the step that the wait `token` names: runs `step`, the step with the dialog's
+/// values, as one undo step, and plays on. A step that fails, or another active document than the one
+/// after the step before, is an error, which keeps the dialog open.
+fn run_asked_step(app: &mut VectorcraftApp, token: &Arc<()>, step: ActionStep) -> Result<(), String> {
+    let Some(mut playing) = app.ui.action_playing.take_if(|p| p.asks(token)) else { return Ok(()) };
+    let (row, mut command) = (playing.rows.get(playing.from).copied().unwrap_or(playing.from), playing.commands.get(playing.from).cloned());
+    if let Some(command) = command.as_mut() {
+        command["command"] = json!(step.command);
+        command["params"] = step.params;
+    }
+    let ran = if playing.doc == active_doc(app) {
+        as_asked(app, &playing.asked, |app| run_batch(app, playing.name(), &[row], command.as_slice()).map(drop))
+    } else {
+        Err(OTHER_DOCUMENT.into())
+    };
+    if ran.is_err() {
+        app.ui.action_playing = Some(playing);
+        return ran;
+    }
+    playing.asking = None;
+    playing.released_by(app);
+    playing.from += 1;
+    playing.doc = active_doc(app);
+    playing.played_in = pass_now(app);
+    if let Some(ctx) = &app.ui_ctx {
+        ctx.request_repaint();
+    }
+    if playing.pending() == 0 {
+        return Ok(());
+    }
+    if playing.options.speed == PlaybackSpeed::Accelerated {
+        // The dialog's own step is done, so it closes also when a step after it fails.
+        if let Err(e) = advance(app, playing) {
+            app.status(e);
+        }
+        return Ok(());
+    }
+    playing.hold = playing.options.speed == PlaybackSpeed::Step;
+    app.ui.action_playing = Some(playing);
+    Ok(())
+}
+
+/// Ends the playback that waits for the dialog of `token`: the steps already played stay.
+fn cancel_asked_step(app: &mut VectorcraftApp, token: &Arc<()>) {
+    if app.ui.action_playing.take_if(|p| p.asks(token)).is_some() {
+        app.status(DIALOG_CANCELED);
+    }
+}
+
+/// Closes the step dialog of `playing`, which has ended.
+pub(super) fn close_step_dialog(app: &VectorcraftApp, playing: &Playing) {
+    let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.as_ref()) else { return };
+    if let Some(id) = playing.asking.as_ref().and_then(|asking| asking.shown) {
+        dialogs.with(|host| host.cancel_by_id(ctx, id));
+    }
+}
+
 /// Whether the playback in progress waits at a stop.
 pub fn waiting_at_stop(app: &VectorcraftApp) -> bool {
     app.ui.action_playing.as_ref().is_some_and(|p| p.stop.is_some())
@@ -551,13 +715,15 @@ fn pass_now(app: &VectorcraftApp) -> Option<u64> {
 
 /// `ui.action.continue {}`: plays on from the stop the playback waits at, on the document active
 /// now, and closes the stop's message box. The next step runs at once, or at Accelerated the steps
-/// up to the next stop as one undo step; a failing step ends the playback with its error. With no
-/// playback waiting at a stop it is an error. → {results, pending, atStop?}, as [`play`]
+/// up to the next stop or step dialog as one undo step; a failing step ends the playback with its
+/// error. With no playback waiting at a stop it is an error. → {results, pending, atStop?,
+/// atDialog?}, as [`play`]
 pub fn continue_playback(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
     let Some(mut playing) = app.ui.action_playing.take_if(|p| p.stop.is_some()) else {
         return Err("no action is waiting at a stop".into());
     };
     playing.stop = None;
+    playing.released_by(app);
     playing.played_in = pass_now(app);
     close_stop_message(app);
     let results = advance(app, playing)?;
@@ -602,13 +768,13 @@ pub fn deserialize_playback<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Pl
 }
 
 /// A playback in progress, between the steps it runs: one that waits for its next step at Step by
-/// Step or Pause For, or at a stop.
+/// Step or Pause For, at a stop, or at a step's dialog.
 #[derive(Clone, Debug)]
 pub struct Playing {
     /// The action as it plays, alone in a list: its included steps as [`included_commands`] gives
     /// them (Automatic Align applied, a recorded `command.batch`'s commands one by one), under the
-    /// action's name, which names each undo step. Edits to the panel's list while it plays do not
-    /// change it.
+    /// action's name, which names each undo step. Its dialog marks are those of the steps that show
+    /// their dialog. Edits to the panel's list while it plays do not change it.
     list: ActionList,
     /// The place in the action of each step of [`Playing::list`], which an error names.
     rows: Vec<usize>,
@@ -640,9 +806,39 @@ pub struct Playing {
     /// The stop the playback waits at, if any: no step runs until [`continue_playback`] or
     /// [`stop`](super::stop).
     pub(super) stop: Option<AtStop>,
+    /// The dialog of the next step, while the playback waits for its OK: no step runs until then.
+    asking: Option<AtDialog>,
+    /// The files that whoever played the action, and each caller that let it play on ([`Playing::released_by`]), may
+    /// reach, and whether one of them was automation: every step runs so ([`as_asked`]), also one in a later frame.
+    asked: (ScopeHandle, bool),
+}
+
+/// Runs steps of a playback with the file access and as the automation, or the person, that it was `asked` with,
+/// narrowed to what the caller may reach as well.
+fn as_asked<T>(app: &mut VectorcraftApp, asked: &(ScopeHandle, bool), run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    let (scope, automated) = asked.clone();
+    let automated = automated || app.file_asks.automated();
+    scope.within_current().run(|| crate::file_asks::as_automated(app, automated, run))
 }
 
 impl Playing {
+    /// Plays on from a stop or a step's dialog that the caller answers: the steps left reach only files that the caller
+    /// may reach as well, also a person's playback that automation answers.
+    fn released_by(&mut self, app: &VectorcraftApp) {
+        let (scope, automated) = &self.asked;
+        self.asked = (scope.clone().within_current(), *automated || app.automation_asked());
+    }
+
+    /// Whether the playback waits for the dialog of `token`.
+    fn asks(&self, token: &Arc<()>) -> bool {
+        self.asking.as_ref().is_some_and(|asking| Arc::ptr_eq(&asking.token, token))
+    }
+
+    /// The next step to play.
+    fn next_step(&self) -> Option<&ActionStep> {
+        self.list.action(0)?.steps.get(self.from)
+    }
+
     /// The action's name.
     fn name(&self) -> &str {
         self.list.action(0).map_or("", |a| a.name.as_str())
@@ -655,7 +851,7 @@ impl Playing {
 
     /// Whether the next step is a stop.
     fn stop_next(&self) -> bool {
-        self.list.action(0).and_then(|a| a.steps.get(self.from)).is_some_and(|s| s.command == STOP_STEP)
+        self.next_step().is_some_and(|s| s.command == STOP_STEP)
     }
 }
 
@@ -685,6 +881,10 @@ pub fn tick_playback(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         show_stop_message(app);
         return None;
     }
+    if let Some(asking) = &playing.asking {
+        let (token, shown) = (Arc::clone(&asking.token), asking.shown);
+        return tick_step_dialog(app, &token, shown);
+    }
     if playing.hold {
         return None;
     }
@@ -700,7 +900,7 @@ pub fn tick_playback(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     }
     if !playing.stop_next() && playing.doc != doc {
         app.ui.action_playing = None;
-        app.status("the action stopped playing: its document is no longer active");
+        app.status(DOCUMENT_CHANGED);
         return None;
     }
     let playing = app.ui.action_playing.take()?;
@@ -708,8 +908,30 @@ pub fn tick_playback(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
         app.status(e);
         return None;
     }
-    // A step that waits for its turn asks for the frame that starts it; a stop waits for the user.
-    app.ui.action_playing.as_ref().filter(|p| p.stop.is_none()).map(|_| 0.0)
+    // A step that waits for its turn asks for the frame that starts it; a stop or a dialog waits for the user.
+    app.ui.action_playing.as_ref().filter(|p| p.stop.is_none() && p.asking.is_none()).map(|_| 0.0)
+}
+
+/// Seconds between the looks for a closed dialog while a step's dialog waits for the one before it.
+const DIALOG_WAIT: f64 = 0.1;
+
+/// [`tick_playback`] while the playback waits for the dialog of `token`, open as `shown`: opens a dialog
+/// that waited for another to close, and ends the playback once its dialog is gone without an answer or,
+/// before it opened, once another document is active.
+fn tick_step_dialog(app: &mut VectorcraftApp, token: &Arc<()>, shown: Option<DialogId>) -> Option<f64> {
+    if let Some(id) = shown {
+        if app.dialogs().is_none_or(|dialogs| dialogs.with(|host| host.open_serial(id).is_none())) {
+            cancel_asked_step(app, token);
+        }
+        return None;
+    }
+    if app.ui.action_playing.as_ref().is_some_and(|p| p.doc != active_doc(app)) {
+        app.ui.action_playing = None;
+        app.status(DOCUMENT_CHANGED);
+        return None;
+    }
+    show_step_dialog(app);
+    app.ui.action_playing.as_ref().and_then(|p| p.asking.as_ref()).filter(|asking| asking.shown.is_none()).map(|_| DIALOG_WAIT)
 }
 
 /// Whether a Step by Step playback waits for a frame that shows its last step ([`playback_drawn`]).

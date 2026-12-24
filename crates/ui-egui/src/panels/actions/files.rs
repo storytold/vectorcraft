@@ -1,7 +1,7 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 10, "name",
-//! "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 11, "name",
+//! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
 //! `{"note", "caseSensitive", "wholeWord"}`, and a Select Path step is the command `select.storedPath`
@@ -19,7 +19,8 @@
 //! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
 //! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
 //! An `object.repeater.make` step with non-null `data` uses version 10, also in excluded steps
-//! and recorded batches.
+//! and recorded batches. `dialog: true` keeps a step whose dialog playback shows, and a set with one
+//! uses version 11, so older builds refuse it rather than play the step without its dialog.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
@@ -89,6 +90,8 @@ struct FileStep {
     params: Value,
     #[serde(default, skip_serializing_if = "is_false")]
     excluded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    dialog: bool,
 }
 
 pub(super) fn is_false(value: &bool) -> bool {
@@ -107,7 +110,8 @@ fn deserialize_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<St
     Ok(v.as_str().filter(|c| ActionColor::from_name(c) != ActionColor::None).map(str::to_string))
 }
 
-/// A step as [`write_set`] writes it when it is included: [`FileStep`] without `excluded`.
+/// A step as [`write_set`] writes it when it is included and plays without its dialog: [`FileStep`] without `excluded`
+/// and `dialog`.
 #[derive(Serialize)]
 struct IncludedStep<'a> {
     command: &'a str,
@@ -251,7 +255,12 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
                 .steps
                 .iter()
                 .enumerate()
-                .map(|(i, s)| FileStep { command: s.command.clone(), params: s.params.clone(), excluded: a.disabled.contains(&i) })
+                .map(|(i, s)| FileStep {
+                    command: s.command.clone(),
+                    params: s.params.clone(),
+                    excluded: a.disabled.contains(&i),
+                    dialog: a.dialogs.contains(&i),
+                })
                 .collect(),
             key: model::function_key(a),
             color: (a.color != ActionColor::None).then(|| a.color.name().to_string()),
@@ -265,6 +274,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
     let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
+        _ if actions.iter().any(|a| !a.dialogs.is_empty()) => 11,
         _ if step_version == 10 => 10,
         _ if step_version == 9 => 9,
         _ if step_version == 8 => 8,
@@ -290,7 +300,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=10) {
+    if !matches!(f.version, 1..=11) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
@@ -320,9 +330,10 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
         .into_iter()
         .map(|a| {
             let disabled = a.steps.iter().enumerate().filter_map(|(i, step)| step.excluded.then_some(i)).collect();
+            let dialogs = a.steps.iter().enumerate().filter_map(|(i, step)| step.dialog.then_some(i)).collect();
             let steps = a.steps.into_iter().map(|s| ActionStep::new(s.command, s.params)).collect();
-            let mut action =
-                Action { disabled, color: a.color.as_deref().map(ActionColor::from_name).unwrap_or_default(), ..Action::new(a.name, steps) };
+            let color = a.color.as_deref().map(ActionColor::from_name).unwrap_or_default();
+            let mut action = Action { disabled, dialogs, color, ..Action::new(a.name, steps) };
             model::set_function_key(&mut action, a.key);
             model::set_automatic_align_to(&mut action, a.automatic_align_to);
             action
