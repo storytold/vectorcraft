@@ -1437,6 +1437,28 @@ fn exports_that_write_masks_bake_their_live_art() {
     assert!(mask_art(inner).1.is_some_and(|b| near_rect(b, MOVED)), "the mask in the mask's art");
 }
 
+/// A mask draws the root of its art even when that is hidden, so the root's live art and its patterns
+/// are baked, also as a symbol instance. It stays hidden. A hidden member of the root is not drawn, so
+/// a pattern that only it uses stays as it is.
+#[test]
+fn exports_that_write_masks_bake_a_hidden_mask_root() {
+    use craft_geom::Affine;
+    let hidden = |n: Node| Node { visible: false, ..n };
+    for root in [moved_square(800), instance(800, "S", Affine::IDENTITY)] {
+        let mut d = doc_with(masked_square(700, hidden(root), false));
+        add_symbol(&mut d, "S", moved_square(801));
+        let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+        assert!(mask_moved(&out, 700));
+        assert!(!out.node(NodeId(700)).unwrap().extras().mask.as_ref().unwrap().art.visible, "the root stays hidden");
+    }
+    for (what, visible) in [("a hidden root", true), ("a hidden member", false)] {
+        let member = Node { visible, ..patterned(702, "Tile") };
+        let mut d = doc_with(masked_square(700, hidden(Node::group(NodeId(701), vec![Arc::new(member)])), false));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(moved_square(800))]));
+        assert_eq!(bake_document_placing_symbols(&d, true, ALL).is_some_and(|d| tile_moved(&d, "Tile")), visible, "the pattern of {what}");
+    }
+}
+
 /// An instance of a symbol whose art has a mask with live art is placed for an export that writes
 /// masks, with the mask's art baked, and stays an instance for another one.
 #[test]
@@ -1596,9 +1618,9 @@ fn tile_moved(d: &Document, name: &str) -> bool {
 
 /// An export that writes pattern tiles bakes the live art of the patterns that its art uses: in an
 /// object, in another pattern's tile, in an enabled mask it writes, in a symbol, in a graphic in type
-/// and in a brush. The tiles of a pattern that nothing uses, or only a hidden object, a disabled mask
-/// or the fill of a Repeater's boundary, stay as they are, and so do all of them in other exports and
-/// in plain baking.
+/// and in a brush. The tiles of a pattern that nothing uses, or only a hidden object or fill, a stroke
+/// without a width, a disabled mask or the fill of a Repeater's boundary, stay as they are, and so do
+/// all of them in other exports and in plain baking.
 #[test]
 fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
     use craft_geom::Affine;
@@ -1618,7 +1640,22 @@ fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
         Node::new(NodeId(700), NodeKind::Repeat(spec))
     };
     let masked = || masked_square(702, patterned(703, "Tile"), false);
+    let stroked = |id: u64, width: f64| {
+        let mut n = patterned(id, "None");
+        n.appearance = Appearance::basic(Paint::None, vectorcraft_doc::pattern::pattern_paint("Tile"), width).into();
+        n
+    };
+    let hidden_fill = |id: u64| {
+        let mut n = patterned(id, "Tile");
+        n.appearance.fill_mut().unwrap().visible = false;
+        n
+    };
+    let blend = |a: Node, b: Node| Node::new(NodeId(700), NodeKind::Blend { children: vec![Arc::new(a), Arc::new(b)], spec: Default::default() });
     for (what, n, used) in [
+        ("a stroke", stroked(700, 1.0), true),
+        ("a stroke without a width", stroked(700, 0.0), false),
+        ("a hidden fill", hidden_fill(700), false),
+        ("a hidden fill in a blend", blend(hidden_fill(701), patterned(702, "None")), true),
         ("a Repeater's copies", repeater(patterned(701, "Tile"), patterned(702, "None"), false), true),
         ("a Repeater's boundary", repeater(patterned(701, "None"), patterned(702, "Tile"), false), false),
         ("a clipped Repeater's boundary", repeater(patterned(701, "None"), patterned(702, "Tile"), true), false),

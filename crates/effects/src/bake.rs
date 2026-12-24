@@ -511,7 +511,7 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
             && (written.clear || n.opacity > 0.0)
             && (is_undistorted_group(n)
                 || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
-                || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
+                || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&symbol_overrides::root_shown(&m.art), written))))
     }
     let art = crate::live::expand_live_deep_marked(doc, n, placed);
     let copies = if is_undistorted_group(&art) {
@@ -756,10 +756,12 @@ impl Placing {
                 || n.children().is_some_and(|ch| for_members(n, || ch.iter().any(|c| self.bakes_in(c, true)))))
     }
 
-    /// Is the art of `n`'s opacity mask baked? A disabled mask and a ruler guide's mask are not.
+    /// Is the art of `n`'s opacity mask baked? A disabled mask and a ruler guide's mask are not. The
+    /// root of a mask's art is drawn even when it is hidden.
     fn bakes_mask(&self, n: &Node) -> bool {
         let baked = |art: &Node| (self.layers.masks && !unwritten(art) && needs_bake(art)) || self.bakes_in(art, true);
-        !n.is_ruler_guide() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && with_blend(false, || baked(&m.art)))
+        !n.is_ruler_guide()
+            && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && with_blend(false, || baked(&symbol_overrides::root_shown(&m.art))))
     }
 
     /// The art baked for `key` before, for one more object with that mask, with the objects placed
@@ -783,7 +785,8 @@ impl Placing {
 /// `art`, the art of an opacity mask, baked (`None` = unchanged). Objects that share a mask, as the
 /// parts a clipping path paints do, share the baked art, so writers still tell that they share it
 /// ([`vectorcraft_doc::OpacityMask::shared_by`]) and masks nested in one another are not baked for
-/// each part again. Art baked with an instance left out for its size or depth is not kept.
+/// each part again. Art baked with an instance left out for its size or depth is not kept. A hidden
+/// root is baked as the shown one that a mask draws, and stays hidden.
 fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
     let key = (Arc::as_ptr(art) as usize, INSTANCE_DEPTH.with(|c| c.get()), IN_REPEATER.with(|c| c.get()));
@@ -792,7 +795,7 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     }
     let counts = || (PLACED_NODES.with(|c| c.get()), LEFT_OUT.with(|c| c.get()), REPEATER_LEFT.with(|c| c.get()).unwrap_or_default());
     let (placed, left_out, left) = counts();
-    let baked = with_blend(false, || bake_node(d, art)).map(Arc::new);
+    let baked = with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art))).map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
     let after = counts();
     if after.1 == left_out {
         let kept = BakedMask {
@@ -836,7 +839,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
     #[derive(Clone, Copy, PartialEq)]
     enum Hidden {
         LeftOut,
-        /// The root of a symbol's art is.
+        /// The root of a symbol's art and of a mask's is.
         Root,
         /// So is what a blend holds: its steps can show it.
         InBlend,
@@ -883,12 +886,17 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         if let NodeKind::Text(t) = &n.kind {
             t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| drawn(&mut stack, false, i.symbol.as_str(), level + 1));
         }
-        for paint in node_paints(n).chain(override_paints(n)) {
+        let members = if hidden == Hidden::InBlend || matches!(n.kind, NodeKind::Blend { .. }) { Hidden::InBlend } else { Hidden::LeftOut };
+        // Hidden fills and strokes and strokes without a width are not written, except that the steps
+        // of a blend can show them. The object's own fills and strokes come first in `node_paints`.
+        let items = &n.appearance.items;
+        let written = |i: usize| members == Hidden::InBlend || items.get(i).is_none_or(paints);
+        let own = node_paints(n).enumerate().filter(|(i, _)| written(*i)).map(|(_, paint)| paint);
+        for paint in own.chain(override_paints(n)) {
             if let Paint::Pattern { pattern, .. } = paint {
                 drawn(&mut stack, true, pattern.as_str(), level + 1);
             }
         }
-        let members = if hidden == Hidden::InBlend || matches!(n.kind, NodeKind::Blend { .. }) { Hidden::InBlend } else { Hidden::LeftOut };
         // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
         let (children, clip) = match &n.kind {
             NodeKind::Repeat(r) => {
@@ -904,7 +912,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             let deepest = masked.entry(Arc::as_ptr(&m.art)).or_default();
             if level > *deepest {
                 *deepest = level;
-                stack.push((&*m.art, level, Hidden::LeftOut));
+                stack.push((&*m.art, level, Hidden::Root));
             }
         }
     }
