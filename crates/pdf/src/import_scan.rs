@@ -466,9 +466,9 @@ pub(crate) struct Scan<'p> {
     /// How the text shown before each of [`Self::paints`] (since the one before it) overprints,
     /// and last the text after them all: one more entry than `paints`.
     pub texts: Vec<TextOverprint>,
-    /// The text knockout of the text before each of [`Self::paints`], counted as [`Self::texts`] is.
-    /// Told only where some of that text shows what is below it.
-    text_knockout: Changes<TextKnockout>,
+    /// The see-through, blended and masked text before each of [`Self::paints`], counted as
+    /// [`Self::texts`] is. Told only where there is some.
+    see_through_text: Changes<SeeThroughText>,
     /// Something on the page overprints (when nothing does, the overprint flags in `paints` and
     /// `texts` aren't read).
     pub overprints: bool,
@@ -654,9 +654,9 @@ fn nested_image_note(mixed: bool, other: bool) -> Option<&'static str> {
 }
 
 impl Scan<'_> {
-    /// The text knockout of the see-through, blended or masked text before the `k`-th path.
-    pub fn text_knockout(&self, k: usize) -> TextKnockout {
-        self.text_knockout.at(k)
+    /// The see-through, blended or masked text before the `k`-th path.
+    pub fn see_through_text(&self, k: usize) -> SeeThroughText {
+        self.see_through_text.at(k)
     }
 
     /// The colorant names of the ink the walk found `at` painted in: a path's, or the fills' (the
@@ -774,6 +774,21 @@ pub(crate) enum TextKnockout {
     Mixed,
 }
 
+/// The text shown between two painted paths that shows what is below it (see-through, blended or
+/// masked).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SeeThroughText {
+    pub knockout: TextKnockout,
+    /// All of it is of one text object (`BT` to `ET`).
+    pub one_object: bool,
+    /// So is the opaque text shown with it.
+    pub with_opaque: bool,
+    /// Some of it is both filled and stroked (`Tr` 2 or 6).
+    pub fill_stroke: bool,
+    /// Some of it is stroked and not filled (`Tr` 1 or 5).
+    pub stroke_only: bool,
+}
+
 /// This tracks overprint parameters (ISO 32000-1 §8.6.7; `OP`, `op` and `OPM` in Table 58),
 /// fill and stroke inks, and transfer functions for images.
 #[derive(Clone, Default)]
@@ -831,16 +846,20 @@ fn blends(d: &Dict<'_>) -> bool {
 }
 
 impl State<'_> {
-    /// Does text shown now paint so that what is below it shows: see-through, blended or masked?
-    fn text_composites(&self) -> bool {
-        // What the text rendering mode paints, whether or not it clips too. As in the interpreter,
-        // one it doesn't know fills.
-        let (fills, strokes) = match self.images.text_mode {
+    /// Does text shown now fill, and does it stroke, whether or not it clips too? As in the
+    /// interpreter, a text rendering mode it doesn't know fills.
+    fn text_paints(&self) -> (bool, bool) {
+        match self.images.text_mode {
             3 | 7 => (false, false),
             1 | 5 => (false, true),
             2 | 6 => (true, true),
             _ => (true, false),
-        };
+        }
+    }
+
+    /// Does text shown now paint so that what is below it shows: see-through, blended or masked?
+    fn text_composites(&self) -> bool {
+        let (fills, strokes) = self.text_paints();
         let [fill, stroke] = self.see_through;
         (fills || strokes) && (self.blended || self.images.mask.is_some() || (fills && fill) || (strokes && stroke))
     }
@@ -1151,9 +1170,15 @@ pub(crate) struct Walker<'w, 'p> {
     transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
     text: TextOverprint,
-    /// The text knockout of the text since the last painted path that shows what is below it
-    /// (`None`: there is none).
-    text_knockout: Option<TextKnockout>,
+    /// The text since the last painted path that shows what is below it, and the text object
+    /// ([`Self::text_object`]) of the last of it (`None`: there is none).
+    see_through_text: Option<(SeeThroughText, usize)>,
+    /// The text object of the last text painted since the last painted path, and whether all of that
+    /// text is of it (`None`: there is none).
+    painted_text: Option<(usize, bool)>,
+    /// How many text objects began or ended so far: the text shown while it stays the same is of
+    /// one.
+    text_object: usize,
     /// The inks of the text shown since the last painted path: of its fills, of its strokes.
     text_inks: [RunInk; 2],
     /// The index in [`Scan::inks`] of each list of colorant names.
@@ -1639,11 +1664,12 @@ impl<'p> Walker<'_, 'p> {
         self.inks_cut |= !self.out.text_inks.set(k, std::mem::take(&mut self.text_inks).map(RunInk::ink));
     }
 
-    /// Keep the text knockout of the text before the `k`-th path ([`Scan::text_knockout`]). Past
+    /// Keep what the text before the `k`-th path is ([`Scan::see_through_text`]). Past
     /// [`MAX_INK_CHANGES`] changes the last one kept stands.
     fn end_text_run(&mut self, k: usize) {
-        if let Some(knockout) = self.text_knockout.take() {
-            self.out.text_knockout.set(k, knockout);
+        let one_object = self.painted_text.take().is_some_and(|(_, one)| one);
+        if let Some((text, _)) = self.see_through_text.take() {
+            self.out.see_through_text.set(k, SeeThroughText { with_opaque: one_object, ..text });
         }
     }
 
@@ -1668,10 +1694,28 @@ impl<'p> Walker<'_, 'p> {
         self.overprinting(s.fill || s.stroke);
         let now = TextOverprint::All { fill: s.fill, stroke: s.stroke };
         self.text = if self.text == TextOverprint::None || self.text == now { now } else { TextOverprint::Mixed };
+        let (fills, strokes) = s.text_paints();
+        if fills || strokes {
+            let one = self.painted_text.is_none_or(|(object, one)| one && object == self.text_object);
+            self.painted_text = Some((self.text_object, one));
+        }
         // Only text that shows what is below it can composite with itself.
         if s.text_composites() {
-            let now = s.text_knockout;
-            self.text_knockout = Some(if self.text_knockout.is_none_or(|k| k == now) { now } else { TextKnockout::Mixed });
+            let now = SeeThroughText {
+                knockout: s.text_knockout,
+                one_object: true,
+                with_opaque: true,
+                fill_stroke: fills && strokes,
+                stroke_only: strokes && !fills,
+            };
+            let text = self.see_through_text.map_or(now, |(before, object)| SeeThroughText {
+                knockout: if before.knockout == now.knockout { now.knockout } else { TextKnockout::Mixed },
+                one_object: before.one_object && object == self.text_object,
+                with_opaque: true,
+                fill_stroke: before.fill_stroke || now.fill_stroke,
+                stroke_only: before.stroke_only || now.stroke_only,
+            });
+            self.see_through_text = Some((text, self.text_object));
         }
         // Text painted with a pattern isn't followed, so only the color spaces' inks count.
         for (run, inks) in self.text_inks.iter_mut().zip(s.inks) {
@@ -2446,6 +2490,9 @@ impl<'p> Walker<'_, 'p> {
                 let ink = shading.and_then(|dict| self.shading_ink(&dict.get::<Object<'_>>(b"Shading")?));
                 self.set_pattern(stroke, ink);
             }
+            if matches!(op, TypedInstruction::BeginText(_) | TypedInstruction::EndText(_)) {
+                self.text_object = self.text_object.saturating_add(1);
+            }
             match op {
                 TypedInstruction::BeginMarkedContentWithProperties(bdc) => {
                     let group = if let Some((dict, id)) = marked_content_oc(bdc.1, res) {
@@ -2974,7 +3021,9 @@ pub(crate) fn walk_page<'w, 'p>(
         transfer_seen: false,
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
-        text_knockout: None,
+        see_through_text: None,
+        painted_text: None,
+        text_object: 0,
         text_inks: [RunInk::None; 2],
         ink_index: HashMap::new(),
         inks_cut: false,

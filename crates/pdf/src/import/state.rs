@@ -4,7 +4,7 @@ use super::{
     LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
-use crate::import_scan::{ImageScope, TextKnockout};
+use crate::import_scan::{ImageScope, TextKnockout, hash128};
 use vectorcraft_doc::MAX_COORD;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
@@ -62,7 +62,19 @@ pub(super) struct GlyphRun {
     pub(super) stroke: Option<StrokeProps>,
     pub(super) scale: f64,
     pub(super) overprint: bool,
+    pub(super) text: GlyphText,
+}
+
+/// What the page's walk tells of the text a glyph kept as an outline belongs to
+/// ([`Builder::glyph_text`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GlyphText {
     pub(super) knockout: TextKnockout,
+    /// Glyphs that have the same number here are of one text object. `None`: it isn't told.
+    pub(super) object: Option<usize>,
+    /// The text is stroked only where it is filled too: a stroke over a glyph's outline is of the
+    /// operator that filled it.
+    pub(super) fill_stroke: bool,
 }
 
 impl GlyphRun {
@@ -85,20 +97,122 @@ impl GlyphRun {
     }
 }
 
-/// `glyphs` with those next to each other that are drawn alike in one path. When what is below them
-/// shows (`composites`), glyphs whose contours turn opposite ways (two fonts) don't share a path: it
-/// would have a hole where they overlap.
-pub(super) fn join_alike(glyphs: Vec<GlyphRun>, composites: bool) -> Vec<GlyphRun> {
-    let mut runs: Vec<GlyphRun> = vec![];
-    let mut turns = false;
-    for g in glyphs {
-        let before = std::mem::replace(&mut turns, kurbo::Shape::area(&g.path) > 0.0);
-        match runs.last_mut() {
-            Some(r) if r.draws_as(&g) && (before == turns || !composites) => r.path.extend(g.path.iter()),
-            _ => runs.push(g),
+/// Glyphs kept as outlines that are one element of the page: in text knockout a later one replaces an
+/// earlier one where they overlap.
+pub(super) struct TextElement {
+    /// Tells it from the others: they are in the order of their numbers.
+    id: usize,
+    /// The glyphs, those next to each other that are drawn alike in one path.
+    pub(super) runs: Vec<GlyphRun>,
+    /// The contours of the last glyph have a positive area.
+    turns: bool,
+    /// They are of a line of type: under a soft mask each path is masked on its own.
+    pub(super) line: bool,
+}
+
+/// The glyphs kept as outlines that are still to be written, so that the strokes of a
+/// text-showing operator, which the reader draws after all its fills, still find them.
+#[derive(Default)]
+pub(super) struct KeptGlyphs {
+    pub(super) elements: Vec<TextElement>,
+    /// How many elements were started.
+    started: usize,
+    /// The [`TextElement::id`] of the element that last filled each outline ([`outline_key`]). One
+    /// merged into another ([`Self::merge_from`]) stands for it.
+    fills: HashMap<u128, usize>,
+    /// The index of the last element with a stroke.
+    stroked: usize,
+    /// Type was drawn since the last glyph.
+    closed: bool,
+}
+
+impl KeptGlyphs {
+    /// Glyph `g` starts an element, of a `line` of type or not.
+    pub(super) fn start(&mut self, g: GlyphRun, line: bool) {
+        self.elements.push(TextElement { id: self.started, runs: vec![], turns: false, line });
+        self.started += 1;
+        self.join(g, false);
+    }
+
+    /// Glyph `g` goes into the last element. When what is below it shows (`composites`), it doesn't
+    /// share a path with a glyph whose contours turn the opposite way (another font's): the path
+    /// would have a hole where they overlap.
+    pub(super) fn join(&mut self, g: GlyphRun, composites: bool) {
+        let at = self.elements.len().saturating_sub(1);
+        let Some(e) = self.elements.last_mut() else { return };
+        self.closed = false;
+        if g.stroke.is_none() {
+            self.fills.insert(outline_key(&g.path), e.id);
+        } else {
+            self.stroked = at;
+        }
+        let before = std::mem::replace(&mut e.turns, kurbo::Shape::area(&g.path) > 0.0);
+        match e.runs.last_mut() {
+            Some(r) if r.draws_as(&g) && (before == e.turns || !composites) => r.path.extend(g.path.iter()),
+            _ => e.runs.push(g),
         }
     }
-    runs
+
+    /// Type is drawn after the glyphs kept so far: a glyph drawn like the last of them after it is
+    /// an element of its own.
+    pub(super) fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Is `g` drawn like the last glyph, with no type drawn between the two?
+    pub(super) fn continues(&self, g: &GlyphRun) -> bool {
+        !self.closed && self.last().is_some_and(|r| r.draws_as(g))
+    }
+
+    fn last(&self) -> Option<&GlyphRun> {
+        self.elements.last()?.runs.last()
+    }
+
+    /// Is `g` of the text object of the last glyph?
+    pub(super) fn same_object(&self, g: &GlyphRun) -> bool {
+        g.text.object.is_some() && self.last().is_some_and(|r| r.text.object == g.text.object)
+    }
+
+    /// The element whose fill of the same outline glyph `g` strokes, as the operator that filled it
+    /// or in the same text object. An operator draws no stroke between its fills, so it is none
+    /// before the last element with a stroke.
+    pub(super) fn filled(&self, g: &GlyphRun) -> Option<usize> {
+        if g.stroke.is_none() || !(g.text.fill_stroke || self.same_object(g)) {
+            return None;
+        }
+        let id = *self.fills.get(&outline_key(&g.path))?;
+        let at = self.elements.partition_point(|e| e.id <= id).checked_sub(1)?;
+        (at >= self.stroked).then_some(at)
+    }
+
+    /// The elements from the one at `at` on become one. An operator strokes its glyphs after it
+    /// filled them all, so those filled after the glyph a stroke goes over are of its operator too.
+    pub(super) fn merge_from(&mut self, at: usize) {
+        let mut later = self.elements.split_off(at.saturating_add(1).min(self.elements.len()));
+        if let Some(e) = self.elements.last_mut() {
+            for l in &mut later {
+                e.runs.append(&mut l.runs);
+                e.turns = l.turns;
+            }
+        }
+    }
+}
+
+/// Tells the outline `path` from others: glyphs of one font drawn at one place have the same.
+fn outline_key(path: &BezPath) -> u128 {
+    let point = |p: kurbo::Point| [p.x.to_bits(), p.y.to_bits()];
+    let elements: Vec<(u8, [[u64; 2]; 3])> = path
+        .elements()
+        .iter()
+        .map(|e| match *e {
+            PathEl::MoveTo(p) => (0, [point(p), [0; 2], [0; 2]]),
+            PathEl::LineTo(p) => (1, [point(p), [0; 2], [0; 2]]),
+            PathEl::QuadTo(a, p) => (2, [point(a), point(p), [0; 2]]),
+            PathEl::CurveTo(a, b, p) => (3, [point(a), point(b), point(p)]),
+            PathEl::ClosePath => (4, [[0; 2]; 3]),
+        })
+        .collect();
+    hash128(&elements)
 }
 
 /// Can the ink of one of `runs` lie over that of one before it? Each is compared to the box round
@@ -173,7 +287,8 @@ pub(super) struct Builder<'p> {
     pub(super) shared_pages: bool,
     /// The artboards take the bounds of their art ([`super::CropTo::Bounding`]), a clip's box included.
     pub(super) fits_art: bool,
-    pub(super) glyphs: Option<GlyphRun>,
+    /// The glyphs kept as outlines since anything else was written ([`Builder::write_glyphs`]).
+    pub(super) glyphs: KeptGlyphs,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) text: Option<TextLine>,
     /// The glyphs of the open line of type (`text`) that show, each as the outline it would be
@@ -538,22 +653,59 @@ pub(super) fn resize_alpha(a: &LumaData, w: u32, h: u32) -> Vec<u8> {
 mod glyph_run_tests {
     use super::*;
 
+    /// A half-opaque square glyph 10 wide at `x`, of text that is filled and stroked.
+    fn glyph(x: f64, stroke: Option<StrokeProps>) -> GlyphRun {
+        let path = kurbo::Shape::to_path(&Rect::new(x, 0.0, x + 10.0, 10.0), 0.1);
+        let text = GlyphText { fill_stroke: true, ..Default::default() };
+        GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke, scale: 1.0, overprint: false, text }
+    }
+
     /// Two glyphs drawn alike whose contours turn opposite ways would cancel out where they overlap
     /// in one path: see-through ones stay two. Those that turn the same way are one.
     #[test]
     fn see_through_glyphs_that_turn_opposite_ways_do_not_share_a_path() {
-        let glyph = |x: f64, reversed: bool| {
-            let r = Rect::new(x, 0.0, x + 10.0, 10.0);
-            let path = kurbo::Shape::to_path(&r, 0.1);
-            let path = if reversed { path.reverse_subpaths() } else { path };
-            GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke: None, scale: 1.0, overprint: false, knockout: TextKnockout::On }
+        let runs = |reversed: bool, composites: bool| {
+            let mut second = glyph(5.0, None);
+            if reversed {
+                second.path = second.path.reverse_subpaths();
+            }
+            let mut kept = KeptGlyphs::default();
+            kept.start(glyph(0.0, None), false);
+            kept.join(second, composites);
+            assert_eq!(kept.elements.len(), 1);
+            kept.elements.remove(0).runs
         };
-        let runs = |reversed: bool, composites: bool| join_alike(vec![glyph(0.0, false), glyph(5.0, reversed)], composites);
         assert_eq!(runs(false, true).len(), 1);
         assert_eq!(runs(true, true).len(), 2);
         assert_eq!(runs(true, false).len(), 1);
         assert!(may_overlap(&runs(true, true)));
-        assert!(!may_overlap(&[glyph(0.0, false), glyph(10.0, false)]), "side by side");
+        assert!(!may_overlap(&[glyph(0.0, None), glyph(10.0, None)]), "side by side");
+    }
+
+    /// An operator that fills three lines and then strokes them makes one element of them, from the
+    /// line its first stroke goes over on. A line filled before the operator stays apart, and no
+    /// stroke goes over it once the operator's strokes are drawn.
+    #[test]
+    fn the_strokes_of_an_operator_join_all_the_lines_it_filled() {
+        let stroke = |x: f64| glyph(x, Some(StrokeProps::default()));
+        let mut kept = KeptGlyphs::default();
+        for x in [0.0, 20.0, 40.0, 60.0] {
+            kept.start(glyph(x, None), true);
+        }
+        assert_eq!(kept.filled(&stroke(80.0)), None, "no glyph is filled there");
+        assert_eq!(kept.filled(&glyph(20.0, None)), None, "a fill goes over none");
+        assert_eq!(kept.filled(&stroke(20.0)), Some(1));
+        kept.merge_from(1);
+        kept.join(stroke(20.0), true);
+        assert_eq!(kept.filled(&stroke(60.0)), Some(1), "the lines after it are in its element");
+        assert_eq!(kept.filled(&stroke(0.0)), None, "filled before the operator");
+        kept.start(glyph(100.0, None), true);
+        assert_eq!(kept.filled(&stroke(60.0)), Some(1), "not in the element started since");
+        assert_eq!(kept.filled(&stroke(100.0)), Some(2));
+        kept.elements.pop();
+        let runs: Vec<Vec<(f64, bool)>> =
+            kept.elements.iter().map(|e| e.runs.iter().map(|r| (kurbo::Shape::bounding_box(&r.path).x0, r.stroke.is_some())).collect()).collect();
+        assert_eq!(runs, [vec![(0.0, false)], vec![(20.0, false), (40.0, false), (60.0, false), (20.0, true)]]);
     }
 }
 

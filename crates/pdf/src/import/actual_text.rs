@@ -211,7 +211,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: look.overprint_stroke,
-                glyph: glyph_run(o, m, drawn.clone(), opacity, scale, overprint, self.text_knockout(opacity)),
+                glyph: glyph_run(o, m, drawn.clone(), opacity, scale, overprint, self.glyph_text(opacity)),
                 actual: true,
                 first: (0, 0),
             };
@@ -219,7 +219,8 @@ impl Builder<'_> {
                 return true;
             }
         }
-        self.flush_glyphs();
+        self.settle_strokes();
+        self.glyphs.close();
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
         if stroking {
             self.end_fills();
@@ -315,7 +316,8 @@ impl Builder<'_> {
 
     /// A Type 3 glyph under an active ActualText span.
     pub(super) fn actual_type3_glyph(&mut self, key: u128, at: Placement, look: Look, opacity: f32, advance: f64) -> bool {
-        self.flush_glyphs();
+        self.settle_strokes();
+        self.glyphs.close();
         self.flush_type3();
         if let (Some(stroke), Some(line)) = (&look.stroke, &mut self.text)
             && look.fill.is_none()

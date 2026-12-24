@@ -147,7 +147,6 @@ impl<'a> Device<'a> for Builder<'_> {
     fn set_blend_mode(&mut self, blend_mode: craft::pdf::interpret::BlendMode) {
         let b = blend(blend_mode);
         if b != self.blend {
-            self.flush_glyphs();
             self.flush_text();
             self.blend = b;
         }
@@ -158,7 +157,7 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
-        self.flush_glyphs();
+        self.settle_strokes();
         self.flush_type3();
         let walked = self.walked(false);
         // Check the actual stroke before trying to join it to a preceding text fill. That
@@ -359,20 +358,12 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.type_glyph(o, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
-                // A line kept as outlines leaves them open: this glyph joins them.
+                // A line kept as outlines leaves them open: this glyph can join them.
                 self.end_text();
                 let mut path = o.outline();
                 path.apply_affine(transform * glyph_transform);
                 let (paint, opacity) = self.paint(paint, stroke.is_some(), self.walked(true));
-                let g = GlyphRun { path, paint, opacity, stroke, scale, overprint, knockout: self.text_knockout(opacity) };
-                if self.composites_apart(g.knockout) {
-                    self.push_apart(g);
-                } else if let Some(r) = self.glyphs.as_mut().filter(|r| r.draws_as(&g)) {
-                    r.path.extend(g.path.iter());
-                } else {
-                    self.flush_glyphs();
-                    self.glyphs = Some(g);
-                }
+                self.outline_glyph(GlyphRun { path, paint, opacity, stroke, scale, overprint, text: self.glyph_text(opacity) });
                 self.warn(OUTLINED_TEXT_NOTE);
             }
             Glyph::Type3(t3) => {
@@ -385,7 +376,6 @@ impl<'a> Device<'a> for Builder<'_> {
                 if self.type_type3_glyph(t3, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
-                self.flush_glyphs();
                 self.flush_text();
                 let cache_key = craft::pdf::interpret::CacheKey::cache_key(t3.as_ref());
                 let scope = Some(ImageScope::Type3(cache_key));
@@ -400,7 +390,6 @@ impl<'a> Device<'a> for Builder<'_> {
     }
 
     fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
-        self.flush_glyphs();
         self.flush_type3();
         self.flush_text();
         match image {

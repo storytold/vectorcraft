@@ -304,14 +304,23 @@ fn twice_covered(d: &Document) -> usize {
     vectorcraft_testkit::raster::render_artboard(d).count(|p| p[1] < 110)
 }
 
+/// Starts a text object where [`page`] does, after what is set before it: a graphics state with
+/// `TK` can't be set within one.
+const BEGIN: &str = "BT /F1 40 Tf 20 100 Td";
+
+/// `bytes` opened as type where it can be (`TextAs::Text`), and with all glyphs as outlines.
+fn both_ways(bytes: &[u8]) -> [Document; 2] {
+    [TextAs::Text, TextAs::Outlines].map(|text_as| import_with_report(bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document)
+}
+
 /// The glyphs of a text object are one element in text knockout, on unless the file turns it off
 /// (`TK` false): see-through ones do not composite where they overlap. Drawn alike they are one
 /// path, whether one operator shows them or several. With knockout off each is a path of its own.
 #[test]
 fn outlined_translucent_glyphs_composite_only_with_text_knockout_off() {
     // The second Ka starts 12 pt back, over the first.
-    let several = |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs {} Tj [300 {}] TJ {} Tj", id(KA), id(KA), id(SIGN_I));
-    let one = |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs [{} 300 {}{}] TJ", id(KA), id(KA), id(SIGN_I));
+    let several = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg /G gs {BEGIN} {} Tj [300 {}] TJ {} Tj", id(KA), id(KA), id(SIGN_I));
+    let one = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg /G gs {BEGIN} [{} 300 {}{}] TJ", id(KA), id(KA), id(SIGN_I));
     for (tk, paths) in [("", 1), ("/TK true", 1), ("/TK false", 3)] {
         let state = format!("/ExtGState << /G << /ca 0.5 {tk} >> >>");
         for bytes in [page_with(several, &state, &[], None), page_with(one, &state, &[], None)] {
@@ -330,10 +339,91 @@ fn outlined_translucent_glyphs_composite_only_with_text_knockout_off() {
     }
 }
 
+/// The strokes of see-through glyphs replace the fills below them (`Tr` 2), which the reader draws
+/// first: both are in one knockout group for each text object. With knockout off each fill and each
+/// stroke is a path of its own.
+#[test]
+fn outlined_translucent_glyphs_filled_and_stroked_do_not_show_the_fill_through_the_stroke() {
+    let set = "1 0 0 rg 0 0 1 RG 4 w 2 Tr /G gs";
+    let text = |id: &dyn Fn(char) -> String| format!("[{}{}{}] TJ", id(KA), id(KA), id(SIGN_I));
+    let one = |id: &dyn Fn(char) -> String| format!("ET {set} {BEGIN} {}", text(id));
+    let two = |id: &dyn Fn(char) -> String| format!("ET {set} {BEGIN} {} ET BT /F1 40 Tf 20 40 Td {}", text(id), text(id));
+    for stroke in [0.5, 0.25] {
+        let state = |tk: &str| format!("/ExtGState << /G << /ca 0.5 /CA {stroke} {tk} >> >>");
+        for (bytes, objects) in [(page_with(one, &state(""), &[], None), 1), (page_with(two, &state(""), &[], None), 2)] {
+            for d in both_ways(&bytes) {
+                assert_eq!(texts(&d), [""; 0], "{stroke}");
+                assert_eq!(outlines(&d), 2 * objects, "{stroke}: the fills and the strokes");
+                assert_eq!(knockout_groups(&d), vec![(BlendMode::Normal, false, 2); objects], "{stroke}");
+                assert_eq!(twice_covered(&d), 0, "{stroke}: the fill doesn't show through the stroke");
+            }
+        }
+        for d in both_ways(&page_with(one, &state("/TK false"), &[], None)) {
+            assert_eq!((outlines(&d), knockout_groups(&d)), (6, vec![]), "{stroke}");
+            assert!(twice_covered(&d) > 0, "{stroke}");
+        }
+    }
+}
+
+/// An operator whose kerning goes back far draws two lines, and strokes both after it filled both:
+/// the fills and the strokes of the two are one knockout group.
+#[test]
+fn outlined_translucent_lines_filled_and_stroked_by_one_operator_are_one_group() {
+    // The second line starts 80 pt back from the end of the first (50 pt long) and ends over its start.
+    let ops = |id: &dyn Fn(char) -> String| {
+        let glyphs = [KA, KA, SIGN_I].map(id).concat();
+        format!("ET 1 0 0 rg 0 0 1 RG 4 w 2 Tr /G gs BT /F1 40 Tf 150 100 Td [{glyphs} 2000 {glyphs}] TJ")
+    };
+    let d = open(&page_with(ops, "/ExtGState << /G << /ca 0.5 /CA 0.5 >> >>", &[], None)).document;
+    assert_eq!(texts(&d), [""; 0]);
+    assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 3)], "the fills of each line, and the strokes");
+    assert_eq!(outlines(&d), 3);
+    assert_eq!(twice_covered(&d), 0);
+}
+
+/// Text stroked over the same text filled in another text object composites with it: the two are not
+/// one element, with other text filled and stroked after them (`Tr` 2) or not.
+#[test]
+fn outlined_translucent_text_stroked_in_another_text_object_composites() {
+    let text = |id: &dyn Fn(char) -> String| format!("[{}{}{}] TJ", id(KA), id(KA), id(SIGN_I));
+    for (after, paths) in [("", 2), ("ET BT /F1 40 Tf 20 40 Td 2 Tr", 4)] {
+        let ops = |id: &dyn Fn(char) -> String| {
+            let more = if after.is_empty() { String::new() } else { format!("{after} {}", text(id)) };
+            format!("ET 1 0 0 rg 0 0 1 RG 4 w /G gs {BEGIN} {} ET {BEGIN} 1 Tr {} {more}", text(id), text(id))
+        };
+        for d in both_ways(&page_with(ops, "/ExtGState << /G << /ca 0.5 /CA 0.5 >> >>", &[], None)) {
+            assert_eq!((outlines(&d), knockout_groups(&d)), (paths, vec![]), "{after}");
+            assert!(twice_covered(&d) > 0, "{after}");
+        }
+    }
+}
+
+/// In a file opened as outlines, see-through glyphs in two colors knock each other out within one
+/// text object, and composite across two.
+#[test]
+fn translucent_glyphs_opened_as_outlines_in_two_colors_knock_out_within_a_text_object() {
+    let ops = |between: &'static str| {
+        move |id: &dyn Fn(char) -> String| format!("ET /G gs 1 0 0 rg {BEGIN} {} Tj {between} 0 0 1 rg {} Tj", id(KA), id(KA))
+    };
+    let open = |between| {
+        let bytes = page_with(ops(between), "/ExtGState << /G << /ca 0.5 >> >>", &[], None);
+        let [_, d] = both_ways(&bytes);
+        d
+    };
+    // The second Ka starts 8 pt after the first, over it.
+    let d = open("8 0 Td");
+    assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![(BlendMode::Normal, false, 2)]));
+    assert_eq!(twice_covered(&d), 0);
+    let d = open("ET BT /F1 40 Tf 28 100 Td");
+    assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![]));
+    assert!(twice_covered(&d) > 0);
+}
+
 /// Opaque glyphs cover each other either way: `TK` false leaves them one path.
 #[test]
 fn outlined_opaque_glyphs_are_one_path_with_text_knockout_off() {
-    let bytes = page_with(|id| format!("/G gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), "/ExtGState << /G << /TK false >> >>", &[], None);
+    let ops = |id: &dyn Fn(char) -> String| format!("ET /G gs {BEGIN} {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
+    let bytes = page_with(ops, "/ExtGState << /G << /TK false >> >>", &[], None);
     assert_eq!(outlines(&open(&bytes).document), 1);
 }
 
@@ -360,7 +450,7 @@ fn text_knockout_turned_off_ends_with_the_graphics_state() {
 #[test]
 fn text_knockout_that_changes_between_two_paths_is_on_with_a_warning() {
     let text = |id: &dyn Fn(char) -> String| format!("{} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
-    let ops = |id: &dyn Fn(char) -> String| format!("/A gs {} ET BT /F1 40 Tf 20 40 Td /G gs {}", text(id), text(id));
+    let ops = |id: &dyn Fn(char) -> String| format!("ET /A gs {BEGIN} {} ET /G gs BT /F1 40 Tf 20 40 Td {}", text(id), text(id));
     let warned = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("text knockout"));
     for (tk, paths) in [("false", 1 + 1), ("true", 1 + 1)] {
         let state = format!("/ExtGState << /A << /ca 0.5 /TK {tk} >> /G << /ca 0.5 /TK true >> >>");
@@ -375,7 +465,9 @@ fn text_knockout_that_changes_between_two_paths_is_on_with_a_warning() {
 #[test]
 fn outlined_translucent_glyphs_in_two_colors_knock_each_other_out() {
     let ops = |back: u32| {
-        move |id: &dyn Fn(char) -> String| format!("1 0 0 rg /G gs {} Tj 0 0 1 rg [{back} {}] TJ {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I))
+        move |id: &dyn Fn(char) -> String| {
+            format!("ET 1 0 0 rg /G gs {BEGIN} {} Tj 0 0 1 rg [{back} {}] TJ {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I))
+        }
     };
     let state = "/ExtGState << /G << /ca 0.5 >> >>";
     let d = open(&page_with(ops(300), state, &[], None)).document;
@@ -393,10 +485,25 @@ fn outlined_translucent_glyphs_in_two_colors_knock_each_other_out() {
     assert!(twice_covered(&d) > 0);
 }
 
-/// In a knockout group of the file, half-opaque glyphs of a text object replace all of the art below
-/// them in that group, as any element of it does: the red doesn't show through them.
+/// Opaque glyphs of a text object are replaced by the see-through ones over them too. Those of
+/// another text object show through.
 #[test]
-fn outlined_glyphs_in_a_knockout_group_replace_the_art_below_them() {
+fn opaque_glyphs_opened_as_outlines_are_knocked_out_by_see_through_ones_of_their_text_object() {
+    // Half-opaque blue over opaque red.
+    let mixed =
+        |d: &Document| vectorcraft_testkit::raster::render_artboard(d).count(|p| p[0].abs_diff(128) < 5 && p[1] < 5 && p[2].abs_diff(128) < 5);
+    for (between, groups) in [("8 0 Td /G gs", 1), ("ET /G gs BT /F1 40 Tf 28 100 Td", 0)] {
+        let ops = |id: &dyn Fn(char) -> String| format!("ET 1 0 0 rg {BEGIN} {} Tj {between} 0 0 1 rg {} Tj", id(KA), id(KA));
+        let [_, d] = both_ways(&page_with(ops, "/ExtGState << /G << /ca 0.5 >> >>", &[], None));
+        assert_eq!((outlines(&d), knockout_groups(&d)), (2, vec![(BlendMode::Normal, false, 2); groups]), "{between}");
+        assert_eq!(mixed(&d) > 0, groups == 0, "{between}");
+    }
+}
+
+/// A page that draws a form, a knockout group: `ops` over a red box, with `state` as `/G`, after
+/// `clip`, and the page's font. The form's box is smaller than the page. Object
+/// `first_extra(1) + 5` is a soft mask's form, dark on the left.
+fn knockout_form(state: &str, clip: &str, ops: impl Fn(&dyn Fn(char) -> String) -> String) -> Document {
     let font = TestFont::matra();
     FontDb::global().add_font(font.program.clone());
     let id = |c| format!("<{:04X}>", font.glyph(c).0);
@@ -404,23 +511,53 @@ fn outlined_glyphs_in_a_knockout_group_replace_the_art_below_them() {
     let n = first_extra(1);
     let form = stream(
         &format!(
-            "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /G << /ca 0.5 >> >> /Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /MatratestSans-Regular /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >> >> >>",
+            "/Type /XObject /Subtype /Form /BBox [-10 60 200 180] /Group << /S /Transparency /K true >> /Resources << /ExtGState << /G << {state} >> >> /Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /MatratestSans-Regular /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >> >> >>",
             n + 2,
             n + 3
         ),
-        &format!(
-            "1 0 0 rg 0 80 150 80 re f /G gs BT /F1 40 Tf 20 100 Td 0 1 0 rg {} Tj 0 0 1 rg [300 {}] TJ {} Tj {} Tj ET",
-            id(KA),
-            id(KA),
-            id(KA),
-            id(SIGN_I)
-        ),
+        &format!("1 0 0 rg 0 80 150 80 re f {clip} /G gs {BEGIN} {} ET", ops(&id)),
     );
-    let d = open(&page_with(|_| "ET /X0 Do BT".to_string(), &format!("/XObject << /X0 {} 0 R >>", n + 4), &[form], None)).document;
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>",
+        "0.2 g 0 0 50 200 re f 0.9 g 50 0 250 200 re f",
+    );
+    open(&page_with(|_| "ET /X0 Do BT".to_string(), &format!("/XObject << /X0 {} 0 R >>", n + 4), &[form, mask], None)).document
+}
+
+/// How many pixels of `d` are blue drawn on white at the opacity that leaves `rest` of the red and
+/// green.
+fn blue_on_white(d: &Document, rest: u8) -> usize {
+    vectorcraft_testkit::raster::render_artboard(d).count(|p| p[0].abs_diff(rest) < 5 && p[1].abs_diff(rest) < 5 && p[2] > 250)
+}
+
+/// In a knockout group of the file, half-opaque glyphs of a text object replace all of the art below
+/// them in that group, as any element of it does: the red doesn't show through them.
+#[test]
+fn outlined_glyphs_in_a_knockout_group_replace_the_art_below_them() {
+    let ops = |id: &dyn Fn(char) -> String| format!("0 1 0 rg {} Tj 0 0 1 rg [300 {}] TJ {} Tj {} Tj", id(KA), id(KA), id(KA), id(SIGN_I));
+    let d = knockout_form("/ca 0.5", "", ops);
     assert_eq!(outlines(&d), 2);
     assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 2); 2], "the file's group, and the glyphs' in it");
-    let half_blue = vectorcraft_testkit::raster::render_artboard(&d).count(|p| p[0].abs_diff(128) < 5 && p[1].abs_diff(128) < 5 && p[2] > 250);
-    assert!(half_blue > 0, "half-opaque blue on white, not on red");
+    assert!(blue_on_white(&d, 128) > 0, "half-opaque blue on white, not on red");
+}
+
+/// Fills and strokes at different opacities in a knockout group of the file are elements of that
+/// group: each replaces the art below it, the strokes the fills too. A clip that covers the page
+/// leaves them so, and a soft mask masks each.
+#[test]
+fn outlined_glyphs_filled_and_stroked_in_a_knockout_group_replace_the_art_below_them() {
+    let ops = |id: &dyn Fn(char) -> String| format!("0 1 0 rg 0 0 1 RG 4 w 2 Tr [{}{}{}] TJ", id(KA), id(KA), id(SIGN_I));
+    let state = "/ca 0.5 /CA 0.25";
+    for clip in ["", "0 0 300 200 re W n"] {
+        let d = knockout_form(state, clip, ops);
+        assert_eq!(outlines(&d), 2, "{clip}");
+        assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 3)], "{clip}: the box, the fills and the strokes");
+        assert!(blue_on_white(&d, 191) > 0, "{clip}: the strokes on white, not on red or green");
+    }
+    let mask = format!("{state} /SMask << /S /Luminosity /G {} 0 R >>", first_extra(1) + 5);
+    let d = knockout_form(&mask, "", ops);
+    assert_eq!((outlines(&d), masked_outlines(&d)), (2, 2));
+    assert_eq!(knockout_groups(&d), [(BlendMode::Normal, false, 3)]);
 }
 
 /// The knockout group of a text object counts as an object of the import, as its paths do. Without
@@ -447,7 +584,8 @@ fn outlined_glyphs_under_a_soft_mask_are_masked_once() {
     let group = stream("/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 300 200 re f");
     for (tk, paths) in [("", 1), ("/TK false", 3)] {
         let mask = format!("/ExtGState << /M << {tk} /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
-        let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, std::slice::from_ref(&group), None);
+        let ops = |id: &dyn Fn(char) -> String| format!("ET /M gs {BEGIN} {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
+        let bytes = page_with(ops, &mask, std::slice::from_ref(&group), None);
         let report = open(&bytes);
         assert_eq!(texts(&report.document), [""; 0], "{tk}");
         assert_eq!(outlines(&report.document), paths, "{tk}");
@@ -526,7 +664,8 @@ fn outlined_glyphs_under_a_varying_soft_mask_are_masked_as_one() {
     );
     for (tk, paths) in [("", 1), ("/TK false", 3)] {
         let mask = format!("/ExtGState << /M << {tk} /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
-        let bytes = page_with(|id| format!("/M gs {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I)), &mask, std::slice::from_ref(&group), None);
+        let ops = |id: &dyn Fn(char) -> String| format!("ET /M gs {BEGIN} {} Tj {} Tj {} Tj", id(KA), id(KA), id(SIGN_I));
+        let bytes = page_with(ops, &mask, std::slice::from_ref(&group), None);
         let report = open(&bytes);
         assert_eq!(texts(&report.document), [""; 0], "{tk}");
         assert_eq!(outlines(&report.document), paths, "{tk}");
