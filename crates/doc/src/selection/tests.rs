@@ -254,6 +254,61 @@ fn add_all_does_what_adding_each_does() {
     }
 }
 
+/// Adding objects whole clears the picks on them and on the paths inside them, and keeps the order
+/// of the selected objects, the picks on other paths, the key and the guides.
+#[test]
+fn add_all_whole_clears_the_picks_of_the_listed_objects_only() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let [path, other, group, inner] = std::array::from_fn(|_| d.alloc_id());
+    let node = |id| Node::path(id, rect(), crate::Appearance::default_art());
+    for n in [node(path), node(other), Node::group(group, vec![Arc::new(node(inner))])] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let picked = |s: &Selection| (s.anchors.keys().copied().collect::<Vec<_>>(), s.segments.keys().copied().collect::<Vec<_>>());
+    let mut start = Selection::default();
+    start.set([other, path, inner]);
+    for id in [path, other, inner] {
+        start.anchors.insert(id, BTreeSet::from([(0, 0), (0, 1)]));
+        start.segments.insert(id, BTreeSet::from([(0, 0)]));
+    }
+    start.key = Some(other);
+    start.guides = vec![NodeId(90)];
+    assert_eq!(start.with_picked_paths(&d), HashSet::from([layer, path, other, group, inner]));
+    let mut s = start.clone();
+    let lookups = crate::id_index::path_lookups();
+    s.add_all_whole(&d, [path, path]);
+    assert_eq!(crate::id_index::path_lookups(), lookups, "the picked paths are found together");
+    assert_eq!(s.objects, [other, path, inner]);
+    assert_eq!(picked(&s), (vec![other, inner], vec![other, inner]));
+    assert_eq!((s.key, s.guides.as_slice()), (Some(other), [NodeId(90)].as_slice()));
+    assert!(!s.is_part_selected(path) && s.is_part_selected(other));
+    // The group comes in whole, with the path picked inside it.
+    s.add_all_whole(&d, [group]);
+    assert_eq!(s.objects, [other, path, inner, group]);
+    assert_eq!(picked(&s), (vec![other], vec![other]));
+    let before = s.clone();
+    s.add_all_whole(&d, []);
+    assert_eq!(s, before, "no ids");
+}
+
+/// An object is selected in part by its symbol's object, its object on a path or its type path too.
+#[test]
+fn is_part_selected_covers_every_kind_of_part() {
+    let [id, other] = [1, 2].map(NodeId);
+    let mut part = [(); 3].map(|()| Selection::default());
+    part[0].set_symbol_part(id, vec![0]);
+    part[1].set_on_path_member(id, NodeId(3));
+    part[2].set_type_paths([id]);
+    for s in &part {
+        assert!(s.is_part_selected(id) && !s.is_part_selected(other), "{s:?}");
+    }
+    let mut whole = Selection::default();
+    whole.set([id]);
+    assert!(!whole.is_part_selected(id));
+}
+
 #[test]
 fn toggle_all_does_what_toggling_each_does() {
     for ids in id_streams() {

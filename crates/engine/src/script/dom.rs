@@ -2751,25 +2751,45 @@ fn item_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id))))
 }
 
+/// `selected = true` selects the object whole, as an assignment to the document's `selection` does,
+/// next to what is selected already; `false` deselects it with its direct-selected anchors and
+/// segments. A value that would change nothing runs no command.
 fn item_set_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "selected")?;
-    // Type selected by its type path alone reads as selected, and `true` selects the type itself,
-    // and with it any other type selected by its type path: a selection holds type paths only when
-    // every selected object is one.
+    // A selected object may be selected only in part: a path by its anchors or segments, a group by
+    // a path in it that is, type by its type path. `true` selects type itself, and with it any
+    // other type selected by its type path: a selection holds type paths only when every selected
+    // object is one.
     let same = with_doc(h, item.doc, |_, st| {
         let sel = &st.selection;
-        sel.objects.contains(&item.id) == on && !(on && sel.type_paths.contains(&item.id))
-    });
+        if sel.objects.contains(&item.id) != on || (on && sel.is_part_selected(item.id)) {
+            return Ok::<_, HostError>(false);
+        }
+        let picked = sel.anchors.len().max(sel.segments.len());
+        if !on || picked == 0 || !st.doc.node(item.id).is_some_and(|n| n.is_container()) {
+            return Ok(true);
+        }
+        // Looking for picked paths inside the object is charged by the number of picked paths.
+        h.charge_call(picked as u64)?;
+        Ok(!sel.with_picked_paths(&st.doc).contains(&item.id))
+    })?;
     if same {
         return Ok(Data::Undefined);
     }
     // Adding or removing the one object keeps how the others are selected (their direct-selected
     // anchors and segments, and the key object).
     let ids = if on { selection_ids(h, item.doc, arg(a, 0))? } else { vec![item.id] };
-    let id = if on { "select.add" } else { "select.toggle" };
-    on_doc(h, item.doc.uid, false, |h| command(h, id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    let (id, params) = selected_command(&ids, on);
+    on_doc(h, item.doc.uid, false, |h| command(h, id, &params))?;
     Ok(Data::Undefined)
+}
+
+/// The command and its params that add the objects `ids` to the selection, each selected whole
+/// (`on`), or deselect them, which are all selected.
+fn selected_command(ids: &[NodeId], on: bool) -> (&'static str, Value) {
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    if on { ("select.add", json!({"ids": ids, "whole": true})) } else { ("select.toggle", json!({"ids": ids})) }
 }
 
 /// Whether the object or layer `n` is an object slice.

@@ -2350,6 +2350,163 @@ fn setting_selected_keeps_how_the_other_objects_are_selected() {
     assert_eq!(sel.anchors.get(&a).cloned(), anchors, "the direct-selected anchors stay");
 }
 
+/// How many times the run ran each selection command.
+fn select_calls(report: &Value) -> Vec<(String, u64)> {
+    let commands = report["slowestCommands"].as_array().unwrap();
+    commands
+        .iter()
+        .map(|c| (c["id"].as_str().unwrap().to_string(), c["calls"].as_u64().unwrap()))
+        .filter(|(id, _)| id.starts_with("select."))
+        .collect()
+}
+
+/// `[a, b, c]`: `a` and `b` in "Layer 1" and `c` in a layer above it. The selection is `b`, the key
+/// object, then `a` by one anchor or one `segment`, then `c` by its first anchor, and a guide.
+fn partly_selected(segment: bool) -> (Session, [NodeId; 3]) {
+    let (mut s, a, b) = doc();
+    s.execute("layer.new", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "a"})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    if segment {
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    } else {
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    }
+    s.execute("select.anchors", &json!({"id": c.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.as_slice(), sel.key, sel.guides.len()), ([b, a, c].as_slice(), Some(b), 1));
+    assert!(sel.anchors.contains_key(&a) && sel.anchors.contains_key(&c));
+    assert_eq!(sel.segments.contains_key(&a), segment);
+    (s, [a, b, c])
+}
+
+/// `selected = true` and `hasSelectedArtwork = true` select a path that has only an anchor or a
+/// segment selected whole, in its place in the selection, and `false` deselects it with its picks.
+/// The other partly selected path, the key object and the guide stay.
+#[test]
+fn selecting_a_partly_selected_path_selects_it_whole() {
+    let item = "app.activeDocument.pageItems.getByName('a').selected";
+    let layer = "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork";
+    for segment in [false, true] {
+        for member in [item, layer] {
+            let setup = || partly_selected(segment);
+            let what = format!("segment: {segment}, {member}");
+            let (mut s, [a, b, c]) = setup();
+            let before = s.active().unwrap().selection.clone();
+            let (steps, start) = (undo_steps(&s), s.journal.len());
+            assert_eq!(log(&mut s, &format!("vc.log({member});")), [json!(true)], "{what}: a part reads as selected");
+            let r = run(&mut s, &format!("{member} = true;")).unwrap();
+            assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{what}");
+            let whole = s.active().unwrap().selection.clone();
+            assert_eq!(whole.objects, [b, a, c], "{what}");
+            assert!(!whole.anchors.contains_key(&a) && whole.segments.is_empty(), "{what}: {whole:?}");
+            assert_eq!(whole.anchors.get(&c), before.anchors.get(&c), "{what}");
+            assert_eq!((whole.key, &whole.guides), (Some(b), &before.guides), "{what}");
+            let r = run(&mut s, &format!("{member} = true;")).unwrap();
+            assert!(select_calls(&r).is_empty(), "{what}: it is whole already: {r}");
+            assert_eq!(s.active().unwrap().selection, whole, "{what}");
+            assert_eq!(undo_steps(&s), steps, "{what}: selecting is no undo step");
+            // The recorded commands give the same selection.
+            let (mut replay, _) = setup();
+            for (id, params) in s.journal.since(start) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(replay.active().unwrap().selection, whole, "{what}");
+            // Undoing a later edit brings the whole path back selected.
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.active().unwrap().selection, whole, "{what}");
+
+            let (mut s, _) = setup();
+            run(&mut s, &format!("{member} = false;")).unwrap();
+            let sel = &s.active().unwrap().selection;
+            // The layer holds `b` too.
+            assert_eq!(sel.objects, if member == item { vec![b, c] } else { vec![c] }, "{what}");
+            assert!(!sel.anchors.contains_key(&a) && sel.segments.is_empty(), "{what}: {sel:?}");
+            assert_eq!((sel.anchors.get(&c), &sel.guides), (before.anchors.get(&c), &before.guides), "{what}");
+            let r = run(&mut s, &format!("{member} = false;")).unwrap();
+            assert!(select_calls(&r).is_empty(), "{what}: {r}");
+        }
+    }
+}
+
+/// A group or compound path is selected whole with a path in it that has only an anchor selected.
+/// It reads as selected only when it is selected itself.
+#[test]
+fn selecting_a_group_selects_a_partly_selected_path_in_it_whole() {
+    for (make, item) in [("object.group", "groupItems[0]"), ("object.compoundPath.make", "compoundPathItems[0]")] {
+        let selected = format!("app.activeDocument.{item}.selected");
+        for member in [selected.as_str(), "app.activeDocument.layers[0].hasSelectedArtwork"] {
+            for held in [false, true] {
+                let what = format!("{member}, held: {held}");
+                let (mut s, a, b) = doc();
+                s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+                s.execute(make, &json!({})).unwrap();
+                let holder = &s.active().unwrap().doc.layers[0].children().unwrap()[0];
+                let (holder, path) = (holder.id, holder.children().unwrap()[0].id);
+                s.execute("select.set", &json!({"ids": if held { vec![holder.0] } else { vec![] }})).unwrap();
+                s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+                let sel = &s.active().unwrap().selection;
+                assert_eq!((sel.contains(holder), sel.anchors.len()), (held, 1), "{what}");
+                assert_eq!(log(&mut s, &format!("vc.log({selected});")), [json!(held)], "{what}");
+                let r = run(&mut s, &format!("{member} = true;")).unwrap();
+                assert_eq!(select_calls(&r), [("select.add".to_string(), 1)], "{what}");
+                let sel = &s.active().unwrap().selection;
+                assert_eq!(sel.objects, if held { [holder, path] } else { [path, holder] }, "{what}");
+                assert!(sel.anchors.is_empty(), "{what}: {sel:?}");
+                let r = run(&mut s, &format!("{member} = true;")).unwrap();
+                assert!(select_calls(&r).is_empty(), "{what}: {r}");
+            }
+        }
+    }
+}
+
+/// `selected = true` on a dynamic symbol instance selects the instance itself when only an object
+/// of its symbol's art is chosen in it.
+#[test]
+fn selecting_a_symbol_instance_ends_the_choice_of_an_object_in_it() {
+    for assign in ["app.activeDocument.pageItems[0].selected = true;", "app.activeDocument.layers[0].hasSelectedArtwork = true;"] {
+        let (mut s, a, b) = doc();
+        let made = s.execute("symbol.new", &json!({"name": "Pair", "ids": [a.0, b.0], "type": "dynamic"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        s.execute("symbol.instance.selectPart", &json!({"id": id.0, "path": [1]})).unwrap();
+        assert!(s.active().unwrap().selection.symbol_part.is_some());
+        run(&mut s, assign).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!((sel.objects.as_slice(), &sel.symbol_part), ([id].as_slice(), &None), "{assign}");
+    }
+}
+
+/// Assigning `true` to a selected group's `selected` is charged for the partly selected paths it
+/// looks through.
+#[test]
+fn selecting_a_group_again_charges_the_picked_paths_it_checks() {
+    let repeated = |mode: &str| {
+        let (mut s, a, b) = doc();
+        let ids: Vec<u64> = (0..200).map(|i| rect(&mut s, f64::from(i), 200.0, 1.0, 1.0).0).collect();
+        let group = s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [group]})).unwrap();
+        let anchors = if mode == "picked" { json!([[0, 0]]) } else { json!([[0, 0], [0, 1], [0, 2], [0, 3]]) };
+        let items: Vec<Value> = ids.iter().map(|id| json!({"id": id, "anchors": anchors})).collect();
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": "add"})).unwrap();
+        let picks = s.active().unwrap().selection.anchors.len();
+        assert_eq!(picks, if mode == "picked" { 200 } else { 0 });
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
+        let r = run(&mut s, "var g = app.activeDocument.groupItems[0]; for (var i = 0; i < 150; i++) g.selected = true;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        assert_eq!(s.active().unwrap().selection.anchors.len(), picks);
+        r
+    };
+    repeated("whole").unwrap();
+    let error = repeated("picked").unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
+}
+
 #[test]
 fn add_document_takes_only_a_document_preset() {
     let mut s = Session::new();
@@ -5799,6 +5956,20 @@ fn has_selected_artwork_checks_the_limit_only_for_art_it_adds() {
     s.active_mut().unwrap().selection.objects = vec![a; 10_000];
     let e = failure(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;");
     assert!(e.contains("at most 10000"), "{e}");
+}
+
+/// Selecting a partly selected path whole adds no object, so a selection at the limit takes it.
+#[test]
+fn has_selected_artwork_completes_a_partly_selected_path_at_the_limit() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]]})).unwrap();
+    let n = crate::script::dom::MAX_LISTED;
+    s.active_mut().unwrap().selection.objects = vec![a; n];
+    run(&mut s, "app.activeDocument.layers[0].hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.len(), sel.anchors.len()), (n, 0));
 }
 
 #[test]

@@ -4959,8 +4959,9 @@ through `$`:
   entry `[i]` gives. Each page item
   (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/) has `typename`, `parent`, `name`, `note` (the
   Attributes panel's note, trimmed as `attributes.set` trims it), `hidden`, `locked`, `selected` (assigning it adds
-  or removes only that object, as `select.add` and `select.toggle` do, and the other objects stay selected as they
-  were), `opacity` (0 to
+  or removes only that object, as `select.add` with `whole: true` and `select.toggle` do, and the other objects stay
+  selected as they were; a path with only some anchors or segments selected reads `true`, and assigning `true` selects
+  it whole, which is VectorCraft's own rule), `opacity` (0 to
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
@@ -5186,7 +5187,7 @@ through `$`:
   beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
   `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
   the next layer beside it and any art between them.
-  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
+  `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection, each object whole (`select.add` with `whole: true`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
   operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
@@ -7454,6 +7455,9 @@ source art stays at its bottom.
 `select.set {ids}` replaces the selection, `select.add {ids}` adds to it,
 `select.toggle {id}` or `select.toggle {ids}` toggles each target, and `select.remove {id}` or `select.remove {ids}`
 takes each target out of the selection.
+`select.add` leaves a listed object that is selected already as it is, with only the anchors or segments picked on it;
+`whole: true` selects each listed object whole and clears the picks on it and on the paths inside it. The key object,
+guide or anchor stays.
 `select.remove` also takes out an object inside a selected group or compound path and keeps the rest of the group
 selected: the outermost selected object around it leaves the selection, and the objects inside it on the way down to
 the target are selected in its place, except hidden and locked objects and a Shaper Group's original shapes. When one

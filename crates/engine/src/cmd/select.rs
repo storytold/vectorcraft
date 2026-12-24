@@ -87,7 +87,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Selection",
             [],
             None,
-            "{ids: [id…]} all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            "{ids: [id…], whole?: bool (default false)} all ids must be non-negative integers naming existing objects. A listed object that is selected already stays selected as it is, with only the anchors or segments picked on it; with whole: true every listed object is selected whole, and the anchors and segments picked on it or on a path inside it are not picked any more. The rest of the selection stays, the key object, guide or anchor included → {count, ids} (resulting selection)",
             has_doc,
             add
         ),
@@ -728,7 +728,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_param(s, p, "ids", "select.add")?;
-    s.select(|_, sel| sel.add_all(ids))?;
+    let whole = switch_or(p, "whole", false, "select.add")?;
+    s.select(|d, sel| if whole { sel.add_all_whole(d, ids) } else { sel.add_all(ids) })?;
     selection_result(s)
 }
 

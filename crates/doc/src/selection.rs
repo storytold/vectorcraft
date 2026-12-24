@@ -399,6 +399,46 @@ impl Selection {
     pub fn add_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         self.each(ids, false);
     }
+    /// [`Self::add_all`], with each of `ids` selected whole: the direct-selected anchors and
+    /// segments of its own path and of the paths inside it are cleared. The key object, guide or
+    /// anchor stays.
+    pub fn add_all_whole(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        self.add_all(ids.iter().copied());
+        if self.anchors.is_empty() && self.segments.is_empty() {
+            return;
+        }
+        let ids: HashSet<NodeId> = ids.into_iter().collect();
+        for around in self.picked_ancestries(doc) {
+            if around.iter().any(|x| ids.contains(x))
+                && let Some(path) = around.last()
+            {
+                self.anchors.remove(path);
+                self.segments.remove(path);
+            }
+        }
+    }
+    /// For each path with direct-selected anchors or segments, the ids from its layer down to it,
+    /// all found with one search of the tree.
+    fn picked_ancestries(&self, doc: &Document) -> Vec<Vec<NodeId>> {
+        let found = doc.index_paths(self.anchors.keys().chain(self.segments.keys()).copied());
+        found.values().filter_map(|p| doc.ancestry_at(p)).collect()
+    }
+    /// Is only a part of the object `id` itself selected: direct-selected anchors or segments, its
+    /// type path, an object of its dynamic symbol's art or one of its objects on a path? The
+    /// anchors and segments of a path inside `id` are not looked at
+    /// ([`Self::with_picked_paths`]).
+    pub fn is_part_selected(&self, id: NodeId) -> bool {
+        self.anchors.contains_key(&id)
+            || self.segments.contains_key(&id)
+            || self.type_paths.contains(&id)
+            || self.symbol_part.as_ref().is_some_and(|p| p.instance == id)
+            || (self.on_path_member.is_some() && self.objects == [id])
+    }
+    /// The paths with direct-selected anchors or segments, and every object and layer around them.
+    pub fn with_picked_paths(&self, doc: &Document) -> HashSet<NodeId> {
+        self.picked_ancestries(doc).into_iter().flatten().collect()
+    }
     /// [`Self::toggle`] for each of `ids` in order, going through the selected objects once. An id
     /// listed twice is removed and then added again at the end. Removing objects keeps the remaining
     /// type paths selected as type paths; adding an object ends that mode.
