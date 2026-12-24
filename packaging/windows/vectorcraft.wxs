@@ -4,10 +4,22 @@
     <SummaryInformation Description="VectorCraft vector illustration app" Manufacturer="Learning Machines LLC" />
     <?include $(sys.SOURCEFILEDIR)install-policy.wxi?>
     <!-- Same-version upgrades let successive pre-releases of one X.Y.Z replace each other
-         (MSI versions are numeric, so 1.2.3-rc.1 and 1.2.3-rc.2 are both 1.2.3). -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of VectorCraft is already installed." />
+         (MSI versions are numeric, so 1.2.3-rc.1 and 1.2.3-rc.2 are both 1.2.3).
+         The old version is removed inside the new one's transaction, so an update that fails puts it
+         back. It is removed first: with afterInstallExecute, an update from 0.17.0 deletes files that
+         it has just installed, because that version installed the same paths with other component
+         GUIDs. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of VectorCraft is already installed." />
+    <!-- Deleting a shortcut takes its pin off the taskbar. An update removes this version with
+         UPGRADINGPRODUCTCODE set and leaves its shortcuts for the next version to replace.
+         A version that no longer installs one of them has to delete it (see OLDDESKTOPSHORTCUT). -->
+    <InstallExecuteSequence>
+      <RemoveShortcuts Condition="NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
+    <!-- The Installed apps icon only. Windows Installer keeps it in a folder named after the
+         ProductCode, which every update changes, so no shortcut names it (see StartMenuShortcut). -->
     <Icon Id="VectorcraftIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="VectorcraftIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://getartcraft.com/apps/vectorcraft" />
@@ -36,6 +48,16 @@
     <!-- A desktop shortcut: the Shortcuts page's box (ticked), or INSTALLDESKTOPSHORTCUT="" on the
          msiexec command line for none. Secure, so the wizard's choice reaches the install. -->
     <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <!-- An update without one deletes the desktop shortcut that the old version installed.
+         OLDDESKTOPSHORTCUT is its folder; while it is empty, nothing is deleted (see VectorcraftApp).
+         The old version can be a 32-bit one and the new one 64-bit, or the reverse, and HKLM\Software
+         has a separate view for each. -->
+    <Property Id="OLDUSERDESKTOPSHORTCUT" Secure="yes"><RegistrySearch Id="OldUserDesktopShortcut" Root="HKCU" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" /></Property>
+    <Property Id="OLDMACHINEDESKTOPSHORTCUT" Secure="yes">
+      <RegistrySearch Id="OldMachineDesktopShortcut64" Root="HKLM" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" Bitness="always64" />
+      <RegistrySearch Id="OldMachineDesktopShortcut32" Root="HKLM" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" Bitness="always32" />
+    </Property>
+    <SetProperty Id="OLDDESKTOPSHORTCUT" Value="[DesktopFolder]" After="CostFinalize" Sequence="execute" Condition="WIX_UPGRADE_DETECTED AND NOT INSTALLDESKTOPSHORTCUT AND ((ALLUSERS = 1 AND OLDMACHINEDESKTOPSHORTCUT) OR (ALLUSERS &lt;&gt; 1 AND OLDUSERDESKTOPSHORTCUT))" />
 
     <!-- The setup wizard: WixUI_InstallDir without its licence page (the code is MIT OR
          Apache-2.0; there is nothing to accept). A later NewDialog on the same button wins. -->
@@ -94,12 +116,21 @@
     </ComponentGroup>
     <ComponentGroup Id="VectorcraftFiles" Directory="INSTALLFOLDER">
       <Component Id="VectorcraftApp" Guid="0E8C6C5E-DE4A-4E1D-9DB0-44E8E38C2103">
-        <File Id="VectorcraftExe" Source="$(var.BinDir)\vectorcraft.exe" KeyPath="yes">
-          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="VectorCraft" Description="VectorCraft vector illustration app" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="VectorcraftIcon.ico" IconIndex="0" />
-        </File>
+        <File Id="VectorcraftExe" Source="$(var.BinDir)\vectorcraft.exe" KeyPath="yes" />
+        <RemoveFile Id="OldDesktopShortcut" Name="VectorCraft.lnk" Property="OLDDESKTOPSHORTCUT" On="install" />
 
         <RegistryValue Root="HKMU" Key="Software\Microsoft\Windows\CurrentVersion\App Paths\vectorcraft.exe" Value="[#VectorcraftExe]" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\VectorCraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
+      </Component>
+
+      <!-- The shortcuts are plain links to vectorcraft.exe and show the icon embedded in it
+           (apps/vectorcraft/build.rs). A taskbar pin is a copy of the shortcut that an update does
+           not refresh. An advertised shortcut and an MSI <Icon> both depend on the ProductCode,
+           which every update changes; the path of vectorcraft.exe stays the same (#14027, #3839).
+           The registry value is the key path, as for the desktop shortcut. -->
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="BFDC42D7-BF2E-4259-BDF2-694980C1E163">
+        <Shortcut Id="StartMenuShortcut" Name="VectorCraft" Description="VectorCraft vector illustration app" Target="[#VectorcraftExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKMU" Key="Software\VectorCraft" Name="StartMenuShortcut" Value="1" Type="integer" KeyPath="yes" />
       </Component>
 
       <Component Id="VectorcraftCli">
@@ -125,7 +156,7 @@
          app. A per-machine install puts it on the common desktop. `wix msi validate` reports ICE38,
          ICE43 and ICE57 for it: they take a desktop shortcut for per-user data, which it isn't here. -->
     <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="498F2D4C-E655-47F6-B406-2D4C449B8D26" Condition="INSTALLDESKTOPSHORTCUT">
-      <Shortcut Id="DesktopShortcut" Name="VectorCraft" Description="VectorCraft vector illustration app" Target="[#VectorcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="VectorcraftIcon.ico" IconIndex="0" />
+      <Shortcut Id="DesktopShortcut" Name="VectorCraft" Description="VectorCraft vector illustration app" Target="[#VectorcraftExe]" WorkingDirectory="INSTALLFOLDER" />
       <RegistryValue Root="HKMU" Key="Software\VectorCraft" Name="DesktopShortcut" Value="1" Type="integer" KeyPath="yes" />
     </Component>
   </Fragment>

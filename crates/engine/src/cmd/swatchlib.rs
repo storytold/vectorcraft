@@ -1152,6 +1152,113 @@ fn all_linked(p: &Paint, links: &HashMap<String, String>) -> bool {
     linked_names(p).iter().all(|n| *n == REGISTRATION || links.contains_key(*n))
 }
 
+/// Whether swatches `x` and `w` are both global or both not, and both spot or both not.
+fn same_kind(x: &Swatch, w: &Swatch) -> bool {
+    x.global == w.global && x.spot == w.spot
+}
+
+/// [`same_kind`] when `w` is a color, which is the same swatch only as the same kind: a library
+/// global color is not the document's process color of the same name and paint, which a tint cannot
+/// link to.
+fn same_color_kind(x: &Swatch, w: &Swatch) -> bool {
+    w.paint.color().is_none() || same_kind(x, w)
+}
+
+/// Whether the document's swatch `x`, numbered after library swatch `w`, is the copy of `w` that an
+/// earlier add or a pattern's art brought in: it has `paint`, `w`'s paint as linked in the document,
+/// and `w`'s kind. A copy whose name the library gives a swatch of the same paint (`named`) stands
+/// for that swatch alone, as adding that swatch finds it under its own name. That paint is compared
+/// with its colors linked as `links` says ([`relinked`]).
+fn stands_for(x: &Swatch, w: &Swatch, paint: &Paint, named: Option<&Swatch>, links: &HashMap<String, String>) -> bool {
+    x.paint == *paint && same_kind(x, w) && !named.is_some_and(|l| relinked(&l.paint, links) == x.paint && same_color_kind(x, l))
+}
+
+/// Swatches of a document by name (the first of a name wins, as in `Document::swatch`), looked up once
+/// so that a large palette takes linear time.
+struct DocSwatches<'a> {
+    by_name: HashMap<&'a str, &'a Swatch>,
+    /// The numbered copies ("Ink 2") by the name they are numbered after, in order.
+    copies: HashMap<&'a str, Vec<&'a Swatch>>,
+}
+
+impl<'a> DocSwatches<'a> {
+    /// The swatches of `d` whose names `wanted` takes.
+    fn new(d: &'a vectorcraft_doc::Document, wanted: impl Fn(&str) -> bool) -> Self {
+        let mut by_name = HashMap::new();
+        let mut copies: HashMap<&str, Vec<&Swatch>> = HashMap::new();
+        for w in d.swatches_iter().filter(|w| wanted(&w.name)) {
+            let std::collections::hash_map::Entry::Vacant(e) = by_name.entry(w.name.as_str()) else { continue };
+            e.insert(w);
+            if let Some((base, _)) = w.name.rsplit_once(' ').filter(|_| numbered_name(&w.name)) {
+                copies.entry(base).or_default().push(w);
+            }
+        }
+        Self { by_name, copies }
+    }
+}
+
+/// The swatches of `lib` whose names `wanted` takes, by name (the first of a name wins).
+fn library_by_name(lib: &SwatchLibrary, wanted: impl Fn(&str) -> bool) -> HashMap<&str, &Swatch> {
+    let mut by_name = HashMap::new();
+    for w in lib.iter().filter(|w| wanted(&w.name)) {
+        by_name.entry(w.name.as_str()).or_insert(w);
+    }
+    by_name
+}
+
+/// The first of `copies` ([`DocSwatches::copies`]) that [`stands_for`] library swatch `w`.
+fn numbered_copy<'a>(
+    copies: &HashMap<&str, Vec<&'a Swatch>>,
+    lib_by_name: &HashMap<&str, &Swatch>,
+    w: &Swatch,
+    paint: &Paint,
+    links: &HashMap<String, String>,
+) -> Option<&'a str> {
+    let found = copies.get(w.name.as_str())?.iter().find(|x| stands_for(x, w, paint, lib_by_name.get(x.name.as_str()).copied(), links));
+    found.map(|x| x.name.as_str())
+}
+
+/// The names that some global and spot colors of a library get in a document when `swatch.library.add`
+/// adds a tint or gradient that links to them, without the colors themselves. It holds only the swatches
+/// and color groups with one of their names or a numbered one after it, as a panel makes it every frame.
+pub struct LinkNames<'a> {
+    doc: DocSwatches<'a>,
+    groups: HashSet<&'a str>,
+    lib_by_name: HashMap<&'a str, &'a Swatch>,
+}
+
+impl<'a> LinkNames<'a> {
+    /// The names in `d` of `colors`, swatches of `lib`.
+    pub fn new(d: &'a vectorcraft_doc::Document, lib: &'a SwatchLibrary, colors: &[&Swatch]) -> Self {
+        let names: HashSet<&str> = colors.iter().map(|w| w.name.as_str()).collect();
+        let wanted = |n: &str| names.contains(n) || n.rsplit_once(' ').is_some_and(|(base, _)| names.contains(base));
+        Self {
+            doc: DocSwatches::new(d, wanted),
+            groups: d.swatch_groups.iter().map(|g| g.name.as_str()).filter(|n| wanted(n)).collect(),
+            lib_by_name: library_by_name(lib, wanted),
+        }
+    }
+
+    /// The name that `w`, one of the colors given to [`Self::new`], gets: its own when the document has the
+    /// same color under it, else its numbered copy's, else its own or, when the document gives that name
+    /// to another swatch or a color group, the first free numbered one.
+    pub fn name_of(&self, w: &Swatch) -> String {
+        let existing = self.doc.by_name.get(w.name.as_str());
+        if existing.is_some_and(|x| x.paint == w.paint && same_kind(x, w)) {
+            return w.name.clone();
+        }
+        if let Some(copy) = numbered_copy(&self.doc.copies, &self.lib_by_name, w, &w.paint, &HashMap::new()) {
+            return copy.to_string();
+        }
+        let taken = |n: &str| self.doc.by_name.contains_key(n) || self.groups.contains(n);
+        if !taken(&w.name) {
+            return w.name.clone();
+        }
+        let free = (2..).map(|i| format!("{} {i}", w.name)).find(|n| !taken(n) && !self.lib_by_name.contains_key(n.as_str()));
+        free.unwrap_or_else(|| w.name.clone())
+    }
+}
+
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.add";
     let (info, lib) = library_param(s, p, C)?;
@@ -1169,26 +1276,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // document, or in the document a loaded library was read from.
     let patterns = patternlib::library_doc(&info.id).or_else(|| s.swatch_libraries.pattern_doc(&info.id));
     let d = &s.doc()?.doc;
-    // The document's swatches by name (the first of a name wins, as in `Document::swatch`), looked
-    // up once so that a large palette takes linear time.
-    let mut by_name: std::collections::HashMap<&str, &Swatch> = std::collections::HashMap::new();
-    // The document's numbered copies ("Ink 2") by the name they are numbered after, in order.
-    let mut copies: HashMap<&str, Vec<&Swatch>> = HashMap::new();
-    for w in d.swatches_iter() {
-        let std::collections::hash_map::Entry::Vacant(e) = by_name.entry(w.name.as_str()) else { continue };
-        e.insert(w);
-        if let Some((base, n)) = w.name.rsplit_once(' ')
-            && !n.is_empty()
-            && n.bytes().all(|b| b.is_ascii_digit())
-        {
-            copies.entry(base).or_default().push(w);
-        }
-    }
-    // The library's swatches by name (the first of a name wins), looked up once.
-    let mut lib_by_name: HashMap<&str, &Swatch> = HashMap::new();
-    for w in lib.swatches.iter().chain(lib.groups.iter().flat_map(|g| &g.swatches)) {
-        lib_by_name.entry(w.name.as_str()).or_insert(w);
-    }
+    let DocSwatches { by_name, copies } = DocSwatches::new(d, |_| true);
+    let lib_by_name = library_by_name(&lib, |_| true);
     // A swatch a pattern's art brings under a numbered name skips the library's numbered names,
     // which a later add looks up as those swatches'. Only the names a picked pattern's swatches and
     // patterns can come in under, their own or one numbered after them, are needed.
@@ -1210,20 +1299,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Arc::new(lib_by_name.iter().filter(|(n, _)| numbered_name(n) && can_take(n)).map(|(n, w)| (n.to_string(), (*w).clone())).collect());
     let group_names: HashSet<&str> = d.swatch_groups.iter().map(|g| g.name.as_str()).collect();
     // A color whose name the document gives another color, or a color group, is the numbered copy
-    // of it that an earlier add or a pattern's art brought in, when that copy is the same color. A
-    // numbered copy whose name the library gives a swatch of the same paint stands for that swatch
-    // alone, as adding that swatch finds it under its own name. Paints are compared with their
-    // colors linked as `links` says ([`relinked`]).
-    let same_kind = |x: &Swatch, w: &Swatch| x.global == w.global && x.spot == w.spot;
-    // A color is the same swatch only as the same kind: a library global color is not the
-    // document's process color of the same name and paint, which a tint cannot link to.
-    let same_color_kind = |x: &Swatch, w: &Swatch| w.paint.color().is_none() || same_kind(x, w);
-    let numbered = |w: &Swatch, paint: &Paint, links: &HashMap<String, String>| {
-        let c = copies.get(w.name.as_str())?;
-        let own = |x: &Swatch| lib_by_name.get(x.name.as_str()).is_some_and(|l| relinked(&l.paint, links) == x.paint && same_color_kind(x, l));
-        let found = c.iter().find(|x| !own(x) && x.paint == *paint && same_kind(x, w));
-        found.map(|x| x.name.clone())
-    };
+    // of it that an earlier add or a pattern's art brought in, when that copy is the same color
+    // ([`stands_for`]).
+    let numbered =
+        |w: &Swatch, paint: &Paint, links: &HashMap<String, String>| numbered_copy(&copies, &lib_by_name, w, paint, links).map(str::to_string);
     let unlinked = HashMap::new();
     // Whether a library global or spot color that paint `p` links to has no place in `links`
     // while the document gives its name another swatch, which such a link would find instead.

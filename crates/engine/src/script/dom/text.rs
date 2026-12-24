@@ -1036,14 +1036,8 @@ fn attr_value(h: &Host, attr: Attr, t: &TextObject, s: &CharStyle, para: usize) 
         Attr::TextFont => font_ref(h, &s.font_family, &s.font_style),
         Attr::FillColor => colors::of_paint(&s.fill),
         Attr::StrokeColor => colors::of_paint(&s.stroke),
-        Attr::StrokeWeight => num(s.stroke_width * stroke_scale(t)),
+        Attr::StrokeWeight => num(s.stroke_width * crate::inspect::char_stroke_scale(t)),
     }
-}
-
-/// Document points per text-space point of a character stroke, as `text.setRangeStyle` scales a
-/// `strokeWidth` it is given.
-fn stroke_scale(t: &TextObject) -> f64 {
-    vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
 /// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after in

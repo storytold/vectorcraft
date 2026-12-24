@@ -1340,6 +1340,25 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
     }
 }
 
+/// Add `added` at the end of the document's brush library, which starts from the default brushes
+/// when `doc` stores none. The stored entries stay as they are, those that can't be read as
+/// brushes included. The names are the caller's to keep free. Art in `added` that holds images or
+/// placed documents is given ids as [`store`] gives them.
+pub fn append(doc: &mut Document, added: &[Brush]) {
+    if added.is_empty() {
+        return;
+    }
+    let Some(stored) = doc.unknown.get_mut(DOC_KEY).and_then(serde_json::Value::as_array_mut) else {
+        let mut lib = library(doc);
+        lib.extend_from_slice(added);
+        return store(doc, &lib);
+    };
+    stored.extend(added.iter().filter_map(|b| serde_json::to_value(b).ok()));
+    if added.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
+        stored_art::StoredArt::persist_ids(doc);
+    }
+}
+
 /// Preserve the random stroke placements of brushes copied under private resource names.
 pub fn keep_stroke_seed_names(doc: &mut Document, names: &std::collections::BTreeMap<String, String>) {
     if names.is_empty() {
