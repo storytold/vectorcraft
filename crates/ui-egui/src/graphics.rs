@@ -104,6 +104,20 @@ impl VectorcraftApp {
         self.session.documents().iter().filter(|st| st.is_dirty()).all(|st| st.recovery.as_ref().is_some_and(|c| st.same_content(&c.doc)))
     }
 
+    /// The window, whose graphics device is lost ([`Self::graphics_lost`]), was asked to close. It
+    /// can't show the Save Changes question: [`Self::close_decision`] closes it once the files being
+    /// written in the background are done, or at once when it is asked again. The modified
+    /// documents keep their recovery copies for the next launch.
+    pub fn close_without_questions(&mut self) {
+        crate::unsaved::close_unseen(self);
+    }
+
+    /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever
+    /// the status bar shows since.
+    pub fn quits(&self) -> bool {
+        self.ui.status == "quit" || self.close_waits.quits()
+    }
+
     /// Textures live in one egui context. When the host hands the app a new one (it started again
     /// after losing its graphics), everything uploaded to the old one is made again: the fonts and
     /// theme, the canvas, the place cursor's thumbnails and every [`TexCache`]. The host hands it

@@ -482,14 +482,14 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = glyph_char(&name);
+                        let ch = (&*name != ".notdef").then(|| named_char(0, &name).unwrap_or('\u{2022}'));
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap.
                         if let Some(mut named) = self.named_cid_font()? {
-                            named.codes.push(0, Some(ch).filter(|c| !c.is_control()));
+                            named.codes.push(0, ch.filter(|c| !c.is_control()));
                             self.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
                         } else {
-                            self.show(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+                            self.show_glyph(&name, ch)?;
                         }
                     }
                 }
@@ -711,9 +711,41 @@ impl Interp<'_> {
         d.insert(Key::name("FontMatrix"), matrix_obj(Affine::scale(0.001)));
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
+        d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
+        // The encoding's entries.
+        self.alloc(256 * std::mem::size_of::<Obj>())?;
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
+        // Finding the font is counted as laying out type in it is (`set_text_in`), and the encoding
+        // and this dictionary against the memory.
+        self.spend(300)?;
+        self.spend_bytes(text.len())?;
+        // The names in it are copies of the font's.
+        self.alloc((256 * std::mem::size_of::<Obj>() + 1024).saturating_add(text.len().saturating_mul(8)))?;
+        font.borrow_mut().insert(Key::name("FontInfo"), Obj::dict(super::font_info::entries(&text)));
         Ok(font)
+    }
+
+    /// `CharStrings` for a font of name `name` whose program isn't in the file: programs look a glyph
+    /// up there to learn whether the font has it (`/CharStrings get /Agrave known`). It lists
+    /// `.notdef` and the names of [`GlyphNames`] whose character the face type in the font is set in
+    /// has a glyph for, each with an empty string. Each font has a dictionary of its own, as a
+    /// program can change it.
+    fn char_strings(&mut self, name: &str) -> Res<DictRef> {
+        // Finding the font costs about what it does when type is laid out in it (`set_text_in`).
+        self.spend(300)?;
+        let (family, style, version, _) = document_font_kept(name, None, None);
+        let face = vectorcraft_text::FontDb::global().face_version(&family, &style, version.as_deref());
+        let names = GlyphNames::of(name);
+        let key = (face.as_ref().map(|f| f.id()), names);
+        let d = self.char_strings.entry(key).or_insert_with(|| {
+            let listed = READ_NAMES.iter().filter(|(n, c)| names.has(n) && face.as_ref().is_some_and(|f| f.covers(*c)));
+            let none = Obj::string(vec![]);
+            std::iter::once(".notdef").chain(listed.map(|(n, _)| *n)).map(|n| (Key::name(n), none.clone())).collect()
+        });
+        let d = d.clone();
+        self.alloc(d.capacity() * std::mem::size_of::<(Key, Obj)>())?;
+        Ok(DictRef::new(d))
     }
 
     /// Font name `name` as a CIDFont's name and the name of a predefined CMap other than a Unicode
@@ -868,15 +900,46 @@ impl Interp<'_> {
     fn show_plain(&mut self, s: &[u8], spacing: &Spacing) -> Res {
         // Every code gets a move, also the control codes left out of the type.
         self.spend(s.len() as u64)?;
+        let plain = self.type42_plain(s)?;
+        // Each code's character, if it has one that shows (control codes don't).
+        let chars = match &plain {
+            Some((_, glyphs)) => glyphs.iter().map(|g| g.ch).collect::<Vec<_>>(),
+            None => self.named_chars(s).into_iter().map(Some).collect(),
+        };
+        self.show_chars(plain, chars, s, spacing)
+    }
+
+    /// `glyphshow` of glyph `name`, which says character `ch`, in a font that isn't a Type 3 font:
+    /// the glyph of that name in the font program the file carries, else `ch` as it is.
+    fn show_glyph(&mut self, name: &str, ch: Option<char>) -> Res {
+        self.spend(16)?;
+        let carried = match self.g.font.clone() {
+            Some(font) => self.embedded(&font)?.map(|data| (font, data)),
+            None => None,
+        };
+        let Some((font, data)) = carried else { return self.show_chars(None, vec![ch], &[0], &Spacing::Plain) };
+        let said = named_char(0, name);
+        let gid = {
+            let f = font.borrow();
+            char_string(&f, name).or_else(|| said.and_then(|c| data.gid_of(c))).or_else(|| char_string(&f, ".notdef")).unwrap_or(0)
+        };
+        let glyph = Plain { ch: said.or_else(|| data.char_of(gid)), gid, width: data.advance(gid) };
+        self.spend(data.take_work())?;
+        let ch = glyph.ch;
+        self.show_chars(Some((data, vec![glyph])), vec![ch], &[0], &Spacing::Plain)
+    }
+
+    /// [`Self::show_plain`] for codes `s` that stand for `chars`, with the glyphs of the font
+    /// program the font carries, if it carries one.
+    fn show_chars(&mut self, plain: Option<(Embedded, Vec<Plain>)>, chars: Vec<Option<char>>, s: &[u8], spacing: &Spacing) -> Res {
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
-        let plain = self.type42_plain(s)?;
         if let Some((data, glyphs)) = &plain
             && glyphs.iter().any(|g| g.ch.is_none() && g.gid != 0)
         {
             return self.show_type42_outlines(data, glyphs, s, spacing, at, f1);
         }
-        // Type in a font the file carries whose family isn't available is drawn in a font made of
+        // Type in a font the file carries whose family isn't installed is drawn in a font made of
         // the file's glyphs (see `file_fonts`), spaced by their own advances. A character whose
         // glyph differs from the one that font has for it keeps the string as outlines.
         let kept = match &plain {
@@ -887,11 +950,6 @@ impl Interp<'_> {
             },
             None => false,
         };
-        // Each code's character, if it has one that shows (control codes don't).
-        let chars = match &plain {
-            Some((_, glyphs)) => glyphs.iter().map(|g| g.ch).collect::<Vec<_>>(),
-            None => self.named_chars(s).into_iter().map(Some).collect(),
-        };
         let mut codes = Decoded::default();
         for (c, &code) in chars.into_iter().zip(s) {
             codes.push(u32::from(code), c.filter(|c| !c.is_control()));
@@ -901,7 +959,7 @@ impl Interp<'_> {
     }
 
     /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
-    /// font kept from the file for their family and style, when that family isn't available and
+    /// font kept from the file for their family and style, when that family isn't installed and
     /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
     /// one that font has for it, `None` not kept (the family is available, the type draws nothing
     /// or is drawn apart, or a glyph can't be read).
@@ -911,7 +969,8 @@ impl Interp<'_> {
         }
         let (name, _) = self.font()?;
         let (family, style) = family_style(&name);
-        if family.is_empty() || vectorcraft_text::FontDb::global().find_family(&family).is_some() {
+        let db = vectorcraft_text::FontDb::global();
+        if family.is_empty() || db.find_family(&family).is_some_and(|name| db.has_installed_family(&name) || db.composite_font(&name).is_some()) {
             return Ok(None);
         }
         let mut file = Vec::with_capacity(glyphs.len());
@@ -1031,8 +1090,7 @@ impl Interp<'_> {
                         if kept {
                             super::file_fonts::mark(&mut t);
                         }
-                        let clips = self.g.clips.clone();
-                        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips);
+                        self.push_type(t);
                     }
                 }
                 pen += *d;
@@ -1087,8 +1145,7 @@ impl Interp<'_> {
                 if kept {
                     super::file_fonts::mark(&mut t);
                 }
-                let clips = self.g.clips.clone();
-                if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
+                if self.push_type(t)
                     && let Some(after) = self.out.drawn.get_mut(start..)
                 {
                     after.rotate_right(1);
@@ -1097,6 +1154,19 @@ impl Interp<'_> {
         }
         self.g.cur = Some(self.xf() * (at + total));
         Ok(())
+    }
+
+    /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
+    /// characters are placed in the type's own space. Whether it was added.
+    fn push_type(&mut self, mut t: TextObject) -> bool {
+        let to_type = t.xf.inverse();
+        if to_type.is_finite() {
+            for run in &mut t.runs {
+                run.style.transform_placed_paints(to_type);
+            }
+        }
+        let clips = self.g.clips.clone();
+        self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
     }
 
     /// The glyph outlines of point type `t` added to the current path (`charpath`).
@@ -2015,6 +2085,53 @@ fn standard_name(code: u8, iso: bool) -> &'static str {
         (true, 0xa0) => "space",
         (true, 0xa1..=0xff) => crate::latin::high_name(code).unwrap_or(".notdef"),
         _ => ".notdef",
+    }
+}
+
+/// The glyph names of the standard, Windows-1252 and Mac Roman encodings that type can be set by,
+/// with their characters ([`named_char`]).
+static READ_NAMES: std::sync::LazyLock<Vec<(&str, char)>> = std::sync::LazyLock::new(|| {
+    use skrifa::raw::ps::encoding::PredefinedEncoding;
+    let standard = (0x20u8..=0xff).map(|c| PredefinedEncoding::Standard.name(c));
+    let mut names: Vec<_> = standard.chain(crate::latin::names()).filter(|n| *n != ".notdef").collect();
+    names.sort_unstable();
+    names.dedup();
+    names.into_iter().filter_map(|n| Some((n, named_char(0, n)?))).collect()
+});
+
+/// The names of [`READ_NAMES`] that the Symbol font has (PLRM 3rd ed., Appendix E).
+const SYMBOL_GLYPHS: &str = "space exclam numbersign percent ampersand parenleft parenright plus comma period slash zero one two three four five six \
+                             seven eight nine colon semicolon less equal greater question bracketleft bracketright underscore braceleft bar \
+                             braceright Euro lessequal fraction infinity florin degree plusminus greaterequal multiply partialdiff bullet divide \
+                             notequal approxequal ellipsis logicalnot product summation integral radical lozenge Omega Delta mu pi";
+
+/// Which of [`READ_NAMES`] a font can have, by its name: Symbol and dingbats fonts have no Latin
+/// letters, whatever font stands in for them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum GlyphNames {
+    Any,
+    Symbol,
+    Dingbats,
+}
+
+impl GlyphNames {
+    fn of(font: &str) -> Self {
+        let family = split_name(bare_name(font)).0.to_ascii_lowercase();
+        if family == "symbol" {
+            Self::Symbol
+        } else if ["dingbats", "wingdings", "webdings"].iter().any(|d| family.contains(d)) {
+            Self::Dingbats
+        } else {
+            Self::Any
+        }
+    }
+
+    fn has(self, glyph: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Symbol => SYMBOL_GLYPHS.split(' ').any(|n| n == glyph),
+            Self::Dingbats => glyph == "space",
+        }
     }
 }
 
