@@ -4614,6 +4614,43 @@ fn copies_of_brush_art_stop_at_their_own_limit() {
     }
 }
 
+/// The corner pieces a pattern brush makes of its side tile come off the room for copies too: one copy
+/// of the tile for a piece centered on the corner, and two for a piece on each side of it.
+#[test]
+fn copies_for_automatic_corners_stop_at_their_limit() {
+    // GUARDS: the art left out of the side tile was copied at every corner without a limit.
+    let mut doc = Document::new(1.0, 1.0);
+    let mut brushed = rect_art(10.0, 4.0);
+    brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Brushed".into(), art: Arc::new(brushed), dynamic: false });
+    // Eleven objects. The instances are within the square, so they leave the tile's size as it is.
+    let xf = Affine::translate((5.0, 0.0)) * Affine::scale(0.1);
+    let instance = Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf }));
+    let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
+    members.extend(std::iter::repeat_n(instance, 9));
+    let side = Node::group(NodeId(0), members);
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    // With room for three copies, three corners get a centered piece, and one corner gets a pair.
+    for (source, corner, made) in
+        [(CornerSource::AutoCentered, 1, 3), (CornerSource::AutoBetween, 2, 2), (CornerSource::AutoSliced, 2, 2), (CornerSource::AutoOverlap, 2, 2)]
+    {
+        let mut brush = auto_corner_brush(Some(source), Some(source));
+        let BrushKind::Pattern(p) = &mut brush.kind else { panic!("pattern brush") };
+        p.side = side.clone();
+        let within = |copied: usize| {
+            let mut left = PieceRoom { copied, ..AMPLE };
+            (stroke_pieces_within_objects(&doc, &brush, &square, &stroke(1.0), &mut left, &mut Known::new()).len(), left.copied)
+        };
+        assert_eq!(within(34), (made, 0), "{source:?}");
+        // The four corners come first, and leave less than a copy for the sides.
+        assert_eq!(within(44 * corner + 1), (4 * corner, 0), "{source:?}");
+        let (all, left) = within(AMPLE.copied);
+        assert!(all > 4 * corner, "{source:?}: {all} pieces");
+        assert_eq!(AMPLE.copied - left, 11 * all, "{source:?}");
+    }
+}
+
 /// Anchors of the pieces and the bytes of type and mesh points copied for them have a limit apart from
 /// the objects.
 #[test]

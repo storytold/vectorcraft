@@ -1561,7 +1561,8 @@ impl<'a, 'r> Budget<'a, 'r> {
     }
 
     /// Whether there is room for the pieces [`auto_corner`] makes of `side`, one on each side of the
-    /// corner unless one is centered on it.
+    /// corner unless one is centered on it. Their copies come off it even where the corner has no room
+    /// for a piece or turns by nearly 180°.
     fn start_corner(&mut self, source: CornerSource, side: &Node) -> bool {
         let copies = match source {
             CornerSource::None => 0,
@@ -2786,6 +2787,44 @@ mod tests {
         let NodeKind::SymbolInstance { xf: got, .. } = out.kind else { panic!("the mask keeps its symbol instance") };
         let origin = got * Point::ORIGIN;
         assert!(origin.distance(Point::new(-493.0, 0.0)) < 1e-9, "the instance moves as the masked object does, got {origin:?}");
+    }
+
+    /// The points an object holds beside the anchors of a path: the bytes of its type with the anchors
+    /// of its frame, its path and what it wraps round, the anchors of a blend's spine, and the points
+    /// or the path of an envelope.
+    #[test]
+    fn held_points_count_type_blends_and_envelopes() {
+        use vectorcraft_doc::{BlendSpec, TextObject, TextWrap, WrapShape};
+        // Four and three anchors.
+        let square = || craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let bent = || PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(5.0, 5.0), Point::new(10.0, 0.0)], false));
+        let text = |kind: TextKind, wraps: usize| {
+            let wrap = vec![WrapShape { path: bent(), member_ends: vec![], wrap: TextWrap::default() }; wraps];
+            NodeKind::Text(Box::new(TextObject { kind, wrap, ..TextObject::point(Point::ZERO, "Ag", Default::default()) }))
+        };
+        let envelope = |kind: EnvelopeKind| NodeKind::Envelope {
+            content: vec![],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Default::default(),
+        };
+        let spine = BlendSpec { spine: Some(bent()), ..Default::default() };
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        for (what, kind, points) in [
+            ("point type", text(TextKind::Point, 0), 2),
+            ("area type", text(TextKind::Area { frame: square() }, 0), 6),
+            ("area type round two objects", text(TextKind::Area { frame: square() }, 2), 12),
+            ("type on a path", text(TextKind::OnPath { path: bent(), start: 0.0, end: None }, 0), 5),
+            ("blend", NodeKind::Blend { children: vec![], spec: Default::default() }, 0),
+            ("blend along a spine", NodeKind::Blend { children: vec![], spec: Box::new(spine) }, 3),
+            ("warp", envelope(arc), 0),
+            ("mesh envelope", envelope(EnvelopeKind::Mesh { rows: 1, cols: 1, points: vec![Point::ZERO; 4], handles: vec![] }), 4),
+            ("top object envelope", envelope(EnvelopeKind::TopObject { path: bent(), corners: None }), 3),
+        ] {
+            assert_eq!(held_points(&Node::new(NodeId(1), kind)), points, "{what}");
+        }
     }
 
     /// The strokes of what an envelope, blend, Repeat or Intertwine object in a mask's art holds, of

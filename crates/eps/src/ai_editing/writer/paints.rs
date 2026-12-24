@@ -1252,7 +1252,7 @@ mod tests {
         line
     }
 
-    /// An instance of the symbol `Again` that takes the box of a [`dot`] in a brush's art.
+    /// An instance of the symbol `Again`, whose box is 0.4 points wide and high in a brush's art.
     fn again() -> Node {
         Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Again".into(), xf: Affine::scale(0.02) })
     }
@@ -1347,6 +1347,37 @@ mod tests {
         assert_eq!(checked(&tile, 2 * all as u64 - 1), (false, all));
         // Six pieces are the first to hold more than ten objects.
         assert_eq!(checked(&tile, 10), (false, 6));
+    }
+
+    /// The strokes of a tile share the answer to whether a symbol draws a brushed stroke, so that its
+    /// art is walked once for all of them.
+    #[test]
+    fn brushed_strokes_in_a_tile_share_what_is_known_of_symbols() {
+        // GUARDS: every stroke of the tile walked the art of each symbol again.
+        let (mut doc, def) = marked_tile(Node::group(NodeId(0), vec![Arc::new(dot()), Arc::new(again())]), 2);
+        doc.symbols.push(Symbol { name: "Again".into(), art: Arc::new(marked(0.0)), dynamic: false });
+        let (symbols, symbol_brushes) = (doc.symbol_boxes(), doc.symbol_boxes().with_brush_art());
+        let check = TileCheck {
+            doc: &doc,
+            symbols: &symbols,
+            symbol_brushes: &symbol_brushes,
+            room: def.tile,
+            brushes: OnceCell::new(),
+            known: RefCell::default(),
+        };
+        let mut left = tile_check_room();
+        assert!(check.holds(&def.art[0], &mut left, 0));
+        let used = tile_check_room().objects - left.objects;
+        assert!(used > 20, "{used} objects");
+        let symbol = (false, "Again".to_string());
+        assert_eq!(check.known.borrow().get(&symbol), Some(&true));
+        // The second stroke has just the room it needs.
+        let room = PieceRoom { objects: used, ..tile_check_room() };
+        assert!(check.holds(&def.art[1], &mut room.clone(), 0));
+        // It goes by the answer found for the first: with the other one, its pieces keep the instance
+        // and need more.
+        check.known.borrow_mut().insert(symbol, false);
+        assert!(!check.holds(&def.art[1], &mut room.clone(), 0));
     }
 
     /// Making the pieces of a tile's strokes stops at a limit on the brush art copied, what the pieces
