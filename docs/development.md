@@ -538,6 +538,15 @@ The lint also fails on a hit of these three rules:
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
 
+### Objects a test looks up by id
+
+A new document counts ids from 2, and `Document::insert` does not raise the count to the id of the object it takes. `bake_document` and `bake` give the art they make the next ids, so `out.node(NodeId(900))` can be a piece of another object once there is enough art. The lint also fails on a hit of `written-id`, which reports two lookups:
+
+- A lookup by an id written out in the test, in a document that a bake made from a `Document::new`. Call `d.fix_next_id()` after the last `insert`, or `d.raise_next_id(10_000)` on the new document. The first also gives new ids to objects outside the layers, such as symbol art, when two have the same id. The second changes no id.
+- A lookup of the id 1 after the test inserts an object as `NodeId(1)`. The layer of a new document has the id 1 and is found first. Give the object another id.
+
+The rule follows a document through locals and through the functions of the file, and an id through a local, a list of numbers and a parameter. It does not report a document that it cannot follow to `Document::new`, or one that the test takes an id from with `alloc_id`. A call in a closure, such as `d.fix_next_id()`, counts only when the closure runs before the bake. A closure that a value keeps, as in `Some(|| d.fix_next_id())`, runs only where the test uses that value.
+
 ### Swatches a test adds
 
 A new document has the default swatches of `base_swatches` in `crates/color/src/swatch.rs`, such as "Red", "Teal", "Black" and "Sunset". A link by name, `Document::swatch` and `swatch.edit` use the first swatch of the name. When a test pushes its own "Teal", it reads the default one, and `swatch.new` names the new swatch "Teal 2".
