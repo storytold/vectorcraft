@@ -632,7 +632,8 @@ fn plugin_art(
 
 /// The art of the open document `st` as one group named `name`, for [`add_group`]: the art of every
 /// artboard and beside them, with the artboards' background colors behind it. Hidden and template
-/// layers and guides are left out, as File › Place leaves them out. A layer with a look of its own
+/// layers and guides are left out, as File › Place leaves them out, and so are the hidden and
+/// template layers inside groups ([`without_left_out_layers`]). A layer with a look of its own
 /// ([`has_look`]) becomes a group with that look. The error for a document without art gives
 /// `warnings`, those of the read of its file.
 #[cfg(not(target_arch = "wasm32"))]
@@ -648,7 +649,12 @@ pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[Strin
     let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
     let layers = std::mem::take(&mut doc.layers);
     let shown = layers.iter().filter(|l| placeable(l));
-    let nodes = art_of(shown.flat_map(|l| if has_look(l) { std::slice::from_ref(l) } else { objects_of(l) }));
+    let mut nodes = art_of(shown.flat_map(|l| if has_look(l) { std::slice::from_ref(l) } else { objects_of(l) }));
+    for node in &mut nodes {
+        if let Some(kept) = without_left_out_layers(node) {
+            *node = kept;
+        }
+    }
     let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
     let natural = placed_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes, svg)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
@@ -689,12 +695,13 @@ pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, plac
     })
 }
 
-/// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`.
+/// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`, and in their
+/// opacity masks.
 fn retained_bounds(src: &Document, nodes: &[Node], natural: Rect) -> Rect {
     let symbols = src.symbol_boxes();
     let mut retained = natural;
     for node in nodes {
-        node.walk(&mut |node| {
+        vectorcraft_doc::swatches::walk_with_masks(node, &mut |node| {
             if let Some(bounds) = node.geometric_bounds_with(&symbols) {
                 retained = retained.union(bounds);
             }
@@ -955,6 +962,39 @@ fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
         .collect()
 }
 
+/// `n` without the hidden and template layers in it, or `None` when it has none. It looks in groups
+/// and layers and in the art of their opacity masks. The clipping path of a clipping group or layer
+/// stays as it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_left_out_layers(n: &Node) -> Option<Node> {
+    let mut kept: Option<Vec<Arc<Node>>> = None;
+    if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &n.kind {
+        for (index, child) in children.iter().enumerate().skip(usize::from(*clip)) {
+            if child.is_layer() && !placeable(child) {
+                kept.get_or_insert_with(|| children[..index].to_vec());
+            } else if let Some(new) = without_left_out_layers(child) {
+                kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
+            } else if let Some(kept) = &mut kept {
+                kept.push(child.clone());
+            }
+        }
+    }
+    let art = n.extras().mask.as_deref().and_then(|mask| without_left_out_layers(&mask.art));
+    if kept.is_none() && art.is_none() {
+        return None;
+    }
+    let mut n = n.clone();
+    if let (Some(kept), Some(children)) = (kept, n.children_mut()) {
+        *children = kept;
+    }
+    if let Some(art) = art
+        && let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut())
+    {
+        mask.art = Arc::new(art);
+    }
+    Some(n)
+}
+
 /// The art as one object of `d` (its resources added), at its natural size and position.
 fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     let mut node = match l.art {
@@ -996,12 +1036,37 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     Ok(node)
 }
 
+/// Copies of `nodes` with ids of `d`, and the `threads` of their document among the copies. Each run
+/// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
+/// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
+/// installed fonts, which would take the carried font from them and move their text.
+pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
+    let children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let mut frames = std::collections::HashMap::new();
+    let mut in_file_fonts = std::collections::HashSet::new();
+    if !threads.is_empty() {
+        for (node, copy) in nodes.iter().zip(&children) {
+            super::edit::pasted_frame_ids(node, copy, &mut frames);
+            node.walk(&mut |n| {
+                if matches!(&n.kind, NodeKind::Text(t) if !t.file_fonts_in_use().is_empty()) {
+                    in_file_fonts.insert(n.id);
+                }
+            });
+        }
+    }
+    let runs = threads.iter().flat_map(|thread| thread.split(|id| !frames.contains_key(id)));
+    let runs = runs.filter(|run| run.len() >= 2 && !run.iter().any(|id| in_file_fonts.contains(id)));
+    let copied = runs.map(|run| run.iter().filter_map(|id| frames.get(id).copied()).collect()).collect();
+    (children, copied)
+}
+
 /// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
-/// when given.
+/// when given. Its threaded frames are threads of `d` ([`copies`]).
 fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
     super::colormgmt::place_colors(d, &mut src, &mut nodes);
     adopt::adopt(d, &src, &mut nodes, cmd)?;
-    let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let (mut children, threads) = copies(d, &nodes, &src.text_threads);
+    d.text_threads.extend(threads);
     if let Some(r) = clip {
         children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
     }

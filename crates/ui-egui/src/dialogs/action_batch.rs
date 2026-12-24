@@ -9,8 +9,8 @@
 //! with `logErrors`). OK plays the action; a source or destination folder or an error log left
 //! empty, or Data Sets or Place Object in Same Document without a document, is an error and the
 //! dialog stays open. After the batch the status bar gives the counts, and when a file or data set
-//! failed, a placed file gave warnings or the log could not be written, a message lists each failed
-//! one with its error, why the log was not written, and the warnings of the placed files.
+//! failed, a file to place gave warnings or the log could not be written, a message lists each failed
+//! one with its error, why the log was not written, and the warnings of the files to place.
 
 use std::hash::Hash;
 use std::sync::Arc;
@@ -351,7 +351,7 @@ const LISTED_FAILURES: usize = 10;
 const ERROR_CHARS: usize = 300;
 
 /// Says in the status bar how many files or data sets the batch `result` processed and how many
-/// failed. When any failed, a placed file gave warnings, or the error log could not be written, a
+/// failed. When any failed, a file to place gave warnings, or the error log could not be written, a
 /// message lists each failed one with its error ([`failure_lines`]) and then the warnings
 /// ([`warning_lines`]).
 fn report(app: &mut VectorcraftApp, result: &Value) {
@@ -365,15 +365,18 @@ fn report(app: &mut VectorcraftApp, result: &Value) {
     }
 }
 
-/// One line for each warning of a file that the batch `result` placed in the open document: the
-/// file's path and the warning in the interface language. The first [`LISTED_FAILURES`] are listed
-/// and a line counts the rest.
+/// One line for each warning of a file that the batch `result` placed in the open document, or
+/// failed to: the file's path and the warning in the interface language. A warning that the line
+/// with the file's error shows is left out. The first [`LISTED_FAILURES`] are listed and a line
+/// counts the rest.
 fn warning_lines(result: &Value) -> Vec<String> {
     let rows = result["processed"].as_array().into_iter().flatten();
     let warnings: Vec<(&str, &str)> = rows
         .flat_map(|row| {
             let path = row["path"].as_str().unwrap_or_default();
-            row["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(move |warning| (path, warning))
+            let error = shortened(row["error"].as_str().unwrap_or_default());
+            let given = row["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            given.filter(move |warning| !error.contains(warning)).map(move |warning| (path, warning))
         })
         .collect();
     listed(&warnings)
@@ -787,6 +790,13 @@ mod tests {
         let is_open = panel.app().dialogs().unwrap().with(|host| host.is_open::<BatchDialog>());
         assert!(is_open, "without a document the dialog stays open");
         assert!(panel.app().session.active().is_none());
+    }
+
+    /// The warnings of a file that failed are listed, without those its error gives.
+    #[test]
+    fn the_warnings_of_a_failed_file_are_listed_once() {
+        let row = json!({"path": "a.dxf", "error": "`a.dxf` has no art to place: no reference", "warnings": ["no reference", "no font"]});
+        assert_eq!(warning_lines(&json!({"processed": [row]})), ["a.dxf: no font"]);
     }
 
     #[test]

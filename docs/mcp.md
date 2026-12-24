@@ -14889,26 +14889,34 @@ VectorCraft's own:
 - The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
   is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
   hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
-  `edit.undoGroup.begin` or `edit.undoGroup.end` step.
+  `edit.undoGroup.begin`, `edit.undoGroup.end`, `file.revert` or `file.closeAll` step.
 - Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
-  changes only when a step saves it. `overrideSave` and `overrideExport` still point the steps' saves and exports into
-  `destinationFolder` when it is given. A document that a step opens stays open and is not placed.
+  changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
+  `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
+  `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`, `document.exportFontSpecimen`,
+  `document.exportForScreens` and `assets.export` steps into it. Any other step that writes a file, such as
+  `file.saveCopy` or `document.exportPdf`, keeps its own path. A document that a step opens stays open and is not
+  placed.
 - A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
   art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending
   mode, fills, strokes, effects or opacity mask becomes a group with them inside it. Guides, hidden layers and template
-  layers are left out.
+  layers are left out, and so are the hidden and template layers inside groups. Threaded type stays threaded, as with
+  `file.place` without `link` and with `links.embed`; a frame that is left out splits its thread, and frames drawn in a
+  font embedded in the file become separate frames that keep their text and font.
 - The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
   artboard, as `file.place` centers art without `at`. They are selected after the batch.
 - All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
   that places nothing adds no undo step.
-- A file with no art to place, with art that would lie outside the canvas, whose document a step closed, or that opens
-  only as the embedded preview of an Affinity file gives an `error` like any other failed file: `stopOnError`
-  applies to it, and `errorLogPath` logs it. The error of a file with no art to place includes the warnings from opening it, such as an external
-  reference that was not found. The files placed before it stay. When the whole batch ends in an error, such as the
-  replay memory limit, the placed groups are taken back.
-- The file is closed after it is placed, so its row keeps what `document.open` warned of as `warnings`, with a line for
-  each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings and counts
-  the rest.
+- A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
+  closed, or that opens only as the embedded preview of an Affinity file gives an `error` like any other failed file:
+  `stopOnError` applies to it, and `errorLogPath` logs it. When a step closes the document the files go into, or a
+  script it runs reverts that document, that file and every later one give an error too. The error of a file with no
+  art to place includes the warnings from opening it, such as an external reference that was not found. The files
+  placed before it stay, unless a step closed or reverted the document. When the whole batch ends in an error, such as
+  the replay memory limit, the placed groups are taken back.
+- The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
+  line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
+  and counts the rest.
 
 The row of each placed file gives the group's id as `placed`:
 

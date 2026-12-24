@@ -991,7 +991,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let mut nodes = a.nodes;
     super::symbols::fit(&mut a.doc, &mut nodes, m, cmd)?;
     super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
-    let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let (mut children, threads) = super::copies(d, &nodes, &a.doc.text_threads);
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));
     }
@@ -1005,5 +1005,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let (par, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     d.remove(id)?;
     d.insert(par, index, out)?;
+    // Threads join frames of the layers only, not of art stored elsewhere.
+    d.text_threads.extend(threads);
     Ok(())
 }
