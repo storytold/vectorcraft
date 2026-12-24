@@ -254,7 +254,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.push_node(art);
                     return;
                 }
-                let mut st = stroke_layer(paint, opacity, props, mean_scale(transform));
+                let mut st = stroke_layer(paint, opacity, props, mean_scale(transform), self.strokes_in_range);
                 st.overprint = overprint;
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
                 // of the same outline) becomes one object: a path with a fill and a live stroke.

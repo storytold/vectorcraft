@@ -84,6 +84,7 @@ impl<'p> Builder<'p> {
             lost: None,
             text_as,
             embedded_fonts: true,
+            strokes_in_range: true,
             actual: Default::default(),
             images: HashMap::new(),
             image_keys: HashMap::new(),
@@ -639,7 +640,7 @@ impl<'p> Builder<'p> {
                 ap.items.push(AppearanceItem::Fill(f));
             }
             Some(p) => {
-                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale);
+                let mut st = stroke_layer(run.paint, run.opacity, p, run.scale, self.strokes_in_range);
                 st.overprint = run.overprint;
                 ap.items.push(AppearanceItem::Stroke(st));
             }
@@ -1075,7 +1076,7 @@ impl<'p> Builder<'p> {
         if ![(b.x0, ink.x0), (b.y0, ink.y0), (b.x1, ink.x1), (b.y1, ink.y1)].iter().all(|(a, c)| (a - c).abs() <= tol) {
             return false;
         }
-        let mut st = stroke_layer(p, opacity, props, mean_scale(transform));
+        let mut st = stroke_layer(p, opacity, props, mean_scale(transform), self.strokes_in_range);
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         st.overprint = self.path_overprint();
         let n = Node::path(self.id(), PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });

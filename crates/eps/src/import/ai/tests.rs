@@ -8489,16 +8489,17 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
 }
 
 /// The strokes of non-native art are kept within the range a document takes at the size the art is
-/// drawn at. The object's box is 1,000 points: a 1-point square whose stroke stays on the PDF's
-/// 10-point page is drawn 1,000 times as large, and one whose stroke reaches past the page, which
-/// clips it, 100 times.
+/// drawn at. The object's box is `scale` times 10 points: a 1-point square whose stroke stays on
+/// the PDF's 10-point page is drawn 10 times `scale` as large, and one whose stroke reaches past
+/// the page, which clips it, `scale` times. A weight past the range in the PDF that the scale
+/// brings into it is the PDF's weight scaled.
 #[test]
 fn non_native_arts_strokes_are_kept_in_range() {
     let max = vectorcraft_doc::MAX_COORD;
-    for (weight, want) in [(2, 2000.0), (50_000, max)] {
+    for (weight, scale, want) in [(2, 100.0, 2000.0), (50_000, 100.0, max), (8_000_000, 0.25, 2_000_000.0)] {
         let pdf = tiny_pdf(10.0, &format!("{weight} w 4 4 1 1 re S"));
         let foreign = format!(
-            "/ForeignObject :\n1 /Version ,\n100 0 0 100 0 0  /RTransform ,\n0 0  /Origin ,\n0 0 10 10  /Bounds ,\n/Data ,\n{};\n0 0 Xd\n6 () XW\n0 Ae\n",
+            "/ForeignObject :\n1 /Version ,\n{scale} 0 0 {scale} 0 0  /RTransform ,\n0 0  /Origin ,\n0 0 10 10  /Bounds ,\n/Data ,\n{};\n0 0 Xd\n6 () XW\n0 Ae\n",
             ascii85_comment_lines(&pdf)
         );
         let s = read_ok(&layer(&foreign));

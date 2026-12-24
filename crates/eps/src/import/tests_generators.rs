@@ -913,17 +913,17 @@ fn metafile_and_epsi_previews_stand_in() {
 /// (900, 900) on a frame of 1000 × 1000 units.
 fn wmf_rectangle() -> Vec<u8> {
     // CreateBrushIndirect: solid red.
-    wmf_rectangle_with(vec![0x02FC, 0, 0x00FF, 0, 0])
+    wmf_rectangle_with(1000, vec![0x02FC, 0, 0x00FF, 0, 0])
 }
 
-/// The metafile of [`wmf_rectangle`], its rectangle drawn with the brush or pen that the record
-/// `object` makes.
-pub(super) fn wmf_rectangle_with(object: Vec<u16>) -> Vec<u8> {
+/// The metafile of [`wmf_rectangle`] at `inch` units an inch, its rectangle drawn with the brush or
+/// pen that the record `object` makes.
+pub(super) fn wmf_rectangle_with(inch: u16, object: Vec<u16>) -> Vec<u8> {
     let mut v = vec![];
     let w16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_le_bytes());
     let w32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_le_bytes());
     w32(&mut v, 0x9AC6_CDD7);
-    for x in [0u16, 0, 0, 1000, 1000, 1000] {
+    for x in [0u16, 0, 0, 1000, 1000, inch] {
         w16(&mut v, x);
     }
     w32(&mut v, 0);

@@ -384,6 +384,13 @@ fn stroke_numbers_are_kept_in_range() {
     assert_eq!(st.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![max, 2.0], 0.0)));
 }
 
+/// `strokepath` outlines the line at the width the program sets, also past the widest stroke a
+/// document takes: the outline of a line 6,000,000 points wide is that high.
+#[test]
+fn strokepath_outlines_the_whole_width_of_a_line() {
+    check("6000000 setlinewidth 0 0 moveto 10 0 lineto strokepath pathbbox exch pop exch sub exch pop 6000000 sub abs 1 lt");
+}
+
 /// `setdash` takes a dash pattern of up to 65,535 entries, the most elements an array has in a
 /// typical implementation (PLRM 3rd ed., Table B.1), and raises `limitcheck` for a longer one.
 #[test]
