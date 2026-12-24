@@ -129,7 +129,7 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
         ("Charcoal Shade", "#666666", "sketch.charcoal"),
         ("Ink Contour", "#d9e2df", "brushStrokes.inkOutlines"),
         ("Wet Ink", "#637b85", "brushStrokes.sumiE"),
-        ("Fine Pen", "#d8d4c6", "sketch.graphicPen"),
+        ("Fine Pen", "#8f8b80", "sketch.graphicPen"),
     ];
     assert_eq!(listed, want.iter().map(|&(n, f, e)| (n, f, vec![e])).collect::<Vec<_>>());
     // Every setting of each effect is given, with the catalog's key and kind of value.
@@ -147,7 +147,7 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     }
     let strokes: Vec<(&str, f64)> =
         lib.styles.iter().filter(|g| g.appearance.stroke_paint() != Paint::None).map(|g| (g.name.as_str(), g.appearance.stroke_width())).collect();
-    assert_eq!(strokes, [("Ink Contour", 2.0), ("Wet Ink", 8.0)]);
+    assert_eq!(strokes, [("Charcoal Shade", 6.0), ("Ink Contour", 2.0), ("Wet Ink", 8.0)]);
 
     // Each one adds and applies to a rectangle in one undo step.
     let mut ids = vec![];

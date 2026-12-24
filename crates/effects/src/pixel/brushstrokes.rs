@@ -16,8 +16,10 @@ use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 use craft_geom::{Point, Vec2};
 
 use super::pixelate::{Place, cell, rand, value_noise};
+use super::sketch::{finest, speck};
+use super::sketch_relief::{paint, start};
 use super::strokegrid::{AROUND, Grid, brightest, byte, toned};
-use super::texture::{Tones, luma, premultiply, smooth_noise};
+use super::texture::smooth_noise;
 use super::{PixelSpace, gaussian, pick, to16};
 
 const SALT_SPATTER: u64 = 176;
@@ -507,37 +509,41 @@ pub(super) fn sumi_e(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
 
 const SALT_GRAPHIC: u64 = 200;
 
-/// Graphic Pen: the object redrawn in fine linear ink strokes along `dir`, each `len` (1..15)
-/// points long on white paper; `balance` (0..100) sets the tone threshold (higher draws more
-/// black ink).
+/// The σ (points) of the surroundings that Graphic Pen sharpens the tones against.
+pub(super) const PEN_SURROUNDINGS: f64 = 2.5;
+
+/// Graphic Pen: the object redrawn in black ink on white paper, in fine lines along `dir`. Dark
+/// areas fill with ink, light ones stay paper, and in between the lines break into strokes, the
+/// longer the higher `len` (1..15). The higher `balance` (0..100), the lighter the tones that take
+/// ink.
 pub(super) fn graphic_pen(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, len: f64, balance: f64, dir: StrokeDirection) {
-    let Some(place) = Place::new(space, w, h) else { return };
-    let len = if len.is_finite() { len.clamp(1.0, 15.0) } else { 1.0 };
-    let smear = Smear::new(px, w, h, &place, len);
-    let tones = Tones::new(px, w, h, TONE_SOFTNESS / place.px);
-    let threshold = 1.0 - balance.clamp(0.0, 100.0) / 100.0;
-    let row = (0.2 * len).max(0.75);
+    if !(len.is_finite() && balance.is_finite()) {
+        return;
+    }
+    let Some((place, _, tones)) = start(px, w, h, space) else { return };
+    let around = tones.clone().blur(PEN_SURROUNDINGS / place.px);
+    let away = balance.clamp(0.0, 100.0) - 50.0;
+    let middle = 0.5 + 0.0025 * away + 1e-6 * away.powi(3);
+    let cells = len.clamp(1.0, 15.0).round();
+    // How far the strokes' ink strays from the middle tone (σ), made up of `cells` random numbers.
+    let stray = 0.14 / (cells / 12.0).sqrt();
     let along = dir.along();
+    let normal = Vec2::new(-along.y, along.x);
+    // A diagonal line is half a cell's diagonal wide and steps along by a whole one, so that at
+    // 72 ppi every line runs through the corners of its pixels.
+    let diagonal = along.x != 0.0 && along.y != 0.0;
+    let (wide, step) = if diagonal { (FRAC_1_SQRT_2, SQRT_2) } else { (1.0, 1.0) };
+    let (wide, step) = (wide * finest(&place), step * finest(&place));
     place.each(px, |x, y, p| {
-        let a = f32::from(p[3]) / 255.0;
-        if a <= 0.0 {
+        if p[3] == 0 {
             return;
         }
-        let q = place.at(x, y);
-        let (c, stroke_a) = unpremultiply(smear.stroke(SALT_GRAPHIC, q, along, row));
-        let dark = (1.0 - tones.get(x, y)).max(f64::from(1.0 - luma(c)) * f64::from(stroke_a));
-        if dark <= threshold {
-            *p = premultiply([1.0, 1.0, 1.0], a);
-            return;
-        }
-        let weight = ramp((dark - threshold) / (1.0 - threshold).max(1e-3));
-        let u = frame(q, along).0;
-        let on_stroke = {
-            let t = (u / len).rem_euclid(1.0);
-            if t < 0.65 { 1.0 } else { 0.0 }
-        };
-        let grain = 0.08 * streak(SALT_GRAPHIC + 1, q, along, 0.35 * len, 0.5);
-        let ink = (weight * on_stroke + grain).clamp(0.0, 1.0);
-        *p = premultiply([(1.0 - ink) as f32; 3], a);
+        let q = place.at(x, y).to_vec2();
+        let (line, first) = (q.dot(normal) / wide + 0.25, (q.dot(along) / step + 0.25).floor());
+        let sum: f64 = (0..cells as i32).map(|k| speck(SALT_GRAPHIC, line, first + f64::from(k)) - 0.5).sum();
+        let (x, y) = (x as isize, y as isize);
+        let tone = tones.get(x, y);
+        let sharp = tone + 0.6 * (tone - around.get(x, y));
+        paint(p, if sharp + stray * sum > middle { 1.0 } else { 0.0 });
     });
 }

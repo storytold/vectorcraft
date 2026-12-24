@@ -969,25 +969,24 @@ pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
 /// alone they would take the ink the plane lacks for white and paint the finished picture once
 /// per plane.
 pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
-    match fx {
-        // Without pressure or without either area, the art stays as it is.
-        PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => *pressure > 0.0 && (*chalk > 0.0 || *charcoal > 0.0),
+    matches!(
+        fx,
         PixelFx::BasRelief { .. }
-        | PixelFx::Charcoal { .. }
-        | PixelFx::Chrome { .. }
-        | PixelFx::ConteCrayon { .. }
-        | PixelFx::GraphicPen { .. }
-        | PixelFx::HalftonePattern { .. }
-        | PixelFx::NotePaper { .. }
-        | PixelFx::Photocopy { .. }
-        | PixelFx::Reticulation { .. }
-        | PixelFx::Stamp { .. }
-        | PixelFx::TornEdges { .. }
-        | PixelFx::NeonGlow { .. }
-        | PixelFx::GlowingEdges { .. }
-        | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => true,
-        _ => false,
-    }
+            | PixelFx::ChalkCharcoal { .. }
+            | PixelFx::Charcoal { .. }
+            | PixelFx::Chrome { .. }
+            | PixelFx::ConteCrayon { .. }
+            | PixelFx::GraphicPen { .. }
+            | PixelFx::HalftonePattern { .. }
+            | PixelFx::NotePaper { .. }
+            | PixelFx::Photocopy { .. }
+            | PixelFx::Reticulation { .. }
+            | PixelFx::Stamp { .. }
+            | PixelFx::TornEdges { .. }
+            | PixelFx::NeonGlow { .. }
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. }
+    )
 }
 
 /// Whether a visible effect among those of `effects` that [`Renderer::raster_fx`] draws reads the

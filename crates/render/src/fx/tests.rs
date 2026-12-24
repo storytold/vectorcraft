@@ -7884,6 +7884,8 @@ fn the_window_before_an_effect_that_looks_at_the_whole_object_is_the_whole_conte
         "artistic.cutout",
         "stylize.glowingEdges",
         "sketch.tornEdges",
+        "sketch.halftonePattern",
+        "sketch.reticulation",
     ] {
         assert_eq!(window(&[effect(id, json!({}))]), whole, "{id}");
         assert_eq!(window(&[shadow.clone(), effect(id, json!({})), shadow.clone()]), whole, "{id} between shadows");

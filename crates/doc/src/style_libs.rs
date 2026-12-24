@@ -420,7 +420,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Charcoal Shade",
-            vec![F(fill("#666666"))],
+            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
             vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
         ),
         style(
@@ -435,7 +435,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Fine Pen",
-            vec![F(fill("#d8d4c6"))],
+            vec![F(fill("#8f8b80"))],
             vec![fx("sketch.graphicPen", json!({"strokeLength": 6.0, "lightDarkBalance": 55.0, "strokeDirection": "rightDiagonal"}))],
         ),
     ]
@@ -492,8 +492,8 @@ fn textures() -> Vec<GraphicStyle> {
         ),
         style(
             "Damp Paper",
-            vec![F(fill("#4895ef")), S(stroke("#3f37c9", 1.0))],
-            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 55.0, "contrast": 60.0}))],
+            vec![F(fill("#3a78c2")), S(stroke("#1f2f66", 4.0))],
+            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 50.0, "contrast": 50.0}))],
         ),
     ]
 }

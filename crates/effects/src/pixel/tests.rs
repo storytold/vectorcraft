@@ -2371,7 +2371,7 @@ fn chalk_charcoal(p: serde_json::Value, src: &[u8], w: usize, h: usize, s: &Pixe
 
 #[test]
 fn chalk_charcoal_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 2.0 });
+    assert_eq!(fx("sketch.chalkCharcoal", json!({})), PixelFx::ChalkCharcoal { chalk: 6.0, charcoal: 6.0, pressure: 1.0 });
     assert_eq!(
         fx("sketch.chalkCharcoal", json!({"chalkArea": 1e9, "charcoalArea": -2, "strokePressure": 99})),
         PixelFx::ChalkCharcoal { chalk: 20.0, charcoal: 0.0, pressure: 5.0 }
@@ -2380,7 +2380,7 @@ fn chalk_charcoal_params_take_defaults_and_stay_in_range() {
     assert!(doc.contains("chalkArea") && doc.contains("charcoalArea") && doc.contains("strokePressure"), "{doc}");
     let f = fx("sketch.chalkCharcoal", json!({"strokePressure": 5}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert!(f.reach(1.0).unwrap() > 0.0);
+    assert_eq!(f.reach(1.0), None, "its tones are stretched over the whole object");
 }
 
 #[test]
@@ -2431,17 +2431,16 @@ fn period(values: &[u8]) -> usize {
 
 #[test]
 fn graphic_pen_params_take_defaults_and_stay_in_range() {
-    use super::STROKE_DIRECTIONS;
-    assert_eq!(fx("sketch.graphicPen", json!({})), PixelFx::GraphicPen { length: 5.0, balance: 50.0, direction: StrokeDirection::RightDiagonal });
+    assert_eq!(fx("sketch.graphicPen", json!({})), PixelFx::GraphicPen { length: 15.0, balance: 50.0, direction: StrokeDirection::RightDiagonal });
     assert_eq!(
         fx("sketch.graphicPen", json!({"strokeLength": 0, "lightDarkBalance": 200, "strokeDirection": "VERTICAL"})),
         PixelFx::GraphicPen { length: 1.0, balance: 100.0, direction: StrokeDirection::Vertical }
     );
     let doc = crate::effect_info("sketch.graphicPen").unwrap().params;
-    assert!(STROKE_DIRECTIONS.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
-    let f = fx("sketch.graphicPen", json!({"strokeLength": 15}));
-    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), brushstrokes::stroke_reach(15.0));
-    assert_eq!(f.reach(1.0), Some(brushstrokes::stroke_reach(15.0).max(brushstrokes::TONE_REACH)));
+    assert!(doc.contains(r#""rightDiagonal"|"horizontal"|"leftDiagonal"|"vertical""#), "{doc}");
+    let f = fx("sketch.graphicPen", json!({}));
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0, "no ink beyond the object");
+    assert_eq!(f.reach(1.0), None);
     assert_eq!(
         fx("sketch.graphicPen", json!({"strokeLength": 99})),
         PixelFx::GraphicPen { length: 15.0, balance: 50.0, direction: StrokeDirection::RightDiagonal }
@@ -2478,10 +2477,10 @@ fn halftone_pattern_params_take_defaults_and_stay_in_range() {
     let doc = crate::effect_info("sketch.halftonePattern").unwrap().params;
     let kinds: Vec<HalftonePattern> = HALFTONE_TYPES.iter().map(|(_, v)| HalftonePattern::parse(v)).collect();
     assert_eq!(kinds, [HalftonePattern::Circle, HalftonePattern::Dot, HalftonePattern::Line]);
-    assert!(HALFTONE_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
+    assert!(doc.contains(r#""circle"|"dot"|"line""#), "{doc}");
     let f = fx("sketch.halftonePattern", json!({"size": 12}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(1.0), Some(0.0));
+    assert_eq!(f.reach(1.0), None, "its tones are stretched over the whole object");
 }
 
 #[test]
@@ -2500,16 +2499,16 @@ fn note_paper_params_take_defaults_and_stay_in_range() {
 
 #[test]
 fn water_paper_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 50.0, contrast: 50.0 });
+    assert_eq!(fx("sketch.waterPaper", json!({})), PixelFx::WaterPaper { fiber_length: 15.0, brightness: 60.0, contrast: 80.0 });
     assert_eq!(
         fx("sketch.waterPaper", json!({"fiberLength": 1, "brightness": -5, "contrast": 200})),
         PixelFx::WaterPaper { fiber_length: 3.0, brightness: 0.0, contrast: 100.0 }
     );
     let f = fx("sketch.waterPaper", json!({"fiberLength": 40}));
-    assert!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)) > 0.0);
-    assert!(f.reach(1.0).unwrap_or(0.0) > 0.0);
+    assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0, "no color beyond the object");
+    assert_eq!(f.reach(1.0), None);
     let doc = crate::effect_info("sketch.waterPaper").unwrap().params;
-    assert!(doc.contains("unverified"), "{doc}");
+    assert!(doc.contains("fiberLength") && doc.contains("brightness") && doc.contains("contrast"), "{doc}");
 }
 
 #[test]
@@ -2527,19 +2526,19 @@ fn water_paper_softens_and_textures_a_flat_fill_without_losing_coverage() {
     assert!(spread(&out) > spread(&src) / 2, "fibers add tonal variation");
 }
 
-/// Line's rows repeat every Size points: Size pixels at 72 ppi, twice as many at 144 ppi.
+/// Line's rows repeat every 4 × Size + 2 points: as many pixels at 72 ppi, twice as many at 144 ppi.
 #[test]
-fn halftone_line_period_is_the_size_at_any_resolution() {
+fn halftone_line_period_follows_the_size_at_any_resolution() {
     let p = json!({"size": 4, "contrast": 50, "patternType": "line"});
     let (w, h) = (48, 48);
     let out = halftone(p.clone(), &image(w, h, |_, _| grey(128)), w, h, &space(w, h));
     let column: Vec<u8> = (0..h).map(|y| at(&out, w, 0, y)[0]).collect();
     assert!(column.contains(&0) && column.contains(&255), "{column:?}");
-    assert_eq!(period(&column), 4, "{column:?}");
+    assert_eq!(period(&column), 18, "{column:?}");
     let fine = PixelSpace { to_doc: Affine::scale(0.5), px: 0.5, ..space(w, h) };
     let out = halftone(p, &image(2 * w, 2 * h, |_, _| grey(128)), 2 * w, 2 * h, &fine);
     let column: Vec<u8> = (0..2 * h).map(|y| at(&out, 2 * w, 0, y)[0]).collect();
-    assert_eq!(period(&column), 8, "{column:?}");
+    assert_eq!(period(&column), 36, "{column:?}");
 }
 
 /// Circle draws rings round the object's centre, Line rows that don't change along them, and
@@ -2614,10 +2613,11 @@ fn halftone_draws_in_black_and_white_only() {
         }
         assert!(share(&out, |p| p[0] == 0) > 0.1 && share(&out, |p| p[0] == p[3]) > 0.1, "{kind}: ink and paper");
         let soft = halftone(json!({"size": 6, "contrast": 0, "patternType": kind}), &src, w, h, &space(w, h));
-        assert!(soft.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "{kind}: greys only");
-        for (tone, expect) in [(0, 0), (255, 255)] {
+        assert_eq!(share(&soft, |p| p[0] == p[1] && p[1] == p[2]), 1.0, "{kind}: greys only");
+        // Black prints solid; white is paper with a light screen on it.
+        for (tone, expect) in [(0, 0..=0), (255, 160..=255)] {
             let out = halftone(json!({"size": 6, "contrast": 0, "patternType": kind}), &image(w, h, |_, _| grey(tone)), w, h, &space(w, h));
-            assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] == expect), "{kind}: {tone} stays {expect}");
+            assert_eq!(share(&out, |p| expect.contains(&p[0])), 1.0, "{kind}: {tone}");
         }
     }
 }
@@ -2669,18 +2669,18 @@ fn chrome_draws_polished_greyscale_relief() {
 
 #[test]
 fn reticulation_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.reticulation", json!({})), PixelFx::Reticulation { density: 12.0, foreground: 6.0, background: 6.0 });
+    assert_eq!(fx("sketch.reticulation", json!({})), PixelFx::Reticulation { density: 12.0, foreground: 40.0, background: 5.0 });
     assert_eq!(
         fx("sketch.reticulation", json!({"density": -5, "foregroundLevel": 99, "backgroundLevel": -1})),
         PixelFx::Reticulation { density: 0.0, foreground: 50.0, background: 0.0 }
     );
     let f = fx("sketch.reticulation", json!({}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
-    assert_eq!(f.reach(1.0), Some(0.0));
+    assert_eq!(f.reach(1.0), None);
 }
 
 #[test]
-fn reticulation_draws_in_black_and_white_only() {
+fn reticulation_draws_in_grays_and_keeps_coverage() {
     let (w, h) = (48, 48);
     let src = image(w, h, |x, y| {
         let c = [[230u8, 20, 20], [20, 200, 40], [30, 60, 220], [240, 220, 30]][(x / 12) % 4];
@@ -2690,9 +2690,9 @@ fn reticulation_draws_in_black_and_white_only() {
     let out = reticulation(json!({}), &src, w, h, &space(w, h));
     for (p, q) in out.as_chunks::<4>().0.iter().zip(src.as_chunks::<4>().0) {
         assert_eq!(p[3], q[3], "coverage kept");
-        assert!(p[0] == p[1] && p[1] == p[2] && (p[0] == 0 || p[0] == p[3]), "{p:?} from {q:?}");
+        assert!(p[0] == p[1] && p[1] == p[2] && p[0] <= p[3], "{p:?} from {q:?}");
     }
-    assert!(share(&out, |p| p[0] == 0) > 0.05 && share(&out, |p| p[0] == p[3]) > 0.05, "ink and paper");
+    assert!(share(&out, |p| p[0] < p[3] / 4) > 0.05 && share(&out, |p| p[0] > p[3] / 4 * 3) > 0.05, "clumps and paper");
 }
 
 #[test]
