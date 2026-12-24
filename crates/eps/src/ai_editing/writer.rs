@@ -613,11 +613,10 @@ impl<'a> Writer<'a> {
 
     /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
     /// objects counted as written with their graphic style, and the document's own meshes
-    /// ([`Self::own_meshes`]) are given back, except those of the
-    /// definitions written since, and the images `lines` marks
-    /// are emptied (the others keep their indices). An image whose whole copy is among them is no
-    /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
-    /// when no Repeater it is about is left.
+    /// ([`Self::own_meshes`]) are given back, except those of the definitions written since, and the
+    /// images `lines` marks are emptied (the others keep their indices). An image whose whole copy is
+    /// among them is no longer written whole ([`Self::whole_images`]). The warning of
+    /// [`Self::note_undistorted`] goes when no Repeater it is about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
         self.symbol_nodes = c.symbol_nodes + (self.definition_symbol_nodes - c.kept_symbol_nodes);

@@ -5,10 +5,10 @@
 //! version 14 data `1 /Version`, corners without one), `/Cartesian /Type`, `[rows cols] /Size`,
 //! `/Data` (the patches follow), and for each patch, row by row, its place `[row col] /P`, the color
 //! space (`/DeviceGray`, `/DeviceRGB` or `/DeviceCMYK`) with `/CS` where it changes, its four
-//! corners with `/N` and `/E`; then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in art space (in a symbol's
-//! art, in the canvas's space turned y up about art space's origin there, as an image's matrix in
-//! it is): its color (gray as lightness), its opacity, the point, the
-//! handle towards the next corner and the handle towards the one before it, each with a weight of 1.
+//! corners with `/N` and `/E`; then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in
+//! art space (in a symbol's art, in the canvas's space turned y up about art space's origin there,
+//! as an image's matrix in it is): its color (gray as lightness), its opacity, the point, the handle
+//! towards the next corner and the handle towards the one before it, each with a weight of 1.
 //! The corners go from the patch's top left mesh point to the one below it, then to the right, then
 //! up: the first index of `/P` runs along the first edge. The mesh's transparency is set before it
 //! (`0 XR`, `Xy`), its name and opacity mask follow `/End X!` in an `/ArtDictionary`, then `0 0 Xd`
@@ -201,9 +201,9 @@ impl Writer<'_> {
     /// object the first time it is written, besides the group's ([`Self::take_objects`]), and one the
     /// first time it is in the drawn look written beside an object with an art style. Each other copy
     /// of it (in a symbol instance written as its art, a live object's art, or the copies a
-    /// Transform effect makes) counts as its patches, so the data of the copies stays bounded.
-    /// Nothing is written when there is no room, or when the mesh reaches none of the region, which
-    /// hides it.
+    /// Transform effect makes) counts as its patches, so the data of the copies stays bounded. So
+    /// does a mesh that stands for a gradient along or across a stroke in distorted art. Nothing is
+    /// written when there is no room, or when the mesh reaches none of the region, which hides it.
     pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
         let MeshArt { region, objects, first, record } = art?;
         if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_objects(objects) {
