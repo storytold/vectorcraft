@@ -1208,6 +1208,12 @@ pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
 }
 
+/// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
+/// complete now.
+pub fn forget_generation_refusals(refusals: u64) {
+    GENERATION_REFUSALS.set(refusals);
+}
+
 /// What is left of the budget around the caller, `None` outside one: for [`restore_generation`].
 pub fn generation_left() -> Option<usize> {
     GENERATED_LEFT.get()

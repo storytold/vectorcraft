@@ -208,7 +208,8 @@ pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, placed: Affine) 
 /// The art `expand` makes, with images cut as finely as art drawn on the page under `placed` needs.
 /// When that many pieces do not fit the budget of an evaluation, which then leaves art out, the
 /// images are cut as in art of its own size instead, where that leaves nothing out. A budget the
-/// caller set is then charged for that art only.
+/// caller set is then charged for that art only, and what the finer cut left out is not counted
+/// ([`live::generation_refusals`]).
 fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
     let density = Density::page_at(max_stretch(placed));
     let (before, left) = (live::generation_refusals(), live::generation_left());
@@ -219,7 +220,11 @@ fn for_page(placed: Affine, expand: impl Fn(Option<Density>) -> Node) -> Node {
     }
     live::restore_generation(left);
     let coarse = expand(Some(Density::PAGE));
-    if live::generation_refusals() == refused { coarse } else { art }
+    if live::generation_refusals() != refused {
+        return art;
+    }
+    live::forget_generation_refusals(before);
+    coarse
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -555,12 +560,13 @@ mod tests {
     }
 
     /// Images whose pieces do not all fit an evaluation at the size on the page are cut as in art
-    /// of its own size, unless that leaves art out too.
+    /// of its own size, unless that leaves art out too. Only art that is left out counts as refused.
     #[test]
     fn art_too_fine_for_one_evaluation_is_cut_coarser() {
         // Art of one object for each cut whose evaluation leaves art out, and of two for the others.
         let expanded = |scale: f64, refused: &dyn Fn(Density) -> bool| {
-            let art = for_page(Affine::scale(scale), |density| {
+            let before = live::generation_refusals();
+            let cut = |density: Option<Density>| {
                 let density = density.unwrap();
                 let partial = refused(density);
                 if partial {
@@ -568,8 +574,10 @@ mod tests {
                 }
                 let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, density.min_cell)), Appearance::default());
                 Node::group(NodeId(2), (0..if partial { 1 } else { 2 }).map(|_| Arc::new(square.clone())).collect())
-            });
+            };
+            let art = for_page(Affine::scale(scale), cut);
             let children = art.children().unwrap();
+            assert_eq!(live::generation_refusals() == before, children.len() == 2, "only art that is left out counts, at {scale}");
             (children.len(), children[0].geometric_bounds().unwrap().height())
         };
         let fine = |d: Density| d.tolerance < Density::PAGE.tolerance;
@@ -585,13 +593,13 @@ mod tests {
     fn the_coarser_cut_fits_the_budget_the_finer_one_used_up() {
         live::with_generation_budget(10, || {
             let made = |pieces: usize| {
-                let art = for_page(Affine::scale(4.0), |density| {
+                let cut = |density: Option<Density>| {
                     let pieces = if density.unwrap().tolerance < Density::PAGE.tolerance { 20 } else { pieces };
                     let kept = if live::charge_generated(pieces) { pieces } else { 1 };
                     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
                     Node::group(NodeId(2), (0..kept).map(|_| Arc::new(square.clone())).collect())
-                });
-                art.children().unwrap().len()
+                };
+                for_page(Affine::scale(4.0), cut).children().unwrap().len()
             };
             assert_eq!((made(6), live::generation_left()), (6, Some(4)));
             assert_eq!((made(5), live::generation_left()), (1, Some(0)), "neither cut fits what is left");

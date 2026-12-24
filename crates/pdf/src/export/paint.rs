@@ -46,10 +46,11 @@ fn near_placement(at: Affine, (w, h): (f64, f64), held: impl Fn(Affine) -> bool)
     if distance(near) < distance(at) && (held(near) || !held(at)) { near } else { at }
 }
 
-/// Can a file that holds fractions only up to [`MAX_PDF14_REAL`] hold `v`? Past it, only a whole
-/// number that an `f32` holds exactly.
+/// Can a file that holds fractions only up to [`MAX_PDF14_REAL`] hold `v`, written as the nearest
+/// `f32`? Past the limit, only a whole number.
 fn held_in_pdf14(v: f64) -> bool {
-    v.abs() <= MAX_PDF14_REAL || f64::from((v as f32) as i32) == v
+    let v = v as f32;
+    f64::from(v.abs()) <= MAX_PDF14_REAL || (v as i32) as f32 == v
 }
 
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
@@ -1178,17 +1179,19 @@ mod tests {
     }
 
     /// One period nearer than x = 100,000 is -60,000.5, a fraction that PDF 1.4 cannot hold. A
-    /// placement that is one already is moved nearer, as every one is in a file without that limit.
+    /// placement that is one already is moved nearer, as every one is in a file without that limit. A
+    /// fraction too small for the `f32` that is written does not count.
     #[test]
     fn a_placement_pdf_1_4_holds_is_not_moved_to_one_it_cannot_hold() {
         let wide = |x: f64| Affine::translate((x, 0.0)) * Affine::scale_non_uniform(1.5, 1.0);
         let in_pdf14 = |at: Affine| held_in_pdf14(at.translation().x);
-        for (x, near) in [(100_000.0, 100_000.0), (100_000.25, -60_000.25)] {
+        for (x, near) in [(100_000.0, 100_000.0), (100_000.000_1, 100_000.000_1), (100_000.25, -60_000.25)] {
             assert_eq!(near_placement(wide(x), (106_667.0, 20.0), in_pdf14), wide(near), "{x}");
         }
         assert_eq!(near_placement(wide(100_000.0), (106_667.0, 20.0), |_| true), wide(-60_000.5));
-        // Past 2^23 an `f32` holds no fraction, so this number would be rounded, not held.
-        assert!(!held_in_pdf14(100_000_000.3) && held_in_pdf14(100_000_000.0) && held_in_pdf14(-32_000.5));
+        // Past 2^23 an `f32` holds no fraction, so this number is written as a whole one.
+        assert!(held_in_pdf14(100_000_000.3) && held_in_pdf14(32_767.000_1) && held_in_pdf14(-32_000.5));
+        assert!(!held_in_pdf14(-60_000.499_9) && !held_in_pdf14(32_767.25));
     }
 
     /// An object that reaches from the origin to a far tile is drawn about the tile's corner, so the
