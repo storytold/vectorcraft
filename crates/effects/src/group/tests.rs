@@ -196,6 +196,25 @@ fn shape_modes_follow_the_pathfinder_panel() {
     assert_eq!(div.len(), 3);
 }
 
+/// Add takes a clipping layer's clipping path as its back object, wherever it lies among the members,
+/// so the front object's paint is that of the top clipped member.
+#[test]
+fn add_takes_a_clipping_path_below_the_members_it_clips() {
+    let mut clip = (*sq(3, 2.0, Color::rgb(0.0, 1.0, 0.0))).clone();
+    clip.set_clipping_path(true);
+    for on_top in [false, true] {
+        let group = group_with("pathfinder.add");
+        let mut members = group.children().unwrap().to_vec();
+        members.insert(if on_top { 2 } else { 0 }, Arc::new(clip.clone()));
+        let mut layer = Node::layer(NodeId(10), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+        layer.appearance = group.appearance.clone();
+        *layer.children_mut().unwrap() = members;
+        layer.set_clips(true);
+        let add = pathfinder_children(None, &layer, None).unwrap();
+        assert_eq!(add.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(2)], "clipping path on top: {on_top}");
+    }
+}
+
 /// An Intersect effect draws nothing when a group member's art has no area left at the effect's
 /// precision, and so do Minus Back when that group is in front and Subtract when it is at the
 /// back. Add, and Subtract with the group in front, leave such a member out.
@@ -3727,5 +3746,25 @@ fn a_symbol_in_linked_mask_art_follows_the_projection() {
             let expected = if linked && inner_linked { &projected_square } else { &square };
             assert_eq!(inner.art.path_data(), expected.path_data(), "outer link {linked}, inner link {inner_linked}");
         }
+    }
+}
+
+/// A clip group's own fill below its contents paints below every member its clipping path clips,
+/// wherever the clipping path sits.
+#[test]
+fn a_clip_groups_fill_below_its_contents_goes_below_all_the_clipped_members() {
+    let mut mask = Node::path(NodeId(3), shapes::rectangle(Rect::new(-5.0, -5.0, 20.0, 20.0)), Appearance::default());
+    mask.set_clipping_path(true);
+    let mask = Arc::new(mask);
+    for on_top in [true, false] {
+        let (a, b) = (sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)));
+        let children = if on_top { vec![a, b, mask.clone()] } else { vec![mask.clone(), a, b] };
+        let mut g = Node::new(NodeId(10), NodeKind::Group { children, clip: true });
+        g.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))));
+        g.appearance.set_contents_at(1);
+        let m = evaluate_container(None, &g).unwrap();
+        let ids: Vec<u64> = m.children().unwrap().iter().map(|c| c.id.0).collect();
+        // The fill's art takes the group's id.
+        assert_eq!(ids, if on_top { [10, 1, 2, 3] } else { [3, 10, 1, 2] }, "clipping path on top: {on_top}");
     }
 }

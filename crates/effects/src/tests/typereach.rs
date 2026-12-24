@@ -26,6 +26,13 @@ fn clip_group(children: Vec<Arc<Node>>) -> Node {
     Node::new(NodeId(3), NodeKind::Group { children, clip: true })
 }
 
+/// `clip` marked as the clipping path of a clip group, on top of the art it clips.
+fn clipping_on_top(clip: &Arc<Node>) -> Node {
+    let mut clip = (**clip).clone();
+    clip.set_clipping_path(true);
+    clip_group(vec![square(), Arc::new(clip)])
+}
+
 /// A wide stroke of the type's own holds the spikes at the symbol's size, but not in an instance
 /// that scales the characters' strokes and keeps that stroke's weight.
 #[test]
@@ -72,6 +79,7 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
             ("symbol in a group", Node::group(NodeId(5), vec![Arc::new(double)]), 2.0),
             ("repeat", Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::radial(vec![text.clone()], 4, Some(40.0)))), 1.0),
             ("clipping type", clip_group(vec![text.clone(), square()]), 1.0),
+            ("clipping type over its art", clipping_on_top(&text), 1.0),
         ];
         let symbols = d.symbol_boxes();
         // The spike's point is 28 pt past the tip, and the box of the type ends 4 pt past it.
@@ -112,10 +120,12 @@ fn type_that_an_instance_strokes_counts_only_outside_a_clip() {
     let text = wedge(Point::new(40.0, 100.0), false);
     let clipped = Arc::new(clip_group(vec![square(), text.clone()]));
     let clipping = Arc::new(clip_group(vec![text.clone(), square()]));
+    let on_top = Arc::new(clipping_on_top(&text));
     let nested = Node::group(NodeId(5), vec![square(), clipped.clone()]);
     let cases = [
         ("a group", Arc::new(Node::group(NodeId(5), vec![square(), text])), vec![1], true),
         ("the clipping path", clipping, vec![0], true),
+        ("the clipping path over its art", on_top, vec![1], true),
         ("clipped art", clipped, vec![1], false),
         ("clipped art in a group", Arc::new(nested), vec![1, 1], false),
     ];

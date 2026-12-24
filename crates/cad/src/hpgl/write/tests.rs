@@ -1401,6 +1401,39 @@ fn plots_read_back_as_the_same_lines() {
     }
 }
 
+/// A marked clipping path above the art it clips plots as it does below that art: a path that is
+/// filled, stroked or both, and type whose characters and frame paint.
+#[test]
+fn a_clipping_path_above_its_art_plots_the_same() {
+    let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let mut type_clip =
+        TextObject::point(Point::ZERO, "H", CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() });
+    type_clip.kind = vectorcraft_doc::TextKind::Area { frame: rect(20.0, 20.0, 180.0, 90.0) };
+    type_clip.type_path_paint = Some(Box::new(Appearance::basic(red.clone(), Paint::None, 0.0)));
+    let path =
+        |fill: Paint, stroke: Paint| Node::path(vectorcraft_doc::NodeId(0), rect(20.0, 20.0, 40.0, 40.0), Appearance::basic(fill, stroke, 1.0));
+    for (what, clip) in [
+        ("filled", path(blue.clone(), Paint::None)),
+        ("stroked", path(Paint::None, red.clone())),
+        ("both", path(blue, red)),
+        ("type", Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(type_clip)))),
+    ] {
+        let mut above = doc_with(|d| {
+            let mut clip = clip;
+            clip.id = d.alloc_id();
+            let art = stroked(d, line((0.0, 30.0), (200.0, 30.0)), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+            group.set_clips(true);
+            vec![group]
+        });
+        above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1), "{what}");
+        let mut below = above.clone();
+        below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+        assert_eq!(text(&plot(&above, &opts(&above))), text(&plot(&below, &opts(&below))), "{what}");
+    }
+}
+
 /// A frame plots once behind clipping text, including text whose characters have strokes.
 #[test]
 fn review10_clip_frame_background_matches_separate_art() {

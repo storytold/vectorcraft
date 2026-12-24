@@ -146,8 +146,8 @@ fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option
         && !n.is_compound_shape()
         && !effects(&n.appearance.effects)
         && !n.appearance.items.iter().any(|i| crate::paints(i) || effects(i.effects()));
-    let (clips, inside) = (n.clips(), knockout.filter(|_| plain).map(|k| n.knocks_out(k)));
-    move |i| inside.filter(|_| !(clips && i == 0))
+    let (clip, inside) = (n.clipping_path_index(), knockout.filter(|_| plain).map(|k| n.knocks_out(k)));
+    move |i| inside.filter(|_| Some(i) != clip)
 }
 
 /// [`member_knockout`] for the opacity masks on the members of `n`. A clipping path at 0% opacity
@@ -155,9 +155,9 @@ fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option
 /// 0% opacity in a knockout group. A geometry effect on `n`, such as a Pathfinder effect, can make
 /// other art from the path, so `None` keeps its mask then.
 fn mask_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<bool> + use<> {
-    let (clips, inside) = (n.clips(), member_knockout(n, knockout));
+    let (clip_at, inside) = (n.clipping_path_index(), member_knockout(n, knockout));
     let clip = knockout.filter(|_| !crate::has_geometry(&n.appearance.effects)).map(|_| true);
-    move |i| if clips && i == 0 { clip } else { inside(i) }
+    move |i| if Some(i) == clip_at { clip } else { inside(i) }
 }
 
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep, for the objects that
@@ -207,9 +207,9 @@ fn masks_as_art(
             mask.art = art;
         }
     }
-    let clips = knockout.is_some() && n.clips();
+    let clip = n.clipping_path_index().filter(|_| knockout.is_some());
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        if masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c)) {
+        if masks_change(c, inside(i)) && (Some(i) != clip || paints_as_clip(c)) {
             owner.place.push(i);
             masks_as_art(doc, Arc::make_mut(c), outline, nodes, owner, (depth, inside(i)));
             owner.place.pop();
@@ -371,8 +371,8 @@ fn holds_instance(n: &Node) -> bool {
 /// instance or a geometry effect, which [`draw_mask_art`] replaces by what they draw.
 fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
     let inside = mask_knockout(n, knockout);
-    let clips = knockout.is_some() && n.clips();
-    let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
+    let clip = n.clipping_path_index().filter(|_| knockout.is_some());
+    let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && (Some(i) != clip || paints_as_clip(c));
     draws(n, knockout) && (own_mask_changes(n, knockout) || n.children().into_iter().flatten().enumerate().any(member_changes))
 }
 

@@ -1217,8 +1217,8 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 /// the glyphs of clipping type and their strokes ([`type_reach_past`]). Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            let Some(c) = children.first() else { return b };
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
+            let Some(c) = n.clipping_path() else { return b };
             let past = type_reach_past(symbols, c);
             let b = b.inflate(past, past);
             let background = matches!(c.kind, NodeKind::Text(_))

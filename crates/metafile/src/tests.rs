@@ -1312,6 +1312,26 @@ fn hex_tilings_and_stroked_tiles_keep_each_tile_apart() {
     assert!(fills(&ops).len() > 400 && clips(&ops) > 200, "stroked: {} fills, {} clips", fills(&ops).len(), clips(&ops));
 }
 
+/// A marked clipping path above the art it clips draws as one below that art does, with the
+/// format's clips and without them.
+#[test]
+fn a_clipping_path_above_its_art_draws_the_same() {
+    let clip = path(shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), blue(), 2.0);
+    let art = path(shapes::rectangle(Rect::new(30.0, 30.0, 90.0, 90.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(art)]);
+    group.set_clips(true);
+    let mut above = doc_with(200.0, 100.0, vec![group]);
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    let mut below = above.clone();
+    below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    for clipping in [true, false] {
+        let ops = |d: &Document| format!("{:?}", crate::scene::Scene::new(d, d.artboards[0].rect, clipping).run());
+        assert!(ops(&below).contains("[255, 0, 0]"), "the clipping path's fill is drawn, clipping={clipping}");
+        assert_eq!(ops(&above), ops(&below), "clipping={clipping}");
+    }
+}
+
 /// Frame paint survives empty glyph clips and stays outside nonempty glyph clips.
 #[test]
 fn review10_clip_frame_background_precedes_glyph_clip() {

@@ -2805,12 +2805,12 @@ fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node>
     if n.extras().mask.is_some() {
         n.extras_mut().mask = mask;
     }
-    let clips = n.clips();
+    let clip_at = n.clipping_path_index();
     match &mut n.kind {
         NodeKind::Layer { template: true, children, .. } => children.clear(),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
             let member = |(i, c): (usize, &std::sync::Arc<Node>)| {
-                if clips && i == 0 && !c.visible && !hidden {
+                if clip_at == Some(i) && !c.visible && !hidden {
                     let mut outline = Node::clone(c);
                     super::fileio::keep_clip_outline(&mut outline);
                     return Some(outline);

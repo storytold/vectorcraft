@@ -1665,6 +1665,26 @@ mod tests {
         }
     }
 
+    /// A blend above the art it clips still clips it once expanded, and one that isn't a clipping
+    /// path takes no mark.
+    #[test]
+    fn an_expanded_blend_stays_the_clipping_path() {
+        let path = |id: u64, x: f64| {
+            let r = craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0);
+            Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), crate::Appearance::default()))
+        };
+        for marked in [true, false] {
+            let mut blend = Node::new(NodeId(2), NodeKind::Blend { children: vec![path(3, 0.0), path(4, 50.0)], spec: Default::default() });
+            blend.set_clipping_path(marked);
+            let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![path(1, 0.0), Arc::new(blend)], clip: true });
+            let out = expand_deep(&clip, None);
+            let members = out.children().unwrap();
+            assert!(matches!(members[1].kind, NodeKind::Group { .. }), "{marked}: the blend is expanded");
+            assert_eq!(members[1].is_clipping_path(), marked);
+            assert_eq!(out.clipping_path().map(|n| n.id), Some(NodeId(if marked { 2 } else { 1 })));
+        }
+    }
+
     /// More cells than the objects live art may make cut no pieces (the count overflowed).
     #[test]
     fn mesh_warp_image_past_the_budget_makes_an_empty_group() {

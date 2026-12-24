@@ -631,6 +631,55 @@ fn selection_art_is_the_art_new_brush_takes() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "only brush.new is an undo step");
 }
 
+/// A clip whose marked clipping path lies above its art goes on clipping by that path in the brushes
+/// made from it: from the selection, from the art `brush.selectionArt` gives, as the new art of a
+/// brush, and as a pattern swatch's tile.
+#[test]
+fn brushes_made_from_a_clip_keep_its_marked_clipping_path() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    /// The bounds of the clipping path of the first clip in `n`.
+    fn clipped_to(n: &Node) -> Option<Rect> {
+        match n.clipping_path() {
+            Some(path) => path.geometric_bounds(),
+            None => n.children()?.iter().find_map(|c| clipped_to(c)),
+        }
+    }
+
+    let mut s = session();
+    let window = Rect::new(10.0, 2.0, 20.0, 6.0);
+    let clip = s
+        .edit("Clip", |d, _| {
+            let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 8.0)), Appearance::default_art());
+            let mut mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(window), Appearance::default());
+            mask.set_clipping_path(true);
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+            let (layer, id) = (d.default_layer(), clip.id);
+            d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 30.0, 8.0), ..PatternDef::new("Clipped", vec![Arc::new(clip.clone())]) });
+            d.insert(layer, usize::MAX, clip)?;
+            Ok(id)
+        })
+        .unwrap();
+    let saved = |s: &mut Session, name: &str, key: &str| -> Node {
+        serde_json::from_value(s.execute("brush.get", &json!({"name": name})).unwrap()[key].clone()).unwrap()
+    };
+    for (ty, key) in [("art", "art"), ("scatter", "art"), ("pattern", "side")] {
+        s.execute("brush.new", &json!({"type": ty, "name": format!("Selected {ty}"), "ids": [clip.0]})).unwrap();
+        assert_eq!(clipped_to(&saved(&mut s, &format!("Selected {ty}"), key)), Some(window), "{ty} from the objects");
+        let art = art_json(&mut s, clip);
+        s.execute("brush.new", &json!({"type": ty, "name": format!("Given {ty}"), "params": {key: art}})).unwrap();
+        assert_eq!(clipped_to(&saved(&mut s, &format!("Given {ty}"), key)), Some(window), "{ty} from the art given");
+    }
+    let plain = rect(&mut s, 0.0, 40.0, 30.0, 8.0);
+    s.execute("brush.new", &json!({"type": "art", "name": "Plain", "ids": [plain.0]})).unwrap();
+    s.execute("brush.replaceArt", &json!({"name": "Plain", "ids": [clip.0]})).unwrap();
+    assert_eq!(clipped_to(&saved(&mut s, "Plain", "art")), Some(window), "replaced art");
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Tiled", "ids": [plain.0]})).unwrap();
+    s.execute("brush.options", &json!({"name": "Tiled", "params": {"side_tile": "Clipped"}})).unwrap();
+    assert_eq!(clipped_to(&saved(&mut s, "Tiled", "side")), Some(window), "a pattern swatch's tile");
+}
+
 fn undo_steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }

@@ -271,19 +271,19 @@ fn paints(n: &Node) -> bool {
 /// of one around it) can take in the shapes of members at opacity 0, which stay then.
 fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
     let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
-    let clips = n.clips();
+    let clip_at = n.clipping_path_index();
     let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
+    // One that paints nothing in the file still clips.
+    if let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
+        super::export::keep_clip_outline(Arc::make_mut(clip));
+    }
     let mut at = 0;
     children.retain(|c| {
-        // The clipping path always stays first.
-        let clipping = clips && at == 0;
+        // The clipping path always stays.
+        let clipping = clip_at == Some(at);
         at += 1;
         clipping || ((shaping || paints(c)) && (c.visible || !omit))
     });
-    // One that paints nothing in the file still clips.
-    if let Some(clip) = children.first_mut().filter(|c| clips && (!c.visible && omit || !paints(c))) {
-        super::export::keep_clip_outline(Arc::make_mut(clip));
-    }
     for c in children {
         drop_unwritten(Arc::make_mut(c), omit, shaping);
     }

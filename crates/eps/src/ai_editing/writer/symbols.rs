@@ -82,6 +82,14 @@ pub(super) struct OmissionFacts {
     /// A symbol root group with an omitted child and one kept child is treated as collapsing,
     /// regardless of its state.
     root_collapses: bool,
+    mask_order: MaskOrder,
+}
+
+#[derive(Clone, Copy)]
+enum MaskOrder {
+    Unchanged,
+    MoveFirst(usize),
+    Unsupported,
 }
 
 impl OmissionFacts {
@@ -103,7 +111,26 @@ impl OmissionFacts {
             }
         }
         let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
-        Self { first, root_collapses }
+        let mask_order = if let Some(index) = n.clipping_path_index().filter(|&i| i != 0)
+            && let Some(children) = n.children()
+        {
+            let mask = &children[index];
+            // Clip writing can emit painted siblings or several clipping paths. Only a simple,
+            // unpainted mask has a reliable one-child permutation on readback.
+            let simple = matches!(&mask.kind, NodeKind::Path { path, guide: false, live: None, .. }
+                if path.subpaths.len() == 1 && !path.subpaths[0].anchors.is_empty())
+                && mask.extras().mask.is_none()
+                && mask.appearance.effects.is_empty()
+                && mask.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty());
+            if simple && !children.iter().enumerate().any(|(i, c)| i != index && c.is_clipping_path()) {
+                MaskOrder::MoveFirst(index)
+            } else {
+                MaskOrder::Unsupported
+            }
+        } else {
+            MaskOrder::Unchanged
+        };
+        Self { first, root_collapses, mask_order }
     }
 }
 
@@ -122,14 +149,16 @@ fn outlines_a_stroke(n: &Node, v14: bool) -> bool {
     })
 }
 
-/// Does child `i` of a clipping group of `count` children, the first one `first`, have another place
-/// or paint as the group is written ([`Writer::clipped`])? They all do when the art is cut to an
-/// object that isn't a path. When the clipping path can't paint its fills and strokes, they are paths
-/// of their own: its fills come before the other children and move them, and its strokes come after
-/// them. The clipping path itself is then unpainted.
-fn moved_in_clip(first: &Node, i: usize, count: usize, v14: bool) -> bool {
-    let apart = super::splits(first) || outlines_a_stroke(first, v14);
-    super::clip_path(first).is_none() || (apart && (i == 0 || i >= count || super::visible_items(first).iter().any(|i| i.is_fill())))
+/// Does child `i` of clipping group `n` have another place or paint as the group is written
+/// ([`Writer::clipped`]), apart from the clipping path's move below the others ([`MaskOrder`])? They
+/// all do when the art is cut to an object that isn't a path. When the clipping path can't paint its
+/// fills and strokes, they are paths of their own: its fills come before the other children and move
+/// them, and its strokes come after them. The clipping path itself is then unpainted.
+fn moved_in_clip(n: &Node, i: usize, v14: bool) -> bool {
+    let Some(clip) = n.clipping_path() else { return false };
+    let own = n.clipping_path_index() == Some(i) || n.children().is_none_or(|c| i >= c.len());
+    let apart = super::splits(clip) || outlines_a_stroke(clip, v14);
+    super::clip_path(clip).is_none() || (apart && (own || super::visible_items(clip).iter().any(|i| i.is_fill())))
 }
 
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
@@ -143,20 +172,15 @@ fn changes_kept(
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
-    #[cfg(test)]
-    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
-    let json = serde_json::to_vec(overrides).ok()?;
-    if json.len() > MAX_OVERRIDES_BYTES {
-        return None;
-    }
-    for o in overrides {
+    let mut changes = std::borrow::Cow::Borrowed(overrides);
+    for (oi, o) in overrides.iter().enumerate() {
         if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
             return None;
         }
         let mut n = art;
-        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+        for (depth, &i) in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH).enumerate() {
             let Some(kids) = group_kids(n) else { break };
-            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| moved_in_clip(first, i as usize, kids.len(), v14)) {
+            if !o.is_empty() && moved_in_clip(n, i as usize, v14) {
                 return None;
             }
             let Some(c) = kids.get(i as usize) else { break };
@@ -164,6 +188,15 @@ fn changes_kept(
             if facts.first.is_some_and(|f| f <= i as usize) {
                 return None;
             }
+            let mapped = match facts.mask_order {
+                MaskOrder::Unchanged => i,
+                MaskOrder::MoveFirst(mask) => u32::try_from(vectorcraft_doc::child_index_after_move(i as usize, mask, 0)).ok()?,
+                MaskOrder::Unsupported => return None,
+            };
+            if mapped != i {
+                changes.to_mut()[oi].path[depth] = mapped;
+            }
+            // Traverse the source tree with the original index, including for omission checks.
             n = c;
         }
         // A part written as several objects is a group, and one with a stroke alone written as its
@@ -183,7 +216,10 @@ fn changes_kept(
             }
         }
     }
-    Some(json)
+    #[cfg(test)]
+    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    let json = serde_json::to_vec(changes.as_ref()).ok()?;
+    (json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
 }
 
 impl Writer<'_> {

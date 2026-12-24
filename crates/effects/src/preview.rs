@@ -1014,12 +1014,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                if let Some((clip, members)) = children.split_first() {
+                if let Some((clip, members)) = vectorcraft_doc::split_clipping_path(children) {
                     let parts = clip.clip_paint();
                     if whole {
                         // The clipping path's fill and the members paint inside the clip.
                         let region = crate::clip_outline(clip).and_then(|(g, rule)| ClipRegion::new(&g, rule, a));
-                        let inside = parts.fill.iter().chain(members.iter().map(|c| &**c));
+                        let inside = parts.fill.iter().chain(members.map(|c| &**c));
                         let limited = || self.symbols.mark_preview_work_limit();
                         let shown = region.and_then(|r| inside.filter_map(|c| r.shown(paint(c).bounds?, limited)).reduce(|x, y| x.union(y)));
                         out.add(Painted { bounds: shown, raster: false });
@@ -1220,10 +1220,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 .fold(None, |acc, c| union_opt(acc, self.member_extent(c))),
             // In symbol art, the renderer's image also has the room of a clipping path that geometry
             // effects reshape, with the path's own raster effects.
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                if self.in_symbol_art.get() && children.first().is_some_and(|c| needs_bake(c)) =>
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }
+                if self.in_symbol_art.get() && art.clipping_path().is_some_and(|c| needs_bake(c)) =>
             {
-                let clip = children.first()?;
+                let clip = art.clipping_path()?;
                 let outset = clip.appearance.outset();
                 let region = crate::clip_outline(clip).map(|(g, _)| g.bounding_box().inflate(outset, outset));
                 let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
@@ -1641,10 +1641,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// paint parts remain alongside reshaped parts. `None` for any other object, when the clipping
     /// path is hidden or when neither its frame nor its strokes needs plain art.
     fn clip_art(&self, n: &Node) -> Option<Node> {
-        if !n.clips() {
-            return None;
-        }
-        let clip = n.children()?.first().filter(|c| c.visible)?;
+        let clip = n.clipping_path().filter(|c| c.visible)?;
         let paint = clip.clip_paint();
         let background = paint.background.as_ref().and_then(|part| self.drawn_art(part));
         let strokes = paint.stroke.as_ref().and_then(|part| self.drawn_art(part));

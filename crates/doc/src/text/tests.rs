@@ -811,6 +811,35 @@ fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
     }
 }
 
+/// The wrap work estimate counts the marked clipping path, not the clip's bottom member.
+#[test]
+fn marked_clip_wrap_estimate_matches_the_selected_outline() {
+    use std::sync::Arc;
+
+    use crate::{Appearance, Document, Node, NodeKind};
+    use craft_geom::shapes;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.default_layer();
+    let id = doc.alloc_id();
+    doc.insert(layer, usize::MAX, Node::new(id, NodeKind::Text(Box::new(area_type())))).unwrap();
+    let mut artwork = shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0));
+    artwork.subpaths.extend(shapes::ellipse(Rect::new(10.0, 10.0, 80.0, 80.0)).subpaths);
+    let art = Node::path(doc.alloc_id(), artwork, Appearance::default_art());
+    let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default_art());
+    mask.set_clipping_path(true);
+    let selected = wrap_outline(&mask);
+    let mut clip = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(art), Arc::new(mask)], clip: true });
+    clip.extras_mut().wrap = Some(TextWrap::default());
+    assert_eq!(wrap_outline(&clip), selected);
+    doc.insert(layer, usize::MAX, clip).unwrap();
+    let anchors: usize = selected.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    // The clip is a group, so each subpath may also end a member.
+    let member_ends = selected.subpaths.len();
+    assert_eq!(wrap_work(&doc), anchors + member_ends + 1);
+    assert_eq!(wrap_copy_units(&doc), anchors + selected.subpaths.len() + member_ends + 1);
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};

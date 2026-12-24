@@ -296,10 +296,11 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
             && !crate::effects::has_pathfinder(art)
             && !art.clips()
             && !art.appearance.items.iter().any(crate::effects::paints);
-        let preserved = usize::from(art.clips() || art.extras().shaper.is_some());
+        let preserved = usize::from(!art.clips() && art.extras().shaper.is_some());
+        let clip = art.clipping_path_index();
         let Some(children) = art.children_mut() else { return };
-        // Preserve positional source slots: clipping geometry and Shaper source geometry.
-        for child in children.iter_mut().skip(preserved) {
+        // Preserve source members: clipping geometry and Shaper source geometry.
+        for (_, child) in children.iter_mut().enumerate().skip(preserved).filter(|(i, _)| Some(*i) != clip) {
             if matches!(child.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 retain(doc, Arc::make_mut(child), operations, result);
             }

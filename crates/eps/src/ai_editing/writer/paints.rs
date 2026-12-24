@@ -1002,7 +1002,10 @@ impl TileCheck<'_, '_> {
         match &n.kind {
             NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
                 // The clip keeps the other members within the clipping path.
-                let drawn = if *clip { children.get(..1).unwrap_or_default() } else { &children[..] };
+                let drawn = match vectorcraft_doc::clipping_path_in(children) {
+                    Some(k) if *clip => &children[k..=k],
+                    _ => &children[..],
+                };
                 fits(vectorcraft_brush::reach(n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
             }
             NodeKind::SymbolInstance { symbol, xf } => {

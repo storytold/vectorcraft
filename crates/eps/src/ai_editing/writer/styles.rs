@@ -135,7 +135,8 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
         match &m.kind {
             _ if !m.visible => {}
             NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push((m, clips)),
-            NodeKind::Group { children, clip } => children.iter().enumerate().for_each(|(i, c)| leaves(c, *clip && i == 0, out)),
+            // The effect takes a clipping path below the members it clips.
+            NodeKind::Group { clip, .. } => m.children_over_clipping_path().enumerate().for_each(|(i, c)| leaves(c, *clip && i == 0, out)),
             _ => {}
         }
     }

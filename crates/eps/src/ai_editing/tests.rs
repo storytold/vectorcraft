@@ -4684,6 +4684,26 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
 }
 
+/// Art past a pattern's tile that a clipping path cuts at the tile fits it, wherever the clipping
+/// path lies in its clip: the pattern is written as a definition.
+#[test]
+fn a_pattern_clipped_to_its_tile_is_written_as_a_definition() {
+    for mask_at in [0, 1] {
+        let mut doc = Document::new(200.0, 100.0);
+        let big = square(&mut doc, Rect::new(-2.0, -2.0, 16.0, 16.0), Color::rgb(1.0, 0.0, 0.0));
+        let mask = clipping(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        let mut members = vec![big];
+        members.insert(mask_at, mask);
+        let mut cut = vectorcraft_doc::PatternDef::new("Cut", vec![Arc::new(group(&mut doc, members, true))]);
+        cut.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(cut);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Cut".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert!(program(&doc).contains("%AI3_BeginPattern"), "{mask_at}");
+    }
+}
+
 /// A symbol instance in a pattern's tile is measured by its symbol's art: the pattern is written as
 /// a definition when that art is within the tile, and as its tiles when it reaches past it or when
 /// the instance adds a stroke that does.
@@ -21044,6 +21064,45 @@ fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<
     i.extras_mut().symbol_overrides = overrides;
     doc.insert(Some(layer), usize::MAX, i).unwrap();
     doc
+}
+
+#[test]
+fn dynamic_instance_changes_follow_art_when_the_reader_puts_the_clipping_path_first() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let mut art = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            art.name = Some("Changed art".into());
+            let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 15.0, 15.0)), Appearance::default());
+            mask.name = Some("Mask".into());
+            mask.set_clipping_path(true);
+            let clip = group(doc, vec![art, mask], true);
+            let outside = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            group(doc, vec![outside, clip], false)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1, 0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let source_art = doc.symbols[0].art.clone();
+    let source_changes = doc.layers[0].children().unwrap()[0].extras().symbol_overrides.clone();
+    let back = read_back(&doc);
+    assert!(back.symbols[0].dynamic);
+    let instance = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(instance.kind, NodeKind::SymbolInstance { .. }));
+    let changes = &instance.extras().symbol_overrides;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, [1, 1]);
+    assert_eq!(changes[0].fill, source_changes[0].fill);
+    let back_clip = &back.symbols[0].art.children().unwrap()[1];
+    assert_eq!(back_clip.clipping_path_index(), Some(0));
+    let back_mask = back_clip.clipping_path().unwrap();
+    assert_eq!(back_mask.name.as_deref(), Some("Mask"));
+    assert_eq!(back_mask.geometric_bounds().unwrap().width(), 15.0);
+    let target = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &changes[0].path).unwrap();
+    assert_eq!(target.name.as_deref(), Some("Changed art"));
+    assert_eq!(doc.symbols[0].art, source_art);
+    let source_clip = &doc.symbols[0].art.children().unwrap()[1];
+    assert_eq!(source_clip.clipping_path_index(), Some(1));
+    assert_eq!(source_clip.children().unwrap()[0].name.as_deref(), Some("Changed art"));
+    assert_eq!(doc.layers[0].children().unwrap()[0].extras().symbol_overrides, source_changes);
 }
 
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and

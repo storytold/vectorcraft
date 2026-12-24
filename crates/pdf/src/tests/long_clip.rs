@@ -52,6 +52,21 @@ fn squares(n: u32, alpha: u8, change: impl FnOnce(&mut Node, &mut Node)) -> Docu
     d
 }
 
+/// A marked clipping path above the image it clips is written as one below the image is, in one
+/// piece or in several.
+#[test]
+fn a_clipping_path_above_its_art_is_written_the_same() {
+    for n in [4, 90] {
+        let below = squares(n, 255, |_, _| ());
+        let mut above = below.clone();
+        above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+        assert!(!clip_outlines(&pdf(&below)).is_empty());
+        assert_eq!(clip_outlines(&pdf(&above)), clip_outlines(&pdf(&below)), "{n} squares across");
+        assert_eq!(draws(&pdf(&above)), draws(&pdf(&below)), "{n} squares across");
+    }
+}
+
 /// The PDF of `d` as text.
 fn pdf(d: &Document) -> String {
     pdf_with(d, json!({"compatibility": "1.7", "compression": {"compressText": false}}))

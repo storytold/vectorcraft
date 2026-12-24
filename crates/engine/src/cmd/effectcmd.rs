@@ -1613,7 +1613,7 @@ fn expand_pieces(
     let id = m.id;
     let mut seen = std::collections::HashSet::from([id]);
     let mut expanded = std::collections::HashMap::new();
-    let clip = usize::from(all && m.clips());
+    let clip = m.clipping_path_index().filter(|_| all);
     for (i, c) in m.children_mut().into_iter().flatten().enumerate() {
         // A layer's ruler guides are not art: they keep their ids and expand to nothing.
         if c.is_ruler_guide() {
@@ -1624,7 +1624,7 @@ fn expand_pieces(
         let mut listed = None;
         let own = !all && c.id == id;
         if all || own {
-            if i >= clip {
+            if clip != Some(i) {
                 effects::expand_art(d, c, stroke_art);
             }
         } else if has_seeded(c) && repeats_an_id(c, &seen) {

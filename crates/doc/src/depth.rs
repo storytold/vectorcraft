@@ -114,9 +114,11 @@ fn nested_deeper(now: &[Arc<Node>], depth: usize) -> bool {
 
 /// Merge what is deeper than [`MAX_DEPTH`] in `nodes` (each `depth` deep) into the group around
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
-/// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
-/// whether anything changed. Recurses no deeper than the cap.
-fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
+/// an opacity mask too deep are left out); what it held stays hidden or locked as it was. The
+/// first object of a container marked as a clipping path takes its mark. Returns whether anything
+/// changed. With `file`, a clip's clipping path is its first member whatever is
+/// marked. Recurses no deeper than the cap.
+fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, file: bool) -> bool {
     if !nested_deeper(nodes, depth) {
         return false;
     }
@@ -137,16 +139,21 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
         }
         if depth < MAX_DEPTH {
             if let Some(ch) = n.children_mut() {
-                limit(ch, depth + 1);
+                limit(ch, depth + 1, file);
             }
             out.push(a);
             continue;
         }
-        let clip = n.clips();
+        let clip = if file { n.clips().then_some(0) } else { n.clipping_path_index() };
         let (visible, locked) = (n.visible, n.locked);
+        let clipping = !file && n.is_clipping_path();
         let mut held = n.children_mut().map(std::mem::take).unwrap_or_default();
-        if clip && !held.is_empty() {
-            held.remove(0);
+        if let Some(k) = clip.filter(|&k| k < held.len()) {
+            held.remove(k);
+        }
+        // The first object of a clipping path that is merged clips in its place.
+        if clipping && let Some(first) = held.iter_mut().find(|c| !c.is_ruler_guide()) {
+            Arc::make_mut(first).set_clipping_path(true);
         }
         for c in &mut held {
             if (!visible && c.visible) || (locked && !c.locked) {
@@ -171,9 +178,9 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize) -> bool {
 
 /// [`limit`] for art that is one object (a symbol's, a graph design's). The object itself is 1
 /// deep, so it stays the one object it is.
-fn limit_one(art: &mut Arc<Node>) -> bool {
+fn limit_one(art: &mut Arc<Node>, file: bool) -> bool {
     let mut held = vec![art.clone()];
-    if limit(&mut held, 1)
+    if limit(&mut held, 1, file)
         && let Some(one) = held.pop()
     {
         *art = one;
@@ -419,15 +426,16 @@ impl Document {
     }
 
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
-    /// patterns were left out.
-    fn limit_depths(&mut self) -> (bool, bool) {
-        let mut merged = limit(&mut self.layers, 1);
+    /// patterns were left out. With `file`, the first member of each clip is its clipping path
+    /// ([`Self::limit_file_depth_noting`]).
+    fn limit_depths(&mut self, file: bool) -> (bool, bool) {
+        let mut merged = limit(&mut self.layers, 1, file);
         for art in self.symbols.iter_mut().map(|s| &mut s.art).chain(self.graph_designs.iter_mut().map(|g| &mut g.art)) {
-            merged |= limit_one(art);
+            merged |= limit_one(art, file);
         }
         let original = self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut());
         for p in self.patterns.iter_mut().chain(original) {
-            merged |= limit(&mut p.art, 1);
+            merged |= limit(&mut p.art, 1, file);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
             return (merged, false);
@@ -472,14 +480,23 @@ impl Document {
     /// drawn (inside their own symbol or pattern, or deeper than [`MAX_DRAWN_DEPTH`]). What an
     /// importer does to what it read. Returns whether anything changed.
     pub fn limit_depth(&mut self) -> bool {
-        let (merged, left_out) = self.limit_depths();
+        let (merged, left_out) = self.limit_depths(false);
         merged || left_out
     }
 
     /// [`Self::limit_depth`], adding [`merged_note`] and [`symbols_note`] to an importer's
     /// `warnings` for what it did.
     pub fn limit_depth_noting(&mut self, warnings: &mut Vec<String>) {
-        let (merged, left_out) = self.limit_depths();
+        self.limit_depth_noting_order(warnings, false);
+    }
+
+    /// Recover file trees using the first member as the mask, before stale marks are cleared.
+    pub fn limit_file_depth_noting(&mut self, warnings: &mut Vec<String>) {
+        self.limit_depth_noting_order(warnings, true);
+    }
+
+    fn limit_depth_noting_order(&mut self, warnings: &mut Vec<String>, file: bool) {
+        let (merged, left_out) = self.limit_depths(file);
         warnings.extend(merged.then(merged_note));
         warnings.extend(left_out.then(symbols_note));
     }
@@ -489,6 +506,35 @@ impl Document {
 mod tests {
     use super::*;
     use crate::{NodeId, OpacityMask};
+
+    /// A clip merged at the depth cap loses its first member when read from a file, where a mark
+    /// on another member can be stale, and its marked member otherwise.
+    #[test]
+    fn depth_recovery_uses_file_order_only_for_files() {
+        for file in [false, true] {
+            let leaf = |id| Arc::new(Node::path(NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+            let mut marked = leaf(2);
+            Arc::make_mut(&mut marked).set_clipping_path(true);
+            let mut nodes = vec![Arc::new(Node::new(NodeId(3), NodeKind::Group { children: vec![leaf(1), marked], clip: true }))];
+            assert!(limit(&mut nodes, MAX_DEPTH, file));
+            assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [if file { 2 } else { 1 }]);
+            assert!(!limit(&mut nodes, MAX_DEPTH, file), "recovery is stable");
+        }
+    }
+
+    /// A clipping path at the depth cap is merged into its clip, and its first object clips there
+    /// though the art lies under it.
+    #[test]
+    fn what_replaces_a_deep_clipping_path_still_clips() {
+        let leaf = |id| Arc::new(Node::path(NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+        let mut mask = Node::group(NodeId(2), vec![leaf(3), leaf(4)]);
+        mask.set_clipping_path(true);
+        let mut nodes = vec![Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![leaf(1), Arc::new(mask)], clip: true }))];
+        assert!(limit(&mut nodes, MAX_DEPTH - 1, false));
+        let ids: Vec<u64> = nodes[0].children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(ids, [1, 3, 4]);
+        assert_eq!(nodes[0].clipping_path().map(|n| n.id), Some(NodeId(3)));
+    }
 
     /// One path in `levels` groups, each holding a second path beside the next group.
     fn nested(levels: usize) -> Arc<Node> {

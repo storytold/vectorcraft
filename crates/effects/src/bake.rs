@@ -736,7 +736,10 @@ fn baked_with_lobes(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 }
 
 fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
-    let out = bake_object(d, n);
+    let out = bake_object(d, n).map(|mut out| {
+        out.set_clipping_path(n.is_clipping_path());
+        out
+    });
     let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide() && !unwritten(n) && holds_placed_symbol(&m.art)) else {
         return out;
     };
@@ -921,12 +924,12 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
         // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
         // the pieces it is made of then get ids of their own.
-        let clip = usize::from(n.clips());
+        let clip = n.clipping_path_index();
         let baked: Vec<Arc<Node>> = ch
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let baked = if i < clip {
+                let baked = if Some(i) == clip {
                     baked_with_lobes(|| {
                         let a = crate::clip::with_clip_effects_applied(c)?;
                         let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
@@ -936,7 +939,11 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
                 } else {
                     None
                 };
-                baked.or_else(|| one_deeper(|| bake_node(d, c))).map_or_else(|| c.clone(), Arc::new)
+                let mut baked = baked.or_else(|| one_deeper(|| bake_node(d, c))).map_or_else(|| c.clone(), Arc::new);
+                if Some(i) == clip && !baked.is_clipping_path() {
+                    Arc::make_mut(&mut baked).set_clipping_path(true);
+                }
+                baked
             })
             .collect();
         if let Some(ch) = m.children_mut() {
@@ -956,30 +963,30 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 /// The other members are baked as usual, with ruler guides kept last outside the glyph clip.
 /// An empty glyph region keeps only frame artwork and guides. `None` when no baking applies.
 fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
-    let (first, rest) = n.children()?.split_first()?;
-    if !n.clips()
-        || !matches!(first.kind, NodeKind::Text(_))
-        || !(has_geometry(&first.appearance.effects)
-            || first.projection().is_some()
-            || has_item_geometry(first)
-            || first.type_path_shape().is_some_and(|frame| needs_bake(&frame)))
+    let (text, rest) = vectorcraft_doc::split_clipping_path(n.children().filter(|_| n.clips())?)?;
+    if !matches!(text.kind, NodeKind::Text(_))
+        || !(has_geometry(&text.appearance.effects)
+            || text.projection().is_some()
+            || has_item_geometry(text)
+            || text.type_path_shape().is_some_and(|frame| needs_bake(&frame)))
     {
         return None;
     }
-    let Some(clip) = clip_region_path(first) else {
+    let Some(clip) = clip_region_path(text) else {
         let separated = crate::separate_type_clip(n)?;
         let mut baked = bake_node(d, &separated).unwrap_or(separated);
         fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
         return Some(baked);
     };
-    let mut paint = first.clip_paint();
+    let mut paint = text.clip_paint();
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.
-    let mut seen = std::collections::HashSet::from([n.id, first.id]);
+    let mut seen = std::collections::HashSet::from([n.id, text.id]);
     let mut art = |d: &mut Document, part: Option<Node>| {
         part.map(|p| {
             let mut a = bake_node(d, &p).unwrap_or(p);
+            a.set_clipping_path(false);
             fresh_ids(d, &mut a, &mut seen);
             Arc::new(a)
         })
@@ -988,7 +995,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let fill = art(d, paint.fill);
     let stroke = art(d, paint.stroke);
     let mut members: Vec<Arc<Node>> =
-        std::iter::once(Arc::new(clip)).chain(fill).chain(rest.iter().map(|c| bake_node(d, c).map(Arc::new).unwrap_or_else(|| c.clone()))).collect();
+        std::iter::once(Arc::new(clip)).chain(fill).chain(rest.map(|c| bake_node(d, c).map(Arc::new).unwrap_or_else(|| c.clone()))).collect();
     let mut m = n.clone();
     if background.is_none() && stroke.is_none() {
         if let Some(ch) = m.children_mut() {
@@ -1015,8 +1022,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
 /// the clipping path paints as art, its effects still live ([`crate::reshape::separate_clip`]).
 /// `None` for any other object.
 fn region_and_paint(n: &Node) -> Option<Node> {
-    let first = n.children().filter(|_| n.clips())?.first()?;
-    if crate::clip::clip_draws_art(first) { crate::reshape::separate_clip(n) } else { None }
+    if crate::clip::clip_draws_art(n.clipping_path()?) { crate::reshape::separate_clip(n) } else { None }
 }
 
 /// `m`, art evaluated from an object, with its children baked and then given ids of their own (the
@@ -1030,15 +1036,18 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
         m = separated;
     }
     let mut seen = std::collections::HashSet::from([m.id]);
-    let clip = usize::from(m.clips() && !m.children().and_then(|ch| ch.first()).is_some_and(|c| matches!(c.kind, NodeKind::Text(_))));
+    let clip = m.clipping_path_index().filter(|_| !m.clipping_path().is_some_and(|c| matches!(c.kind, NodeKind::Text(_))));
     let children = m.children().cloned().unwrap_or_default();
     let children = children
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let c = (i < clip).then(|| crate::clip::with_clip_effects_applied(&c)).flatten().unwrap_or_else(|| Arc::unwrap_or_clone(c));
+            let c = (Some(i) == clip).then(|| crate::clip::with_clip_effects_applied(&c)).flatten().unwrap_or_else(|| Arc::unwrap_or_clone(c));
             let mut c = one_deeper(|| bake_node(d, &c)).unwrap_or(c);
             fresh_ids(d, &mut c, &mut seen);
+            if Some(i) == clip {
+                c.set_clipping_path(true);
+            }
             Arc::new(c)
         })
         .collect();
@@ -1284,10 +1293,10 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         if !clipping {
             paint_type_clip(Some(d), n);
         }
-        let clips = n.clips();
+        let clip = n.clipping_path_index();
         let Some(ch) = n.children_mut() else { return };
         for (i, c) in ch.iter_mut().enumerate() {
-            let clipping = clipping || (clips && i == 0);
+            let clipping = clipping || Some(i) == clip;
             if !matches!(c.kind, NodeKind::Text(_)) {
                 if has_pathfinder(c) || has_own_paint(c) || !geometry_effects(c).is_empty() {
                     let _later = crate::reshape::later_effects_of(c);
@@ -1532,15 +1541,14 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
                     && piece_expands(clip)
                     && crate::clip_paints(clip)))
     };
-    if n.clips()
-        && n.children().and_then(|ch| ch.first()).is_some_and(|first| expands(first))
+    if n.clipping_path().is_some_and(|clip| expands(clip))
         && let Some(m) = crate::expand_clipping(n)
     {
         *n = m;
     }
     // What is left of the clipping path paints nothing, or what it paints is in its place.
-    let clip = usize::from(n.clips());
-    for c in n.children_mut().into_iter().flatten().skip(clip) {
+    let clip = n.clipping_path_index();
+    for (_, c) in n.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
         expand_art(d, Arc::make_mut(c), stroke_art);
     }
 }

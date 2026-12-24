@@ -829,9 +829,11 @@ impl<'a> SymbolBoxes<'a> {
             group.appearance = n.appearance.clone();
             *n = group;
         }
-        let clip = usize::from(n.clips());
-        for c in n.children_mut().into_iter().flatten().skip(clip) {
-            self.expand_instances(Arc::make_mut(c), work);
+        let clip = n.clipping_path_index();
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+            if Some(i) != clip {
+                self.expand_instances(Arc::make_mut(c), work);
+            }
         }
     }
 
@@ -2154,16 +2156,17 @@ pub(crate) fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
     }
     let children = n.children()?;
     let painted = painted || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members());
-    let kept = usize::from(n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some());
+    let clip_at = n.clipping_path_index();
+    let kept = clip_at.or_else(|| (n.extras().shaper.is_some() || n.extras().trace.is_some()).then_some(0));
     let mut changed = false;
     let mut members = Vec::with_capacity(children.len());
     for (i, c) in children.iter().enumerate() {
-        if i >= kept && !c.visible {
+        if Some(i) != kept && !c.visible {
             changed = true;
             continue;
         }
-        let pruned = without_hidden_members(c, painted || (i == 0 && n.clips()));
-        if i >= kept && !painted && pruned.as_ref().unwrap_or(c).is_clip_without_art() {
+        let pruned = without_hidden_members(c, painted || Some(i) == clip_at);
+        if Some(i) != kept && !painted && pruned.as_ref().unwrap_or(c).is_clip_without_art() {
             changed = true;
         } else {
             changed |= pruned.is_some();
@@ -2270,8 +2273,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         art.walk(&mut |n| {
             let b = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } if symbols.art(symbol).is_some_and(|a| a.reshaped.is_some()) => n.reach(Some(symbols)),
-                _ if n.clips() => n.children().and_then(|c| c.first()).and_then(|c| crate::hit::reshaped_clip_box(c)),
-                _ => None,
+                _ => n.clipping_path().and_then(|c| crate::hit::reshaped_clip_box(c)),
             };
             reshaped = craft_geom::union_opt(reshaped, b.filter(finite));
         });

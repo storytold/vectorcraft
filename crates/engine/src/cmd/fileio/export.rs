@@ -322,8 +322,8 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
 }
 
 /// Replace clipping path `n` with a plain path of the region it clips to, which paints nothing and
-/// names no other art. One that clips to nothing becomes an empty group, which hides the clipped art
-/// too. A file that leaves out a hidden clipping path still clips by its outline.
+/// names no other art. One that clips to nothing becomes an empty group with `n`'s mark, which hides
+/// the clipped art too. A file that leaves out a hidden clipping path still clips by its outline.
 pub(crate) fn keep_clip_outline(n: &mut Node) {
     let kind = match without_lobe_fallback(|| vectorcraft_render::effects::clip_outline(n)) {
         Some((outline, rule)) => {
@@ -333,6 +333,9 @@ pub(crate) fn keep_clip_outline(n: &mut Node) {
     };
     let mut kept = Node::new(n.id, kind);
     kept.visible = n.visible;
+    if n.is_clipping_path() {
+        kept.set_clipping_path(true);
+    }
     *n = kept;
 }
 

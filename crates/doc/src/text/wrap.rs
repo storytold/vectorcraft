@@ -30,8 +30,8 @@ fn outline(n: &Node, out: &mut PathData) {
             }
         }
         // A clip group wraps by the objects in its clipping path that clip.
-        NodeKind::Group { children, clip: true } => {
-            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+        NodeKind::Group { clip: true, .. } => {
+            for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
                 outline(c, out);
             }
         }
@@ -53,8 +53,8 @@ fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
                 member_outline(child, out, ends);
             }
         }
-        NodeKind::Group { children, clip: true } => {
-            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+        NodeKind::Group { clip: true, .. } => {
+            for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
                 member_outline(c, out, ends);
             }
         }
@@ -147,8 +147,8 @@ fn outline_size(n: &Node) -> (usize, usize) {
             .filter(|c| c.visible)
             .map(|c| outline_size(c))
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
-        NodeKind::Group { children, clip: true } => children
-            .first()
+        NodeKind::Group { clip: true, .. } => n
+            .clipping_path()
             .into_iter()
             .flat_map(|c| c.clip_objects())
             .map(|c| outline_size(c))

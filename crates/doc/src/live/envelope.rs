@@ -465,7 +465,7 @@ fn typed_box_in(n: &Arc<Node>, stroked: bool, to: Affine, typed: &Typed, blank_t
         }
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             // A clipping path that paints strokes over the clip edge, as in `Node::visual_bounds`.
-            let clip = children.first()?;
+            let (clip, _) = crate::split_clipping_path(children)?;
             let stroked = stroked && matches!(clip.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
             let measure = |n: &Arc<Node>| content_box_in(n, stroked, to, typed, blank_type_box);
             if stroked {

@@ -621,10 +621,12 @@ impl Exporter<'_> {
 
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
-        let Some((clip, rest)) = children.split_first() else { return };
-        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
+        let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
+        // The clipped members, bottom to top, wherever the clipping path sits among them.
+        let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
+        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, &rest, page) else { return };
         if open {
-            self.children(s, rest, page);
+            self.children(s, &rest, page);
             s.pop();
         }
         if let Some(stroke) = stroke {

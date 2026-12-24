@@ -390,7 +390,9 @@ fn a_kept_clip_outline_is_a_plain_path_of_the_region() {
 
     // A symbol instance clips to nothing.
     let mut nothing = instance;
+    nothing.set_clipping_path(true);
     crate::cmd::fileio::keep_clip_outline(&mut nothing);
+    assert!(nothing.is_clipping_path(), "it still clips, wherever it lies among the members");
     assert!(nothing.children().is_some_and(|c| c.is_empty()), "{:?}", nothing.kind);
 }
 
@@ -398,29 +400,33 @@ fn a_kept_clip_outline_is_a_plain_path_of_the_region() {
 fn the_art_an_svg_writes_keeps_a_hidden_clipping_path_without_its_paint() {
     use vectorcraft_doc::NodeKind;
 
-    let mut s = session();
-    let ids: Vec<NodeId> = (0..3)
-        .map(|i| {
-            let square = s.execute("shape.rectangle", &json!({"x": 20 + 10 * i, "y": 20, "width": 20, "height": 20})).unwrap();
-            NodeId(square["id"].as_u64().unwrap())
-        })
-        .collect();
-    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let mut members: Vec<_> = ids.iter().map(|id| doc.remove(*id).unwrap()).collect();
-    // The clipping path and the last member are hidden.
-    for i in [0, 2] {
-        std::sync::Arc::make_mut(&mut members[i]).visible = false;
-    }
-    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
-    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
-    let written = crate::cmd::links::svg_written_art(doc, false, false).to_document();
-    let mut kept = vec![];
-    written.walk(|n| {
-        if n.clips() {
-            kept.extend(n.children().unwrap().iter().map(|c| (c.visible, c.appearance.items.is_empty())));
+    // The clipping path below the art it clips, then on top of it.
+    for (clip, expected) in [(0, [(false, true), (true, false)]), (2, [(true, false), (false, true)])] {
+        let mut s = session();
+        let ids: Vec<NodeId> = (0..3)
+            .map(|i| {
+                let square = s.execute("shape.rectangle", &json!({"x": 20 + 10 * i, "y": 20, "width": 20, "height": 20})).unwrap();
+                NodeId(square["id"].as_u64().unwrap())
+            })
+            .collect();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut members: Vec<_> = ids.iter().map(|id| doc.remove(*id).unwrap()).collect();
+        // The clipping path and the member at the other end are hidden.
+        for i in [0, 2] {
+            std::sync::Arc::make_mut(&mut members[i]).visible = false;
         }
-    });
-    assert_eq!(kept, [(false, true), (true, false)]);
+        std::sync::Arc::make_mut(&mut members[clip]).set_clipping_path(true);
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let written = crate::cmd::links::svg_written_art(doc, false, false).to_document();
+        let mut kept = vec![];
+        written.walk(|n| {
+            if n.clips() {
+                kept.extend(n.children().unwrap().iter().map(|c| (c.visible, c.appearance.items.is_empty())));
+            }
+        });
+        assert_eq!(kept, expected, "clipping path at {clip}");
+    }
 }
 
 #[test]

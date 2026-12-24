@@ -5518,6 +5518,31 @@ fn selection_edge_hard_shadow_uses_the_painted_silhouette() {
     }
 }
 
+/// The shadow of a clipped member shows inside the clipping path only, whether that path lies below
+/// or above the art it clips.
+#[test]
+fn a_clipped_shadow_is_hit_inside_the_clipping_path_wherever_it_lies() {
+    use vectorcraft_doc::{Appearance, ClippingPathAt, Effect, Node};
+    let mut d = Document::new(400.0, 400.0);
+    let mut rect =
+        |x0: f64, x1: f64| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x0, 100.0, x1, 200.0)), Appearance::default_art());
+    let (mut clip, mut art) = (rect(0.0, 300.0), rect(100.0, 200.0));
+    clip.appearance = Appearance::default().into();
+    art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 150, "y": 0, "blur": 0}), visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![clip.into(), art.into()]);
+    group.set_clips(true);
+    let id = d.insert(d.default_layer(), 0, group).unwrap();
+    let (s, paint) = (Selection::default(), paint());
+    for (at, index) in [(ClippingPathAt::First, 0), (ClippingPathAt::Top, 1)] {
+        d.put_clipping_paths(at);
+        let c = cx(&d, &s, &paint);
+        let node = d.node(id).unwrap();
+        assert_eq!(node.clipping_path_index(), Some(index));
+        assert!(raster_coverage(&c, node, Point::new(280.0, 150.0), &mut 100, &mut |_| None), "the shadow inside, {at:?}");
+        assert!(!raster_coverage(&c, node, Point::new(330.0, 150.0), &mut 100, &mut |_| None), "the shadow outside, {at:?}");
+    }
+}
+
 /// A hard shadow follows the remaining stroke band when trimming removes an inner lobe.
 #[test]
 fn hard_shadow_coverage_follows_trimmed_stroke_lobes() {

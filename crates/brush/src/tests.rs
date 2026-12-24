@@ -807,6 +807,68 @@ fn pattern_auto_corners_of_a_tall_tile_meet_on_the_diagonal() {
     }
 }
 
+/// The masks that cut sliced corner tiles at the diagonal clip a tile made of a clipping path,
+/// which keeps its own mark.
+#[test]
+fn sliced_corner_masks_clip_a_tile_that_carries_a_clipping_mark() {
+    let sq = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    let mut b = auto_corner_brush(Some(CornerSource::AutoSliced), Some(CornerSource::AutoSliced));
+    if let BrushKind::Pattern(p) = &mut b.kind {
+        p.side.set_clipping_path(true);
+    }
+    let mut clips = vec![];
+    for n in &stroke_pieces(&Document::new(1.0, 1.0), &b, &sq, &stroke(1.0)) {
+        n.walk(&mut |n| clips.extend(n.clips().then(|| n.clipping_path_index())));
+    }
+    assert!(clips.len() >= 4, "each corner has a masked tile: {clips:?}");
+    assert!(clips.iter().all(|at| *at == Some(0)), "the mask clips, not the tile: {clips:?}");
+}
+
+/// A brush read from JSON clips by the first member of each clip in its art, whatever marks other
+/// members carry.
+#[test]
+fn a_brush_read_from_json_clips_by_first_members() {
+    let marked = |id: u64| {
+        let mut n = rect_art(10.0, 4.0);
+        n.id = NodeId(id);
+        n.set_clipping_path(true);
+        n
+    };
+    let mut first = marked(1);
+    first.set_clipping_path(false);
+    let mut art = Node::group(NodeId(3), vec![first.into(), marked(2).into()]);
+    art.set_clips(true);
+    let stored = serde_json::to_value(art_brush(art, ArtScale::Stretch)).unwrap();
+    let brush = Brush::from_json(stored).unwrap();
+    assert_eq!(brush.art()[0].clipping_path().map(|n| n.id), Some(NodeId(1)));
+    assert!(!brush.art()[0].children().unwrap()[1].is_clipping_path());
+}
+
+/// A brush stored or added with its clipping path on top of the art it clips reads back clipped by that
+/// path, a compound path (whose mark isn't stored) included.
+#[test]
+fn a_stored_brush_keeps_its_clipping_path() {
+    let with_id = |id: u64| {
+        let mut n = rect_art(10.0, 4.0);
+        n.id = NodeId(id);
+        n
+    };
+    let compound = Node::new(NodeId(2), NodeKind::Compound { children: vec![with_id(4).into()], rule: Default::default() });
+    for mut mask in [with_id(2), compound] {
+        mask.set_clipping_path(true);
+        let mut art = Node::group(NodeId(3), vec![with_id(1).into(), mask.into()]);
+        art.set_clips(true);
+        let mut d = Document::new(100.0, 100.0);
+        let brush = art_brush(art, ArtScale::Stretch);
+        store(&mut d, std::slice::from_ref(&brush));
+        append(&mut d, &[Brush { name: "Added".into(), ..brush }]);
+        let read = library(&d);
+        for i in [0, 1] {
+            assert_eq!(read[i].art()[0].clipping_path().map(|n| n.id), Some(NodeId(2)), "brush {i}");
+        }
+    }
+}
+
 /// Where a curve meets a sharp corner, the corner tile reaches the side tiles on the curve: the
 /// middle of the band is filled all the way along the path.
 #[test]
@@ -4328,6 +4390,29 @@ fn clipped_text_frame_paints_participate_in_brush_overprint() {
             assert_eq!(frame.appearance.fill().unwrap().blend, blend(&fill));
             assert_eq!(frame.appearance.stroke().unwrap().blend, blend(&stroke));
         }
+    }
+}
+
+/// The clipping path's paint and brushed stroke count wherever it lies in its clip group; the
+/// clipped art's brushed stroke does not, as the clip keeps it inside.
+#[test]
+fn a_clipping_path_counts_above_or_below_the_art_it_clips() {
+    use vectorcraft_doc::{BrushPlate, overprint::DiscardWhite};
+    let bar = |id: u64, fill: Color, width: f64| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut n = Node::path(NodeId(id), path, Appearance::basic(Paint::solid(fill), Paint::None, 0.0));
+        n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(StrokeLayer { brush: Some("s".into()), ..stroke(width) }));
+        n
+    };
+    let mut clip = bar(1, Color::WHITE, 1.0);
+    clip.set_clipping_path(true);
+    let art = bar(2, Color::BLACK, 5.0);
+    let plate = BrushPlate::new(|_| {}, Some(DiscardWhite::new(true)));
+    for (order, children) in [("below", vec![clip.clone(), art.clone()]), ("above", vec![art, clip])] {
+        let children = children.into_iter().map(Arc::new).collect();
+        let group = Node::new(NodeId(3), NodeKind::Group { children, clip: true });
+        assert!(brush_has_knockout(&group, &plate), "the white fill, {order}");
+        assert_eq!(reach_within(&group), 24.0, "the 1 pt stroke's reach, {order}");
     }
 }
 
