@@ -253,8 +253,8 @@ private editing data. VectorCraft:
   columns in order, so the same part of it lies on top. Meshes with a point in a Lab spot color or in a Lab
   swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over,
   meshes VectorCraft's reader wouldn't open as they are drawn, and meshes in pattern tiles are written as their
-  drawn look with a warning. In the art written for a symbol instance or a live object, on a large canvas or cut to a
-  clipping object, each patch of a mesh counts as one of the 4,000,000 objects the data holds. A mesh in art cut to a clipping object is written whole, in a clipping group of the
+  drawn look with a warning. A mesh of the document counts as one of the 4,000,000 objects the data holds. In each copy of it (in the art
+  written for a symbol instance or a live object, or made by a Transform effect), each patch counts as one. A mesh in art cut to a clipping object is written whole, in a clipping group of the
   region it is cut to (without the parts of the region away from the mesh; a mesh away from all of it is left out), and a mesh
   on a large canvas at the canvas's scale; it opens at its size. In a symbol's art, an envelope's contents are written in the canvas's space with y down.
   Point type, area type (with its rows, columns,

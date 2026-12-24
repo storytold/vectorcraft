@@ -19700,6 +19700,137 @@ fn copies_of_a_mesh_count_as_their_patches() {
     assert!(written[room_for(2)].1 && written.last() == Some(&(3, false)), "{written:?}");
 }
 
+/// Each copy of a mesh of 256 patches counts as 256 objects against the object limit, and the
+/// document's own mesh as one, on a canvas of the usual size. An instance with isolation of its own
+/// is written as its art, whose mesh is a copy of the symbol's. A Transform effect on a group makes
+/// copies of a member with its opacity mask, whose art holds a mesh. With room for the copies' patches
+/// everything is written; with one less, art is left out, with the warning. No record is built for a
+/// copy there is no room for.
+#[test]
+fn copies_of_a_large_mesh_stay_within_the_object_limit() {
+    // GUARDS: a mesh in an instance's art or in an effect's copies counted as one object, however large.
+    const PATCHES: usize = 16 * 16;
+    let large = |doc: &mut Document| {
+        mesh_node(doc, grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 16, 16, |r, c| Color::rgb(c as f32 / 16.0, 0.2, r as f32 / 16.0)))
+    };
+    let mut instances = Document::new(400.0, 100.0);
+    let art = large(&mut instances);
+    instances.symbols.push(Symbol { dynamic: false, name: "Patch".into(), art: Arc::new(art) });
+    for i in 0..6 {
+        let mut placed = instance(&mut instances, "Patch", Affine::translate((50.0 * f64::from(i), 0.0)));
+        placed.isolate = true;
+        put(&mut instances, placed);
+    }
+    let mut effect = Document::new(400.0, 100.0);
+    let mut masked = square(&mut effect, Rect::new(0.0, 0.0, 40.0, 30.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(large(&mut effect), false)));
+    let beside = square(&mut effect, Rect::new(0.0, 40.0, 40.0, 60.0), Color::gray(0.5));
+    let mut copied = group(&mut effect, vec![masked, beside], false);
+    // An object whose opacity defines the knockout shape is written without an art style.
+    copied.knockout_shape = true;
+    copied.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 60.0, "copies": 3})));
+    put(&mut effect, copied);
+
+    // The meshes written, the records built, and whether art is left out, with room for `max` objects.
+    let written = |doc: &Document, max: usize| {
+        writer::MESH_RECORDS.with(|c| c.set(0));
+        let out = export_within(doc, &opts(), max).unwrap();
+        let meshes = String::from_utf8_lossy(&out.program).matches("/Mesh X!").count();
+        (meshes, writer::MESH_RECORDS.with(std::cell::Cell::get), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    // The instances' meshes and the definition's; the group's mask and its three copies.
+    for (name, doc, meshes) in [("instances", instances, 7), ("effect", effect, 4)] {
+        // The reader counts each mesh as one object.
+        let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        let need = read + (meshes - 1) * (PATCHES - 1);
+        assert_eq!(written(&doc, need), (meshes, meshes, false), "{name}: room for {need} objects");
+        assert!(written(&doc, need - 1).2, "{name}: room for {} objects", need - 1);
+        assert_eq!(written(&doc, read), (1, 1, true), "{name}: room for {read} objects");
+    }
+}
+
+/// The mesh in the opacity mask of a member of a group with a Drop Shadow is written twice, in the
+/// group's drawn look and in the group itself, and counts as one object in each: both fit where its
+/// 256 patches don't.
+#[test]
+fn a_mesh_in_a_styled_group_and_its_look_counts_as_one_object_in_each() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mesh = grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 16, 16, |r, c| Color::rgb(c as f32 / 16.0, 0.2, r as f32 / 16.0));
+    let art = mesh_node(&mut doc, mesh);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 30.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+    let beside = square(&mut doc, Rect::new(0.0, 40.0, 40.0, 60.0), Color::gray(0.5));
+    let mut shadowed = group(&mut doc, vec![masked, beside], false);
+    shadowed.appearance.effects.push(drop_shadow());
+    put(&mut doc, shadowed);
+    let out = export_within(&doc, &opts(), 16 * 16).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.program).matches("/Mesh X!").count(), 2);
+    assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+}
+
+/// A symbol whose definition runs out of room in an opacity mask, after its mesh of 256 patches, is
+/// defined for a later instance once the mask is left out: its mesh counts as one object again.
+#[test]
+fn a_mesh_of_a_definition_taken_back_counts_as_one_object_again() {
+    // GUARDS: the mesh stayed marked as written, and its second writing counted as its patches.
+    let mut doc = Document::new(200.0, 100.0);
+    let mesh = grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 16, 16, |r, c| Color::rgb(c as f32 / 16.0, 0.2, r as f32 / 16.0));
+    let mut art = vec![mesh_node(&mut doc, mesh)];
+    for i in 0..20 {
+        art.push(square(&mut doc, Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 1.0), Color::gray(0.5)));
+    }
+    let art = group(&mut doc, art, false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+    let plain = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 30.0), Color::BLACK);
+    let placed = instance(&mut doc, "Badge", Affine::translate((50.0, 0.0)));
+    put(&mut doc, plain);
+    put(&mut doc, placed);
+    // Room for everything but the mask's art.
+    let room = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut masks = vec![];
+    for i in 0..10 {
+        masks.push(square(&mut doc, Rect::new(0.0, f64::from(i), 40.0, f64::from(i) + 1.0), Color::gray(0.5)));
+    }
+    masks.push(instance(&mut doc, "Badge", Affine::IDENTITY));
+    let mask = group(&mut doc, masks, false);
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    let first = Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
+    first.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+
+    writer::MESH_RECORDS.with(|c| c.set(0));
+    let out = export_within(&doc, &opts(), room).unwrap();
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) && !text.contains("(AI9_Mask)"), "the mask is left out: {:?}", out.warnings);
+    assert_eq!(writer::MESH_RECORDS.with(std::cell::Cell::get), 2, "the mesh is written in the mask's art first");
+    assert_eq!(text.matches("/Mesh X!").count(), 1);
+    assert_eq!(text.matches("/SymbolInstance :").count(), 1);
+}
+
+/// An instance with a Transform effect is written as its art on the layer, below a live instance of
+/// the same symbol. Its mesh of 256 patches is the copy: without room for the patches, its mask is
+/// left out, and the symbol's definition, whose own mesh counts as one object, is written.
+#[test]
+fn a_mesh_in_a_transformed_instance_leaves_the_symbols_own_mesh_one_object() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mesh = grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 16, 16, |r, c| Color::rgb(c as f32 / 16.0, 0.2, r as f32 / 16.0));
+    let art = mesh_node(&mut doc, mesh);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 30.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+    let beside = square(&mut doc, Rect::new(0.0, 40.0, 40.0, 60.0), Color::gray(0.5));
+    let art = group(&mut doc, vec![masked, beside], false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+    let mut moved = instance(&mut doc, "Badge", Affine::IDENTITY);
+    moved.appearance.effects.push(fx("distort.transform", serde_json::json!({"moveH": 60.0})));
+    put(&mut doc, moved);
+    let live = instance(&mut doc, "Badge", Affine::translate((120.0, 0.0)));
+    put(&mut doc, live);
+    let out = export_within(&doc, &opts(), 16 * 16).unwrap();
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert_eq!(text.matches("/SymbolInstance :").count(), 1);
+    assert_eq!(text.matches("/Mesh X!").count(), 1, "the definition's mesh");
+}
+
 /// A symbol that an opacity mask in a pattern's tiles, written cut to the shape they fill, places
 /// first is defined with its mesh, cut to a clipping object, as a mesh: it is the symbol's own art.
 #[test]

@@ -35,8 +35,9 @@ pub(super) use blends::unbaked_blends;
 pub(super) use brushes::BRUSHES;
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
+pub(super) use meshes::own_meshes;
 #[cfg(test)]
-pub(super) use meshes::MESHES;
+pub(super) use meshes::{MESH_RECORDS, MESHES};
 pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
 pub(super) use styles::{PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, WARPED_IMAGES, same_appearance};
@@ -165,6 +166,8 @@ struct Charges {
     painted: usize,
     undistorted: usize,
     kept_undistorted: usize,
+    /// The length of [`Writer::mesh_order`].
+    meshes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -363,6 +366,15 @@ pub(super) struct Writer<'a> {
     brush_set: brushes::Brushes,
     /// Brushes may be written; false on a large canvas, where they are left out.
     pub(super) brushes_live: bool,
+    /// How many of the saved document's gradient meshes are not written yet, by id, from before
+    /// baking, which copies them ([`meshes::own_meshes`]), in each place one is written
+    /// ([`Self::mesh_place`]). Each counts as one object, and every other mesh as its patches
+    /// ([`Self::write_mesh`]).
+    pub(super) own_meshes: HashMap<NodeId, [usize; 4]>,
+    /// The meshes taken from [`Self::own_meshes`], in the order written, so art taken back out puts
+    /// them back ([`Self::give_back`]). Those of a definition that stays are not among them
+    /// ([`Self::keep_since`]).
+    mesh_order: Vec<(NodeId, usize)>,
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
@@ -485,6 +497,8 @@ impl<'a> Writer<'a> {
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),
             brushes_live: true,
+            own_meshes: HashMap::new(),
+            mesh_order: vec![],
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             objects: 0,
@@ -518,17 +532,22 @@ impl<'a> Writer<'a> {
         self.wrapped_typed && self.left_out > 0
     }
 
+    /// Whether `count` more objects stay within [`Self::max_objects`]. It counts nothing
+    /// ([`Self::take_objects`]).
+    fn has_room(&self, count: usize) -> bool {
+        self.objects.saturating_add(count) <= self.max_objects
+    }
+
     /// Whether `count` more objects may be written: the objects written so far, counted as the
-    /// reader counts them ([`object_count`]), stay within [`Self::max_objects`]. Past it the art is
-    /// left out, with a warning.
+    /// reader counts them ([`object_count`]; a copy of a gradient mesh counts as its patches), stay
+    /// within [`Self::max_objects`]. Past it the art is left out, with a warning.
     fn take_objects(&mut self, count: usize) -> bool {
-        let total = self.objects.saturating_add(count);
-        if total > self.max_objects {
+        if !self.has_room(count) {
             self.warn(OBJECT_LIMIT);
             self.left_out += 1;
             return false;
         }
-        self.objects = total;
+        self.objects += count;
         self.painted += count;
         true
     }
@@ -572,6 +591,7 @@ impl<'a> Writer<'a> {
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
+            meshes: self.mesh_order.len(),
         }
     }
 
@@ -588,10 +608,12 @@ impl<'a> Writer<'a> {
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.painted = c.painted;
+        self.mesh_order.truncate(c.meshes);
     }
 
-    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
-    /// the objects counted as written with their graphic style, are given back, except those of the
+    /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, the
+    /// objects counted as written with their graphic style, and the document's own meshes
+    /// ([`Self::own_meshes`]) are given back, except those of the
     /// definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices). An image whose whole copy is among them is no
     /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
@@ -602,6 +624,11 @@ impl<'a> Writer<'a> {
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
         self.undistorted = c.undistorted + (self.definition_undistorted - c.kept_undistorted);
         self.painted = c.painted;
+        for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
+            if let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
+                *left += 1;
+            }
+        }
         if self.undistorted == 0 {
             self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
         }
@@ -865,7 +892,7 @@ impl<'a> Writer<'a> {
         self.effects(n);
         // A gradient mesh the reader reads as it is; else it is written as its drawn look.
         let mesh = match &n.kind {
-            NodeKind::Mesh(m) => self.mesh_record(m),
+            NodeKind::Mesh(m) => self.mesh_art(n.id, m),
             _ => None,
         };
         self.state(n.locked, !n.visible);
@@ -885,7 +912,7 @@ impl<'a> Writer<'a> {
         let charged = self.charges();
         match &n.kind {
             NodeKind::Layer { .. } => {}
-            NodeKind::Mesh(m) if mesh.is_some() => mesh_cut = self.write_mesh(m, mesh, xy),
+            NodeKind::Mesh(_) if mesh.is_some() => mesh_cut = self.write_mesh(n.id, mesh, xy),
             NodeKind::Group { children, clip: true } => self.clip_group(children, xy),
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {

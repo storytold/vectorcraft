@@ -30,6 +30,7 @@
 //! would change which part shows, so a folded mesh most of whose corners turn the negative way is
 //! written as its drawn look.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 
 use craft_geom::{Affine, FillRule, PathData, Point, Rect, SubPath, Vec2};
@@ -37,6 +38,8 @@ use craft_pathops::BoolOp;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::delta_e76;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::{Document, NodeId, NodeKind};
 
 use super::{Writer, Xy};
 use crate::ai_ops::{self, unit};
@@ -50,6 +53,12 @@ const MESH_OPACITY_14: &str = "gradient meshes with a see-through point are writ
 /// The most anchors a region that clips a mesh holds before it is cut to where the mesh can paint
 /// ([`region_over`]): many meshes in one clipping group each write their region.
 const MAX_WHOLE_REGION: usize = 1000;
+
+#[cfg(test)]
+thread_local! {
+    /// How many mesh records [`Writer::mesh_record`] has built on this thread.
+    pub(in crate::ai_editing) static MESH_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Does `m` have a point that isn't opaque?
 fn see_through(m: &GradientMesh) -> bool {
@@ -90,9 +99,10 @@ impl Writer<'_> {
         if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
     }
 
-    /// Mesh `m`'s record as the reader reads it, or `None` when it would read it otherwise (the
-    /// mesh is then written as its drawn look).
-    pub(super) fn mesh_record(&self, m: &GradientMesh) -> Option<String> {
+    /// How mesh `m`, object `id`, is written as a mesh, or `None` when the reader would read it
+    /// otherwise (it is then written as its drawn look). The room for it is worked out before its
+    /// record is built, so a copy of a mesh past the object limit costs no record.
+    pub(super) fn mesh_art(&self, id: NodeId, m: &GradientMesh) -> Option<MeshArt> {
         // Meshes in a pattern's definition are written as their drawn look: the reader reads a mesh
         // there in the tile's own space and an image there about the canvas point of art space's
         // origin, and no file at hand shows which of the two other apps read a mesh in. So are
@@ -125,8 +135,31 @@ impl Writer<'_> {
         // (below it) then the fourth (beside it) go anticlockwise, y up. A reflected mesh, whose
         // patches all turn the other way, is written with its columns in reverse order, which turns
         // each of them the positive way and draws the same mesh.
+        let positive = turns(m, to_art)?;
+        let region = self.clip.as_ref().map(|c| region_over(c, m));
+        let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
+        let own = if first { 1 } else { (m.rows as usize).saturating_mul(m.cols as usize).max(1) };
+        let objects = own.saturating_add(region.as_ref().map_or(0, Self::cut_objects));
+        let unseen = region.as_ref().is_some_and(|r| r.subpaths.is_empty());
+        let record = if unseen || !self.has_room(objects) { None } else { Some(self.mesh_record(m, positive, to_art)?) };
+        Some(MeshArt { region, objects, first, record })
+    }
+
+    /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`]: 0 on the
+    /// layers, 2 in a symbol's definition (an instance baked into art on a layer keeps the ids of
+    /// its symbol's objects), and 1 more in the drawn look of an object with an art style, which is
+    /// written beside the object.
+    fn mesh_place(&self) -> usize {
+        2 * usize::from(self.in_symbol) + usize::from(self.in_look)
+    }
+
+    /// The record of mesh `m`, whose patches turn the positive way (`positive`) or the other way
+    /// where `to_art` takes them, or `None` when the reader would read it otherwise.
+    fn mesh_record(&self, m: &GradientMesh, positive: bool, to_art: Affine) -> Option<String> {
+        #[cfg(test)]
+        MESH_RECORDS.with(|c| c.set(c.get() + 1));
         let reversed;
-        let m = match turns(m, to_art)? {
+        let m = match positive {
             true => m,
             false => {
                 reversed = columns_reversed(m);
@@ -159,27 +192,29 @@ impl Writer<'_> {
         (same_mesh(&read, m, tol) && same_between(&read, m)).then_some(s)
     }
 
-    /// Mesh `m` written as `record`: its transparency before it (`xy`), the record, and the block
-    /// its name and opacity mask go before ([`Self::node`]). Where the art is cut to a region, the
-    /// mesh is in a clipping group (`q`) of the part of it the mesh reaches ([`region_over`]), which
-    /// is returned: it is ended ([`Self::end_mesh_cut`]) after the mesh's dictionary, which is
-    /// written uncut. The group is shown and unlocked, and the mesh in it has its own state, so a
-    /// hidden mesh that is shown again shows. The mesh is one object besides the group's
-    /// ([`Self::take_objects`]). In art drawn for an object ([`Writer::drawn`]: a symbol instance
-    /// written as its art, a live object's art) on a large canvas or cut to a region, it counts as
-    /// its patches, so the data of the copies stays bounded. Nothing is written when there is no
-    /// room, or when the mesh reaches none of the region, which hides it.
-    pub(super) fn write_mesh(&mut self, m: &GradientMesh, record: Option<String>, xy: Xy) -> Option<MeshCut> {
-        let record = record?;
-        let region = self.clip.as_ref().map(|c| region_over(c, m));
-        if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) {
+    /// Mesh `id` written as `art` ([`Self::mesh_art`]): its transparency before it (`xy`), its
+    /// record, and the block its name and opacity mask go before ([`Self::node`]). Where the art is
+    /// cut to a region, the mesh is in a clipping group (`q`) of the part of it the mesh reaches
+    /// ([`region_over`]), which is returned: it is ended ([`Self::end_mesh_cut`]) after the mesh's
+    /// dictionary, which is written uncut. The group is shown and unlocked, and the mesh in it has
+    /// its own state, so a hidden mesh that is shown again shows. A mesh the document holds is one
+    /// object the first time it is written, besides the group's ([`Self::take_objects`]), and one the
+    /// first time it is in the drawn look written beside an object with an art style. Each other copy
+    /// of it (in a symbol instance written as its art, a live object's art, or the copies a
+    /// Transform effect makes) counts as its patches, so the data of the copies stays bounded.
+    /// Nothing is written when there is no room, or when the mesh reaches none of the region, which
+    /// hides it.
+    pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
+        let MeshArt { region, objects, first, record } = art?;
+        if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_objects(objects) {
             return None;
         }
-        // `symbols_live` is false on a large canvas.
-        let by_patch = self.drawn > 0 && (region.is_some() || !self.symbols_live);
-        let own = if by_patch { (m.rows as usize).saturating_mul(m.cols as usize).max(1) } else { 1 };
-        if !self.take_objects(own.saturating_add(region.as_ref().map_or(0, Self::cut_objects))) {
-            return None;
+        // Built whenever there is room ([`Self::mesh_art`]).
+        let record = record?;
+        let place = self.mesh_place();
+        if first && let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
+            *left = left.saturating_sub(1);
+            self.mesh_order.push((id, place));
         }
         let cut = region.map(|region| {
             let (locked, hidden) = self.state.unwrap_or_default();
@@ -207,6 +242,33 @@ impl Writer<'_> {
         self.block_end = usize::MAX;
         self.clip = clip;
     }
+}
+
+/// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
+/// included, by id, in each place one is written ([`Writer::mesh_place`]).
+pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 4]> {
+    let mut own = HashMap::new();
+    let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, 2)));
+    for (n, place) in roots {
+        walk_with_masks(n, &mut |n| {
+            if matches!(n.kind, NodeKind::Mesh(_)) {
+                own.entry(n.id).or_insert([0; 4]).iter_mut().skip(place).take(2).for_each(|left| *left += 1);
+            }
+        });
+    }
+    own
+}
+
+/// A mesh to be written as a mesh ([`Writer::mesh_art`]).
+pub(super) struct MeshArt {
+    /// The part of the region the art is cut to that the mesh reaches.
+    region: Option<PathData>,
+    /// How many objects it counts as, its clipping group's included.
+    objects: usize,
+    /// The document's own mesh, written for the first time.
+    first: bool,
+    /// Its record: `None` when there is no room for it, or when it reaches none of its region.
+    record: Option<String>,
 }
 
 /// The clipping group a mesh is written in: the region that clips it, the region the art around it

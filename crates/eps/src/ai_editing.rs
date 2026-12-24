@@ -454,6 +454,8 @@ fn export_held_inner(
     let wraps_held = if keep_wraps { writer::wraps_held(doc, &styled) } else { HashSet::new() };
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
+    // The meshes the document holds, before baking copies them.
+    let own_meshes = writer::own_meshes(doc);
     // Live geometry effects as their result, as the PDF part draws them.
     let baked = baked(doc);
     let doc = baked.as_ref().unwrap_or(doc);
@@ -494,6 +496,7 @@ fn export_held_inner(
     w.brushes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
+    w.own_meshes = own_meshes;
     w.symbol_doc = symbol_doc;
     w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
