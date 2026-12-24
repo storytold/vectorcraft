@@ -25428,14 +25428,17 @@ that starts with `/version`) without changing anything. Give exactly one of `pat
 the set's name (`set`, else the file's name, else empty), its `version`, and its `actions`, each with its `name` and
 `steps`. A step lists its `name` (the file's `/internalName`), its `label` (the `/localizedName` it is shown with, or
 null when it has none or it is blank), `on` (false when the file sets `/isOn 0`), `params` (how many recorded values it
-has), `values` and its `line`. `values` lists the step's recorded values in order, each as `{key, type, value, bytes?}`:
-the block's `/key` and `/type` (null when it has none), and its `/value` when that is a whole number, or text in
-parentheses or hexadecimal text that is UTF-8, with `bytes` giving the text's length in bytes; any other value, and text
-that is not UTF-8, is null. Only the first 100,000 recorded values in the set are listed, so a step's `values` can be
-shorter than its `params`. `unread` lists the tokens the reader skipped, with their lines. The reader stops at 8 MiB, 16 open
-blocks, 1,000 actions, 10,000 steps in an action and 100,000 steps in the set, and cuts names at 1,024 bytes. It sets
-`truncated` when it reaches one of these limits, when the text ends inside a block or a value or after a field's name,
-when `/actionCount`, `/eventCount` or a step's `/parameterCount` differs from the actions, steps or recorded values read
+has), `values` and its `line`, and `firstQuadrant: true` when the file sets `/useRulersIn1stQuadrant` to a whole number
+other than 0, and `showDialog: true` when it sets `/showDialog` (the step asks for its values when it plays) to one.
+`values` lists the step's recorded values in order, each as `{key, type, value, bytes?, unit?}`:
+the block's `/key` and `/type` (null when it has none), and its `/value` when that is a whole number that fits 64 bits, a
+finite real number of at most 64 bytes, or text in parentheses or hexadecimal text that is UTF-8, with `bytes` giving the
+text's length in bytes; any other value, and text that is not UTF-8, is null. `unit` is the block's `/unit`. Only the
+first 100,000 recorded values in the set are listed, so a step's `values` can be shorter than its `params`. `unread` lists
+the tokens the reader skipped, with their lines. The reader stops at 8 MiB, 16 open blocks, 1,000 actions,
+10,000 steps in an action and 100,000 steps in the set, and cuts names at 1,024 bytes. It sets `truncated` when
+it reaches one of these limits, when the text ends inside a block or a value or after a field's name, when
+`/actionCount`, `/eventCount` or a step's `/parameterCount` differs from the actions, steps or recorded values read
 (a negative count, one too large for a number and one that is not a number always differ), or when a hexadecimal name,
 label or recorded `/value` is not as many bytes as its count says. Text that does not start with `/version` and a
 number is an error.
@@ -25451,12 +25454,38 @@ playback. A Set Selection step, found by its `/internalName` whatever its label,
 (`select.byNote` with `{note, caseSensitive, wholeWord}`) when it has exactly three recorded values: the note (key
 `text`, 1952807028, of type `ustring`, UTF-8), Whole Word (key `word`, 2003792484) and Case Sensitive (key `case`,
 1667330917), each of type `boolean` and 0 or 1. The note loses its leading and trailing spaces and must then be 1 to
-1,024 bytes long. A Set Selection step with any other values is left out; no option is filled in. Other steps are left
-out, including every other step with no label and every other step recorded with values (recorded menu items too). The reply lists the first 1,000 in `skipped` (`{action, step}`, the action by the name it gets in the panel, the step by its label, else its name),
-`leftOut` counts them, and the status bar says how many were left out. An action with no name is called `Action N`, by
+1,024 bytes long. A Set Selection step with any other values is left out; no option is filled in. The steps in the table
+below come in from their recorded values. Other steps are left out, including every other step with no label and every
+other step recorded with values. The reply lists the first 1,000 in `skipped` (`{action, step}`, the action by the name
+it gets in the panel, a recorded menu item by the item's label, another step by its label, else its name), `leftOut`
+counts them, and the status bar says how many were left out. An action with no name is called `Action N`, by
 its place in the file. Function keys and colors are not read. A file marked `truncated` is refused, and no set is added.
 Text that starts `/version` and is not an action set gives "not an action set file". Tokens in `unread` do not stop a
 load.
+
+A step recorded with values is found by its `/internalName`, whatever its label, and each value by its key (four
+characters read as a number). It comes in only when it has exactly the values listed, each once, with its type, its unit
+and a value in the range given. Otherwise it is left out, and no value is filled in. Any step, with or without
+recorded values, that opens its dialog during playback (`/showDialog 1`) is left out, because its command would run
+without asking. Change Case has no dialog, so it comes in either way. A Scale step does not record `symbolArtStrokes` or
+`repeaterExtent`, so it plays with both off, whatever the General preferences say.
+
+| Step | Recorded values | Comes in as |
+|---|---|---|
+| Move | `hozn` and `vtcl` (up) in points, at most 4,000,000 either way, `copy` on or off; not recorded with rulers in the first quadrant | `object.move {dx, dy, copy}` |
+| Scale | `unfm` (Uniform) off, `hozn` and `vtcl` in percent, not 0 (nor so close to it that `object.scale` takes it as 0) and at most 100,000 either way, `line` (strokes) and `copy` on or off | `object.scale {sx, sy, basis: "page", strokes, copy, guideBox: true, guideLines: true}` |
+| Pathfinder | `name`, 0 to 9 | `object.pathfinder.*`: unite, intersect, exclude, minusFront, minusBack, divide, outline, trim, merge, crop |
+| Align Objects | `type`, 1 to 6 | `object.align {horizontal}` (left, center, right) or `{vertical}` (top, center, bottom), with `to: "auto"` |
+| Expand | `objt`, `fill` and `strk` on or off, one of them on, `smth` off | `object.expand {object, fill, stroke}` |
+| Change Case | `type`, 0 to 3 | `type.changeCase {case}`: upper, lower, title, sentence |
+| Live Paint | `menu`, 1, 2 or 4 | `livePaint.make`, `livePaint.release`, `livePaint.expand` |
+| Make/Release Clipping Mask (Layers panel) | `muid` 18, `name` | `layer.clippingMask.toggle` |
+| Blend Options | `menu` 5 (Specified Steps), `step` 1 to 1000, `rota` 0 (page) or 1 (path) | `object.blend.options {spacing: "steps", steps, orientation}` |
+| Clip (opacity mask) | `clip` on or off | `transparency.setOpacityMask {clip}` |
+| Clear Appearance | `menu` 6 | `appearance.clear` |
+| Release Compound Shape | `rlse` 0 | `object.compoundShape.release` |
+| Set Stroke | any of `wdth` (0 to 1000 pt), `cap.` 0 (butt), 1 (round) or 2 (square), `join` 0 (miter), 1 (round) or 2 (bevel), `mter` (1 to 500), `algn` 0 (center), 1 (inside) or 2 (outside), `dlen` 0 (no dashes), `dadj` 0 or 1 (only with `dlen`), `ahd1` and `ahd2` named `[None]` or `[なし]` (only with `wdth`), `asc1` and `asc2` (1 to 1000 percent, only when `ahd1` and `ahd2` are both there), `ahal` 0 (tip) or 1 (extend) | `stroke.set {weight, cap, join, miterLimit, align, dash: null, startArrow: null, endArrow: null, arrowAlign}`, each only when recorded |
+| A menu item | `itnm` (its menu command string) and `lcnm` (its label), at most 1,024 bytes each, `cmid` | the command `app.executeMenuCommand` runs for the string (not Fit Artboard to artwork bounds), else the command a step with that label and no values comes in as |
 
 ```json
 {"name":"run_command","arguments":{"command":"actionSet.read","params":{"path":"/Users/me/Prep.aia"}}}

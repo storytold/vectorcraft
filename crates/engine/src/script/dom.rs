@@ -1355,6 +1355,11 @@ const MENU_COMMANDS: &[(&str, &str)] = &[
     ("Fit Artboard to artwork bounds", "artboard.fitToArt"),
 ];
 
+/// The command of the menu item that the menu command string `name` names ([`MENU_COMMANDS`]).
+pub fn menu_command(name: &str) -> Option<&'static str> {
+    MENU_COMMANDS.iter().find(|(n, _)| *n == name).map(|&(_, id)| id)
+}
+
 /// `app.executeMenuCommand(name)`: runs the command of the menu item `name` names
 /// ([`MENU_COMMANDS`]) on the active document, as
 /// <https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts> describes the method. A
@@ -1369,7 +1374,7 @@ fn app_menu_command(h: &Host, a: &[Data]) -> Answer {
     if name.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the menu command is too long".into()));
     }
-    let Some(&(_, id)) = MENU_COMMANDS.iter().find(|(n, _)| n == name) else {
+    let Some(id) = menu_command(name) else {
         return Err(HostError::Error(format!("executeMenuCommand: unknown menu command \"{name}\"")));
     };
     let params = {
