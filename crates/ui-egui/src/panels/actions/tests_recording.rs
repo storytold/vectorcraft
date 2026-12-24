@@ -893,6 +893,79 @@ fn a_pending_pdf_export_is_recorded_after_another_export_is_canceled() {
     assert_eq!(steps[0].params["path"], "/tmp/First.pdf");
 }
 
+/// Two PDF exports whose save panels are open at once are both steps of the action that records,
+/// in the order the files are written. When that recording stops in between, a later one gets no step.
+#[test]
+fn a_pending_pdf_export_is_recorded_after_another_export_is_written() {
+    for next_recording in [false, true] {
+        let mut app = crate::testing::windowed(app_with_sets());
+        let ctx = app.ui_ctx.clone().unwrap();
+        let files = with_files(&mut app, "");
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run(START_RECORDING, json!({})).unwrap();
+        for _ in 0..2 {
+            assert_eq!(app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})).unwrap(), json!({"pending": "fileDialog"}));
+        }
+        picker.answer_saved("/tmp/First.pdf", None);
+        crate::tests::picks::poll(&mut app, &ctx);
+        if next_recording {
+            app.run(STOP_RECORDING, json!({})).unwrap();
+            assert_eq!(recorded_steps(&app).len(), 1);
+            app.run(START_RECORDING, json!({})).unwrap();
+        }
+        picker.answer_saved("/tmp/Second.pdf", None);
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert!(files.borrow().contains_key("/tmp/First.pdf") && files.borrow().contains_key("/tmp/Second.pdf"));
+        assert_ne!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        let steps = recorded_steps(&app);
+        let paths: Vec<_> = steps.iter().map(|step| step.params["path"].as_str().unwrap()).collect();
+        let want: &[&str] = if next_recording { &[] } else { &["/tmp/First.pdf", "/tmp/Second.pdf"] };
+        assert_eq!(paths, want, "next recording: {next_recording}");
+    }
+}
+
+/// An export whose files a step written meanwhile would change when both play is not journaled: a save
+/// that gives the document a file names them, and an Export for Screens leaves its settings to an asset
+/// export, whose 3D half is left out with it, and to a package. An in-place Save changes neither.
+#[test]
+fn exports_that_a_written_step_would_change_are_not_journaled() {
+    let (save, screens, assets, meshes) = ("document.save", "document.exportForScreens", "assets.export", "assets.export3D");
+    let (named, in_place) = (json!({"path": "/docs/a.vectorcraft"}), json!({}));
+    let folder = json!({"folder": "/out"});
+    let cases: [(&str, &Value, &[&str], bool); 13] = [
+        (save, &named, &[meshes], false),
+        (screens, &folder, &[meshes], true),
+        (save, &named, &["file.package"], false),
+        (save, &in_place, &["file.package"], true),
+        (screens, &folder, &["file.package"], false),
+        (save, &named, &["document.export"], true),
+        (save, &named, &[screens], false),
+        (save, &named, &[meshes, assets], false),
+        (save, &in_place, &[screens], true),
+        (save, &in_place, &[meshes, assets], true),
+        (screens, &folder, &[screens], true),
+        (screens, &folder, &[meshes, assets], false),
+        (assets, &folder, &[meshes, assets], true),
+    ];
+    for (first, first_params, exports, kept) in cases {
+        let mut app = app_with_sets();
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        let made_at = recording::WriteSnapshot::capture(&app);
+        let start = app.session.journal.len();
+        recording::WrittenStep::save(&mut app, first, first_params.clone(), false).unwrap().journal(&mut app);
+        let steps = exports.iter().map(|id| recording::WrittenStep::new(&mut app, id, folder.clone(), made_at).unwrap()).collect();
+        recording::WrittenStep::journal_together(&mut app, steps);
+        let journaled: Vec<&str> = app.session.journal.since(start).iter().map(|(id, _)| id.as_str()).collect();
+        let mut want = vec![first];
+        if kept {
+            want.extend(exports);
+        }
+        assert_eq!(journaled, want, "{first} {first_params}, {exports:?}");
+    }
+}
+
 /// A PDF export keeps its recording when the destination requires an overwrite warning.
 #[test]
 fn a_pdf_export_overwrite_warning_keeps_its_recording_snapshot() {
