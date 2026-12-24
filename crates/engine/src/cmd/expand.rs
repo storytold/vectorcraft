@@ -19,7 +19,7 @@ use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::live::GradientMesh;
-use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, joins_members, parts};
+use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, joins_members, keeps_open, parts};
 use vectorcraft_doc::pattern::{PatternDef, place_art};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, TextObject};
@@ -854,33 +854,49 @@ fn split_closed_fills(d: &mut Document, art: &mut Node) {
 
 /// `art`, which fills of path `l` became. When Don't Fill Open Paths draws `l` as `drawn`, the fills
 /// painted its closed subpaths only: the open ones go below the art as a path with all the fills, which
-/// the setting still hides.
+/// the setting still hides. A fill with geometry effects of its own goes on a path that has them in its
+/// outline ([`baked_open_fill`]).
 fn with_open_parts(d: &mut Document, l: &Node, drawn: &Node, mut art: Node) -> Node {
     if std::ptr::eq(l, drawn) {
         return art;
     }
     split_closed_fills(d, &mut art);
     clear_open_fills(&mut art);
-    let reshaped = reshaped(d, l);
-    let Some((path, from)) = reshaped.iter().chain([l]).find_map(|n| Some((parts(OPEN_PARTS, &node_path(n)?.0).filter(|p| !p.is_empty())?, n)))
-    else {
-        return art;
-    };
-    let paints = |i: &&AppearanceItem| i.is_fill() && i.visible() && !i.paint().is_none();
-    let mut fills = Appearance { items: from.appearance.items.iter().filter(paints).cloned().collect(), ..Default::default() };
-    if fills.items.is_empty() {
-        return art;
-    }
+    let open_parts = |n: &Node| parts(OPEN_PARTS, &node_path(n)?.0).filter(|p| !p.is_empty());
+    let from = reshaped(d, l).filter(|n| open_parts(n).is_some()).or_else(|| {
+        // Without the effects that close the open subpaths, the others still put them in their place.
+        let mut opened = l.clone();
+        opened.appearance.effects.retain(|e| !(e.visible && vectorcraft_render::effects::is_geometry(&e.id)) || keeps_open(&e.id));
+        reshaped(d, &opened)
+    });
+    let from = from.as_ref().unwrap_or(l);
+    let Some(path) = open_parts(from) else { return art };
+    let mut look = Appearance { items: from.appearance.items.clone(), ..Default::default() };
     if let Some(b) = from.geometric_bounds() {
-        fills.pin_gradients(b);
+        look.pin_gradients(b);
     }
-    // The copy gets an id of its own, and Random goes by the id.
-    for item in &mut fills.items {
-        vectorcraft_render::effects::settle_random(item.effects_mut(), from.id.0);
+    let fills: Vec<_> = look.items.iter().enumerate().filter(|(_, i)| i.is_fill() && i.visible() && !i.paint().is_none()).collect();
+    if fills.is_empty() {
+        return art;
     }
     let open = with_path(from, path);
-    let mut open = styled_copy(d, &open, fills.items);
-    open.set_clipping_path(false);
+    let mut below = vec![];
+    for fills in fills.chunk_by(|(_, a), (_, b)| !shapes_fill(a) && !shapes_fill(b)) {
+        if let [(index, _)] = fills
+            && let Some(baked) = baked_open_fill(d, from, &look.items, *index)
+        {
+            below.push(baked);
+            continue;
+        }
+        // The copy gets an id of its own, and Random goes by the id.
+        let mut fills: Vec<_> = fills.iter().map(|(_, fill)| (*fill).clone()).collect();
+        for item in &mut fills {
+            vectorcraft_render::effects::settle_random(item.effects_mut(), from.id.0);
+        }
+        let mut open = styled_copy(d, &open, fills);
+        open.set_clipping_path(false);
+        below.push(open);
+    }
     // The transparency, opacity mask, effects and states of `l`, which `assemble` gave the art, go on
     // the group of both.
     let mut group = Node::group(d.alloc_id(), vec![]);
@@ -893,9 +909,57 @@ fn with_open_parts(d: &mut Document, l: &Node, drawn: &Node, mut art: Node) -> N
     group.extras_mut().mask = art.extras_mut().mask.take();
     group.appearance.effects = std::mem::take(&mut art.appearance.effects);
     if let Some(children) = group.children_mut() {
-        children.extend([open, art].map(Arc::new));
+        children.extend(below.into_iter().chain([art]).map(Arc::new));
     }
     group
+}
+
+/// Has `item` a visible geometry effect?
+fn shapes_fill(item: &AppearanceItem) -> bool {
+    vectorcraft_render::effects::has_geometry(item.effects())
+}
+
+/// The open subpaths of path `from`, which has the fills and strokes `items`, as fill `index` of them
+/// paints them, with the geometry effects of the fill, which measure all of `from`, in their outline.
+/// `None` when it has none, or when one of them closes an open subpath: the setting does not hide the
+/// fill of a closed path.
+fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], index: usize) -> Option<Node> {
+    // A live-effect plug-in is given all the fills and strokes, and told which one it is on. This
+    // hidden effect tells the art of the fill from that of the others.
+    const MARK: &str = "expand.openFill";
+    let mut items = items.to_vec();
+    let fill = items.get_mut(index).filter(|item| shapes_fill(item))?.effects_mut();
+    fill.insert(0, vectorcraft_doc::Effect { id: OPEN_PARTS.into(), params: Value::Null, visible: true });
+    fill.push(vectorcraft_doc::Effect { id: MARK.into(), params: Value::Null, visible: false });
+    let plain = with_path(from, node_path(from)?.0);
+    let mut own = styled_copy(d, &plain, items);
+    own.set_clipping_path(false);
+    // The effects go by the id of the path.
+    own.id = from.id;
+    let mut baked = vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own)?;
+    fn keep_marked(n: &mut Node) -> bool {
+        if !matches!(n.kind, NodeKind::Compound { .. })
+            && let Some(children) = n.children_mut()
+        {
+            children.retain_mut(|c| keep_marked(Arc::make_mut(c)));
+            return !children.is_empty();
+        }
+        n.appearance.items.retain(|i| i.effects().iter().any(|e| e.id == MARK));
+        for item in &mut n.appearance.items {
+            item.effects_mut().retain(|e| e.id != MARK);
+        }
+        !n.appearance.items.is_empty()
+    }
+    if !keep_marked(&mut baked) {
+        return None;
+    }
+    let mut outlines = vec![];
+    baked.walk(&mut |n| outlines.extend(node_path(n).map(|(path, _)| path)));
+    if outlines.is_empty() || outlines.iter().flat_map(|path| &path.subpaths).any(|sp| sp.closed) {
+        return None;
+    }
+    clear_open_fills(&mut baked);
+    Some(d.reid(&Node { knockout: vectorcraft_doc::Knockout::Off, ..baked }))
 }
 
 /// Path `l` with each gradient fill turned into art, in appearance order: the other items stay

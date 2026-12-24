@@ -62,6 +62,53 @@ fn the_fill_of_closed_subpaths_goes_by_those_of_a_painted_piece() {
     assert_eq!(fills, [square.subpaths]);
 }
 
+/// The fill of the closed square 0..20 of a path that reaches from 0 to 60, turned half round after a
+/// painted effect `id`, which returns what `returned` makes of the whole path and of the square.
+fn turned_after_painted(id: &str, returned: impl Fn(&PathData, bool) -> String) -> Rect {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut open = shapes::rectangle(Rect::new(40.25, 0.0, 60.0, 20.0));
+    open.subpaths[0].closed = false;
+    let path = PathData::new(open.subpaths.iter().chain(&square.subpaths).cloned().collect());
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+    // What the effect is given holds this number only when it is the whole path.
+    let module = tpl::when_given_else(&manifest, tpl::Given::Input, "40.25", &returned(&path, true), &returned(&square, false));
+    vectorcraft_plugins::registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let mut n = Node::path(NodeId(9), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let row = n.appearance.items[0].effects_mut();
+    row.push(fx(vectorcraft_doc::open_fills::CLOSED_PARTS, json!(null)));
+    row.push(fx(&format!("plugin.{id}"), json!({})));
+    row.push(fx("distort.transform", json!({"rotate": 180})));
+    let art = reshape(None, &n, None);
+    vectorcraft_plugins::registry::remove(id);
+    art.expect("the art of the path").geometric_bounds().unwrap()
+}
+
+/// The effects after a painted effect on a fill of closed subpaths alone measure what the plug-in makes
+/// of the whole path.
+#[test]
+fn the_effects_after_a_painted_one_measure_the_whole_path() {
+    let object = |path: &PathData, effects: serde_json::Value| json!({"objects": [{"path": path, "effects": effects}]}).to_string();
+    let refused = || json!({"objects": "none"}).to_string();
+    let near = |b: Rect, want: Rect, what: &str| {
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {b:?}, not {want:?}");
+    };
+    let turned = Rect::new(40.0, 0.0, 60.0, 20.0);
+    near(turned_after_painted("test.effects.parts.measured", |path, _| object(path, json!([]))), turned, "the path it is given");
+    // A piece is drawn with its own effects: the whole path then reaches from 100 to 160.
+    let moved = json!([{"id": "distort.transform", "params": {"moveH": 100.0}}]);
+    near(
+        turned_after_painted("test.effects.parts.moved", |path, _| object(path, moved.clone())),
+        Rect::new(140.0, 0.0, 160.0, 20.0),
+        "a piece with an effect that moves it",
+    );
+    // An effect that fails on one of the two is left out for both.
+    let far = |path: &PathData, whole: bool, fails: bool| if whole == fails { refused() } else { object(path, moved.clone()) };
+    near(turned_after_painted("test.effects.parts.square", |path, whole| far(path, whole, false)), turned, "it fails on the closed subpath");
+    near(turned_after_painted("test.effects.parts.whole", |path, whole| far(path, whole, true)), turned, "it fails on the whole path");
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;

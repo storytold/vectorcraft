@@ -227,13 +227,17 @@ fn the_closed_subpaths_of_a_transformed_fill_keep_their_places_for_later_effects
     use vectorcraft_doc::{Appearance, NodeId, open_fills};
     let turn = fx("distort.transform", json!({"rotate": 30, "strokes": true}));
     let copies = fx("distort.transform", json!({"moveH": 200, "copies": 2}));
+    // Its copies are objects, which Roughen moves alike.
+    let objects = fx("distort.transform", json!({"moveH": 200, "copies": 2, "strokes": true}));
     let roughen = fx("distort.roughen", json!({"size": 10, "detail": 5}));
     let tweak = fx("distort.tweak", json!({"h": 10, "v": 10}));
     // The effects, and the places of the closed subpaths in what they make of the whole path.
     let cases = [
         (vec![turn.clone(), roughen.clone()], vec![1]),
         (vec![turn.clone(), tweak.clone()], vec![1]),
-        (vec![turn, copies, roughen, tweak], vec![1, 3, 5]),
+        (vec![turn.clone(), copies, roughen.clone(), tweak], vec![1, 3, 5]),
+        (vec![objects.clone(), roughen.clone(), turn.clone()], vec![1, 3, 5]),
+        (vec![turn.clone(), objects, roughen, turn], vec![1, 3, 5]),
     ];
     for (effects, at) in cases {
         let ids: Vec<_> = effects.iter().map(|e| e.id.clone()).collect();
@@ -258,6 +262,28 @@ fn the_closed_subpaths_of_a_transformed_fill_keep_their_places_for_later_effects
             assert!(near, "{ids:?}, subpath {i}: {got:?} for {want:?}");
         }
     }
+}
+
+/// Copies of the whole path that only measure it take nothing from a placement limit: the fill of the
+/// closed subpaths takes what the same fill takes on a path of those alone.
+#[test]
+fn measuring_the_whole_path_takes_nothing_from_the_placement_limit() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeId, open_fills};
+    let left = |path: PathData, parted: bool| {
+        let mut n = Node::path(NodeId(7), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let row = n.appearance.items[0].effects_mut();
+        row.extend(parted.then(|| fx(open_fills::CLOSED_PARTS, Value::Null)));
+        row.push(fx("distort.transform", json!({"moveH": 200, "copies": 3, "strokes": true})));
+        row.push(fx("distort.transform", json!({"moveV": 200, "copies": 3})));
+        let mut left = 1000;
+        let made = vectorcraft_doc::live::with_inner_placement_work(&mut left, || (crate::reshape::reshape(None, &n, None), 0));
+        assert!(made.is_some_and(|(art, _)| art.is_some()), "parted: {parted}");
+        left
+    };
+    let alone = left(square(), false);
+    assert!(alone < 1000, "the copies count");
+    assert_eq!(left(open_and_closed(), true), alone);
 }
 
 fn close(a: f64, b: f64, tol: f64) -> bool {

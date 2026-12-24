@@ -318,6 +318,13 @@ struct Within {
     piece: bool,
 }
 
+impl Within {
+    /// The place of `n` given alone: a clipping path is still the clipping path of its group.
+    fn alone(n: &Node) -> Self {
+        Self { clip: n.is_clipping_path(), ..Self::default() }
+    }
+}
+
 /// An object, the place it was asked for, and what it draws as: `None` when that is itself. While
 /// the weak pointer is held, nothing else can be at the object's address, and an edit moves the
 /// object, so an entry never answers for a changed one.
@@ -1079,9 +1086,9 @@ impl Document {
     }
 
     /// `n`, an object of this document or art drawn in it, as it is drawn
-    /// ([`Self::with_open_fills_hidden`]).
+    /// ([`Self::with_open_fills_hidden`]). A clipping path given alone is drawn as in its group.
     pub fn with_open_fills_hidden_in<'a>(&self, n: &'a Node) -> Cow<'a, Node> {
-        self.drawn_in(n, Within::default())
+        self.drawn_in(n, Within::alone(n))
     }
 
     /// [`Self::with_open_fills_hidden_in`] of art that a brush draws in copies: a file does not hold
@@ -1104,7 +1111,7 @@ impl Document {
         if !self.open_fills_hidden && !self.setup.dont_fill_open_paths {
             return n.clone();
         }
-        let made = self.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner).shared(n, Within::default());
+        let made = self.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner).shared(n, Within::alone(n));
         made.unwrap_or_else(|| n.clone())
     }
 
@@ -1130,8 +1137,7 @@ impl Document {
         if self.open_fills_hidden || !self.setup.dont_fill_open_paths || count_parts(l).0 == 0 || !self.hides_open_fill_of(l.id) {
             return Cow::Borrowed(l);
         }
-        let at = Within { clip: l.is_clipping_path(), ..Within::default() };
-        leaf_appearance(l, at).map_or(Cow::Borrowed(l), |ap| Cow::Owned(Node { appearance: ap.into(), ..l.clone() }))
+        leaf_appearance(l, Within::alone(l)).map_or(Cow::Borrowed(l), |ap| Cow::Owned(Node { appearance: ap.into(), ..l.clone() }))
     }
 
     /// Object `n` of this document as Expand Appearance takes it apart, so that the art it makes shows
@@ -1387,6 +1393,24 @@ mod tests {
         }
         let d = doc(vec![g]);
         assert_eq!(fills(&d.with_open_fills_hidden(), 11), (0, vec![OpenFill::Withheld]));
+    }
+
+    #[test]
+    fn a_clipping_path_drawn_alone_has_the_fills_it_has_in_its_group() {
+        for closed in [&[false, true][..], &[false]] {
+            let mut clip = path(11, closed, filled());
+            clip.set_clipping_path(true);
+            let mut g = Node::group(NodeId(10), vec![Arc::new(clip), Arc::new(path(12, &[true], filled()))]);
+            if let NodeKind::Group { clip, .. } = &mut g.kind {
+                *clip = true;
+            }
+            let d = doc(vec![g]);
+            let drawn = d.with_open_fills_hidden();
+            let in_group = &drawn.node(NodeId(11)).unwrap().appearance;
+            let clip = d.node(NodeId(11)).unwrap();
+            assert_eq!(&d.with_open_fills_hidden_in(clip).appearance, in_group, "{closed:?}");
+            assert_eq!(&d.held_with_open_fills_hidden(&Arc::new(clip.clone())).appearance, in_group, "held, {closed:?}");
+        }
     }
 
     #[test]

@@ -734,6 +734,7 @@ fn expand_keeps_where_random_put_the_fill_of_the_open_subpaths() {
     run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
     let random = transform(json!({"moveH": 400, "moveV": 400, "random": true}));
     fill_effect(&mut s, id, random.clone());
+    let corner = PathData::new(path_of(&s, id).subpaths.into_iter().filter(|sp| !sp.closed).collect());
     set(&mut s, true);
     on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
     let mut open = vec![];
@@ -745,14 +746,74 @@ fn expand_keeps_where_random_put_the_fill_of_the_open_subpaths() {
         }
     });
     let [(copy, path, effects)] = &open[..] else { panic!("{open:?}") };
-    let placed = |effects: &[Effect], seed: NodeId| {
+    let placed = |path: &PathData, effects: &[Effect], seed: NodeId| {
         let ctx = GeomContext { seed: seed.0, ..Default::default() };
         apply_geometry_with(effects, path, path.bounds().unwrap(), &ctx).bounds().unwrap().origin()
     };
-    let want = placed(std::slice::from_ref(&random), id);
-    assert!((placed(&[random], *copy) - want).hypot() > 1.0, "the id of the copy moves it elsewhere");
-    let got = placed(effects, *copy);
+    let want = placed(&corner, std::slice::from_ref(&random), id);
+    assert!((placed(&corner, &[random], *copy) - want).hypot() > 1.0, "the id of the copy moves it elsewhere");
+    let got = placed(path, effects, *copy);
     assert!((got - want).hypot() < 1e-6, "{got:?}, not {want:?}");
+}
+
+/// The fill that stays on the open subpaths is where the effects of the whole path put it, though the
+/// path that has it holds none of the closed ones.
+#[test]
+fn expand_keeps_where_effects_put_the_fill_of_the_open_subpaths() {
+    let turn = || transform(json!({"rotate": 180}));
+    // The effects of the path, and those of its fill. Close Path closes the open corner.
+    let cases = [
+        (vec![], vec![turn()]),
+        (vec![turn()], vec![]),
+        (vec![effect("addon.path.close", json!({})), turn()], vec![]),
+        (vec![], vec![transform(json!({"rotate": 180, "strokes": true}))]),
+    ];
+    for (own, row) in cases {
+        let what = format!("{own:?}, fill {row:?}");
+        let mut s = session();
+        let id = filled(&mut s, MIXED);
+        run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+        own.into_iter().for_each(|e| own_effect(&mut s, id, e));
+        row.into_iter().for_each(|e| fill_effect(&mut s, id, e));
+        set(&mut s, true);
+        on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
+        let probes = |s: &Session| [TURNED_SQUARE, TURNED_CORNER].map(|p| shows(&picture(s), p));
+        assert_eq!(probes(&s), [true, false], "{what}");
+        set(&mut s, false);
+        assert_eq!(probes(&s), [true, true], "{what}: the setting is off");
+    }
+}
+
+/// A live-effect plug-in on the fill that stays on the open subpaths is told which fill of the whole path
+/// it is on, as when it is drawn.
+#[test]
+fn expand_tells_a_plug_in_which_fill_of_the_open_subpaths_it_is_on() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let plugin = "test.engine.openfill.second";
+    // Turns the path half around when it is on the second fill, and leaves it otherwise.
+    let turned = PathData::from_bezpath(&vectorcraft_svg::parse_svg_path("M90 40 L60 40 L60 10 L90 10 Z M40 40 L10 40 L10 10").unwrap());
+    let output = json!({"objects": [{"path": turned}]}).to_string();
+    let module = tpl::when_given(&tpl::manifest(plugin, "effect", "{}"), tpl::Given::Params, r#""item":{"fill":1}"#, &output);
+    registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let mut s = session();
+    let id = filled(&mut s, MIXED);
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+    fill_effect(&mut s, id, effect(&format!("plugin.{plugin}"), json!({})));
+    s.edit("t", |d, _| {
+        // The first fill is too faint to show.
+        let faint = FillLayer { opacity: 0.01, ..FillLayer::new(Paint::solid(Color::BLACK)) };
+        d.node_mut(id).unwrap().appearance.items.insert(0, AppearanceItem::Fill(faint));
+        Ok(())
+    })
+    .unwrap();
+    set(&mut s, true);
+    on(&mut s, "object.expand", &[id], json!({"object": false, "stroke": false}));
+    let probes = |s: &Session| [TURNED_SQUARE, TURNED_CORNER].map(|p| shows(&picture(s), p));
+    let hidden = probes(&s);
+    set(&mut s, false);
+    let shown = probes(&s);
+    registry::remove(plugin);
+    assert_eq!((hidden, shown), ([true, false], [true, true]));
 }
 
 /// A blend expands into the steps it draws: the closed ones have the closed key's color, with none of

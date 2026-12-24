@@ -14523,7 +14523,8 @@ fills: closing the path or turning the setting off shows them again. These rules
 - Live Paint colors its faces from closed paths only, and Pathfinder operations use the area an open path encloses, with
   the setting on or off.
 - Expand and Expand Appearance make art of what is drawn. Expand leaves a gradient or pattern fill that is not drawn as it
-  is; a path with closed subpaths too becomes art of those, with a path of the open ones that keeps the fill below it.
+  is; a path with closed subpaths too becomes art of those, with a path of the open ones that keeps the fill below it,
+  where the path's effects put it. An effect that closes the open ones, such as Close Path, is left out for that path.
   Expand Appearance keeps the fill of an open path that stays open, as it does under Dashes to Geometry and Split at
   Anchors. When an effect closes the path, the hidden fill is left out of the art. A path, group or symbol instance that
   draws nothing because of the setting stays as it is, in its place and with its fills and effects, when expanding would
