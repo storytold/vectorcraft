@@ -833,8 +833,10 @@ fn marked_clip_wrap_estimate_matches_the_selected_outline() {
     assert_eq!(wrap_outline(&clip), selected);
     doc.insert(layer, usize::MAX, clip).unwrap();
     let anchors: usize = selected.subpaths.iter().map(|sp| sp.anchors.len()).sum();
-    assert_eq!(wrap_work(&doc), anchors + 1);
-    assert_eq!(wrap_copy_units(&doc), anchors + selected.subpaths.len() + 1);
+    // The clip is a group, so each subpath may also end a member.
+    let member_ends = selected.subpaths.len();
+    assert_eq!(wrap_work(&doc), anchors + member_ends + 1);
+    assert_eq!(wrap_copy_units(&doc), anchors + selected.subpaths.len() + member_ends + 1);
 }
 
 #[test]

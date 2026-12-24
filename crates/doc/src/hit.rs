@@ -1381,6 +1381,14 @@ fn objects_at_layer(layer: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         if !click_reaches_clipped(clip, p, opt.outline) {
             return true;
         }
+        // Then its strokes, drawn over the art.
+        let editable = |c: &Node| opt.reaches_visible(c, true);
+        if may_hit(layer, k, clip, p, opt, symbols, true)
+            && clip_stroke_hit(clip, p, opt, symbols, &editable, &mut |_| true).is_some()
+            && seen.insert(clip.id)
+        {
+            tops.push(clip.id);
+        }
     }
     for (i, c) in top_down(children, clip_at) {
         if !may_hit(layer, i, c, p, opt, symbols, true) || seen.contains(&c.id) {
@@ -1677,7 +1685,17 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
     if compound_area(symbols, parent, opt).as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
         return;
     }
-    for i in hit_order(parent, children, p) {
+    // A locked clipping path where its strokes are drawn over the art it clips.
+    let shown = |c: &Node| opt.reaches_visible(c, false);
+    let clip_first = clip_at.filter(|&k| {
+        children.get(k).is_some_and(|c| {
+            c.locked && may_hit(parent, k, c, p, opt, symbols, false) && clip_stroke_hit(c, p, opt, symbols, &shown, &mut |_| true).is_some()
+        })
+    });
+    if let Some(clip) = clip_first.and_then(|k| children.get(k)) {
+        out.push(clip.id);
+    }
+    for i in hit_order(parent, children, p).filter(|i| clip_first != Some(*i)) {
         if out.len() >= MAX_LOCKED_AT {
             return;
         }
@@ -2975,6 +2993,85 @@ fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolB
     object_hit(&background, p, opt, symbols, editable_only).then_some(HitKind::Bounds)
 }
 
+/// A press on a stroke that `clip`, the clipping path of a clip group or clipping layer, paints. Its
+/// strokes are drawn over the art it clips ([`Node::clip_paint`]), so they are hit before that art,
+/// while its fill, drawn behind the art, is hit after it ([`top_down`]). For a path, a compound path
+/// or the pieces a clipping path's fills and strokes draw; type, whose glyphs this crate cannot
+/// outline, is hit after the art. The strokes are tested where the geometry effects of `clip` and of
+/// its strokes draw them ([`drawn_art`]). The caller checks that a click may hit `clip`.
+///
+/// Gives the way from `clip` down to the piece hit, the index and the id of each object on it: empty
+/// when `clip` itself is hit. `admits` says whether a click may hit an object inside `clip`, and
+/// `take` is given the id of each object hit, front first, until it takes one.
+fn clip_stroke_hit(
+    clip: &Node,
+    p: Point,
+    opt: HitOptions,
+    symbols: &SymbolBoxes,
+    admits: &dyn Fn(&Node) -> bool,
+    take: &mut dyn FnMut(NodeId) -> bool,
+) -> Option<Vec<(usize, NodeId)>> {
+    let paints = match &clip.kind {
+        NodeKind::Path { guide, .. } => !guide && clip.appearance.has_drawn_stroke(),
+        NodeKind::Compound { .. } => clip.appearance.has_drawn_stroke(),
+        NodeKind::Group { clip: false, .. } => clip.extras().clip_pieces,
+        _ => false,
+    };
+    if !paints || opt.fill_only || opt.outline {
+        return None;
+    }
+    let mut steps = vec![];
+    clip_stroke_in(clip, p, opt.tol, symbols, admits, take, &mut steps).then_some(steps)
+}
+
+/// [`clip_stroke_hit`] for `n`, the clipping path or an object in its pieces, reached by `steps`.
+fn clip_stroke_in(
+    n: &Node,
+    p: Point,
+    tol: f64,
+    symbols: &SymbolBoxes,
+    admits: &dyn Fn(&Node) -> bool,
+    take: &mut dyn FnMut(NodeId) -> bool,
+    steps: &mut Vec<(usize, NodeId)>,
+) -> bool {
+    if n.opacity <= 0.0 {
+        return false;
+    }
+    if let Some(art) = drawn_art(symbols, n, false) {
+        return art.iter().any(|a| paints_stroke_at(a, p, tol)) && take(n.id);
+    }
+    if let NodeKind::Group { children, clip: false } = &n.kind {
+        return children.iter().enumerate().rev().any(|(i, c)| {
+            steps.push((i, c.id));
+            let hit = c.visible && admits(c) && clip_stroke_in(c, p, tol, symbols, admits, take, steps);
+            if !hit {
+                steps.pop();
+            }
+            hit
+        });
+    }
+    paints_stroke_at(n, p, tol) && take(n.id)
+}
+
+/// Does path or compound path `n`, or one in plain group `n`, paint a stroke within `tol` of `p`,
+/// one with an opacity above 0?
+fn paints_stroke_at(n: &Node, p: Point, tol: f64) -> bool {
+    if !n.visible || n.opacity <= 0.0 {
+        return false;
+    }
+    let (bp, rule) = match &n.kind {
+        NodeKind::Group { children, clip: false } => return children.iter().any(|c| paints_stroke_at(c, p, tol)),
+        NodeKind::Path { path, rule, guide: false, .. } if n.appearance.has_drawn_stroke() => (path.to_bezpath(), *rule),
+        NodeKind::Compound { rule, .. } if n.appearance.has_drawn_stroke() => match n.stroke_path() {
+            Some(bp) => (bp, *rule),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let mut strokes = n.appearance.painted_strokes().filter(|s| s.width > 0.0 && s.opacity > 0.0);
+    strokes.any(|s| painted_stroke_hit(s, &bp, rule, p, tol))
+}
+
 /// Does isolation mode (`scope`) edit what `parent` holds: is `parent` the isolated container, or
 /// the parent of the single object isolated? Then the selection tools hit the art that the
 /// clipping mask of `parent` hides, and the Unlock submenu lists it (#3748). The reference
@@ -3028,6 +3125,18 @@ fn hit_children(
         && !click_reaches_clipped(clip, p, opt.outline)
     {
         return None;
+    }
+    // The clipping mask's strokes, drawn over the art it clips.
+    let admits = |c: &Node| opt.reaches_visible(c, editable_only) && !skip(c.id);
+    if let Some((k, clip)) = clip
+        && !skip(clip.id)
+        && may_hit(parent, k, clip, p, opt, symbols, editable_only)
+        && let Some(steps) = clip_stroke_hit(clip, p, opt, symbols, &admits, &mut |_| true)
+    {
+        chain.push(clip.id);
+        chain.extend(steps.iter().map(|(_, id)| *id));
+        let leaf = steps.last().map_or(clip.id, |(_, id)| *id);
+        return Some(Hit { leaf, ancestry: chain.clone(), kind: HitKind::Stroke, contents_of: None, layers: 1 });
     }
     let area = compound_area(symbols, parent, opt);
     if area.as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
@@ -3228,6 +3337,12 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
                 if !click_reaches_clipped(clip, p, opt.outline) {
                     return false;
                 }
+                // A piece that effects made of the clipping path stands for that path.
+                let shown = |c: &Node| opt.reaches_visible(c, false);
+                let mut take = |id: NodeId| accept(id, HitKind::Stroke) || id != clip.id && accept(clip.id, HitKind::Stroke);
+                if shown(clip) && clip_stroke_hit(clip, p, opt, symbols, &shown, &mut take).is_some() {
+                    return true;
+                }
             }
             let clip = n.clipping_path_index();
             hit_order(n, children, p).any(|i| {
@@ -3242,7 +3357,8 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
 /// The order a click at `p` tries the children of `parent` in, front first: their stacking order
 /// from the top, except that in an Intertwine group the members are tried in the order they are
 /// drawn at `p`, from the top ([`crate::intertwine::tier_at`]), and that a clip group's or clipping
-/// layer's clipping path is tried last, wherever it sits, as its fill is drawn behind the art.
+/// layer's clipping path is tried last, wherever it sits, as its fill is drawn behind the art (its
+/// strokes, drawn over the art, are tried before: [`clip_stroke_hit`]).
 fn hit_order<'a>(parent: &Node, children: &'a [std::sync::Arc<Node>], p: Point) -> impl Iterator<Item = usize> + 'a {
     let mut order: Vec<usize> = top_down(children, parent.clipping_path_index()).map(|(i, _)| i).collect();
     if matches!(parent.kind, NodeKind::Intertwine { .. }) {
@@ -3254,6 +3370,7 @@ fn hit_order<'a>(parent: &Node, children: &'a [std::sync::Arc<Node>], p: Point) 
 
 /// `children` with their indices from the top, as clicks try them: `clip`, a clip group's or
 /// clipping layer's clipping path, last, wherever it sits, as its fill is drawn behind the art.
+/// Clicks try its strokes before `children` ([`clip_stroke_hit`]).
 fn top_down(children: &[std::sync::Arc<Node>], clip: Option<usize>) -> impl Iterator<Item = (usize, &std::sync::Arc<Node>)> {
     let clip = clip.and_then(|k| children.get(k).map(|c| (k, c)));
     children.iter().enumerate().rev().filter(move |(i, _)| clip.is_none_or(|(k, _)| k != *i)).chain(clip)
@@ -3832,6 +3949,10 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
                 if !click_reaches_clipped(c, p, opt.outline) {
                     return None;
                 }
+                let shown = |c: &Node| opt.reaches_visible(c, false);
+                if shown(c) && clip_stroke_hit(c, p, opt, symbols, &shown, &mut |_| true).is_some() {
+                    return Some(HitKind::Stroke);
+                }
             }
             top_down(children, clip_at).find_map(|(i, c)| plain(Some(i) == clip_at, || hit_any(c, p, opt, symbols)))
         }
@@ -3931,9 +4052,15 @@ impl<'a> InstanceArt<'a> {
     /// placing it through the guides could make more than [`crate::MAX_SYMBOL_NODES`] objects, as
     /// [`Document::place_symbol_art`] refuses it.
     fn place(&self, n: &Node, whole: Option<craft_geom::Affine>) -> Option<Node> {
+        self.place_part(n, whole, false)
+    }
+
+    /// [`Self::place`] for object `n`, with `clips` when it is, or lies in, the clipping path of a
+    /// clip group or clipping layer of the art ([`crate::NineSliceMap::place_part`]).
+    fn place_part(&self, n: &Node, whole: Option<craft_geom::Affine>, clips: bool) -> Option<Node> {
         match (&self.map, whole) {
             (_, Some(a)) => Some(moved(n, a)),
-            (Some(m), None) => (m.most_placed_with(n, &self.boxes) <= crate::MAX_SYMBOL_NODES).then(|| m.place_with(n, &self.boxes)),
+            (Some(m), None) => (m.most_part(n, clips, &self.boxes) <= crate::MAX_SYMBOL_NODES).then(|| m.place_part(n, clips, &self.boxes)),
             (None, None) => Some(moved(n, self.xf)),
         }
     }
@@ -3983,7 +4110,7 @@ pub fn symbol_part_at(doc: &Document, inst: &Node, p: Point, opt: HitOptions) ->
     let pick = |opt: HitOptions| {
         let mut path = vec![];
         let find = FindPart { art: &art, p, opt, symbols: &symbols, whole_instance: false, drawn: true };
-        find.find(&art.art, &mut path, None, outline).map(|_| path)
+        find.find(&art.art, &mut path, None, outline, false).map(|_| path)
     };
     // As [`hit_test`] does: inside an unfilled closed path only where nothing else is hit, and only
     // when the first walk passes one holding `p` ([`InteriorProbe`]).
@@ -4021,8 +4148,9 @@ impl FindPart<'_> {
     /// its art (its own, or those the outer instance passes on) only where its art is drawn with
     /// them ([`drawn_instance_hit`]); not anywhere in their bounds. With Type Object Selection by
     /// Path Only ([`HitOptions::type_path_only`]), type is still picked by its type path.
-    fn hit(&self, n: &Node, whole: Option<craft_geom::Affine>, opt: HitOptions) -> Option<HitKind> {
-        let placed = self.art.place(n, whole)?;
+    /// `clips`: `n` is, or lies in, a clipping path of the art.
+    fn hit(&self, n: &Node, whole: Option<craft_geom::Affine>, opt: HitOptions, clips: bool) -> Option<HitKind> {
+        let placed = self.art.place_part(n, whole, clips)?;
         let _charged = ArtWalk::charge();
         // Type Object Selection by Path Only picks type by its type path, whatever its effects draw.
         let type_path = opt.type_path_only && matches!(placed.kind, NodeKind::Text(_));
@@ -4045,15 +4173,16 @@ impl FindPart<'_> {
 
     /// What a click at `p` hits on object `n` of the art, with `path` the child indices that lead
     /// to what it hits. `outline`: the view is in Outline, or a layer around `n` has Preview off.
-    fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<craft_geom::Affine>, outline: bool) -> Option<HitKind> {
+    /// `clips`: `n` is, or lies in, a clipping path of the art.
+    fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<craft_geom::Affine>, outline: bool, clips: bool) -> Option<HitKind> {
         if !self.opt.reaches_visible(n, !self.whole_instance) || self.skips_guide(n) || ArtWalk::used_up() {
             return None;
         }
         let outline = outline || !self.opt.ignore_layer_preview && previews_off(n);
         let opt = HitOptions { outline, ..self.opt };
-        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return self.hit(n, whole, opt) };
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return self.hit(n, whole, opt, clips) };
         if path.len() >= crate::symbol_overrides::MAX_PATH_DEPTH {
-            return self.hit(n, whole, opt);
+            return self.hit(n, whole, opt, clips);
         }
         if !ArtWalk::take(1) {
             return None;
@@ -4088,6 +4217,14 @@ impl FindPart<'_> {
             if !click_reaches_clipped(&clip, self.p, outline) {
                 return None;
             }
+            let admits = |c: &Node| self.opt.reaches_visible(c, !self.whole_instance);
+            if admits(mask)
+                && !self.skips_guide(mask)
+                && let Some(steps) = clip_stroke_hit(&clip, self.p, opt, self.symbols, &admits, &mut |_| true)
+            {
+                path.extend(std::iter::once(k).chain(steps.iter().map(|(i, _)| *i)).filter_map(|i| u32::try_from(i).ok()));
+                return Some(HitKind::Stroke);
+            }
         }
         for (i, c) in top_down(children, clip_at) {
             // A Shaper group's original shapes are not drawn; symbol art has no isolation scope.
@@ -4097,7 +4234,7 @@ impl FindPart<'_> {
             let is_clip = Some(i) == clip_at;
             let Ok(i) = u32::try_from(i) else { continue };
             path.push(i);
-            if let Some(kind) = plain(is_clip, || self.find(c, path, whole, outline)) {
+            if let Some(kind) = plain(is_clip, || self.find(c, path, whole, outline, clips || is_clip)) {
                 return Some(kind);
             }
             path.pop();
@@ -4143,7 +4280,7 @@ fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) 
     ARTS_WALKED.with(|c| c.set(c.get() + 1));
     let opt = HitOptions { clip_outlines: false, ..opt };
     let _art_only = ArtOnly::set();
-    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: false }.find(&art.art, &mut vec![], None, opt.outline)
+    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: false }.find(&art.art, &mut vec![], None, opt.outline, false)
 }
 
 /// Coverage keeps the symbol hierarchy so its members inherit opacity and visibility. The walk
@@ -4211,7 +4348,7 @@ fn drawn_instance_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes
     let art = InstanceArt::nested(symbols.document(), n)?;
     let opt = HitOptions { clip_outlines: false, ..opt };
     let _art_only = ArtOnly::set();
-    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: true }.find(&art.art, &mut vec![], None, false)
+    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: true }.find(&art.art, &mut vec![], None, false, false)
 }
 
 thread_local! {
@@ -4429,7 +4566,8 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
     let mut limit = None;
     let mut whole = None;
     let mut n = &art.art;
-    let mut mask = false;
+    // Whether the part is a clipping path, and whether it is or lies in one.
+    let (mut mask, mut clips) = (false, false);
     // A template layer in the art keeps its masks in Outline view, for the part and what it holds.
     let mut kept = MaskChain(Vec::new());
     for &i in path {
@@ -4446,10 +4584,11 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
             limit = within;
         }
         mask = n.clipping_path_index() == Some(i);
+        clips |= mask;
         n = children.get(i)?;
     }
     // A clipping path is picked by its own geometry ([`FindPart::find`]), and outlined so.
-    let placed = art.place(part, whole)?;
+    let placed = art.place_part(part, whole, clips)?;
     plain(mask, || outline_within(&placed, &symbols, limit, outline, &mut out));
     Some(out)
 }

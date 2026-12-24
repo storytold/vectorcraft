@@ -1331,6 +1331,13 @@ fn number_repeated_names(lib: &mut [Brush]) {
     }
 }
 
+/// `art`, from an open document, as the JSON a brush definition holds: the clipping path of each clip
+/// in it comes first, where [`Brush::from_json`] finds it.
+pub fn art_json(mut art: Node) -> serde_json::Value {
+    art.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    serde_json::to_value(&art).unwrap_or_default()
+}
+
 /// Store `lib` as the document's brush library. When the art of a brush holds images or placed
 /// documents, each object in that art whose id is 0 or repeats another object's is given a new
 /// id ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
