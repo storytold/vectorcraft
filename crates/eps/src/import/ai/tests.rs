@@ -791,6 +791,12 @@ fn image_ink(r: &Structure) -> Option<Color> {
     art(&r.doc)[0].extras().colorize.as_deref().and_then(Paint::color)
 }
 
+/// The colors of the points of the gradient mesh `n`.
+fn mesh_colors(n: &Node) -> Vec<Color> {
+    let NodeKind::Mesh(m) = &n.kind else { panic!("{:?}", n.kind) };
+    m.points.iter().map(|p| p.color).collect()
+}
+
 /// The last color model a file gives is the document's, also for the inks of the art before it: an
 /// image and a mesh match the art and the swatch.
 #[test]
@@ -807,8 +813,7 @@ fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
         assert_eq!(r.doc.color_mode, mode, "{model}{last}");
         assert_eq!(image_ink(&r), Some(ink), "{model}{last}: the image");
         let after = r.doc.layers[1].children().unwrap();
-        let NodeKind::Mesh(m) = &after[0].kind else { panic!("{:?}", after[0].kind) };
-        assert!(m.points.iter().all(|p| p.color == ink), "{model}{last}: {:?}", m.points);
+        assert_eq!(mesh_colors(&after[0]), [ink; 4], "{model}{last}: the mesh");
         assert_eq!(fill(&after[1]).color(), Some(ink), "{model}{last}: the art");
         assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(ink), "{model}{last}: the swatch");
     }
@@ -835,19 +840,15 @@ fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_documen
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
     let after = r.doc.layers[1].children().unwrap();
     assert_eq!(after.len(), 3, "{after:#?}");
-    for n in &after[..2] {
-        let NodeKind::Mesh(m) = &n.kind else { panic!("{:?}", n.kind) };
-        assert!(m.points.iter().all(|p| p.color == INK_CMYK), "{:?}", m.points);
-    }
+    assert_eq!(mesh_colors(&after[0]), [INK_CMYK; 4], "a mesh in the ink alone");
+    assert_eq!(mesh_colors(&after[1]), [INK_CMYK; 4], "a mesh in the ink and black");
     assert_eq!(fill(&after[2]).color(), Some(INK_CMYK));
     // Only the image gives the ink's CMYK values.
     let r = read_image_in("0.18 1 1 0.1 /DeviceCMYK (Ink Red)", CMYK_MODEL, "", &layer(&mesh_in(&format!("[{form} /Spot]"), "1")));
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert_eq!(image_ink(&r), Some(INK_CMYK));
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
-    let n = &r.doc.layers[1].children().unwrap()[0];
-    let NodeKind::Mesh(m) = &n.kind else { panic!("{:?}", n.kind) };
-    assert!(m.points.iter().all(|p| p.color == INK_CMYK), "{:?}", m.points);
+    assert_eq!(mesh_colors(&r.doc.layers[1].children().unwrap()[0]), [INK_CMYK; 4]);
     // Nothing gives the ink's CMYK values, or the document is RGB.
     assert_eq!(image_ink(&read_with(CMYK_MODEL, "")), Some(INK_RGB));
     assert_eq!(image_ink(&read_with("%AI9_ColorModel: 1\n", &layer(&used))), Some(INK_RGB));
