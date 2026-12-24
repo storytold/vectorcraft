@@ -65,7 +65,9 @@ impl<'a, 'i> Links<'a, 'i> {
         } else {
             return;
         };
-        into.extend(urls(value).filter_map(|id| ids.get(id)));
+        // usvg reads no link whose id has a quote in it, except in a `filter` list.
+        let read = |id: &&str| name == "filter" || !id.contains(['"', '\'']);
+        into.extend(urls(value).filter(read).filter_map(|id| ids.get(id)));
     }
 }
 
@@ -401,6 +403,31 @@ mod tests {
         let deep = MAX_ELEMENT_DEPTH / 3;
         let found = depth(&format!("{markers}<g id='g'>{}</g>", groups(deep, path)));
         assert!(found > 4 * deep, "{found}");
+    }
+
+    #[test]
+    fn an_id_with_a_quote_in_it_leads_somewhere_only_in_a_filter() {
+        for (tag, property) in [
+            ("clipPath", "clip-path"),
+            ("mask", "mask"),
+            ("pattern", "fill"),
+            ("pattern", "stroke"),
+            ("marker", "marker"),
+            ("marker", "marker-end"),
+            ("filter", "filter"),
+        ] {
+            let linked = format!("<{tag} id=\"it's\">{}</{tag}>", groups(5, "<rect/>"));
+            let alone = depth(&linked);
+            // The rectangle that names the element comes on top of it.
+            let found = alone + usize::from(tag == "filter");
+            for set in [format!("{property}=\"url(#it's)\""), format!("style=\"{property}: url(#it's)\"")] {
+                assert_eq!(depth(&format!("{linked}<rect {set}/>")), found, "{set}");
+            }
+            // In quotes of the other kind.
+            if tag != "filter" {
+                assert_eq!(depth(&format!("{linked}<rect {property}='url(\"#it&apos;s\")'/>")), alone, "{property}");
+            }
+        }
     }
 
     #[test]
