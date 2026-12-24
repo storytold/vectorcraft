@@ -44,8 +44,9 @@ const CMYK_SAMPLES: usize = 256;
 const NOT_REWRITTEN: &str = "it is too large, or its pixels can't be written again";
 const NO_TRANSFORM: &str = "its profile can't convert with the rendering intent of Color Settings";
 
-/// Why the profile of an RGB image can't be used.
+/// Why the profile of an RGB or a CMYK image can't be used.
 const NOT_RGB: &str = "it is damaged or isn't a profile of RGB colors";
+const NOT_CMYK: &str = "it is damaged or isn't a profile of CMYK colors";
 
 /// An image written again, or why it keeps its own colors.
 type Remade = std::result::Result<RasterImage, &'static str>;
@@ -152,7 +153,7 @@ impl ImagePolicies {
         let Some(icc) = blob.cmyk_icc_profile() else {
             // A profile of other colors says nothing about the inks.
             let other = self.cmyk == Policy::Convert && blob.icc_of_cmyk_image().is_some_and(|icc| !icc.is_empty());
-            return if other { Plan::Unusable("CMYK", "it is damaged or isn't a profile of CMYK colors".to_owned()) } else { Plan::Keep };
+            return if other { Plan::Unusable("CMYK", NOT_CMYK.to_owned()) } else { Plan::Keep };
         };
         if self.cms.cmyk_icc_bytes().is_ok_and(|own| cms::same_cmyk_profile(&own, &icc)) {
             return Plan::Keep;
@@ -174,7 +175,7 @@ impl ImagePolicies {
         let mut bpc_skipped = false;
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => {
-                let note = self.left_out_note(img.icc_left_out);
+                let note = self.left_out_note(img.icc_left_out, img.blob.is_cmyk());
                 return Ok((img, note));
             }
             Plan::Unusable(space, why) => {
@@ -194,12 +195,13 @@ impl ImagePolicies {
         })
     }
 
-    /// The note for an RGB image whose file embeds a profile that is not one of RGB colors
-    /// (`left_out`: [`RasterImage::icc_left_out`]) when the policy asks to convert from it. The
-    /// image shows as one without a profile does.
-    fn left_out_note(&self, left_out: bool) -> Option<String> {
-        (left_out && self.rgb == Policy::Convert)
-            .then(|| format!("the profile the image embeds can't be used for its RGB colors ({NOT_RGB}), so they were not converted"))
+    /// The note for an RGB image, or a CMYK one with `cmyk`, whose file embeds a profile that is not
+    /// one of those colors (`left_out`: [`RasterImage::icc_left_out`]) when the policy asks to
+    /// convert from it. The image shows as one without a profile does.
+    fn left_out_note(&self, left_out: bool, cmyk: bool) -> Option<String> {
+        let (space, policy, why) = if cmyk { ("CMYK", self.cmyk, NOT_CMYK) } else { ("RGB", self.rgb, NOT_RGB) };
+        (left_out && policy == Policy::Convert)
+            .then(|| format!("the profile the image embeds can't be used for its {space} colors ({why}), so they were not converted"))
     }
 
     /// The images `nodes` show, opacity masks included, with the pixels `blobs` holds, as
@@ -254,7 +256,8 @@ impl ImagePolicies {
             });
         }
         notes.extend(warned);
-        notes.extend(self.left_out_note(icc_left_out));
+        // The file has one image.
+        notes.extend(self.left_out_note(icc_left_out, d.images.values().any(ImageBlob::is_cmyk)));
         if made.is_empty() {
             return Ok((notes, false));
         }

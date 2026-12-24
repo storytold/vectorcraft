@@ -98,8 +98,9 @@ pub struct RasterImage {
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
     /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
     pub note: Option<String>,
-    /// An image of RGB samples whose file embeds an ICC profile that `blob` can't carry: it is
-    /// damaged, or a profile of other colors ([`samples_png`]). `blob` has no profile then.
+    /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
+    /// from those samples, doesn't carry: it is damaged, or a profile of other colors
+    /// ([`samples_png`], [`cmyk_written_again`]). `blob` has no profile then.
     pub icc_left_out: bool,
 }
 
@@ -2104,7 +2105,7 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     if let Some(orientation) = orientation.filter(|_| matches!(f.id, "jpg" | "tiff"))
         && let Some((tiff, size)) = vectorcraft_doc::cmyk::turned_cmyk(bytes, orientation, shown_ppi)
     {
-        return stored(tiff, "image/tiff", size, shown_ppi);
+        return Ok(cmyk_written_again(stored(tiff, "image/tiff", size, shown_ppi)?, bytes));
     }
     let kept = match f.id {
         _ if turned => None,
@@ -2114,7 +2115,9 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     };
     if let Some(kept) = kept {
         let size = vectorcraft_doc::header_size(bytes).ok_or_else(|| err("the image's size can't be read"))?;
-        return stored(kept, f.mime, size, ppi);
+        let img = stored(kept, f.mime, size, ppi)?;
+        // A TIFF kept here is a CMYK one.
+        return Ok(if f.id == "tiff" { cmyk_written_again(img, bytes) } else { img });
     }
     let extra_samples = || {
         let cms = vectorcraft_color::cms::active();
@@ -2181,6 +2184,17 @@ pub(crate) fn samples_png(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: O
     let icc_left_out = img.color().has_color() && icc.as_ref().is_some_and(|icc| !png_takes_icc(&img, icc));
     let icc = icc.filter(|icc| png_takes_icc(&img, icc));
     Ok(RasterImage { icc_left_out, ..as_png(img, icc, ppi)? })
+}
+
+/// `img`, made from CMYK JPEG or TIFF `file`, noting whether it leaves out the ICC profile the file
+/// embeds ([`RasterImage::icc_left_out`]).
+fn cmyk_written_again(img: RasterImage, file: &[u8]) -> RasterImage {
+    let embedded = || {
+        let jpeg = file.starts_with(&[0xFF, 0xD8]);
+        if jpeg { craft_image_codecs::jpeg_inks::jpeg_icc_profile(file) } else { vectorcraft_doc::cmyk::tiff_icc_profile(file) }
+    };
+    let icc_left_out = img.blob.icc_of_cmyk_image().is_none() && embedded().is_some_and(|icc| !icc.is_empty());
+    RasterImage { icc_left_out, ..img }
 }
 
 /// Can a PNG of `img`'s samples carry ICC profile `icc`? Its color space must be the samples':

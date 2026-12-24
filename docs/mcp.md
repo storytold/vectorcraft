@@ -3655,9 +3655,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   profile that can't convert leaves the working CMYK profile in use, with a warning; Place and other policies use
   the working CMYK profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
   policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file. The document is
-  not tagged with the image's profile, and with `profileChoice` `assign` the image converts into the profile assigned.
-  `warnings` name each profile left out or converted from, and the document opens with unsaved changes when its image
-  changed. `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
+  not tagged with the image's profile. With `profileChoice` `assign`, which gives the document of an image file an RGB
+  profile, the RGB policy compares an RGB image's profile with the profile assigned, and `convert` converts the image
+  into it. `warnings` say whether the image's RGB or CMYK profile was left out, or which profile its colors were
+  converted into, and the document opens with unsaved changes when its image changed. `profileChoice` is about the document's own profile, not the one its image embeds. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
@@ -3667,17 +3668,20 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   file has it. In a document whose RGB profile is not sRGB, an RGB image that a policy changed is tagged with that
   profile. `convert` keeps the colors of an image whose profile is unusable (damaged, or of other colors than the
   image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
-  change as it is. The reply's `warnings` name both cases. They also say when inks converted without the black
-  point compensation asked for, because a profile's black point can't be measured. RGB
-  pixels take no compensation in a document whose RGB profile converts through lookup tables. The status bar shows
-  the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the warnings of the first
-  step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
+  change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a CMYK
+  PSD or PSB file is left out without a warning. `links.embed` has none for a linked image whose unusable profile was
+  left out when the document took in its pixels, as it is for an RGB TIFF and for an image that its EXIF orientation
+  turns. They also say when inks converted without the black point compensation asked for, because a profile's black
+  point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup
+  tables. The status bar shows the warnings of `links.embed` and `links.replaceEmbedded`; of a batch, it shows the
+  warnings of the first step that has any. Images without a profile, gray images and DCS plates stay as they are. The opaque layers of a
   CMYK PSD or PSB file placed with `layers: true` follow the policies too, unless they are merged. Its other layers,
   and a CMYK PSD, PSB or TIFF image with transparency, are stored as RGB without a profile when they are read, their
   inks converted through the color settings and not through the profile the file embeds. An RGB PSD or
   PSB file is read without its profile, and a JPEG 2000 or HEIC file is converted to sRGB through its own when it is
-  read. A HEIC file without an ICC profile is converted when its `nclx` color description names the Display P3 primaries
-  with the sRGB curve, and its numbers are read as sRGB with any other description. Both are stored without a profile.
+  read. The numbers of a HEIC file whose ICC profile can't be read or is not an RGB one are read as sRGB. A HEIC file
+  without an ICC profile is converted when its `nclx` color description names the Display P3 primaries with the sRGB
+  curve, and its numbers are read as sRGB with any other description. Both are stored without a profile.
   The policies leave all of these as they are. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. A linked image
   keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
@@ -14288,7 +14292,9 @@ bar says that the command needs values. A shortcut still runs `symbol.new`, `ass
 
 `ui.links.embed` embeds the images and placed documents of the rows selected in the Links panel. In the desktop app it
 returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
-done. An object relinked to another file meanwhile keeps its new link. `links.embed` embeds before it returns.
+done. An object relinked to another file meanwhile keeps its new link. A file at the same path, or one of the same name
+and content in another folder, counts as the same file, and its image is embedded: Update Link relinks to such a copy
+when a file has moved. `links.embed` embeds before it returns.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
