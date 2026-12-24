@@ -3011,6 +3011,11 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
         leaves(None, &inner, Some(&hook), &nodes, None, &mut out);
         assert_eq!(calls.get(), expected_calls, "budget: {left}");
         assert_eq!(nodes.spent(), spent, "budget: {left}");
+        // The shapes of the operation alone are incomplete too when only the geometry check passes the budget.
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(left);
+        let shapes = crate::try_whole_effects(|| member_leaves_in(None, &inner, Some(&hook), &nodes).len());
+        assert_eq!(shapes, if spent { Err(crate::IncompleteEffect) } else { Ok(0) }, "whole effects, budget: {left}");
     }
 }
 

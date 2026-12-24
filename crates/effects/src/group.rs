@@ -169,8 +169,9 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// operation leaves, and type and symbol instances as their art through `hook`. The fills and strokes
 /// of a group or layer take part only inside a nested Pathfinder effect. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc` ([`shape_art`]).
+/// instances add nothing, and an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]) fails. The swatches and patterns that live-effect plug-ins
+/// painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     member_leaves_in(doc, n, hook, &SymbolNodes::default())
 }
@@ -186,6 +187,9 @@ pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option
 fn member_leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, nodes, None, &mut out);
+    if nodes.spent() {
+        crate::note_incomplete_effect();
+    }
     out.retain(|l| !is_empty_operand(l));
     out
 }
