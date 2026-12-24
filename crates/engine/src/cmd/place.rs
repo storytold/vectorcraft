@@ -632,8 +632,8 @@ fn plugin_art(
 
 /// The art of the open document `st` as one group named `name`, for [`add_group`]: the art of every
 /// artboard and beside them, with the artboards' background colors behind it. Hidden and template
-/// layers and guides are left out, as File › Place leaves them out, and so are the hidden and
-/// template layers inside groups ([`without_left_out_layers`]). A layer with a look of its own
+/// layers and guides are left out, as File › Place leaves them out, and so are those inside groups
+/// ([`without_left_out`]). A layer with a look of its own
 /// ([`has_look`]) becomes a group with that look. The error for a document without art gives
 /// `warnings`, those of the read of its file.
 #[cfg(not(target_arch = "wasm32"))]
@@ -649,9 +649,10 @@ pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[Strin
     let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
     let layers = std::mem::take(&mut doc.layers);
     let shown = layers.iter().filter(|l| placeable(l));
-    let mut nodes = art_of(shown.flat_map(|l| if has_look(l) { std::slice::from_ref(l) } else { objects_of(l) }));
+    let art = shown.flat_map(|l| if has_look(l) { std::slice::from_ref(l) } else { objects_of(l) });
+    let mut nodes = art_with_guides(art.filter(|n| !n.is_guide()), true);
     for node in &mut nodes {
-        if let Some(kept) = without_left_out_layers(node) {
+        if let Some(kept) = without_left_out(node, false) {
             *node = kept;
         }
     }
@@ -949,12 +950,18 @@ fn placeable(l: &Node) -> bool {
 /// The placeable art among `nodes`: guides left out, visible sublayers as groups (clip groups for
 /// clipping layers).
 fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
+    art_with_guides(nodes, false)
+}
+
+/// [`art_of`], with the paths made into guides when `path_guides` is set.
+fn art_with_guides<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>, path_guides: bool) -> Vec<Node> {
     nodes
         .filter_map(|c| match &c.kind {
-            _ if c.is_guide() => None,
+            _ if c.is_ruler_guide() || (c.is_guide() && !path_guides) => None,
             NodeKind::Layer { children, clip, .. } => placeable(c).then(|| {
                 let mut g = (**c).clone();
-                g.kind = NodeKind::Group { children: art_of(children.iter()).into_iter().map(Arc::new).collect(), clip: *clip };
+                let children = art_with_guides(children.iter(), path_guides).into_iter().map(Arc::new).collect();
+                g.kind = NodeKind::Group { children, clip: *clip };
                 g
             }),
             _ => Some((**c).clone()),
@@ -962,24 +969,41 @@ fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
         .collect()
 }
 
-/// `n` without the hidden and template layers in it, or `None` when it has none. It looks in groups
-/// and layers and in the art of their opacity masks. The clipping path of a clipping group or layer
-/// stays as it is.
+/// Whether a guide in the container `n` can change how its art draws: its effects and unplaced
+/// gradients fit the bounds of all its members, and an Objects on Path group can follow the guide.
 #[cfg(not(target_arch = "wasm32"))]
-fn without_left_out_layers(n: &Node) -> Option<Node> {
+fn needs_guides(n: &Node) -> bool {
+    !n.appearance.effects.is_empty()
+        || n.appearance.items.iter().any(|item| !item.effects().is_empty())
+        || n.appearance.has_unplaced_gradient()
+        || n.extras().objects_on_path.is_some()
+}
+
+/// `n` without the guides and the hidden and template layers in it, or `None` when it has none. It
+/// looks in groups, layers and Intertwine groups and in the art of their opacity masks. These stay
+/// as they are: the clipping path of a clipping group or layer, the original shapes of a Shaper
+/// group, a compound path, which draws all its paths, guides or not, and the guides in a container
+/// that needs them ([`needs_guides`]) or, with `keep_guides`, in every container of `n`.
+#[cfg(not(target_arch = "wasm32"))]
+fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
+    let keep_guides = keep_guides || needs_guides(n);
     let mut kept: Option<Vec<Arc<Node>>> = None;
-    if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &n.kind {
-        for (index, child) in children.iter().enumerate().skip(usize::from(*clip)) {
-            if child.is_layer() && !placeable(child) {
-                kept.get_or_insert_with(|| children[..index].to_vec());
-            } else if let Some(new) = without_left_out_layers(child) {
-                kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
-            } else if let Some(kept) = &mut kept {
-                kept.push(child.clone());
-            }
+    let (children, clip) = match &n.kind {
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => (&children[..], *clip),
+        NodeKind::Intertwine { children } => (&children[..], false),
+        _ => (&[][..], false),
+    };
+    let stays = usize::from(clip || n.extras().shaper.is_some());
+    for (index, child) in children.iter().enumerate().skip(stays) {
+        if (child.is_guide() && !keep_guides) || (child.is_layer() && !placeable(child)) {
+            kept.get_or_insert_with(|| children[..index].to_vec());
+        } else if let Some(new) = without_left_out(child, keep_guides) {
+            kept.get_or_insert_with(|| children[..index].to_vec()).push(Arc::new(new));
+        } else if let Some(kept) = &mut kept {
+            kept.push(child.clone());
         }
     }
-    let art = n.extras().mask.as_deref().and_then(|mask| without_left_out_layers(&mask.art));
+    let art = n.extras().mask.as_deref().and_then(|mask| without_left_out(&mask.art, false));
     if kept.is_none() && art.is_none() {
         return None;
     }

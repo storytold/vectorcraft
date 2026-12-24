@@ -14889,7 +14889,7 @@ VectorCraft's own:
 - The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
   is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
   hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
-  `edit.undoGroup.begin`, `edit.undoGroup.end`, `file.revert` or `file.closeAll` step.
+  `edit.undoGroup.begin`, `edit.undoGroup.end`, `edit.clearHistory`, `file.revert` or `file.closeAll` step.
 - Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
   changes only when a step saves it. When `destinationFolder` is given, `overrideSave` still points `document.save` and
   `file.saveAs` steps into it, and `overrideExport` points `document.export`, `document.exportSelection`,
@@ -14900,9 +14900,11 @@ VectorCraft's own:
 - A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
   art on and beside all the artboards and the artboards' background colors. A layer with its own opacity, blending
   mode, fills, strokes, effects or opacity mask becomes a group with them inside it. Guides, hidden layers and template
-  layers are left out, and so are the hidden and template layers inside groups. Threaded type stays threaded, as with
-  `file.place` without `link` and with `links.embed`; a frame that is left out splits its thread, and frames drawn in a
-  font embedded in the file become separate frames that keep their text and font.
+  layers are left out, those inside groups included. A guide stays in a compound path, which draws it, and in a group
+  or layer that has an effect or a gradient fitted to its bounds, or in an Objects on Path group, so the art looks the
+  same. Threaded type stays threaded, as with `file.place` without `link` and with `links.embed`; a frame that is left
+  out splits its thread, and frames drawn in a font embedded in the file become separate frames that keep their text
+  and font.
 - The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
   artboard, as `file.place` centers art without `at`. They are selected after the batch.
 - All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
@@ -14910,15 +14912,17 @@ VectorCraft's own:
 - A file with no art to place, with art or opacity-mask art that would lie outside the canvas, whose document a step
   closed, or that opens only as the embedded preview of an Affinity file gives an `error` like any other failed file:
   `stopOnError` applies to it, and `errorLogPath` logs it. When a step closes the document the files go into, or a
-  script it runs reverts that document, that file and every later one give an error too. The error of a file with no
-  art to place includes the warnings from opening it, such as an external reference that was not found. The files
-  placed before it stay, unless a step closed or reverted the document. When the whole batch ends in an error, such as
-  the replay memory limit, the placed groups are taken back.
+  script it runs reverts that document, that file gives an error too. The default `stopOnError: true` ends the batch
+  there, and the later files have no rows or log lines. With `stopOnError: false` every later file gives an error as
+  well. The error of a file with no art to place includes the warnings from opening it, such as an external reference
+  that was not found. The files placed before it stay, unless a step closed or reverted the document. When the whole
+  batch ends in an error, such as the replay memory limit, the placed groups are taken back.
 - The file is closed after it is placed or fails, so its row keeps what `document.open` warned of as `warnings`, with a
   line for each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings
-  and counts the rest.
+  and counts the rest. It leaves out a warning that a listed error already gives.
 
-The row of each placed file gives the group's id as `placed`:
+The row of each placed file gives the group's id as `placed`. A step for a later file that edits the document, such as
+`document.activate` and then `edit.undo`, can take that group away again; the row stays as it was:
 
 ```json
 {"name":"run_command","arguments":{"command":"action.batch","params":{"folder":"C:/art/icons","placeInSameDocument":true,"commands":[{"command":"object.unlockAll"}]}}}

@@ -367,14 +367,17 @@ fn report(app: &mut VectorcraftApp, result: &Value) {
 
 /// One line for each warning of a file that the batch `result` placed in the open document, or
 /// failed to: the file's path and the warning in the interface language. A warning that the line
-/// with the file's error shows is left out. The first [`LISTED_FAILURES`] are listed and a line
-/// counts the rest.
+/// with the file's error shows is left out; an error past the first [`LISTED_FAILURES`] has no line
+/// ([`failure_lines`]). The first [`LISTED_FAILURES`] warnings are listed and a line counts the rest.
 fn warning_lines(result: &Value) -> Vec<String> {
     let rows = result["processed"].as_array().into_iter().flatten();
+    let mut failures = 0;
     let warnings: Vec<(&str, &str)> = rows
         .flat_map(|row| {
             let path = row["path"].as_str().unwrap_or_default();
-            let error = shortened(row["error"].as_str().unwrap_or_default());
+            let error = row["error"].as_str();
+            failures += usize::from(error.is_some());
+            let error = shortened(error.filter(|_| failures <= LISTED_FAILURES).unwrap_or_default());
             let given = row["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
             given.filter(move |warning| !error.contains(warning)).map(move |warning| (path, warning))
         })
@@ -797,6 +800,18 @@ mod tests {
     fn the_warnings_of_a_failed_file_are_listed_once() {
         let row = json!({"path": "a.dxf", "error": "`a.dxf` has no art to place: no reference", "warnings": ["no reference", "no font"]});
         assert_eq!(warning_lines(&json!({"processed": [row]})), ["a.dxf: no font"]);
+    }
+
+    /// A warning is left out for the error that gives it only when the message lists that error.
+    #[test]
+    fn the_warnings_of_a_failure_that_is_only_counted_are_listed() {
+        let row = |n: usize| json!({"path": format!("{n}.dxf"), "error": "no art to place: no reference", "warnings": ["no reference"]});
+        let placed = json!({"path": "placed.svg", "result": {}});
+        let rows: Vec<Value> = std::iter::once(placed).chain((1..=LISTED_FAILURES + 1).map(row)).collect();
+        let result = json!({"processed": rows});
+        let last = LISTED_FAILURES + 1;
+        assert!(!failure_lines(&result).iter().any(|line| line.starts_with(&format!("{last}.dxf"))));
+        assert_eq!(warning_lines(&result), [format!("{last}.dxf: no reference")]);
     }
 
     #[test]

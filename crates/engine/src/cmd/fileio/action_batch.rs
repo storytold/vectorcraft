@@ -501,8 +501,8 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
             if id.starts_with("edit.undoGroup.") {
                 return Err(bad(C, action_step(index, id, "undo groups do not work with `placeInSameDocument`")));
             }
-            // Either would drop the files placed so far, with the undo step they are in.
-            if matches!(id, "file.revert" | "file.closeAll") {
+            // Each would drop the undo step of the files placed so far, and the first two the files too.
+            if matches!(id, "file.revert" | "file.closeAll" | "edit.clearHistory") {
                 return Err(bad(C, action_step(index, id, "it does not work with `placeInSameDocument`")));
             }
         }
@@ -2934,6 +2934,7 @@ mod tests {
             ),
             (json!({"commands": [{"command": "file.revert"}]}), "action step 1 (`file.revert`) failed: it does not work with"),
             (json!({"commands": [{"command": "file.closeAll"}]}), "action step 1 (`file.closeAll`) failed: it does not work with"),
+            (json!({"commands": [{"command": "edit.clearHistory"}]}), "action step 1 (`edit.clearHistory`) failed: it does not work with"),
         ] {
             let error = place_batch(&mut s, &dir, options.clone()).unwrap_err().to_string();
             assert!(error.contains(expected), "{options}: {error}");
@@ -3176,6 +3177,89 @@ mod tests {
             });
         }
         assert_eq!((paths, layers), (2, 0), "the square and the one in its mask");
+    }
+
+    /// [`square_at`] made into a guide.
+    fn guide_at(doc: &mut vectorcraft_doc::Document, x: f64) -> vectorcraft_doc::Node {
+        let mut path = square_at(doc, x);
+        if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut path.kind {
+            *guide = true;
+        }
+        path
+    }
+
+    /// The guides in a group and in an opacity mask are not placed, and a guide near the edge of the
+    /// canvas does not keep the file out. The clipping path of a group stays, and so does a path of
+    /// a compound path that is a guide, because the compound path draws it.
+    #[test]
+    fn batch_placing_leaves_out_guides_in_groups() {
+        use vectorcraft_doc::{Node, NodeKind, OpacityMask};
+
+        const FAR: f64 = 3_999_900.0;
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-guide-in-group");
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mask = vec![square_at(doc, 10.0).into(), guide_at(doc, FAR).into()];
+            let mask = Node::group(doc.alloc_id(), mask);
+            let compound = vec![square_at(doc, 10.0).into(), guide_at(doc, 40.0).into()];
+            let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: compound, rule: Default::default() });
+            let mut clipping = square_at(doc, 10.0);
+            if let NodeKind::Path { clipping, .. } = &mut clipping.kind {
+                *clipping = true;
+            }
+            let clipped = vec![clipping.into(), square_at(doc, 10.0).into(), guide_at(doc, FAR).into()];
+            let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: clipped, clip: true });
+            let members = vec![compound.into(), clipped.into(), guide_at(doc, FAR).into()];
+            let mut art = Node::group(doc.alloc_id(), members);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let (mut paths, mut guides, mut clipping_paths) = (0, 0, 0);
+        for node in s.active().unwrap().doc.layers[0].children().unwrap() {
+            vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| {
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+                guides += usize::from(n.is_guide());
+                clipping_paths += usize::from(matches!(n.kind, NodeKind::Path { clipping: true, .. }));
+            });
+        }
+        // The mask's square, the compound path's square and guide, and the clipped square and its clipping path.
+        assert_eq!((paths, guides, clipping_paths), (5, 1, 1));
+    }
+
+    /// A guide stays in a group or layer whose gradient spans it, and in a group inside that one, so
+    /// the gradient runs over the same box as in the file.
+    #[test]
+    fn batch_placing_keeps_a_guide_that_a_gradient_spans() {
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        use vectorcraft_doc::{AppearanceItem, FillLayer, Node};
+
+        // The gradient is on a group with a guide, or on the layer, with a guide beside the group.
+        for on_layer in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("batch-place-gradient-guide");
+            write_document(&dir.join("a.vectorcraft"), |doc| {
+                let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+                let fill = vec![AppearanceItem::Fill(FillLayer::new(gradient))];
+                let inner = vec![square_at(doc, 10.0).into(), guide_at(doc, 40.0).into()];
+                let inner = Node::group(doc.alloc_id(), inner);
+                let guide = guide_at(doc, 70.0);
+                if on_layer {
+                    let layer = doc.layers[0].id;
+                    doc.insert(Some(layer), 0, guide).unwrap();
+                    std::sync::Arc::make_mut(&mut doc.layers[0]).appearance.items = fill;
+                    return inner;
+                }
+                let mut group = Node::group(doc.alloc_id(), vec![inner.into(), guide.into()]);
+                group.appearance.items = fill;
+                group
+            });
+            let mut s = target();
+            let r = place_batch(&mut s, &dir, json!({})).unwrap();
+            assert_eq!(r["failed"], 0, "{r}");
+            let bounds = placed_groups(&s)[0].1;
+            assert!((bounds.width() - 80.0).abs() < 1e-6, "on_layer {on_layer}, from the square to the far guide: {bounds:?}");
+        }
     }
 
     /// A file whose opacity-mask art would leave the canvas is not placed.
