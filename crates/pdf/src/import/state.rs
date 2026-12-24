@@ -16,6 +16,9 @@ pub(super) enum FrameKind {
     Clip(Box<Node>),
     /// A clip that was redundant (covers the page); children go straight to the parent.
     Skip,
+    /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
+    /// clip is kept round the art it cuts ([`Builder::pop_covering`]).
+    Covering(Box<(BezPath, FillRule)>),
     Group {
         opacity: f32,
         blend: BlendMode,
@@ -42,7 +45,7 @@ impl Frame {
 }
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
-/// frame's `group`).
+/// `group` of [`Builder::shown_group`]).
 pub(super) fn grouped(
     children: Vec<Arc<Node>>,
     groups: Vec<Option<usize>>,
@@ -108,6 +111,19 @@ pub(super) struct Builder<'p> {
     pub(super) root_groups: Vec<Option<usize>>,
     pub(super) blend: BlendMode,
     pub(super) page: Rect,
+    /// The boxes of a `.ai` page: a clip to one that covers the artboard states the page, not art.
+    /// Empty for a plain PDF.
+    pub(super) page_boxes: Vec<Rect>,
+    /// The area the interpreter draws ([`Builder::place_page`]).
+    pub(super) view: Rect,
+    /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
+    /// clip to one of `page_boxes`, which has no frame.
+    pub(super) clips: Vec<(Rect, bool)>,
+    /// Several pages are read. Each page of a file with several artboards also draws the art of
+    /// its neighbors.
+    pub(super) shared_pages: bool,
+    /// The artboards take the bounds of their art ([`super::CropTo::Bounding`]), a clip's box included.
+    pub(super) fits_art: bool,
     pub(super) glyphs: Option<GlyphRun>,
     pub(super) type3_run: Option<Type3Run>,
     pub(super) text: Option<TextLine>,
@@ -425,6 +441,11 @@ pub(super) fn paints(nodes: &[Arc<Node>]) -> Vec<Paint> {
         });
     }
     out
+}
+
+/// Does `b` overlap or touch `page`?
+pub(super) fn touches(b: Rect, page: Rect) -> bool {
+    b.x0 <= page.x1 && b.x1 >= page.x0 && b.y0 <= page.y1 && b.y1 >= page.y0
 }
 
 /// Visual bounds of `nodes`; `None` when one has none.

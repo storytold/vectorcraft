@@ -472,6 +472,19 @@ fn smart_punctuation_is_listed_for_selected_type() {
     assert!(!lists_smart_punctuation(&mut app));
 }
 
+/// The More Quick Actions menu offers Bold, Italic and Other… (Size) for selected type, though with no type selected
+/// they set new type.
+#[test]
+fn bold_italic_and_other_size_are_listed_for_selected_type() {
+    let mut app = new_app();
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    for id in ["type.bold", "type.italic", "type.highlightFontSize"] {
+        assert!(more.iter().any(|m| m["command"] == id), "{id}");
+    }
+}
+
 /// Insert Inline Symbol is listed only while type is being edited and the document has a symbol.
 #[test]
 fn inline_symbol_needs_a_text_edit_and_a_symbol() {

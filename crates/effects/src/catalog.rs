@@ -58,6 +58,12 @@ pub fn raster_px_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f
     documented_range(id, key, "px")
 }
 
+/// The range of number parameter `key` of effect `id` when its parameter documentation gives one with no unit
+/// (`{amount: 1..100 (10; …), …}`); `None` otherwise.
+pub fn number_range(id: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    documented_range(id, key, "")
+}
+
 /// The range an effect with a texture surface draws parameter `key` within: `scaling`, a percentage of the texture's
 /// size, or `relief`, its depth. An effect takes a number outside it and draws the nearer end. `None` for other
 /// parameters, and for the `relief` of an effect without a texture (Note Paper, Patchwork).
@@ -120,13 +126,15 @@ pub(crate) fn documented_choices(id: &str, key: &str) -> Option<Vec<&'static str
     })
 }
 
-/// The range parameter `key` of effect `id` is documented with in `unit` (`key: unit lo..hi`).
+/// The range parameter `key` of effect `id` is documented with in `unit` (`key: unit lo..hi`), or with no unit
+/// (`key: lo..hi`) when `unit` is empty.
 fn documented_range(id: &str, key: &str, unit: &str) -> Option<std::ops::RangeInclusive<f64>> {
     let doc = catalog_index().get(id)?.params;
     let starts = |at: usize| starts_key(doc, at);
     let rest = doc.match_indices(key).map(|(at, _)| at).filter(|at| starts(*at)).find_map(|at| {
         let rest = doc.get(at + key.len()..)?;
-        rest.strip_prefix(": ").or_else(|| rest.strip_prefix("?: "))?.strip_prefix(unit)?.strip_prefix(' ')
+        let rest = rest.strip_prefix(": ").or_else(|| rest.strip_prefix("?: "))?;
+        if unit.is_empty() { Some(rest) } else { rest.strip_prefix(unit)?.strip_prefix(' ') }
     })?;
     let (lo, hi) = rest.split_whitespace().next()?.split_once("..")?;
     let (lo, hi) = (lo.parse::<f64>().ok()?, hi.trim_end_matches(',').parse::<f64>().ok()?);
@@ -170,7 +178,7 @@ fn lengths_of(id: &str) -> Lengths {
         "brushStrokes.sumiE" => always(&["strokeWidth"]),
         "pixelate.crystallize" | "pixelate.pointillize" => always(&["cellSize"]),
         "texture.craquelure" => always(&["crackSpacing"]),
-        "texture.mosaicTiles" => always(&["tileSize"]),
+        "texture.mosaicTiles" => always(&["tileSize", "groutWidth"]),
         "texture.patchwork" => always(&["squareSize"]),
         "texture.stainedGlass" => always(&["cellSize"]),
         "sketch.graphicPen" => always(&["strokeLength"]),
@@ -435,8 +443,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.dryBrush",
             "Dry Brush…",
             ARTISTIC,
-            "{brushSize: 1..10 (2; length of the brush strokes), brushDetail: 0..10 (10; more detail keeps finer structure), texture: 1..3 (1; stronger edges and bristle grain at 3)} repaints the object with short strokes along its form and darkens its edges, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"brushSize": 2.0, "brushDetail": 10.0, "texture": 1.0}),
+            "{brushSize: 1..10 (2; wider dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; stronger colours in the dabs at 3)} repaints the object in small flat dabs that meet at crisp borders, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"brushSize": 2.0, "brushDetail": 8.0, "texture": 1.0}),
         ),
         r(
             "artistic.filmGrain",
@@ -449,8 +457,8 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.fresco",
             "Fresco…",
             ARTISTIC,
-            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (10; sharper edges and less smoothing), texture: 1..3 (1; deeper plaster relief)} repaints the object as coarse pigment on a textured wall, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"brushSize": 2.0, "brushDetail": 10.0, "texture": 1.0}),
+            "{brushSize: 1..10 (2; wider brush dabs), brushDetail: 0..10 (8; more detail paints narrower dabs), texture: 1..3 (1; busy areas darken more)} repaints the object in short, coarse dabs on dark plaster: the darkest fifth of its tones turns black, the lightest fifth white, and busy areas darken; a tone that fills over four fifths of the object stays. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"brushSize": 2.0, "brushDetail": 8.0, "texture": 1.0}),
         ),
         r(
             "artistic.neonGlow",
@@ -463,15 +471,15 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.paintDaubs",
             "Paint Daubs…",
             ARTISTIC,
-            "{brushSize: 1..50 (10; spacing of the dab centers in document units),sharpness: 0..40 (25; harder dab edges), brushType: \"simple\"|\"lightRough\"|\"darkRough\"|\"wideSharp\"|\"wideBlurry\"|\"sparkle\" (\"simple\")} repaints the object with thick round brush dabs in the local colours, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"brushSize": 10.0, "sharpness": 25.0, "brushType": "simple"}),
+            "{brushSize: 1..50 (8; width of the dabs in document units), sharpness: 0..40 (7; sharpens the dabs' borders), brushType: \"simple\"|\"lightRough\"|\"darkRough\"|\"wideSharp\"|\"wideBlurry\"|\"sparkle\" (\"simple\"; light or dark bristle marks, wider dabs, or bright specks on light areas)} repaints the object in thick dabs in which lighter paint covers darker, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "simple"}),
         ),
         r(
             "artistic.paletteKnife",
             "Palette Knife…",
             ARTISTIC,
-            "{strokeSize: 1..50 (10; length of the knife strokes in document units), strokeDetail: 1..3 (2; more detail keeps more of the original), softness: 0..10 (3; softens the strokes)} smears the object's colours with short angled knife strokes, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
-            json!({"strokeSize": 10.0, "strokeDetail": 2.0, "softness": 3.0}),
+            "{strokeSize: 1..50 (25; width of the patches in document units), strokeDetail: 1..3 (3; whole numbers; less detail rounds the patches' outlines), softness: 0..10 (0; blurs the patches)} lays the object's colours on in broad flat patches, each of the commonest tone around it, and blends their hues, keeping its coverage. Original visual approximation; chosen VectorCraft defaults.",
+            json!({"strokeSize": 25.0, "strokeDetail": 3.0, "softness": 0.0}),
         ),
         r(
             "artistic.plasticWrap",
@@ -513,7 +521,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.sponge",
             "Sponge…",
             ARTISTIC,
-            "{brushSize: 0..10 (2; size of the sponge's pores), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; softer blob edges)} paints the object as if dabbed with a sponge, in highly textured areas of contrasting colour. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushSize: 0..10 (2; larger blobs and less detail), definition: 0..25 (12; how strongly lighter and darker blobs contrast), smoothness: 1..15 (5; simpler blobs and less detail)} paints the object as if dabbed with a sponge, in flat, crisp-edged blobs of lighter and darker colour. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushSize": 2.0, "definition": 12.0, "smoothness": 5.0}),
         ),
         r(
@@ -535,7 +543,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "artistic.watercolor",
             "Watercolor…",
             ARTISTIC,
-            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; deepens the shadows), texture: 1..3 (1; paper grain, whole numbers)} paints the object in a watercolor style: detail simplified, colour saturated and darker where tones change at edges. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
+            "{brushDetail: 1..14 (9; the larger, the more detail stays), shadowIntensity: 0..10 (1; turns more of the dark tones black), texture: 1..3 (1; whole numbers; above 1, tide lines beside the edges and brighter paper)} paints the object in flat, round washes with darker borders, its tones spread from black to white; an object of a single color keeps it. Coverage is kept. Original visual approximation; chosen VectorCraft defaults.",
             json!({"brushDetail": 9.0, "shadowIntensity": 1.0, "texture": 1.0}),
         ),
         r(
@@ -767,21 +775,21 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "pixelate.mezzotint",
             "Mezzotint…",
             PIXELATE,
-            "{type: \"fineDots\"|\"mediumDots\"|\"grainyDots\"|\"coarseDots\"|\"shortLines\"|\"mediumLines\"|\"longLines\"|\"shortStrokes\"|\"mediumStrokes\"|\"longStrokes\" (\"fineDots\")} turns each colour channel fully on or off against a random pattern of dots, lines or strokes: fully saturated colours",
+            "{type: \"fineDots\"|\"mediumDots\"|\"grainyDots\"|\"coarseDots\"|\"shortLines\"|\"mediumLines\"|\"longLines\"|\"shortStrokes\"|\"mediumStrokes\"|\"longStrokes\" (\"fineDots\")} turns each colour channel fully on or off against one random pattern of dots, lines or strokes: greys become black and white, colours fully saturated, and black and white areas get a scatter of the other",
             json!({"type": "fineDots"}),
         ),
         r(
             "pixelate.pointillize",
             "Pointillize…",
             PIXELATE,
-            "{cellSize: pt 3..300 (5)} redraws the object as randomly placed dots of its colours on a white canvas",
+            "{cellSize: pt 3..300 (5)} redraws the object as closely packed, randomly placed dots about 0.9 cellSize across on a white canvas, each in the object's colour there with every channel a little off at random; the object keeps its outline",
             json!({"cellSize": 5.0}),
         ),
         r(
             "texture.craquelure",
             "Craquelure…",
             TEXTURE,
-            "{crackSpacing: pt 2..100 (15; how far apart the cracks are), crackDepth: 0..10 (6; how deep and wide the cracks are, and how high the plates and the tones stand), crackBrightness: 0..10 (9; how brightly the plaster is lit)} paints the object on relief plaster cracked into plates and along the contours of its tones",
+            "{crackSpacing: pt 2..100 (15; how far apart the cracks are), crackDepth: 0..10 (6; how deep the cracks are and how strong the relief is, 0 leaves the object as it is), crackBrightness: 0..10 (9; how light the bottoms of the cracks are)} paints the object on cracked relief plaster lit from the top of the page, where light tones stand higher than dark ones; specks and thin lines become as bright as the art around them, in their own hue",
             json!({"crackSpacing": 15.0, "crackDepth": 6.0, "crackBrightness": 9.0}),
         ),
         r(
@@ -795,14 +803,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "texture.mosaicTiles",
             "Mosaic Tiles…",
             TEXTURE,
-            "{tileSize: pt 2..100 (12), groutWidth: 1..15 (3; the grout is half a point wide per step), lightenGrout: 0..10 (9; how light the grout is)} lays the object in irregular tiles bevelled at their edges, with sunken grout between them",
+            "{tileSize: pt 2..100 (12), groutWidth: pt 1..15 (3; the space between tiles), lightenGrout: 0..10 (9; how light the grout is), _scaled?: object (stored when the object is scaled with its effects: the tileSize and groutWidth that this took past their ranges, which are drawn up to there)} lays the object in rough-edged square tiles with sunken grout in darker tones of its colours between them, in relief lit from the top of the page",
             json!({"tileSize": 12.0, "groutWidth": 3.0, "lightenGrout": 9.0}),
         ),
         r(
             "texture.patchwork",
             "Patchwork…",
             TEXTURE,
-            "{squareSize: pt 0..10 (4; 0 draws 1 pt squares), relief: 0..25 (8)} redraws the object in squares of the colour around their centres, raised to heights that follow its highlights and shadows, a little more or less at random, lit from the top left",
+            "{squareSize: pt 0..10 (4; the squares are 5 pt wider than this), relief: 0..25 (8; how strong the light and shade are), _scaled?: object (stored when the object is scaled with its effects: the squareSize that this took past its range, which is drawn up to there, in squares of 0.5 to 45 pt)} redraws the object in squares of the brightened colour around their centres, the brighter the higher, a little more or less at random, lit from the top of the page; the object keeps its outline, and squares there take in the white around it",
             json!({"squareSize": 4.0, "relief": 8.0}),
         ),
         r(

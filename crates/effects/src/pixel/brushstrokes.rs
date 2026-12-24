@@ -11,15 +11,14 @@
 //! [`Smear`] is the older stroke, an average along a segment, that the Artistic and Sketch filters
 //! paint with.
 
-use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use craft_geom::{Point, Vec2};
 
-use super::edges::sobel;
 use super::pixelate::{Place, cell, rand, value_noise};
 use super::strokegrid::{AROUND, Grid, brightest, byte, toned};
-use super::texture::{Tones, luma, premultiply, smooth_noise, straight};
-use super::{PixelSpace, blur_plane, gaussian, pick, to16};
+use super::texture::{Tones, luma, premultiply, smooth_noise};
+use super::{PixelSpace, gaussian, pick, to16};
 
 const SALT_SPATTER: u64 = 176;
 const SALT_SPRAYED: u64 = 184;
@@ -291,22 +290,6 @@ pub(super) fn ramp(t: f64) -> f64 {
 /// Pixel `p` (premultiplied 0..255) as premultiplied 0..1.
 pub(super) fn unit(p: [u8; 4]) -> [f32; 4] {
     p.map(|v| f32::from(v) / 255.0)
-}
-
-/// The object's edges after softening it by `sigma` (document units): about 1 across a step from
-/// black to white or from clear to opaque, the same at any resolution. Empty when the sizes don't
-/// match.
-pub(super) fn edges(px: &[[u8; 4]], w: usize, h: usize, place: &Place, sigma: f64) -> Vec<f32> {
-    let mut tone: Vec<f32> = px.iter().map(|p| luma(straight(*p)) * f32::from(p[3]) / 255.0).collect();
-    let mut cover: Vec<f32> = px.iter().map(|p| f32::from(p[3]) / 255.0).collect();
-    let s = sigma / place.px;
-    blur_plane(&mut tone, w, h, s);
-    blur_plane(&mut cover, w, h, s);
-    // A step softened by σ pixels rises by 1 / (σ √(2π)) per pixel at most, and Sobel gives 8 ×
-    // the slope; a pixel is the least it softens by.
-    let norm = (s.max(0.8) * TAU.sqrt() / 8.0) as f32;
-    let norm = if norm.is_finite() { norm } else { 0.0 };
-    sobel(&tone, w, h).iter().zip(sobel(&cover, w, h)).map(|(t, c)| t.max(c) * norm).collect()
 }
 
 /// The cells two away from a cell: a stroke two cells wide stands out against them.

@@ -1,7 +1,7 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
+    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, ViewCrop,
     add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
     filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, note_band_work_fallback, pan_margin,
     rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels,
@@ -316,8 +316,8 @@ impl Renderer {
         let call = f.view;
         let split_frame;
         let (f, screen) = match content.kept.and_then(|k| k.frame.map(|frame| (k.window, frame))) {
-            Some((window, (view, px))) => {
-                split_frame = Frame { exact_pans: true, view, visible: window, px, ..*f };
+            Some((window, (view, px, coarser))) => {
+                split_frame = Frame { exact_pans: true, view, visible: window, px, coarser, ..*f };
                 (&split_frame, view.transform_rect_bbox(window))
             }
             None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
@@ -327,6 +327,8 @@ impl Renderer {
         // ink plane alone does not show: the content and effects draw in screen colors, and the
         // result is separated into the plane.
         let ink = f.ink;
+        // The colors that tell apart the images kept for one object ([`TileId::image`]).
+        let colors = (ink, f.plates.is_some(), self.bitmap_ink_pass);
         let separated = separated_plane(ink, &chain);
         // Separations Preview prepares vector paints in the visible plates. These effects must draw
         // their original source instead, and show the finished image through the same tables as Rasterize.
@@ -358,7 +360,7 @@ impl Renderer {
         let line = 72.0 / ppi;
         // The pixels an effect looks across whatever their size are wider in a raster over the budget.
         let size = (screen.width(), screen.height());
-        let margin = view_margin(chain.iter().copied(), line, f.px, size, crop_budget(f.opts.dragging)).map(|(m, _)| m);
+        let margin = view_margin(chain.iter().copied(), line, f.own_px(), size, crop_budget(f.opts.dragging)).map(|(m, _)| m);
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());
@@ -436,7 +438,7 @@ impl Renderer {
         };
         // What the content reads (as the raster kept for it found it, else found now), with the
         // channels the effects run on and, under De-Interlace, Color Halftone (its dots are sized
-        // in the grid's pixels) or Rasterize, the resolution.
+        // in the grid's pixels) or Rasterize, the resolution, and what the least stroke width follows.
         let inputs = key.map(|key| {
             let reads = self.pixel_fx.get(&key).filter(|e| e.node.is(content.node)).map_or_else(|| Reads::of(content.node), |e| e.inputs.reads);
             let interlaced = chain
@@ -446,6 +448,7 @@ impl Renderer {
                 std::mem::discriminant(&channels),
                 interlaced.then_some(ppi.to_bits()),
                 plate.map(|p| p.generation),
+                f.coarser.to_bits(),
             ))
         });
         let interacting = f.opts.interacting;
@@ -531,10 +534,12 @@ impl Renderer {
         // The Blur Center lies in the object's bounds; a split stack's later part spreads `reach`
         // evenly, so the centre stays the same.
         let size = content.object.size().to_vec2();
-        let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
+        let space = effects::PixelSpace { to_doc, px: frame.own_px(), center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
+        // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id.
+        let image = TileId::image(content.node.id.0, colors, f.opts.plans_coverage());
         let ((mut pm, grid), lobe_fallback) =
-            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));
+            with_lobe_fallback(|| self.charge_image_once(content.kept, image, |r| r.pixel_source(&draw, content, &chain, paint)));
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
@@ -789,7 +794,7 @@ impl Renderer {
         let ((), k_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Inks, |r| {
             r.with_ink_stack_allowance(banded, budgets.4, |r| paint(r, ctx, &Frame { ink: k_ink, ..*frame }));
         });
-        self.charge_bitmap_passes(band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
+        self.charge_bitmap_passes(&band_pixels, BitmapPasses::Inks, [cmy_charge, k_charge]);
         ctx.flush();
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
@@ -1336,7 +1341,7 @@ impl Renderer {
         };
         // The image's pixels are the output's.
         let visible = whole_image.unwrap_or(rect);
-        let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
+        let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, coarser: 1.0, opts: &opts, output: view, ..*f };
         let mut off = frame.offscreen_context(w, h);
         let fixed_grid = self.rasterize_band_fixed_grid;
         self.rasterize_band_fixed_grid = self.rasterize_band.is_some() && whole_image.is_none();
@@ -1364,7 +1369,8 @@ impl Renderer {
     /// the coverage, or the live pixels again with [`crate::RenderOptions::coverage_bands`].
     /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
     /// passes. The enclosing draw is charged for the band pixels of both passes and the larger charge
-    /// of each other kind.
+    /// of each other kind. Inside the coverage pass of another Bitmap, only the coverage pass counts
+    /// against the pixels left, as the outer live pass draws this Bitmap once.
     fn bitmap_passes<T>(&mut self, opts: &crate::RenderOptions, mut draw: impl FnMut(&mut Self, &crate::RenderOptions) -> T) -> T {
         use crate::RasterizeBand::{Rejected, WorkDenied};
 
@@ -1377,8 +1383,14 @@ impl Renderer {
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
-        let (coverage, coverage_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, opts));
-        self.charge_bitmap_passes(band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
+        let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| {
+            r.band_pixels.coverage_bands = opts.coverage_bands;
+            if !band_pixels.in_coverage_pass() {
+                r.band_pixels.set_live_draws(&live_charge);
+            }
+            draw(r, opts)
+        });
+        self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
         self.set_bitmap_work((
             symbols.max(live_work.0),
@@ -1567,7 +1579,7 @@ impl Renderer {
             RASTERIZED.with(|n| n.set(n.get() + 1));
             RASTERIZED_FROM_FRAME.with(|n| n.set(n.get() + 1));
         }
-        let opts = hard_edged(chain, frame.px).then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
+        let opts = hard_edged(chain, frame.own_px()).then(|| crate::RenderOptions { anti_alias: crate::AntiAlias::None, ..frame.opts.clone() });
         let source = Frame { opts: opts.as_ref().unwrap_or(frame.opts), ..*frame };
         let mut off = source.offscreen_context(w, h);
         self.inside_layer(|r| paint(r, &mut off, &source));
@@ -1811,7 +1823,7 @@ impl Renderer {
         let screen = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
         let device_reach = f.view.transform_rect_bbox(reach);
         let size = (ctx.width(), ctx.height());
-        let blur_pixels = blur / f.px;
+        let blur_pixels = blur / f.own_px();
         if !f.mt || device_reach.union(screen) != screen {
             if clipped {
                 self.note_view_sized_clip(f, reach);
