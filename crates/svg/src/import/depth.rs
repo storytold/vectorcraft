@@ -50,7 +50,8 @@ const INHERITED: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marke
 
 /// The ids of the `url(#id)` references in a property value, as usvg reads them: one in quotes goes
 /// up to the closing quote, a `)` in it included, and any other up to a space or `)`. A `filter`
-/// may have spaces before its `(`.
+/// may have spaces before its `(`. Only spaces may come before the `)` that closes it: usvg reads
+/// nothing from there on otherwise.
 fn urls(value: &str) -> impl Iterator<Item = &str> {
     let mut left = value;
     std::iter::from_fn(move || {
@@ -65,10 +66,9 @@ fn urls(value: &str) -> impl Iterator<Item = &str> {
             let Some(named) = left.strip_prefix('#') else { continue };
             let (id, rest) = match quote {
                 Some(q) => named.split_once(q).map(|(id, rest)| (id.trim_end(), rest)),
-                None => named.split_once([' ', ')']),
-            }
-            .unwrap_or((named, ""));
-            left = rest;
+                None => named.find([' ', ')']).map(|at| named.split_at(at)),
+            }?;
+            left = rest.trim_start().strip_prefix(')')?;
             if !id.is_empty() {
                 return Some(id);
             }
@@ -565,7 +565,9 @@ mod tests {
         assert_eq!(ids("blur(2) url(#a) url('#b')"), ["a", "b"]);
         assert_eq!(ids("blur(2) url (#a) url\n( '#b')"), ["a", "b"]);
         assert_eq!(ids("url(a.svg#a) url(#) url() url #a"), [""; 0]);
-        assert_eq!(ids("url(#a"), ["a"], "never closed");
+        for unclosed in ["url(#a", "url(#a junk)", "url('#a)", "url('#a' junk)", "url('#a'", "url(#a url(#b)"] {
+            assert_eq!(ids(unclosed), [""; 0], "{unclosed}");
+        }
         // A chain whose links hold a `)`.
         let chain = |n: usize| -> String {
             let clips: String = (0..n).map(|i| format!("<clipPath id='c){i}' clip-path='url(\"#c){}\")'/>", i + 1)).collect();
