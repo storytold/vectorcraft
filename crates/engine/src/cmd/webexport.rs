@@ -9,14 +9,16 @@
 //! rendering, each optimised on its own.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
-use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeId, NodeKind, SliceKind};
+use vectorcraft_doc::{CellAlign, CellVAlign, Document, Node, NodeId, NodeKind, SliceKind};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
@@ -33,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save for Web",
             [],
             None,
-            "{path?, preset?: a webExport.presets name (its settings, then these keys), format?: gif (default)|jpg|png8|png24, reduction?: perceptual|selective (default)|adaptive|web|blackWhite|gray (gif/png8, as the next five), colors?: 128 (2–256), dither?: none|diffusion (default)|pattern|noise, ditherAmount?: 100, webSnap?: 0 (0–100 %: colours that close to a web-safe one become it), lossy?: 0 (0–100, gif), colorTable?: {locked?: [\"#rrggbb\"…] (kept when reducing), transparent?: [\"#rrggbb\"…] (become transparent; with dither, the pixels nearest them take and pass on no dither error), webShift?: [\"#rrggbb\"…] (become web-safe), sort?: none|hue|luminance|popularity, deleted?: [\"#rrggbb\"…] (taken out of the table: their pixels take the nearest color left, and at least one color stays), customPalette?: [\"#rrggbb\"…] (a fixed palette used instead of the reduction's, at most `colors` entries, its transparent colors taking one slot together (the transparent pixels' slot when there are any), its shifted and then its locked colors kept first; a new reduction without colorTable clears it and deleted), shifted?: {\"#source\": \"#rrggbb\"…} (each source color is written as the color given, wherever it is in the image; kept when reducing as a locked color is, before the locked ones, while one palette slot is left for the reduction; at most 256; a source the table does not hold shifts nothing; a color shifted to itself is removed; a shifted color is not web-shifted, and a transparent one stays transparent; GIF lossy moves no pixel into or out of a shifted color)} (colours as the preview's colors[].source; #rrggbbaa and #rgba are refused here and in matte), transparency?: true (gif/png8/png24), transparencyDither?: none (default: pixels under half opacity become transparent)|diffusion|pattern|noise (gif/png8 with transparency: partly transparent pixels become transparent or keep their color in a dither, about as many keeping it as their opacity says with pattern, noise or diffusion at amount 100; fully transparent and opaque pixels do not change), transparencyDitherAmount?: 100 (0–100: the diffusion dither's strength, a lower amount closer to none, 0 as none), matte?: white (default)|black|none|\"#rrggbb\" (what edges blend into; jpg and opaque png24: the background), interlaced?: false (gif/png8/png24), quality?: 60 (jpg: 0–100), progressive?: false (jpg), optimized?: true (jpg), embedProfile?: false (jpg: sRGB profile), width?: px | height?: px | percent?: 100 (the image size, proportional; width wins over height, height over percent), antiAlias?: none|art (default)|type, clipToArtboard?: true (the artboard; false: the art and the slices), artboard?: 0 (0-based), includeArtboardFill?: true (with clipToArtboard, the artboard's background color is drawn behind its art, transparent areas included; false leaves it out), richBlack?: bool (pure CMYK black is drawn as RGB black; uses the blackOutput preference when omitted, and is not one of the settings webExport.settings and presets keep), convertToSrgb?: true (PNG files say they are sRGB), metadata?: none|copyright (default)|contact|all (File Info written as PNG text, a GIF or JPEG comment), slices?: all (default)|selected|none (one image per slice: images/<slice name>.<ext>), output?: images (default)|html (an HTML page placing the image or slices, <stem>.html)} → {path, files: [path…], bytes (total), width, height, warnings: [] or [a note that an image couldn't be decoded and is missing from the image]}; no path → {files: [{name, dataBase64}], bytes, width, height, warnings} (names such as page.html, images/page_01.gif). A single image without HTML is written at path itself",
+            "{path?, preset?: a webExport.presets name (its settings, then these keys), format?: gif (default)|jpg|png8|png24, reduction?: perceptual|selective (default)|adaptive|web|blackWhite|gray (gif/png8, as the next five), colors?: 128 (2–256), dither?: none|diffusion (default)|pattern|noise, ditherAmount?: 100, webSnap?: 0 (0–100 %: colours that close to a web-safe one become it), lossy?: 0 (0–100, gif), colorTable?: {locked?: [\"#rrggbb\"…] (kept when reducing), transparent?: [\"#rrggbb\"…] (become transparent; with dither, the pixels nearest them take and pass on no dither error), webShift?: [\"#rrggbb\"…] (become web-safe), sort?: none|hue|luminance|popularity, deleted?: [\"#rrggbb\"…] (taken out of the table: their pixels take the nearest color left, and at least one color stays), customPalette?: [\"#rrggbb\"…] (a fixed palette used instead of the reduction's, at most `colors` entries, its transparent colors taking one slot together (the transparent pixels' slot when there are any), its shifted and then its locked colors kept first; a new reduction without colorTable clears it and deleted), shifted?: {\"#source\": \"#rrggbb\"…} (each source color is written as the color given, wherever it is in the image; kept when reducing as a locked color is, before the locked ones, while one palette slot is left for the reduction; at most 256; a source the table does not hold shifts nothing; a color shifted to itself is removed; a shifted color is not web-shifted, and a transparent one stays transparent; GIF lossy moves no pixel into or out of a shifted color)} (colours as the preview's colors[].source; #rrggbbaa and #rgba are refused here and in matte), transparency?: true (gif/png8/png24), transparencyDither?: none (default: pixels under half opacity become transparent)|diffusion|pattern|noise (gif/png8 with transparency: partly transparent pixels become transparent or keep their color in a dither, about as many keeping it as their opacity says with pattern, noise or diffusion at amount 100; fully transparent and opaque pixels do not change), transparencyDitherAmount?: 100 (0–100: the diffusion dither's strength, a lower amount closer to none, 0 as none), matte?: white (default)|black|none|\"#rrggbb\" (what edges blend into; jpg and opaque png24: the background), interlaced?: false (gif/png8/png24), quality?: 60 (jpg: 0–100), progressive?: false (jpg), optimized?: true (jpg), embedProfile?: false (jpg: sRGB profile), width?: px | height?: px | percent?: 100 (the image size, proportional; width wins over height, height over percent), antiAlias?: none|art (default)|type, clipToArtboard?: true (the artboard; false: the art and the slices), artboard?: 0 (0-based), includeArtboardFill?: true (with clipToArtboard, the artboard's background color is drawn behind its art, transparent areas included; false leaves it out), richBlack?: bool (pure CMYK black is drawn as RGB black; uses the blackOutput preference when omitted, and is not one of the settings webExport.settings and presets keep), convertToSrgb?: true (PNG files say they are sRGB), metadata?: none|copyright (default)|contact|all (File Info written as PNG text, a GIF or JPEG comment), slices?: all (default)|selected|none (one image per slice: images/<slice name>.<ext>), output?: images (default)|html (an HTML page placing the image or slices, <stem>.html), acknowledgeLoss?: bool (write over the file the document was read from although reading it left things out; without it nothing is written; not one of the settings)} → {path, files: [path…], bytes (total), width, height, warnings: [] or [a note that an image couldn't be decoded and is missing from the image]}; no path → {files: [{name, dataBase64}], bytes, width, height, warnings} (names such as page.html, images/page_01.gif). A single image without HTML is written at path itself",
             has_doc,
             export
         ),
@@ -1118,30 +1120,36 @@ pub struct WebFile {
     pub bytes: Vec<u8>,
 }
 
+/// The files of an export ([`export_files`]).
+pub struct WebFiles {
+    /// The page, when there is one, then the images.
+    pub files: Vec<WebFile>,
+    /// The size of the whole image.
+    pub size: (u32, u32),
+    /// The areas of the document that the images show.
+    pub shown: Vec<Rect>,
+}
+
 /// The images folder of HTML and sliced output.
 const IMAGES: &str = "images";
 
 /// The files of an export of `doc` named after `stem`: one image (`<stem>.<ext>`), or one per
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image in
-/// `images/`). The page comes first. `rich_black` is [`render`]'s. Returns the image size too.
-pub fn export_files(
-    doc: &Document,
-    selected: &[NodeId],
-    s: &WebSettings,
-    rich_black: bool,
-    stem: &str,
-) -> std::result::Result<(Vec<WebFile>, (u32, u32)), String> {
+/// `images/`). The page comes first. `rich_black` is [`render`]'s.
+pub fn export_files(doc: &Document, selected: &[NodeId], s: &WebSettings, rich_black: bool, stem: &str) -> std::result::Result<WebFiles, String> {
     let r = render(doc, s, rich_black)?;
     let areas = doc.slice_layout();
     let cells = cells(&areas, selected, s, &r)?;
     let ext = s.format.ext();
     let html = s.output == WebOutput::Html;
     let mut images = vec![];
+    let mut written = vec![];
     // (cell, image file name) for the page.
     let mut placed: Vec<(Option<&Cell>, Option<String>)> = vec![];
     if cells.is_empty() {
         let name = if html { format!("{IMAGES}/{stem}.{ext}") } else { format!("{stem}.{ext}") };
         images.push(WebFile { name: name.clone(), bytes: optimize(doc, &r.rgba, r.width, r.height, s)?.bytes });
+        written.push(r.region);
         placed.push((None, Some(name)));
     } else {
         let mut taken = HashSet::new();
@@ -1161,6 +1169,7 @@ pub fn export_files(
             let name = format!("{IMAGES}/{}", file(&base));
             let [x0, y0, x1, y1] = c.px;
             images.push(WebFile { name: name.clone(), bytes: optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, s)?.bytes });
+            written.push(c.area.rect.intersect(r.region));
             placed.push((Some(c), Some(name)));
         }
     }
@@ -1169,7 +1178,7 @@ pub fn export_files(
         files.push(WebFile { name: format!("{stem}.html"), bytes: page(doc, stem, (r.width, r.height), &placed, s).into_bytes() });
     }
     files.extend(images);
-    Ok((files, (r.width, r.height)))
+    Ok(WebFiles { files, size: (r.width, r.height), shown: written })
 }
 
 /// The HTML page placing the image or the slices (absolutely positioned, so overlapping slices
@@ -1269,6 +1278,7 @@ fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let rich = rich_black(s, p, C)?;
+    switch_or(p, "acknowledgeLoss", false, C)?;
     s.note_journal("richBlack", json!(rich));
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
@@ -1279,8 +1289,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
-    let ((files, (width, height)), warnings) =
+    let uncut_before = uncut_strokes();
+    let (WebFiles { files, size: (width, height), shown }, mut warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem)).map_err(|e| bad(C, e))?;
+    warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
     let Some(path) = path else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
@@ -1301,12 +1313,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
     }
+    let lossy = super::fileio::lossy_source(s.doc()?, p);
+    if let Some(source) = &lossy {
+        super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
+    }
     if files.iter().any(|f| f.name.contains('/')) {
         super::fileio::create_dir(&format!("{dir}{IMAGES}"))?;
     }
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
-        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref())? {
+        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
             return Ok(super::fileio::replaces_reply(&[target]));
         }
         written.push(target);
@@ -1314,8 +1330,32 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
 }
 
-/// Collect warnings for images left out, Rasterize images made at the drawing's resolution and
-/// strokes that kept their lobes during rendering.
+/// The warning for white strokes left in halftone dots since the count was `before`, in the
+/// `written` areas of `doc` that the images show. Without an image there is none.
+fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Option<&'static str> {
+    // The images leave template layers out.
+    fn drop_templates(layers: &mut Vec<Arc<Node>>) {
+        layers.retain(|l| !l.is_template());
+        for layer in layers.iter_mut().filter(|l| l.is_layer()) {
+            if let Some(children) = Arc::make_mut(layer).children_mut() {
+                drop_templates(children);
+            }
+        }
+    }
+
+    if written.is_empty() {
+        restore_uncut_strokes(before);
+    }
+    if uncut_strokes() == before {
+        return None;
+    }
+    let mut doc = doc.clone();
+    drop_templates(&mut doc.layers);
+    super::fileio::uncut_strokes_warning_over(&doc, written, false, before)
+}
+
+/// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the
+/// one for halftone strokes, which depends on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -1382,7 +1422,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     s.note_journal("richBlack", json!(rich));
     let st = s.doc()?;
     let doc = &st.doc;
-    let (r, warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
+    let uncut_before = uncut_strokes();
+    let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let areas = doc.slice_layout();
     let cells = if count_images || slice.is_some() {
         let selected = super::slices::selected_slices(doc, &st.selection);
@@ -1395,16 +1436,19 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     } else {
         0
     };
+    let mut written = r.region;
     let o = match slice {
         Some(n) => {
             let c =
                 cells.iter().find(|c| c.area.number as u64 == n).ok_or_else(|| bad(cmd, format!("no slice {n} in the image (see slice.list)")))?;
+            written = c.area.rect.intersect(r.region);
             let [x0, y0, x1, y1] = c.px;
             optimize(doc, &crop(&r, c.px), x1 - x0, y1 - y0, settings)
         }
         None => optimize(doc, &r.rgba, r.width, r.height, settings),
     }
     .map_err(|e| bad(cmd, e))?;
+    warnings.extend(written_strokes_warning(doc, &[written], uncut_before));
     Ok(Shown { o, images, warnings })
 }
 
@@ -1815,7 +1859,8 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let rich = rich_black(s, p, O)?;
     let st = s.doc()?;
     let doc = &st.doc;
-    let (r, warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
+    let uncut_before = uncut_strokes();
+    let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let areas = doc.slice_layout();
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
@@ -1831,6 +1876,8 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => image_cells,
     };
+    let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
+    warnings.extend(written_strokes_warning(doc, &written, uncut_before));
     let files: Vec<[u32; 4]> = if cells.is_empty() { vec![[0, 0, r.width, r.height]] } else { picked.iter().map(|c| c.px).collect() };
     let fit = optimize_to_size(doc, &r, &files, &settings, start, scope == "eachSlice", target).map_err(|e| bad(O, e))?;
     Ok(json!({

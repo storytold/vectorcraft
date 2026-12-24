@@ -83,7 +83,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
+        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested compound shape or group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves; a nested group's own fills and strokes take part where they paint: on its members' paths before the members' own effects; each result painted from inside it has its opacity, multiplied by the member's, and its blend mode when that is not Normal; the blend modes inside a member with Isolate Blending, those of its fills and strokes included, do not reach the art below the results, except those of its shadows and glows where a group around it also paints on its path)"
     };
 }
 
@@ -143,7 +143,9 @@ impl PathfinderEffectOptions {
     }
 }
 
-/// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape?
+/// Does `n` (a group or layer) carry a visible Pathfinder effect, or is it a compound shape? Those
+/// of a clip group itself do not count: no Pathfinder operation runs over its clipping path and the
+/// art it clips.
 pub fn has_pathfinder(n: &Node) -> bool {
     n.is_compound_shape()
         || (matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. })
@@ -171,8 +173,18 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
 /// pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
+    member_leaves_in(doc, n, hook, &SymbolNodes::default())
+}
+
+/// [`member_leaves`], where the shapes that the Pathfinder effects of a compound shape leave have only
+/// the compound shape's own fills and strokes, without the stroke that Outline gives them.
+pub fn member_leaves_in_own_paint(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
+    member_leaves_in(doc, n, hook, &SymbolNodes::own_paint())
+}
+
+fn member_leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Vec<Node> {
     let mut out = vec![];
-    leaves(doc, n, hook, &SymbolNodes::default(), None, &mut out);
+    leaves(doc, n, hook, nodes, None, &mut out);
     out.retain(|l| !is_empty_operand(l));
     out
 }
@@ -579,12 +591,13 @@ fn item_drawn_in(item: &mut AppearanceItem, opacity: f32, blend: BlendMode) {
 
 /// Give `l`, one of the shapes a group or compound shape takes part as, the group's fills and
 /// strokes `below` and `above` the ones `l` has of its own that paint. The opacity and blend mode of
-/// `l` move onto its own fills and strokes, since the group's are not drawn with them. A fill that
-/// one in front of it hides ([`hides_fills_below`]) is left out then, or it would show through. When
-/// `l` isolates its blending, its own get Normal mode where art below `l` can show through, since one
-/// path cannot isolate them alone: only a fill above an opaque solid fill, both without visible
-/// effects, keeps its mode, when `l` is opaque in Normal mode. Their raster effects keep the blend
-/// modes of their own.
+/// `l` move onto its own fills and strokes, since the group's are not drawn with them: a path has one
+/// opacity over all its fills and strokes. A fill that one in front of it hides
+/// ([`hides_fills_below`]) is left out then, or it would show through. A fill under the inner half of
+/// a stroke stays, and shows through that stroke. When `l` isolates its blending, its own get Normal
+/// mode where art below `l` can show through, since one path cannot isolate them alone: only a fill
+/// above an opaque solid fill, both without visible effects, keeps its mode, when `l` is opaque in
+/// Normal mode. Their raster effects keep the blend modes of their own.
 fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     let mut own = std::mem::take(&mut l.appearance.items);
     own.retain(paints);
@@ -684,18 +697,38 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
 }
 
 /// Does `n` or a descendant visible through `n` hold a Pathfinder operation on visible geometry?
-/// Symbol art examined by the check counts against the evaluation's budget in `nodes`.
+/// Symbol art that the check of that geometry examines counts against the evaluation's budget in
+/// `nodes`. The objects of a symbol instance or placed document examined for operations are counted
+/// on their own.
 fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> bool {
     if !n.visible || nodes.spent() {
         return false;
     }
-    (operates(n) && has_visible_geometry(doc, n, hook, nodes, false))
-        || match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-                n.children().is_some_and(|ch| ch.iter().any(|c| holds_operation(doc, c, hook, nodes)))
-            }
-            _ => false,
+    // The check covers the descendants too: an operation inside `n` on visible geometry gives `n` that geometry.
+    if operates(n) {
+        return has_visible_geometry(doc, n, hook, nodes, false);
+    }
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+            n.children().is_some_and(|ch| ch.iter().any(|c| holds_operation(doc, c, hook, nodes)))
         }
+        NodeKind::SymbolInstance { symbol, .. } => hook.is_some_and(|h| {
+            // The evaluation has counted this art in `nodes`: the count here only bounds the look at it.
+            let own = SymbolNodes::default();
+            h(n).filter(|art| own.charge(art)).is_some_and(|art| {
+                let mut art = instance_art(doc, &art, h, &own, symbol);
+                crate::reshape::outline_nested_text(doc, &mut art, false);
+                holds_operation(doc, &art, None, &own)
+            })
+        }),
+        NodeKind::PlacedDocument(_) => {
+            let own = SymbolNodes::default();
+            let art = crate::reshape::outlined_members_with(None, doc, n, hook.unwrap_or(&crate::outline_text), &own);
+            // One that a limit leaves as it is has no operations to find.
+            !matches!(art.kind, NodeKind::PlacedDocument(_)) && holds_operation(doc, &art, None, &own)
+        }
+        _ => false,
+    }
 }
 
 /// `n`, a group, layer or compound shape with visible Pathfinder effects, as a group or layer of the
@@ -736,12 +769,16 @@ fn operated(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: 
 /// as the contents slot says: the canvas paints the compound shape's result with them. An unplaced
 /// gradient is placed across all the shapes when there are several. With a fill that paints, the
 /// open outlines that Outline leaves are closed ([`close_outlines`]), so that they take part filled.
-fn paint_members(m: &mut Node) {
-    fn paint(n: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem], filled: bool) {
+/// With `own_only`, the shapes lose the paint of their own.
+fn paint_members(m: &mut Node, own_only: bool) {
+    fn paint(n: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem], (filled, own_only): (bool, bool)) {
         for c in n.children_mut().into_iter().flatten().map(Arc::make_mut) {
             if is_container(c) {
-                paint(c, below, above, filled);
+                paint(c, below, above, (filled, own_only));
                 continue;
+            }
+            if own_only {
+                c.appearance.items.clear();
             }
             add_paint(c, below, above);
             if filled {
@@ -760,7 +797,7 @@ fn paint_members(m: &mut Node) {
         own.pin_gradients(b);
     }
     let (below, above) = own.split_contents();
-    paint(m, below, above, top_painting_fill(&own).is_some());
+    paint(m, below, above, (top_painting_fill(&own).is_some(), own_only));
 }
 
 /// Close the open subpaths of `n`, a path or a compound path ([`close_outline`]). A Transform effect
@@ -960,7 +997,7 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             }
         }
         if n.is_compound_shape() {
-            paint_members(&mut m);
+            paint_members(&mut m, nodes.takes_own_paint());
         }
         return Some(m);
     }
@@ -1348,7 +1385,8 @@ fn pathfinder_pieces(
         // with their transparency on their own fills and strokes ([`add_group_paint`]).
         if shared.is_some() && MIXING.get() && !for_mix && !nodes.spent() && !group.is_compound_shape() {
             let _drawn = Mixing(MIXING.replace(false));
-            let (mut lv, nodes, paint) = (vec![], SymbolNodes::default(), OwnPaint::default());
+            let nodes = if nodes.takes_own_paint() { SymbolNodes::own_paint() } else { SymbolNodes::default() };
+            let (mut lv, paint) = (vec![], OwnPaint::default());
             for c in group.children().into_iter().flatten() {
                 leaves(doc, c, hook, &nodes, Some(&paint), &mut lv);
             }
@@ -1430,11 +1468,11 @@ fn pathfinder_pieces(
         if several && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
         }
-        // Crop cuts to the frontmost object that has a shape, whatever paints it. The paths that
-        // [`add_own_paint`] adds are no objects.
+        // Crop cuts to the frontmost object, whatever paints it, and to nothing when its effects leave
+        // nothing of that object. The paths that [`add_own_paint`] adds are no objects.
         if op == PathfinderOp::Crop {
             let front_of = |(lv, order): (&Vec<Node>, &Vec<usize>)| -> Option<usize> {
-                let objects = lv.iter().zip(order).enumerate().filter(|(_, (l, at))| **at > 0 && !has_no_points(l));
+                let objects = lv.iter().zip(order).enumerate().filter(|(_, (l, at))| **at > 0 && (is_empty_operand(l) || !has_no_points(l)));
                 objects.max_by_key(|(_, (_, at))| **at).map(|(i, _)| i)
             };
             let front = all.iter().zip(&orders).enumerate().rev().find_map(|(k, member)| Some((k, front_of(member)?)));
@@ -1451,7 +1489,8 @@ fn pathfinder_pieces(
         let mut collapsed: Vec<u64> = vec![];
         for mut lv in all {
             let emptied = lv.iter().find(|l| is_empty_operand(l)).cloned();
-            lv.retain(|l| !has_no_points(l));
+            // Each path of a member is a shape of its own to Crop, one without area too: the front one crops.
+            lv.retain(|l| !has_no_points(l) || (op == PathfinderOp::Crop && is_empty_operand(l)));
             if let Some(l) = emptied.filter(|_| shape_mode && lv.is_empty()) {
                 let key = sources.len() as u64;
                 collapsed.push(key);
@@ -1473,20 +1512,25 @@ fn pathfinder_pieces(
                 }
             } else {
                 for l in lv {
-                    if let Some((p, r)) = geometry(&l) {
+                    if is_empty_operand(&l) {
+                        let key = sources.len() as u64;
+                        collapsed.push(key);
+                        shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
+                        sources.push(l);
+                    } else if let Some((p, r)) = geometry(&l) {
                         shapes.push(po::Shape::new(p, r, sources.len() as u64));
                         sources.push(l);
                     }
                 }
             }
         }
-        // An operand with no area still takes part: Intersect, and Minus Front or Minus Back when
-        // it is the shape the others are cut from, then leave nothing.
+        // An operand with no area still takes part: Intersect, Minus Front or Minus Back when it is
+        // the shape the others are cut from, and Crop when it is the cropping shape, then leave nothing.
         let is_collapsed = |s: &po::Shape| collapsed.contains(&s.key);
         let nothing_left = match op {
             PathfinderOp::Intersect => shapes.iter().any(is_collapsed),
             PathfinderOp::MinusFront => shapes.first().is_some_and(is_collapsed),
-            PathfinderOp::MinusBack => shapes.last().is_some_and(is_collapsed),
+            PathfinderOp::MinusBack | PathfinderOp::Crop => shapes.last().is_some_and(is_collapsed),
             _ => false,
         };
         if nothing_left {

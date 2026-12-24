@@ -153,6 +153,249 @@ fn transparent_bitmap() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true }
 }
 
+/// A 60 pt page with a group of `art` that has `effects`.
+fn filtered(mode: ColorMode, art: &[(Rect, Color)], effects: &[(&str, serde_json::Value)]) -> Document {
+    let mut d = Document::new_with_mode(60.0, 60.0, mode);
+    let members = art.iter().map(|(r, c)| Arc::new(rect(&mut d, *r, *c))).collect();
+    let mut group = Node::group(d.alloc_id(), members);
+    group.appearance.effects =
+        effects.iter().map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+    add(&mut d, group);
+    d
+}
+
+/// Pixel `(x, y)` of `d` (a 60 pt page) drawn with `opts`.
+fn pixel(d: &Document, (x, y): (u32, u32), opts: &RenderOptions) -> [u8; 4] {
+    Renderer::new().render(d, 60, 60, Affine::IDENTITY, opts).pixel(x, y)
+}
+
+const ART: Rect = Rect::new(10.0, 10.0, 50.0, 50.0);
+const PAPER_WHITE: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
+const BLACK_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 1.0 };
+
+/// The Sketch filters, Neon Glow, Glowing Edges and Smart Blur's Edge Only mode draw art in a CMYK
+/// document as they draw art of the same screen color in an RGB document, whichever inks hold it:
+/// none, black, the other three, or both.
+#[test]
+fn filters_that_redraw_tones_read_all_the_inks_once() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let relief = [("sketch.basRelief", serde_json::json!({}))];
+    let neon = [("artistic.neonGlow", serde_json::json!({"glowBrightness": 50}))];
+    let glowing = [("stylize.glowingEdges", serde_json::json!({"edgeWidth": 1, "edgeBrightness": 3, "smoothness": 1}))];
+    let edges = [("blur.smart", serde_json::json!({"radius": 3, "blurMode": "edgeOnly"}))];
+    let (white, middle) = (vec![(ART, PAPER_WHITE)], (30, 30));
+    let light_in_black = vec![(ART, BLACK_INK), (Rect::new(20.0, 20.0, 40.0, 40.0), Color::cmyk(0.0, 0.0, 0.0, 0.3))];
+    for (art, effects, at) in [
+        (white.clone(), &relief, middle),
+        (vec![(ART, BLACK_INK)], &relief, middle),
+        (vec![(ART, Color::cmyk(1.0, 1.0, 0.0, 0.0))], &relief, middle),
+        (vec![(ART, Color::cmyk(0.0, 1.0, 0.0, 0.5))], &relief, middle),
+        (white.clone(), &neon, middle),
+        // Just inside the art's left side, where its edge glows.
+        (white, &glowing, (11, 30)),
+        // Just inside the light square's left side.
+        (light_in_black, &edges, (21, 30)),
+    ] {
+        let [r, g, b, a] = pixel(&filtered(ColorMode::Rgb, &art, effects), at, &opts);
+        assert_eq!(a, 255, "{effects:?} on {art:?}");
+        // The filtered color shown through the CMYK document's inks, as a plain fill.
+        let color = Color::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+        let want = pixel(&filtered(ColorMode::Cmyk, &[(ART, color)], &[]), at, &opts);
+        let got = pixel(&filtered(ColorMode::Cmyk, &art, effects), at, &opts);
+        assert!(near(got, want, 10), "{effects:?} on {art:?}: {got:?}, expected {want:?}");
+    }
+}
+
+/// Chalk & Charcoal without stroke pressure leaves the art as it is, in its own inks.
+#[test]
+fn a_sketch_filter_that_changes_nothing_keeps_the_inks() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let inks = |params: serde_json::Value| {
+        let d = filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[("sketch.chalkCharcoal", params)]);
+        Renderer::new().render_region_inks(&d, d.artboards[0].rect, 1.0, &opts).as_chunks::<4>().0[30 * 60 + 30]
+    };
+    assert_eq!(inks(serde_json::json!({"strokePressure": 0})), [0, 0, 0, 255], "no pressure");
+    assert_eq!(inks(serde_json::json!({"chalkArea": 0, "charcoalArea": 0})), [0, 0, 0, 255], "no chalk or charcoal");
+}
+
+/// A Drop Shadow after a Rasterize and a Sketch filter keeps the filter's picture: the filter reads
+/// the image in both ink planes and in the art's colors, not the plane or the darkened colors the
+/// shadow is made in.
+#[test]
+fn a_shadow_after_a_sketch_filter_keeps_its_tones() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let image = ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72}));
+    let relief = ("sketch.basRelief", serde_json::json!({}));
+    for (ink, shade) in [(BLACK_INK, "color"), (PAPER_WHITE, "darkness")] {
+        let shadow = ("stylize.dropShadow", serde_json::json!({"x": 4.0, "y": 4.0, "blur": 0.0, "opacity": 100.0, "shade": shade}));
+        let draw = |effects: &[_]| pixel(&filtered(ColorMode::Cmyk, &[(ART, ink)], effects), (30, 30), &opts);
+        let want = draw(&[image.clone(), relief.clone()]);
+        let got = draw(&[image.clone(), relief.clone(), shadow]);
+        assert!(near(got, want, 2), "{shade}: {got:?}, expected {want:?}");
+    }
+}
+
+/// A Drop Shadow with Darkness after a Rasterize darkens the shadow and not the object's image.
+#[test]
+fn a_darkness_shadow_leaves_the_rasterized_object_its_own_colors() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let image = ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72}));
+    let shadow = ("stylize.dropShadow", serde_json::json!({"x": 10, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "shade": "darkness"}));
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let draw = |effects: &[_], at| pixel(&filtered(mode, &[(ART, CYAN)], effects), at, &opts);
+        let (got, want) = (draw(&[image.clone(), shadow.clone()], (30, 30)), draw(std::slice::from_ref(&image), (30, 30)));
+        assert!(near(got, want, 2), "{mode:?}: {got:?}, expected {want:?}");
+        let cast = draw(&[image.clone(), shadow.clone()], (55, 55));
+        assert!(cast[3] == 255 && cast[..3].iter().all(|v| *v < 80), "{mode:?}: the shadow is dark: {cast:?}");
+    }
+}
+
+/// The Darkness shadow of a group darkens a member's image by its own amount, not by the amount of
+/// the shadow the member has after its Rasterize.
+#[test]
+fn a_groups_darkness_shadow_is_not_darkened_by_a_members_shadow() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let shadow = |at: i32, darkness: u32| {
+        let params = serde_json::json!({"x": at, "y": at, "blur": 0, "opacity": 100, "mode": "normal", "shade": "darkness", "darkness": darkness});
+        vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true }
+    };
+    let image = vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"useDocumentResolution": false, "resolution": 72}),
+        visible: true,
+    };
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let draw = |member: Vec<vectorcraft_doc::Effect>| {
+            let mut d = filtered(mode, &[(ART, CYAN)], &[]);
+            let layer = d.layers[0].id;
+            let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+            group.appearance.effects.push(shadow(8, 20));
+            Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects = member;
+            pixel(&d, (55, 55), &opts)
+        };
+        let (got, want) = (draw(vec![image.clone(), shadow(-4, 60)]), draw(vec![image.clone()]));
+        assert_eq!(want[3], 255, "{mode:?}: the group's shadow covers the pixel");
+        assert!(near(got, want, 2), "{mode:?}: {got:?}, expected {want:?}");
+    }
+}
+
+/// Repeating a Rasterize, a Sketch filter and a Drop Shadow in one appearance makes a bounded
+/// number of images, not one that doubles with each repeat.
+#[test]
+fn stacked_sketch_filters_and_shadows_make_a_bounded_number_of_images() {
+    let count = 10_u64;
+    let image = ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72}));
+    let relief = ("sketch.basRelief", serde_json::json!({}));
+    let shadow = ("stylize.dropShadow", serde_json::json!({"x": 1, "y": 1, "blur": 0}));
+    let shade = ("stylize.dropShadow", serde_json::json!({"x": 1, "y": 1, "blur": 0, "shade": "darkness", "darkness": 5}));
+    // An image is made once for each color it is drawn in, and the colors below it change only a
+    // few times on the way down the stack.
+    for (step, most) in [(vec![image.clone(), relief, shadow], 2 * count * count * count), (vec![image, shade], 2 * count * count)] {
+        let effects: Vec<_> = (0..count).flat_map(|_| step.clone()).collect();
+        let before = crate::fx::RASTERIZED.get();
+        pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &effects), (30, 30), &RenderOptions::default());
+        let rasters = crate::fx::RASTERIZED.get() - before;
+        assert!(rasters >= count && rasters <= most, "{count} repeats of {} effects used {rasters} rasters", step.len());
+    }
+}
+
+/// Make `n` an empty area type object whose frame, over [`ART`], has `n`'s paint changed by `edit`.
+fn type_frame(n: &mut Node, edit: impl Fn(&mut Appearance)) {
+    let mut paint = Appearance::basic(Paint::solid(BLACK_INK), Paint::None, 0.0);
+    edit(&mut paint);
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(ART) };
+    text.type_path_paint = Some(Box::new(paint));
+    *n = Node::new(n.id, NodeKind::Text(Box::new(text)));
+}
+
+/// Separations Preview shows the dots of a Vector Halftone on an object that also has a Sketch
+/// filter on the visible plates, not in the dots' own color.
+#[test]
+fn halftone_dots_of_sketch_filtered_art_follow_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let halftone = (vectorcraft_effects::addons::halftone::HALFTONE, serde_json::json!({"color": "#ff0000"}));
+    let d = filtered(ColorMode::Cmyk, &[(ART, Color::cmyk(0.0, 0.0, 0.0, 0.7))], &[("sketch.basRelief", serde_json::json!({})), halftone]);
+    let opts = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Magenta".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let shown = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts);
+    let dots: Vec<_> = shown.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).collect();
+    assert!(!dots.is_empty(), "the object has dots");
+    let tinted = dots.iter().find(|p| p[0].abs_diff(p[1]) > 4 || p[1].abs_diff(p[2]) > 4);
+    assert_eq!(tinted, None, "a dot shows its own color on the grayscale plate");
+}
+
+/// Separations Preview shows a Sketch filter's finished grays on the visible plates, on an object,
+/// one of its fills, a group or the frame of area type: the filter does not redraw each plate's tones.
+#[test]
+fn sketch_filters_are_independent_of_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let neutral = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let relief = [("sketch.basRelief", serde_json::json!({}))];
+    let effect = vectorcraft_doc::Effect { id: relief[0].0.into(), params: relief[0].1.clone(), visible: true };
+    let [r, g, b, _] = pixel(&filtered(ColorMode::Rgb, &[(ART, BLACK_INK)], &relief), (30, 30), &neutral);
+    let color = Color::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0);
+    let finished = filtered(ColorMode::Cmyk, &[(ART, color)], &[]);
+    let on_member = |place: &dyn Fn(&mut Node)| {
+        let mut d = filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[]);
+        let layer = d.layers[0].id;
+        let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+        place(Arc::make_mut(&mut group.children_mut().unwrap()[0]));
+        d
+    };
+    for (placement, d) in [
+        ("group", filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &relief)),
+        ("object", on_member(&|n| n.appearance.effects.push(effect.clone()))),
+        ("fill", on_member(&|n| n.appearance.items[0].effects_mut().push(effect.clone()))),
+        ("type frame", on_member(&|n| type_frame(n, |paint| paint.effects.push(effect.clone())))),
+        ("type frame fill", on_member(&|n| type_frame(n, |paint| paint.items[0].effects_mut().push(effect.clone())))),
+    ] {
+        for plate in ["Cyan", "Black"] {
+            let options =
+                RenderOptions { proof: Some(ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }), ..neutral.clone() };
+            let (got, want) = (pixel(&d, (30, 30), &options), pixel(&finished, (30, 30), &options));
+            assert!(near(got, want, 8), "{placement}, {plate}: {got:?}, expected {want:?}");
+        }
+    }
+}
+
+/// Separations Preview shows a Darkness shadow of filtered art on the visible plates: the shadow
+/// of black art holds no cyan, and the shadow of a group darkens the art a member's filter reads.
+#[test]
+fn darkness_shadows_of_sketch_filtered_art_follow_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let on_plate = |plate: &str| RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let shadow = |darkness: u32| {
+        let params = serde_json::json!({"x": 10, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "shade": "darkness", "darkness": darkness});
+        ("stylize.dropShadow", params)
+    };
+    let relief = ("sketch.basRelief", serde_json::json!({}));
+    let at = (55, 55);
+    let got = pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[relief, shadow(0)]), at, &on_plate("Cyan"));
+    let want = pixel(&filtered(ColorMode::Cmyk, &[(ART, BLACK_INK)], &[shadow(0)]), at, &on_plate("Cyan"));
+    assert!(near(got, want, 8), "the cyan plate: {got:?}, expected {want:?}");
+
+    let mut d = filtered(ColorMode::Cmyk, &[(ART, Color::cmyk(0.0, 0.0, 0.0, 0.2))], &[shadow(100)]);
+    let layer = d.layers[0].id;
+    let group = Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]);
+    let stamp = vectorcraft_doc::Effect { id: "sketch.stamp".into(), params: serde_json::json!({}), visible: true };
+    Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects.push(stamp);
+    let [v, _, _, a] = pixel(&d, at, &on_plate("Black"));
+    assert!(a == 255 && v < 128, "the darkened art stamps black: {v} at alpha {a}");
+}
+
 /// The display background is never part of a transparent Bitmap's ink-composition source.
 #[test]
 fn a_cmyk_bitmap_cutoff_is_independent_of_the_display_background() {
@@ -1301,7 +1544,9 @@ fn thumbnail_margins_preserve_translucent_paper() {
 /// Retained contexts keep the profiles they resolved, even after the same registry name is replaced.
 #[test]
 fn retained_profile_contexts_have_distinct_render_keys() {
-    let _serial = super::placed_document::serial();
+    if !super::in_own_process("tests::cmykblend::retained_profile_contexts_have_distinct_render_keys") {
+        return;
+    }
     use vectorcraft_color::cms::{self, Cms, ColorSettings};
     for (rgb, first, second, sample) in [
         (true, cms::DISPLAY_P3, cms::SRGB, Color::rgb(0.2, 0.7, 0.4)),

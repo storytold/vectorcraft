@@ -233,19 +233,21 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
 /// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
 /// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode.
+/// a warped group, also takes that object's opacity and blend mode. A compound shape, a blend or an
+/// envelope that Pathfinder effects leave nothing of gives none.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
-    // A compound shape gives its own paint, not that of the pieces its Pathfinder effects leave, and
-    // none when they leave nothing.
-    let area;
-    let n = if n.is_compound_shape() && n.appearance.effects.iter().any(|e| effects::is_pathfinder(&e.id)) {
-        if effects::member_leaves(Some(d), n, Some(hook)).is_empty() {
-            return None;
-        }
-        let mut plain = n.clone();
-        plain.appearance.effects.retain(|e| !effects::is_pathfinder(&e.id));
-        area = plain;
-        &area
+    let own_effects = n.is_compound_shape() && n.appearance.effects.iter().any(|e| effects::is_pathfinder(&e.id));
+    let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. });
+    if (own_effects || live) && effects::member_leaves(Some(d), n, Some(hook)).is_empty() {
+        return None;
+    }
+    // A compound shape gives its own paint, not that of the pieces its Pathfinder effects leave.
+    let plain;
+    let n = if own_effects {
+        let mut m = n.clone();
+        m.appearance.effects.retain(|e| !effects::is_pathfinder(&e.id));
+        plain = m;
+        &plain
     } else {
         n
     };
@@ -259,7 +261,7 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if !n.is_compound_shape() => {
             children.iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
-        NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
+        NodeKind::SymbolInstance { .. } => effects::member_leaves_in_own_paint(Some(d), n, Some(hook)).last().map(style_of),
         _ => {
             let mut lv = vec![];
             pf_leaves(d, n, &mut lv);

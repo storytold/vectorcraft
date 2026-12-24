@@ -2442,6 +2442,61 @@ fn a_nested_pathfinder_effect_applies_before_the_one_around_it() {
     }
 }
 
+/// A clip group's own Pathfinder effect does nothing: its clipping path and the art it clips take
+/// part whole in the operation around it.
+#[test]
+fn a_nested_clip_groups_own_pathfinder_effect_does_nothing() {
+    let mut nested = nested_subtract();
+    nested.kind = NodeKind::Group { children: nested.children().unwrap().clone(), clip: true };
+    assert!(!has_pathfinder(&nested));
+    let (got, _) = combined(vec![Arc::new(nested), sq(3, 3.0, Color::BLACK)], "pathfinder.add");
+    // 0 to 15. Its Subtract would leave 0 to 5, which makes 130 with the square from 3 to 13.
+    assert!((got - 150.0).abs() < 0.01, "{got}");
+}
+
+/// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke
+/// when its geometry effects are evaluated: its own Pathfinder effect does not run there either.
+#[test]
+fn a_nested_clip_group_with_stroked_type_does_not_run_its_pathfinder_effect() {
+    let nested = |subtract: bool| {
+        let mut text = type_h();
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+        }
+        let art = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), black());
+        let mut clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
+        clip.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 20})));
+        if subtract {
+            clip.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
+        }
+        clip
+    };
+    let mut painted = nested(true);
+    crate::reshape::paint_type_clip(None, &mut painted);
+    assert!(crate::reshape::painted_clip_inner(&painted).is_some(), "the stroke is art beside the clip");
+    assert!(!has_pathfinder(&painted));
+    for subtract in [false, true] {
+        // The whole rectangle, which holds the letter and its stroke. The Subtract would leave less.
+        let (got, _) = combined(vec![Arc::new(nested(subtract))], "pathfinder.add");
+        assert!((got - 20_000.0).abs() < 0.5, "subtract {subtract}: {got}");
+    }
+}
+
+/// Past the limits of a live Pathfinder, the members of a nested group with an effect take part
+/// with their own shapes.
+#[test]
+fn a_nested_pathfinder_effect_past_its_limits_takes_part_as_its_members() {
+    let within = member_leaves(None, &crossing_bars(4, "pathfinder.subtract"), None);
+    // The back bar, 2 by 16, less the four bars that cross it.
+    let left: f64 = within.iter().map(area).sum();
+    assert!((left - 16.0).abs() < 0.01, "{left}");
+    let bars = crossing_bars(130, "pathfinder.subtract");
+    let past = member_leaves(None, &bars, None);
+    assert_eq!(past.len(), 260);
+    assert!(past.iter().zip(bars.children().unwrap()).all(|(a, b)| a.path_data() == b.path_data()));
+}
+
 /// The nested operation runs before the geometry effects of its group: the effect moves what the
 /// operation leaves.
 #[test]
@@ -2469,11 +2524,38 @@ fn a_nested_pathfinder_effect_that_leaves_nothing_takes_part_without_area() {
         (vec![square(), nothing()], "pathfinder.minusBack", 0.0),
         (vec![square(), nothing()], "pathfinder.subtract", 100.0),
         (vec![square(), nothing()], "pathfinder.add", 100.0),
+        // The front member crops the others.
+        (vec![square(), sq(4, 0.0, Color::BLACK), nothing()], "pathfinder.crop", 0.0),
+        (vec![square(), Arc::new(Node::group(NodeId(12), vec![sq(4, 0.0, Color::BLACK), nothing()]))], "pathfinder.crop", 0.0),
+        (vec![square(), nothing(), sq(4, 0.0, Color::BLACK)], "pathfinder.crop", 100.0),
     ] {
         let (got, _) = combined(members, op);
         assert!((got - want).abs() < 0.01, "{op}: {got}, not {want}");
     }
     assert!(member_leaves(None, &nothing(), None).is_empty());
+}
+
+/// A symbol instance whose symbol holds an operation that leaves nothing takes part as a shape
+/// without area, with or without a geometry effect of its own or of a group around it.
+#[test]
+fn an_instance_of_an_operation_that_leaves_nothing_takes_part_without_area() {
+    let moved = |n: Node| Arc::new(with_effect(n, effect("distort.transform", serde_json::json!({"moveH": 5}))));
+    let instance = || Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf: craft_geom::Affine::IDENTITY });
+    let hook: OutlineHook = &|n| {
+        matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| {
+            let g = Node::group(NodeId(12), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+            Node::group(NodeId(13), vec![Arc::new(with_effect(g, effect("pathfinder.intersect", serde_json::json!({}))))])
+        })
+    };
+    for (case, member) in [
+        ("plain", Arc::new(instance())),
+        ("moved", moved(instance())),
+        ("in a moved group", moved(Node::group(NodeId(14), vec![Arc::new(instance())]))),
+    ] {
+        let g = Node::group(NodeId(10), vec![sq(3, 0.0, Color::BLACK), member]);
+        let out = pathfinder_children(None, &with_effect(g, effect("pathfinder.intersect", serde_json::json!({}))), Some(hook)).unwrap();
+        assert!(out.is_empty(), "{case}: {out:?}");
+    }
 }
 
 /// A nested Pathfinder group without visible geometry takes no part in the operation around it.
@@ -2803,20 +2885,55 @@ fn a_nested_compound_shapes_outline_takes_part_as_its_outlines() {
 }
 
 /// An effect that leaves nothing of a compound shape's area, or nothing its fills paint, makes it
-/// take part without area: Crop, which has nothing below the area to crop, and Divide with Remove
-/// Unpainted Artwork on a compound shape without a fill.
+/// take part without area: Crop, which has nothing below the area to crop, and Divide or Outline with
+/// Remove Unpainted Artwork on a compound shape without a visible fill that has a paint.
 #[test]
 fn a_nested_compound_shape_its_effect_leaves_nothing_of_takes_part_without_area() {
     let mut unfilled = framed_shape("pathfinder.divide", serde_json::json!({"removeUnpainted": true}));
     unfilled.appearance.items = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).items;
     let moved = with_effect(framed_shape("pathfinder.crop", serde_json::json!({})), effect("distort.transform", serde_json::json!({"moveH": 2})));
-    let gone = [framed_shape("pathfinder.crop", serde_json::json!({})), unfilled, moved];
+    // Only a visible fill that has a paint keeps the pieces and outlines.
+    let hidden_fill = |id: &str| {
+        let mut shape = framed_shape(id, serde_json::json!({"removeUnpainted": true}));
+        assert!(!takes_part_without_area(&shape), "{id}: its fill paints");
+        let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        fill.visible = false;
+        shape.appearance.items = vec![AppearanceItem::Fill(fill)];
+        shape
+    };
+    let mut no_paint = framed_shape("pathfinder.outline", serde_json::json!({"removeUnpainted": true}));
+    no_paint.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::None))];
+    let gone = [
+        framed_shape("pathfinder.crop", serde_json::json!({})),
+        unfilled,
+        moved,
+        hidden_fill("pathfinder.divide"),
+        hidden_fill("pathfinder.outline"),
+        no_paint,
+    ];
     for (k, gone) in gone.into_iter().enumerate() {
         assert!(takes_part_without_area(&gone), "member {k}");
         let gone = Arc::new(gone);
         assert_eq!(combined(vec![sq(1, 0.0, Color::BLACK), gone.clone()], "pathfinder.intersect"), (0.0, None), "member {k}");
         let (got, _) = combined(vec![sq(1, 0.0, Color::BLACK), gone], "pathfinder.subtract");
         assert!((got - 100.0).abs() < 0.01, "member {k}: {got}");
+    }
+}
+
+/// Crop crops to the front shape alone: the whole area of a compound shape of two squares apart, and
+/// one of the two squares that its own Divide effect leaves, as with the squares of a group.
+#[test]
+fn crop_takes_each_shape_a_nested_compound_shapes_effect_leaves_as_its_own() {
+    let bar = || Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(-5.0, 2.0, 35.0, 4.0)), black()));
+    let mut shape = Node::group(NodeId(11), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+    shape.extras_mut().compound_shape = true;
+    let divided = with_effect(shape.clone(), effect("pathfinder.divide", serde_json::json!({})));
+    let mut group = divided.clone();
+    group.extras_mut().compound_shape = false;
+    for (front, want, width) in [(shape, 40.0, 30.0), (divided, 20.0, 10.0), (group, 20.0, 10.0)] {
+        let (got, bounds) = combined(vec![bar(), Arc::new(front)], "pathfinder.crop");
+        assert!((got - want).abs() < 0.01, "{got}, not {want}");
+        assert!((bounds.unwrap().width() - width).abs() < 0.01, "{bounds:?}");
     }
 }
 
@@ -3503,6 +3620,31 @@ fn a_filled_group_in_an_envelope_paints_the_instances_in_it() {
     assert_eq!(painted_leaves(&in_an_envelope(filled_group_with_instance())), [(NodeId(6), 2), (NodeId(7), 2)]);
 }
 
+/// The same for an instance in the art of another symbol, also when the hook gives the art of the
+/// inner instance as a path and not as a group.
+#[test]
+fn a_filled_group_in_an_envelope_paints_the_nested_instances_in_it() {
+    let instance =
+        |id: u64, symbol: &str| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY }));
+    let filled = Arc::new(with_green_fill(Node::group(NodeId(11), vec![sq(6, 0.0, Color::BLACK), instance(3, "outer")])));
+    for grouped in [true, false] {
+        let hook = |n: &Node| {
+            let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+            let square = sq(7, 20.0, Color::rgb(1.0, 0.0, 0.0));
+            Some(match (symbol.as_str(), grouped) {
+                ("outer", _) => Node::group(n.id, vec![instance(5, "inner")]),
+                (_, true) => Node::group(n.id, vec![square]),
+                (_, false) => (*square).clone(),
+            })
+        };
+        let got: Vec<(NodeId, usize)> = operands(&in_an_envelope(filled.clone()), Some(&hook))
+            .iter()
+            .map(|l| (l.id, l.appearance.items.iter().filter(|i| paints(i)).count()))
+            .collect();
+        assert_eq!(got, [(NodeId(6), 2), (NodeId(7), 2)], "the inner art as a group: {grouped}");
+    }
+}
+
 /// The own fill of a group around an envelope, or around a group with a Pathfinder effect, does not
 /// paint the instances in there: the canvas leaves them out ([`member_shapes`]).
 #[test]
@@ -3805,6 +3947,24 @@ fn a_nested_mix_past_its_budget_takes_part_as_its_members_as_drawn() {
     assert_eq!(look(member_leaves(None, &mix, None)), (own, plain));
 }
 
+/// A compound shape in a nested mix past the budget has only its own fill when the evaluation asks for
+/// that, without the stroke of its Outline effect.
+#[test]
+fn a_nested_mix_past_its_budget_keeps_the_own_paint_of_a_compound_shape() {
+    let mut mix = crossing_bars(130, "pathfinder.hardMix");
+    let mut shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+    shape.id = NodeId(1000);
+    mix.children_mut().unwrap().push(Arc::new(shape));
+    for (lv, strokes) in [(member_leaves(None, &mix, None), 1), (member_leaves_in_own_paint(None, &mix, None), 0)] {
+        let outlines: Vec<&Node> = lv.iter().filter(|l| l.id == NodeId(1000)).collect();
+        assert_eq!(outlines.len(), 2, "the outer outline and the hole's");
+        for l in outlines {
+            assert_eq!(l.appearance.items.iter().filter(|i| i.is_fill() && paints(i)).count(), 1, "the compound shape's fill");
+            assert_eq!(l.appearance.items.iter().filter(|i| !i.is_fill() && paints(i)).count(), strokes, "Outline's stroke");
+        }
+    }
+}
+
 /// A plain stroke of a nested group beside an offset fill on its side of the contents goes with a
 /// plain fill on the other side when an effect gives the member another shape.
 #[test]
@@ -3941,10 +4101,10 @@ fn crop_cuts_to_the_front_member_of_a_filled_group() {
     }
 }
 
-/// An object that its own effects leave nothing of is not the one that Crop cuts to, in a nested
-/// group with a fill of its own or in front of that group.
+/// Crop leaves nothing when the effects of the frontmost object leave nothing of it, in a nested group
+/// with a fill of its own or in front of that group. Behind another object, it does not count.
 #[test]
-fn crop_skips_a_front_member_that_effects_empty() {
+fn crop_leaves_nothing_when_effects_empty_the_front_member() {
     let back = Arc::new(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), black()));
     let inset = || effect("path.offsetPath", serde_json::json!({"offset": -10}));
     let object = Arc::new(with_effect((*sq(3, 20.0, Color::BLACK)).clone(), inset()));
@@ -3953,7 +4113,7 @@ fn crop_skips_a_front_member_that_effects_empty() {
         with_green_fill(Node::group(NodeId(11), members))
     };
     for empty in [object, sq_with_fill_effect(3, 20.0, inset())] {
-        // The fill of a group of that object alone is art, and the group is no object to cut to.
+        // The fill of a group of that object alone is no object to cut to.
         let alone = Arc::new(with_green_fill(Node::group(NodeId(12), vec![empty.clone()])));
         for (name, filled, front) in [
             ("in the group", group(Some(empty.clone())), None),
@@ -3961,7 +4121,9 @@ fn crop_skips_a_front_member_that_effects_empty() {
             ("in a filled group in front of it", group(None), Some(alone)),
         ] {
             for n in with_item_slots(&filled) {
-                let members = [back.clone(), Arc::new(n)].into_iter().chain(front.clone()).collect();
+                let mut members: Vec<Arc<Node>> = [back.clone(), Arc::new(n)].into_iter().chain(front.clone()).collect();
+                assert_eq!(combined(members.clone(), "pathfinder.crop"), (0.0, None), "{name}");
+                members.push(sq(4, 5.0, Color::BLACK));
                 let (got, bounds) = combined(members, "pathfinder.crop");
                 let b = bounds.unwrap();
                 assert!((got - 100.0).abs() < 0.01 && (b.x0 - 5.0).abs() < 0.01 && (b.x1 - 15.0).abs() < 0.01, "{name}: {got} {b:?}");

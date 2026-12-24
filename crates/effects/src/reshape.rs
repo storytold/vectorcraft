@@ -1840,10 +1840,23 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 
 /// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
 /// that hold several instances of others multiply at each level, which the depth limit does not stop.
+/// The second field says that the evaluation gives the shapes of a compound shape its own fills and
+/// strokes alone ([`SymbolNodes::own_paint`]).
 #[derive(Debug, Default)]
-pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
+pub(crate) struct SymbolNodes(std::cell::Cell<u64>, bool);
 
 impl SymbolNodes {
+    /// The budget of an evaluation in which the shapes that a compound shape's Pathfinder effects leave
+    /// have only the compound shape's own fills and strokes, without the stroke of Outline.
+    pub(crate) fn own_paint() -> Self {
+        SymbolNodes(std::cell::Cell::default(), true)
+    }
+
+    /// Is this the budget of an evaluation that [`SymbolNodes::own_paint`] describes?
+    pub(crate) fn takes_own_paint(&self) -> bool {
+        self.1
+    }
+
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
     pub(crate) fn restart_with(&self, left: u64) {
         self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
@@ -1914,13 +1927,14 @@ pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNo
     resolved(None, art, outline, nodes, &[symbol.to_string()])
 }
 
-/// Take [`vectorcraft_doc::NodeExtras::instance_art`] off `n` and the groups in it.
+/// Take [`vectorcraft_doc::NodeExtras::instance_art`] off `n` and the objects in it: the art of an
+/// instance can be a single path.
 fn unmark_instances(n: &mut Node) {
     if n.extras().instance_art {
         n.extras_mut().instance_art = false;
     }
     for c in n.children_mut().into_iter().flatten() {
-        if c.children().is_some() {
+        if c.extras().instance_art || c.children().is_some() {
             unmark_instances(Arc::make_mut(c));
         }
     }
@@ -2297,12 +2311,11 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// art inside the clip, and its strokes as art paint over it, outside the clip. Each part is the
 /// type's art with only those fills or strokes, their own geometry effects applied. With frame
 /// artwork or character strokes, `n` becomes a group (keeping its id, name, visibility and
-/// transparency) that holds a clip group
-/// of the clipping path, the character fills and the other members, with `n`'s id, then the strokes.
-/// Frame artwork paints before that clip group; a
-/// clipping layer keeps its ruler guides last. [`knockout_inside`] sets the Knockout Group of both,
-/// and [`painted_clip_inner`] finds that clip group. The other members stay as they are. Hidden
-/// type paints nothing.
+/// transparency, but not a clip group's own Pathfinder effects, which do not run) that holds a clip
+/// group of the clipping path, the character fills and the other members, with `n`'s id, then the
+/// strokes. Frame artwork paints before that clip group; a clipping layer keeps its ruler guides
+/// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
+/// clip group. The other members stay as they are. Hidden type paints nothing.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     let Some(first) = n.children().and_then(|ch| ch.first()).filter(|_| n.clips()) else { return };
     if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
@@ -2320,6 +2333,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
             *children = background.into_iter().chain(guides).collect();
         }
         n.set_clips(false);
+        drop_clip_group_pathfinder(n);
         return;
     };
     let art = |part: Option<Node>| part.and_then(|p| as_art(doc, &p, None)).map(Arc::new);
@@ -2340,6 +2354,16 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut n.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
+    }
+    drop_clip_group_pathfinder(n);
+}
+
+/// Remove the Pathfinder effects of `n`, a clip group that [`paint_type_clip`] made a plain group:
+/// they do not run on a clip group ([`crate::has_pathfinder`]), so they must not run over its parts.
+/// Those of a clipping layer stay, since they run on the layer.
+fn drop_clip_group_pathfinder(n: &mut Node) {
+    if matches!(n.kind, NodeKind::Group { .. }) && n.appearance.effects.iter().any(|e| crate::is_pathfinder(&e.id)) {
+        n.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
     }
 }
 
@@ -3071,6 +3095,29 @@ pub(crate) fn geometry_effects(n: &Node) -> Vec<&Effect> {
 /// is listed by its index in `owner`, the effect list `fx` was taken from ([`reshape_leaves_apart`]).
 pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
     reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false), doc);
+}
+
+/// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`: each effect takes its reference
+/// box from `drawn`, which the effects before it reshaped the same way, on a budget of its own, or
+/// from `art` once those left nothing of `drawn`.
+pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
+    let copy_whole = copies_whole(art);
+    let mut used = art_cost(art);
+    let max = Budget::EFFECTS.at_least(used);
+    let wholes = HashMap::new();
+    let strict = crate::requires_whole_effects();
+    for (i, e) in fx.iter().enumerate() {
+        let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
+        let params = merged_params(&e.id, &e.params);
+        let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
+        let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
+        if !step.run(art, max, &mut used, copy_whole, None, false, 0).complete() && strict {
+            crate::note_incomplete_effect();
+        }
+        if i + 1 < fx.len() {
+            reshape_leaves(&mut drawn, &[e], owner, doc);
+        }
+    }
 }
 
 /// [`reshape_leaves`], and how gradients that paint the art as a whole (a group's own fills and
