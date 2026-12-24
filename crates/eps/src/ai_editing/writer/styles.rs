@@ -20,6 +20,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextObject,
 };
 
+use super::copies::long_text;
 use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
@@ -1140,10 +1141,10 @@ impl Writer<'_> {
     /// a placed file with its path, folder and preview; type as the text object of its story,
     /// `typed`), its name, opacity mask and visibility variables and, for type, text variables; then
     /// `1 (name) XW`.
-    /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
-    /// room for them, nothing is written (false), and the object counts neither as written with its
-    /// graphic style nor as written with a brush on its stroke. An image written as an image takes
-    /// one of the reader's checks ([`Self::check_left`]).
+    /// The look's group, the object itself and in a copy of art the style's name are counted first
+    /// ([`Self::take_art`]): without room for them, nothing is written (false), and the object counts
+    /// neither as written with its graphic style nor as written with a brush on its stroke. An image
+    /// written as an image takes one of the reader's checks ([`Self::check_left`]).
     fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, typed: Option<&StyledType>) -> bool {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -1151,7 +1152,7 @@ impl Writer<'_> {
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
             _ => typed.map_or(0, |typed| texts::stub_objects(&typed.text)),
         };
-        if !self.take_objects(1 + own) {
+        if !self.take_art(1 + own, long_text(name.len())) {
             return false;
         }
         // Type's dictionary finds its own variables, text variables among them ([`Self::bound_type`]).

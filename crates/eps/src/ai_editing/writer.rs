@@ -37,7 +37,8 @@ pub(super) use brushes::BRUSHES;
 pub(super) use copies::instance_ids;
 #[cfg(test)]
 pub(super) use copies::{
-    COPIED_ANCHOR_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, PIECES_MADE, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
+    COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
+    TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
@@ -96,7 +97,7 @@ const GROUPED_LAYER: &str =
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, and copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -264,14 +265,22 @@ pub(super) struct Writer<'a> {
     /// The anchors and bytes of text of the paths and type made for copies and left out for
     /// [`Self::max_copied_anchors`].
     refused_anchors: usize,
+    /// The bytes of the changes of live instances in copies that were serialized and didn't fit
+    /// ([`Self::refuse_text`]).
+    refused_texts: usize,
     /// The anchors and bytes of text of the copies made, the anchors of the outlines made of their
-    /// type, and the objects of the pieces of brushes among them, written or not
-    /// ([`Self::copy_left_out`], [`Self::outlines_made`]).
+    /// type, the bytes of the long texts of their images, and the objects of the pieces of brushes among
+    /// them, written or not ([`Self::copy_left_out`], [`Self::outlines_made`],
+    /// [`Self::image_text_made`]).
     made_anchors: usize,
     /// The boxes of the symbols' art, once objects are measured ([`Self::cut_away`]).
     symbol_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// The most anchors of copies written ([`copies::MAX_COPIED_ANCHORS`]).
     max_copied_anchors: usize,
+    /// The bytes of the names written for objects and layers in such copies ([`Self::name_in_room`]),
+    /// and the most of them ([`copies::MAX_COPIED_NAMES`]).
+    copied_names: usize,
+    max_copied_names: usize,
     /// The document's symbol instances ([`copies::instance_ids`]).
     pub(super) instances: HashSet<NodeId>,
     /// What the symbols and patterns whose definitions didn't fit fell short of, by name
@@ -575,9 +584,12 @@ impl<'a> Writer<'a> {
             copied_anchors: 0,
             definition_copied_anchors: 0,
             refused_anchors: 0,
+            refused_texts: 0,
             made_anchors: 0,
             symbol_boxes: None,
             max_copied_anchors: copies::copied_anchor_limit(),
+            copied_names: 0,
+            max_copied_names: copies::copied_name_limit(),
             instances: HashSet::new(),
             short_symbols: HashMap::new(),
             short_patterns: HashMap::new(),
@@ -818,7 +830,7 @@ impl<'a> Writer<'a> {
         }
         let flag = |b: bool| u8::from(b);
         let dim = dim_images.unwrap_or(50);
-        let name = n.name.as_deref().unwrap_or("Layer");
+        let name = n.name.as_deref().filter(|s| self.name_in_room(s)).unwrap_or("Layer");
         // Ruler guides are kept in the document's native copy only.
         let children: Vec<Arc<Node>> = children.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
         let children = &children;
@@ -1277,10 +1289,11 @@ impl<'a> Writer<'a> {
     /// gets an XML id and an empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an
     /// opacity mask (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first,
     /// see [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
-    /// [`blends`]). False when `n` has an opacity mask that is left out: nested too deep, or its art
-    /// doesn't fit.
+    /// [`blends`]). In a copy of art there may be no room for the name ([`Self::name_in_room`]); `n` is
+    /// then written as an object without one. False when `n` has an opacity mask that is left out:
+    /// nested too deep, or its art doesn't fit.
     fn dictionary(&mut self, n: &Node) -> bool {
-        let name = n.name.as_deref().filter(|s| !s.is_empty());
+        let name = n.name.as_deref().filter(|s| !s.is_empty() && self.name_in_room(s));
         let moved = std::mem::take(&mut self.wrap_moved);
         let wrap = n.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look && !moved);
         let placed = std::mem::take(&mut self.placed);
@@ -1535,7 +1548,8 @@ impl<'a> Writer<'a> {
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
         let (fill, stroke, xy) = painted.unwrap_or((None, None, Xy::of(first)));
         let painted_before = self.painted;
-        if !self.take_art(clip_object_count(&subpaths, fill, stroke), copies::anchor_count(subpaths.iter().copied())) {
+        let anchors = copies::anchor_count(subpaths.iter().copied()).saturating_add(self.look_text(fill, stroke));
+        if !self.take_art(clip_object_count(&subpaths, fill, stroke), anchors) {
             return;
         }
         if fill.is_none() && stroke.is_none() {
@@ -2037,7 +2051,11 @@ impl<'a> Writer<'a> {
     /// points and painting operator (`*u` … `*U` around several).
     fn plain_object(&mut self, path: &PathData, rule: FillRule, fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>, xy: Xy) {
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-        if subpaths.is_empty() || !self.take_art(object_count(subpaths.len()), copies::anchor_count(subpaths.iter().copied())) {
+        if subpaths.is_empty() {
+            return;
+        }
+        let anchors = copies::anchor_count(subpaths.iter().copied()).saturating_add(self.look_text(fill, stroke));
+        if !self.take_art(object_count(subpaths.len()), anchors) {
             return;
         }
         self.paint_state(fill, stroke, xy, rule);

@@ -13,6 +13,7 @@ use vectorcraft_color::{Color, Paint, cms};
 use vectorcraft_doc::source_icc::SampleProfile;
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
 
+use super::copies::link_text;
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
 
@@ -357,6 +358,11 @@ impl Writer<'_> {
         doc.image_blob(im).and_then(|b| self.samples(b)).is_some()
     }
 
+    /// Whether a linked image is written as a placed file where the art is being written ([`Self::image`]).
+    pub(super) fn places_links(&self) -> bool {
+        !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol
+    }
+
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in version 14 data, in a part of the
     /// data written on `%_` lines (other than a styled object's copy on the layers,
@@ -372,7 +378,7 @@ impl Writer<'_> {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
-        let placed = im.link.is_some() && !self.v14 && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+        let placed = im.link.is_some() && self.places_links();
         let colorized = match (&read, blob) {
             (Some(read), Some(blob)) => self.colorized(n, blob, read, placed),
             _ => None,
@@ -390,7 +396,12 @@ impl Writer<'_> {
         }
         // The image, and where it is cut, the clipping group and its clipping path.
         let (clipping, anchors) = self.clip.as_ref().map_or((0, 0), |c| (Self::cut_objects(c), super::copies::anchor_count(&c.subpaths)));
-        if !self.take_art(1 + clipping, anchors) {
+        // The texts written with it: the file's path and folder, and the color of an ink image or a mask.
+        let file = im.link.as_ref().filter(|_| placed).map_or(0, link_text);
+        let color = n.extras().colorize.as_deref().filter(|_| !matches!(samples.form, Form::Plain)).map_or(0, |p| self.paint_text(p));
+        let text = file.saturating_add(color);
+        self.image_text_made(text);
+        if !self.take_art(1 + clipping, anchors.saturating_add(text)) {
             return false;
         }
         if *deep {
