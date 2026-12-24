@@ -915,7 +915,10 @@ impl<'a> Writer<'a> {
         }
         let outer = std::mem::replace(&mut self.widened, copies);
         self.state(false, false);
+        // The pieces are a level deeper than the clipping group.
+        self.depth += 1;
         self.clip_group(&children, Xy::PLAIN);
+        self.depth -= 1;
         self.widened = outer;
     }
 
