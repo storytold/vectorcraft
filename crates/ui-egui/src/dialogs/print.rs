@@ -2607,7 +2607,6 @@ mod plate_cache_tests {
             .sum()
     }
 
-    /// Done checks the settings without decoding the images that nothing has tried to decode.
     #[test]
     fn sizes_saved_in_macos_follow_the_other_papers_before_custom() {
         for (driver, first) in [("", Media::LABELS[0]), ("*PaperDimension CR80/CR80 Card: \"153 243\"\n", "CR80 Card")] {
@@ -2619,6 +2618,7 @@ mod plate_cache_tests {
         }
     }
 
+    /// Done checks the settings without decoding the images that nothing has tried to decode.
     #[test]
     fn done_keeps_the_settings_without_decoding_the_images() {
         use super::super::tests_print::{hold_confirmation, print_with_manual_jobs, pump, set};
