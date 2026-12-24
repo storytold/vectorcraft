@@ -198,6 +198,9 @@ pub(super) struct Scratch {
     /// them: scaling their distances by one factor doesn't draw them as the canvas does.
     pub(super) effects_follow_axes: bool,
     preserve_strokes: bool,
+    /// A group, layer or live object around the art being converted draws 3D effects in Rendered mode
+    /// as shaded faces ([`draws_faces`]).
+    faces: bool,
     /// Fresh ids of nodes whose appearance could not be baked before bending in the current live object.
     failed_bakes: BTreeSet<NodeId>,
     /// The art being converted is in the clipping path of a clip group or clipping layer.
@@ -222,6 +225,8 @@ pub(super) struct Scratch {
 #[derive(Default)]
 struct ImageAlpha {
     checked: BTreeSet<String>,
+    /// The keys of the images checked by the pixels they hold themselves ([`Self::extend_made`]).
+    made: BTreeSet<String>,
     #[cfg(test)]
     scanned: usize,
 }
@@ -244,6 +249,26 @@ impl ImageAlpha {
                     keys.insert(key.clone());
                 }
             }
+        }
+    }
+
+    /// [`Self::extend`] for the images in `art` with pixels of their own, except the color glyphs of
+    /// type in it.
+    fn extend_made(&mut self, art: &Node, o: &mut FlattenOptions, classify: &mut dyn FnMut(&ImageBlob) -> bool) {
+        let Some(keys) = &mut o.no_transparency else { return };
+        // Each object with whether it is a piece of outlined type. An inline graphic is not.
+        let mut pending = vec![(art, false)];
+        while let Some((n, in_type)) = pending.pop() {
+            let in_type = (in_type || n.extras().type_outlines) && !n.extras().inline_art;
+            if let NodeKind::Image(im) = &n.kind
+                && !in_type
+                && let Some(blob) = &im.pixels
+                && self.made.insert(im.key.clone())
+                && classify(blob)
+            {
+                keys.insert(im.key.clone());
+            }
+            pending.extend(n.children().into_iter().flatten().map(|c| (c.as_ref(), in_type)));
         }
     }
 }
@@ -275,6 +300,7 @@ impl Scratch {
             inspecting: false,
             effects_follow_axes: false,
             preserve_strokes: false,
+            faces: false,
             failed_bakes: BTreeSet::new(),
             clipping: false,
             clip_refused: false,
@@ -293,6 +319,14 @@ impl Scratch {
         self.alpha.extend(&self.doc, &mut self.o, see_through);
     }
 
+    /// Classify the images in `art` that hold their own pixels, as the 3D effects in it make them:
+    /// the document has no entry for these.
+    fn note_made_images(&mut self, art: Option<&Node>) {
+        if let Some(art) = art {
+            self.alpha.extend_made(art, &mut self.o, &mut see_through);
+        }
+    }
+
     /// Prepare art for inspection or raster coverage with shared resources and expansion budget.
     /// Open decorated placements here; planning keeps them as single objects.
     /// Keep strokes as paths under live parents and where they supply clipping geometry.
@@ -301,6 +335,15 @@ impl Scratch {
         (self.preparing, self.preserve_strokes) = (true, preserve_strokes);
         let art = self.plain(n);
         (self.preparing, self.preserve_strokes) = previous;
+        art
+    }
+
+    /// [`Self::prepared_art`] under objects that draw 3D effects as shaded faces with `faces`
+    /// ([`draws_faces`]).
+    pub(super) fn prepared_art_under(&mut self, n: &Node, preserve_strokes: bool, faces: bool) -> Node {
+        let previous = std::mem::replace(&mut self.faces, faces);
+        let art = self.prepared_art(n, preserve_strokes);
+        self.faces = previous;
         art
     }
 
@@ -350,12 +393,14 @@ impl Scratch {
     }
 
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
-    /// layers around it that isolation leaves out.
+    /// layers around it that isolation leaves out, and with their effects' use of 3D art
+    /// ([`draws_faces`]).
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
-        let previous = (self.ancestor_opacity, self.parent_knockout);
+        let previous = (self.ancestor_opacity, self.parent_knockout, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
+        self.faces = around_draws_faces(source, root);
         let plain = self.plain_in(n, output);
-        (self.ancestor_opacity, self.parent_knockout) = previous;
+        (self.ancestor_opacity, self.parent_knockout, self.faces) = previous;
         plain
     }
 
@@ -715,9 +760,14 @@ impl Scratch {
             }
         }
         let mut failed_bakes = None;
+        let faces = self.faces || draws_faces(n);
         let made = match &n.kind {
             NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
-            NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
+            NodeKind::Text(_) => {
+                let made = outlined_text_as_drawn(&self.doc, n, faces);
+                self.note_made_images(made.as_ref());
+                made
+            }
             NodeKind::SymbolInstance { .. } => {
                 if self.symbol_nodes_left == 0 {
                     return n.clone();
@@ -726,7 +776,7 @@ impl Scratch {
                 // strokes, effects, pattern tiles and unlinked masks of the symbol's art go along.
                 let effect_scale = effects::effect_reach(self.placed_xf);
                 let in_file = art_in_file(n, self.placed_xf, effect_scale);
-                let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n));
+                let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n), faces);
                 let mut count = art.as_ref().map_or(0, |art| art.count_with_masks() as u64);
                 if in_file.is_some()
                     && let Some(group) = &mut art
@@ -760,6 +810,7 @@ impl Scratch {
                     // The instance's own mask is already placed.
                     group.extras_mut().mask = n.extras().mask.clone();
                 }
+                self.note_made_images(made.as_ref());
                 made
             }
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
@@ -821,6 +872,8 @@ impl Scratch {
             None => n.clone(),
         };
         let previous = self.preserve_strokes;
+        let outer_faces = self.faces;
+        self.faces = outer_faces || draws_faces(&m);
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
@@ -932,6 +985,7 @@ impl Scratch {
             }
         }
         self.preserve_strokes = previous;
+        self.faces = outer_faces;
         self.clipping = clipping;
         m
     }
@@ -1005,6 +1059,7 @@ impl Scratch {
         if prepare {
             // Resource tiles have their own coordinates and transparency context.
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
+            let faces = std::mem::take(&mut self.faces);
             let ancestor_opacity = std::mem::replace(&mut self.ancestor_opacity, 1.0);
             let parent_knockout = std::mem::take(&mut self.parent_knockout);
             let placed_xf = std::mem::replace(&mut self.placed_xf, Affine::IDENTITY);
@@ -1036,6 +1091,7 @@ impl Scratch {
             self.set_apart(apart);
             self.clipping = clipping;
             self.preserve_strokes = preserve_strokes;
+            self.faces = faces;
             (self.placed_xf, self.in_placed) = (placed_xf, in_placed);
             (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         }
@@ -1162,21 +1218,51 @@ pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
-/// ([`drawn_in_perspective`]).
-pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
+/// ([`drawn_in_perspective`]). Groups in the art that the effects of `n` evaluate give the image of
+/// a member with a 3D effect in Rendered mode, as on the canvas, or its shaded faces with `faces`
+/// ([`draws_faces`]).
+pub(super) fn instance_group_as_drawn(d: &Document, n: &Node, faces: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     if n.projection().is_none() {
-        return instance_group(d, n);
+        return with_three_d_art(faces, || instance_group(d, n));
     }
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| drawn_in_perspective(d, n, Some(&a)))
+    art.and_then(|a| drawn_in_perspective(d, n, Some(&a), faces))
+}
+
+/// Run `f`, which evaluates groups: a member with a 3D effect in Rendered mode gives its image
+/// ([`effects::drawing_three_d_members`]), or its shaded faces with `faces`.
+fn with_three_d_art<T>(faces: bool, f: impl FnOnce() -> T) -> T {
+    if faces { f() } else { effects::drawing_three_d_members(false, f) }
+}
+
+/// Whether a group, layer or live object around object `id` of `d` is one that [`draws_faces`].
+fn around_draws_faces(d: &Document, id: NodeId) -> bool {
+    d.ancestry(id).into_iter().flatten().any(|a| a != id && d.node(a).is_some_and(draws_faces))
+}
+
+/// Whether the art in `n` draws 3D effects in Rendered mode as their shaded faces: `n` reshapes,
+/// combines or extrudes the paths in it, which leaves an image as it is. Transform and Warp effects
+/// reshape images too. Placed documents, blends, repeats and groups with a fill or stroke of their own
+/// draw the objects in them as they are, apart from the effects of a distorted Repeater's boundary.
+pub(super) fn draws_faces(n: &Node) -> bool {
+    let paths_only = |e: &Effect| {
+        e.visible && e.id != "distort.transform" && !e.id.starts_with("warp.") && (effects::is_geometry(&e.id) || effects::is_pathfinder(&e.id))
+    };
+    let distorts = match &n.kind {
+        NodeKind::Envelope { .. } => true,
+        // The effects of a distorted Repeater's boundary apply to its copies.
+        NodeKind::Repeat(r) => r.distorted() && r.boundary().is_some_and(|b| b.appearance.effects.iter().any(paths_only)),
+        _ => false,
+    };
+    distorts || n.is_compound_shape() || effects::has_solid(n) || effects::has_revolve(n) || n.appearance.effects.iter().any(paths_only)
 }
 
 /// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
 /// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
-/// its transparency, opacity mask and raster effects.
-fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    effects::reshape(Some(d), n, symbol_art).map(|mut g| {
+/// its transparency, opacity mask and raster effects. `faces` is that of [`with_three_d_art`].
+fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
+    with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
         g.set_clipping_path(n.is_clipping_path());
         g
     })
@@ -1188,10 +1274,11 @@ pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
 }
 
 /// [`outlined_text`], except that type on a perspective plane becomes the art drawn for it, with
-/// the swatches and symbols of `doc` ([`drawn_in_perspective`]).
-pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
+/// the swatches and symbols of `doc` ([`drawn_in_perspective`]). Its inline graphics have the image
+/// of a member with a 3D effect in Rendered mode, or its shaded faces with `faces` ([`draws_faces`]).
+pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node, faces: bool) -> Option<Node> {
     if n.projection().is_some() {
-        return drawn_in_perspective(doc, n, None);
+        return drawn_in_perspective(doc, n, None, faces);
     }
     outlined_text(n)
 }
@@ -1455,9 +1542,10 @@ pub(crate) fn outline_text_in_place(
 /// of the live object that holds it in a clipping path (`live`).
 fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Node, Node)>, finish: &dyn Fn(&mut Node)) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let faces = text.projection().is_some() && (draws_faces(&text) || around_draws_faces(d, id));
+    let outlined = |d: &mut Document, n: &Node| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, n, faces) } else { None };
     if let Clips::Holder(holder) = clips
-        && let Some(out) =
-            separate_in_place(d, holder, &text, &|d, n| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, n) } else { None }, finish)
+        && let Some(out) = separate_in_place(d, holder, &text, &outlined, finish)
     {
         return Some(out);
     }
@@ -1465,7 +1553,7 @@ fn outline_text_as(d: &mut Document, id: NodeId, clips: Clips, live: Option<(Nod
     let (outlines, from) = match live {
         Some(live) => live,
         None if region => (outlined_clipping_text(&text)?, text),
-        None => (outlined_text_as_drawn(d, &text)?, text),
+        None => (outlined_text_as_drawn(d, &text, faces)?, text),
     };
     let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
     let painted = if region { vec![] } else { vec![outlines.clone()] };
@@ -3463,6 +3551,145 @@ mod tests {
                 effects += c.appearance.effects.len();
             });
             assert_eq!((images, paths > 0, effects), (usize::from(image), !image, 0), "{what}");
+        }
+    }
+
+    /// A group with a Transform and one member, a black square with Extrude, drawn as its image with
+    /// `rendered` and as its shaded faces otherwise.
+    fn group_with_solid(d: &mut Document, rect: Rect, rendered: bool) -> Node {
+        use serde_json::json;
+
+        let mut params = json!({"depth": 60, "position": "isometricTop"});
+        if rendered {
+            params["render"] = json!({"mode": "rendered", "quality": "low"});
+        }
+        let mut solid = black_square(d, rect);
+        solid.appearance.effects.push(Effect { id: "threeD.extrude".into(), params, visible: true });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(solid)]);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+        group
+    }
+
+    fn images_and_paths(n: &Node) -> (usize, usize) {
+        let (mut images, mut paths) = (0, 0);
+        n.walk(&mut |c| {
+            images += usize::from(matches!(&c.kind, NodeKind::Image(_)));
+            paths += usize::from(matches!(&c.kind, NodeKind::Path { .. }));
+        });
+        (images, paths)
+    }
+
+    /// The art of a symbol instance with a Transform, nested in the art of another symbol, holds the
+    /// image of a member in Rendered mode, on a perspective plane and off it, and its see-through
+    /// pixels count where the file has no transparency. Without Rendered mode, and in a group whose
+    /// effects reshape paths only, the member gives its shaded faces.
+    #[test]
+    fn rendered_members_in_a_nested_symbol_draw_their_image() {
+        use serde_json::json;
+        use vectorcraft_doc::{PerspectiveAttachment, Symbol};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        for (what, rendered, on_plane, around, image) in [
+            ("on a plane", true, true, None, true),
+            ("off a plane", true, false, None, true),
+            ("on a plane without Rendered mode", false, true, None, false),
+            ("off a plane without Rendered mode", false, false, None, false),
+            ("on a plane in an offset group", true, true, Some(effect("path.offsetPath", json!({"offset": 2}))), false),
+            ("off a plane in an offset group", true, false, Some(effect("path.offsetPath", json!({"offset": 2}))), false),
+            ("on a plane in a warped group", true, true, Some(effect("warp.arc", json!({"bend": 40}))), true),
+            ("off a plane in a painted group", true, false, None, true),
+        ] {
+            let mut d = Document::new(200.0, 200.0);
+            let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), rendered);
+            d.symbols.push(Symbol { name: "Solid".into(), art: Arc::new(solid.clone()), dynamic: false });
+            let mut nested = instance(&mut d, "Solid");
+            nested.appearance.effects.push(effect("distort.transform", json!({"moveH": 10})));
+            if on_plane {
+                let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+                nested.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+            }
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            if what == "off a plane in a painted group" {
+                holder.appearance = black_square(&mut d, Rect::ZERO).appearance;
+            }
+            holder.appearance.effects.extend(around);
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(holder), dynamic: false });
+            let outer = instance(&mut d, "Outer");
+            let mut sc = Scratch::new(d, FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() });
+
+            let plain = sc.plain(&outer);
+
+            assert!(!holds_instance(&plain), "{what}");
+            let (images, paths) = images_and_paths(&plain);
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "{what}");
+            assert_eq!(draws_image(&plain, sc.o.no_transparency.as_ref().unwrap()), image, "{what}");
+            // Evaluating a group outside the conversion gives the shaded faces.
+            let (images, faces) = images_and_paths(&effects::evaluate_container(Some(&sc.doc), &solid).unwrap());
+            assert_eq!((images, faces > 1), (0, true), "{what}: {faces} faces");
+        }
+    }
+
+    /// A root converted without its layer gives the image of a rendered member in its symbol's art,
+    /// or its shaded faces when the layer has an effect that reshapes paths only.
+    #[test]
+    fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
+        use serde_json::json;
+
+        for (layer_effect, image) in [(None, true), (Some("path.offsetPath"), false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let solid = group_with_solid(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), true);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Solid".into(), art: Arc::new(solid), dynamic: false });
+            let mut root = instance(&mut d, "Solid");
+            root.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+            let layer = d.layers[0].id;
+            let id = root.id;
+            d.insert(Some(layer), 0, root.clone()).unwrap();
+            if let Some(effect) = layer_effect {
+                let params = json!({"offset": 2});
+                d.node_mut(layer).unwrap().appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+            }
+
+            let plain = Scratch::new(d.clone(), Default::default()).plain_root(&root, &d, id, None);
+
+            let (images, paths) = images_and_paths(&plain);
+            assert_eq!((images, paths > 0), (usize::from(image), !image), "{layer_effect:?}");
+        }
+    }
+
+    /// Type on a perspective plane holds the image of an inline graphic's member in Rendered mode.
+    /// Without Rendered mode, and in a group whose effects reshape paths only, the member gives its
+    /// shaded faces.
+    #[test]
+    fn rendered_members_in_an_inline_graphic_draw_their_image_on_a_perspective_plane() {
+        use serde_json::json;
+
+        let (mut s, rect) = crate::tests_persp_select::persp_session();
+        s.execute("perspective.release", &json!({"ids": [rect.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        // The selection is the instance that replaced the square.
+        s.execute("edit.clear", &json!({})).unwrap();
+        let id = s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+        s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+        s.execute("text.insertInline", &json!({"id": id, "at": 5, "symbol": "Box"})).unwrap();
+        for (what, rendered, offset, image) in
+            [("rendered", true, false, true), ("shaded", false, false, false), ("rendered in an offset group", true, true, false)]
+        {
+            let mut d: Document = (*s.doc().unwrap().doc).clone();
+            let solid = group_with_solid(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), rendered);
+            d.symbols.iter_mut().find(|s| s.name == "Box").unwrap().art = Arc::new(solid);
+            let text = d.node(NodeId(id)).unwrap().clone();
+            assert!(text.projection().is_some());
+            let letters = images_and_paths(&outlined_text(&text).unwrap()).1;
+            let mut holder = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+            if offset {
+                holder.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true });
+            }
+
+            let plain = Scratch::new(d, Default::default()).plain(&holder);
+
+            let (images, paths) = images_and_paths(&plain);
+            assert_eq!((images, paths > letters), (usize::from(image), !image), "{what}: {paths} paths, {letters} of letters");
         }
     }
 
