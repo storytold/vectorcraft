@@ -2,7 +2,7 @@ use super::filters::{Cost, Filter, Predictor, Stream, decode, decode_into, encod
 use super::pixels::{Pixels, Spec, by_rows, by_samples, masked, source};
 use super::{
     Affine, Color, DictRef, HashMap, ImageBlob, ImageObject, Inks, Interp, Key, Lexer, Node, NodeId, NodeKind, Obj, Op, OpacityMask, Paint, PsError,
-    Rc, RefCell, Res, Shared, Space, find, matrix_of, process, ps_err,
+    Rc, RefCell, Res, Shared, Space, find, matrix_of, paint_bytes, process, ps_err,
 };
 use kurbo::Shape;
 
@@ -1209,10 +1209,9 @@ impl Interp<'_> {
             }
         };
         // An image mask comes in as a grayscale image of what it paints (black, the rest white).
+        // The art it becomes counts the memory of its copy of the paint, when it becomes any.
         let paint = s.stencil.map(|_| self.g.paint.clone());
-        let paint_bytes = paint.as_ref().map_or(0, crate::import::graphics::paint_bytes);
-        self.spend_bytes(paint_bytes)?;
-        self.keep(paint_bytes)?;
+        self.spend_bytes(paint.as_ref().map_or(0, paint_bytes))?;
         let px_bytes = if paint.is_some() { 1 } else { 4 };
         self.alloc(ow * oh * px_bytes)?;
         *held += ow * oh * px_bytes;
@@ -1426,6 +1425,7 @@ impl Interp<'_> {
     /// Add grayscale image `blob` (`w` × `h` pixels, mapped into user space by `xf`) colorized by
     /// `paint`, which overprints when `overprint` is on, drawn with hard pixels when `pixelated`.
     fn add_colorized_image(&mut self, blob: ImageBlob, (w, h): (u32, u32), xf: Affine, paint: Paint, overprint: bool, pixelated: bool) -> Res {
+        self.keep(paint_bytes(&paint))?;
         let mut node = self.image_node(blob, w, h, xf, pixelated);
         node.extras_mut().colorize = Some(Box::new(paint));
         node.extras_mut().colorize_overprint = overprint;

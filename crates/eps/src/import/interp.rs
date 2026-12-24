@@ -811,7 +811,7 @@ impl<'a> Interp<'a> {
                 // The run the values came from, so they fit.
                 Undo::Items(run, old) => _ = run.write(0, &old),
                 Undo::Bytes(run, old) => _ = run.write(0, &old),
-                Undo::Room(d, room) => d.borrow_mut().shrink_to(room),
+                Undo::Room(d, room) => d.shrink_to(room),
             }
         }
         spare.ops = self.ops_left();

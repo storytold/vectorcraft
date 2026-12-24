@@ -288,6 +288,7 @@ impl Interp<'_> {
         if extent.as_ref().is_some_and(|pts| pts.len() < 3) {
             return Ok(());
         }
+        self.keep(super::paint_bytes(&paint))?;
         if let Some(pts) = extent {
             self.clip_with(polygon(&pts), FillRule::NonZero);
         }

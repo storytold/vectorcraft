@@ -1190,6 +1190,17 @@ fn a_tint_transform_that_makes_too_much_keeps_the_stops_of_the_gradient() {
     }
 }
 
+/// Each copy of a string of 4 MiB counts once against that memory: two of them for each of the seven
+/// colors in the middle fit.
+#[test]
+fn a_string_copied_between_the_stops_of_a_gradient_counts_once() {
+    for middle in ["text 0 def", "<< text 0 >> pop", "text cvx stopped pop", "text { pop exit } forall"] {
+        let program = format!("/text 4194304 string def text 0 (stop ) putinterval {}", shfill_with(&format!("2 {{ {middle} }} repeat")));
+        let r = read(&program);
+        assert!(!r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{middle}: {:?}", r.warnings);
+    }
+}
+
 /// A full dictionary moves all its entries to a larger table for one more, and back for the next
 /// color, so that counts too. The program stops filling it when its table has no room left.
 #[test]

@@ -220,6 +220,15 @@ impl DictRef {
         DictMut { dict: self.0.dict.borrow_mut(), storage: &self.0 }
     }
 
+    /// Make the table smaller again, with room for `room` entries or for those there are when
+    /// they are more, and count only that.
+    pub fn shrink_to(&self, room: usize) {
+        let mut d = self.0.dict.borrow_mut();
+        d.shrink_to(room);
+        uncount_live(self.0.counted.replace(0));
+        self.0.count(d.capacity());
+    }
+
     /// Is `o` this very dictionary?
     pub fn same(&self, o: &Self) -> bool {
         Rc::ptr_eq(&self.0, &o.0)
