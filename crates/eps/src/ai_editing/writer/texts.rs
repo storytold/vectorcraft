@@ -1871,19 +1871,24 @@ mod tests {
     }
 
     /// [`TextDoc::spaced_as_read`] spaces type on a path as the reader does once the file holds its
-    /// spacing as a whole number, at the type's own scale. With dashes aligned to corners, which the
-    /// writer compares at that spacing, the type opens as type wherever it is saved without the warning
-    /// that it is written as its outlines.
+    /// spacing as a whole number, at the type's own scale. With dashes aligned to corners, the writer
+    /// compares the type at that spacing: it is written as its outlines, with a warning, where that
+    /// moves its letters off its look (the tight curve they open up inside), and without the warning it
+    /// opens as one text object that has the stroke, with no look beside it. Type spaced by a whole
+    /// number already opens so on every curve.
     #[test]
     fn type_on_a_path_is_compared_at_the_spacing_it_is_read_with() {
         use vectorcraft_doc::{Appearance, AppearanceItem, Dash, StrokeLayer};
-        let curve = |radius: f64| {
-            let (left, right, top) = (150.0 - radius, 150.0 + radius, 150.0 - radius);
+        // A curve from left to right: over its ends, the letters outside it, or under them (`inside`),
+        // the letters inside it.
+        let curve = |radius: f64, inside: bool| {
+            let (left, right, far) = (150.0 - radius, 150.0 + radius, if inside { 150.0 + radius } else { 150.0 - radius });
             PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
                 kurbo::PathEl::MoveTo((left, 150.0).into()),
-                kurbo::PathEl::CurveTo((left, top).into(), (right, top).into(), (right, 150.0).into()),
+                kurbo::PathEl::CurveTo((left, far).into(), (right, far).into(), (right, 150.0).into()),
             ]))
         };
+        // The objects read back, and whether the save warned that type is written as its outlines.
         let saved = |t: &TextObject, appearance: Appearance| {
             let mut doc = Document::new(300.0, 200.0);
             let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t.clone())));
@@ -1892,28 +1897,38 @@ mod tests {
             doc.insert(Some(layer), usize::MAX, n).unwrap();
             let out = crate::ai_editing::export_ai_editing(&doc, &Default::default()).unwrap();
             let back = crate::ai_alone(&out.program).unwrap().0;
-            let read = back.layers[0].children().unwrap().iter().find_map(|n| match &n.kind {
-                NodeKind::Text(t) => Some((**t).clone()),
-                _ => None,
-            });
-            (read, out.warnings.iter().any(|w| w == super::super::TYPE))
+            (back.layers[0].children().unwrap().to_vec(), out.warnings.iter().any(|w| w == super::super::TYPE))
+        };
+        // Is `read` one text object whose one stroke has dashes aligned to corners?
+        let live = |read: &[std::sync::Arc<Node>]| {
+            let [n] = read else { return false };
+            let [AppearanceItem::Stroke(s)] = n.appearance.items.as_slice() else { return false };
+            matches!(n.kind, NodeKind::Text(_)) && s.dash.as_ref().is_some_and(|d| d.align_corners)
         };
         let dash = Some(Dash { pattern: vec![3.0, 2.0], offset: 0.0, align_corners: true });
         let stroke = StrokeLayer { dash, ..StrokeLayer::new(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), 1.5) };
         let dashed = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
-        for (radius, spacing, scale) in [(100.0, 5.25, 1.0), (100.0, 5.3, 1.0), (45.0, 5.25, 1.0), (45.0, 5.3, 1.0), (100.0, 5.25, 0.5)] {
-            let what = format!("{spacing} on a curve {radius} wide at {scale}");
-            let mut t = TextObject::point(Point::ZERO, "Round and", CharStyle { size: 12.0, ..CharStyle::default() });
-            t.kind = TextKind::OnPath { path: curve(radius), start: 0.1, end: Some(0.9) };
+        for (radius, inside, spacing, scale) in
+            [(100.0, false, 5.25, 1.0), (100.0, false, 5.3, 1.0), (45.0, false, 5.3, 1.0), (100.0, false, 5.25, 0.5), (48.0, true, 20.25, 1.0)]
+        {
+            let what = format!("{spacing} on a curve of {radius} at {scale}, inside it: {inside}");
+            let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 12.0, ..CharStyle::default() });
+            t.kind = TextKind::OnPath { path: curve(radius, inside), start: 0.1, end: Some(0.9) };
             (t.path_spacing, t.xf) = (spacing, Affine::scale(scale));
-            let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t).path_spacing;
-            assert!((held - spacing).abs() > 0.01, "{what}: a whole number moves it: {held}");
+            let held = TextDoc::for_setup(&DocSetup::default()).spaced_as_read(&t);
+            assert!((held.path_spacing - spacing).abs() > 0.01, "{what}: a whole number moves it: {}", held.path_spacing);
             let (read, _) = saved(&t, Appearance::default());
-            let read = read.unwrap_or_else(|| panic!("{what}: type"));
+            let [NodeKind::Text(read)] = read.iter().map(|n| &n.kind).collect::<Vec<_>>()[..] else { panic!("{what}: type: {read:?}") };
             let read = read.path_spacing * read.xf.determinant().abs().sqrt();
-            assert!((read - held * scale).abs() < 1e-3, "{what}: {read} for {held}");
+            assert!((read - held.path_spacing * scale).abs() < 1e-3, "{what}: {read} for {}", held.path_spacing);
             let (read, outlined) = saved(&t, dashed.clone());
-            assert_eq!(read.is_some(), !outlined, "{what}");
+            assert_eq!(live(&read), !outlined, "{what}: {read:?}");
+            assert_eq!(read.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), !outlined, "{what}: {read:?}");
+            // Inside the tight curve, the letters after the first are read about half a point further
+            // along it, a third of the stroke's width.
+            assert!(outlined || !inside, "{what}: compared at the spacing it is read with");
+            let (read, outlined) = saved(&held, dashed.clone());
+            assert!(live(&read) && !outlined, "{what}, at the spacing it is read with: {read:?}");
         }
     }
 

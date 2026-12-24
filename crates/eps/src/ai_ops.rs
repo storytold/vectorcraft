@@ -231,8 +231,8 @@ mod tests {
     use super::*;
     use vectorcraft_doc::Dash;
 
-    /// A list aligned to corners is held at its own length, up to six entries, and a longer one that
-    /// repeats still fits a line style that has no alignment. Other lists are shortened.
+    /// A list aligned to corners is held at its own length of up to four or of six entries, and a longer
+    /// one that repeats still fits a line style that has no alignment. Other lists are shortened.
     #[test]
     fn aligned_dash_lists_keep_their_length() {
         let twice = [3.0, 2.0, 3.0, 2.0];
