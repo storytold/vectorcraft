@@ -79,6 +79,7 @@ fn type_symbols_and_blends_stay_live() {
         }
     };
     live(typed(), &|n| matches!(n.kind, NodeKind::Text(_)));
+    live(type_with_appearances(), &|n| matches!(n.kind, NodeKind::Text(_)));
     live(symbols_document(), &|n| matches!(n.kind, NodeKind::SymbolInstance { .. }));
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
 }
