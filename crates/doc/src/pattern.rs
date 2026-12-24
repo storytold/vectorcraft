@@ -21,7 +21,7 @@ use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
-use crate::appearance::{AppearanceItem, StrokeLayer};
+use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
 use crate::node::{Node, NodeId, NodeKind, Scaling};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
@@ -521,7 +521,7 @@ struct StandInSearch<'a> {
 impl StandInSearch<'_> {
     /// The first color `n` shows.
     fn object(&mut self, n: &Node, clip: Option<Rect>) -> Option<StandIn> {
-        if !n.visible || n.opacity <= 0.0 || n.is_guide() {
+        if n.draws_nothing() || n.is_guide() {
             return None;
         }
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
@@ -557,7 +557,7 @@ impl StandInSearch<'_> {
             self.other = true;
             return None;
         }
-        let drawn = Self::shaped(n, false, self.reshaped);
+        let drawn = Self::shaped(n, Extent::Point, self.reshaped);
         let reaches = clip.is_none_or(|c| {
             let in_clip = |b: Rect| b.x0 < c.x1 && c.x0 < b.x1 && b.y0 < c.y1 && c.y0 < b.y1;
             !Self::boxed(n) || n.visual_bounds().is_none_or(in_clip)
@@ -585,28 +585,31 @@ impl StandInSearch<'_> {
         parts.is_empty() || parts.iter().any(|shapes| !shapes.iter().any(|(shape, _)| has_area(shape)))
     }
 
-    /// Whether `n` has a shape for its fills and strokes to paint, and one that covers an area when
-    /// `area`, as fills need. Straight lines cover none until an effect changes them. A group paints
-    /// the shapes of its visible members, or the region it clips to. Images and symbols among them
-    /// have none unless they are `outlined`, as in a compound shape and under an effect.
-    fn shaped(n: &Node, area: bool, outlined: bool) -> bool {
+    /// Whether `n` has a shape for its fills and strokes to paint, at least as large as `extent`. A
+    /// point or a straight line covers no area until an effect changes it. A group paints the shapes
+    /// of its visible members, or the region it clips to. Images and symbols among them have none
+    /// unless they are `outlined`, as in a compound shape and under an effect.
+    fn shaped(n: &Node, extent: Extent, outlined: bool) -> bool {
         let changed = any_shown(&n.appearance.effects);
-        let (area, outlined) = (area && !changed, outlined || changed || n.is_compound_shape());
-        let has = |p: &craft_geom::PathData| {
-            if area { has_area(&p.to_bezpath()) } else { p.subpaths.iter().any(|s| !s.anchors.is_empty()) }
+        let extent = if changed { Extent::Point } else { extent };
+        let outlined = outlined || changed || n.is_compound_shape();
+        let has = |p: &craft_geom::PathData| match extent {
+            Extent::Point => p.subpaths.iter().any(|s| !s.anchors.is_empty()),
+            Extent::Line => has_length(&p.to_bezpath()),
+            Extent::Area => has_area(&p.to_bezpath()),
         };
         match &n.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
             NodeKind::Path { path, .. } => has(path),
             NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(has),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
-                children.first().is_some_and(|c| c.has_clip_shapes() && !(area && Self::boxed(c) && Self::clips_all(c)))
+                children.first().is_some_and(|c| c.has_clip_shapes() && !(extent == Extent::Area && Self::boxed(c) && Self::clips_all(c)))
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().filter(|c| c.visible).any(|c| {
                 let changed = c.appearance.items.iter().any(|i| any_shown(i.effects()));
                 match &c.kind {
                     NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => outlined || changed || any_shown(&c.appearance.effects),
-                    _ => Self::shaped(c, area && !changed, outlined),
+                    _ => Self::shaped(c, if changed { Extent::Point } else { extent }, outlined),
                 }
             }),
             _ => true,
@@ -633,12 +636,21 @@ impl StandInSearch<'_> {
         // A row on an image draws only with a shape of its own ([`crate::overprint::image_row_draws`]).
         let image = matches!(n.kind, NodeKind::Image(_));
         let reshaped = self.reshaped;
+        // How large a shape row `i` needs to paint. A plain stroke draws a dot at a point, with a
+        // butt cap none.
+        let extent = |i: &AppearanceItem| match i {
+            AppearanceItem::Stroke(s) if s.cap == LineCap::Butt && s.brush.is_none() && s.start_arrow.is_none() && s.end_arrow.is_none() => {
+                Extent::Line
+            }
+            i if i.is_fill() => Extent::Area,
+            _ => Extent::Point,
+        };
         let shows = |i: &&AppearanceItem| {
             i.visible()
                 && i.opacity() > 0.0
                 && drawn
                 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-                && (!i.is_fill() || reshaped || any_shown(i.effects()) || Self::shaped(n, true, false))
+                && (reshaped || any_shown(i.effects()) || Self::shaped(n, extent(i), true))
                 && (!image || i.effects().iter().any(crate::Effect::gives_image_shape))
         };
         for i in items.iter().filter(shows) {
@@ -711,6 +723,29 @@ impl StandInSearch<'_> {
 /// Whether any of `effects` is on.
 fn any_shown(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible)
+}
+
+/// How large a shape must be for a fill or stroke to paint it.
+#[derive(Clone, Copy, PartialEq)]
+enum Extent {
+    Point,
+    Line,
+    Area,
+}
+
+/// Whether one of the contours of `path` leaves the point it starts at.
+fn has_length(path: &BezPath) -> bool {
+    let mut at = Point::ZERO;
+    path.elements().iter().any(|el| match *el {
+        PathEl::MoveTo(p) => {
+            at = p;
+            false
+        }
+        PathEl::LineTo(p) => p != at,
+        PathEl::QuadTo(a, p) => a != at || p != at,
+        PathEl::CurveTo(a, b, p) => a != at || b != at || p != at,
+        PathEl::ClosePath => false,
+    })
 }
 
 /// Whether a fill of `path` can cover an area: whether the points of one of its contours do not all
@@ -5804,7 +5839,19 @@ mod tests {
             assert_eq!(stand_in(blue_fill(filled)), blue, "the fill of {filled}");
         }
         assert_eq!(stand_in(path("M0 5L10 5", &Paint::None, &blue)), blue, "a stroke");
-        assert_eq!(stand_in(path("M5 5L5 5", &Paint::None, &blue)), blue, "the stroke of a point");
+        // A stroke draws a dot at a point only with a cap that reaches past it.
+        for (cap, want) in [(LineCap::Butt, &red), (LineCap::Round, &blue), (LineCap::Square, &blue)] {
+            let mut dot = path("M5 5L5 5M8 5L8 5", &Paint::None, &blue);
+            dot.appearance.stroke_mut().unwrap().cap = cap;
+            assert_eq!(&stand_in(dot), want, "the stroke of points with the cap {cap:?}");
+        }
+        // A template layer is not drawn.
+        let mut layer = Node::layer(NodeId(6), "Template", crate::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = vec![Arc::new(blue_fill("M0 0H10V10H0Z"))];
+        assert_eq!(stand_in(layer.clone()), blue, "a layer");
+        let NodeKind::Layer { template, .. } = &mut layer.kind else { panic!("a layer") };
+        *template = true;
+        assert_eq!(stand_in(layer), red, "a template layer");
 
         let line = || Arc::new(blue_fill("M0 5L10 5"));
         let compound = Node {
