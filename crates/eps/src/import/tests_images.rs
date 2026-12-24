@@ -1180,6 +1180,24 @@ fn a_pattern_too_costly_to_draw_again_keeps_the_swatch_it_has() {
     assert_eq!((r.document.patterns.len(), objects(&r.document).len()), (1, 3));
 }
 
+/// Nor is one whose image needs more memory while it is read than is left of the half: what the
+/// image no longer has once it is read counts as the cell's cost too.
+#[test]
+fn a_pattern_whose_image_needs_too_much_memory_is_not_drawn_again() {
+    // 127 strings of 4 MiB leave 4 MiB of the half. The cell's image keeps 1 MB, and reading it
+    // takes 4 MB for the pixels of its mask alone.
+    let program = "127 { 4194304 string pop } repeat /DeviceGray setcolorspace \
+                   /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                   /PaintProc { pop << /ImageType 3 /InterleaveType 3 \
+                   /DataDict << /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -2 0 2] /DataSource <c0> >> \
+                   /MaskDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [1000 0 0 -1000 0 1000] \
+                   /DataSource <00> >> >> image } >> def \
+                   P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill";
+    // A cell that reaches the limit leaves none of the half of the operations.
+    let found = super::tests::run_looking(program, |it| (it.out.doc.patterns.len(), it.affords((0, 1))));
+    assert_eq!(found, (1, true));
+}
+
 /// A pattern whose `PaintProc` reaches a limit of the reader, or ends the page, only when it runs
 /// again for another size keeps the swatch it has. The program goes on with half of the operations
 /// and memory it may use, and its stacks as they were. What the second run changed since a `save`
@@ -1347,6 +1365,113 @@ fn a_graphics_state_made_in_a_cell_not_used_keeps_its_swatches() {
     let squares = objects(&r.document);
     assert!(matches!(squares.last().and_then(|n| fill(n)), Some(Paint::Solid { swatch: Some(ink), .. }) if ink == "Foil"));
     assert!(r.document.swatches.iter().any(|s| s.name == "Foil"));
+}
+
+/// A swatch first made in a pattern's cell that is drawn again and not used keeps the colors and
+/// warnings of its art when a graphics state object keeps the swatch. Those of the cell's own art go
+/// with it. The colors of a swatch made in a second swatch's cell count too.
+#[test]
+fn a_swatch_kept_from_a_cell_not_used_keeps_its_colors_and_warnings() {
+    // Gray, which counts as neither color.
+    const FAR: &str = "0 setgray 2000000 0 1 1 rectfill";
+    let drawn = |inner: &str, again: &str, then: &str| {
+        let body = format!(
+            "/runs 0 def /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop 1 0 0 setrgbcolor 0 0 0.2 0.2 rectfill 0.5 0 0.2 0.2 rectfill {inner} }} >> def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs 2 eq {{ {again} }} if }} >> def \
+             1 0 0 0 setcmykcolor 20 0 8 8 rectfill \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill {then}"
+        );
+        super::tests::run_looking(&body, |it| ((it.out.cmyk, it.out.rgb), it.out.warnings.len()))
+    };
+    let set = "Q matrix makepattern setpattern";
+    let own = format!("0 0 1 setrgbcolor 0 0 1 1 rectfill {FAR}");
+    for (inner, again, found) in [
+        // Not kept: only the page's own cyan square counts.
+        (FAR, format!("{own} {set} stop"), ((1, 0), 0)),
+        // Kept: its two red squares count, and its warning stays, also when the cell gave it before.
+        (FAR, format!("{set} gstate stop"), ((1, 2), 1)),
+        (FAR, format!("{own} {set} gstate stop"), ((1, 2), 1)),
+        ("", format!("{own} {set} gstate stop"), ((1, 2), 0)),
+        // The cell is used: its own blue square doesn't count again, and its warning stays.
+        ("", format!("{own} {set}"), ((1, 2), 1)),
+    ] {
+        assert_eq!(drawn(inner, &again, ""), found, "{inner} | {again}");
+    }
+    // Set on the page after that, the pattern has the swatch that was kept: its colors count once.
+    assert_eq!(drawn("", &format!("{set} gstate stop"), &format!("{set} 30 0 8 8 rectfill")), ((1, 2), 0));
+}
+
+/// `grestore` and `grestoreall` go back to the graphics state an open `save` saved and leave it
+/// saved, so `restore` still finds it (PLRM 3rd ed., chapter 8).
+#[test]
+fn a_restore_finds_its_graphics_state_after_grestoreall() {
+    for (body, found) in [
+        ("2 setlinewidth save 4 setlinewidth grestoreall gsave 6 setlinewidth restore", (2.0, 0)),
+        ("2 setlinewidth save 4 setlinewidth grestore gsave 6 setlinewidth restore", (2.0, 0)),
+        ("2 setlinewidth save gsave gsave 4 setlinewidth grestoreall", (2.0, 1)),
+        // Without a `save` open, each goes back past it.
+        ("2 setlinewidth gsave 3 setlinewidth save restore 4 setlinewidth grestore", (2.0, 0)),
+        ("2 setlinewidth gsave 3 setlinewidth gsave 4 setlinewidth grestoreall", (2.0, 0)),
+        // A form that restores more than it saved doesn't take the program's `gsave`.
+        (
+            "/F << /FormType 1 /BBox [0 0 1 1] /Matrix [1 0 0 1 0 0] /PaintProc { pop grestore } >> def \
+             2 setlinewidth gsave 3 setlinewidth F execform",
+            (3.0, 1),
+        ),
+    ] {
+        assert_eq!(super::tests::run_looking(body, |it| (it.g.width, it.saved.len())), found, "{body}");
+    }
+}
+
+/// A `save` made in art drawn on its own (a pattern's cell, a form), which the program restores
+/// after that art, leaves the graphics states the program saved around it alone. One the program
+/// saved after it goes, as `restore` undoes that too.
+#[test]
+fn a_save_made_in_a_cell_leaves_the_graphics_states_around_it_alone() {
+    let keep = "userdict /inner save put";
+    let cell = |run: u32| {
+        format!(
+            "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image runs {run} eq {{ {keep} }} if }} >> def \
+             /art {{ P [20 0 0 20 0 0] makepattern setpattern P [1 0 0 1 0 0] makepattern setpattern }} def"
+        )
+    };
+    let form = format!("/F << /FormType 1 /BBox [0 0 1 1] /Matrix [1 0 0 1 0 0] /PaintProc {{ pop {keep} }} >> def /art {{ F execform }} def");
+    // Kept from the first drawing of the cell, from the second, and from a form.
+    for art in [cell(1), cell(2), form] {
+        for (after, found) in [
+            // Two graphics states saved, one before the art and one after it.
+            ("gsave 4 setlinewidth inner restore", (4.0, 2)),
+            // The `save` after the art goes with the graphics state it saved, of width 3.
+            ("3 setlinewidth save pop gsave 4 setlinewidth inner restore", (3.0, 1)),
+        ] {
+            let body = format!("/runs 0 def {art} 2 setlinewidth gsave art {after}");
+            assert_eq!(super::tests::run_looking(&body, |it| (it.g.width, it.saved.len())), found, "{body}");
+        }
+    }
+}
+
+/// The mask of an `ImageType 3` stops counting once the image has it: the image counts its own
+/// pixels (4 bytes each), and a mask finer than it 1 byte for each of the mask's.
+#[test]
+fn a_mask_stops_counting_once_its_image_has_it() {
+    let used = |size: u32| {
+        let body = format!(
+            "/DeviceGray setcolorspace << /ImageType 3 /InterleaveType 3 \
+             /DataDict << /ImageType 1 /Width {size} /Height {size} /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [{size} 0 0 -{size} 0 {size}] \
+             /DataSource <c0> >> \
+             /MaskDict << /ImageType 1 /Width 1000 /Height 1000 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [1000 0 0 -1000 0 1000] \
+             /DataSource <c0> >> >> image"
+        );
+        super::tests::run_looking(&body, |it| it.used().0)
+    };
+    // Counted on, the mask's own pixels would be 4 MB more.
+    for (size, pixels) in [(1000, 4_000_000), (10, 1_000_000)] {
+        let used = used(size);
+        assert!((pixels..pixels + 100_000).contains(&used), "{size}: {used} bytes");
+    }
 }
 
 /// An image that fails while it is read stops counting the buffers it was read into, so the

@@ -657,8 +657,7 @@ impl Interp<'_> {
         let r = self.push(Obj::Dict(font.clone())).and_then(|()| self.push(arg)).and_then(|()| self.call(proc));
         self.out.apart -= 1;
         let [wx, wy] = self.glyph_width.take().unwrap_or_default();
-        self.saved.truncate(depth);
-        self.grestore();
+        self.end_gsave(depth);
         r?;
         Ok(fm * Point::new(wx, wy) - fm * Point::ZERO)
     }

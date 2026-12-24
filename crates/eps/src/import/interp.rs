@@ -95,12 +95,16 @@ pub(crate) struct Interp<'a> {
     max_ops: u64,
     /// Bytes asked for so far (see [`MAX_MEMORY`]).
     allocated: usize,
+    /// The most bytes counted at one time since the innermost pattern's cell being drawn started.
+    pub(super) peak: usize,
     /// The program is drawing something it can do without, which may take it to half of its memory
     /// and operations at most (see [`Self::limits`]).
     pub(super) sparing: bool,
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
+    /// How many `save`s the program made so far.
+    saves_made: u64,
     /// How many of them, from the oldest on, `restore` refuses: those made before the art the
     /// program is drawing that it can do without.
     pub(super) kept_saves: usize,
@@ -171,10 +175,10 @@ pub(crate) type Type42Cache = Vec<(Shared<Obj>, Option<Rc<super::type42::Font>>)
 /// Most procedure names a [`Fault`] keeps.
 const FAULT_PROCS: usize = 3;
 
-/// Where a `save` was made: the graphics states saved and the journal's length then.
+/// Where a `save` was made: its number ([`GState::save`]) and the journal's length then.
 #[derive(Clone, Debug)]
 struct SaveMark {
-    gstates: usize,
+    number: u64,
     journal: usize,
     /// What its [`Obj::Save`] objects share: gone when the program holds none of them.
     object: Weak<usize>,
@@ -275,9 +279,11 @@ impl<'a> Interp<'a> {
             ops: 0,
             max_ops: max_ops().saturating_add((src.len() as u64).saturating_mul(OPS_PER_BYTE)),
             allocated: 0,
+            peak: 0,
             sparing: false,
             seed: 1,
             saves: vec![],
+            saves_made: 0,
             kept_saves: 0,
             journal: vec![],
             fault: None,
@@ -459,6 +465,7 @@ impl<'a> Interp<'a> {
             return Err(PsError::Limit("the program uses too much memory"));
         }
         self.allocated = after;
+        self.peak = self.peak.max(after);
         Ok(())
     }
 
@@ -473,10 +480,16 @@ impl<'a> Interp<'a> {
         self.saves.len()
     }
 
+    /// Did a `save` that isn't restored yet save graphics state `g`?
+    pub(super) fn saved_by_open_save(&self, g: &GState) -> bool {
+        // The numbers rise from the oldest `save` on.
+        g.save.is_some_and(|number| self.saves.binary_search_by_key(&number, |mark| mark.number).is_ok())
+    }
+
     /// Put the dictionaries back as they were at the `i`th `save` not restored yet, newest change
-    /// undone first, and forget it and those after it. Gives how many graphics states were saved
-    /// then; `None` when there is no such `save`.
-    pub(super) fn undo_saves(&mut self, i: usize) -> Option<usize> {
+    /// undone first, and forget it and those after it. Gives its number; `None` when there is no
+    /// such `save`.
+    pub(super) fn undo_saves(&mut self, i: usize) -> Option<u64> {
         let mark = self.saves.get(i).cloned()?;
         self.saves.truncate(i);
         for (d, k, old) in self.journal.drain(mark.journal..).rev() {
@@ -486,7 +499,7 @@ impl<'a> Interp<'a> {
                 None => d.remove(&k),
             };
         }
-        Some(mark.gstates)
+        Some(mark.number)
     }
 
     /// Forget the `save`s not restored yet from the `i`th on, and keep what changed since. An older
@@ -1353,7 +1366,11 @@ impl<'a> Interp<'a> {
                 let i = Rc::new(self.saves.len());
                 let object = Rc::downgrade(&i);
                 self.push(Obj::Save(i))?;
-                self.saves.push(SaveMark { gstates: self.saved.len(), journal: self.journal.len(), object });
+                self.saves_made += 1;
+                if let Some(g) = self.saved.last_mut() {
+                    g.save = Some(self.saves_made);
+                }
+                self.saves.push(SaveMark { number: self.saves_made, journal: self.journal.len(), object });
             }
             Restore => {
                 let Obj::Save(i) = self.pop()? else { return ps_err("typecheck", "") };
@@ -1361,8 +1378,12 @@ impl<'a> Interp<'a> {
                 // `invalidrestore`. Nor is one made before a cell that is being drawn again: the
                 // program goes on from there with it.
                 let undone = if *i < self.kept_saves { None } else { self.undo_saves(*i) };
-                let gstates = undone.ok_or(PsError::Ps("invalidrestore", String::new()))?;
-                while self.saved.len() >= gstates && !self.saved.is_empty() {
+                let number = undone.ok_or(PsError::Ps("invalidrestore", String::new()))?;
+                // Back to the graphics state it saved. That one is gone when the art it was made
+                // in has ended (a pattern's cell, a form, a glyph): then back to the one the first
+                // `save` after it saved here, or the current one stays when there is none.
+                if let Some(depth) = self.saved.iter().position(|g| g.save.is_some_and(|n| n >= number)) {
+                    self.saved.truncate(depth + 1);
                     self.grestore();
                 }
             }

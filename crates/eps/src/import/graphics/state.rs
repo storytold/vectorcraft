@@ -86,6 +86,8 @@ pub(crate) struct GState {
     /// The colour is a shading pattern whose shading is a mesh: a fill paints it (the shading
     /// and pattern space → the document).
     pub mesh: Option<(DictRef, Affine)>,
+    /// In a saved graphics state, the number of the `save` that saved it (`gsave` gives none).
+    pub save: Option<u64>,
 }
 
 impl Default for GState {
@@ -111,6 +113,7 @@ impl Default for GState {
             font: None,
             null: false,
             mesh: None,
+            save: None,
         }
     }
 }
@@ -120,7 +123,10 @@ pub(crate) struct Out {
     /// The document being made: ids, images and swatches.
     pub doc: Document,
     pub drawn: Drawn,
+    /// What the art warned of, each once. While a pattern's cell is drawn it has only the cell's.
     pub warnings: Vec<String>,
+    /// Those of them that the art in the pattern swatches warned of.
+    swatch_warnings: Vec<String>,
     /// PostScript's default space → document space.
     pub page: Affine,
     /// The page (the bounding box) in document space.
@@ -140,6 +146,8 @@ pub(crate) struct Out {
     /// Process colours painted, by model (the document opens in CMYK when most are).
     pub cmyk: usize,
     pub rgb: usize,
+    /// How many of them (CMYK, RGB) are in the cells of the pattern swatches.
+    swatch_colors: (usize, usize),
     /// Spot inks used: name and colour at full tint.
     pub spots: Vec<(String, Color)>,
     /// The color at full tint of each spot ink in [`Self::spots`], by name.
@@ -167,16 +175,31 @@ pub(crate) struct Out {
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
 }
 
-/// How much was drawn, listed and warned of at one time ([`Out::mark`]).
+/// How much was drawn and listed at one time ([`Out::mark`]).
 #[derive(Clone, Copy)]
 pub(super) struct OutMark {
     elements: usize,
     in_swatches: usize,
+    /// [`Out::cmyk`] and [`Out::rgb`].
+    colors: (usize, usize),
+    swatch_colors: (usize, usize),
     patterns: usize,
     listed: usize,
     spots: usize,
-    warnings: usize,
     gstates_made: u64,
+}
+
+/// What art warned of ([`Out::swap_warnings`]).
+#[derive(Default)]
+pub(super) struct Warned {
+    all: Vec<String>,
+    /// Those of them that the art in the pattern swatches made for it warned of.
+    swatches: Vec<String>,
+}
+
+/// `now` with what was counted from `from` to `to` added, for each of two counts.
+fn plus_since(now: (usize, usize), from: (usize, usize), to: (usize, usize)) -> (usize, usize) {
+    (now.0 + to.0.saturating_sub(from.0), now.1 + to.1.saturating_sub(from.1))
 }
 
 fn sane(r: Rect) -> bool {
@@ -193,7 +216,8 @@ pub(super) struct Tiling {
     /// The placement ([`Out::cell`]) its cell was drawn at, and the images drawn in it.
     pub cell: Affine,
     pub images: Images,
-    /// The memory and operations its cell took to draw (see [`super::Interp::used`]).
+    /// The most memory its cell had at one time while it was drawn, and the operations it took (see
+    /// [`super::Interp::used`]).
     pub cost: (usize, u64),
     /// The swatch's name. A pattern that couldn't be drawn again for another placement is listed
     /// for that one too, with the swatch it kept.
@@ -327,6 +351,7 @@ impl Out {
             doc,
             drawn: vec![],
             warnings: vec![],
+            swatch_warnings: vec![],
             page,
             frame,
             next_clip: 0,
@@ -337,6 +362,7 @@ impl Out {
             merge: None,
             cmyk: 0,
             rgb: 0,
+            swatch_colors: (0, 0),
             spots: vec![],
             spot_colors: HashMap::new(),
             shadings: HashSet::new(),
@@ -356,49 +382,83 @@ impl Out {
         self.listed.push(hash);
     }
 
-    /// How much is drawn, listed and warned of so far, for [`Self::take_back`].
+    /// How much is drawn and listed so far, for [`Self::take_back`].
     pub(super) fn mark(&self) -> OutMark {
         OutMark {
             elements: self.elements,
             in_swatches: self.in_swatches,
+            colors: (self.cmyk, self.rgb),
+            swatch_colors: self.swatch_colors,
             patterns: self.doc.patterns.len(),
             listed: self.listed.len(),
             spots: self.spots.len(),
-            warnings: self.warnings.len(),
             gstates_made: self.gstates_made,
         }
     }
 
-    /// Add pattern swatch `def`, whose cell was drawn since `mark`.
-    pub(super) fn add_pattern(&mut self, def: PatternDef, mark: OutMark) {
+    /// Put `warned` in place of what the art warned of so far, and give that.
+    pub(super) fn swap_warnings(&mut self, warned: Warned) -> Warned {
+        Warned { all: std::mem::replace(&mut self.warnings, warned.all), swatches: std::mem::replace(&mut self.swatch_warnings, warned.swatches) }
+    }
+
+    /// Add what the art of a pattern's cell warned of.
+    pub(super) fn add_warnings(&mut self, warned: &Warned) {
+        warned.all.iter().for_each(|w| self.warn(w));
+        self.warn_in_swatches(&warned.swatches);
+    }
+
+    /// Add `warnings`, which the art in pattern swatches gave.
+    fn warn_in_swatches(&mut self, warnings: &[String]) {
+        for w in warnings {
+            self.warn(w);
+            if !self.swatch_warnings.contains(w) {
+                self.swatch_warnings.push(w.clone());
+            }
+        }
+    }
+
+    /// Add pattern swatch `def`, whose cell was drawn since `mark` and gave the warnings `warned`.
+    pub(super) fn add_pattern(&mut self, def: PatternDef, mark: OutMark, warned: &Warned) {
         // With what the swatches made for the cell itself have: it was drawn since then too.
         self.in_swatches = mark.in_swatches + self.elements.saturating_sub(mark.elements);
+        self.swatch_colors = plus_since(mark.swatch_colors, mark.colors, (self.cmyk, self.rgb));
+        self.warn_in_swatches(&warned.all);
         self.doc.patterns.push(def);
     }
 
-    /// Take back what art that isn't used left since `mark`: its share of the elements drawn, the
-    /// swatches of the patterns and spot inks first used in it, and what it warned of. The swatches
-    /// stay, and the elements in them, when it made a graphics state object, which the program can
-    /// set later.
-    pub(super) fn take_back(&mut self, mark: OutMark) {
+    /// Count the colors of a pattern's cell that was drawn again since `mark` only in the swatches
+    /// made for it: the pattern's first swatch has the cell's own.
+    pub(super) fn count_colors_once(&mut self, mark: OutMark) {
+        (self.cmyk, self.rgb) = plus_since(mark.colors, mark.swatch_colors, self.swatch_colors);
+    }
+
+    /// Take back what a pattern's cell that isn't used left since `mark`: its share of the elements
+    /// and colors drawn and the swatches of the patterns and spot inks first used in it. What it
+    /// warned of (`warned`) isn't added. When it made a graphics state object, which the program can
+    /// set later, the swatches stay, with their elements, colors and warnings, and the next use of
+    /// their patterns finds them.
+    pub(super) fn take_back(&mut self, mark: OutMark, warned: &Warned) {
         let unnamed = self.gstates_made == mark.gstates_made;
         if unnamed {
             self.in_swatches = mark.in_swatches;
+            self.swatch_colors = mark.swatch_colors;
             self.doc.patterns.truncate(mark.patterns);
+        } else {
+            self.warn_in_swatches(&warned.swatches);
         }
+        self.count_colors_once(mark);
         self.elements = mark.elements + self.in_swatches.saturating_sub(mark.in_swatches);
-        // The last one listed under a hash is the last in its list.
-        for hash in self.listed.drain(mark.listed..).rev() {
-            if let Some(list) = self.tilings.get_mut(&hash) {
-                list.pop();
-            }
-        }
         if unnamed {
+            // The last one listed under a hash is the last in its list.
+            for hash in self.listed.drain(mark.listed..).rev() {
+                if let Some(list) = self.tilings.get_mut(&hash) {
+                    list.pop();
+                }
+            }
             for (ink, _) in self.spots.drain(mark.spots..) {
                 self.spot_colors.remove(ink.as_str());
             }
         }
-        self.warnings.truncate(mark.warnings);
     }
 
     /// Is more than half of what the file may draw drawn?

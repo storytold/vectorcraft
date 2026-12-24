@@ -1,4 +1,4 @@
-use super::state::{GState, Space, Tiling, process, tiling_hash};
+use super::state::{GState, Space, Tiling, Warned, process, tiling_hash};
 use super::{
     Affine, Arc, Color, DictRef, FUNCTION_OPS, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, HashSet, Interp, Key, LIMIT,
     MAX_APART, MAX_FUNCTION_VISITS, MAX_HIVAL, MAX_INKS, MAX_STITCH_STOPS, NESTED_PATTERNS, Node, NodeId, NodeKind, Obj, Paint, PatternDef, Point,
@@ -278,10 +278,11 @@ impl Interp<'_> {
             None
         };
         let (depth, before) = (self.depth, self.used());
+        let peak_around = std::mem::replace(&mut self.peak, before.0);
         let paint = under.clone();
         self.out.cell = cell;
         let images_around = std::mem::take(&mut self.out.images);
-        let colors = (self.out.cmyk, self.out.rgb);
+        let warned_around = self.out.swap_warnings(Warned::default());
         // Drawn again, the cell may cost more than it did before: it leaves the program half of
         // what it may use.
         let sparing = self.sparing;
@@ -302,11 +303,11 @@ impl Interp<'_> {
         (self.sparing, self.kept_saves) = (sparing, kept_saves);
         self.out.cell = around;
         let images = std::mem::replace(&mut self.out.images, images_around);
-        let after = self.used();
-        let drawn = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
+        let warned = self.out.swap_warnings(warned_around);
+        // Drawing the cell takes the most memory it had at one time, not only what it still has.
+        let drawn = (self.peak.saturating_sub(before.0), self.used().1.saturating_sub(before.1));
+        self.peak = self.peak.max(peak_around);
         if let Some((name, first, cost)) = other {
-            // The colors of the cell count once toward the document's color mode.
-            (self.out.cmyk, self.out.rgb) = colors;
             // A `PaintProc` that draws once only (it reads a file that is at or near its end now,
             // say), reaches a limit or ends the page leaves the pattern the swatch it has. So does
             // one that would leave the file less than half of the art it may draw.
@@ -328,7 +329,7 @@ impl Interp<'_> {
                 }
                 // What the cell changed since a `save` it left open goes with its art.
                 self.undo_saves(saves);
-                self.out.take_back(mark);
+                self.out.take_back(mark, &warned);
                 self.out.images.add(&first, m);
                 // The next use at this size finds the swatch without drawing the cell.
                 let kept = Tiling { proc: key, tile, under, cell, images: first, cost, name: name.clone() };
@@ -337,7 +338,10 @@ impl Interp<'_> {
             }
             // A `save` the cell left open went from the stack with the rest of what it left there.
             self.forget_saves(saves);
+            // The colors of the cell count once toward the document's color mode.
+            self.out.count_colors_once(mark);
         }
+        self.out.add_warnings(&warned);
         let art = art?;
         self.out.images.add(&images, m);
         if art.is_empty() {
@@ -348,7 +352,7 @@ impl Interp<'_> {
         let name = format!("Pattern {}", self.out.doc.patterns.len() + 1);
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
-        self.out.add_pattern(def, mark);
+        self.out.add_pattern(def, mark, &warned);
         // A cell with a NaN corner equals no cell, so the lookup above could never find it.
         if !tile.is_nan() {
             let made = Tiling { proc: key, tile, under, cell, images, cost: drawn, name: name.clone() };

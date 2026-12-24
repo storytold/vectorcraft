@@ -100,13 +100,8 @@ impl Interp<'_> {
         use Op::*;
         match op {
             Gsave => self.gsave()?,
-            Grestore => self.grestore(),
-            GrestoreAll => {
-                if let Some(g) = self.saved.first().cloned() {
-                    self.saved.clear();
-                    self.g = g;
-                }
-            }
+            Grestore => self.grestore_to_save()?,
+            GrestoreAll => self.grestore_all()?,
             InitGraphics => {
                 let font = self.g.font.take();
                 self.g = GState { font, null: self.g.null, ..GState::default() };

@@ -918,9 +918,13 @@ impl Interp<'_> {
         // The mask covers the image's area with its own samples.
         img.mask_reduced = Affine::scale_non_uniform(w as f64 / mw.max(1) as f64, h as f64 / mh.max(1) as f64) * m.reduced;
         img.mask_interpolate = m.interpolate;
+        // The mask's pixels stop counting: the image keeps only what they make of its own, or the
+        // alpha of a finer one. (A CMYK JPEG as the mask's data has ink amounts too.)
+        let mask_bytes = m.rgba.len() + m.inks.as_ref().map_or(0, Vec::len);
         // A finer mask keeps its own resolution, as an image's soft mask does in PDF import.
         if mw > w || mh > h {
-            let alpha = m.rgba.iter().step_by(4).map(|v| if *v < 128 { 255 } else { 0 }).collect();
+            let alpha: Vec<u8> = m.rgba.iter().step_by(4).map(|v| if *v < 128 { 255 } else { 0 }).collect();
+            self.unalloc(mask_bytes - alpha.len());
             img.fine_mask = Some((alpha, m.w, m.h));
             return Ok(Some(img));
         }
@@ -934,6 +938,7 @@ impl Interp<'_> {
                 *a = 0;
             }
         }
+        self.unalloc(mask_bytes);
         Ok(Some(img))
     }
 
