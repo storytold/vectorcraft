@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use craft_geom::hit::{fill_contains, stroke_contains};
-use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
+use craft_geom::kurbo::{CubicBez, Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use vectorcraft_color::BlendMode;
 
@@ -2245,7 +2245,84 @@ pub(crate) struct PreparedClip {
 /// Alternative filled areas within one required part of a clipping region.
 struct PreparedClipPart {
     regions: Vec<(BezPath, FillRule)>,
-    boundary_segments: std::cell::OnceCell<Vec<Vec<PathSeg>>>,
+    boundaries: std::cell::OnceCell<Vec<ClipBoundary>>,
+}
+
+/// One filled area of a clipping region by its boundary.
+struct ClipBoundary {
+    rule: FillRule,
+    /// The segments of its contours, open ones closed as the fill closes them, each with the box round its
+    /// control points.
+    segments: Vec<(Rect, PathSeg)>,
+    /// The box round all of them; None without any.
+    bounds: Option<Rect>,
+    /// Level bands of equal height over `bounds`, the topmost first, each with the segments that reach
+    /// within [`Self::NEAR`] of it, so that a mask with many segments is not searched whole.
+    bands: Vec<Vec<usize>>,
+    /// The segments that reach more than [`Self::FEW`] bands, which are in none of them.
+    tall: Vec<usize>,
+}
+
+impl ClipBoundary {
+    /// Wider than what [`point_on_effective_boundary`] looks at round a point.
+    const NEAR: f64 = 0.1;
+
+    /// How many bands are searched one by one at most.
+    const FEW: usize = 8;
+
+    fn new(path: &BezPath, rule: FillRule) -> Self {
+        let segments: Vec<_> = close_open_subpaths(path).segments().map(|seg| (control_box(&seg), seg)).collect();
+        let bounds = segments.iter().map(|(b, _)| *b).reduce(|a, b| a.union(b));
+        let bands = vec![vec![]; (segments.len() / 8).clamp(1, 256)];
+        let mut boundary = Self { rule, segments, bounds, bands, tall: vec![] };
+        for i in 0..boundary.segments.len() {
+            let b = boundary.segments[i].0;
+            let over = boundary.bands_over(b.y0 - Self::NEAR, b.y1 + Self::NEAR);
+            if over.end() - over.start() >= Self::FEW {
+                boundary.tall.push(i);
+            } else {
+                over.for_each(|band| boundary.bands[band].push(i));
+            }
+        }
+        boundary
+    }
+
+    /// The bands between the levels `from` and `to`, the nearest band for a level outside all of them.
+    fn bands_over(&self, from: f64, to: f64) -> std::ops::RangeInclusive<usize> {
+        let (top, height) = self.bounds.map_or((0.0, 0.0), |b| (b.y0, b.height()));
+        let last = self.bands.len() - 1;
+        let band = |y: f64| (((y - top) / height * self.bands.len() as f64) as usize).min(last);
+        band(from)..=band(to)
+    }
+
+    /// The segments whose boxes meet `r`, in order along the boundary.
+    fn segments_in(&self, r: Rect) -> impl Iterator<Item = &PathSeg> {
+        let over = self.bands_over(r.y0, r.y1);
+        let meets = |i: &usize| boxes_meet(self.segments[*i].0, r);
+        let mut near: Vec<usize> = if over.end() - over.start() >= Self::FEW {
+            (0..self.segments.len()).filter(meets).collect()
+        } else {
+            self.bands[over].iter().flatten().chain(&self.tall).copied().filter(meets).collect()
+        };
+        near.sort_unstable();
+        near.dedup();
+        near.into_iter().map(|i| &self.segments[i].1)
+    }
+
+    /// Is `p` in the filled area ([`fill_contains`]) or on its effective boundary
+    /// ([`point_on_effective_boundary`])? Only the segments level with `p` and not right of it are measured:
+    /// no other one winds round `p` or passes through it.
+    fn shows(&self, p: Point) -> bool {
+        let near = |b: Rect| b.inflate(Self::NEAR, Self::NEAR);
+        let Some(bounds) = self.bounds.map(near).filter(|b| b.contains(p)) else { return false };
+        let level: Vec<PathSeg> = self.segments_in(near(Rect::new(bounds.x0, p.y, p.x, p.y))).copied().collect();
+        let winding: i32 = level.iter().map(|seg| exact_segment_winding(*seg, p)).sum();
+        let filled = match self.rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        };
+        filled || point_on_effective_boundary(self.rule, &level, p)
+    }
 }
 
 impl PreparedClip {
@@ -2259,16 +2336,21 @@ impl PreparedClip {
             Some(region) => vec![region.as_ref().as_slice().to_vec()],
             None => clip_plain_parts(clip),
         };
-        Self { parts: parts.into_iter().map(|regions| PreparedClipPart { regions, boundary_segments: Default::default() }).collect() }
+        Self { parts: parts.into_iter().map(|regions| PreparedClipPart { regions, boundaries: Default::default() }).collect() }
     }
 
     pub(crate) fn contains(&self, p: Point) -> bool {
         #[cfg(test)]
+        Self::count_tested();
+        !self.parts.is_empty() && self.parts.iter().all(|part| part.contains(p))
+    }
+
+    #[cfg(test)]
+    fn count_tested() {
         CLIP_WORK.with(|c| {
             let (prepared, tested) = c.get();
             c.set((prepared, tested + 1));
         });
-        !self.parts.is_empty() && self.parts.iter().all(|part| part.contains(p))
     }
 
     /// Include effective fill boundaries for anchor visibility, without the picking tolerance.
@@ -2276,9 +2358,8 @@ impl PreparedClip {
     /// fill containment does, and prepare the boundary geometry once for all candidates. Every
     /// plain part must contain the point inclusively; an empty clip contains nothing.
     pub(crate) fn contains_inclusive(&self, p: Point) -> bool {
-        if self.contains(p) {
-            return true;
-        }
+        #[cfg(test)]
+        Self::count_tested();
         !self.parts.is_empty() && self.parts.iter().all(|part| part.contains_inclusive(p))
     }
 }
@@ -2289,18 +2370,168 @@ impl PreparedClipPart {
     }
 
     fn contains_inclusive(&self, p: Point) -> bool {
-        if self.contains(p) {
-            return true;
-        }
-        let segments =
-            self.boundary_segments.get_or_init(|| self.regions.iter().map(|(bp, _)| close_open_subpaths(bp).segments().collect()).collect());
-        self.regions.iter().zip(segments).any(|((_, rule), segs)| point_on_effective_boundary(*rule, segs, p))
+        self.boundaries().iter().any(|boundary| boundary.shows(p))
     }
+
+    /// The filled areas by their boundaries, in their order.
+    fn boundaries(&self) -> &[ClipBoundary] {
+        self.boundaries.get_or_init(|| self.regions.iter().map(|(path, rule)| ClipBoundary::new(path, *rule)).collect())
+    }
+
+    /// Does the box round any of the filled areas meet `r`?
+    fn may_show(&self, r: Rect) -> bool {
+        self.boundaries().iter().filter_map(|b| b.bounds).any(|b| boxes_meet(b, r))
+    }
+
+    /// The stretches of `seg` in a filled area or along its effective boundary, as ranges of its
+    /// parameter, ascending and apart from each other. Where it only touches one is no stretch.
+    fn visible_ranges(&self, seg: &PathSeg) -> Vec<(f64, f64)> {
+        let reach = control_box(seg).inflate(1e-6, 1e-6);
+        let mut shown: Vec<(f64, f64)> = vec![];
+        for boundary in self.boundaries() {
+            if !boundary.bounds.is_some_and(|b| boxes_meet(b, reach)) {
+                continue;
+            }
+            let mut at = vec![0.0, 1.0];
+            for edge in boundary.segments_in(reach) {
+                boundary_meetings(seg, edge, &mut at);
+            }
+            at.retain(|t| (0.0..=1.0).contains(t));
+            at.sort_by(f64::total_cmp);
+            at.dedup_by(|b, a| *b - *a <= PARAM_TIE);
+            // The last stretch reaches the end, also when a meeting lies right beside it.
+            if let Some(last) = at.last_mut() {
+                *last = 1.0;
+            }
+            let stretches = at.iter().zip(at.iter().skip(1)).map(|(a, b)| (*a, *b));
+            shown.extend(stretches.filter(|(a, b)| boundary.shows(seg.eval(0.5 * (a + b)))));
+        }
+        shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut joined: Vec<(f64, f64)> = vec![];
+        for (a, b) in shown {
+            match joined.last_mut().filter(|last| a <= last.1 + PARAM_TIE) {
+                Some(last) => last.1 = last.1.max(b),
+                None => joined.push((a, b)),
+            }
+        }
+        joined
+    }
+}
+
+/// Meetings of a segment with a clipping boundary closer than this, in its parameter, are one.
+const PARAM_TIE: f64 = 1e-9;
+
+/// The box round the control points of `seg`, which holds it.
+fn control_box(seg: &PathSeg) -> Rect {
+    match seg {
+        PathSeg::Line(l) => Rect::from_points(l.p0, l.p1),
+        PathSeg::Quad(q) => Rect::from_points(q.p0, q.p1).union_pt(q.p2),
+        PathSeg::Cubic(c) => cubic_control_box(c),
+    }
+}
+
+/// The box round the control points of `c`.
+fn cubic_control_box(c: &CubicBez) -> Rect {
+    Rect::from_points(c.p0, c.p1).union_pt(c.p2).union_pt(c.p3)
+}
+
+/// Do `a` and `b` share a point, their edges included? A box without width or height still does.
+fn boxes_meet(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Add to `at` the parameters of `seg` where it meets `edge`, a segment of a clipping boundary: where
+/// they cross or touch, and where a stretch along which they run together begins and ends.
+fn boundary_meetings(seg: &PathSeg, edge: &PathSeg, at: &mut Vec<f64>) {
+    /// How far two segments that run together may be apart (document units).
+    const TOGETHER: f64 = 1e-6;
+    let onto = |on: &PathSeg, p: Point| {
+        let near = on.nearest(p, 1e-9);
+        (near.distance_sq <= TOGETHER * TOGETHER).then_some(near.t)
+    };
+    let along = |a: &PathSeg, b: &PathSeg| [0.25, 0.5, 0.75].into_iter().all(|t| onto(b, a.eval(t)).is_some());
+    match (seg, edge) {
+        (PathSeg::Line(_), PathSeg::Line(l)) => at.extend(seg.intersect_line(*l).iter().map(|x| x.segment_t)),
+        _ if along(seg, edge) || along(edge, seg) => {}
+        // Not `intersect_line` for a curve and a line either: its cubic solver loses its precision on a
+        // curve converted from a quadratic one.
+        _ => {
+            // Pieces that run straight within this count as lines: 0.000001 pt beside a line and 0.0001 pt
+            // for two curves, which may run close together over many pieces. More for large segments, so
+            // that those are not halved without end.
+            let one_line = matches!((seg, edge), (PathSeg::Line(_), _) | (_, PathSeg::Line(_)));
+            let size = control_box(seg).union(control_box(edge)).size();
+            let straight = (1e-9 * size.width.max(size.height)).max(if one_line { 1e-6 } else { 1e-4 });
+            // A line as a curve that is drawn evenly, so that it is not halved and keeps its parameter.
+            let curve = |s: &PathSeg| match s {
+                PathSeg::Line(l) => CubicBez::new(l.p0, l.p0.lerp(l.p1, 1.0 / 3.0), l.p0.lerp(l.p1, 2.0 / 3.0), l.p1),
+                _ => s.to_cubic(),
+            };
+            curve_crossings(&curve(seg), &curve(edge), (0.0, 1.0), (CROSSING_SPLITS, straight), at);
+        }
+    }
+    at.extend([edge.start(), edge.end()].into_iter().filter_map(|p| onto(seg, p)));
+}
+
+/// How often [`curve_crossings`] halves the two curves together at most.
+const CROSSING_SPLITS: u32 = 48;
+
+/// Add to `at` where along `a` it crosses `b`, `a` being the stretch from `t0` to `t1` of the curve the
+/// parameters are for. The curves are halved while they may meet ([`lie_apart`]), at most `splits` times,
+/// down to pieces that run straight within `straight`.
+fn curve_crossings(a: &CubicBez, b: &CubicBez, (t0, t1): (f64, f64), (splits, straight): (u32, f64), at: &mut Vec<f64>) {
+    #[cfg(test)]
+    CROSSING_WORK.with(|c| c.set(c.get() + 1));
+    if !boxes_meet(cubic_control_box(a), cubic_control_box(b)) || lie_apart(a, b) || lie_apart(b, a) {
+        return;
+    }
+    // How far the control points are from where those of an evenly drawn line would be.
+    let strays = |c: &CubicBez| c.p1.distance(c.p0.lerp(c.p3, 1.0 / 3.0)).max(c.p2.distance(c.p0.lerp(c.p3, 2.0 / 3.0)));
+    let (off_a, off_b) = (strays(a), strays(b));
+    let halved = (splits.saturating_sub(1), straight);
+    if splits == 0 || off_a.max(off_b) <= straight {
+        let (da, db, between) = (a.p3 - a.p0, b.p3 - b.p0, b.p0 - a.p0);
+        let det = da.cross(db);
+        // Parallel pieces give no finite place.
+        let (s, u) = (between.cross(db) / det, between.cross(da) / det);
+        let on = -1e-6..=1.0 + 1e-6;
+        if on.contains(&s) && on.contains(&u) {
+            at.push(t0 + (t1 - t0) * s.clamp(0.0, 1.0));
+        }
+    } else if off_a >= off_b {
+        let ((first, second), middle) = (a.subdivide(), 0.5 * (t0 + t1));
+        curve_crossings(&first, b, (t0, middle), halved, at);
+        curve_crossings(&second, b, (middle, t1), halved, at);
+    } else {
+        let (first, second) = b.subdivide();
+        curve_crossings(a, &first, (t0, t1), halved, at);
+        curve_crossings(a, &second, (t0, t1), halved, at);
+    }
+}
+
+/// Do all control points of `a` lie on one side of those of `b`, seen across the line from the start of
+/// `b` to its end? The two then share no point, also where the boxes round them meet, as those round a
+/// slanted line and a curve beside it do. False when `b` ends where it starts.
+fn lie_apart(a: &CubicBez, b: &CubicBez) -> bool {
+    let across = |c: &CubicBez| {
+        let sides = [c.p0, c.p1, c.p2, c.p3].map(|p| (b.p3 - b.p0).cross(p - b.p0));
+        sides.into_iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), side| (lo.min(side), hi.max(side)))
+    };
+    let (of_a, of_b) = (across(a), across(b));
+    of_a.0 > of_b.1 || of_a.1 < of_b.0
+}
+
+/// Where the ranges `a` and `b`, each ascending and apart from each other, overlap by more than a point.
+fn overlaps(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let pairs = a.iter().flat_map(|x| b.iter().map(move |y| (x.0.max(y.0), x.1.min(y.1))));
+    pairs.filter(|(from, to)| to - from > PARAM_TIE).collect()
 }
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static CLIP_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// How many pairs of pieces [`curve_crossings`] looked at.
+    static CROSSING_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether this object's internal geometry is displayed in outline, including layer Preview
@@ -2312,6 +2543,8 @@ pub fn object_outline(doc: &Document, id: NodeId, opt: HitOptions) -> bool {
 /// Clipping ancestors prepared once for a query over several document-coordinate points.
 /// The clipping path itself is exempt from its parent's mask. Layer Preview and isolation
 /// follow the same outline rules as hit testing. An unknown id has no clipping ancestors.
+/// The default has none and shows everything.
+#[derive(Default)]
 pub struct AncestorClips(Vec<PreparedClip>);
 
 impl AncestorClips {
@@ -2321,10 +2554,30 @@ impl AncestorClips {
         Self::of_lineage(&nodes, opt)
     }
 
+    /// The clipping ancestors of `id`, each where the blends around it draw it.
+    pub fn as_drawn(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
+        let nodes = lineage(doc, id).unwrap_or_default();
+        let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
+        if !holders.iter().any(|n| n.clips()) {
+            Self::default()
+        } else if holders.iter().any(|n| places_keys(n)) {
+            let placed = placed_chain(&nodes);
+            let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
+            Self::of_lineage(&shown, opt)
+        } else {
+            Self::of_lineage(&nodes, opt)
+        }
+    }
+
     /// The clipping ancestors of the last of `nodes`, an object and the containers that hold it, the
     /// layer first. With the nodes inside a blend's key where the blend draws them ([`placed_keys`]),
     /// the masks are there too.
     pub fn of_lineage(nodes: &[&Node], opt: HitOptions) -> Self {
+        Self::of_lineage_where(nodes, opt, |_| true)
+    }
+
+    /// [`Self::of_lineage`] with only the masks of the containers that `counts` holds for.
+    pub fn of_lineage_where(nodes: &[&Node], opt: HitOptions, counts: impl Fn(&Node) -> bool) -> Self {
         let below = opt.scope.and_then(|s| nodes.iter().position(|n| n.id == s)).map_or(0, |i| i + 1);
         let mut kept = MaskChain(Vec::new());
         let clips = nodes
@@ -2335,7 +2588,7 @@ impl AncestorClips {
                 kept.0.push(MasksKept::enter(parent, opt.ignore_layer_preview));
                 let outline = opt.outline || !opt.ignore_layer_preview && nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
                 let mask = parent.children()?.first()?;
-                (parent.clips() && mask.id != pair[1].id && (!outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get()))
+                (parent.clips() && mask.id != pair[1].id && counts(parent) && (!outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get()))
                     .then(|| PreparedClip::new(mask, mask_outline(outline)))
             })
             .collect();
@@ -2346,20 +2599,39 @@ impl AncestorClips {
         self.0.iter().all(|clip| clip.contains(p))
     }
 
-    /// The visible portions of a document-space line inside every ancestor mask.
-    /// Uses the same filled regions and boundary rules as path selection.
-    pub fn clip_line(&self, line: Line) -> Vec<Line> {
-        let probe = Probe::Path { segs: Rc::from(vec![(line.p0, line.p1)]), bounds: line.bounding_box() };
-        let clipped = self.0.iter().try_fold(probe, |probe, clip| {
-            if clip.parts.is_empty() {
-                return None;
-            }
-            clip.parts.iter().try_fold(probe, |probe, part| probe_in_regions(&part.regions, &probe))
-        });
-        match clipped {
-            Some(Probe::Path { segs, .. }) => segs.iter().map(|&(a, b)| Line::new(a, b)).collect(),
-            _ => Vec::new(),
+    /// Whether no container clips the object.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether anything in `r` may show: false when the box round some mask does not reach it.
+    pub fn may_show(&self, r: Rect) -> bool {
+        self.0.iter().all(|clip| !clip.parts.is_empty() && clip.parts.iter().all(|part| part.may_show(r)))
+    }
+
+    /// The visible pieces of the document-space path segment `seg` inside every ancestor mask, in order
+    /// along it. Uses the same filled regions and boundary rules as path selection: a piece along the edge
+    /// of a mask shows. A segment that shows whole comes back unchanged, and one that only touches a mask
+    /// gives nothing.
+    pub fn clip_segment(&self, seg: PathSeg) -> Vec<PathSeg> {
+        const WHOLE: (f64, f64) = (0.0, 1.0);
+        if self.0.is_empty() {
+            return vec![seg];
         }
+        if !seg.is_finite() || self.0.iter().any(|clip| clip.parts.is_empty()) {
+            return vec![];
+        }
+        let mut shown = vec![WHOLE];
+        for part in self.0.iter().flat_map(|clip| &clip.parts) {
+            shown = overlaps(&shown, &part.visible_ranges(&seg));
+            if shown.is_empty() {
+                return vec![];
+            }
+        }
+        if shown == [WHOLE] {
+            return vec![seg];
+        }
+        shown.into_iter().map(|(from, to)| seg.subsegment(from..to)).collect()
     }
 
     /// Whether an anchor is visible, including the effective boundaries of every mask.
@@ -2370,30 +2642,13 @@ impl AncestorClips {
 
 /// Whether the clipping ancestors of `id` permit a point in document coordinates.
 pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
-    ancestor_clips_pass(doc, id, opt, |clips| clips.contains(p))
+    AncestorClips::as_drawn(doc, id, opt).contains(p)
 }
 
 /// Whether the clipping ancestors of `id` show an anchor of it drawn at `p`, one on the edge of a
 /// mask included ([`AncestorClips::contains_inclusive`]).
 pub fn ancestor_clips_show_anchor(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
-    ancestor_clips_pass(doc, id, opt, |clips| clips.contains_inclusive(p))
-}
-
-/// Does `test` hold for the clipping ancestors of `id`, each where the blends around it draw it?
-/// True when none clips.
-fn ancestor_clips_pass(doc: &Document, id: NodeId, opt: HitOptions, test: impl Fn(&AncestorClips) -> bool) -> bool {
-    let Some(nodes) = lineage(doc, id) else { return true };
-    let Some((_, holders)) = nodes.split_last() else { return true };
-    if holders.iter().all(|n| !n.clips()) {
-        return true;
-    }
-    if holders.iter().any(|n| places_keys(n)) {
-        let placed = placed_chain(&nodes);
-        let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
-        test(&AncestorClips::of_lineage(&shown, opt))
-    } else {
-        test(&AncestorClips::of_lineage(&nodes, opt))
-    }
+    AncestorClips::as_drawn(doc, id, opt).contains_inclusive(p)
 }
 
 /// The region of a clip group's clipping path as the canvas clips by it, with the live geometry

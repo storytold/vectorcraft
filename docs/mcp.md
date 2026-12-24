@@ -16249,9 +16249,10 @@ lands on:
   anchors and edges do not land; its outline still lands tangent with `snapMovedTangent` on. A selection grabbed by an
   anchor or by its edge lands that point, with this on or off, unless `snapMovedTangent` lands the outline instead. The
   contents of an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the
-  selection. A guide object that Lock Guides deselects during the drag stays behind and does not count either until
-  the guides are unlocked, nor do the selected guide objects once one of them is deleted, hidden or locked. The search is limited, so in very dense art the selection may land on the nearest contact
-  found by then, not the nearest of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
+  selection, nor does what a clipping mask that moves with the selection hides. A guide object that Lock Guides
+  deselects during the drag stays behind and does not count either until the guides are unlocked, nor does an object
+  that a command deletes, hides or locks during the drag. The search is limited, so in very dense art the selection may
+  land on the nearest contact found by then, not the nearest of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
   grid line) or to whole pixels instead, with Shift on one axis alone, as it stays on its line. A value other than
   `true` or `false` (a boolean or that string) is refused.

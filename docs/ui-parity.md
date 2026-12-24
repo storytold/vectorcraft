@@ -342,7 +342,7 @@ Every parity table on this page has a Headless column: the Summary table (12 are
 
 | Behaviour | Status | Notes | Headless |
 |---|---|---| --- |
-| Snap to anchors, centres, edges, artboards, bleed and ruler guides with magenta lines | done | `guides.rs` kinds: Anchor, Center, Edge, Artboard, Bleed, Guide; in a heavy document, past the 20,000 anchors gathered, the topmost, newest objects keep their anchors, edges and centre (#8531) | unknown |
+| Snap to anchors, centres, edges, artboards, bleed and ruler guides with magenta lines | done | `guides.rs` kinds: Anchor, Center, Edge, Artboard, Bleed, Guide; in a heavy document, past the 20,000 anchors gathered, the topmost, newest objects keep their anchors, edges and centre (#8531); what a clipping mask hides is no target, except in Outline view (VectorCraft's own rule, `what_a_clipping_mask_hides_of_a_path_is_no_target`) | unknown |
 | Anchor/Path labels ("anchor", "center", "path", "align") | done | | unknown |
 | "intersect" label and snapping to path intersections | done | A point drawn with the Pen, the shape tools or the other drawing tools and an anchor dragged with Direct Selection snap to where paths and ruler guides cross (#1658, part of #1602). Selection moves held by an anchor or an edge also land at a crossing; `select/tests.rs` covers both. Existing Width-point movement retains its stroke-local behavior. | unknown |
 | Construction guides at preference angles while drawing | done | #506 | unknown |
