@@ -18,10 +18,10 @@ mod fx;
 mod group;
 mod guard;
 mod images;
-pub use images::{image_cached, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
 pub use ink::display_inks;
-pub use renderer::RegionSample;
+pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
 mod paint;
@@ -30,7 +30,9 @@ pub use fx::{
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
     without_rasterize_band_fallbacks,
 };
-pub use paint::{decode_failures, image_decodes, reduced_size};
+#[doc(hidden)]
+pub use paint::with_decode_room;
+pub use paint::{DecodeFailures, decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -74,8 +76,8 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
 }
 
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
-/// what the art read from outside the object (`None`: nothing), with any stroke lobe fallback.
-type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, bool);
+/// what the art read from outside the object (`None`: nothing), with its warnings.
+type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 
 /// A 3D effect's art ([`Renderer::three_d_bounds`]), held weakly, and its bounds once measured at a
 /// raster effects resolution (its bits) with a brush library (its key).
@@ -272,7 +274,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
-    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    /// Set while an effect that reads whole colors, such as a transparent Bitmap, paints its paired
+    /// ink passes.
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
@@ -340,8 +343,12 @@ pub struct Renderer {
     /// Copy of the backdrop of the non-isolated group being drawn offscreen, in its context's
     /// pixels: the elements of a non-isolated knockout group composite against it.
     backdrop: Option<Arc<Pixmap>>,
-    /// [`Node::blends_through`] per container, keyed like `geom`.
+    /// [`Node::blends_through`] per container, keyed by its address, with the stamp of the frame
+    /// that last asked ([`Self::sweep_blends`]).
     blends: PtrMap<usize, (Arc<Node>, bool, u64)>,
+    /// How many entries of `blends` its sweeps have looked at.
+    #[cfg(test)]
+    blends_swept: usize,
     /// Clip paths pushed on the current context (path, rule, transform): starting the context
     /// again from a picture of it pushes them again (see [`Self::group`]).
     clip_paths: Vec<(BezPath, FillRule, Affine)>,
@@ -368,8 +375,12 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
-    /// Source pixels reserved for Rasterize band plans in this frame.
-    banded_pixels: u64,
+    /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
+    /// shared draws included.
+    band_pixels: fx::BandPixels,
+    /// Shared draw charges in the draw being recorded ([`Self::record_band_pixels`]), keyed by
+    /// the unique number of each pattern tile or shared Rasterize image draw.
+    band_shared: fx::SharedCharges,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
     /// Knockout elements drawn once per pass that hold what is being drawn (see
@@ -377,6 +388,17 @@ pub struct Renderer {
     knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
+    /// While a part a clipping path paints is drawn: the opacity masks its parts share
+    /// ([`Self::object_mask_values`]). Empty while mask art is drawn.
+    shared_masks: shared_masks::SharedMasks,
+    /// The opacity masks this renderer has drawn ([`Self::mask_values`]), those in the art of other
+    /// masks included.
+    masks_drawn: u64,
+    /// The depth of opacity mask art currently being drawn.
+    mask_art_depth: usize,
+    /// The work of the shared masks drawn again for one part within the current outermost mask
+    /// ([`shared_masks::MAX_RETRIED`]).
+    masks_retried: u64,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by
     /// ([`Self::stroke_owner`], stroke layer address, tolerance level).
     stroke_slices: PtrMap<frame::SliceKey, SliceEntry>,
@@ -451,6 +473,8 @@ pub struct Renderer {
     stack_budget: u64,
     /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
     stack_spent: u64,
+    /// Whether the frames draw only the stacks whose pixels are made ([`Self::set_made_stacks_only`]).
+    made_stacks_only: bool,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,
@@ -481,6 +505,7 @@ mod kept_paths;
 mod node_checks;
 mod options;
 mod renderer;
+mod shared_masks;
 mod stacked;
 mod text_geom;
 mod threads;

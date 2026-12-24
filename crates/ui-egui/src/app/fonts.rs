@@ -49,11 +49,14 @@ impl VectorcraftApp {
 
     /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch ([`Self::watch_fonts`]) found fonts installed or removed since the last look,
     /// runs `text.rescanFonts`, so documents and lists take up the fonts it found. It reads no input, so a second pass
-    /// of a frame changes nothing.
+    /// of a frame changes nothing. While a script or a plug-in holds the documents, the fonts wait, so the layout stays as it is.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
     // added or removed and when another app in the process rescans, which production's look at the installed fonts
     // never rescanned for, so it is keyed on what the watch found.
     pub(crate) fn follow_fonts(&mut self) {
+        if self.session.script_running() || self.session.plugin_calls_open() {
+            return;
+        }
         if self.fonts_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             // A failure shows in the status bar, as the menu item's does.
             let _ = self.run("text.rescanFonts", json!({}));
@@ -76,7 +79,25 @@ impl VectorcraftApp {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::VectorcraftApp;
+    use std::sync::atomic::Ordering;
+
+    use super::{VectorcraftApp, json};
+
+    #[test]
+    fn fonts_found_during_a_script_are_taken_up_after_it() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.script_frames = true;
+        app.run("script.run", json!({"source": "$.writeln('running')", "name": "fonts.js"})).unwrap();
+        assert!(app.session.script_running());
+        app.fonts_changed.store(true, Ordering::Release);
+
+        app.follow_fonts();
+        assert!(app.fonts_changed.load(Ordering::Acquire), "the change waits for the script");
+
+        assert!(app.session.script_abandon());
+        app.follow_fonts();
+        assert!(!app.fonts_changed.load(Ordering::Acquire), "the fonts are read again");
+    }
 
     #[test]
     fn font_folder_warnings_show_once_as_they_arrive() {

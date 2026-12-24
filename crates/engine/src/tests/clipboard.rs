@@ -1693,7 +1693,16 @@ fn pasted_brushes_are_not_matched_to_brushes_that_use_another_style() {
     let mut lib = vectorcraft_brush::library(d);
     lib.push(brush);
     vectorcraft_brush::store(d, &lib);
+    // A field and an entry that this version does not read stay in the stored brush library.
+    let entries = |s: &Session| doc(s).unknown[vectorcraft_brush::DOC_KEY].as_array().unwrap().clone();
+    let stored = doc_mut(&mut s).unknown.get_mut(vectorcraft_brush::DOC_KEY).unwrap().as_array_mut().unwrap();
+    stored[0]["extra"] = json!(7);
+    stored.push(json!({"name": "Later", "type": "later"}));
+    let before = entries(&s);
     let v = s.execute("edit.paste", &json!({})).unwrap();
+    let after = entries(&s);
+    assert_eq!(after[..before.len()], before[..], "the stored brushes stay as they were");
+    assert_eq!(after.len(), before.len() + 1, "{v}");
     let names = renamed(&v);
     let copied = names.iter().find(|(k, from, _)| k == "brush" && *from == name).map(|(_, _, to)| to.clone());
     assert!(names.contains(&("charStyle".to_string(), "Accent".to_string(), "Accent 2".to_string())), "{v}");
@@ -1865,6 +1874,46 @@ fn clipboard_svg_carries_its_own_patterns() {
     new_doc(&mut s);
     let svg = s.clipboard_svg().unwrap();
     assert!(svg.contains("<pattern"), "{svg}");
+}
+
+/// The clipboard's SVG draws a symbol whose art is a filled layer without the shapes of the layer's
+/// template sublayer, as an exported SVG does.
+#[test]
+fn clipboard_svg_leaves_template_sublayers_out_of_symbol_art() {
+    use vectorcraft_doc::{Appearance, LayerColor, Symbol};
+
+    let svg = |template: bool, empty: bool| {
+        let mut s = session();
+        let id = s
+            .edit("Symbol", |d, _| {
+                let solid = |c| Appearance::basic(Paint::solid(c), Paint::None, 0.0);
+                let square = |d: &mut Document, x: f64| {
+                    let rect = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+                    Node::path(d.alloc_id(), rect, solid(Color::rgb(0.0, 0.0, 1.0)))
+                };
+                let (shown, noted) = (square(d, 0.0), square(d, 20.0));
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+                    *is_template = template;
+                    if !empty {
+                        children.push(std::sync::Arc::new(noted));
+                    }
+                }
+                let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+                art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                *art.children_mut().unwrap() = vec![std::sync::Arc::new(shown), std::sync::Arc::new(notes)];
+                d.symbols.push(Symbol { name: "S".into(), art: std::sync::Arc::new(art), dynamic: false });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+                let layer = d.layers[0].id;
+                Ok(d.insert(Some(layer), 0, instance)?)
+            })
+            .unwrap();
+        copy(&mut s, &[id]);
+        s.clipboard_svg().unwrap()
+    };
+    let empty = svg(true, true);
+    assert_eq!(svg(true, false), empty);
+    assert_ne!(svg(false, false), empty, "an ordinary sublayer is drawn");
 }
 
 /// The number in `attr="…"` of the first `<tag …>` of `svg`, and its unit suffix.

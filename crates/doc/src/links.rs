@@ -849,6 +849,16 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_gray_header_reports_the_decode_allowance() {
+        let width = 16_384;
+        let height = u32::try_from(crate::MAX_RASTER_ALLOC / 4 / u64::from(width)).unwrap();
+        let within = ImageBlob::png(png_header_1bit(width, height));
+        let over = ImageBlob::png(png_header_1bit(width, height + 1));
+        assert!(!within.exceeds_decode_limit());
+        assert!(over.exceeds_decode_limit());
+    }
+
     /// A header-only 23,170 × 23,170 1-bit gray PNG is within the 2 GiB RGBA allowance, so Place
     /// decodes it and must refuse it (no pixel rows). 23,171 × 23,170 is past the allowance and is
     /// kept unread, not refused. craft-image-codecs reports the cut-short file as LimitExceeded

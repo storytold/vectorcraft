@@ -213,7 +213,13 @@ fn preview_sets_the_size_and_text_and_reset_keeps_them() {
     select(&mut app, &[g]);
     app.run("retype.find", json!({})).unwrap();
     let r = app.run("retype.reset", json!({})).unwrap();
-    assert_eq!(r, json!({"searched": false, "fonts": [], "shapes": 0, "more": false, "truncated": false, "size": "large", "text": "Hamburg"}));
+    let similar = json!({
+        "searching": false, "truncated": false, "fonts": [], "downloadAccess": "", "downloading": false, "downloadProgress": null, "error": null
+    });
+    assert_eq!(
+        r,
+        json!({"searched": false, "fonts": [], "shapes": 0, "more": false, "truncated": false, "size": "large", "text": "Hamburg", "similar": similar})
+    );
 }
 
 #[test]

@@ -263,6 +263,47 @@ fn groups_layers_type_images_and_symbols_keep_their_raster_effects() {
     assert_written("symbols", &d);
 }
 
+/// The raster effects of a symbol's art become the same images whatever the visibility of the
+/// art's root: its shadow, a Rasterize image that a Transform effect moves, and the shadow of an
+/// object inside it. An object hidden inside the art makes no image.
+#[test]
+fn symbol_art_whose_root_is_hidden_keeps_its_raster_effects() {
+    let red = Color::rgb(0.9, 0.2, 0.0);
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+    let looks: [(&str, Vec<Effect>, bool); 3] =
+        [("shadow", vec![shadow()], false), ("moved Rasterize", vec![fine_rasterize(), moved], false), ("member", vec![shadow()], true)];
+    for (what, fx, in_group) in looks {
+        let made = |visible: bool| {
+            let mut d = Document::new(200.0, 200.0);
+            let mut art = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), red);
+            art.appearance.effects = fx.clone();
+            if in_group {
+                let mut hidden = with(rect(&mut d, Rect::new(0.0, 0.0, 90.0, 90.0), red), shadow());
+                hidden.visible = false;
+                art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(hidden)]);
+            }
+            art.visible = visible;
+            d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+            let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((60.0, 60.0)) });
+            add(&mut d, inst);
+            assert!(crate::cmd::rasterfx::has_raster_symbols(&d), "{what}");
+            let flat = crate::flatten_raster_effects(&d).unwrap_or_else(|| panic!("{what}: an image"));
+            let mut sizes = vec![];
+            flat.symbols[0].art.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    sizes.push((im.width, im.height));
+                }
+            });
+            let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+            assert!(r.warnings.is_empty(), "{what}: {:?}", r.warnings);
+            sizes
+        };
+        let hidden = made(false);
+        assert_eq!(hidden.len(), 1, "{what}: one image");
+        assert_eq!(hidden, made(true), "{what}");
+    }
+}
+
 #[test]
 fn live_objects_and_single_fills_and_strokes_keep_their_raster_effects() {
     // A blend with a shadow.

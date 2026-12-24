@@ -1,0 +1,100 @@
+//! Fonts whose `kern` table lists its pairs out of order (#13847). The table's pairs are to be
+//! sorted, and the shaper finds a pair with a binary search, which misses the pairs of an unsorted
+//! table. Such a font is shaped from a copy of its file with the pairs sorted ([`for_shaping`]).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use skrifa::raw::TableProvider;
+use skrifa::raw::tables::kern::{Subtable0Pair, SubtableKind};
+
+use super::face::FontBytes;
+use super::scan::MAX_FACES;
+
+/// The bytes of one pair in the table: its two glyphs and its value.
+const PAIR_LEN: usize = size_of::<Subtable0Pair>();
+
+/// A copy of a font file with the unsorted `kern` pair lists of its faces sorted.
+pub(super) struct SortedKern {
+    /// The file copied. Held so that its address names this file alone while the copy is in use.
+    file: FontBytes,
+    data: Vec<u8>,
+}
+
+impl SortedKern {
+    pub(super) fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// The copies in use: the faces of a collection and the instances of a variable font share their
+/// file's.
+static COPIES: Mutex<Vec<Weak<SortedKern>>> = Mutex::new(Vec::new());
+
+/// The copy of the font file `bytes` to shape its face `font` from, or `None` when the face's `kern`
+/// pairs are in order (or it has none) and the file itself serves. A `GPOS` table makes no
+/// difference: the shaper can still kern text in a script `GPOS` does not kern by the `kern` table.
+pub(super) fn for_shaping(bytes: &FontBytes, font: &skrifa::FontRef<'_>) -> Option<Arc<SortedKern>> {
+    unsorted_pairs(font).next()?;
+    let kept =
+        |copies: &[Weak<SortedKern>]| copies.iter().filter_map(Weak::upgrade).find(|copy| std::ptr::eq(copy.file.as_slice(), bytes.as_slice()));
+    if let Some(copy) = kept(&COPIES.lock().unwrap_or_else(PoisonError::into_inner)) {
+        return Some(copy);
+    }
+    // Made without the lock held: other threads keep loading fonts meanwhile.
+    let copy = Arc::new(SortedKern { file: bytes.clone(), data: with_sorted_pairs(bytes.as_slice()) });
+    let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(made) = kept(&copies) {
+        return Some(made);
+    }
+    copies.retain(|copy| copy.strong_count() > 0);
+    copies.push(Arc::downgrade(&copy));
+    Some(copy)
+}
+
+/// The two glyphs of a pair, by which the pairs are in order.
+fn glyphs(pair: &Subtable0Pair) -> (u16, u16) {
+    (pair.left().to_u16(), pair.right().to_u16())
+}
+
+/// The pair lists of `font`'s `kern` table that a binary search cannot be used on: out of order, or
+/// with two values for one pair. A list the table is too short for is left out: the shaper reads
+/// none of it.
+fn unsorted_pairs<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = &'a [Subtable0Pair]> + use<'a> {
+    font.kern()
+        .into_iter()
+        .flat_map(|kern| kern.subtables())
+        .filter_map(|subtable| match subtable.ok()?.kind().ok()? {
+            SubtableKind::Format0(table) => Some(table.pairs()),
+            _ => None,
+        })
+        .filter(|pairs| !pairs.is_sorted_by(|a, b| glyphs(a) < glyphs(b) || (glyphs(a) == glyphs(b) && a.value() == b.value())))
+}
+
+/// The font file `data` with each unsorted pair list of its faces sorted. A pair listed more than
+/// once takes the first of its values in the file, wherever a search meets it.
+fn with_sorted_pairs(data: &[u8]) -> Vec<u8> {
+    let mut copy = data.to_vec();
+    let mut sorted_at = HashSet::new();
+    for font in skrifa::FontRef::fonts(data).take(MAX_FACES as usize).flatten() {
+        for pairs in unsorted_pairs(&font) {
+            // `pairs` borrows from `data`, so its place there is its place in the copy.
+            let Some(start) = pairs.as_ptr().addr().checked_sub(data.as_ptr().addr()) else { continue };
+            // The faces of a collection may share one table.
+            if !sorted_at.insert(start) {
+                continue;
+            }
+            let Some(slots) = copy.get_mut(start..start + size_of_val(pairs)) else { continue };
+            let mut sorted: Vec<_> = pairs.iter().map(|pair| (glyphs(pair), pair.value())).collect();
+            sorted.sort_by_key(|(glyphs, _)| *glyphs);
+            let mut last = None;
+            for (slot, (glyphs, value)) in slots.as_chunks_mut::<PAIR_LEN>().0.iter_mut().zip(sorted) {
+                let value = last.filter(|(before, _)| *before == glyphs).map_or(value, |(_, first)| first);
+                last = Some((glyphs, value));
+                let words = [glyphs.0.to_be_bytes(), glyphs.1.to_be_bytes(), value.to_be_bytes()];
+                slot.copy_from_slice(words.as_flattened());
+            }
+        }
+    }
+    copy
+}

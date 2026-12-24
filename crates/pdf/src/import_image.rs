@@ -243,7 +243,7 @@ fn icc_profile(d: &Dict<'_>) -> Option<Vec<u8>> {
 }
 
 /// The four-component CMYK profile stream `s` holds, when an image can be tagged with it.
-fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
+pub(crate) fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
     profile_of(s, 4, *b"CMYK")
 }
 

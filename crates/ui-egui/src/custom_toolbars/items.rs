@@ -189,6 +189,12 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
+/// Whether `id` is an engine command a toolbar held before and holds no more: Select Slices and
+/// Highlight Variable, which without params clear the choice their names say they make.
+pub(super) fn retired(id: &str) -> bool {
+    ["object.slice.select", "variable.highlight"].contains(&id)
+}
+
 /// The id of the button saved as `id`: that of the command that asks for the values of a command a
 /// click can't run without them ([`shortcut_editor::stand_in`]), when a toolbar can hold that
 /// command, and [`current_id`] for any other. A Save Swatch Library… button saved as

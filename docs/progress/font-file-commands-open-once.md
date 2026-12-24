@@ -1,0 +1,1 @@
+`text.findFontFiles` and `text.addFontFiles` open each font file once and read or copy that open file. A link or named pipe put at its path after the check is refused, and on Linux, macOS and Windows so is a file whose real path is outside the automation read roots.

@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
-use super::character::{end_typing, shared, text_editing, text_style};
+use super::character::{end_typing, shared_in_type, text_editing, text_style};
 use super::memo::Memo;
 use super::paragraph::shared_para;
 use super::selection_len;
@@ -207,7 +207,7 @@ thread_local! {
 /// `None` when they differ or no type is selected.
 fn current(app: &VectorcraftApp, kind: Kind) -> Option<Option<String>> {
     match kind {
-        Kind::Char => shared(app, |s| s.style_name.clone()),
+        Kind::Char => shared_in_type(app, |s| s.style_name.clone()),
         Kind::Para => shared_para(app, |p| p.style_name.clone()),
     }
 }
@@ -224,7 +224,7 @@ fn has_overrides(app: &VectorcraftApp, kind: Kind, attrs: &Map<String, Value>) -
     // The shared readers still visit the selection. An empty definition has nothing to compare,
     // and one differing style is enough for the override indicator.
     let same = match kind {
-        Kind::Char => shared(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_attrs(s)))),
+        Kind::Char => shared_in_type(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_run_attrs(s)))),
         Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };
     same != Some(false)
@@ -304,7 +304,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
         highlighted(app, kind, &listed);
     }
     let panel = app.ui.text_styles.of(kind);
-    let reveal = panel.reveal.take();
+    let reveal = super::take_request(ui, &mut panel.reveal);
     let scope = (panel.document, panel.scope_generation);
     let mut sel = Selection::new(
         panel.highlight.iter().filter_map(|n| id_of(n)).collect(),

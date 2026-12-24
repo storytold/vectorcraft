@@ -1841,7 +1841,10 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
             // Tracing again keeps the object's view unless another is asked for, and the Split
             // view's divider.
             let view = view.unwrap_or_else(|| src.trace_view());
-            let mut t = json!({ "preset": preset_label, "params": params_json, "view": view.id() });
+            let mut t = json!({
+                "preset": preset_label, "params": params_json, "view": view.id(),
+                "info": { "paths": npaths, "anchors": anchors, "colors": colors }
+            });
             if let Some(split) = src.extras().trace.as_deref().and_then(|t| t.get("split")).filter(|v| !v.is_null()) {
                 t["split"] = split.clone();
             }

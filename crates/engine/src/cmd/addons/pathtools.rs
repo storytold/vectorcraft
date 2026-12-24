@@ -24,6 +24,7 @@ mod tangents;
 mod tests;
 mod trim;
 
+pub use centerline::{CenterlineFound, CenterlineRun};
 pub use corners::selection_has_corner_target;
 
 use std::collections::{BTreeMap, BTreeSet};

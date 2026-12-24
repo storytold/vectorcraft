@@ -9,6 +9,7 @@
 pub mod appearance;
 pub mod arrow;
 mod art_bounds;
+pub mod stroke_geometry;
 pub use art_bounds::KeptArtBounds;
 #[cfg(any(test, feature = "visual-box-count"))]
 #[doc(hidden)]
@@ -32,6 +33,7 @@ pub mod flare;
 pub mod generated;
 pub mod graph;
 mod halftone_radii;
+pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
@@ -49,8 +51,8 @@ pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYM
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
-    EditedNineSlice, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS, SYMBOL_NINE_SLICE,
-    SymbolNineSlice, charge_symbol_art,
+    EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
+    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
@@ -102,7 +104,7 @@ mod symbols;
 pub use symbols::SymbolBoxes;
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
-pub use symbols::symbols_read;
+pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 pub mod trace;
 pub mod twist;
@@ -144,7 +146,7 @@ pub use node::Scaling;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
@@ -169,7 +171,9 @@ pub use text::{
     ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind,
     TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
-pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
+pub use text::{
+    CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
+};
 pub use trace::{TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
@@ -350,6 +354,9 @@ pub struct Document {
     /// name. A paragraph using one holds a copy of it ([`ParaStyle::kinsoku_set`]).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "text::read_kinsoku_sets")]
     pub kinsoku_sets: Shared<Vec<KinsokuSet>>,
+    /// Named Mojikumi sets defined in this document, including sets with no current paragraph.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
+    pub mojikumi_sets: Shared<Vec<MojikumiSet>>,
     /// Threaded text: area-type frames one story flows through, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_threads: Vec<Vec<NodeId>>,
@@ -445,6 +452,12 @@ pub struct Document {
     /// kept them in `unknown`, see [`Document::migrate_color_profiles`]).
     #[serde(default, skip_serializing_if = "ColorProfiles::is_empty")]
     pub color_profiles: ColorProfiles,
+    /// The profiles in [`Document::color_profiles`] that the file the document was read from
+    /// carried ([`vectorcraft_color::cms::register_document_icc`]): their bytes stay available
+    /// while the document or a copy of it lives. Runtime state, never saved as such (a native save
+    /// embeds the bytes of the profiles the document is tagged with).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
     /// File → Export for Screens: the settings it last exported with (`document.exportForScreens`
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -531,6 +544,10 @@ pub struct Document {
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
+    /// The Template Repeaters whose sources the current edit checked
+    /// ([`Document::recheck_template_sources`]): never saved.
+    #[serde(skip)]
+    checked_templates: document::CheckedTemplates,
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
@@ -547,6 +564,10 @@ pub struct Document {
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// For the document of a placed file's read that leaves out template sublayers: the document
+    /// and art with them ([`Document::keep_editable_read`]), never saved.
+    #[serde(skip)]
+    editable_read: Option<placed_document::EditableRead>,
     /// Image keys of placements replaced by their saved previews for output, never saved.
     #[serde(skip)]
     placed_preview_keys: BTreeSet<String>,

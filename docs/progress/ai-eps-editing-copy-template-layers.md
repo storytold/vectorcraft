@@ -1,0 +1,1 @@
+The editing copy in a `.ai` file and an EPS marks template layers as template layers, so they open as template layers when the file is read through that copy. A layer's own fills, strokes and effects are written there without the art of its template sublayers, as the file's pages draw them.

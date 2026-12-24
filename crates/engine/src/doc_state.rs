@@ -114,6 +114,11 @@ pub struct DocState {
     /// Bound Object act on. Panel state, not art selection: not saved, not undoable
     /// (`variable.highlight`). A name, so renaming a variable moves the highlight with it.
     pub variables_highlight: Option<String>,
+    /// The character settings chosen with no type selected, which the Type tools give the type they
+    /// make next: the attributes that differ from `[Normal Character Style]`, in the form
+    /// `charStyle.new` takes (`text.newTypeStyle`). Kept while the document is open: not saved, not
+    /// undoable.
+    pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     /// The order of the Variables panel's list: the column it is sorted by, and whether it is
     /// reversed. Panel state: not saved, not undoable (`variable.sort`).
     pub variables_sort: cmd::VariableSort,
@@ -155,6 +160,8 @@ pub struct DocState {
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
+    /// Marked dimensions for resize snapping in this open document.
+    pub(crate) snap_size_reference: Option<[f64; 2]>,
     /// Process-unique id of this open document (tab indices shift when tabs close).
     pub uid: u64,
     /// When the document last became the current one: a larger value is more recent
@@ -662,6 +669,7 @@ impl DocState {
             layer_rows: vec![],
             layers_reveal: None,
             variables_highlight: None,
+            new_type_attrs: Default::default(),
             variables_sort: Default::default(),
             isolation: None,
             isolation_changes: Default::default(),
@@ -677,6 +685,7 @@ impl DocState {
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
+            snap_size_reference: None,
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,
@@ -850,8 +859,7 @@ impl DocState {
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
-            let mut r = vectorcraft_render::Renderer::new();
-            return indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
+            return self.measure_art_to_fit(indices);
         };
         if let Some(k) = last.as_ref()
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
@@ -863,11 +871,16 @@ impl DocState {
         }
         #[cfg(test)]
         ART_TO_FIT_MEASURES.with(|c| c.set(c.get() + 1));
-        // One renderer measures every artboard: each object once.
-        let mut r = vectorcraft_render::Renderer::new();
-        let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
+        let any = self.measure_art_to_fit(indices);
         *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
         any
+    }
+    /// [`Self::any_art_to_fit`], measured now, without template sublayers as the fit measures it.
+    fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
+        // One renderer measures every artboard: each object once.
+        let mut r = vectorcraft_render::Renderer::new();
+        let art = self.doc.without_template_sublayers();
+        indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).
@@ -1056,6 +1069,13 @@ impl DocState {
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
         self.history.push_undo(e);
+        self.clear_redo();
+        self.trim_history();
+    }
+
+    /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
+    /// cancel.
+    pub(crate) fn clear_redo(&mut self) {
         let group_redo = self.undo_group.as_mut().map(|group| {
             group.redo.retain(|e| !e.group_redo);
             group.earlier_redo.append(&mut group.redo);
@@ -1068,7 +1088,6 @@ impl DocState {
         {
             group.undone_target = Some(target);
         }
-        self.trim_history();
     }
     /// Lets steps go while the history is over its step limit or memory budget, and the bookmarks
     /// on states that nothing keeps within reach ([`crate::history::Holds`]).
@@ -1089,6 +1108,11 @@ impl DocState {
     pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
         self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
     }
+    /// [`Self::new_type_attrs`], or those from before a preview of others on show.
+    pub fn chosen_new_type_attrs(&self) -> &Arc<serde_json::Map<String, Value>> {
+        self.interaction.as_ref().filter(|it| it.previews_new_type()).map_or(&self.new_type_attrs, |it| &it.new_type_attrs)
+    }
+
     /// Discard an interaction while remembering its cancellation, without restoring its document.
     /// Scope rollback has already restored its own baseline before calling this.
     pub(crate) fn discard_interaction(&mut self) -> Option<Interaction> {
@@ -1115,13 +1139,17 @@ impl DocState {
             self.doc = it.doc;
             self.take_freed_svg_source_targets(previous_next_id);
             self.selection = Arc::unwrap_or_clone(it.selection);
+            // A patch beneath the interaction may have removed objects it had selected.
+            self.selection.prune(&self.doc);
             self.sync_new_art();
             cmd::globaledit::follow_history(self);
             self.active_layer = it.active_layer;
             self.layer_rows = it.layer_rows;
             self.variables_highlight = it.variables_highlight;
+            self.new_type_attrs = it.new_type_attrs;
             self.isolation = it.isolation;
             self.isolation_changes = it.isolation_changes;
+            self.leave_isolation_if_gone();
             self.revision += 1;
         }
     }

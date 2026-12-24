@@ -3,9 +3,9 @@
 //! surface rows, and the Map Art page with its surface outline on the artboard. Position (presets, rotation,
 //! perspective) is the page every 3D effect shares; the classic effects add the track cube to it ([`super::track_cube`]).
 
-use craft::behavior::CanvasView;
 use craft::behavior::geometry::quad::{BoxAllow, BoxRules, BoxState, Parts, ScaleRule};
 use craft::behavior::kurbo::{BezPath, Point, Rect, Size, Vec2};
+use craft::behavior::{CanvasView, Mixed};
 use craft::draw::ui::transform::{RotateZone, TransformBox};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
@@ -32,7 +32,7 @@ use vectorcraft_effects::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_SHADE, MAX_MAPS, SurfaceMap,
 };
 
-use super::revolve::{Place, bevel_row, c3, cap_row, light_editor};
+use super::revolve::{Place, bevel_row, c3, cap_row, light_editor, parse_rgb_hex};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
 use crate::VectorcraftApp;
@@ -43,7 +43,7 @@ const MAP_SURFACE: &str = "__mapSurface";
 const PAGE: &str = "__page";
 const MAP_PAGE: &str = "mapArt";
 /// The field of the custom shading colour, `#rrggbb` text.
-const SHADING_CUSTOM: &str = "shadingCustom";
+pub(crate) const SHADING_CUSTOM: &str = "shadingCustom";
 /// Keys of the map rows; they hold no value of their own: `set_map_value` writes the number into `mapArt`.
 const MAP_KEYS: [&str; 5] = ["mapX", "mapY", "mapScaleX", "mapScaleY", "mapRotation"];
 const MAP_SYMBOL: &str = "mapSymbol";
@@ -186,9 +186,14 @@ pub(crate) fn surface_params(data: &Data, fields: &DialogFields, effect: &str) -
     rows
 }
 
-/// The custom shading colour as the `#rrggbb` text it is stored in; black when missing or malformed.
+/// The custom shading color of `fields` as its swatch draws it.
 fn shading_color(fields: &DialogFields) -> Srgba {
-    fields.text(SHADING_CUSTOM).filter(|s| s.len() == 7).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
+    parse_shading_color(fields.text(SHADING_CUSTOM))
+}
+
+/// Reads the stored custom shading color, defaulting to black when missing or malformed.
+pub(crate) fn parse_shading_color(stored: Option<&str>) -> Srgba {
+    stored.and_then(parse_rgb_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
 }
 
 /// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
@@ -199,7 +204,8 @@ fn shading_custom() -> Param {
             fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
         }
         let color = shading_color(fields);
-        let swatch = Swatch::new(tl!("Color"), color).drawn(cx.drawn_color(color)).show(ui);
+        let fill = if fields.is_mixed(SHADING_CUSTOM) { Mixed::Mixed } else { Mixed::Same(color) };
+        let swatch = Swatch::new(tl!("Color"), fill).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color(SHADING_CUSTOM, color);
         }

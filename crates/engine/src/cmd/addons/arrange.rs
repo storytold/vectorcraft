@@ -694,10 +694,12 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             record(id, applied, sc);
         }
         if restack {
-            let moved = d.remove_many(&targets)?;
-            d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
-            // Targets moved out of an Intertwine group leave it as ordinary art.
-            crate::cmd::intertwine::settle_members(d, &placed, &left)?;
+            d.keep_template_sources(&targets, |d| -> Result<()> {
+                let moved = d.remove_many(&targets)?;
+                d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
+                // Targets moved out of an Intertwine group leave it as ordinary art.
+                crate::cmd::intertwine::settle_members(d, &placed, &left)
+            })?;
         }
         if !checked.is_empty() {
             // Measured on a snapped copy: the edit itself snaps once, after Global Edit.
@@ -975,8 +977,10 @@ fn group_each(s: &mut Session, label: &str, roots: &[NodeId], sets: Vec<Vec<Node
             behind.extend_from_slice(rest);
             groups.push(gid);
         }
-        d.remove_many(&behind)?;
-        d.insert_beside(places, true)?;
+        d.keep_template_sources(&sets.concat(), |d| {
+            d.remove_many(&behind)?;
+            d.insert_beside(places, true)
+        })?;
         sel.set(groups.iter().copied().chain(roots.iter().copied().filter(|id| !grouped.contains(id))));
         Ok(groups)
     })?;

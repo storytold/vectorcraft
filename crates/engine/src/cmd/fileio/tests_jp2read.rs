@@ -341,19 +341,38 @@ fn cielab_images_are_refused() {
     assert!(load::raster_image(&file).err().unwrap().to_string().contains("unsupported color space"));
 }
 
-#[test]
-fn embedded_srgb_profile_keeps_checker_pixels() {
-    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap();
+/// The checker with `icc` as its color space.
+fn with_profile(icc: &[u8]) -> Vec<u8> {
     let mut colr_data = vec![2, 0, 0];
-    colr_data.extend_from_slice(&icc);
+    colr_data.extend_from_slice(icc);
     let header = super::jp2read::boxes(JP2).find_map(|(ty, data)| (ty == b"jp2h").then_some(data)).unwrap();
     let children = super::jp2read::boxes(header)
         .map(|(ty, data)| if ty == b"colr" { boxed(b"colr", &colr_data) } else { boxed(ty.try_into().unwrap(), data) })
         .collect::<Vec<_>>();
-    let file = super::jp2read::boxes(JP2)
+    super::jp2read::boxes(JP2)
         .map(|(ty, data)| if ty == b"jp2h" { boxed(b"jp2h", &children.concat()) } else { boxed(ty.try_into().unwrap(), data) })
         .collect::<Vec<_>>()
-        .concat();
+        .concat()
+}
+
+#[test]
+fn pixels_convert_from_the_embedded_profile() {
+    // sRGB with its red and green primaries exchanged.
+    let mut icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap().to_vec();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for entry in icc[132..132 + tags * 12].as_chunks_mut::<12>().0 {
+        match &entry[..4] {
+            b"rXYZ" => entry[0] = b'g',
+            b"gXYZ" => entry[0] = b'r',
+            _ => {}
+        }
+    }
+    assert_eq!(pixels(&with_profile(&icc)), COLORS.map(|[r, g, b, a]| [g, r, b, a]));
+}
+
+#[test]
+fn embedded_srgb_profile_keeps_checker_pixels() {
+    let file = with_profile(&vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap());
     assert_eq!(pixels(&file), COLORS);
     // A profile past 4 MiB is refused before the decoder reads the file.
     let mut big = vec![2, 0, 0];

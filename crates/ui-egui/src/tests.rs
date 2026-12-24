@@ -21,6 +21,8 @@ mod home;
 pub(super) mod labels;
 mod last_filter;
 mod lifecycle;
+#[cfg(not(target_arch = "wasm32"))]
+mod lossy_exports;
 mod nativemenu;
 mod nativeoptions;
 mod numfields;
@@ -33,6 +35,8 @@ mod pathtype;
 mod pdfoutput;
 pub(super) mod picks;
 mod place;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_archives;
 mod plugin_overlays;
 pub(super) mod plugin_runs;
 mod plugins;

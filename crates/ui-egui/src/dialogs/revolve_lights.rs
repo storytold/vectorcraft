@@ -24,7 +24,7 @@ use egui::{Pos2, Rect, Response, Stroke, Vec2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_three_d::{DEFAULT_LIGHT, Revolve};
 
-use super::revolve::{c3, explicit_lights, light_record, set_light_value};
+use super::revolve::{c3, explicit_lights, light_record, parse_rgb_hex, set_light_value};
 use super::revolve_gizmo::{snap_height, wrap};
 
 /// The sphere's largest radius, in points.
@@ -104,18 +104,12 @@ fn lights_for(fields: &DialogFields, classic: bool) -> Lights {
             let value =
                 |key: &str, field: &str| light.get(key).filter(|v| !v.is_null()).or_else(|| defaults.get(field)).cloned().unwrap_or(Value::Null);
             let color = if classic { Value::Null } else { value("color", "lightColor") };
-            let [r, g, b] = color
-                .as_str()
-                .filter(|s| s.len() == 7 && s.starts_with('#'))
-                .and_then(vectorcraft_color::Color::from_hex)
-                .unwrap_or(vectorcraft_color::Color::WHITE)
-                .to_rgb_uncalibrated()
-                .map(|c| (c * 255.0).round() as u8);
+            let color = color.as_str().and_then(parse_rgb_hex).map_or(egui::Color32::WHITE, egui::Color32::from);
             Light {
                 rotation: value("rotation", "lightRotation").as_f64().unwrap_or(DEFAULT_LIGHT.0),
                 height: value("height", "lightHeight").as_f64().unwrap_or(DEFAULT_LIGHT.1),
                 behind: value("behind", "lightBehind").as_bool().unwrap_or(false),
-                color: egui::Color32::from_rgb(r, g, b),
+                color,
             }
         })
         .collect()

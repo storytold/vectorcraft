@@ -25,7 +25,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
-use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
+use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetRowMenu, PresetState};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::edit::watch_gestures;
@@ -43,6 +43,7 @@ use vectorcraft_tools::distort::perspective::{GridDefinition, Rgb};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
 use crate::panels::label_or_name;
+use crate::panels::rename_key::fixed_presets;
 
 /// The dialog kind of Define Perspective Grid.
 pub const KIND: &str = "perspectiveGrid";
@@ -430,8 +431,9 @@ impl Pass<'_> {
         }
         let current = draft.matched(self.presets);
         Row::new().id_salt("preset").show(ui, |ui, _| {
-            let shown = PresetPicker::new(word("Preset:"), Bind::given(current.clone()), &PresetSource::listed(self.rows), Bind::bound(picker))
+            let shown = PresetPicker::new(word("Preset:"), Bind::given(current.clone()), &fixed_presets(self.rows), Bind::bound(picker))
                 .placeholder(CUSTOM)
+                .row_menu(PresetRowMenu::Off)
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
                 *draft = GridDraft { def: preset.clone(), scale_row: ScaleRow::AtOtherRatios, write: draft.write, writes: [0; 2] };
@@ -485,7 +487,7 @@ impl Pass<'_> {
                 draft.scale_row = ScaleRow::AtAnyRatio;
             }
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
-                for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
+                for (i, label) in [word("Artboard:"), word(tl_later!("Real World:"))].into_iter().enumerate() {
                     let value = ScalePart { number: Some(scale[i]), write: draft.writes[i] };
                     let codec = NumberCodec::new(Env::of(ui).units().reader(None), scale_decimals(scale[i]));
                     let field = NumberField::named(label, Bind::given(value)).codec(codec).range(SCALE_RANGE);
@@ -584,9 +586,11 @@ fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: L
 /// The three planes' gridline colours, and the opacity.
 fn colors(ui: &mut egui::Ui, draft: &mut GridDraft) {
     let d = &mut draft.def;
-    for (name, salt, rgb) in
-        [("Left Grid:", "left", &mut d.left_color), ("Right Grid:", "right", &mut d.right_color), ("Horizontal Grid:", "ground", &mut d.ground_color)]
-    {
+    for (name, salt, rgb) in [
+        (tl_later!("Left Grid:"), "left", &mut d.left_color),
+        (tl_later!("Right Grid:"), "right", &mut d.right_color),
+        (tl_later!("Horizontal Grid:"), "ground", &mut d.ground_color),
+    ] {
         let label = word(name);
         let shown = Rgba::rgb(rgb.0[0], rgb.0[1], rgb.0[2]);
         row(ui, &label, salt, |ui| {

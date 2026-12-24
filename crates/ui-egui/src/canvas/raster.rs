@@ -527,6 +527,40 @@ const TILE_LIMIT: usize = 64;
 #[derive(Default)]
 struct CanvasTiles {
     tiles: std::collections::VecDeque<((i64, i64), Vec<u32>)>,
+    /// The tiles at the edge of the view that could not be rendered whole from the pixels already
+    /// made ([`Self::draw`]). Until a stack's pixels are made, only parts in view are rendered.
+    in_part: Vec<TilePart>,
+}
+
+/// The part of tile `at` last rendered.
+struct TilePart {
+    at: (i64, i64),
+    /// `[x0, y0, x1, y1]`, in device pixels on the grid of the tiles.
+    area: [i64; 4],
+    pixels: Vec<u32>,
+}
+
+/// The part `[x0, y0, x1, y1]` of `job`'s art, in device pixels on the grid of the tiles. None when
+/// the part is not the same pixels in the whole frame, or a later frame draws it otherwise.
+fn tile_part(
+    renderer: &mut vectorcraft_render::Renderer,
+    job: &crate::render_worker::Job,
+    (fx, fy): (f64, f64),
+    [x0, y0, x1, y1]: [i64; 4],
+) -> Option<Vec<u32>> {
+    let (w, h) = (u32::try_from(x1 - x0).ok()?, u32::try_from(y1 - y0).ok()?);
+    let mut view = job.view.as_coeffs();
+    view[4] = fx - x0 as f64;
+    view[5] = fy - y0 as f64;
+    let part = renderer.render_words(&job.doc, w, h, Affine::new(view), &job.opts);
+    let stats = &renderer.stats;
+    let usable = stats.view_sized == 0
+        && stats.stacks_deferred == 0
+        && stats.contour_fallbacks == 0
+        && stats.moved == 0
+        && stats.previewed == 0
+        && part.pixels.len() == w as usize * h as usize;
+    usable.then_some(part.pixels)
 }
 
 fn tile_origin(view: Affine) -> Option<(i64, i64, f64, f64)> {
@@ -553,18 +587,24 @@ fn tiles_in_view(job: &crate::render_worker::Job) -> Option<(std::ops::Range<i64
 }
 
 impl CanvasTiles {
-    /// Keep tile `at`. A full cache drops the oldest tile outside the view of `xs` by `ys` first, so
-    /// a tile the view still needs stays.
-    fn keep(&mut self, at: (i64, i64), pixels: Vec<u32>, (xs, ys): (&std::ops::Range<i64>, &std::ops::Range<i64>)) {
-        if self.tiles.len() >= TILE_LIMIT {
+    /// Keep the pixels of tile `at`, whole or only their part `area`. A full cache, parts included,
+    /// drops the oldest tile outside the view of `xs` by `ys` first, so a tile the view still needs
+    /// stays.
+    fn keep(&mut self, at: (i64, i64), area: Option<[i64; 4]>, pixels: Vec<u32>, (xs, ys): (&std::ops::Range<i64>, &std::ops::Range<i64>)) {
+        if self.tiles.len() + self.in_part.len() >= TILE_LIMIT {
             let index = self.tiles.iter().position(|((tx, ty), _)| !xs.contains(tx) || !ys.contains(ty)).unwrap_or(0);
             self.tiles.remove(index);
         }
-        self.tiles.push_back((at, pixels));
+        match area {
+            Some(area) => self.in_part.push(TilePart { at, area, pixels }),
+            None => self.tiles.push_back((at, pixels)),
+        }
     }
 
     /// Keep the tiles that lie whole in the frame of `job`, cut from its pixels `words`.
     fn fill(&mut self, job: &crate::render_worker::Job, words: &[u32]) {
+        // The whole frame may have made the stacks these tiles waited for.
+        self.in_part.clear();
         let (Some((x, y, ..)), Some((xs, ys))) = (tile_origin(job.view), tiles_in_view(job)) else { return };
         for ty in ys.clone() {
             for tx in xs.clone() {
@@ -575,7 +615,7 @@ impl CanvasTiles {
                 }
                 let rows = words.chunks_exact(job.w as usize).skip(top as usize).take(TILE_SIDE as usize);
                 let pixels = rows.flat_map(|row| &row[left as usize..(left + TILE_SIDE) as usize]).copied().collect();
-                self.keep((tx, ty), pixels, (&xs, &ys));
+                self.keep((tx, ty), None, pixels, (&xs, &ys));
             }
         }
     }
@@ -583,6 +623,13 @@ impl CanvasTiles {
     /// The frame of `job` composed from tiles, when some of them are kept: the others are rendered.
     /// They share the stack budget of `renderer`, and so does what it draws after them, until
     /// [`vectorcraft_render::Renderer::set_stack_spent`] is given 0.
+    ///
+    /// A tile whole in view is rendered and kept. A tile at the edge of the view is too, so the
+    /// next steps of a pan copy it, when every stack in it has its pixels made already. When one
+    /// does not, only the part of the tile in view is rendered, with the frame's budget: a stack
+    /// that the frame rendered whole would cull uses none of it. That part is not kept as a tile.
+    /// The next frames copy it while it covers what they show of the tile, and render the part they
+    /// show when it does not.
     fn draw(
         &mut self,
         renderer: &mut vectorcraft_render::Renderer,
@@ -591,8 +638,11 @@ impl CanvasTiles {
         let (x, y, fx, fy) = tile_origin(job.view)?;
         let (xs, ys) = tiles_in_view(job)?;
         if !self.tiles.iter().any(|((tx, ty), _)| xs.contains(tx) && ys.contains(ty)) {
+            self.in_part.clear();
             return None;
         }
+        self.in_part.retain(|part| xs.contains(&part.at.0) && ys.contains(&part.at.1));
+        let mut spent = 0;
         let mut words = vec![0; job.w as usize * job.h as usize];
         for ty in ys.clone() {
             for tx in xs.clone() {
@@ -605,34 +655,53 @@ impl CanvasTiles {
                 if right <= left || bottom <= top {
                     continue;
                 }
-                let pixels = if let Some(index) = self.tiles.iter().position(|(key, _)| *key == at) {
-                    self.tiles.remove(index)?.1
+                let whole = [dx - x, dy - y, dx - x + TILE_SIDE, dy - y + TILE_SIDE];
+                let shown = [left - x, top - y, right - x, bottom - y];
+                let kept = if let Some(index) = self.tiles.iter().position(|(key, _)| *key == at) {
+                    Some((self.tiles.remove(index)?.1, whole))
+                } else if let Some(index) = self.in_part.iter().position(|part| part.at == at) {
+                    let TilePart { area, pixels, .. } = self.in_part.swap_remove(index);
+                    let covers = area[0] <= shown[0] && area[1] <= shown[1] && area[2] >= shown[2] && area[3] >= shown[3];
+                    covers.then_some((pixels, area))
+                } else if shown != whole {
+                    renderer.set_made_stacks_only(true);
+                    let tile = tile_part(renderer, job, (fx, fy), whole);
+                    renderer.set_made_stacks_only(false);
+                    tile.map(|pixels| (pixels, whole))
                 } else {
-                    let mut view = job.view.as_coeffs();
-                    view[4] = fx - (tx * TILE_SIDE) as f64;
-                    view[5] = fy - (ty * TILE_SIDE) as f64;
-                    let view = Affine::new(view);
-                    let part = renderer.render_words(&job.doc, TILE_SIDE as u32, TILE_SIDE as u32, view, &job.opts);
-                    renderer.set_stack_spent(renderer.stack_work());
-                    if renderer.stats.view_sized > 0
-                        || renderer.stats.stacks_deferred > 0
-                        || renderer.stats.contour_fallbacks > 0
-                        || renderer.stats.moved > 0
-                        || renderer.stats.previewed > 0
-                        || part.pixels.len() != (TILE_SIDE * TILE_SIDE) as usize
-                    {
-                        self.tiles.clear();
-                        return None;
-                    }
-                    part.pixels
+                    None
                 };
+                let mut made = false;
+                let (pixels, area) = match kept {
+                    Some(kept) => kept,
+                    None => {
+                        let part = tile_part(renderer, job, (fx, fy), shown);
+                        made = renderer.stack_work() > spent;
+                        if made {
+                            // A stack was made: the tiles that wait for it are tried whole again.
+                            self.in_part.clear();
+                            spent = renderer.stack_work();
+                            renderer.set_stack_spent(spent);
+                        }
+                        let Some(pixels) = part else {
+                            *self = Self::default();
+                            return None;
+                        };
+                        (pixels, shown)
+                    }
+                };
+                let (from_x, from_y, stride) = (area[0] + x, area[1] + y, area[2] - area[0]);
                 for row in top..bottom {
-                    let from = ((row - dy) * TILE_SIDE + left - dx) as usize;
+                    let from = ((row - from_y) * stride + left - from_x) as usize;
                     let to = (row * i64::from(job.w) + left) as usize;
                     let len = (right - left) as usize;
                     words[to..to + len].copy_from_slice(&pixels[from..from + len]);
                 }
-                self.keep(at, pixels, (&xs, &ys));
+                if area == whole {
+                    self.keep(at, None, pixels, (&xs, &ys));
+                } else if !made {
+                    self.keep(at, Some(area), pixels, (&xs, &ys));
+                }
             }
         }
         Some(vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: words })
@@ -2013,6 +2082,127 @@ mod tests {
         assert_eq!(tiles.tiles.len(), TILE_LIMIT);
     }
 
+    /// Two stacks of two images on an infinite canvas, the upper one `dx` to the right of the
+    /// lower one, in a color of `tone`.
+    fn stacks_apart(canvas: vectorcraft_doc::CanvasKind, dx: f64, tone: f32) -> std::sync::Arc<vectorcraft_doc::Document> {
+        let mut doc = crate::testing::two_stacks();
+        doc.canvas = canvas;
+        let mut images = Vec::new();
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                images.push(n.id);
+            }
+        });
+        assert_eq!(images.len(), 4);
+        for (i, id) in images.into_iter().enumerate() {
+            let node = doc.node_mut(id).unwrap();
+            let color = vectorcraft_color::Color::rgb(0.3, tone, if i % 2 == 0 { 0.2 } else { 0.8 });
+            node.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(color)));
+            if let NodeKind::Image(image) = &mut node.kind
+                && i >= 2
+            {
+                image.xf = Affine::translate((dx, 0.0)) * image.xf;
+            }
+        }
+        std::sync::Arc::new(doc)
+    }
+
+    /// A tile cache that holds tile `at` with no art in it.
+    fn kept_tile(at: (i64, i64)) -> CanvasTiles {
+        CanvasTiles { tiles: [(at, vec![0; (TILE_SIDE * TILE_SIDE) as usize])].into(), ..CanvasTiles::default() }
+    }
+
+    /// A stack in the part of an edge tile that is out of view uses none of the frame's budget, so
+    /// a stack in view that fits the budget alone is made. The tile is kept whole once its stack is
+    /// made; until then a pan copies its part in view while that part covers what the pan shows.
+    #[test]
+    fn a_stack_outside_the_view_uses_none_of_the_tiles_budget() {
+        let mut fixture = OverWorkerFrame::new(12.0);
+        fixture.app.run("document.setup", json!({"canvas":"infinite"})).unwrap();
+        fixture.look_at(1.0, Point::new(200.0, 150.0));
+        fixture.frame(12.0);
+        let mut job = fixture.jobs.try_recv().expect("infinite canvas queues a frame");
+        // The lower stack covers 0 to 100 of the first tile, which the view shows from 192. The
+        // upper stack covers 300 to 400, in the second tile, whole in view. The third is kept.
+        let edge = 192;
+        (job.w, job.h) = (TILE_SIDE as u32 * 3 - edge, TILE_SIDE as u32);
+        job.view = Affine::translate((-f64::from(edge), 0.0));
+        job.doc = stacks_apart(job.doc.canvas, 300.0, 0.41);
+        let (lower, upper) = (400 * 400 * 2, 200 * 200 * 2);
+        let mut tiles = kept_tile((2, 0));
+        let kept = |tiles: &CanvasTiles, at| tiles.tiles.iter().any(|(key, _)| *key == at);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        renderer.set_stack_budget(lower);
+        let drawn = tiles.draw(&mut renderer, &job).expect("the stack in view fits the budget");
+        assert_eq!(renderer.stack_work(), upper, "only the stack in view is made");
+        assert!(!kept(&tiles, (0, 0)), "the part of the edge tile in view is not kept as a tile");
+        assert!(kept(&tiles, (1, 0)));
+
+        // Drawn whole without a limit, the frame shows the same pixels: the stack in view is
+        // composited.
+        let whole = vectorcraft_render::Renderer::new().render_words(&job.doc, job.w, job.h, job.view, &job.opts);
+        let (drawn, whole): (&[u8], &[u8]) = (bytemuck::cast_slice(&drawn.pixels), bytemuck::cast_slice(&whole.pixels));
+        assert!(drawn.iter().any(|v| *v != 0), "the stack shows");
+        assert!(drawn.iter().zip(whole).all(|(a, b)| a.abs_diff(*b) <= 1), "the stack in view is composited");
+
+        // A pan that shows less of the edge tile copies its part from the last frame, marked here
+        // with pixels no render draws.
+        renderer.set_stack_spent(0);
+        tiles.draw(&mut renderer, &job).expect("no stack in view is left to make");
+        let mark = 0x0102_0304;
+        assert_eq!((tiles.tiles.len(), tiles.in_part.len()), (2, 1));
+        tiles.in_part[0].pixels.fill(mark);
+        let shift = 8;
+        job.view = Affine::translate((-f64::from(edge + shift), 0.0));
+        renderer.set_stack_spent(0);
+        let panned = tiles.draw(&mut renderer, &job).expect("no stack in view is left to make");
+        let marked = panned.pixels.iter().filter(|p| **p == mark).count();
+        assert_eq!(marked, ((TILE_SIDE as u32 - edge - shift) * job.h) as usize, "the edge tile is not rendered again");
+        job.view = Affine::translate((-f64::from(edge), 0.0));
+
+        // The first tile comes whole into view: its stack is made and the tile is kept.
+        job.doc = stacks_apart(job.doc.canvas, 300.0, 0.43);
+        let mut tiles = kept_tile((2, 0));
+        renderer.set_stack_spent(0);
+        tiles.draw(&mut renderer, &job).expect("the stack in view fits the budget");
+        job.view = Affine::IDENTITY;
+        renderer.set_stack_spent(0);
+        tiles.draw(&mut renderer, &job).expect("the lower stack fits the next frame's budget");
+        assert_eq!(renderer.stack_work(), lower, "the lower stack is made once it is in view");
+        assert!(kept(&tiles, (0, 0)));
+
+        // With its stack made, the tile is kept whole from the edge of the view too.
+        job.view = Affine::translate((-f64::from(edge), 0.0));
+        let mut tiles = kept_tile((2, 0));
+        renderer.set_stack_spent(0);
+        tiles.draw(&mut renderer, &job).expect("no stack is made");
+        assert!(kept(&tiles, (0, 0)), "the next steps of a pan copy the tile");
+    }
+
+    /// A stack that shows in part at the edge of the view is made in the frame's budget, and the
+    /// edge tile it lies in is kept from the next frame on.
+    #[test]
+    fn an_edge_tile_is_kept_once_its_stack_is_made() {
+        let mut fixture = OverWorkerFrame::new(12.0);
+        fixture.app.run("document.setup", json!({"canvas":"infinite"})).unwrap();
+        fixture.look_at(1.0, Point::new(200.0, 150.0));
+        fixture.frame(12.0);
+        let mut job = fixture.jobs.try_recv().expect("infinite canvas queues a frame");
+        (job.w, job.h) = (TILE_SIDE as u32, TILE_SIDE as u32);
+        job.view = Affine::translate((-50.0, 0.0));
+        job.doc = stacks_apart(job.doc.canvas, 0.0, 0.45);
+        let both = 400 * 400 * 2 + 200 * 200 * 2;
+        let mut tiles = kept_tile((1, 0));
+        let mut renderer = vectorcraft_render::Renderer::new();
+        renderer.set_stack_budget(both);
+        tiles.draw(&mut renderer, &job).expect("both stacks fit the budget");
+        assert_eq!(renderer.stack_work(), both);
+        assert_eq!(tiles.tiles.len(), 1, "the part in view is not kept");
+        renderer.set_stack_spent(0);
+        tiles.draw(&mut renderer, &job).expect("the stacks are made");
+        assert_eq!(tiles.tiles.len(), 2, "the whole edge tile is kept");
+    }
+
     /// The tiles of a frame share its stack budget: a tile may use what the tiles before it left,
     /// so stacks that fit the budget in a whole frame fit it in tiles too, and stacks past it do
     /// not, whether one tile or two show them. The two parts a diagonal pan exposes share it too.
@@ -2028,30 +2218,9 @@ mod tests {
         // The page of two stacks lies in the first of the 64 tiles; the upper stack `dx` to its
         // right. Every document has its own `tone`, so no stack's pixels are kept from another's.
         let canvas = job.doc.canvas;
-        let stacks = |dx: f64, tone: f32| {
-            let mut doc = crate::testing::two_stacks();
-            doc.canvas = canvas;
-            let mut images = Vec::new();
-            doc.walk(|n| {
-                if matches!(n.kind, NodeKind::Image(_)) {
-                    images.push(n.id);
-                }
-            });
-            assert_eq!(images.len(), 4);
-            for (i, id) in images.into_iter().enumerate() {
-                let node = doc.node_mut(id).unwrap();
-                let color = vectorcraft_color::Color::rgb(0.3, tone, if i % 2 == 0 { 0.2 } else { 0.8 });
-                node.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(color)));
-                if let NodeKind::Image(image) = &mut node.kind
-                    && i >= 2
-                {
-                    image.xf = Affine::translate((dx, 0.0)) * image.xf;
-                }
-            }
-            std::sync::Arc::new(doc)
-        };
+        let stacks = |dx: f64, tone: f32| stacks_apart(canvas, dx, tone);
         // The last tile, which shows no art, is kept: the others are rendered.
-        let tiles = || CanvasTiles { tiles: [((7, 7), vec![0; (TILE_SIDE * TILE_SIDE) as usize])].into() };
+        let tiles = || kept_tile((7, 7));
         // Two images 400 pixels square, and two 200 pixels square.
         let lower = 400 * 400 * 2;
         let both = lower + 200 * 200 * 2;

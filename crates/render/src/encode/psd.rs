@@ -10,7 +10,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{Document, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource};
+use vectorcraft_doc::{Document, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, TextObject};
 
 use super::jpeg::{self, ColorModel};
 use super::psd_type;
@@ -406,12 +406,30 @@ pub fn encode(img: &Rendered, ppi: f64, o: &PsdOptions) -> Result<Vec<u8>, Strin
 /// paints, its opacity and blend mode in the layer's record. The user and object slices that reach
 /// into `region` are written with or without layers ([`slices`]).
 pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions) -> Result<Vec<u8>, String> {
+    export_within(r, doc, region, opts, MAX_LAYER_BYTES)
+}
+
+/// The most channel data the layers of one file hold together: the layer section's length is 32-bit.
+const MAX_LAYER_BYTES: u64 = u32::MAX as u64;
+
+/// [`export`] whose layers hold at most `layer_bytes` of channel data together
+/// ([`MAX_LAYER_BYTES`]): an error as soon as the layers drawn so far hold more, before the rest are
+/// drawn and all of them copied into the file.
+pub(crate) fn export_within(r: &mut Renderer, doc: &Document, region: Rect, opts: &RasterExportOptions, layer_bytes: u64) -> Result<Vec<u8>, String> {
     let o = &opts.psd;
     let scale = opts.scale();
     let (width, height) = crate::region_pixels(region, scale);
     check_size(width, height)?;
+    crate::options::check_raster_size(width, height, crate::options::PSD_PEAK_BYTES)?;
     let slices = slices(doc, region, scale, (width, height))?;
-    let ro = opts.render_options(RasterFormat::Psd);
+    let mut ro = opts.render_options(RasterFormat::Psd);
+    // The layers are drawn at the merged image's supersampling, even where a smaller layer could
+    // afford finer (or any, when the merged image can't): a layer and the merged image then show
+    // the same colors (#10546).
+    if ro.supersample {
+        ro.supersample_by = crate::Renderer::region_supersample(doc, region, scale, &ro);
+        ro.supersample = ro.supersample_by.is_some();
+    }
     let (mut merged, mut alpha) = {
         let px = r.render_region_with(doc, region, scale, &ro).to_straight();
         let inks = (o.color_model == ColorModel::Cmyk).then(|| r.render_region_inks(doc, region, scale, &ro));
@@ -422,12 +440,13 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
     if o.layers {
         let mut base = doc.clone();
         base.layers.clear();
-        let mut parts = Parts { r, base, region, scale, width, height, ro: RenderOptions { background: None, ..ro }, o, records: vec![] };
+        let mut parts =
+            Parts { r, base, region, scale, width, height, ro: RenderOptions { background: None, ..ro }, o, records: vec![], budget: layer_bytes };
         if let Some(bg) = opts.background {
-            parts.background(bg);
+            parts.background(bg)?;
         }
         for l in &doc.layers {
-            parts.add(l);
+            parts.add(l)?;
         }
         records = parts.records;
     }
@@ -601,6 +620,8 @@ struct Parts<'a> {
     ro: RenderOptions,
     o: &'a PsdOptions,
     records: Vec<Record>,
+    /// Bytes of channel data the records may still take.
+    budget: u64,
 }
 
 impl Parts<'_> {
@@ -608,78 +629,57 @@ impl Parts<'_> {
         self.o.color_model.channels()
     }
 
+    /// Keeps `record`, or an error when its channel data is more than the `budget` has left.
+    fn push(&mut self, record: Record) -> Result<(), String> {
+        let bytes: u64 = record.channels.iter().map(|(_, data)| data.len() as u64).sum();
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(too_large)?;
+        self.records.push(record);
+        Ok(())
+    }
+
     /// The export's background colour as the bottom layer.
-    fn background(&mut self, rgb: [u8; 3]) {
+    fn background(&mut self, rgb: [u8; 3]) -> Result<(), String> {
         let px = [rgb[0], rgb[1], rgb[2], 255];
         let inks = (self.o.color_model == ColorModel::Cmyk).then(|| jpeg::separated(&Rendered { width: 1, height: 1, pixels: px.to_vec() }));
         let values: Vec<u8> = planes(self.o.color_model, &px, inks.as_deref(), false, true).iter().map(|p| p.first().copied().unwrap_or(0)).collect();
-        self.records.push(Record::solid("Background".into(), &values, self.width, self.height));
+        self.push(Record::solid("Background".into(), &values, self.width, self.height))
     }
 
     /// Node `n` (a top-level layer, or with Maximum Editability anything in one) and its parts.
-    fn add(&mut self, n: &Node) {
-        // Templates and guides aren't artwork.
-        if n.is_template() || n.is_guide() || !(n.visible || self.o.hidden_layers) {
-            return;
-        }
+    fn add(&mut self, n: &Node) -> Result<(), String> {
         let (hidden, opacity) = (!n.visible, opacity_byte(n.opacity));
-        if self.o.preserve_text
-            && let Some(t) = psd_type::editable(n)
-        {
-            let record = self.draw(n);
-            let [top, left, bottom, right] = record.rect.map(f64::from);
-            let origin = Point::new(self.region.x0, self.region.y0);
-            let aa = if self.ro.anti_alias == AntiAlias::None { TypeAntiAlias::None } else { t.anti_alias };
-            let type_tool = Some(psd_type::type_block(t, origin, self.scale, Rect::new(left, top, right, bottom), aa));
-            self.records.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record });
-            return;
-        }
-        let per_object = self.o.max_editability;
-        let hidden_layers = self.o.hidden_layers;
-        if (per_object || self.o.preserve_text && holds_type(n, hidden_layers))
-            && splits(n)
-            && let Some(children) = n.children()
-        {
-            self.records.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) });
-            if per_object {
-                for c in children {
-                    self.add(c);
-                }
-            } else {
-                // The art between type layers stays together, one pixel layer per stretch.
-                let mut stretch: Vec<Arc<Node>> = vec![];
-                for c in children {
-                    if type_layer(c, hidden_layers) {
-                        self.add_stretch(n, std::mem::take(&mut stretch));
-                        self.add(c);
-                    } else {
-                        stretch.push(c.clone());
+        match written(n, self.o) {
+            Written::Nothing => Ok(()),
+            Written::Type(t) => {
+                let record = self.draw(n);
+                let [top, left, bottom, right] = record.rect.map(f64::from);
+                let origin = Point::new(self.region.x0, self.region.y0);
+                let aa = if self.ro.anti_alias == AntiAlias::None { TypeAntiAlias::None } else { t.anti_alias };
+                let type_tool = Some(psd_type::type_block(t, origin, self.scale, Rect::new(left, top, right, bottom), aa));
+                self.push(Record { blend: blend_key(n.blend), opacity, hidden, type_tool, ..record })
+            }
+            Written::Group(parts) => {
+                self.push(Record { divider: Some(END_GROUP), ..Record::empty(GROUP_END.into(), self.colors()) })?;
+                for part in parts {
+                    match part {
+                        GroupPart::Child(c) => self.add(c)?,
+                        // Nothing when the stretch paints nothing.
+                        GroupPart::Stretch(part) => {
+                            let record = self.draw(&part);
+                            if record.rect != [0; 4] {
+                                self.push(record)?;
+                            }
+                        }
                     }
                 }
-                self.add_stretch(n, stretch);
+                // A group in normal blending lets its layers blend with what is below it.
+                let blend = if n.blend == BlendMode::Normal && !n.isolate { *b"pass" } else { blend_key(n.blend) };
+                self.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) })
             }
-            // A group in normal blending lets its layers blend with what is below it.
-            let blend = if n.blend == BlendMode::Normal && !n.isolate { *b"pass" } else { blend_key(n.blend) };
-            self.records.push(Record { divider: Some(OPEN_GROUP), blend, opacity, hidden, ..Record::empty(n.display_name(), self.colors()) });
-            return;
-        }
-        let record = self.draw(n);
-        self.records.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record });
-    }
-
-    /// `nodes`, children of layer `layer` next to each other, drawn together as one pixel layer
-    /// named after the layer (nothing when they paint nothing).
-    fn add_stretch(&mut self, layer: &Node, nodes: Vec<Arc<Node>>) {
-        if nodes.is_empty() {
-            return;
-        }
-        let mut part = layer.clone();
-        if let Some(children) = part.children_mut() {
-            *children = nodes;
-        }
-        let record = self.draw(&part);
-        if record.rect != [0; 4] {
-            self.records.push(record);
+            Written::Pixels => {
+                let record = self.draw(n);
+                self.push(Record { blend: blend_key(n.blend), opacity, hidden, ..record })
+            }
         }
     }
 
@@ -704,7 +704,8 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         let bounds = bounds.or_else(|| {
-            let b = super::art_bounds(&self.base)?;
+            // `base` is drawn as it is held.
+            let b = super::art_bounds_as_held(&self.base)?;
             // A pixel's margin for anti-aliasing.
             Some(Rect::new(
                 ((b.x0 - region.x0) * s).floor() - 1.0,
@@ -740,6 +741,95 @@ impl Parts<'_> {
         let planes = planes(self.o.color_model, &crop(&px), inks.as_deref().map(crop).as_deref(), false, true);
         Record::pixels(name, &planes, (cx1 - cx0 + 1) as u32, (cy1 - cy0 + 1) as u32, left + cx0 as u32, top + cy0 as u32)
     }
+}
+
+/// How a node is written as layer records.
+enum Written<'a> {
+    /// Left out.
+    Nothing,
+    /// A type layer.
+    Type(&'a TextObject),
+    /// A group of these parts, bottom first.
+    Group(Vec<GroupPart<'a>>),
+    /// One pixel layer.
+    Pixels,
+}
+
+/// A part of a layer written as a group.
+enum GroupPart<'a> {
+    /// A child, written as records of its own.
+    Child(&'a Node),
+    /// The layer with only some of its children, next to each other: one pixel layer named after it.
+    Stretch(Node),
+}
+
+/// How `n` (a top-level layer, or a part of a group) is written with options `o`.
+fn written<'a>(n: &'a Node, o: &PsdOptions) -> Written<'a> {
+    // Templates and guides aren't artwork.
+    if n.is_template() || n.is_guide() || !(n.visible || o.hidden_layers) {
+        return Written::Nothing;
+    }
+    if o.preserve_text
+        && let Some(t) = psd_type::editable(n)
+    {
+        return Written::Type(t);
+    }
+    let group = (o.max_editability || o.preserve_text && holds_type(n, o.hidden_layers)) && splits(n);
+    let Some(children) = n.children().filter(|_| group) else { return Written::Pixels };
+    if o.max_editability {
+        return Written::Group(children.iter().map(|c| GroupPart::Child(c)).collect());
+    }
+    // The art between type layers stays together, one pixel layer per stretch.
+    let stretch = |nodes: Vec<Arc<Node>>| {
+        let mut part = n.clone();
+        if let Some(children) = part.children_mut() {
+            *children = nodes;
+        }
+        GroupPart::Stretch(part)
+    };
+    let (mut parts, mut between) = (vec![], vec![]);
+    for c in children {
+        if type_layer(c, o.hidden_layers) {
+            if !between.is_empty() {
+                parts.push(stretch(std::mem::take(&mut between)));
+            }
+            parts.push(GroupPart::Child(c));
+        } else {
+            between.push(c.clone());
+        }
+    }
+    if !between.is_empty() {
+        parts.push(stretch(between));
+    }
+    Written::Group(parts)
+}
+
+/// The art that the layer records of a PSD of `doc` written with `o` draw, bottom first, each part
+/// visible as its record draws it (a hidden layer's record holds its pixels) and holding the hidden
+/// objects its pixels leave out. The merged image draws the visible art of `doc` besides.
+pub fn layer_art(doc: &Document, o: &PsdOptions) -> Vec<Arc<Node>> {
+    fn add(n: &Node, o: &PsdOptions, out: &mut Vec<Arc<Node>>) {
+        let drawn = |part: Node| Arc::new(Node { visible: true, ..part });
+        match written(n, o) {
+            Written::Nothing => {}
+            Written::Type(_) | Written::Pixels => out.push(drawn(n.clone())),
+            Written::Group(parts) => {
+                for part in parts {
+                    match part {
+                        GroupPart::Child(c) => add(c, o, out),
+                        GroupPart::Stretch(part) => out.push(drawn(part)),
+                    }
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    if o.layers {
+        for l in &doc.layers {
+            add(l, o, &mut out);
+        }
+    }
+    out
 }
 
 /// Can layer `n` be written as a group of its parts without changing its look?

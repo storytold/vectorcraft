@@ -993,11 +993,11 @@ fn linked(hex: &str, name: &str) -> Paint {
 fn swatch_edits_record_only_renames_and_taking_empties_the_record() {
     let mut s = session();
     let uid = s.active().unwrap().uid;
-    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
-    run(&mut s, "swatch.edit", json!({"name": "Teal", "color": "#009090"}));
+    run(&mut s, "swatch.new", json!({"name": "Lagoon", "color": "#008080"}));
+    run(&mut s, "swatch.edit", json!({"name": "Lagoon", "color": "#009090"}));
     assert!(s.take_swatch_renames().is_empty());
-    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Renamed teal"}));
-    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Renamed teal".to_owned())]);
+    run(&mut s, "swatch.edit", json!({"name": "Lagoon", "newName": "Renamed teal"}));
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Lagoon".to_owned(), "Renamed teal".to_owned())]);
     assert!(s.take_swatch_renames().is_empty());
 }
 
@@ -1005,8 +1005,8 @@ fn swatch_edits_record_only_renames_and_taking_empties_the_record() {
 fn failed_batches_restore_pending_swatch_renames_after_eviction() {
     let mut s = session();
     let uid = s.active().unwrap().uid;
-    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
-    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Ink 0 letter"}));
+    run(&mut s, "swatch.new", json!({"name": "Lagoon", "color": "#008080"}));
+    run(&mut s, "swatch.edit", json!({"name": "Lagoon", "newName": "Ink 0 letter"}));
     let mut commands = Vec::new();
     for i in 0..=MAX_SWATCH_RENAMES {
         commands.push(json!({"command": "swatch.edit", "params": {"name": format!("Ink {i} letter"), "newName": format!("Ink {} letter", i + 1)}}));
@@ -1014,7 +1014,7 @@ fn failed_batches_restore_pending_swatch_renames_after_eviction() {
     commands.push(json!({"command": "command.batch", "params": {"commands": []}}));
     assert!(s.execute("command.batch", &json!({"commands": commands})).is_err());
     assert!(doc(&s).swatch("Ink 0 letter").is_some());
-    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Ink 0 letter".to_owned())]);
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Lagoon".to_owned(), "Ink 0 letter".to_owned())]);
     commands.pop();
     run(&mut s, "command.batch", json!({"commands": commands}));
     let renames = s.take_swatch_renames();
@@ -1026,24 +1026,24 @@ fn failed_batches_restore_pending_swatch_renames_after_eviction() {
 fn swatch_rename_previews_leave_no_record_and_confirmation_records_once() {
     let mut s = session();
     let uid = s.active().unwrap().uid;
-    run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#008080"}));
+    run(&mut s, "swatch.new", json!({"name": "Lagoon", "color": "#008080"}));
     s.begin_interaction("Swatch Options").unwrap();
     for name in ["Preview teal", "Replacement teal"] {
-        s.preview("swatch.edit", &json!({"name": "Teal", "newName": name})).unwrap();
+        s.preview("swatch.edit", &json!({"name": "Lagoon", "newName": name})).unwrap();
         assert!(doc(&s).swatch(name).is_some());
         assert!(s.take_swatch_renames().is_empty());
     }
     s.cancel_interaction().unwrap();
-    assert!(doc(&s).swatch("Teal").is_some());
+    assert!(doc(&s).swatch("Lagoon").is_some());
     assert!(s.take_swatch_renames().is_empty());
 
     // Swatch Options cancels its preview and runs the confirmed edit again.
     s.begin_interaction("Swatch Options").unwrap();
-    s.preview("swatch.edit", &json!({"name": "Teal", "newName": "Renamed teal"})).unwrap();
+    s.preview("swatch.edit", &json!({"name": "Lagoon", "newName": "Renamed teal"})).unwrap();
     assert!(s.take_swatch_renames().is_empty());
     s.cancel_interaction().unwrap();
-    run(&mut s, "swatch.edit", json!({"name": "Teal", "newName": "Renamed teal"}));
-    assert_eq!(s.take_swatch_renames(), vec![(uid, "Teal".to_owned(), "Renamed teal".to_owned())]);
+    run(&mut s, "swatch.edit", json!({"name": "Lagoon", "newName": "Renamed teal"}));
+    assert_eq!(s.take_swatch_renames(), vec![(uid, "Lagoon".to_owned(), "Renamed teal".to_owned())]);
     assert!(s.take_swatch_renames().is_empty());
 }
 
@@ -2056,9 +2056,9 @@ fn make_gradient_from_swatches_creates_even_stops_and_preserves_links() {
     assert!((stops[1].offset - 0.5).abs() < 1e-6 && stops[1].swatch.as_deref() == Some("Global Blue") && (stops[1].tint - 1.0).abs() < 1e-6);
     assert!((stops[2].offset - 1.0).abs() < 1e-6 && stops[2].swatch.as_deref() == Some("Global Blue") && (stops[2].tint - 0.4).abs() < 1e-4);
 
-    // Omitting name assigns a unique default name.
+    // Omitting name assigns a numbered default name matching swatch.new.
     let res2 = s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "Global Blue"]})).unwrap();
-    assert_eq!(res2["name"], "New Gradient Swatch");
+    assert_eq!(res2["name"], "New Gradient Swatch 1");
     assert_eq!(res2["stops"], 2);
     let res3 = s.execute("swatch.makeGradient", &json!({"names": ["Global Blue", "Plain Red"]})).unwrap();
     assert_eq!(res3["name"], "New Gradient Swatch 2");
@@ -2067,4 +2067,23 @@ fn make_gradient_from_swatches_creates_even_stops_and_preserves_links() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(doc(&s).swatch("New Gradient Swatch 2").is_none());
     assert!(doc(&s).swatch("Tri").is_some());
+
+    // A tint whose base was deleted with unlink: false keeps its stored colour, link and tint;
+    // reusing that base name with a non-global solid does not replace the tint's colour.
+    let stored = doc(&s).swatch("Blue Tint").unwrap().paint.color().unwrap();
+    s.execute("swatch.delete", &json!({"name": "Global Blue", "unlink": false})).unwrap();
+    let res4 = s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "Blue Tint"], "name": "Orphan"})).unwrap();
+    assert_eq!(res4, json!({"name": "Orphan", "stops": 2}));
+    let Paint::Gradient(gp4) = &doc(&s).swatch("Orphan").unwrap().paint else { panic!("expected gradient paint") };
+    assert_eq!(gp4.gradient.stops[1].color, stored);
+    assert_eq!(gp4.gradient.stops[1].swatch.as_deref(), Some("Global Blue"));
+    assert!((gp4.gradient.stops[1].tint - 0.4).abs() < 1e-4);
+
+    s.execute("swatch.new", &json!({"name": "Global Blue", "color": "#00ff00", "global": false})).unwrap();
+    let res5 = s.execute("swatch.makeGradient", &json!({"names": ["Plain Red", "Blue Tint"], "name": "Reused"})).unwrap();
+    assert_eq!(res5, json!({"name": "Reused", "stops": 2}));
+    let Paint::Gradient(gp5) = &doc(&s).swatch("Reused").unwrap().paint else { panic!("expected gradient paint") };
+    assert_eq!(gp5.gradient.stops[1].color, stored);
+    assert_eq!(gp5.gradient.stops[1].swatch.as_deref(), Some("Global Blue"));
+    assert!((gp5.gradient.stops[1].tint - 0.4).abs() < 1e-4);
 }

@@ -1463,7 +1463,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
         let art = self.symbols.measure_art(symbol, Arc::clone)?;
         if n.extras().symbol_overrides.is_empty() && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n) {
-            return Some(art);
+            return Some(vectorcraft_doc::symbol_overrides::root_shown(&art));
         }
         Some(Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(&art, n)))
     }
@@ -1492,7 +1492,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return self.symbols.has_effects(symbol);
         }
         self.symbol_check(symbol, SymbolCheck::RasterReach, || {
-            self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, |art| self.has_raster_reach(art)).unwrap_or(false)
+            let reach = |art: &Arc<Node>| self.has_raster_reach(&vectorcraft_doc::symbol_overrides::root_shown(art));
+            self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, reach).unwrap_or(false)
         })
     }
 
@@ -1816,6 +1817,32 @@ mod tests {
         let symbols = doc.symbol_boxes();
         assert_eq!(instance.geometric_bounds_with(&symbols), Some(frame));
         assert_eq!(visual_bounds(&symbols, &instance), Some(Rect::new(30.0, 0.0, 130.0, 100.0)));
+    }
+
+    /// The drop shadow of a symbol's art counts in an instance's preview bounds whatever the
+    /// visibility of the art's root, as the canvas draws it.
+    #[test]
+    fn preview_bounds_reach_the_shadow_of_symbol_art_whose_root_is_hidden() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let measured = |visible: bool| {
+            let mut art = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let shadow = serde_json::json!({"x": 30, "y": 0, "blur": 0});
+            art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
+            art.visible = visible;
+            let mut doc = Document::new(400.0, 300.0);
+            doc.symbols.push(Symbol { name: "Shadowed".into(), art: Arc::new(art), dynamic: false });
+            let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+            let instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Shadowed".into(), xf: Affine::IDENTITY });
+            doc.insert(Some(layer), 0, instance).unwrap();
+            bounds_of(&doc, &[id], true).unwrap()
+        };
+        let hidden = measured(false);
+        assert!(hidden.x1 > frame.x1, "{hidden:?}");
+        assert_eq!(hidden, measured(true));
     }
 
     /// Thin curves keep their usual bounds, and wide curves in symbols still leave area text measured by its frame.

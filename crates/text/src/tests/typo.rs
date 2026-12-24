@@ -2012,6 +2012,83 @@ fn tracking_or_kerning_on_one_character_keeps_the_kerning_before_it() {
     assert_eq!((kerned[2].2, kerned[3].2), (plain[2].2, plain[3].2), "the A and V after it keep their kerning");
 }
 
+/// Checks that tracking on the first or second letter of the "AVAV" in `plain` (one run), just past
+/// the limit at which it drops standard ligatures, changes that letter's advance by the tracking
+/// and no other: the letter keeps the font's kerning on both of its sides.
+fn assert_tracking_past_the_ligature_limits_keeps_kerning(plain: &TextObject) {
+    let advances = |t: &TextObject| {
+        let mut advances: Vec<(usize, f64)> = layout(db(), t).glyphs.iter().map(|g| (g.byte, g.advance)).collect();
+        advances.sort_by_key(|a| a.0);
+        advances
+    };
+    let restyled = |byte: usize, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = plain.clone();
+        edit::style_range(&mut t.runs, byte, byte + 1, restyle);
+        advances(&t)
+    };
+    let kerned = advances(plain);
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    let first = plain.runs[0].text.find("AVAV").unwrap();
+    for byte in [first, first + 1] {
+        assert_ne!(restyled(byte, &|s| s.kerning = Some(0.0)), kerned, "the font kerns the letter at {byte} with the next");
+        for tracking in [tight - 1.0, loose + 1.0] {
+            let tracked = restyled(byte, &|s| s.tracking = tracking);
+            assert_eq!(tracked.len(), kerned.len());
+            for (own, before) in tracked.iter().zip(&kerned) {
+                let added = if own.0 == byte { tracking / 1000.0 * plain.runs[0].style.size } else { 0.0 };
+                assert_eq!(own.0, before.0);
+                assert!((own.1 - before.1 - added).abs() < 1e-9, "tracking {tracking} on byte {byte}: {tracked:?}, untracked {kerned:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning() {
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&TextObject::point(Point::ZERO, "AVAV", style(100.0)));
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_right_to_left() {
+    // A right-to-left override, which sets the letters after it right to left.
+    let t = TextObject::point(Point::ZERO, "\u{202E}AVAV", style(100.0));
+    let letters: Vec<bool> = layout(db(), &t).glyphs.iter().filter(|g| g.byte >= '\u{202E}'.len_utf8()).map(|g| g.rtl).collect();
+    assert_eq!(letters, [true; 4], "the letters are set right to left");
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_in_vertical_type() {
+    let mut t = TextObject::point(Point::ZERO, "AVAV", style(100.0));
+    t.vertical = true;
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_drops_the_ligatures_of_its_own_characters_only() {
+    let serif = CharStyle { font_family: "Source Serif 4".into(), ..style(20.0) };
+    // Each glyph's source byte and length, in "fifi" with `restyle` on the bytes `range`.
+    let set = |range: std::ops::Range<usize>, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = TextObject::point(Point::ZERO, "fifi", serif.clone());
+        edit::style_range(&mut t.runs, range.start, range.end, restyle);
+        layout(db(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>()
+    };
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    for tracking in [tight - 1.0, loose + 1.0] {
+        let track = |s: &mut CharStyle| s.tracking = tracking;
+        assert_eq!(set(0..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first fi");
+        assert_eq!(set(2..4, &track), [(0, 2), (2, 1), (3, 1)], "{tracking} on the second fi");
+        assert_eq!(set(0..1, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first f: no ligature across its end");
+        assert_eq!(set(1..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first i: no ligature across its start");
+        let explicit = |s: &mut CharStyle| {
+            s.tracking = tracking;
+            s.features = vec!["liga".into()];
+        };
+        assert_eq!(set(0..2, &explicit), [(0, 2), (2, 2)], "{tracking} on the first fi with ligatures turned on");
+        assert_eq!(set(0..1, &explicit), [(0, 1), (1, 1), (2, 2)], "{tracking} on an f with ligatures turned on: none across its end");
+    }
+}
+
 #[test]
 fn manual_kerning_after_a_small_caps_break_replaces_the_fonts_kerning() {
     // Small Caps shapes the lowercase a apart from "AVA", which has manual kerning while the a has

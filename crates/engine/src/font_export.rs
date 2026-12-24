@@ -2,7 +2,7 @@ use crate::cmd::{
     bad, fileio,
     newdoc::{side_error, side_in_range},
 };
-pub use crate::font_audit::{GlyphFilter, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
+pub use crate::font_audit::{GlyphFilter, MasterCompatibility, MasterOutline, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;

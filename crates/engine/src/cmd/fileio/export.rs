@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
@@ -97,6 +97,9 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         super::check_not_lossy_overwrite(s.doc()?, path, p, "document.export")?;
     }
+    // The file the document was read from, when reading it left things out: the files named
+    // after the artboards, the linked images and the image maps written beside `path` may be it too.
+    let lossy = if path.is_some() { super::lossy_source(s.doc()?, p) } else { None };
     let f = writable("document.export", text_param(p, "format", "document.export")?, path)?;
     let unused = unused_option_notes("document.export", f, p);
     let expanded = expand_export_presets(s, "document.export", f, p)?;
@@ -112,7 +115,13 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
-    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
+    if let (Some(source), Some(path)) = (&lossy, path) {
+        // Every file this writes, resolved before any is written.
+        let files = enc.named(doc, path);
+        super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
+    }
+    let lossy = lossy.as_ref().map(|source| (source, "document.export"));
+    write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }), lossy)
 }
 
 /// Prepares the document to export in format `f` (see [`export_source`]). For TXT,
@@ -239,9 +248,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 
 /// Which hidden objects the exported artwork can contain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HiddenArtwork {
+pub(crate) enum HiddenArtwork {
+    /// Hidden objects are left out.
     Omitted,
+    /// PDF writes hidden layers and leaves out other hidden objects.
     PdfLayers,
+    /// Every hidden object is written.
     Included,
 }
 
@@ -307,6 +319,91 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     rest.symbols = doc.symbols.iter().filter(|s| kept.contains(&(true, s.name.clone()))).cloned().collect();
     rest.patterns = doc.patterns.iter().filter(|p| kept.contains(&(false, p.name.clone()))).cloned().collect();
     Some(rest)
+}
+
+/// The warning for white strokes left in halftone dots since the count was `before`, when the
+/// artwork of `doc` over `regions`, with only the symbols and patterns that artwork uses, may hold a
+/// live halftone that leaves them there. With none, the count goes back to `before`, so a caller that
+/// reads it later gives no warning either. An empty region list checks the whole document.
+pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::Rect], hidden_layers: bool, before: u64) -> Option<&'static str> {
+    use vectorcraft_render::addons::halftone::{art, restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, has_halftone};
+
+    // `as_drawn` is the document when `n` is drawn as it is stored, so that its halftone can be made
+    // again: symbols, tiles, the members of live objects and art under another effect are placed or
+    // changed first.
+    fn may_leave_strokes(
+        n: &Node,
+        as_drawn: Option<&Document>,
+        brushed: &dyn Fn(&AppearanceItem) -> bool,
+        hidden_layers: bool,
+        live_member: bool,
+    ) -> bool {
+        if !n.visible && !live_member && !(hidden_layers && matches!(n.kind, NodeKind::Layer { .. })) {
+            return false;
+        }
+        // Placed documents, inline graphics and type frames can bring in a halftone that is not
+        // looked for here.
+        let brings_art = match &n.kind {
+            NodeKind::PlacedDocument(_) => true,
+            NodeKind::Text(t) => t.type_path_appearance().is_some() || t.runs.iter().any(|r| r.inline.is_some()),
+            _ => false,
+        };
+        let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+        let changed = effects.filter(|e| e.visible).any(|e| e.id != HALFTONE);
+        let as_drawn = as_drawn.filter(|_| !changed);
+        let leaves_strokes = || match as_drawn {
+            Some(doc) if !matches!(n.kind, NodeKind::Text(_)) => {
+                let count = uncut_strokes();
+                let _ = art(doc, n);
+                uncut_strokes() != count
+            }
+            _ => true,
+        };
+        if brings_art || n.appearance.items.iter().any(brushed) || has_halftone(n) && leaves_strokes() {
+            return true;
+        }
+        let live = vectorcraft_doc::live::is_live(n);
+        let as_drawn = as_drawn.filter(|_| !live);
+        let within = |m: &Node| may_leave_strokes(m, as_drawn, brushed, hidden_layers, live);
+        n.children().is_some_and(|ch| ch.iter().any(|c| within(c))) || n.extras().mask.as_ref().is_some_and(|m| within(&m.art))
+    }
+
+    let warning = crate::cmd::rasterfx::uncut_strokes_warning(before)?;
+    let hidden = if hidden_layers { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+    let artwork = raster_art_over_any(doc, regions);
+    let used = without_unused_resources(&artwork, hidden);
+    let artwork = used.as_ref().unwrap_or(&*artwork);
+    let tiles = artwork.patterns.iter().flat_map(|p| &p.art);
+    let mut placed = artwork.symbols.iter().map(|s| &s.art).chain(tiles);
+    // Whether a stroke's brush has art with a halftone, or with art of its own that can have one.
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let known = std::cell::RefCell::new(std::collections::HashMap::new());
+    let brushed = |item: &AppearanceItem| {
+        let AppearanceItem::Stroke(stroke) = item else { return false };
+        let Some(brush) = brushes.stroke(doc, stroke).filter(|_| stroke.visible) else { return false };
+        let nested = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+        // The lookup keeps each brush, so its address stands for it.
+        let key = Arc::as_ptr(&brush);
+        if let Some(held) = known.borrow().get(&key) {
+            return *held;
+        }
+        let mut held = false;
+        for part in brush.art() {
+            part.walk(&mut |n| {
+                let brings_art = matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::Text(_));
+                held |= brings_art || has_halftone(n) || n.extras().mask.is_some() || n.appearance.items.iter().any(nested);
+            });
+        }
+        known.borrow_mut().insert(key, held);
+        held
+    };
+    let written = placed.any(|n| may_leave_strokes(n, None, &brushed, hidden_layers, false))
+        || without_lobe_fallback(|| artwork.layers.iter().any(|n| may_leave_strokes(n, Some(artwork), &brushed, hidden_layers, false)));
+    if !written {
+        restore_uncut_strokes(before);
+    }
+    written.then_some(warning)
 }
 
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
@@ -635,9 +732,9 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. The output excludes template layers. With `text`, the output holds
-/// the selected objects on one layer and omits enclosing clipping paths. `cmd` names the command
-/// in the error when the selection contains no exportable artwork.
+/// artboard sized to its crop. Objects on template layers are not selected artwork. With `text`, the
+/// output holds the selected objects on one layer and omits enclosing clipping paths. `cmd` names
+/// the command in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
@@ -671,28 +768,52 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
 /// symbol instances are measured by their art), with what the layers and groups that hold them
-/// apply (a clipping group or layer is measured by its clip), `None` when they have none.
+/// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
+/// them ([`Document::without_template_sublayers`]), `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
 
-/// The layers of [`isolated`] and their crop.
+/// The layers of [`isolated`] and their crop. A template layer that holds one of `ids` shows it, so
+/// the crop empties template sublayers once the objects are in their layers. An instance whose art an
+/// appearance reads is measured by the copy of its symbol that the file draws
+/// ([`Document::with_read_symbols_apart`]).
 fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let symbols = doc.symbol_boxes();
-    let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    let apart = doc.with_read_symbols_apart();
+    let mut drawn = if matches!(apart, Cow::Owned(_)) { enclosed(&apart, &keep, true) } else { layers.clone() };
+    Document::empty_template_sublayers(&mut drawn);
+    let filtered = apart.without_template_sublayers();
+    let symbols = filtered.symbol_boxes();
+    let bounds = drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
+/// The template sublayers that the crop leaves out keep their art here, for the editing data of the
+/// file: the writers leave them out of what they draw, except the legacy `.ai` one ([`for_format`]).
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
     let (layers, bounds) = isolated_art(doc, ids);
     let bounds = bounds?;
     let mut d = single_artboard(doc, bounds, name);
     d.layers = layers;
     Some((d, bounds))
+}
+
+/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
+/// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
+/// it is.
+pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Document> {
+    if !super::save::legacy_file(cmd, f, p) {
+        return None;
+    }
+    match doc.without_template_sublayers() {
+        Cow::Owned(d) => Some(d),
+        Cow::Borrowed(_) => None,
+    }
 }
 
 /// File → Export Selection: the selected objects alone, cropped to the bounds the renderer
@@ -720,7 +841,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&d, f.id, &without_artboards(&p))?;
+    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &without_artboards(&p))?;
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }

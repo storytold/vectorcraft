@@ -17,7 +17,7 @@ mod typetools;
 mod units;
 
 pub use cleanup::selection_has_releasable_container;
-pub use pathtools::selection_has_corner_target;
+pub use pathtools::{CenterlineFound, CenterlineRun, selection_has_corner_target};
 pub use select::selection_has_edit_points_target;
 
 pub(crate) use color::screen_marks::{

@@ -77,8 +77,9 @@ pub fn resolve_over(plugin: &Plugin, saved: &Map<String, Value>, params: &Value)
 
 /// Refuses what [`crate::Manifest::resolve_params`] would bring into range: a parameter `m` does not
 /// declare, a number (or a number of a list) outside its range and text longer than its limit are
-/// errors, so the parameters a generated art object keeps are the ones it was given.
-fn strict(m: &crate::Manifest, given: &Map<String, Value>) -> Result<()> {
+/// errors, so the parameters a generated art object or a tool ([`crate::tool`]) keeps are the ones it
+/// was given.
+pub(crate) fn strict(m: &crate::Manifest, given: &Map<String, Value>) -> Result<()> {
     use crate::manifest::ParamSpec;
     for (k, v) in given {
         let Some((_, p)) = m.params.iter().find(|(name, _)| name == k) else {

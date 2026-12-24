@@ -39,32 +39,116 @@ pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__taskBar", "General", "Enable Contextual Task Bar"),
 ];
 
-/// Searchable names on the drawing-related Preferences pages, using the actual row placement
-/// rather than the engine's preference categories (which can differ from the window).
-pub(crate) fn drawing_page_search_words(lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, String)> {
-    placement::PREF_PLACEMENT
-        .iter()
-        .filter(|page| matches!(page.id, "Selection & Anchor Display" | "Type" | "Units" | "Guides & Grid" | "Smart Guides" | "Slices"))
-        .map(move |page| {
-            let mut words = Vec::new();
-            for section in page.sections {
-                if !section.title.is_empty() {
-                    words.push(section.title);
-                    words.push(crate::i18n::tr(lang, section.title));
-                }
-                for key in section.keys {
-                    let label = spec(key)
-                        .map(|sp| sp.label)
-                        .or_else(|| UI_FIELDS.iter().find(|field| field.0 == *key).map(|field| field.2))
-                        .or_else(|| model::OPTION_DIALOGS.iter().find(|dialog| dialog.0 == *key).map(|dialog| dialog.1));
-                    if let Some(label) = label {
-                        words.push(label);
-                        words.push(crate::i18n::tr(lang, label));
-                    }
-                }
+/// The pages a search finds by the names on them, each with those names in English and in `lang`: the drawing-related
+/// pages, or with `every` each page the window of `app` has. The names follow the actual row placement rather than the
+/// engine's preference categories (which can differ from the window). A page with no placed rows has no names. The pages
+/// `every` adds leave out the rows the window hides here.
+pub(crate) fn page_search_words(app: &VectorcraftApp, lang: crate::i18n::Lang, every: bool) -> impl Iterator<Item = (&'static str, String)> {
+    let drawing = |id: &str| matches!(id, "Selection & Anchor Display" | "Type" | "Units" | "Guides & Grid" | "Smart Guides" | "Slices");
+    categories(app).filter(move |id| every || drawing(id)).map(move |id| {
+        let mut words = Vec::new();
+        for section in placement::page(id).into_iter().flat_map(|page| page.sections) {
+            if !section.title.is_empty() {
+                words.push(section.title);
+                words.push(crate::i18n::tr(lang, section.title));
             }
-            (page.id, words.join("\n"))
-        })
+            let listed = section.keys.iter().filter(|key| drawing(id) || model::shown_here(app, key));
+            for label in listed.filter_map(|key| model::label_of(key)) {
+                words.push(label);
+                words.push(crate::i18n::tr(lang, label));
+            }
+        }
+        (id, words.join("\n"))
+    })
+}
+
+/// Every setting the pages show in `app`, page by page: the page's English name, then the setting's name in English and
+/// in `lang`.
+pub(crate) fn setting_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, String, String)> {
+    let placed = placement::PREF_PLACEMENT.iter().flat_map(move |page| {
+        page.keys()
+            .flat_map(move |key| model::row_names(app, lang, key))
+            .map(move |(english, shown)| (page.id, english.to_string(), shown.to_string()))
+    });
+    let packs = crate::language_packs::setting_names().iter().map(move |english| {
+        let shown = crate::i18n::tr(lang, english);
+        (crate::language_packs::PAGE, english.to_string(), shown.to_string())
+    });
+    placed.chain(packs).chain(agent_names(app, lang))
+}
+
+/// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
+/// framework's Agents page draws all but the first of the window's own two.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> Vec<(&'static str, String, String)> {
+    let Some(launcher) = launcher_decides(app) else { return Vec::new() };
+    let words: &[(&str, &str)] = if launcher {
+        &[
+            ("agents.controlPort", "Control Port"),
+            ("agents.readRoot", "Folder agents can open from"),
+            ("agents.writeRoot", "Folder agents can save to"),
+            ("agents.whenClosed", "When {app} is closed"),
+        ]
+    } else {
+        &[
+            ("", tl_later!("Let AI agents use this window")),
+            ("agents.allowAgentControl", "Allow Agent Control"),
+            ("agents.controlPort", "Control Port"),
+        ]
+    };
+    let named = |template: &str| crate::i18n::fmt(template, &[("app", crate::os_window::name())]);
+    let names = |&(id, english): &(&str, &str)| (crate::agents::PAGE_TITLE, named(english), named(crate::i18n::tr_id(lang, id, english)));
+    words.iter().map(names).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agent_names(_app: &VectorcraftApp, _lang: crate::i18n::Lang) -> Vec<(&'static str, String, String)> {
+    Vec::new()
+}
+
+/// Whether the AI Integrations page shows the settings that go with the launcher's switch (the suite's `AI-MCP` flag)
+/// in place of the window's own. None when the page is absent.
+#[cfg(not(target_arch = "wasm32"))]
+fn launcher_decides(app: &VectorcraftApp) -> Option<bool> {
+    app.agents.as_ref().map(|agents| agents.mcp_flag())
+}
+
+/// Host and preference state that can change the settings and pages listed in command search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsHost {
+    #[cfg(not(target_arch = "wasm32"))]
+    agents: Option<bool>,
+    script_access: bool,
+    edit_original: bool,
+    host_save_in_place: bool,
+    web: bool,
+    /// Whether the host prints.
+    prints: bool,
+    mac_modifiers: bool,
+    language_packs: bool,
+    export_for_screens_extended: bool,
+    /// Whether text panels offer East Asian settings.
+    show_east_asian_options: bool,
+    /// Whether text panels offer Middle Eastern and Indic settings.
+    show_indic_options: bool,
+}
+
+/// The current host and preference state of `app` that affects settings results.
+pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
+    SettingsHost {
+        #[cfg(not(target_arch = "wasm32"))]
+        agents: launcher_decides(app),
+        script_access: model::shown_here(app, script_access::KEY),
+        edit_original: model::shown_here(app, "editOriginal"),
+        host_save_in_place: model::shown_here(app, "hostSaveInPlace"),
+        web: crate::io::is_web(app),
+        prints: app.services.print.is_some(),
+        mac_modifiers: crate::keymap::platform().is_mac(),
+        language_packs: !crate::language_packs::setting_names().is_empty(),
+        export_for_screens_extended: app.session.prefs.export_for_screens_extended,
+        show_east_asian_options: app.session.prefs.show_east_asian_options,
+        show_indic_options: app.session.prefs.show_indic_options,
+    }
 }
 
 /// Whether User Interface shows VectorCraft Title Bar on Every Desktop (`appTitleBar`): Linux and the
@@ -454,15 +538,17 @@ pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Re
     set_fields(app, &[(key.to_string(), value)])
 }
 
-/// Checks every field before changing the window, including its navigation state.
+/// Checks every field before changing the window, including its navigation state. `invertTextSelection` also takes
+/// `"true"` and `"false"`, and cannot be turned on in a window that cannot invert colors.
 pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
     if fields.is_empty() {
         return Ok(());
     }
     let w = app.prefs.as_ref().ok_or("no dialog open")?;
     let mut draft = w.draft.clone();
-    let mut navigation = Vec::with_capacity(fields.len());
+    let mut checked = Vec::with_capacity(fields.len());
     for (key, value) in fields {
+        let mut parsed = None;
         let text = match key.as_str() {
             "__category" => {
                 let name = value.as_str().ok_or("`__category` takes text")?;
@@ -470,19 +556,27 @@ pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -
             }
             "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
             _ => {
+                if key == "invertTextSelection" {
+                    let on = vectorcraft_engine::cmd::prefscmds::validate(key, value)?;
+                    if on == Value::Bool(true) && app.services.invert_triangles.is_none() {
+                        return Err(tl!("This window cannot invert the colors under selected text.").to_string());
+                    }
+                    parsed = Some(on);
+                }
+                let value = parsed.as_ref().unwrap_or(value);
                 PrefsWindow::validate_put(&draft, key, value)?;
                 draft.set(key, value);
                 None
             }
         };
-        navigation.push(text);
+        checked.push((text, parsed));
     }
     let w = app.prefs.as_mut().ok_or("no dialog open")?;
-    for ((key, value), text) in fields.iter().zip(navigation) {
+    for ((key, value), (text, parsed)) in fields.iter().zip(checked) {
         match (key.as_str(), text) {
             ("__category", Some(category)) => w.state.selected = category.to_string(),
             ("__search", Some(search)) => w.state.search = search.to_string(),
-            _ => w.put_validated(key, value),
+            _ => w.put_validated(key, parsed.as_ref().unwrap_or(value)),
         }
     }
     Ok(())

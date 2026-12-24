@@ -16,8 +16,10 @@ fn the_font_list_names_every_available_family_with_its_styles() {
     let mut s = Session::new();
     let db = FontDb::global();
     // Tests running alongside add fonts and composite fonts to the process-wide database; their
-    // changes wait until this test ends, so both lists are read from the same fonts.
+    // changes wait until this test ends, so both lists are read from the same fonts. The session has
+    // no document, so neither list holds the composite fonts of other tests.
     let _steady = steady_fonts(db);
+    let _fonts = db.lend_document_composite_fonts(&[]);
     let fams = names(&s.execute("text.fontList", &json!({})).unwrap()["families"]);
     assert_eq!(fams, db.menu_family_list().to_vec());
     for f in ["Source Sans 3", "Source Serif 4", "Inter", "JetBrains Mono"] {
@@ -42,8 +44,10 @@ fn similar_fonts_lists_every_family_by_likeness() {
     let mut s = Session::new();
     let db = FontDb::global();
     // Tests running alongside add fonts and composite fonts to the process-wide database; their
-    // changes wait until this test ends, so every answer is made from the same fonts.
+    // changes wait until this test ends, so every answer is made from the same fonts. The session
+    // has no document, so no list holds the composite fonts of other tests.
     let _steady = steady_fonts(db);
+    let _fonts = db.lend_document_composite_fonts(&[]);
     let r = s.execute("text.similarFonts", &json!({"family": "source sans 3"})).unwrap();
     assert_eq!(r["family"], "Source Sans 3");
     let order = names(&r["families"]);
@@ -81,6 +85,8 @@ fn refreshing_the_font_list_redraws_type_without_editing_the_document() {
     // fonts the rescan left.
     let _steady = steady_fonts(FontDb::global());
     let r = s.execute("text.rescanFonts", &json!({})).unwrap();
+    // The document has no composite fonts; the database can hold those of other tests.
+    let _fonts = FontDb::global().lend_document_composite_fonts(&[]);
     assert_eq!(r["families"], json!(FontDb::global().menu_family_list().len()));
     assert!(r["faces"].is_u64());
     let d = s.doc().unwrap();

@@ -250,7 +250,8 @@ fn artboard_items(app: &VectorcraftApp) -> Vec<Node> {
         v.push(c("Select All Artboards", "artboard.selectAll"));
     }
     // `artboard.setProps` with `locked` for each artboard it changes; an entry with none is left out.
-    let others: Vec<usize> = (0..n).filter(|i| !sel.contains(i)).collect();
+    // Picked artboards are sorted and deduplicated, including the single-artboard fallback.
+    let others: Vec<usize> = (0..n).filter(|i| sel.binary_search(i).is_err()).collect();
     let entry = |label, idx: Vec<usize>, locked: bool| {
         let list: Vec<Value> = idx.iter().filter(|i| is_locked(i) != locked).map(|i| json!({ "index": i, "locked": locked })).collect();
         (!list.is_empty()).then(|| cp(label, "artboard.setProps", json!({ "artboards": list })))

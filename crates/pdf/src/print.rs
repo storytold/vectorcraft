@@ -45,11 +45,11 @@ use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{document_inks, print_inks};
+pub use plates::{InklessImages, document_inks, print_inks};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
-use crate::export::{Exporter, Sheet, Writer, leaving_out_undecodable};
+use crate::export::{Exporter, Sheet, Writer, grouping_masked_pages, leaving_out_undecodable};
 use crate::marks::PageBoxes;
 use crate::{AdvancedSettings, ColorConversion, CompressionSettings, OutputSettings, Overprint, PdfError, PdfSettings};
 use depth::PlacementDepth;
@@ -58,6 +58,15 @@ use plates::Separator;
 
 /// Most pages of a job, copies and inks included.
 pub const MAX_PAGES: usize = 2000;
+
+/// Whether a PDF print job can hold the data of `image` as it is, damaged or not: a JPEG whose
+/// headers read up to and including its scan's, with no more pixels than are written. A job that
+/// separates or converts the colors writes the data of one it can't decode. A JPEG cut off before
+/// the scan has no [`header_size`](vectorcraft_doc::ImageBlob::header_size) and is left out.
+pub fn print_holds_jpeg(image: &vectorcraft_doc::ImageBlob) -> bool {
+    matches!(image.mime.as_str(), "image/jpeg" | "image/jpg")
+        && image.header_size().is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= crate::images::max_embed_pixels())
+}
 
 const SEPARATION_PLACEMENT_WARNING: &str =
     "Separation art exceeded the placement limits. Sampled Repeater colors or black overprints may be incorrect.";
@@ -265,14 +274,19 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> Separa
     if !set.output.overprint_black {
         return losses;
     }
-    let mut spots = doc.spot_names();
-    spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
+    let spots = overprint_black_spots(doc);
     let op = OverprintBlack::default();
     let symbols = doc.symbols.iter_mut().map(|s| &mut s.art);
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
     losses
+}
+
+fn overprint_black_spots(doc: &Document) -> Vec<String> {
+    let mut spots = doc.spot_names();
+    spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
+    spots
 }
 
 /// Replace each symbol instance in `doc`'s layers and patterns whose own fill or stroke changes
@@ -1142,7 +1156,11 @@ pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfErro
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let (report, fallback) = crate::output::in_document_spaces(doc, || {
-        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))))
+        with_lobe_fallback(|| {
+            craft::pdf::write::guard(|| {
+                leaving_out_undecodable(doc, |left_out| grouping_masked_pages(|masked| print_inner(doc, opts, left_out, masked)))
+            })
+        })
     });
     let mut report = report?;
     if fallback {
@@ -1151,7 +1169,12 @@ pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfErro
     Ok(report)
 }
 
-fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<String>) -> Result<PrintReport, PdfError> {
+fn print_inner(
+    doc: &Document,
+    opts: &PrintOptions,
+    left_out: &mut HashSet<String>,
+    masked: &mut HashSet<usize>,
+) -> Result<Option<PrintReport>, PdfError> {
     let plan = plan(doc, opts)?;
     let doc = &*plan.doc;
     let separations = opts.settings.output.mode == OutputMode::Separations;
@@ -1160,6 +1183,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
     let compression = CompressionSettings { compress_text: !opts.uncompressed, ..Default::default() };
     let pdf = PdfSettings { compression, output, advanced, ..Default::default() };
     let mut w = Writer::new(doc, &pdf, &plan.title, plan.created, !separations && doc.color_mode == ColorMode::Cmyk)?;
+    w.masked_pages = masked.clone();
     // One exporter per ink (one for composite), each drawing its own document.
     let mut exporters: Vec<Exporter> =
         if separations { plan.plates.iter().map(|d| Exporter::new(d, &pdf)).collect() } else { vec![Exporter::new(doc, &pdf)] };
@@ -1173,6 +1197,8 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         // Draw overprinting characters with the same blend as their appearance rows.
         ex.darken_overprints = separations || opts.settings.advanced.overprints == PrintOverprints::Simulate;
         ex.left_out = left_out.clone();
+        // With a flattener preset, `doc` was flattened for the job before it came here.
+        ex.flattened = !opts.settings.advanced.flattener_preset.trim().is_empty();
     }
     for &i in &plan.order {
         vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
@@ -1181,6 +1207,10 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         w.page(ex, &s.sheet())?;
     }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
+    if w.masked_pages.len() > masked.len() {
+        *masked = w.masked_pages;
+        return Ok(None);
+    }
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
@@ -1201,7 +1231,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
             setting_notes.push(m);
         }
     }
-    Ok(PrintReport { bytes, pages: plan.order.len(), warnings, setting_notes })
+    Ok(Some(PrintReport { bytes, pages: plan.order.len(), warnings, setting_notes }))
 }
 
 /// The printer's marks of page `l` (`None` without marks), with its page information: the

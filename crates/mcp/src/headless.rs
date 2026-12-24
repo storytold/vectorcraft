@@ -48,7 +48,11 @@ const HOST_COMMANDS: &[(&str, &str, &str)] = &[
         "Export for Screens…",
         "{folder?, zip?, artboards? | range? | fullDocument? | assets?, includeBleed?, includeArtboardFill?, subfolders?, preset?, formats?, settings?, prefix?} = document.exportForScreens (no folder → the files, or one zip, as dataBase64)",
     ),
-    ("tool.select", "Select Tool", "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment"),
+    (
+        "tool.select",
+        "Select Tool",
+        "{tool} e.g. selection, directSelection, pen, rectangle, ellipse, polygon, star, lineSegment, or an installed tool plug-in's `tool` in plugin.list",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
@@ -489,10 +493,7 @@ impl Headless {
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),
             "ui.tool.select" => self.select_tool(p),
-            "ui.tool.list" => {
-                let groups: Vec<_> = TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-                Ok(serde_json::to_value(groups).unwrap_or_default())
-            }
+            "ui.tool.list" => Ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
             "ui.pointer" => self.pointer(p),
             "ui.key" => self.key(p),
             "ui.render" | "ui.screenshot" => self.render(p),

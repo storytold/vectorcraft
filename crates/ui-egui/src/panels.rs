@@ -44,6 +44,7 @@ pub mod plugin_panel;
 pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
+pub(crate) mod rename_key;
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
@@ -1193,7 +1194,8 @@ pub(crate) fn run_proxy(app: &mut VectorcraftApp, out: &SwatchPairOutput<PanelDr
 /// The Fill/Stroke proxy of [`proxy`], replayed while what it shows ([`ProxyInputs`]) holds still and nothing reaches
 /// it (`MemoView`): the Tools panel shows it under the tools in every frame. `id` is the view's id among the memoized
 /// views of its scroll area. Scrolled out of view, it still runs or replays, so its accessibility nodes stay. With
-/// `fill_width` (a Tools rail of two or more columns) its wells grow to take the width `ui` offers.
+/// `fill_width` (a Tools rail of two or more columns or with enlarged tools) its wells grow to take the width `ui`
+/// offers.
 pub(crate) fn proxy_replayed(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, fill_width: bool) {
     let mut picks = Vec::new();
     let props = ProxyInputs::of(app, ui.ctx(), &mut picks, true, fill_width);
@@ -1242,7 +1244,8 @@ struct ProxyInputs<'a> {
     lang: crate::i18n::Lang,
     /// Live labels also invalidate the replay when a shortcut is changed or removed.
     names: [String; 4],
-    /// The wells grow to take the width the proxy is offered (a Tools rail of two or more columns).
+    /// The wells grow to take the width the proxy is offered (a Tools rail of two or more columns or with enlarged
+    /// tools).
     fill_width: bool,
     /// What the proxy reported in the pass.
     picked: craft::ui::contract::Outbox<'a, ProxyPick>,
@@ -1669,6 +1672,18 @@ pub(crate) fn held_size<R>(ui: &mut Ui, held: &mut HeldSize, body: impl FnOnce(&
         }
     }
     out
+}
+
+/// Whether `ui` runs only to measure its content, which a container (a panel's group in the dock) does before the run
+/// that shows it. The framework scrolls to no row, opens no name field and moves no key focus in such a run.
+pub(crate) fn measuring(ui: &Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+/// Takes the one-time request in `slot` (a row to scroll to, a name field to open) in the run that shows the panel. A
+/// [`measuring`] run leaves it for that run.
+pub(crate) fn take_request<T: Default>(ui: &Ui, slot: &mut T) -> T {
+    if measuring(ui) { T::default() } else { std::mem::take(slot) }
 }
 
 /// Where a live control's gesture stands this pass.

@@ -912,10 +912,14 @@ fn edit_brush_library(d: &mut Document, edit: &mut dyn FnMut(&mut vectorcraft_br
 /// `base` (the definition as read from `raw` and written before the edit) does not hold. An object
 /// keeps the fields of `raw` that `base` leaves out, and drops the fields that `base` holds and
 /// `new` leaves out. An array takes the length of `new`, each element merged with the element at
-/// the same index in `raw`.
+/// the same index in `raw`. An object's automatic layer name under its earlier key is dropped when
+/// `base` holds it: a definition with both keys can't be read.
 pub(super) fn merge_stored(raw: Value, base: &Value, new: Value) -> Value {
     match (raw, new) {
         (Value::Object(mut raw), Value::Object(new)) => {
+            if base.get("auto_layer_name").is_some() {
+                raw.remove("eps_page_layer");
+            }
             let mut out = serde_json::Map::new();
             for (k, v) in new {
                 let v = match raw.remove(&k) {
@@ -1438,26 +1442,21 @@ fn swatch_make_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         if sw.is_reserved() {
             return Err(bad(C, format!("`{n}` can't be used in a gradient")));
         }
-        let color = sw.paint.color().ok_or_else(|| bad(C, format!("`{n}` isn't a solid colour")))?;
+        let solid = super::paint::swatch_solid(d, n, None).map_err(|_| bad(C, format!("`{n}` isn't a solid colour")))?;
         let offset = (i as f32 / last).clamp(0.0, 1.0);
-        let stop = if let Some((base, tint)) = sw.tint_of()
-            && let Some(base_sw) = by_name.get(base)
-            && let Some(base_color) = base_sw.paint.color()
-        {
-            let shown = d.linked_color(base_color, base_sw.spot).tinted(tint);
-            GradientStop { offset, color: shown, opacity: 1.0, midpoint: 0.5, swatch: Some(base.to_string()), tint, plates: None }
-        } else if sw.global {
-            let shown = d.linked_color(color, sw.spot);
-            GradientStop { offset, color: shown, opacity: 1.0, midpoint: 0.5, swatch: Some(sw.name.clone()), tint: 1.0, plates: None }
-        } else {
-            GradientStop::new(offset, color)
+        let stop = match solid {
+            Paint::Solid { color, swatch, tint } => GradientStop { offset, color, opacity: 1.0, midpoint: 0.5, swatch, tint, plates: None },
+            _ => return Err(bad(C, format!("`{n}` isn't a solid colour"))),
         };
         stops.push(stop);
     }
     let count = stops.len();
     let paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
     let name = s.edit("Make Gradient", |d, _| {
-        let name = d.free_swatch_name(requested.as_deref().unwrap_or("New Gradient Swatch"));
+        let name = match &requested {
+            Some(req) => d.free_swatch_name(req),
+            None => d.new_swatch_name(&paint),
+        };
         d.swatches.push(Swatch { name: name.clone(), paint, global: false, spot: false });
         Ok(name)
     })?;

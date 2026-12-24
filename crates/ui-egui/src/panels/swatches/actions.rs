@@ -50,6 +50,44 @@ fn mergeable_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Ve
     sel.iter().filter(|n| index.swatch(&st.doc, n).is_some_and(|w| w.paint.color().is_some())).cloned().collect()
 }
 
+/// Solid non-reserved swatch names (deduped in selection and group order) that `Make Gradient`
+/// turns into evenly spaced stops for the selected names `sel`. Selected color groups expand to
+/// their solid swatches. Returns an empty list when fewer than two solid swatches qualify.
+pub(super) fn gradient_swatches_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Vec<String> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let is_solid = |name: &str| index.swatch(&st.doc, name).is_some_and(|s| !s.is_reserved() && s.paint.color().is_some());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for name in sel {
+        let mut expanded = false;
+        for g in index.groups(&st.doc, name) {
+            expanded = true;
+            for w in &g.swatches {
+                if is_solid(&w.name) && seen.insert(w.name.clone()) {
+                    out.push(w.name.clone());
+                }
+            }
+        }
+        if !expanded && is_solid(name) && seen.insert(name.clone()) {
+            out.push(name.clone());
+        }
+    }
+    if out.len() >= 2 { out } else { vec![] }
+}
+
+/// Runs `swatch.makeGradient` for `targets` and posts the confirmation toast on success.
+pub(super) fn run_make_gradient(app: &mut VectorcraftApp, targets: Vec<String>) -> Result<Value, String> {
+    if targets.len() < 2 {
+        return Ok(Value::Null);
+    }
+    let res = app.run("swatch.makeGradient", json!({ "names": targets }));
+    if res.is_ok() {
+        app.session
+            .toast(vectorcraft_engine::cmd::toast::Toast::new(tl!("Gradient added to the Swatches"), vectorcraft_engine::cmd::toast::Level::Success));
+    }
+    res
+}
+
 /// The first selected colour group (Ungroup Color Group).
 pub(super) fn selected_group(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
     if sel.is_empty() {
@@ -172,6 +210,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         cmd("newColorGroup"),
         cmd("duplicate"),
         cmd("merge"),
+        cmd("makeGradient"),
         cmd("delete"),
         cmd("editGroup"),
         cmd("ungroup"),
@@ -218,6 +257,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let enabled = [
         ("duplicate", opts.is_some()),
         ("merge", mergeable_in(app, &index, &sel).len() > 1),
+        ("makeGradient", gradient_swatches_in(app, &index, &sel).len() >= 2),
         ("delete", !del.is_empty()),
         ("editGroup", group.is_some()),
         ("ungroup", group.is_some()),
@@ -248,6 +288,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("newColorGroup", "New Color Group…"),
         ("duplicate", "Duplicate Swatch"),
         ("merge", "Merge Swatches"),
+        ("makeGradient", "Make Gradient"),
         ("delete", "Delete Swatch"),
         ("editGroup", "Edit or Apply Color Group…"),
         ("ungroup", "Ungroup Color Group"),
@@ -289,6 +330,10 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
             None => done,
         },
         "merge" => app.run("swatch.merge", json!({ "names": mergeable(app, &sel) })),
+        "makeGradient" => {
+            let targets = gradient_swatches_in(app, &index_of(app), &sel);
+            run_make_gradient(app, targets)
+        }
         "delete" => {
             if !del.is_empty() {
                 delete(app, del, false);

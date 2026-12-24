@@ -82,6 +82,8 @@ pub struct OutObject {
     /// A read-only input object (type, an image or a symbol instance) returned as it was given:
     /// it stays as it is, and new objects listed after it go above it.
     pub kept: bool,
+    /// An explicit deletion of a typed input whose kind the manifest lets the filter delete.
+    delete: Option<InputKind>,
     /// A type object, an image or a symbol instance of a kind the filter may change (`writes`)
     /// returned with changes: the fields it changes, by their names in the input, checked when
     /// they are applied ([`apply_output`]).
@@ -833,8 +835,20 @@ pub fn decode_output_with(bytes: &[u8], input: &[u8], read_only: &ReadOnlySpans)
 /// Such an entry is [`OutObject::edit`] with the fields it changes; one that changes nothing is
 /// [`OutObject::kept`]. Any other field must be as given, and the error names the first that isn't.
 pub fn decode_output_writing(bytes: &[u8], input: &[u8], read_only: &ReadOnlySpans, writes: &[InputKind]) -> Result<Output> {
+    decode_output_with_typed_edits(bytes, input, read_only, writes, &[])
+}
+
+/// Read typed changes and explicit deletions declared by a filter. Missing typed inputs are
+/// errors even when the filter may delete them.
+pub fn decode_output_with_typed_edits(
+    bytes: &[u8],
+    input: &[u8],
+    read_only: &ReadOnlySpans,
+    writes: &[InputKind],
+    deletes: &[InputKind],
+) -> Result<Output> {
     let mut v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
-    let objects = decode_objects(&v, input, read_only, writes)?;
+    let objects = decode_objects(&v, input, read_only, writes, deletes)?;
     let document_data = match v.get_mut("documentData").map(Value::take) {
         None => None,
         Some(Value::Null) => Some(None),
@@ -921,12 +935,12 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<OutObject>> {
 
 /// [`decode`] of output already read as JSON.
 pub(crate) fn decode_value(v: &Value) -> Result<Vec<OutObject>> {
-    decode_objects(v, &[], &HashMap::new(), &[])
+    decode_objects(v, &[], &HashMap::new(), &[], &[])
 }
 
 /// The objects of output `v`, or its decline; entries for `read_only` objects as
 /// [`decode_output_writing`] reads them, those of kinds `writes` changeable.
-fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans, writes: &[InputKind]) -> Result<Vec<OutObject>> {
+fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans, writes: &[InputKind], deletes: &[InputKind]) -> Result<Vec<OutObject>> {
     if let Some(e) = declined(v) {
         return Err(e);
     }
@@ -951,8 +965,15 @@ fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans, writes: &[
                 // `{"id": …}` alone keeps the object, so there is nothing to compare it with.
                 let Some(entry) = o.as_object().filter(|m| m.len() != 1) else { return Ok(kept) };
                 let given: Value = serde_json::from_slice(input.get(span.clone()).unwrap_or_default()).map_err(|e| Error::Io(e.to_string()))?;
-                let kind = given.get("type").and_then(Value::as_str).and_then(InputKind::parse).filter(|k| writes.contains(k));
-                let Some(kind) = kind else {
+                let kind = given.get("type").and_then(Value::as_str).and_then(InputKind::parse);
+                if let Some(delete) = entry.get("delete") {
+                    if delete != &Value::Bool(true) || entry.len() != 2 {
+                        return Err(out_err(&at, "a deletion must contain only `id` and `delete: true`"));
+                    }
+                    let kind = kind.filter(|kind| deletes.contains(kind)).ok_or_else(|| out_err(&at, "its kind is not listed in `deleteInputs`"))?;
+                    return Ok(OutObject { id: Some(id), delete: Some(kind), ..OutObject::default() });
+                }
+                let Some(kind) = kind.filter(|k| writes.contains(k)) else {
                     check_unchanged(o, &given, &at)?;
                     return Ok(kept);
                 };
@@ -960,6 +981,9 @@ fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans, writes: &[
                     Some(edit) => OutObject { id: Some(id), edit: Some(edit), ..OutObject::default() },
                     None => kept,
                 })
+            }
+            None if o.get("delete").is_some() && !deletes.is_empty() => {
+                Err(out_err(&format!("objects[{i}]"), "a deletion needs the id of a typed input object"))
             }
             None => decode_object(o, &format!("objects[{i}]"), &mut anchors),
         })
@@ -1436,8 +1460,7 @@ pub fn new_object(doc: &mut Document, o: OutObject, at: &str, admit: AdmitEffect
 /// input object, just below the first one listed after them (at the first input object's place
 /// when the output keeps none; on top of `parent` when there were no inputs). Input objects missing
 /// from the output are deleted. An object's effect records replace its own once `admit` lets them
-/// in. Type, images and symbol instances stay as they are, or take the changes of their
-/// [`OutObject::edit`] once each value is checked. Returns the resulting objects in output order
+/// in. Type, images and symbol instances must be explicitly returned to keep, edit or delete. Returns the resulting objects in output order
 /// (to select).
 pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, parent: Option<NodeId>, admit: AdmitEffects) -> Result<Vec<NodeId>> {
     let wanted: HashSet<NodeId> = inputs.iter().copied().collect();
@@ -1447,6 +1470,16 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
             originals.insert(n.id, n.clone());
         }
     });
+    if out.iter().any(|o| o.delete.is_some()) {
+        let editable = doc.editable();
+        for (i, o) in out.iter().enumerate() {
+            if let Some(kind) = o.delete
+                && !o.id.is_some_and(|id| editable(id) && originals.get(&id).and_then(input_kind) == Some(kind))
+            {
+                return Err(out_err(&format!("objects[{i}]"), "the typed input can no longer be deleted"));
+            }
+        }
+    }
     let mut plan = Plan::default();
     let mut result = Vec::with_capacity(out.len());
     // The run of new objects since the last input object listed, and that object.
@@ -1466,7 +1499,10 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                 // Type, images and symbol instances change only through the fields a filter that
                 // may write them returns: writing one as a path would make it a path.
                 let kept = o.kept;
-                if input_kind(&n).is_some() && !kept {
+                let deleted = o.delete.is_some();
+                if deleted {
+                    plan.delete.insert(id);
+                } else if input_kind(&n).is_some() && !kept {
                     let Some(edit) = &o.edit else { return Err(out_err(&at, format!("{} is read-only", id.0))) };
                     writes::apply(doc, &mut n, edit, &format!("{at} (id {})", id.0))?;
                 } else if o.edit.is_some() {
@@ -1481,11 +1517,13 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                         None => plan.before.insert(id, nodes),
                     };
                 }
-                if !kept {
-                    plan.replace.insert(id, n);
+                if !deleted {
+                    if !kept {
+                        plan.replace.insert(id, n);
+                    }
+                    result.push(id);
                 }
                 prev = Some(id);
-                result.push(id);
             }
             None => {
                 if o.path.is_none() {
@@ -1513,7 +1551,7 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
     if let Some(n) = originals.values().filter(|n| input_kind(n).is_some()).min_by_key(|n| n.id) {
         return Err(out_err(&format!("objects (id {})", n.id.0), "a read-only object was left out"));
     }
-    plan.delete = originals.into_keys().collect();
+    plan.delete.extend(originals.into_keys());
     if let Some(list) = plan.list(None, &doc.layers) {
         doc.layers = list;
     }

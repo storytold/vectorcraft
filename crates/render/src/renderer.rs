@@ -4,14 +4,17 @@ use super::blobs::{
 };
 use super::clock::now;
 use super::frame::{
-    ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PtrMap, SliceEntry,
-    Slices, StrokeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PlacedSlice, PtrMap,
+    SliceEntry, Slices, StrokeEntry,
 };
 use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pixels};
 use super::node_checks::{
     depends_on_document, drawable, holds_instance, holds_plugin_effect, holds_type, owns_stroke, painted_items, place, single_plain_fill, stain_bits,
 };
-use super::options::{AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, RenderOptions, Rendered, downsample, supersample_factor};
+use super::options::{
+    AntiAlias, ISOLATION_DIM, MAX_CONTEXT_SIDE, MAX_INK_SUPERSAMPLE, RenderOptions, Rendered, downsample, ink_supersample_factor, supersample_factor,
+    supersample_fits,
+};
 use super::paint::{SUBSTITUTED, blend_mode, fill_rule};
 use super::text_geom::{TextGeom, text_geom, text_geom_snapped};
 use super::threads::{default_threads, single_threaded_context};
@@ -22,7 +25,7 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
@@ -86,6 +89,17 @@ pub struct RegionSample {
     pub inks: Option<Vec<u8>>,
     /// Rich-black eligibility, one byte per pixel; absent when the display skips that pass.
     pub black_coverage: Option<Vec<u8>>,
+}
+
+/// A region's art and its coverage ([`Renderer::render_region_and_coverage`]), of the same dimensions.
+pub struct RegionCoverage {
+    /// The art's pixels.
+    pub art: Rendered,
+    /// The art drawn for its coverage: its alpha is the share of each pixel the art covers.
+    pub coverage: Rendered,
+    /// Whether the art was drawn with [`RenderOptions::coverage_bands`]. Another draw of the same
+    /// region uses it to make the same images in bands.
+    pub coverage_bands: bool,
 }
 
 impl Renderer {
@@ -160,6 +174,8 @@ impl Renderer {
             nested: 0,
             backdrop: None,
             blends: PtrMap::default(),
+            #[cfg(test)]
+            blends_swept: 0,
             clip_paths: vec![],
             picture: None,
             image_left_out: None,
@@ -171,10 +187,15 @@ impl Renderer {
             rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
             band_extra_stack_work: 0,
-            banded_pixels: 0,
+            band_pixels: Default::default(),
+            band_shared: Default::default(),
             twice_drawn: 0,
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
+            shared_masks: Default::default(),
+            masks_drawn: 0,
+            mask_art_depth: 0,
+            masks_retried: 0,
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
@@ -199,6 +220,7 @@ impl Renderer {
             stack_work: 0,
             stack_budget: u64::MAX,
             stack_spent: 0,
+            made_stacks_only: false,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -287,7 +309,9 @@ impl Renderer {
         let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
-            if let Some(k) = supersample_factor(w, h) {
+            if let Some(k) = Self::supersample_for(doc, view, w, h, opts) {
+                #[cfg(test)]
+                SUPERSAMPLED_BY.with(|v| v.borrow_mut().push(k));
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
                 let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
@@ -368,6 +392,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: screen,
@@ -397,7 +422,7 @@ impl Renderer {
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+        let initial_band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
         let mut pixels = if matches!(output, FrameOutput::BlackCoverage) && !ink::needs_black_coverage(opts) {
             P::blank(usize::from(w) * usize::from(h))
         } else if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
@@ -409,7 +434,7 @@ impl Renderer {
             let before = self.stats;
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let band_fallbacks = crate::rasterize_band_fallbacks();
-            let decode_failures = crate::paint::decode_failures();
+            let decode_failures = crate::paint::DecodeMark::now();
             let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
             self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
             let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
@@ -417,7 +442,7 @@ impl Renderer {
             // Each ink pass starts with the same symbol, offscreen, and extra band allowances.
             // Banded frames also give each pass the same starting stack allowance and charge both passes.
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
             let mut k: Vec<u8> =
                 self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
             if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
@@ -428,15 +453,15 @@ impl Renderer {
                 self.stats = before;
                 crate::fx::restore_band_work_fallbacks(work_fallbacks);
                 crate::fx::restore_rasterize_band_fallbacks(band_fallbacks);
-                crate::paint::restore_decode_failures(decode_failures);
+                decode_failures.restore();
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 self.ink_retry = true;
                 drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
                 cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
                 stats = self.stats;
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 k = self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
                 self.ink_retry = false;
             }
@@ -450,7 +475,7 @@ impl Renderer {
                 P::from_bytes(pixels)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
-                    self.black_coverage(budgets, initial_band_work, banded, |r, ink| {
+                    self.black_coverage(budgets, initial_band_work.clone(), banded, |r, ink| {
                         r.draw_frame(&Frame { ink, exact_pans: true, plates: None, ..frame }, w, h)
                     })
                 } else {
@@ -478,19 +503,20 @@ impl Renderer {
             self.draw_frame(&frame, w, h)
         };
         let bytes = pixels.bytes_mut();
-        if display && !bytes.is_empty() {
+        // The visibility passes draw with new renderers, which make every stack in the frame.
+        if display && !bytes.is_empty() && !self.leaves_stacks_out() {
             let reference = editor_marks.get().then(|| {
                 // Blend-neutral editor marks measure ink coverage. The display pixels
                 // retain the original paint, alpha, and stacking order.
                 let stats = self.stats;
                 let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-                let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+                let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = initial_budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = initial_band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = initial_band_work.clone();
                 let reference = Frame { neutral_editor_marks: true, editor_marks: None, ..frame };
                 let drawn = self.draw_frame::<Vec<u8>>(&reference, w, h);
                 (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
-                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+                (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
                 self.stats = stats;
                 drawn
             });
@@ -539,12 +565,12 @@ impl Renderer {
     fn black_coverage(
         &mut self,
         budgets: (u64, u32, u64, u64, u64),
-        band_work: (u64, u64, u64),
+        band_work: (u64, u64, fx::BandPixels),
         banded: bool,
         mut draw: impl FnMut(&mut Self, Ink) -> Vec<u8>,
     ) -> Vec<u8> {
         (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-        (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+        (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
         let stats = self.stats;
         let coverage = self.with_ink_stack_allowance(banded, budgets.4, |r| ink::black_coverage(&draw(r, Ink::BlackCoverage)));
         let deferred = self.stats.stacks_deferred;
@@ -569,6 +595,19 @@ impl Renderer {
         self.stack_spent = spent;
     }
 
+    /// Whether the frames drawn from now on use only the stacks' pixels made already. The images of
+    /// any other stack are left out, not decoded for it, and counted in
+    /// [`FrameStats::stacks_deferred`], and nothing is spent of the budget: such a frame is only
+    /// for use when that count is 0.
+    pub fn set_made_stacks_only(&mut self, only: bool) {
+        self.made_stacks_only = only;
+    }
+
+    /// Whether this frame draws only the stacks made and has left an image of another out.
+    pub(crate) fn leaves_stacks_out(&self) -> bool {
+        self.made_stacks_only && self.stats.stacks_deferred > 0
+    }
+
     /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
     /// before it ([`Self::set_stack_spent`]).
     pub fn stack_work(&self) -> u64 {
@@ -590,7 +629,8 @@ impl Renderer {
         self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;
         self.band_extra_stack_work = 0;
-        self.banded_pixels = 0;
+        self.band_pixels = Default::default();
+        self.band_shared.clear();
         #[cfg(test)]
         {
             self.symbol_nodes = SYMBOL_START.get();
@@ -598,8 +638,13 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        self.shared_masks = Default::default();
+        self.mask_art_depth = 0;
+        self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
+        // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
+        self.sweep_blends();
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -637,8 +682,7 @@ impl Renderer {
         }
         self.stamp += 1;
         self.sweep_node_geometry();
-        let g = self.stamp;
-        self.blends.retain(|_, e| g - e.2 <= 3);
+        self.sweep_blends();
         self.let_go_of_measured();
     }
 
@@ -784,6 +828,32 @@ impl Renderer {
         }
     }
 
+    /// How many times wider and taller a supersampled `w`×`h` frame of `doc` through `view` is
+    /// drawn; `None` when not even twice fits. Shown inks come from one mix per pixel: a frame drawn
+    /// by ink planes is drawn fine enough to resolve its images first (#10546). Every output of such
+    /// a frame uses the same factor, so a layer's colors, alpha and inks drawn separately (a CMYK
+    /// PSD layer) sample the same art; so does a frame that asks for it (`fine_images`). The images
+    /// are looked at only when the factor can rise past the usual one.
+    pub(crate) fn supersample_for(doc: &Document, view: Affine, w: u32, h: u32, opts: &RenderOptions) -> Option<u32> {
+        if let Some(k) = opts.supersample_by.filter(|k| *k >= 2 && supersample_fits(w, h, *k)) {
+            return Some(k);
+        }
+        let base = supersample_factor(w, h)?;
+        if !(Self::blends_in_cmyk(doc, opts) || opts.fine_images) || base >= MAX_INK_SUPERSAMPLE || !supersample_fits(w, h, base + 1) {
+            return Some(base);
+        }
+        ink_supersample_factor(w, h, FineImages::finest(doc, view, w, h, !opts.skip_templates))
+    }
+
+    /// [`Self::supersample_for`] for `region` of `doc` drawn at `scale` pixels per point.
+    pub(crate) fn region_supersample(doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Option<u32> {
+        let (w, h) = region_pixels(region, scale);
+        let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
+        let adjusted = proof::document_separations(doc, opts);
+        let opts = adjusted.as_ref().unwrap_or(opts);
+        Self::supersample_for(doc, view, w.clamp(1, MAX_CONTEXT_SIDE), h.clamp(1, MAX_CONTEXT_SIDE), opts)
+    }
+
     /// Render one artboard (or any document rect) at `scale` pixels per point, transparent or on white,
     /// as exported: template layers and guides are left out.
     pub fn render_region(&mut self, doc: &Document, region: Rect, scale: f64, white: bool) -> Rendered {
@@ -799,6 +869,29 @@ impl Renderer {
     /// Render a document rect at `scale` pixels per point with `opts`.
     pub fn render_region_with(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered {
         self.region(doc, region, scale, opts, FrameOutput::Display)
+    }
+
+    /// Render a document rect at `scale` pixels per point with `opts`, and the coverage of its art,
+    /// which `coverage_doc` holds: drawn on transparency, with [`RenderOptions::coverage_opacity`]
+    /// when `coverage_opacity` is set. The coverage is drawn first. A transparent Bitmap can take
+    /// more of the Rasterize band allowance in it than in the art's own draw, so when an image falls
+    /// back there, the art is drawn with [`RenderOptions::coverage_bands`] and spends as much on the
+    /// Bitmap.
+    pub fn render_region_and_coverage(
+        &mut self,
+        doc: &Document,
+        coverage_doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        coverage_opacity: bool,
+    ) -> RegionCoverage {
+        let coverage_opts = RenderOptions { background: None, coverage_opacity, ..opts.clone() };
+        let fallbacks = fx::rasterize_band_fallbacks();
+        let coverage = self.render_region_with(coverage_doc, region, scale, &coverage_opts);
+        let coverage_bands = coverage_opacity && fx::rasterize_band_fallbacks() != fallbacks;
+        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
+        RegionCoverage { art, coverage, coverage_bands }
     }
 
     /// [`Self::render_region_with`] with the pixels in words of four bytes, as
@@ -993,6 +1086,7 @@ impl Renderer {
             view,
             visible,
             px,
+            coarser: 1.0,
             opts,
             hidden_inputs,
             ink: Ink::Display,
@@ -1007,7 +1101,7 @@ impl Renderer {
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
         self.clip_paths.clear();
         let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels);
+        let band_work = (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels.clone());
         let mut draw = |r: &mut Self, ink| {
             ctx.reset();
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
@@ -1025,7 +1119,7 @@ impl Renderer {
             let banded = crate::fx::draws_in_bands(opts);
             let mut cmy = draw(self, Ink::Cmy);
             (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = (budgets.0, budgets.1, budgets.2, budgets.3);
-            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.banded_pixels) = band_work;
+            (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work.clone();
             let mut k = self.with_ink_stack_allowance(banded, budgets.4, |r| draw(r, Ink::K));
             let rich = if ink::needs_black_coverage(opts) { self.black_coverage(budgets, band_work, banded, &mut draw) } else { Vec::new() };
             if let Some(bg) = background {
@@ -1125,6 +1219,314 @@ impl Renderer {
         let pixels: P = self.node_pixels(doc, &Arc::new(n.clone()), (w, w), view, b.inflate(1.0, 1.0), opts, true, 1, background, false);
         Some(Rendered { width: w as u32, height: w as u32, pixels })
     }
+}
+
+/// The finest image art in a space: the width of its narrowest image pixel, and the box its
+/// images reach (within the clipping paths around them).
+#[derive(Clone, Copy, Debug)]
+struct Fine {
+    px: f64,
+    reach: Rect,
+}
+
+impl Fine {
+    fn add(found: &mut Option<Fine>, more: Fine) {
+        *found = Some(match *found {
+            Some(f) => Fine { px: f.px.min(more.px), reach: f.reach.union(more.reach) },
+            None => more,
+        });
+    }
+}
+
+/// The most objects [`FineImages::finest`] looks at before it gives up and leaves the frame at
+/// the usual supersampling.
+const FINE_IMAGE_VISITS: u64 = 1 << 22;
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`FineImages`] looked at on this thread.
+    pub(crate) static FINE_IMAGE_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The factors supersampled frames were drawn at on this thread, in order.
+    pub(crate) static SUPERSAMPLED_BY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Finds the narrowest image pixel a frame draws ([`ink_supersample_factor`]). A symbol is
+/// measured once in its own space and placed by each instance, unless its art shows a symbol with
+/// 9-slice guides: those are cut by the transform they end up placed with, so their art is
+/// measured through the cells of each instance, as drawing places it.
+pub(crate) struct FineImages<'a> {
+    boxes: SymbolBoxes<'a>,
+    templates: bool,
+    /// Document Raster Effects Settings › Resolution, in ppi.
+    raster_ppi: f64,
+    /// How many symbol instances the walk is inside.
+    in_symbols: u32,
+    /// Each symbol's images in symbol space, by name. `None` while it's measured (a symbol inside
+    /// itself, which drawing leaves out) or when it shows no image.
+    symbols: HashMap<&'a str, Option<Fine>>,
+    /// Whether each symbol's art shows a symbol with 9-slice guides, by name.
+    sliced: HashMap<&'a str, bool>,
+    visits: u64,
+    stopped: bool,
+}
+
+impl<'a> FineImages<'a> {
+    /// The width, in pixels of a `w`×`h` render through `view`, of the narrowest image pixel of a
+    /// visible image that draws into it; `None` when none does, or when looking took too long or
+    /// was cancelled. Template layers count only when `templates` draws them.
+    pub(crate) fn finest(doc: &'a Document, view: Affine, w: u32, h: u32, templates: bool) -> Option<f64> {
+        let mut walk = FineImages {
+            boxes: doc.symbol_boxes().quick(),
+            templates,
+            raster_ppi: doc.raster_ppi(),
+            in_symbols: 0,
+            symbols: HashMap::default(),
+            sliced: HashMap::default(),
+            visits: 0,
+            stopped: false,
+        };
+        let output = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+        let mut found = None;
+        for layer in &doc.layers {
+            walk.visit(layer, view, Affine::IDENTITY, output, 0, &mut found);
+        }
+        if walk.stopped {
+            return None;
+        }
+        found.map(|f| f.px).filter(|px| px.is_finite() && *px > 0.0)
+    }
+
+    /// Charges one object; false once the walk is past its budget or cancelled.
+    fn charge(&mut self) -> bool {
+        #[cfg(test)]
+        FINE_IMAGE_VISITED.with(|v| v.set(v.get() + 1));
+        self.visits += 1;
+        if self.visits > FINE_IMAGE_VISITS || (self.visits.is_multiple_of(1024) && vectorcraft_doc::cancel::is_cancelled()) {
+            self.stopped = true;
+        }
+        !self.stopped
+    }
+
+    /// Adds the images of `n` to `found`. `place` takes `n`'s art to the document, as instances
+    /// around it place it, and `view` takes the document to the space of `found`, where `clip`
+    /// bounds what shows. `depth` counts the objects and symbols around `n`, as drawing does.
+    fn visit(&mut self, n: &'a Node, view: Affine, place: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible || (!self.templates && n.is_template()) {
+            return;
+        }
+        let to = view * place;
+        // A live Rasterize draws the art on its own grid, in document units: that image is what
+        // shows, whatever images the art holds, as when the effect is expanded. Only outside
+        // symbols (their instances would scale the art but not the grid), and only where it is the
+        // object's only effect and its image fits the effect's limits ([`Self::rasterized`]; past
+        // them the art may be drawn at the frame's resolution); elsewhere the art's images count,
+        // which can only make the frame finer than needed.
+        if self.in_symbols == 0
+            && let Some((cell, b)) = self.rasterized(n)
+        {
+            Self::add(to, b, cell, clip, found);
+            return;
+        }
+        match &n.kind {
+            NodeKind::Image(im) => Self::add(to * im.xf, Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), 1.0, clip, found),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.in_symbols += 1;
+                self.instance(symbol, view, place * *xf, clip, depth + 1, found);
+                self.in_symbols -= 1;
+            }
+            _ => {}
+        }
+        let Some(children) = n.children() else { return };
+        let (clip, children) = match children.split_first() {
+            // Only what lies inside the clipping path shows. Effects can move or grow the region
+            // it clips to: then everything inside counts.
+            Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                Some(b) if !rects_overlap(to.transform_rect_bbox(b), clip) => return,
+                Some(b) => (to.transform_rect_bbox(b).intersect(clip), rest),
+                None => (clip, rest),
+            },
+            _ => (clip, &children[..]),
+        };
+        for c in children {
+            self.visit(c, view, place, clip, depth + 1, found);
+        }
+    }
+
+    /// Adds the images of an instance of symbol `name` that `xf` places in the document.
+    fn instance(&mut self, name: &'a str, view: Affine, xf: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+        let Some(sym) = self.boxes.symbol(name) else { return };
+        // The boxes keep the art's box, so an instance measures nothing again.
+        if let Some(map) = self.boxes.slice_map(name, xf) {
+            // Each cell places its part of the art at its own scale.
+            if let Some(b) = self.boxes.art_bounds(name)
+                && !rects_overlap(view.transform_rect_bbox(map.placement_bounds(b)), clip)
+            {
+                return;
+            }
+            self.visit_sliced(&sym.art, &map, view, clip, None, depth, found);
+        } else if self.shows_sliced(name, &sym.art) {
+            // The 9-slice symbols in the art are cut by where this instance places them.
+            self.visit(&sym.art, view, xf, clip, depth, found);
+        } else if let Some(art) = self.symbol(name, &sym.art, depth) {
+            Self::add(view * xf, art.reach, art.px, clip, found);
+        }
+    }
+
+    /// [`Self::visit`] for the art of a symbol with 9-slice guides placed by `map`, as
+    /// `NineSliceMap::place` places it: an object whose box lies in one cell moves whole with that
+    /// cell, a group or layer across the guides places each member the same way, a symbol instance
+    /// across them moves whole with the cell its center is in, and anything else across them (an
+    /// image, a live object) is cut into a copy per cell it reaches. `art_clip` bounds, in
+    /// symbol space, what the clipping paths around `n` in the art let show (`None`: no clipping
+    /// path).
+    #[allow(clippy::too_many_arguments)]
+    fn visit_sliced(
+        &mut self,
+        n: &'a Node,
+        map: &vectorcraft_doc::NineSliceMap,
+        view: Affine,
+        clip: Rect,
+        art_clip: Option<Rect>,
+        depth: usize,
+        found: &mut Option<Fine>,
+    ) {
+        if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible {
+            return;
+        }
+        // The clipping paths around `n` are placed piece by piece, so what they let show in the
+        // output is bounded by their box's corners through the map (it keeps each axis in order).
+        let shown = match art_clip {
+            Some(c) => {
+                let corners = [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)].map(|p| view * map.map_point(p.into()));
+                let b = corners.iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p));
+                if !rects_overlap(b, clip) {
+                    return;
+                }
+                b.intersect(clip)
+            }
+            None => clip,
+        };
+        let Some(b) = n.geometric_bounds_with(&self.boxes) else {
+            return self.visit(n, view, map.cell_at(craft_geom::Point::ZERO), shown, depth, found);
+        };
+        let cells = map.cells_reached(b);
+        if let [one] = cells[..] {
+            return self.visit(n, view, one, shown, depth, found);
+        }
+        match &n.kind {
+            NodeKind::Image(im) => {
+                let pixels = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+                let reach = im.xf.transform_rect_bbox(pixels);
+                let reach = match art_clip {
+                    Some(c) if !rects_overlap(reach, c) => return,
+                    Some(c) => reach.intersect(c),
+                    None => reach,
+                };
+                for cell in cells {
+                    Self::add_width(width(view * cell * im.xf), (view * cell).transform_rect_bbox(reach), clip, found);
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                let (art_clip, children) = match children.split_first() {
+                    // As in `visit`: only what lies inside the clipping path shows.
+                    Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                        Some(p) => match art_clip {
+                            Some(c) if !rects_overlap(p, c) => return,
+                            Some(c) => (Some(p.intersect(c)), rest),
+                            None => (Some(p), rest),
+                        },
+                        None => (art_clip, rest),
+                    },
+                    _ => (art_clip, &children[..]),
+                };
+                for c in children {
+                    self.visit_sliced(c, map, view, clip, art_clip, depth + 1, found);
+                }
+            }
+            // An instance across the guides moves whole with the cell its center is in.
+            NodeKind::SymbolInstance { .. } => self.visit(n, view, map.cell_at(b.center()), shown, depth, found),
+            // Anything else across them draws a copy in each cell it reaches, at that cell's
+            // scale. A live object that draws symbol art moves whole with its center cell instead;
+            // measuring it in every cell can only make the frame finer than it needs.
+            _ => {
+                for cell in cells {
+                    self.visit(n, view, cell, shown, depth, found);
+                }
+            }
+        }
+    }
+
+    /// Whether the art of symbol `name` shows a symbol with 9-slice guides, found once a symbol.
+    fn shows_sliced(&mut self, name: &'a str, art: &Node) -> bool {
+        let boxes = &self.boxes;
+        *self.sliced.entry(name).or_insert_with(|| boxes.draws_sliced_symbols(art))
+    }
+
+    /// The images of symbol `name` (whose art shows no 9-slice symbol) in symbol space, measured
+    /// the first time it is asked for.
+    fn symbol(&mut self, name: &'a str, art: &'a Node, depth: usize) -> Option<Fine> {
+        if let Some(kept) = self.symbols.get(name) {
+            return *kept;
+        }
+        self.symbols.insert(name, None);
+        let mut found = None;
+        let everywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+        self.visit(art, Affine::IDENTITY, Affine::IDENTITY, everywhere, depth, &mut found);
+        self.symbols.insert(name, found);
+        found
+    }
+
+    /// The pixel width, in document units, and the bounds of the image a live Rasterize effect on
+    /// `n` draws, when it is `n`'s only effect (so nothing spreads, moves or copies the art around
+    /// it) and its image, over the art's visual bounds and the room around them, fits well within
+    /// the effect's limits.
+    fn rasterized(&self, n: &Node) -> Option<(f64, Rect)> {
+        let [effect] = n.appearance.effects.iter().filter(|e| e.visible).collect::<Vec<_>>()[..] else { return None };
+        if effect.id != crate::effects::RASTERIZE {
+            return None;
+        }
+        let [crate::effects::RasterFx::Rasterize(r)] = crate::effects::raster_effects(&n.appearance.effects)[..] else { return None };
+        let line = 72.0 / self.raster_ppi;
+        let cell = r.cell(line);
+        let image = r.image(n.visual_bounds_with(&self.boxes)?, line);
+        let (cols, rows) = (image.width() / cell, image.height() / cell);
+        // Some slack: the renderer measures the art as drawn.
+        let side = f64::from(crate::MAX_RASTER_SIDE) * 0.9;
+        (cols <= side && rows <= side && cols * rows <= crate::fx::PIXEL_BUDGET * 0.8).then_some((cell, image))
+    }
+
+    /// Adds art whose narrowest pixel is `px` wide and whose images reach `reach`, both before
+    /// `to`, to `found` where it shows within `clip`. Through `to` the pixel is at least `px` times
+    /// `to`'s smaller singular value wide: the narrowest it can come out.
+    fn add(to: Affine, reach: Rect, px: f64, clip: Rect, found: &mut Option<Fine>) {
+        Self::add_width(width(to) * px, to.transform_rect_bbox(reach), clip, found);
+    }
+
+    /// Adds art whose narrowest pixel is `px` wide and that reaches `bounds` to `found` where it
+    /// shows within `clip`.
+    fn add_width(px: f64, bounds: Rect, clip: Rect, found: &mut Option<Fine>) {
+        // Flat art (no area) draws no pixels and says nothing of their size.
+        if rects_overlap(bounds, clip) && px.is_finite() && px > 0.0 {
+            Fine::add(found, Fine { px, reach: bounds.intersect(clip) });
+        }
+    }
+}
+
+/// The smaller singular value of `to`'s linear part: how wide `to` makes a unit across its
+/// narrowest direction.
+fn width(to: Affine) -> f64 {
+    let [a, b, c, d, _, _] = to.as_coeffs();
+    let sum = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+    det.abs() / widest
+}
+
+/// Whether live effects on clipping path `path`, or on what it clips by, may reshape the region it
+/// clips to ([`effects::clip_outline`]).
+fn reshapes(path: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    path.try_walk(&mut |n| if n.appearance.effects.is_empty() && !effects::has_item_geometry(n) { Continue(()) } else { Break(()) }).is_break()
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.

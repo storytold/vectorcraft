@@ -11,6 +11,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
 use vectorcraft_doc::inks::{spot_color, visit_node_colors};
 use vectorcraft_doc::separated::MAX_PLATES;
+use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
 use vectorcraft_render::effects::{self, PixelFx, RasterFx};
 
@@ -119,7 +120,7 @@ impl Found {
                         .iter()
                         .all(|o| o.blend.is_none_or(blends_inks) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
                         && (!self.symbols.insert(symbol.clone())
-                            || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &s.art, true)))
+                            || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &root_shown(&s.art), true)))
                 }
                 _ => true,
             };

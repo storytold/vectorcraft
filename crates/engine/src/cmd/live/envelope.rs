@@ -121,9 +121,11 @@ pub(super) fn env_make_top(s: &mut Session, p: &Value) -> Result<Value> {
     let path = s.doc()?.doc.node(top).and_then(outline_of).filter(|p| p.bounds().is_some()).ok_or_else(|| bad(C, "the top object must be a path"))?;
     let defaults = envelope_defaults(s);
     let id = s.edit("Make Envelope", |d, sel| {
-        let id = wrap(d, sel, &content, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
-        d.remove(top)?;
-        Ok(id)
+        d.keep_template_sources(&roots, |d| {
+            let id = wrap(d, sel, &content, |id, content| envelope(id, content, EnvelopeKind::TopObject { path, corners: None }, defaults))?;
+            d.remove(top)?;
+            Ok(id)
+        })
     })?;
     Ok(json!({ "id": id.0 }))
 }
@@ -346,19 +348,27 @@ pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope:
 /// The error for an envelope whose content has a geometry effect that could not be applied in full.
 pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
 
-/// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
-/// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
-/// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
+/// Replace envelope `id` by the group of its distorted content ([`envelope_art`]). An error leaves
+/// the envelope unchanged.
+fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let g = envelope_art(d, &n, |doc, n| Ok(vectorcraft_render::effects::expanded_live_group(Some(doc), n)))?;
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    Ok(())
+}
+
+/// Envelope `n` as a group of its distorted content (type outlined), which `expand` makes, with its
+/// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`]);
+/// the generated pieces get ids of their own. An error when `expand` gives one, when Distort
 /// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
 /// effect that the distorted content replaces could not be applied in full.
-fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
-    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
-    let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+pub(in super::super) fn envelope_art(d: &mut Document, n: &Node, expand: impl FnOnce(&Document, &Node) -> Result<Node>) -> Result<Node> {
+    use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
     let doc = &*d;
-    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+    let mut g = try_live_outlines(|| try_whole_effects(|| expand(doc, n)))
         .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
-        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
-    keep_own_look(&n, &mut g);
+        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))??;
+    keep_own_look(n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
@@ -368,8 +378,7 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     d.adopt_pixels(&mut g);
     // Outlined type repeats its object's id on its pieces.
     vectorcraft_render::effects::fresh_ids(d, &mut g, &mut Default::default());
-    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
-    Ok(())
+    Ok(g)
 }
 
 /// Object → Expand: every envelope in `root`'s subtree (itself included) expanded

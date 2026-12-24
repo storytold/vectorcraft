@@ -92,12 +92,7 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value,
     let map = params.as_object().cloned().unwrap_or_default();
     let initial = fields_of(&raster_rows(id, false, size, &DialogFields::new()), &map);
     let dialog = HostedParamDialog::new(&ctx, key.clone(), initial, move |fields| {
-        normalize_colors(fields);
-        match id {
-            "bmp" => tiff_bmp_tga::normalize_bmp(fields),
-            "tga" => tiff_bmp_tga::normalize_tga(fields),
-            _ => {}
-        }
+        normalize(id, fields);
         ParamDialog::new(key.clone(), heading(label), raster_rows(id, false, size, fields)).values(Bind::bound(fields)).ok_label(tl!("Export").into())
     });
     export_host::open(app, Export::Raster { format: id }, selection, dialog);
@@ -181,7 +176,7 @@ pub(crate) fn raster_params(id: &str, screens: bool, size: Option<[f64; 2]>) -> 
 }
 
 /// [`raster_params`] for a dialog whose rows depend on its values (BMP's palette rows).
-fn raster_rows(id: &str, screens: bool, size: Option<[f64; 2]>, fields: &DialogFields) -> Vec<Param> {
+pub(super) fn raster_rows(id: &str, screens: bool, size: Option<[f64; 2]>, fields: &DialogFields) -> Vec<Param> {
     let mut rows = vec![resolution_row()];
     if let Some([w, h]) = size {
         rows.push(size_row(w, h));
@@ -291,6 +286,15 @@ fn color_choice(
     })
 }
 
+pub(super) fn normalize(id: &str, fields: &mut DialogFields) {
+    normalize_colors(fields);
+    match id {
+        "bmp" => tiff_bmp_tga::normalize_bmp(fields),
+        "tga" => tiff_bmp_tga::normalize_tga(fields),
+        _ => {}
+    }
+}
+
 /// The picker answers a colour row with a colour value; the dialog keeps one representation, the
 /// `"#rrggbb"` text the export reads.
 fn normalize_colors(fields: &mut DialogFields) {
@@ -393,10 +397,15 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     let format = fields.text("format").unwrap_or_default().to_string();
     let path = fields.text("path").unwrap_or_default().to_string();
     let id = fileio::format(&format).map_or("png", |f| f.id);
+    let params = export_params(id, fields);
+    io::export(app, Some(&format), Some(path), &super::export_as::exported(open.selection, params)).map(|_| None)
+}
+
+pub(super) fn export_params(id: &str, fields: &DialogFields) -> Value {
     let mut params = Value::Object(json_of(&raster_rows(id, false, None, fields), fields));
     integers(&mut params);
-    if format == "psd" {
+    if id == "psd" {
         psd_options::drop_unused(&mut params);
     }
-    io::export(app, Some(&format), Some(path), &super::export_as::exported(open.selection, params)).map(|_| None)
+    params
 }

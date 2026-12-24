@@ -12,12 +12,13 @@ use std::{
 
 use craft::behavior::PartRef;
 use craft::ui::contract::Role;
-use craft::ui::runtime::frame::take_output;
+use craft::ui::layout::measure_slot;
+use craft::ui::runtime::{frame::take_output, measure};
 use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use serde_json::json;
-use vectorcraft_color::Color;
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 
 use crate::VectorcraftApp;
 
@@ -32,6 +33,33 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
         _ => false,
     };
     shapes.iter().filter(shows).count()
+}
+
+/// The orange that [`duotone`]'s gradient starts from. Its channels are whole 8-bit values, which a preview's mesh keeps.
+const WARM: Color = Color::Rgb { r: 1.0, g: 0.2, b: 0.0 };
+
+/// Two spot inks, the orange "Warm" and the black "Ink", and the gradient swatch `name` from the first to the second.
+pub(crate) fn duotone(name: &str) -> [Swatch; 3] {
+    let ink = |name: &str, color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+    let stop = |at, name: &str, color| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) };
+    let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, "Warm", WARM), stop(1.0, "Ink", Color::BLACK)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    [ink("Warm", WARM), ink("Ink", Color::BLACK), Swatch { name: name.into(), paint, global: false, spot: false }]
+}
+
+/// Whether each [`duotone`] gradient the panel draws shows its two inks printed over each other. Neither end nor an even
+/// mix of them has any blue; where half of each ink covers the page, a quarter of the blue light is left.
+pub(crate) fn duotones_overprint(panel: &mut Panel) -> Vec<bool> {
+    let [r, g, b, _] = WARM.to_rgba8(1.0);
+    let warm = egui::Color32::from_rgb(r, g, b);
+    let (shapes, _) = panel.paint_at(1.0);
+    // A mesh in the orange alone, as a color swatch could draw, is no gradient.
+    let gradient = |mesh: &egui::Mesh| mesh.vertices.iter().any(|v| v.color == warm) && mesh.vertices.iter().any(|v| v.color != warm);
+    let overprints = |shape: &egui::Shape| match shape {
+        egui::Shape::Mesh(mesh) if gradient(mesh) => Some(mesh.vertices.iter().any(|v| v.color.b() >= 32)),
+        _ => None,
+    };
+    shapes.iter().filter_map(overprints).collect()
 }
 
 /// Opens an sRGB drawing in front of the one drawing of `app`, whose RGB profile is another one. Gives what `stored`, a
@@ -114,6 +142,22 @@ impl Panel {
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
     pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         Self::with_paint(app, draw, false)
+    }
+
+    /// [`Panel::new`] with a measuring run of `draw` before every run that shows it, as the dock makes one when a
+    /// panel's content changes. A container keeps a measure over frames that change nothing it knows of, so this
+    /// measures the panel itself.
+    pub(crate) fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::showing(app, move |app, ui| {
+            let (ctx, room) = (ui.ctx().clone(), ui.available_size());
+            measure::run(&ctx, || {
+                measure_slot(ui, room.x, |unseen| {
+                    unseen.set_max_height(room.y);
+                    draw(app, unseen);
+                })
+            });
+            draw(app, ui);
+        })
     }
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
@@ -261,10 +305,14 @@ impl Panel {
         self.after();
     }
 
-    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name.
+    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name. A
+    /// picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
     pub(crate) fn click_menu_item(&mut self, name: &str) {
         let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
+        let item = [Role::MENU_ITEM, Role::LIST_BOX_OPTION]
+            .into_iter()
+            .flat_map(|role| self.fixture.by_role(role))
+            .find(|t| tree.name_of(t.node) == Some(name));
         let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
         let item = self.aim(name, item);
         self.fixture.click(&item);
@@ -589,6 +637,47 @@ impl Panel {
         self.fixture.by_role(role).into_iter().nth(index).unwrap_or_else(|| panic!("no {role:?} at {index} in {:?}", self.names()))
     }
 
+    /// Opens the menu of the row named `row` in the list of the preset picker `field`, and the list first when it is
+    /// closed.
+    pub(crate) fn open_preset_menu(&mut self, field: &str, row: &str) {
+        if !self.shows_role(row, Role::TREE_ITEM) {
+            self.click_role(field, Role::COMBO_BOX);
+        }
+        self.secondary_click_role(row, Role::TREE_ITEM);
+    }
+
+    /// Renames the row named `row` in the list of the preset picker `field` to `name` through the row's menu.
+    pub(crate) fn rename_preset_row(&mut self, field: &str, row: &str, name: &str) {
+        self.open_preset_menu(field, row);
+        self.click_menu_item("Rename…");
+        self.key(Key::A, Modifiers::COMMAND);
+        self.type_text(name);
+        self.key(Key::Enter, Modifiers::NONE);
+        self.frame();
+    }
+
+    /// Deletes the row named `row` in the list of the preset picker `field` through the row's menu.
+    pub(crate) fn delete_preset_row(&mut self, field: &str, row: &str) {
+        self.open_preset_menu(field, row);
+        self.click_menu_item("Delete");
+        self.frame();
+    }
+
+    /// Closes the open list of the preset picker that shows the row named `row`.
+    pub(crate) fn close_preset_list(&mut self, row: &str) {
+        if self.shows_role(row, Role::TREE_ITEM) {
+            self.key(Key::Escape, Modifiers::NONE);
+        }
+        assert!(!self.shows_role(row, Role::TREE_ITEM), "the list with {row:?} closes");
+    }
+
+    /// Opens the name prompt of the preset row `field` for the preset picked, through the menu of its picker.
+    pub(crate) fn prompt_preset_name(&mut self, field: &str) {
+        self.secondary_click_role(field, Role::COMBO_BOX);
+        self.click_menu_item("Rename…");
+        assert!(self.shows("Name"), "the name prompt opens");
+    }
+
     fn secondary_click_at(&mut self, at: Pos2) {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
         self.frame_with(vec![Event::PointerMoved(at)]);
@@ -902,6 +991,15 @@ impl Panel {
         let tree = self.fixture.tree();
         let key = tree.focused_key();
         format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
+    }
+
+    /// The name of the node that has the keyboard focus in the latest frame: its own, or the text of the node that
+    /// labels it.
+    pub(crate) fn focus_name(&self) -> Option<String> {
+        let tree = self.fixture.tree();
+        let key = tree.focused_key();
+        let label = || tree.labelled_by_key(key).into_iter().find_map(|label| tree.name_of(label).or_else(|| tree.value_of(label)));
+        tree.name_of(key).or_else(label).map(str::to_owned)
     }
 
     /// The toggle state of the control named `name`.

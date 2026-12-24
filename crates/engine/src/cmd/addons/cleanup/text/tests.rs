@@ -1,7 +1,7 @@
 //! Artwork Cleanup's text tools: pieces stay where their glyphs were drawn and keep their styles,
 //! each command is one undo step and refuses cleanly when there is nothing to do.
 
-use craft_geom::Point;
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Justify, NodeId, NodeKind, TextKind, TextObject};
 
@@ -674,6 +674,136 @@ fn split_keeps_the_later_lines_of_a_wrapped_piece() {
     assert_same_places(&was, &glyphs(&s, &pieces));
 }
 
+/// Fill every character of `id` with pattern tiles and stroke it with a placed linear gradient, and
+/// scale the object by `scale`.
+fn give_placed_paints(s: &mut Session, id: NodeId, scale: f64) {
+    use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut stroke =
+        GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    stroke.geom = Some(GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -3.0), aspect: 1.0, focal: None });
+    s.edit("Placed paints", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+        for r in &mut t.runs {
+            r.style.fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 5.0)) * Affine::rotate(0.4) };
+            r.style.stroke = Paint::Gradient(Box::new(stroke.clone()));
+            r.style.stroke_width = 1.0;
+        }
+        t.xf *= Affine::scale(scale);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Each character of `ids` (spaces left out) with where its glyph starts on the page, and where on
+/// the page three corners of its fill's pattern tile and the ends of its stroke's gradient are.
+fn placed_paints(s: &Session, ids: &[NodeId]) -> Vec<(char, Point, [Point; 5])> {
+    use vectorcraft_color::Paint;
+
+    let mut out = vec![];
+    for id in ids {
+        let t = obj(s, *id);
+        let styles = t.runs.iter().flat_map(|r| r.text.chars().filter(|c| !c.is_whitespace()).map(move |_| &r.style));
+        let drawn = glyphs(s, &[*id]);
+        assert_eq!(drawn.len(), styles.clone().count(), "a glyph for each character");
+        for ((c, at), style) in drawn.into_iter().zip(styles) {
+            let (Paint::Pattern { xf, .. }, Paint::Gradient(g)) = (&style.fill, &style.stroke) else { panic!("{c}: another paint") };
+            let (tile, geom) = (t.xf * *xf, g.geom.unwrap());
+            let places = [tile * Point::ZERO, tile * Point::new(10.0, 0.0), tile * Point::new(0.0, 10.0), t.xf * geom.start, t.xf * geom.end];
+            out.push((c, at, places));
+        }
+    }
+    out
+}
+
+fn assert_same_paints(was: &[(char, Point, [Point; 5])], now: &[(char, Point, [Point; 5])]) {
+    assert_eq!(was.iter().map(|g| g.0).collect::<String>(), now.iter().map(|g| g.0).collect::<String>());
+    for (a, b) in was.iter().zip(now) {
+        assert!(a.2.iter().zip(&b.2).all(|(p, q)| p.distance(*q) < 1e-4), "the paints of {} moved from {:?} to {:?}", a.0, a.2, b.2);
+    }
+}
+
+/// Break Text and Split Text at Cursor keep the pattern tiles and placed gradients of the
+/// characters where they were on the page, and Combine Point Text puts the pieces back together with
+/// one paint for them all.
+#[test]
+fn break_split_and_combine_keep_placed_paints_where_they_were() {
+    let mut s = session();
+    let id = text(&mut s, json!({"x": 60, "y": 120, "text": "Water Lily", "size": 24, "rotation": 30}));
+    give_placed_paints(&mut s, id, 1.0);
+    let was = placed_paints(&s, &[id]);
+    select(&mut s, &[id]);
+    let pieces = ids(&s.execute("addon.cleanup.breakText", &json!({"by": "glyphs"})).unwrap());
+    assert_eq!(pieces.len(), 9);
+    assert_same_paints(&was, &placed_paints(&s, &pieces));
+    let made = ids(&s.execute("addon.cleanup.combineText", &json!({})).unwrap());
+    assert_eq!(made.len(), 1);
+    assert_same_paints(&was, &placed_paints(&s, &made));
+    let t = obj(&s, made[0]);
+    let first = &t.runs[0].style;
+    assert!(t.runs.iter().all(|r| r.style.fill == first.fill && r.style.stroke == first.stroke), "the characters share one paint");
+
+    let id = text(&mut s, json!({"x": 200, "y": 60, "text": "Split here please", "size": 20, "justify": "center"}));
+    give_placed_paints(&mut s, id, 1.0);
+    let was = placed_paints(&s, &[id]);
+    select(&mut s, &[id]);
+    edit_text(&mut s, id, 6, 10);
+    let pieces = ids(&s.execute("addon.cleanup.splitText", &json!({})).unwrap());
+    assert_eq!(pieces.len(), 3);
+    assert_same_paints(&was, &placed_paints(&s, &pieces));
+}
+
+/// Combine Point Text keeps the pattern tiles and placed gradients of every piece where they were on
+/// the page, pieces with baselines a little apart and scaled objects included.
+#[test]
+fn combine_keeps_the_placed_paints_of_each_piece_where_they_were() {
+    for scale in [1.0, 2.0] {
+        let mut s = session();
+        let a = text(&mut s, json!({"x": 50, "y": 100, "text": "Lens", "size": 20}));
+        let b = text(&mut s, json!({"x": 160, "y": 102, "text": "Right", "size": 20}));
+        for id in [a, b] {
+            give_placed_paints(&mut s, id, scale);
+        }
+        let was = placed_paints(&s, &[a, b]);
+        select(&mut s, &[a, b]);
+        let made = ids(&s.execute("addon.cleanup.combineText", &json!({})).unwrap());
+        assert_eq!(made, [a]);
+        assert_eq!(obj(&s, a).plain_text(), "Lens Right");
+        assert_same_paints(&was, &placed_paints(&s, &made));
+    }
+}
+
+/// Join Point Text moves pieces to the lines it sets: the pattern tiles and placed gradients of each
+/// piece move as far as its characters do.
+#[test]
+fn join_moves_placed_paints_with_their_characters() {
+    let mut s = session();
+    let a = text(&mut s, json!({"x": 50, "y": 100, "text": "Upper", "size": 20}));
+    let b = text(&mut s, json!({"x": 160, "y": 101, "text": "line", "size": 20}));
+    let c = text(&mut s, json!({"x": 90, "y": 130, "text": "Second", "size": 20}));
+    for id in [a, b, c] {
+        give_placed_paints(&mut s, id, 1.0);
+    }
+    let was = placed_paints(&s, &[a, b, c]);
+    select(&mut s, &[a, b, c]);
+    s.execute("addon.cleanup.joinText", &json!({})).unwrap();
+    assert_eq!(obj(&s, a).plain_text(), "Upper line\nSecond");
+    let now = placed_paints(&s, &[a]);
+    assert_eq!(was.len(), now.len());
+    for ((c, from, before), (d, to, after)) in was.iter().zip(&now) {
+        assert_eq!(c, d);
+        let moved = *to - *from;
+        for (p, q) in before.iter().zip(after) {
+            assert!((*p + moved).distance(*q) < 0.02, "{c} moved {moved:?}, its paints {before:?} to {after:?}");
+        }
+    }
+    let moved = |ch: char| {
+        let at = |of: &[(char, Point, [Point; 5])]| of.iter().find(|g| g.0 == ch).unwrap().1;
+        at(&was).distance(at(&now))
+    };
+    assert!(moved('U') < 0.02 && moved('l') > 10.0 && moved('S') > 10.0, "Upper stays, the others close up to it");
+}
+
 #[test]
 fn set_alignment_keeps_the_text_in_place() {
     let mut s = session();
@@ -732,6 +862,12 @@ fn replace_missing_fonts_with_the_default_or_a_chosen_font() {
     assert!(matches!(r, Err(EngineError::BadParams { .. })), "{r:?}");
 }
 
+/// The export warning about missing fonts for the type `s`'s document writes.
+fn substitution_warning(s: &Session) -> Option<String> {
+    let d = &s.doc().unwrap().doc;
+    crate::cmd::fonts::substitution_warning(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted)
+}
+
 #[test]
 fn replace_missing_fonts_clears_a_retained_postscript_name() {
     let mut s = session();
@@ -779,7 +915,7 @@ fn replace_missing_fonts_reaches_the_type_in_symbols() {
     let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
     assert_eq!((r["runs"].as_u64(), r["font"].as_str()), (Some(1), Some("Source Sans 3")), "{r}");
     assert_eq!(family(&s), "Source Sans 3");
-    assert_eq!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc), None);
+    assert_eq!(substitution_warning(&s), None);
     assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
     // A symbol being edited: its type on the editing layer is replaced once.
     let gone = text(&mut s, json!({"x": 40, "y": 60, "text": "Lost", "size": 20, "font": "No Such Font Family"}));
@@ -788,12 +924,13 @@ fn replace_missing_fonts_reaches_the_type_in_symbols() {
     let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
     assert_eq!(r["runs"].as_u64(), Some(1), "{r}");
     s.execute("symbol.exitEditing", &json!({})).unwrap();
-    assert_eq!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc), None);
+    assert_eq!(substitution_warning(&s), None);
 }
 
 /// Replace Missing Fonts reaches the type in opacity masks (of a hidden object, disabled, in a
-/// symbol's art) and in a pattern swatch nothing paints with, and the export warning, the missing
-/// fonts list and Find Font name that type's font until it is replaced.
+/// symbol's art) and in a pattern swatch nothing paints with, and the missing fonts list and Find
+/// Font name that type's font until it is replaced, as does the export warning, through the mask
+/// in the symbol's art that an instance shows.
 #[test]
 fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     let mut s = session();
@@ -827,7 +964,7 @@ fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     assert_eq!(on_layers, 0, "the type is only in masks, a symbol and a pattern");
     let missing = |s: &Session| crate::cmd::fontfiles::missing_fonts(&s.doc().unwrap().doc).into_iter().map(|f| f.family).collect::<Vec<_>>();
     assert_eq!(missing(&s), ["No Such Font Family"]);
-    assert!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc).is_some_and(|w| w.contains("No Such Font Family")));
+    assert!(substitution_warning(&s).is_some_and(|w| w.contains("No Such Font Family")));
     let listed = s.execute("text.fonts", &json!({})).unwrap();
     assert_eq!((listed[0]["family"].as_str(), listed[0]["objects"].as_u64()), (Some("No Such Font Family"), Some(4)), "{listed}");
     let steps = |s: &Session| s.doc().unwrap().history.undo.len();
@@ -836,7 +973,7 @@ fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     assert_eq!(r["runs"].as_u64(), Some(4), "{r}");
     assert_eq!(steps(&s), before + 1);
     assert!(missing(&s).is_empty());
-    assert_eq!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc), None);
+    assert_eq!(substitution_warning(&s), None);
     assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
     assert_eq!(steps(&s), before + 1);
 }

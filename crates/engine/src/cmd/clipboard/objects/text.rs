@@ -1,9 +1,7 @@
 //! Text nodes: VectorCraft type as craft-objects text and stories, and back.
 //!
-//! Each copied type object is a story of its own: a frame of a thread holds its share of the story
-//! as its own text, and the clipboard keeps no threads. A pasted story that flows through several
-//! frames is shared out among them as a thread would lay it out, and each frame pastes as type of
-//! its own.
+//! Complete threads of area type and type on a path share a story. Each pasted frame receives its
+//! portion of the story and keeps its links when all frames support threading.
 //!
 //! What the core can't carry (vertical type, rotated characters, East Asian and Middle Eastern
 //! settings, lists, inline graphics, Area and Type on a Path options beyond the core's, ...) is
@@ -132,7 +130,7 @@ fn unsupported(n: &Node, t: &TextObject) -> Vec<&'static str> {
 }
 
 /// The story of `t`: its text, runs and paragraphs. The frame is added once its node has an id.
-fn story(w: &mut Writer<'_>, t: &TextObject, own: &mut Vec<&'static str>) -> co::Story {
+pub(super) fn story(w: &mut Writer<'_>, t: &TextObject, own: &mut Vec<&'static str>) -> co::Story {
     let text = t.plain_text();
     let bounds = gradient_box(t);
     let mut runs = Vec::new();
@@ -157,6 +155,17 @@ fn story(w: &mut Writer<'_>, t: &TextObject, own: &mut Vec<&'static str>) -> co:
         })
         .collect();
     co::Story { text, paragraphs, runs, ..co::Story::default() }
+}
+
+pub(super) fn thread_story(w: &mut Writer<'_>, ids: &[vectorcraft_doc::NodeId]) -> Option<co::Story> {
+    let frames: Vec<_> = ids.iter().map(|id| crate::cmd::threads::text_of(&w.doc, *id)).collect::<Option<_>>()?;
+    let mut first = (**frames.first()?).clone();
+    if frames.iter().any(|frame| gradient_box(frame).is_some()) {
+        return None;
+    }
+    first.runs = vectorcraft_text::thread::story(&frames);
+    first.set_paragraph_styles(vectorcraft_text::thread::story_paras(&frames, &[]));
+    Some(story(w, &first, &mut Vec::new()))
 }
 
 /// The box gradients fitted to the type are drawn in (its layout's bounds in text space), when a
@@ -460,7 +469,9 @@ fn para_attrs(p: &ParaStyle, text: &str) -> co::ParaAttrs {
 /// by the node's transform. `None`: the reader draws the node's fallback.
 pub(super) fn from_objects(r: &mut Reader, node: &co::Node, _text: &co::Text) -> Option<Node> {
     let t = r.texts.remove(&node.id)?;
-    Some(Node::new(r.id(), NodeKind::Text(Box::new(t))))
+    let id = r.id();
+    r.frame_ids.insert(node.id, id);
+    Some(Node::new(id, NodeKind::Text(Box::new(t))))
 }
 
 /// Before the nodes are read: the payload's text styles as the document's, and the type each text
@@ -488,12 +499,21 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
                 one.set_paragraph_styles(paras);
             }
             many => {
-                r.report.drop_feature(Feature::ThreadedText);
+                let linked = shown.len() == story.frames.len() && many.iter().all(|t| !matches!(t.kind, TextKind::Point));
+                if linked {
+                    r.threads.push(story.frames.clone());
+                } else {
+                    r.report.drop_feature(Feature::ThreadedText);
+                }
                 let slices = {
                     let refs: Vec<&TextObject> = many.iter().collect();
                     vectorcraft_text::thread::distribute(FontDb::global(), &refs, &runs, &paras)
                 };
                 for (t, slice) in many.iter_mut().zip(slices) {
+                    if linked {
+                        t.first_para_continues = slice.continues;
+                        t.set_list_counts(slice.list_counts());
+                    }
                     t.runs = slice.runs;
                     t.ruby = slice.ruby;
                     t.set_paragraph_styles(slice.paras);

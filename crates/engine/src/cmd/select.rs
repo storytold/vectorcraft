@@ -40,6 +40,27 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("select.none", "Deselect", ["Select"], Some("Cmd+Shift+A"), "{}", has_doc, none),
         cmd!("select.reselect", "Reselect", ["Select"], Some("Cmd+6"), "{}", has_doc, reselect),
+        cmd!(
+            "select.markSizeReference",
+            "Mark Size Reference",
+            [],
+            None,
+            "{} store the selected objects' width and height in points for snapping a resize in this document → {width, height}",
+            has_selection,
+            mark_size_reference
+        ),
+        cmd!(
+            "select.clearSizeReference",
+            "Clear Size Reference",
+            [],
+            None,
+            "{} clear the dimensions marked for resize snapping in this document",
+            has_doc,
+            |s, _| {
+                s.doc_mut()?.snap_size_reference = None;
+                ok()
+            }
+        ),
         cmd!("select.inverse", "Inverse", ["Select"], None, "{}", has_doc, inverse),
         cmd!("select.nextAbove", "Next Object Above", ["Select"], Some("Cmd+Alt+]"), "{}", has_selection, |s, _| step(s, 1)),
         cmd!("select.nextBelow", "Next Object Below", ["Select"], Some("Cmd+Alt+["), "{}", has_selection, |s, _| step(s, -1)),
@@ -265,6 +286,17 @@ pub fn specs() -> Vec<CommandSpec> {
             similar
         ),
     ]
+}
+
+fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
+    const CMD: &str = "select.markSizeReference";
+    let bounds = s.shown_box(&s.doc()?.selection.objects).ok_or_else(|| bad(CMD, "the selection has no bounds"))?;
+    let [width, height] = [bounds.rect.width(), bounds.rect.height()];
+    if !width.is_finite() || !height.is_finite() || (width <= 0.0 && height <= 0.0) {
+        return Err(bad(CMD, "the selection has no usable dimensions"));
+    }
+    s.doc_mut()?.snap_size_reference = Some([width, height]);
+    Ok(json!({"width": width, "height": height}))
 }
 
 /// The attributes Select Similar Objects (`select.similar`) selects by, in its menu's order, each

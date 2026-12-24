@@ -216,6 +216,26 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
     assert!(selected_names(&app, "library:swatches:brights").is_empty());
 }
 
+/// A library's items are not renamed in its panel, so F2 opens no field on them in any view.
+#[test]
+fn f2_opens_no_rename_field_on_a_library_item() {
+    use craft::ui::contract::Role;
+    use egui::Key;
+
+    for view in ["smallList", "smallThumb"] {
+        let mut app = app();
+        app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+        let id = shown(&app);
+        app.run("ui.libraryPanel", json!({"panel": id, "view": view})).unwrap();
+        let drawn = id.clone();
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |app, ui| show(app, ui, &drawn));
+        panel.click("Clay 1");
+        assert_eq!(selected_names(&panel.app(), &id), ["Clay 1"], "{view}: the click selects the item");
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_value("Clay 1") && !panel.shows_role("Clay 1", Role::TEXT_INPUT), "{view}: no field opens");
+    }
+}
+
 #[test]
 fn library_item_menu_adds_the_target_or_its_selection_without_applying_paint() {
     for view in ["smallList", "smallThumb"] {

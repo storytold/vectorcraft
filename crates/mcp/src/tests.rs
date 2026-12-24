@@ -22,6 +22,7 @@ mod move_offsets;
 mod pen;
 mod persp;
 mod place;
+mod plugin_tool;
 mod protocol;
 mod shapewidgets;
 mod svg;

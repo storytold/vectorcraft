@@ -256,6 +256,7 @@ impl Writer<'_> {
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
         }
+        out.push_str(self.mixes(n));
         let classes: Vec<&str> = n
             .extras()
             .attrs
@@ -389,6 +390,12 @@ impl Writer<'_> {
     pub(super) fn attrs(&mut self, props: &Props) -> String {
         if props.is_empty() {
             return String::new();
+        }
+        // An attribute of ours, which no style sheet takes.
+        if let Some(at) = props.iter().position(|p| p.0 == crate::import::FACE) {
+            let mut rest = props.clone();
+            let (key, face) = rest.remove(at);
+            return format!("{} {key}=\"{}\"", self.attrs(&rest), xml_escape(&face));
         }
         match self.styling() {
             Styling::PresentationAttributes => {

@@ -156,6 +156,57 @@ fn tab_drawn(shapes: &[Shape], title: &str) -> bool {
 }
 
 #[test]
+fn tab_menu_closes_the_displayed_docked_view_while_a_floating_view_is_current() {
+    let mut app = app_with(2);
+    let floating = app.session.documents()[1].uid;
+    app.run("window.arrange.floatInWindow", json!({})).unwrap();
+    assert_eq!(current(&app), Some((1, 1)));
+    let displayed = tab_window(&app).unwrap();
+    crate::chrome::TabCommand::Close(displayed).run(&mut app);
+
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.documents()[0].uid, floating);
+    assert_eq!(floating_windows(&app), [(0, 1)]);
+}
+
+#[test]
+fn tab_menu_consolidates_every_floating_view() {
+    let mut app = app_with(3);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    app.run("window.arrange.floatInWindow", json!({"index": 2})).unwrap();
+    assert_eq!(floating_windows(&app), [(1, 1), (2, 1)]);
+    crate::chrome::TabCommand::Consolidate.run(&mut app);
+
+    assert!(floating_windows(&app).is_empty());
+    assert_eq!(docked(&app), [0, 1, 2]);
+}
+
+/// The release and a pointer move can come in one pass. The menu follows the release.
+#[test]
+fn tab_menu_opens_by_where_the_secondary_button_was_released() {
+    let mut app = app_with(2);
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let tab = tab_at(&shapes, &app.session.documents()[0].title());
+    let room = pos2(strip(&ctx).right() - 20.0, tab.y);
+    let below = pos2(room.x, strip(&ctx).bottom() + 200.0);
+    let mut release_then_move = |at: Pos2, to: Pos2| {
+        let secondary =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), secondary(true)]);
+        frame(&mut app, &ctx, vec![secondary(false), egui::Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, vec![]);
+        let shapes = frame(&mut app, &ctx, vec![]);
+        shapes.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == "New Document"))
+    };
+
+    assert!(!release_then_move(tab, room), "a release on a tab leaves the menu closed");
+    assert!(!release_then_move(below, room), "a release below the strip leaves the menu closed");
+    assert!(release_then_move(room, tab), "a release beside the tabs opens the menu");
+}
+
+#[test]
 fn float_in_window_moves_the_current_document_out_of_the_tabs() {
     let mut app = app_with(3);
     let ctx = crate::testing::ui_context();

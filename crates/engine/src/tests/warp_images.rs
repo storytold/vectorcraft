@@ -231,9 +231,9 @@ fn a_warped_image_keeps_its_bend_in_png() {
 }
 
 /// A group the user made of two clip groups of the same image, each clipped by a rectangle, writes
-/// the image once for each: only the pieces of a warp share one.
+/// the image once, as the pieces of a warp do, and draws it for each.
 #[test]
-fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
+fn svg_writes_an_image_clipped_twice_in_a_users_group_once() {
     let mut s = session();
     let im = quarters(&mut s);
     s.edit("Clip twice", |d, _| {
@@ -257,7 +257,7 @@ fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
     .unwrap();
     let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
     let text = String::from_utf8(decoded(&svg)).unwrap();
-    assert_eq!(text.matches("<image").count(), 2, "{text}");
+    assert_eq!((text.matches("<image").count(), text.matches("<use").count()), (1, 2), "{text}");
 }
 
 /// Expand Appearance of a warped image gives objects that draw as the canvas did, with ids of
@@ -285,6 +285,29 @@ fn expand_appearance_of_a_warped_image_draws_as_the_canvas_did() {
     let n = s.doc().unwrap().doc.node(id).unwrap();
     assert!(matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1);
     assert_eq!(wrong(&drawn(&s), &|u, v| arced(50.0, u, v)), vec![]);
+}
+
+/// Expand Appearance keeps an image on the page when its effects make its clipping path several
+/// shapes: a Transform effect's copies, an Arc warp cut by Scribble.
+#[test]
+fn expand_appearance_of_an_image_with_a_clipping_path_of_several_shapes_draws_as_the_canvas_did() {
+    let copies = ("distort.transform", json!({"moveH": 100, "moveV": 60, "copies": 2}));
+    let turned = ("distort.transform", json!({"moveH": 90, "rotate": 20, "copies": 1}));
+    let stacks = [vec![copies.clone()], vec![turned, copies], vec![("warp.arc", json!({"bend": 50})), ("stylize.scribble", json!({"spacing": 3}))]];
+    for stack in stacks {
+        let mut s = session();
+        quarters(&mut s);
+        for (effect, params) in &stack {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params})).unwrap();
+        }
+        let live = drawn(&s);
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let expanded = drawn(&s);
+        let inked = live.pixels.chunks(4).filter(|p| p[..3] != [255; 3]).count();
+        let differ = live.pixels.chunks(4).zip(expanded.pixels.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 96)).count();
+        assert!(inked > 1000, "{stack:?}: {inked} pixels");
+        assert!(differ * 50 < inked, "{stack:?}: {differ} of {inked} pixels differ");
+    }
 }
 
 /// A selected embedded grayscale 40×40 px image filling [`FRAME`], black above white, colorized

@@ -47,17 +47,21 @@ struct EditTarget {
     bare_points: bool,
     /// The tool's Use Pressure Pen, which dims Intensity.
     pressure: bool,
+    /// The Live Paint Bucket shows Width only while Highlight is on.
+    highlight: bool,
 }
 
 impl EditTarget {
     fn of(app: &VectorcraftApp) -> Self {
         let tool = app.session.tool_id();
+        let options = app.session.tool_options_of(tool);
         EditTarget {
             document: super::target_key(app),
             tool,
             unit: app.session.general_unit().label(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
-            pressure: app.session.tool_options_of(tool)["usePressure"].as_bool().unwrap_or(false),
+            pressure: options["usePressure"].as_bool().unwrap_or(false),
+            highlight: options["highlight"].as_bool().unwrap_or(false),
         }
     }
 
@@ -66,6 +70,8 @@ impl EditTarget {
         self.document == now.document
             && self.tool == now.tool
             && match key {
+                "width" if self.tool == "livePaintBucket" => self.highlight == now.highlight,
+                "width" if self.tool == "livePaintSelection" => true,
                 "width" | "height" | "diameter" => self.unit == now.unit && self.bare_points == now.bare_points,
                 "intensity" => self.pressure == now.pressure,
                 _ => true,
@@ -110,10 +116,21 @@ fn panel_shows_options(app: &VectorcraftApp) -> bool {
 pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tool = app.session.tool_id();
     super::section(tl!("Tool Options")).show(ui, |ui, _| {
-        if let Some(kind) = LiquifyKind::parse(tool) {
+        if tool == vectorcraft_tools::circle::ID {
+            crate::toolbar::circle_options(app, ui);
+        } else if tool == vectorcraft_tools::addons::trim::ID {
+            crate::toolbar::trim_options(app, ui);
+        } else if let Some(kind) = LiquifyKind::parse(tool) {
             liquify_fields(app, ui, kind);
+        } else if tool == vectorcraft_tools::select_by_path::ID {
+            crate::dialogs::select_by_path_options::properties(app, ui);
         } else if SYMBOLISM.contains(&tool) {
             symbolism_fields(app, ui, tool);
+        } else if matches!(tool, "livePaintBucket" | "livePaintSelection") {
+            live_paint_fields(app, ui, tool);
+        }
+        if tool == "eyedropper" {
+            crate::dialogs::eyedropper::inline(ui, app);
         }
         Button::command(CommandRef::with_params("tool.options", json!({ "tool": tool })))
             .label(tl!("Tool Options…"))
@@ -242,12 +259,7 @@ struct ToolEdits<'a> {
 
 impl<'a> ToolEdits<'a> {
     fn begin(app: &mut VectorcraftApp, opts: &'a Value, target: EditTarget) -> Self {
-        let draft = app
-            .ui
-            .properties_panel
-            .tool_draft
-            .take()
-            .filter(|draft| draft.target.holds(draft.key, &target) && opts[draft.key].as_f64() == draft.before);
+        let draft = take_number_draft(app, opts, &target);
         Self { opts, target, set: Map::new(), draft }
     }
 
@@ -260,45 +272,80 @@ impl<'a> ToolEdits<'a> {
             self.set.insert(key.to_owned(), json!(value));
         }
 
-        let current = self.draft.as_ref().is_some_and(|draft| draft.key == key);
-        let update = match events.last() {
-            Some(EditEvent::Update { value, .. }) => Some(*value),
-            None | Some(EditEvent::Begin { .. }) => None,
-            Some(_) => {
-                self.draft = self.draft.take().filter(|draft| draft.key != key);
-                return;
-            }
-        };
-        if out.rejected || out.edit.rejected || out.escaped || out.submitted || out.text_lost_focus {
-            self.draft = self.draft.take().filter(|draft| draft.key != key);
-        } else if current || update.is_some() {
-            let text = match text {
-                // Retain the draft when the clipped field receives no input that could edit its text.
-                Some(None) if update.is_none() && !out.unparsed && current => return,
-                Some(text) => Some(text.unwrap_or(false)),
-                None => None,
-            };
-            let value = match (text, &out.edit.shown) {
-                // A field can coalesce an update when the user re-enters the last proposed value.
-                (Some(true), Some(Mixed::Same(value))) if !out.unparsed => **value,
-                (Some(_), _) => None,
-                (None, _) if out.unparsed => None,
-                (None, _) => match update {
-                    Some(value) => value.filter(|value| Some(*value) != shown),
-                    None => return,
-                },
-            };
-            // Keep the edit after an expression or a blank withdraws its number.
-            let value = value.map(to_option).filter(|value| before != Some(*value));
-            self.draft = Some(ToolDraft { target: self.target, key, value, before, shown: true });
-        }
+        track_number_draft(&mut self.draft, self.target, key, before, shown, (out, text), to_option);
     }
+
     fn finish(self, app: &mut VectorcraftApp) {
         app.ui.properties_panel.tool_draft = self.draft.map(|draft| ToolDraft { shown: true, ..draft });
         if !self.set.is_empty() {
             set_options(app, self.target.tool, self.set);
         }
     }
+}
+
+fn take_number_draft(app: &mut VectorcraftApp, options: &serde_json::Value, target: &EditTarget) -> Option<ToolDraft> {
+    app.ui.properties_panel.tool_draft.take().filter(|draft| draft.target.holds(draft.key, target) && options[draft.key].as_f64() == draft.before)
+}
+
+fn track_number_draft(
+    draft: &mut Option<ToolDraft>,
+    edit_target: EditTarget,
+    key: &'static str,
+    before: Option<f64>,
+    shown: Option<f64>,
+    (out, text): (&NumberOutput, Option<Option<bool>>),
+    to_option: fn(f64) -> f64,
+) {
+    let events = &out.edit.events;
+    let current = draft.as_ref().is_some_and(|draft| draft.key == key);
+    let update = match events.last() {
+        Some(EditEvent::Update { value, .. }) => Some(*value),
+        None | Some(EditEvent::Begin { .. }) => None,
+        Some(_) => {
+            *draft = draft.take().filter(|draft| draft.key != key);
+            return;
+        }
+    };
+    if out.rejected || out.edit.rejected || out.escaped || out.submitted || out.text_lost_focus {
+        *draft = draft.take().filter(|draft| draft.key != key);
+    } else if current || update.is_some() {
+        let text = match text {
+            // Retain the draft when the clipped field receives no input that could edit its text.
+            Some(None) if update.is_none() && !out.unparsed && current => return,
+            Some(text) => Some(text.unwrap_or(false)),
+            None => None,
+        };
+        let value = match (text, &out.edit.shown) {
+            // A field can coalesce an update when the user re-enters the last proposed value.
+            (Some(true), Some(Mixed::Same(value))) if !out.unparsed => **value,
+            (Some(_), _) => None,
+            (None, _) if out.unparsed => None,
+            (None, _) => match update {
+                Some(value) => value.filter(|value| Some(*value) != shown),
+                None => return,
+            },
+        };
+        // Keep the edit after an expression or a blank withdraws its number.
+        let value = value.map(to_option).filter(|value| before != Some(*value));
+        *draft = Some(ToolDraft { target: edit_target, key, value, before, shown: true });
+    }
+}
+
+fn live_paint_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
+    let target = EditTarget::of(app);
+    let options = app.session.tool_options_of(tool);
+    let before = options["width"].as_f64();
+    let mut draft = take_number_draft(app, &options, &target);
+    let mut shown = false;
+    crate::dialogs::option_form::live_paint_properties(app, ui, tool, &mut |ui, field, current, enabled| {
+        let (out, text) = show_number(ui, field.edit_target((tool, target.highlight, before.map(f64::to_bits))));
+        if enabled {
+            shown = true;
+            track_number_draft(&mut draft, target, "width", before, Some(current), (&out, text), |value| value);
+        }
+        out.edit.events.committed().copied().flatten()
+    });
+    app.ui.properties_panel.tool_draft = draft.filter(|_| shown).map(|draft| ToolDraft { shown: true, ..draft });
 }
 
 /// Reads the field's painted text. A focused field that paints no text counts as unknown while the input leaves

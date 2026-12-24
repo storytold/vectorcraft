@@ -31,8 +31,10 @@ fn assert_geom_near(got: vectorcraft_color::GradientGeom, want: vectorcraft_colo
     );
 }
 
+/// A document with `n` in its layer. A bake gives out ids above the ones the tests write.
 fn doc_with(n: Node) -> Document {
     let mut d = Document::new(400.0, 400.0);
+    d.raise_next_id(10_000);
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
@@ -947,6 +949,67 @@ fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() 
     }
 }
 
+/// The art of an image or a symbol instance that a geometry effect reshapes has the object's
+/// attributes, baked for export and expanded, and nothing in it repeats them.
+#[test]
+fn reshaped_images_and_instances_keep_their_attributes() {
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let art = Node::path(NodeId(60), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    for kind in [NodeKind::Image(Box::new(image)), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY }] {
+        for effects in [
+            vec![fx("path.offsetPath", json!({"offset": 2.0}))],
+            vec![fx("stylize.dropShadow", json!({})), fx("distort.transform", json!({"moveH": 60, "copies": 2}))],
+        ] {
+            let mut n = Node::new(NodeId(50), kind.clone());
+            n.appearance.effects = effects;
+            n.edit_attrs(|a| {
+                a.url = "https://example.com/mark".into();
+                a.note = "keep".into();
+            });
+            let mut d = doc_with(n.clone());
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art.clone()) });
+            let baked = bake_document(&d).unwrap();
+            let expanded = crate::expand_outlined(Some(&d), &n, Some(&art)).unwrap();
+            for out in [baked.node(NodeId(50)).unwrap(), &expanded] {
+                assert_eq!(out.extras().attrs, n.extras().attrs, "{kind:?}");
+                let mut holders = 0;
+                out.walk(&mut |c| holders += usize::from(c.extras().attrs.is_some()));
+                assert_eq!(holders, 1, "{kind:?}");
+            }
+            // Baked for a writer, the pieces have ids of their own, and the symbol's art keeps its id.
+            let written = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            assert_eq!(written.node(NodeId(50)).unwrap().extras().attrs, n.extras().attrs, "{kind:?}");
+            let (mut ids, mut symbol_art) = (std::collections::HashSet::new(), 0);
+            written.walk(|c| {
+                if c.id == NodeId(60) {
+                    symbol_art += 1;
+                } else {
+                    assert!(ids.insert(c.id), "{kind:?}: duplicate id {}", c.id);
+                }
+            });
+            assert_eq!(symbol_art > 0, matches!(kind, NodeKind::SymbolInstance { .. }), "{kind:?}");
+            // Flattening finds the image in the art by the object's id.
+            if matches!(kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1 {
+                let mut images = vec![];
+                baked.walk(|c| {
+                    if matches!(c.kind, NodeKind::Image(_)) {
+                        images.push(c.id);
+                    }
+                });
+                assert_eq!(images, [NodeId(50)]);
+            }
+        }
+    }
+}
+
 #[test]
 fn type_with_its_own_transform_effect_copies_stays_type() {
     if skip_without_craft_fonts() {
@@ -1239,6 +1302,23 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
     assert!(near_rect(bounds(&out, 900), Rect::new(110.0, 40.0, 120.0, 50.0)), "{:?}", bounds(&out, 900));
     assert!(near_rect(bounds(&out, 901), Rect::new(120.0, 180.0, 140.0, 200.0)), "{:?}", bounds(&out, 901));
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1, "the symbol's art keeps its effect");
+}
+
+/// The art placed for an export of a symbol whose art's root is hidden is visible, as the canvas
+/// draws it, and the symbol keeps its own art as it is.
+#[test]
+fn placing_symbols_shows_art_whose_root_is_hidden() {
+    use craft_geom::Affine;
+    let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
+    let mut art = moved_square(800);
+    art.visible = false;
+    add_symbol(&mut d, "S", art);
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let mut hidden = 0;
+    out.node(NodeId(900)).unwrap().walk(&mut |n| hidden += usize::from(!n.visible));
+    assert!(!is_instance(&out, 900));
+    assert_eq!(hidden, 0, "every object of the placed art shows");
+    assert!(!out.symbols[0].art.visible, "the symbol's art keeps its root hidden");
 }
 
 /// An instance of a symbol whose art holds an instance of another symbol with effects draws that
@@ -1936,7 +2016,17 @@ fn a_writer_finds_distorted_repeaters_in_the_tiles_and_masks_that_an_envelope_be
         assert!(!found(&symbols, &grid(masked.clone())), "in an opacity mask of the copies, {what}");
         assert_eq!(found(&symbols, &envelope(masked.clone(), false)), linked && !disabled, "in an opacity mask that bends, {what}");
         let unmasked = WrittenArt { masks: false, ..Default::default() };
-        assert!(!holds_distorted_repeater(&symbols, &envelope(masked, false), unmasked), "in a mask that is left out, {what}");
+        assert!(!holds_distorted_repeater(&symbols, &envelope(masked.clone(), false), unmasked), "in a mask that is left out, {what}");
+        // An envelope around a graph bends the unlinked masks of its copies of designs too.
+        for design in [false, true] {
+            masked.extras_mut().graph_design_art = design;
+            let mut graph = Node::group(NodeId(870), vec![Arc::new(masked.clone())]);
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), linked && !disabled, "in a plain group, {what}");
+            graph.extras_mut().graph = Some(Default::default());
+            let bends = (linked || design) && !disabled;
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), bends, "in a graph, design: {design}, {what}");
+            assert!(!found(&symbols, &grid(graph)), "in the copies of a graph, design: {design}, {what}");
+        }
     }
 }
 
@@ -1966,12 +2056,14 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
     let instance_of = |name: &str, xf| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf });
     let instance = |xf| instance_of("Type", xf);
     d.symbols.push(symbol("Stretched", instance_of("Narrow type", uneven)));
-    // Copies that a black backdrop turns by 30° in grid axes stretched by `aspect`.
-    let turned = |aspect| {
+    // Copies that a black backdrop turns by `tone` degrees and Copy Rotation by `copy` in grid axes
+    // stretched by `aspect`.
+    let turned = |tone, copy, aspect| {
         let boundary = Node::path(NodeId(866), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
         let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(instance(Affine::IDENTITY))], Arc::new(boundary));
         let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-        (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, 30.0, aspect);
+        (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, tone, aspect);
+        grid.copy_rotation = copy;
         grid.backdrop.sample = Some(Arc::new(vectorcraft_doc::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         Node::new(NodeId(867), NodeKind::Repeat(spec))
     };
@@ -1996,8 +2088,12 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
     assert!(!found(&d, &envelope(placed(100.0), true)), "in the stroke of type in a placed document");
     assert!(found(&d, &envelope(placed(200.0), true)), "in the stroke of type in a placed document scaled unevenly");
     for (what, n, bent) in [
-        ("the stroke of type in turned copies", turned(1.0), false),
-        ("the stroke of type in sheared copies", turned(4.0), true),
+        ("the stroke of type in copies turned by tone", turned(30.0, 0.0, 1.0), false),
+        ("the stroke of type in copies sheared by a tone turn", turned(30.0, 0.0, 4.0), true),
+        ("the stroke of type in copies turned by Copy Rotation", turned(0.0, 30.0, 1.0), false),
+        ("the stroke of type in copies sheared by Copy Rotation", turned(0.0, 30.0, 4.0), true),
+        ("the stroke of type in copies that Copy Rotation turns halfway round", turned(0.0, 180.0, 4.0), false),
+        ("the stroke of type in copies that Copy Rotation turns all the way round", turned(0.0, 360.0, 4.0), false),
         ("the stroke of type in an instance", instance(even), false),
         ("the stroke of type in an instance scaled unevenly", instance(uneven), true),
         ("the stroke of narrow type in an instance", instance_of("Narrow type", even), true),

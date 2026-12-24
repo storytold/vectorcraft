@@ -203,6 +203,30 @@ fn opening_the_panel_on_the_selected_image_leaves_another_document_alone() {
     assert_eq!(h.state().ui.links.show, None, "the request is dropped");
 }
 
+/// The request to show an image scrolls the list to its row where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_the_requested_image() {
+    let dir = Folder::new("show-selected-measured");
+    let (mut app, linked, _) = app(&dir);
+    for i in 0..40 {
+        let path = dir.file(&format!("above-{i}.png"), &png(8 + i, 8));
+        app.run("file.place", json!({"path": path, "at": [200, 200]})).unwrap();
+    }
+    // Link Info names the image too.
+    app.ui.links.options.info = false;
+    let mut panel = Panel::measured(app, super::links::show);
+    panel.exact_window(vec2(280.0, 300.0));
+    panel.frame();
+    assert!(!panel.shows("linked.png") || !panel.in_view("linked.png"), "the row starts outside the list's view");
+    let uid = panel.app().session.active().unwrap().uid;
+    panel.app().ui.links.show = Some((uid, linked));
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(panel.shows("linked.png") && panel.in_view("linked.png"), "the list scrolls to the image's row");
+    assert_eq!(panel.app().ui.links.show, None, "the request is taken");
+}
+
 /// A Show filter that hides every image titles the empty panel "No matching images", since the
 /// document still holds images; "No images" stays for a document with none.
 #[test]

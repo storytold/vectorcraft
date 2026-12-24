@@ -1001,7 +1001,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         return;
     };
-    let reveal = app.ui.links.show.take().filter(|(doc, _)| Some(*doc) == uid).map(|(_, id)| id);
+    let reveal = super::take_request(ui, &mut app.ui.links.show).filter(|(doc, _)| Some(*doc) == uid).map(|(_, id)| id);
     // A Show filter that leaves the requested row out goes back to Show All.
     if reveal.is_some_and(|id| app.ui.links.options.show != "all" && cache.row(id).is_none()) {
         app.ui.links.options.show = "all";

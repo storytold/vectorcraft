@@ -82,6 +82,47 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+#[test]
+fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part") {
+        return;
+    }
+    // GUARDS: the CMYK profile the PDF part's `ICCBased` colours carry tags the document read from
+    // the editing data too.
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Layered CMY");
+    let profile = vectorcraft_testkit::pdf::cmyk_profile_object(&icc);
+    // The sample's page, its red rectangle painted in the profile's CMYK.
+    let page = ai::page_pdf().replacen("1 0 0 rg", "/CS0 cs 0 1 1 0 scn", 1);
+    let file = ai::ai_with_color_spaces(&compressed(&ai::sample_data()), &page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let mut s = Session::new();
+    open(&mut s, "art.ai", &file, json!({})).unwrap();
+    check_sample(&s);
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the PDF part's CMYK profile");
+    assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+}
+
+#[test]
+fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part") {
+        return;
+    }
+    // GUARDS: a `.ai` whose layers are read without importing its PDF part is tagged with the CMYK
+    // profile the PDF part's `ICCBased` colours carry.
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Alone CMY");
+    let line = half_outlined_line(65.0, "rst draft", 0);
+    let space = |p: PdfPage| PdfPage { resources: format!("{} /ColorSpace << /CS0 [/ICCBased {} 0 R] >>", p.resources, first_extra(1) + 2), ..p };
+    let content = format!("{line} /CS0 cs 0 1 1 0 scn 120 20 40 40 re f");
+    let file = half_outlined_ai_with(Some("first draft"), 0, &content, "", space, &[&vectorcraft_testkit::pdf::cmyk_profile_object(&icc)]);
+    let before = vectorcraft_pdf::imports_of(&file);
+    let loaded = load_with("alone.ai", &file, &LoadOptions::default()).unwrap();
+    assert_eq!(vectorcraft_pdf::imports_of(&file), before, "read from the layers alone: {:?}", loaded.warnings);
+    assert!(loaded.editing_data, "{:?}", loaded.warnings);
+    let name = loaded.doc.color_profiles.cmyk.clone().expect("tagged with the PDF part's CMYK profile");
+    assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+}
+
 /// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
 /// deflated on its own, and `content` more in its page's content stream dictionary.
 fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {
@@ -108,6 +149,24 @@ fn ai_private_data_cut_anywhere_opens_with_its_layers() {
         assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().unwrap().contains("weren't read")), "{r}");
         check_sample(&s);
     }
+}
+
+/// Only bytes stored directly in the PDF can justify growth. The same Zstandard
+/// program inside PDF FlateDecode streams must stay under the ordinary limit.
+#[test]
+fn deflated_private_streams_cannot_extend_the_editing_data_limit() {
+    let data = ai::sample_data();
+    let packed = ruzstd::encoding::compress_to_vec(data.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    let private = [&b"%AI24_ZStandard_Data"[..], &packed].concat();
+    let raw = ai::ai(&private, ai::page_pdf());
+    let filtered = deflated_streams(&private, 37, "");
+    let size = data.len() as u64;
+    let read = |bytes: &[u8]| vectorcraft_eps::AiLayers::read_data(&vectorcraft_pdf::open_pdf(bytes, None).unwrap()).unwrap();
+    vectorcraft_eps::with_ai_decode_limits(size / 2, size, || {
+        assert_eq!(read(&raw).unwrap(), data);
+        assert!(read(&filtered).unwrap_err().contains("decompresses to more than"));
+    });
+    assert_eq!(read(&filtered).unwrap(), data);
 }
 
 /// A `.ai` whose private data streams hold more than 256 MiB, once their own compression is undone,
@@ -239,6 +298,21 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let r = open(&mut s, "again.ai", &bytes, json!({})).unwrap();
     assert_eq!(r["restored"], json!(true), "{r}");
     assert_eq!(s.doc().unwrap().doc.opened_artboard, Some(7), "{r}");
+    // A restored file reads the editing copy only for its active artboard. A copy
+    // that fits the layer allowance alone must not get that allowance for this lookup.
+    let pdf = vectorcraft_pdf::open_pdf(&bytes, None).unwrap();
+    let size = vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().unwrap().len() as u64;
+    vectorcraft_eps::with_ai_decode_limits(size - 1, size, || {
+        assert!(vectorcraft_eps::AiLayers::read_data(&pdf).unwrap().is_ok());
+        // The command switches native restoration off with editingData. Exercise
+        // the loader directly so the two options can vary independently.
+        for editing_data in [true, false] {
+            let opts = LoadOptions { native: true, editing_data, ..Default::default() };
+            let loaded = load_with("again.ai", &bytes, &opts).unwrap();
+            assert!(loaded.restored);
+            assert_eq!(loaded.doc.opened_artboard, None);
+        }
+    });
     // Without the editing copy, the file reopens on the first artboard.
     s.add_document(doc.clone(), None);
     s.doc_mut().unwrap().active_artboard = Some(7);
@@ -324,6 +398,30 @@ fn an_ai_unread_group_keeps_its_layers_and_live_neighbor() {
         "{result}"
     );
     assert!(result["warnings"].to_string().contains("`ZZ` (1)"), "{result}");
+}
+
+#[test]
+fn an_interactive_ai_open_can_choose_editable_layers_after_a_visual_mismatch() {
+    // Two non-overlapping rectangles authored for this test, one in each part of the file.
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let mut bytes = ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 105 8 87 84 re f");
+    let params = json!({});
+    let read = || super::read_for_open_asking("art.ai", &bytes, None, &params, false, false, true).unwrap();
+
+    let mut pdf = read();
+    assert!(pdf.has_editable_alternative());
+    pdf.choose_editable_layers(false).unwrap();
+    assert!(!names(&pdf.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    let mut editable = read();
+    let headless = super::read_for_open("art.ai", &bytes, None, &params, false, false).unwrap();
+    assert!(!headless.has_editable_alternative());
+    assert!(!names(&headless.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    bytes.fill(0);
+    editable.choose_editable_layers(true).unwrap();
+    assert!(names(&editable.document().layers).iter().any(|name| name == "Editable artwork"));
 }
 
 #[test]
@@ -714,7 +812,9 @@ fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading(
     let d = &s.doc().unwrap().doc;
     assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
     let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
-    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    // The file lies partly outside the tile: it is in a group clipped to it, after the clipping path.
+    let [group] = tile.art.as_slice() else { panic!("expected one clipping group in the tile") };
+    let Some([_, node]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
     let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
 
@@ -1789,7 +1889,9 @@ fn an_ai_file_whose_pdf_part_is_only_text_opens_from_it_when_its_editing_data_ca
     let unreadable = b"%AI24_ZStandard_Data\0\0\0\0\0\0\0\0";
     for boxed in ["/ArtBox [0 0 200 100]", "/TrimBox [0 0 200 100]", "/BleedBox [0 0 200 100]"] {
         let mut s = Session::new();
+        let before = vectorcraft_eps::ai_decodes();
         let r = open(&mut s, "text.ai", &ai::ai_with(unreadable, TEXT_ART, boxed), json!({})).unwrap();
+        assert_eq!(vectorcraft_eps::ai_decodes() - before, 1, "the text-only fallback reuses the layer read");
         // Then a note on the font, where the machine lacks it.
         assert_eq!(r["warnings"][0], json!(vectorcraft_pdf::OFF_ARTBOARD_NOTE), "{boxed}: {r}");
         assert_eq!(text_and_others(&s), (1, 0), "{boxed}");
@@ -2417,6 +2519,100 @@ fn type_asked_for_as_outlines_opens_a_file_whose_type_shows_from_its_pdf_part() 
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art"], "{r}");
 }
 
+/// A `.ai` with a gradient from the spot ink Harbor to the spot ink Berry, its midpoint at 30 %,
+/// which its page draws as a shading in a DeviceN space of the two inks, both inks at half their
+/// tint there. Harbor is cyan, and Berry magenta or, when `alike`, cyan too. `more` is the art after
+/// the gradient in the layers and on the page; `data` changes the editing data.
+fn two_ink_gradient_ai(alike: bool, more: (&str, &str), data: impl FnOnce(String) -> String) -> Vec<u8> {
+    let (berry, tint) = if alike { ("1 0 0 0", "{ add 0 0 0 }") } else { ("0 1 0 0", "{ 0 0 }") };
+    let gradient = format!(
+        "%AI5_BeginGradient: (Dusk)\n(Dusk) 0 2 Bd\n[\n%_1 0 0 0 (Harbor) 0 0 5 1 6 30 0 Bs\n%_{berry} (Berry) 0 0 5 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n"
+    );
+    let fill = format!("{}Bb\n1 (Dusk) 10 50 0 80 1 0 0 1 0 0 1 Bg\nf\n0 BB\n", ai::rect(10.0, 10.0, 90.0, 90.0));
+    let data = data(ai::editing_data(200.0, 100.0, &format!("{gradient}{}", ai::layer("Art", &format!("{fill}{}", more.0)))));
+    let n = first_extra(1);
+    let half = |a: &str, b: &str| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{a}] /C1 [{b}] /N 1 >>");
+    let ramp = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.3] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        half("1 0", "0.5 0.5"),
+        half("0.5 0.5", "0 1")
+    );
+    let page = PdfPage {
+        resources: format!(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /Shading << /Sh0 << /ShadingType 2 /Coords [10 0 90 0] \
+             /Extend [true true] /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R] /Function {ramp} >> >>",
+            n + 1
+        ),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {n} 0 R /NumBlock 1 >> >> >>"),
+        ..PdfPage::new(200.0, 100.0, &format!("q 10 10 80 80 re W n /Sh0 sh Q {}", more.1))
+    };
+    let function = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{tint}\nendstream", tint.len());
+    pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len()), &function], None)
+}
+
+/// The notes in `r` on colors that mix several inks.
+fn inks_notes(r: &Value) -> Vec<&str> {
+    r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| vectorcraft_pdf::is_inks_note(w)).collect()
+}
+
+/// The swatches the stops of the first gradient fill in the first layer link to.
+fn stop_swatches(s: &Session) -> Vec<Option<String>> {
+    let art = s.doc().unwrap().doc.layers[0].children().unwrap().to_vec();
+    let gradient = art.iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+        Some(vectorcraft_color::Paint::Gradient(g)) => Some(g),
+        _ => None,
+    });
+    gradient.map(|g| g.gradient.stops.iter().map(|s| s.swatch.clone()).collect()).unwrap_or_default()
+}
+
+/// A `.ai` opened from its layers keeps the inks of its gradients, so the notes that its page's
+/// mixed inks were imported as RGB, or with the inks of the stops only, aren't given (#13748).
+/// Opened from its page, it has them.
+#[test]
+fn an_ai_opened_from_its_layers_has_no_note_on_its_pages_mixed_inks() {
+    for (alike, note) in [(false, vectorcraft_pdf::MIXED_INKS_NOTE), (true, vectorcraft_pdf::STOP_INKS_NOTE)] {
+        let file = two_ink_gradient_ai(alike, ("", ""), |data| data);
+        let mut s = Session::new();
+        let r = open(&mut s, "inks.ai", &file, json!({"editingData": false})).unwrap();
+        assert!(inks_notes(&r).contains(&note), "from the page: {r}");
+        let r = open(&mut s, "inks.ai", &file, json!({})).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{r}");
+        assert_eq!(stop_swatches(&s), [Some("Harbor".to_string()), Some("Berry".to_string())], "{r}");
+        assert!(inks_notes(&r).is_empty(), "from the layers: {r}");
+    }
+}
+
+/// Where art or type of the page comes in with the layers, or the layers can't be read, the note on
+/// the page's mixed inks can hold for what opened, and stays.
+#[test]
+fn an_ai_that_takes_art_from_its_page_keeps_the_note_on_mixed_inks() {
+    let square = format!("0 0 1 0 k\n{}f\n", ai::rect(160.0, 40.0, 176.0, 56.0));
+    let unread = format!("u\n{square}ZZ\nU\n");
+    let differs = square.replace("0 0 1 0 k", "0 0 0 1 k");
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let cyan = "1 0 0 0 k 160 40 16 16 re f";
+    for (what, more, note) in [
+        ("an object the layers can't give", (unread.as_str(), cyan), "`ZZ` (1)"),
+        ("an object that draws differently", (differs.as_str(), cyan), "objects that drew differently"),
+        ("the page's type", (text, "0 g BT /F1 12 Tf 120 50 Td (Hi) Tj ET"), ""),
+    ] {
+        let mut s = Session::new();
+        let r = open(&mut s, "inks.ai", &two_ink_gradient_ai(false, more, |data| data), json!({})).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{what}: {r}");
+        assert_eq!(stop_swatches(&s), [Some("Harbor".to_string()), Some("Berry".to_string())], "{what}: {r}");
+        assert!(r["warnings"].to_string().contains(note), "{what}: {r}");
+        assert_eq!(inks_notes(&r), [vectorcraft_pdf::MIXED_INKS_NOTE], "{what}: {r}");
+        if note.is_empty() {
+            assert_eq!(texts(&s), ["Hi"], "{what}: {r}");
+        }
+    }
+    let mut s = Session::new();
+    let damaged = two_ink_gradient_ai(false, ("", ""), |data| data.replace("LB\n%AI5_EndLayer--\n", ""));
+    let r = open(&mut s, "inks.ai", &damaged, json!({})).unwrap();
+    assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art"], "{r}");
+    assert_eq!(inks_notes(&r), [vectorcraft_pdf::MIXED_INKS_NOTE], "{r}");
+}
+
 /// `data` as ASCII85, up to the `~>`.
 fn ascii85(data: &[u8]) -> String {
     let mut out = String::new();
@@ -2452,6 +2648,18 @@ fn half_outlined_ai(story: Option<&str>, more: usize, type_content: &str) -> Vec
 /// [`half_outlined_ai`] with the editing data's comments `head` before its art, whose page is
 /// `page_of` the 200 × 100 pt page it draws on (other boxes, more entries).
 fn half_outlined_ai_on(story: Option<&str>, more: usize, type_content: &str, head: &str, page_of: impl FnOnce(PdfPage) -> PdfPage) -> Vec<u8> {
+    half_outlined_ai_with(story, more, type_content, head, page_of, &[])
+}
+
+/// [`half_outlined_ai_on`] with `extra` objects after its two (numbered from `first_extra(1) + 2`).
+fn half_outlined_ai_with(
+    story: Option<&str>,
+    more: usize,
+    type_content: &str,
+    head: &str,
+    page_of: impl FnOnce(PdfPage) -> PdfPage,
+    extra: &[&str],
+) -> Vec<u8> {
     let text = |story: u32| format!("/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n;\n");
     let texts: String = std::iter::once(text(0)).chain((0..more).map(|_| text(99))).collect();
     let mut body =
@@ -2485,11 +2693,10 @@ fn half_outlined_ai_on(story: Option<&str>, more: usize, type_content: &str, hea
         ..PdfPage::new(200.0, 100.0, &content)
     };
     let cmap = "begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfchar\n<41> <FFFD>\nendbfchar\nendcmap\n";
-    pdf_with(
-        &[page_of(page)],
-        &[&format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len()), &format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len())],
-        None,
-    )
+    let (data, cmap) =
+        (format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len()), format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len()));
+    let objects: Vec<&str> = [data.as_str(), cmap.as_str()].into_iter().chain(extra.iter().copied()).collect();
+    pdf_with(&[page_of(page)], &objects, None)
 }
 
 fn outlines_notes(r: &Value) -> Vec<String> {
@@ -2941,6 +3148,27 @@ fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
             let loaded = load_with("style.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
             assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
             let want: Vec<String> = named.iter().map(|(note, font)| format!("{note}: {font}")).collect();
+            assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
+        }
+    }
+}
+
+/// A `.ai` whose type is in an installed font without a glyph for one of its characters opens with
+/// one note that names the font, whichever way its editing data is read, and with none when the font
+/// has them all (#13858).
+#[test]
+fn ai_type_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    for (family, name, characters) in [("Glyphgap Sans", "GlyphgapSans-Regular", "Hambur"), ("Glyphfull Sans", "GlyphfullSans-Regular", "Hamburg")] {
+        assert_eq!(db.add_font(vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap()), 1);
+    }
+    let face = db.resolve("Glyphfull Sans", "Regular").unwrap().0;
+    let width = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let note = format!("{}: Glyphgap Sans Regular", vectorcraft_text::LACKING_GLYPHS_NOTE);
+    for (name, want) in [("GlyphgapSans-Regular", vec![note.as_str()]), ("GlyphfullSans-Regular", vec![])] {
+        for (opts, page_width) in editing_copy_paths() {
+            let loaded = load_with("glyphs.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
             assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
         }
     }
@@ -3775,4 +4003,33 @@ fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
     assert_eq!(format!("{}{}", first_frame.plain_text(), repeated_frame.plain_text()), story);
     assert_eq!(repeated_frame.file_fonts_in_use(), [first]);
     assert_eq!(imported_frame(&doc, c).file_fonts_in_use(), [later]);
+}
+
+/// A file an export names after an artboard is checked as the destination `path` is: it may not
+/// replace the file the document was read from, which reading left things out of, either.
+#[test]
+fn an_export_to_artboard_files_does_not_replace_a_lossy_source_unacknowledged() {
+    let d = std::env::temp_dir().join(format!("vc-lossy-boards-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let source = d.join("shot-Second.svg");
+    std::fs::write(&source, b"the original").unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap();
+    {
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden layers".into()];
+        let doc = std::sync::Arc::make_mut(&mut st.doc);
+        doc.artboards[0].name = "First".into();
+        doc.artboards[1].name = "Second".into();
+    }
+    let path = d.join("shot.svg").to_string_lossy().into_owned();
+    let e = s.execute("document.export", &json!({"format": "svg", "path": path, "range": "all"})).unwrap_err().to_string();
+    assert!(e.contains("left things out"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert!(!d.join("shot-First.svg").exists(), "nothing is written before the check");
+    s.execute("document.export", &json!({"format": "svg", "path": path, "range": "all", "acknowledgeLoss": true})).unwrap();
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+    std::fs::remove_dir_all(d).ok();
 }

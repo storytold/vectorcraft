@@ -2600,6 +2600,39 @@ fn a_handle_drag_keeps_the_opposite_visual_edge_of_a_stroked_path() {
 }
 
 #[test]
+fn a_handle_drag_with_scaled_strokes_lands_the_paths_edge_on_a_smart_guide() {
+    // A 100 x 50 rectangle at (100, 100) with a 20 pt stroke. At a visual width of 311.25 its path
+    // gets 2.8125 times its width and 0.8 of its height, so the stroke is 1.5 times as wide and the
+    // path ends 15 pt inside the visual edge, on the left edge of the other rectangle. In a symbol
+    // the stroke keeps its weight, and the path ends 10 pt inside.
+    for (symbol, lefts, to) in [
+        (false, vec![386.25], 400.0),
+        // Two edges about as near: the path lands on one of them.
+        (false, vec![385.26, 387.25], 401.25),
+        (true, vec![386.25], 395.0),
+    ] {
+        let mut s = session();
+        let mut id = rect(&mut s, 100.0, 100.0, 20.0);
+        if symbol {
+            id = NodeId(run(&mut s, "symbol.new", json!({"name": "Frame"}))["id"].as_u64().unwrap());
+        }
+        for x in &lefts {
+            rect(&mut s, *x, 50.0, 0.0);
+        }
+        preview(&mut s, true);
+        s.prefs.scale_strokes = true;
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let v = ViewInfo { smart_guides: true, ..ViewInfo::default() };
+        s.select_tool("selection", v).unwrap();
+        for (k, x) in [(PointerKind::Down, 210.0), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(k, x, 125.0), v).unwrap();
+        }
+        let g = vectorcraft_render::effects::preview::bounds_of(&s.doc().unwrap().doc, &[id], false).unwrap();
+        assert!(lefts.iter().any(|x| (g.x1 - x).abs() < 1e-6), "symbol {symbol}, {lefts:?}: {g:?}");
+    }
+}
+
+#[test]
 fn transform_again_repeats_the_transform_of_a_handle_drag_with_preview_bounds() {
     // The drag takes the visual right edge of the stroked rectangle from 210 to 310, so the path,
     // with its stroke kept, goes from 100..200 to 100..300: x becomes 2x - 100.

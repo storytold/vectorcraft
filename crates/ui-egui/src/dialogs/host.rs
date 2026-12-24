@@ -201,7 +201,7 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 }
 
 macro_rules! pumps {
-    ($app:ident, $ctx:ident; $($path:path),+ $(,)?) => { $( $path($app, $ctx); )+ };
+    ($app:ident, $ctx:ident; $($(#[$attr:meta])* $path:path),+ $(,)?) => { $( $(#[$attr])* $path($app, $ctx); )+ };
 }
 
 /// Runs once per frame after the shell pass: every dialog module's pump, then the held dialogs.
@@ -254,6 +254,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::object_dialogs::pump,
         super::tracing_presets::pump,
         super::plugin::pump,
+        #[cfg(not(target_arch = "wasm32"))]
+        super::plugin_archive::pump,
         crate::addons::dialogs::pump,
         super::char_style_options::pump,
         super::para_style_options::pump,
@@ -262,6 +264,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::warichu::pump,
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
+        super::compare_fonts::pump,
+        crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,
         super::find_replace::pump,
         super::check_spelling::pump,

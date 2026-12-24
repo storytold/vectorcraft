@@ -686,7 +686,9 @@ impl VectorcraftApp {
                 // Find Font's Change records the family the text now carries (any name of it is stored as its
                 // own name), and only when it changed some text.
                 let applied = match id {
-                    "text.setStyle" | "text.setRangeStyle" => params.get("font").and_then(Value::as_str).map(str::to_string),
+                    "text.setStyle" | "text.setRangeStyle" | "text.newTypeStyle" => params.get("font").and_then(Value::as_str).map(str::to_string),
+                    // The command reads its family without the spaces around it.
+                    "text.keepFont" => params.get("font").and_then(Value::as_str).map(|font| font.trim().to_string()),
                     "text.replaceFont" if v["runs"].as_u64().is_some_and(|n| n > 0) => {
                         let to = &params["to"];
                         to["family"].as_str().and_then(|family| {
@@ -924,9 +926,12 @@ impl VectorcraftApp {
     }
 
     /// Go back to tool `id` after a tool that stood in for it (the pen's eraser end, [`stylus`]):
-    /// a perspective grid hidden meanwhile stays hidden. A switch that fails shows its error in the
-    /// status bar.
+    /// a perspective grid hidden meanwhile stays hidden. The Selection tool comes back in place of the
+    /// tool of a plug-in that was removed meanwhile. A switch that fails shows its error in the status
+    /// bar.
     pub(crate) fn return_to_tool(&mut self, id: &str) {
+        let gone = vectorcraft_tools::plugin_tool::plugin_id(id).is_some() && vectorcraft_tools::tool_info(id).is_none();
+        let id = if gone { "selection" } else { id };
         if let Err(e) = self.activate_tool(id, false) {
             self.ui.status = e;
         }

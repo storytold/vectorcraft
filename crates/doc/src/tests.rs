@@ -1052,6 +1052,813 @@ fn edit_mode_layers_are_dropped_as_sublayers_too() {
     assert!(saved.mask_edit.is_none() && saved.symbol_edit.is_none());
 }
 
+/// A template layer is emptied for output when a layer or group that holds it, at any depth, has a
+/// visible fill, stroke or effect; it keeps its place. Without one, the document is borrowed.
+#[test]
+fn template_sublayers_are_emptied_under_an_appearance() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = d.layers[0].id;
+    let [plain, notes, top] = ["Plain", "Notes", "Top"].map(|name| d.add_layer(Some(name)));
+    d.move_node(plain, Some(art), 0).unwrap();
+    d.move_node(notes, Some(plain), 0).unwrap();
+    for layer in [notes, top, plain] {
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        d.insert(Some(layer), usize::MAX, square).unwrap();
+    }
+    for layer in [notes, top] {
+        if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
+            *template = true;
+        }
+    }
+    let held = |d: &Document, layer| d.node(layer).unwrap().children().unwrap().len();
+    assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "no appearance reads the template");
+    // An effect whose eye is off reads nothing.
+    let mut effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: false };
+    d.node_mut(art).unwrap().appearance.effects.push(effect.clone());
+    assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "the effect is hidden");
+    effect.visible = true;
+    d.node_mut(art).unwrap().appearance.effects = vec![effect];
+    let out = d.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 1, 2));
+    let emptied = out.node(notes).unwrap();
+    assert!(emptied.is_template() && !emptied.visible);
+    assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
+    assert_eq!(held(&d, notes), 1, "the document is not changed");
+    assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+    // Every template layer, with or without an appearance around it.
+    let effects = std::mem::take(&mut d.node_mut(art).unwrap().appearance.effects);
+    let out = d.without_template_layers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 0, 2));
+    assert!(matches!(out.without_template_layers(), std::borrow::Cow::Borrowed(_)), "no template layer has art");
+    // A layer with an effect inside a template layer: the outer layer keeps its art, the inner
+    // template sublayer does not.
+    d.move_node(plain, Some(top), 0).unwrap();
+    d.node_mut(plain).unwrap().appearance.effects = effects;
+    let out = d.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 2, 2));
+}
+
+/// What holds the masked object of
+/// [`template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearance`] as its first
+/// member.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MaskedIn {
+    Layer,
+    Blend,
+    /// A clipping group, whose clipping path the object is.
+    ClipGroup,
+    /// A clipping group, whose clipping path is a group that holds the object.
+    ClipPieces,
+}
+
+/// The art of an opacity mask, on an object at any depth, on a clipping path and on a piece of one, is
+/// a tree of its own: its template sublayers are emptied when a group in the mask has an appearance,
+/// and the appearance of the masked object and of the layer that holds it don't count.
+#[test]
+fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearance() {
+    use vectorcraft_color::Paint;
+    let doc = |fill_mask: bool, fill_layer: bool, holder: MaskedIn| {
+        let red = || Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red());
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.push(Arc::new(square(&mut d)));
+        }
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
+        if fill_mask {
+            art.appearance = red().into();
+        }
+        let mut masked = square(&mut d);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        if holder == MaskedIn::ClipPieces {
+            masked = Node::group(d.alloc_id(), vec![Arc::new(masked)]);
+        }
+        if holder != MaskedIn::Layer {
+            let children = vec![Arc::new(masked), Arc::new(square(&mut d))];
+            let kind = match holder {
+                MaskedIn::Blend => NodeKind::Blend { children, spec: Default::default() },
+                _ => NodeKind::Group { children, clip: true },
+            };
+            masked = Node::new(d.alloc_id(), kind);
+        }
+        d.insert(Some(layer), 0, masked).unwrap();
+        if fill_layer {
+            d.node_mut(layer).unwrap().appearance = red().into();
+        }
+        d
+    };
+    let held = |d: &Document| {
+        let mut masked = &d.layers[0].children().unwrap()[0];
+        while masked.extras().mask.is_none() {
+            masked = &masked.children().unwrap()[0];
+        }
+        masked.extras().mask.as_ref().unwrap().art.children().unwrap()[0].children().unwrap().len()
+    };
+    for holder in [MaskedIn::Layer, MaskedIn::Blend, MaskedIn::ClipGroup, MaskedIn::ClipPieces] {
+        let read = doc(true, false, holder);
+        assert_eq!((held(&read), held(&read.without_template_sublayers())), (1, 0), "in {holder:?}");
+        for fill_layer in [false, true] {
+            let unread = doc(false, fill_layer, holder);
+            assert!(matches!(unread.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "in {holder:?}: the mask has no appearance");
+            // A blend that holds other art is as `without_template_sublayers` has it.
+            let kept = usize::from(holder == MaskedIn::Blend);
+            assert_eq!(held(&unread.without_template_layers()), kept, "in {holder:?}: every template layer is emptied");
+        }
+    }
+}
+
+/// The template sublayer of a filled layer in the art of an opacity mask is emptied, in the mask of a
+/// path, of a group and of a clipping path. The fill of the layer that holds the masked object
+/// doesn't read it.
+#[test]
+fn template_sublayers_in_opacity_masks_are_emptied() {
+    use vectorcraft_color::{Color, Paint};
+    let square = |d: &mut Document| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+    };
+    let fill = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    for masked in ["path", "group", "clipping path"] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(square(&mut d));
+        }
+        let art = Node::group(d.alloc_id(), vec![square(&mut d), Arc::new(notes)]);
+        let mut shown = Node::clone(&square(&mut d));
+        if masked == "group" {
+            shown = Node::group(d.alloc_id(), vec![Arc::new(shown)]);
+        }
+        shown.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let (layer, id) = (d.layers[0].id, shown.id);
+        if masked == "clipping path" {
+            shown = Node::group(d.alloc_id(), vec![Arc::new(shown), square(&mut d)]);
+            if let NodeKind::Group { clip, .. } = &mut shown.kind {
+                *clip = true;
+            }
+        }
+        d.insert(Some(layer), 0, shown).unwrap();
+        d.node_mut(layer).unwrap().appearance = fill();
+        assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "{masked}: nothing reads the template");
+        if let Some(mask) = &mut d.node_mut(id).unwrap().extras_mut().mask {
+            Arc::make_mut(&mut mask.art).appearance = fill();
+        }
+        let out = d.without_template_sublayers();
+        let members = out.node(id).unwrap().extras().mask.as_ref().unwrap().art.children().unwrap();
+        assert_eq!(members.len(), 2, "{masked}: the template layer keeps its place");
+        assert_eq!(members[1].children().unwrap().len(), 0, "{masked}: the mask's fill reads the template");
+    }
+}
+
+/// Template layers in the objects of a blend, envelope, repeat or Intertwine object are emptied like
+/// those in groups. [`Document::without_template_layers`] leaves them in a blend, envelope or repeat
+/// that holds other art, which their boxes help to place. The boundary of a Repeater stays as it is.
+#[test]
+fn template_layers_in_live_objects_are_emptied() {
+    for other_art in [false, true] {
+        for holder in ["blend", "envelope", "repeat", "repeater", "intertwine"] {
+            let mut d = Document::new(100.0, 100.0);
+            let square = |d: &mut Document| {
+                let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let notes = |d: &mut Document| {
+                let mut layer = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                    *template = true;
+                    children.push(square(d));
+                }
+                let id = layer.id;
+                (id, Arc::new(Node::group(d.alloc_id(), vec![Arc::new(layer)])))
+            };
+            let (inner, group) = notes(&mut d);
+            let mut children = vec![group];
+            if other_art {
+                children.push(square(&mut d));
+            }
+            let mut boundary = None;
+            let kind = match holder {
+                "blend" => NodeKind::Blend { children, spec: Box::default() },
+                "envelope" => NodeKind::Envelope {
+                    content: children,
+                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None }),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: live::EnvelopeOptions::default(),
+                    frame: Box::default(),
+                },
+                "repeat" => {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    NodeKind::Repeat(RepeatSpec { kind, source: children })
+                }
+                "repeater" => {
+                    let (id, group) = notes(&mut d);
+                    boundary = Some(id);
+                    children.push(group);
+                    let grid = repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0));
+                    NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source: children })
+                }
+                _ => NodeKind::Intertwine { children },
+            };
+            let live = Node::new(d.alloc_id(), kind);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, live).unwrap();
+            let held = |d: &Document, id| d.node(id).unwrap().children().unwrap().len();
+            assert_eq!(held(&d.without_template_sublayers(), inner), 1, "{holder}: no appearance reads the template");
+            let stays = other_art && holder != "intertwine";
+            assert_eq!(held(&d.without_template_layers(), inner), usize::from(stays), "{holder}, other art: {other_art}");
+            let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+            d.node_mut(layer).unwrap().appearance.effects.push(effect);
+            for out in [d.without_template_sublayers(), d.without_template_layers()] {
+                assert_eq!(held(&out, inner), 0, "{holder}, other art: {other_art}: the layer's effect reads the template");
+                assert_eq!(boundary.map(|id| held(&out, id)), boundary.map(|_| 1), "{holder}: the boundary");
+            }
+        }
+    }
+}
+
+/// The art's bounds without template layers leave out the art of template layers and the instances of
+/// symbols that hold only template art, also inside other symbols, wherever their origins are.
+#[test]
+fn art_bounds_without_template_layers_leave_out_what_draws_nothing() {
+    let square = |d: &mut Document, at: f64| {
+        let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+        Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+    };
+    for template in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is_template, children, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(square(&mut d, 500.0));
+        }
+        let mut instance = |symbol: &str, x: f64| {
+            let xf = Affine::translate((x, 0.0));
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+        };
+        let (inner, notes_shown, outer_shown) = (instance("Notes", 300.0), instance("Notes", 700.0), instance("Outer", 20.0));
+        let outer = Node::group(d.alloc_id(), vec![square(&mut d, 0.0), inner]);
+        let art = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
+        for (name, art) in [("Notes", art), ("Outer", outer)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        for n in [notes_shown, outer_shown] {
+            d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+        }
+        let bounds = d.art_bounds_without_template_layers().unwrap();
+        if template {
+            assert_eq!(bounds, Rect::new(20.0, 0.0, 30.0, 10.0), "only the square in the outer symbol draws");
+        } else {
+            assert_eq!(Some(bounds), d.art_bounds());
+        }
+    }
+}
+
+/// Instances of a symbol that holds only template art are left out of those bounds in groups and
+/// Intertwine objects as in layers, whether or not the template layer is hidden and empty already.
+/// The steps of a blend, the copies of a repeat and the cells of a symbol with 9-slice guides are
+/// placed by the boxes of the instances in them, so these are measured as the picture places them.
+#[test]
+fn art_bounds_without_template_layers_leave_out_artless_instances_at_any_depth() {
+    for emptied in [false, true] {
+        for holder in ["layer", "group", "shaper group", "intertwine", "group in intertwine", "blend", "repeat", "9-slice symbol"] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut path = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let (square, template_art) = (path(0.0), path(500.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            notes.visible = !emptied;
+            if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                *template = true;
+                children.extend((!emptied).then_some(template_art));
+            }
+            let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(notes)]));
+            d.symbols.push(Symbol { name: "Notes".into(), art, dynamic: false });
+            let xf = Affine::translate((700.0, 0.0));
+            let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Notes".into(), xf }));
+            let members = vec![instance, square];
+            let shown = match holder {
+                "layer" => members,
+                "group" => vec![Arc::new(Node::group(d.alloc_id(), members))],
+                "shaper group" => {
+                    // A Shaper group's first child is not measured, whatever it is.
+                    let mut group = Node::group(d.alloc_id(), members);
+                    group.extras_mut().shaper = Some(Box::default());
+                    vec![Arc::new(group)]
+                }
+                "intertwine" => vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: members }))],
+                "group in intertwine" => {
+                    let children = vec![Arc::new(Node::group(d.alloc_id(), members))];
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children }))]
+                }
+                "blend" => vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: members, spec: Box::default() }))],
+                "repeat" => {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: members })))]
+                }
+                _ => {
+                    let art = Arc::new(Node::group(d.alloc_id(), members));
+                    d.symbols.push(Symbol { name: "Sliced".into(), art, dynamic: false });
+                    d.set_symbol_nine_slice("Sliced", Some(SymbolNineSlice::default()));
+                    let xf = Affine::scale_non_uniform(2.0, 1.0);
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf }))]
+                }
+            };
+            let layer = d.layers[0].id;
+            for n in shown {
+                d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+            }
+            let bounds = d.art_bounds_without_template_layers();
+            if matches!(holder, "blend" | "repeat" | "9-slice symbol") {
+                assert_eq!(bounds, d.without_template_sublayers().art_bounds(), "{holder}, template layer emptied: {emptied}");
+            } else {
+                assert_eq!(bounds, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "{holder}, template layer emptied: {emptied}");
+            }
+        }
+    }
+}
+
+/// A symbol that places art in a repeat is measured there with its template art, and its other
+/// instances without it, whether the repeat is drawn, in a symbol that is drawn or in one that is not.
+#[test]
+fn art_bounds_without_template_layers_keep_placing_art_out_of_other_instances() {
+    for shown in ["nowhere", "in the layer", "in a shown symbol"] {
+        let mut d = Document::new(100.0, 100.0);
+        let square = |d: &mut Document, at: f64| {
+            let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+            Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+        };
+        let instance = |d: &mut Document, symbol: &str, x: f64| {
+            let xf = Affine::translate((x, 0.0));
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+        };
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(square(&mut d, 500.0));
+        }
+        let art = Node::group(d.alloc_id(), vec![square(&mut d, 0.0), Arc::new(notes)]);
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        let source = vec![instance(&mut d, "Square", 0.0)];
+        let repeat = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source })));
+        let holder = Node::group(d.alloc_id(), vec![repeat.clone()]);
+        for (name, art) in [("Square", art), ("Holder", holder)] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let layer = d.layers[0].id;
+        let placed = match shown {
+            "nowhere" => None,
+            "in the layer" => Some(repeat),
+            _ => Some(instance(&mut d, "Holder", 0.0)),
+        };
+        if let Some(n) = &placed {
+            d.insert(Some(layer), 0, Node::clone(n)).unwrap();
+        }
+        // The repeat alone, as the picture places its copies, with the template art.
+        let repeated = d.without_template_sublayers().art_bounds();
+        let alone = instance(&mut d, "Square", 5000.0);
+        d.insert(Some(layer), 0, Node::clone(&alone)).unwrap();
+        let expected = craft_geom::union_opt(repeated, Some(Rect::new(5000.0, 0.0, 5010.0, 10.0)));
+        assert_eq!(d.art_bounds_without_template_layers(), expected, "the repeat is {shown}");
+    }
+}
+
+/// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in
+/// a symbol. A clipping path that paints, also with the paint a symbol instance gives it, other
+/// content, and a fill of the layer around it keep it; a fill of no paint does not.
+#[test]
+fn art_bounds_without_template_layers_leave_out_clips_of_template_art() {
+    use vectorcraft_color::{Color, Paint};
+    let cases = ["nothing", "nothing, an unpainted fill", "a painted clipping path", "other content", "a filled layer", "an instance's paint"];
+    for keeps in cases {
+        for in_symbol in [false, true] {
+            if keeps == "an instance's paint" && !in_symbol {
+                continue;
+            }
+            let mut d = Document::new(100.0, 100.0);
+            let mut path = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, 0.0, at + 10.0, 10.0));
+                Node::path(d.alloc_id(), path, Appearance::default())
+            };
+            let (near, mut clip, held, other) = (path(0.0), path(500.0), path(500.0), path(500.0));
+            let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            if keeps == "a painted clipping path" {
+                clip.appearance = black();
+            }
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                *template = true;
+                children.push(Arc::new(held));
+            }
+            let mut clipped = vec![Arc::new(clip), Arc::new(notes)];
+            if keeps == "other content" {
+                clipped.push(Arc::new(other));
+            }
+            let mut group = Node::group(d.alloc_id(), clipped);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            let mut around = Node::layer(d.alloc_id(), "Around", LayerColor::Preset(2));
+            if keeps == "a filled layer" {
+                around.appearance = black();
+            } else if keeps == "nothing, an unpainted fill" {
+                around.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            }
+            around.children_mut().unwrap().push(Arc::new(group));
+            if in_symbol {
+                let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(around)]));
+                d.symbols.push(Symbol { name: "Clip".into(), art, dynamic: true });
+                around = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: Affine::IDENTITY });
+                if keeps == "an instance's paint" {
+                    // The clipping path of the group in the symbol's layer.
+                    let fill = Some(Paint::solid(Color::BLACK));
+                    around.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0, 0, 0], fill, ..Default::default() });
+                }
+            }
+            let layer = d.layers[0].id;
+            for n in [near, around] {
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let right = if keeps.starts_with("nothing") { 10.0 } else { 510.0 };
+            let bounds = d.art_bounds_without_template_layers();
+            assert_eq!(bounds, Some(Rect::new(0.0, 0.0, right, 10.0)), "kept by {keeps}, in a symbol: {in_symbol}");
+        }
+    }
+}
+
+/// A symbol holds a square and two clipping groups of template art. Those bounds keep the clipping
+/// group that an instance paints for that instance alone: the group it does not paint, and both groups
+/// of an instance that paints neither, are left out, also in another symbol. An override that paints
+/// the square, or gives a clipping path no paint, keeps no group.
+#[test]
+fn art_bounds_without_template_layers_keep_a_painted_clip_for_the_instance_that_paints_it() {
+    use vectorcraft_color::{Color, Paint};
+    let black = Paint::solid(Color::BLACK);
+    let cases = [
+        ("the first clipping path", vec![1, 0], black.clone(), 510.0),
+        ("the second clipping path", vec![2, 0], black.clone(), 910.0),
+        ("the group around both", vec![], black.clone(), 910.0),
+        ("the square", vec![0], black, 10.0),
+        ("no paint for a clipping path", vec![1, 0], Paint::None, 10.0),
+    ];
+    for (paints, path, fill, right) in cases {
+        for (nested, other) in [(false, ""), (false, "plain"), (false, "first painted"), (true, ""), (true, "plain"), (true, "first painted")] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut square = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, 0.0, at + 10.0, 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let (near, clips) = (square(0.0), [500.0, 900.0].map(|at| (square(at), square(at))));
+            let mut art = vec![near];
+            for (clip, held) in clips {
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                    *template = true;
+                    children.push(held);
+                }
+                let mut group = Node::group(d.alloc_id(), vec![clip, Arc::new(notes)]);
+                if let NodeKind::Group { clip, .. } = &mut group.kind {
+                    *clip = true;
+                }
+                art.push(Arc::new(group));
+            }
+            let art = Arc::new(Node::group(d.alloc_id(), art));
+            d.symbols.push(Symbol { name: "Clips".into(), art, dynamic: true });
+            let mut instance = |symbol: &str, x: f64| {
+                let xf = Affine::translate((x, 0.0));
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+            };
+            let mut painting = instance("Clips", 0.0);
+            painting.extras_mut().symbol_overrides.push(SymbolOverride { path: path.clone(), fill: Some(fill.clone()), ..Default::default() });
+            let mut shown = vec![Arc::new(painting)];
+            if !other.is_empty() {
+                let mut n = instance("Clips", 5000.0);
+                if other == "first painted" {
+                    let fill = Some(Paint::solid(Color::BLACK));
+                    n.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1, 0], fill, ..Default::default() });
+                }
+                shown.push(Arc::new(n));
+            }
+            if nested {
+                let holder = Arc::new(instance("Holder", 0.0));
+                let art = Arc::new(Node::group(d.alloc_id(), std::mem::replace(&mut shown, vec![holder])));
+                d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
+            }
+            let layer = d.layers[0].id;
+            for n in shown {
+                d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+            }
+            let right = match other {
+                "" => right,
+                "plain" => 5010.0,
+                _ => 5510.0,
+            };
+            let bounds = d.art_bounds_without_template_layers();
+            assert_eq!(bounds, Some(Rect::new(0.0, 0.0, right, 10.0)), "painting {paints}, in a symbol: {nested}, another instance: {other:?}");
+        }
+    }
+}
+
+/// A group around a template layer that holds a square. → the group and the template layer.
+fn group_with_template(d: &mut Document) -> (Node, NodeId) {
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    let id = notes.id;
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.push(Arc::new(square));
+    }
+    (Node::group(d.alloc_id(), vec![Arc::new(notes)]), id)
+}
+
+/// How many objects the template layer `id` holds in `root` or its opacity masks.
+fn held_in(root: &Node, id: NodeId) -> Option<usize> {
+    let mut held = None;
+    crate::swatches::walk_with_masks(root, &mut |n| {
+        if n.id == id {
+            held = n.children().map(Vec::len);
+        }
+    });
+    held
+}
+
+/// A template layer that nothing around it reads keeps its art. A filled group in it reads its own
+/// members, so the template layer in the group is emptied.
+#[test]
+fn template_layers_in_a_filled_group_are_emptied_inside_a_template_layer_too() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut d = Document::new(100.0, 100.0);
+    let (mut group, notes) = group_with_template(&mut d);
+    group.appearance.set_fill(Paint::solid(Color::BLACK));
+    let outer = d.layers[0].id;
+    d.insert(Some(outer), 0, group).unwrap();
+    if let NodeKind::Layer { template, .. } = &mut d.node_mut(outer).unwrap().kind {
+        *template = true;
+    }
+    let out = d.without_template_sublayers();
+    assert_eq!((held_in(&out.layers[0], outer), held_in(&out.layers[0], notes)), (Some(1), Some(0)));
+}
+
+/// The art of an opacity mask on a path or a layer is emptied by its own appearances alone.
+#[test]
+fn template_sublayers_in_the_mask_of_a_path_or_layer_are_emptied() {
+    use vectorcraft_color::{Color, Paint};
+
+    for on_layer in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        // The fill of the object does not read its mask.
+        path.appearance.set_fill(Paint::solid(Color::BLACK));
+        let owner = if on_layer { layer } else { path.id };
+        d.insert(Some(layer), 0, path).unwrap();
+        let (mut art, notes) = group_with_template(&mut d);
+        d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
+        assert!(matches!(d.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "on_layer {on_layer}: nothing in the mask reads it");
+        art.appearance.set_fill(Paint::solid(Color::BLACK));
+        d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let out = d.without_template_sublayers();
+        assert_eq!(held_in(&out.layers[0], notes), Some(0), "on_layer {on_layer}");
+        assert_eq!(held_in(&d.layers[0], notes), Some(1), "on_layer {on_layer}: the document is not changed");
+    }
+}
+
+/// The template layers of a symbol are emptied when an appearance around an instance reads its art:
+/// an effect reads every instance, and a fill the instances in compound shapes, also through another
+/// symbol. In the art of a symbol with 9-slice guides a guide path keeps the box of the art, also in
+/// a hidden template layer.
+#[test]
+fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
+    use vectorcraft_color::{Color, Paint};
+
+    // The document's layer holds a group, a compound shape when `shape`, around an instance.
+    let doc = |shape: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let (art, notes) = group_with_template(&mut d);
+        d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+        let instance = |d: &mut Document, symbol: &str| {
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() }))
+        };
+        let inner = instance(&mut d, "Art");
+        let outer = Node::group(d.alloc_id(), vec![inner]);
+        d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+        let placed = instance(&mut d, "Outer");
+        let mut group = Node::group(d.alloc_id(), vec![placed]);
+        group.extras_mut().compound_shape = shape;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        (d, layer, notes)
+    };
+    let held = |d: &Document, notes| held_in(&d.without_template_sublayers().symbols[0].art, notes);
+    for shape in [false, true] {
+        let (mut d, layer, notes) = doc(shape);
+        assert_eq!(held(&d, notes), Some(1), "shape {shape}: no appearance reads the symbol");
+        d.node_mut(layer).unwrap().appearance.set_fill(Paint::solid(Color::BLACK));
+        assert_eq!(held(&d, notes), Some(usize::from(!shape)), "shape {shape}: a fill");
+        let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+        d.node_mut(layer).unwrap().appearance.effects.push(effect);
+        assert_eq!(held(&d, notes), Some(0), "shape {shape}: an effect");
+        d.set_symbol_nine_slice("Outer", Some(SymbolNineSlice::default()));
+        let out = d.without_template_sublayers().into_owned();
+        let emptied = &out.symbols[0].art.children().unwrap()[0];
+        assert_eq!(emptied.children().unwrap().iter().map(|c| c.is_guide()).collect::<Vec<_>>(), [true], "shape {shape}: 9-slice guides");
+        let size = |d: &Document| d.symbol_boxes().art_bounds("Outer");
+        assert_eq!(size(&d), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
+        assert_eq!(size(&out), size(&d), "shape {shape}: the box that the guides cut");
+        assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "shape {shape}: nothing is left to empty");
+        // The box counts the hidden members of a group, so a hidden template layer keeps its share.
+        let art = Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap();
+        Arc::make_mut(&mut art[0]).visible = false;
+        let out = d.without_template_sublayers().into_owned();
+        assert!(!out.symbols[0].art.children().unwrap()[0].visible, "shape {shape}: it stays hidden");
+        assert_eq!(size(&out), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "shape {shape}: the box with a hidden template layer");
+        assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "shape {shape}: the hidden layer is left as it is");
+        // So does one that clips to its first object.
+        let art = Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap();
+        if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut art[0]).kind {
+            *clip = true;
+        }
+        let out = d.without_template_sublayers().into_owned();
+        assert_eq!(size(&out), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "shape {shape}: the box with a clipping template layer");
+        // A caller that measures or counts art finds none, not even a guide path.
+        let bare = d.without_template_layers();
+        assert_eq!(held_in(&bare.symbols[0].art, notes), Some(0), "shape {shape}: every template layer is emptied");
+    }
+}
+
+/// 9-slice guides cut the box of all of a symbol's art, which counts what the symbols in it hide and
+/// places a turned symbol by its box. The guide path of an emptied template layer keeps that box, on
+/// its own and in the source of a repeat, and the box of what the symbol draws stays the drawn one.
+#[test]
+fn an_emptied_template_layer_keeps_the_9_slice_box_of_hidden_and_turned_art() {
+    for hides in [true, false] {
+        for repeated in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let add = |d: &mut Document, name: &str, art: Vec<Arc<Node>>| {
+                let art = Arc::new(Node::group(d.alloc_id(), art));
+                d.symbols.push(Symbol { name: name.into(), art, dynamic: false });
+            };
+            let instance = |d: &mut Document, symbol: &str, xf: Affine| {
+                Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+            };
+            let path = |d: &mut Document, path| Arc::new(Node::path(d.alloc_id(), path, Appearance::default()));
+            // A square with a hidden one far from it, or a triangle, which is smaller than its box turned.
+            let (inner, xf) = if hides {
+                let shown = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+                let mut far = path(&mut d, shapes::rectangle(Rect::new(90.0, 0.0, 100.0, 10.0)));
+                Arc::make_mut(&mut far).visible = false;
+                (vec![shown, far], Affine::IDENTITY)
+            } else {
+                (vec![path(&mut d, shapes::polygon(Point::new(5.0, 5.0), 5.0, 3, 0.0))], Affine::rotate(std::f64::consts::FRAC_PI_4))
+            };
+            add(&mut d, "Inner", inner);
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            let id = notes.id;
+            if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+                (*children, *template) = (vec![instance(&mut d, "Inner", xf)], true);
+            }
+            let mut art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(notes)]));
+            if repeated {
+                art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::radial(vec![art], 3, Some(40.0)))));
+            }
+            add(&mut d, "Outer", vec![art]);
+            d.set_symbol_nine_slice("Outer", Some(SymbolNineSlice::default()));
+            let mut placed = Node::clone(&instance(&mut d, "Outer", Affine::IDENTITY));
+            placed.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, placed).unwrap();
+
+            let out = d.without_template_sublayers().into_owned();
+            let case = format!("hidden art {hides}, repeated {repeated}");
+            assert_eq!(held_in(&out.symbols[1].art, id), Some(1), "{case}: one guide path");
+            if repeated {
+                let laid_out = |d: &Document| d.symbols[1].art.geometric_bounds();
+                assert_eq!(laid_out(&out), laid_out(&d), "{case}: the box of the copies as the repeat lays them out");
+                let copies = |d: &Document| match &d.symbols[1].art.children().unwrap()[0].kind {
+                    NodeKind::Repeat(r) => r.bounds(Some(d)),
+                    other => panic!("not a repeat: {other:?}"),
+                };
+                assert_eq!(copies(&out), copies(&d), "{case}: the box of the copies with the art of the symbols");
+            }
+            let cut = |d: &Document| d.symbol_boxes().art_bounds("Outer");
+            assert_eq!(cut(&out), cut(&d), "{case}: the box that the guides cut");
+            if hides {
+                let drawn = |d: &Document| d.symbol_boxes().art("Outer").unwrap().geometric;
+                assert_ne!(Some(drawn(&d)), cut(&d), "{case}: the hidden square counts only between the guides");
+                assert_eq!(drawn(&out), drawn(&d), "{case}: the box of what the symbol draws");
+            }
+        }
+    }
+}
+
+/// The template art of a symbol is emptied for the instances that an appearance reads alone. Another
+/// instance that a repeat or blend places by its box is drawn where it was, and those bounds measure
+/// it there.
+#[test]
+fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
+    use vectorcraft_color::{Color, Paint};
+    for holder in ["repeat", "template repeater", "blend"] {
+        for in_symbol in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let square = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()));
+            let instance = |d: &mut Document, symbol: &str, x: f64| {
+                let xf = Affine::translate((x, 0.0));
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+            };
+            let (template_art, notes) = group_with_template(&mut d);
+            let art = vec![square(&mut d, Rect::new(20.0, 20.0, 30.0, 30.0)), Arc::new(template_art)];
+            let art = Arc::new(Node::group(d.alloc_id(), art));
+            d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+            let source = Arc::new(instance(&mut d, "Art", 0.0));
+            let kind = match holder {
+                "repeat" => NodeKind::Repeat(RepeatSpec::radial(vec![source], 3, Some(40.0))),
+                "blend" => {
+                    let children = vec![source, square(&mut d, Rect::new(60.0, 0.0, 70.0, 10.0))];
+                    NodeKind::Blend { children, spec: Box::default() }
+                }
+                _ => {
+                    let boundary = square(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0));
+                    let mut repeat = RepeatSpec::repeater(vec![source], boundary);
+                    let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+                    grid.geometry = repeater::RepeaterGeometry::Template;
+                    grid.clipped = false;
+                    // The area is named for the symbol, since the source has no name of its own.
+                    let area = repeater_template::TemplateArea { name: "Art".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+                    grid.template = repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+                    NodeKind::Repeat(repeat)
+                }
+            };
+            let mut placing = Node::new(d.alloc_id(), kind);
+            let mut first = "Art";
+            if in_symbol {
+                let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(placing)]));
+                d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
+                placing = instance(&mut d, "Holder", 0.0);
+                first = "Holder";
+            }
+            let mut reading = instance(&mut d, first, 5000.0);
+            reading.appearance.set_fill(Paint::solid(Color::BLACK));
+            let (layer, placing_id, reading_id) = (d.layers[0].id, placing.id, reading.id);
+            d.insert(Some(layer), 0, reading).unwrap();
+            d.insert(Some(layer), 0, placing).unwrap();
+
+            let case = format!("{holder}, in a symbol {in_symbol}");
+            let out = d.without_template_sublayers().into_owned();
+            let boxed = |d: &Document, id| d.node(id).unwrap().geometric_bounds_with(&d.symbol_boxes());
+            assert_eq!(boxed(&out, placing_id), boxed(&d, placing_id), "{case}: the box of the object that places the symbol");
+            let transforms = |d: &Document| {
+                let mut found = vec![];
+                for root in d.layers.iter().chain(d.symbols.iter().take(2).map(|s| &s.art)) {
+                    crate::swatches::walk_with_masks(root, &mut |n| {
+                        if let NodeKind::Repeat(r) = &n.kind {
+                            found.extend(r.transforms(Some(d)));
+                        }
+                    });
+                }
+                found
+            };
+            assert_eq!(transforms(&out), transforms(&d), "{case}: where the copies go");
+            let held = |name: &str| held_in(&out.symbols.iter().find(|s| s.name == name).unwrap().art, notes);
+            assert_eq!((held("Art"), held("Art read")), (Some(1), Some(0)), "{case}: the template art of the symbol and of its copy");
+            let NodeKind::SymbolInstance { symbol, .. } = &out.node(reading_id).unwrap().kind else { panic!("an instance") };
+            assert_eq!(*symbol, format!("{first} read"), "{case}: the instance that is read");
+            assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "{case}: nothing is left to empty");
+
+            let expected = craft_geom::union_opt(boxed(&d, placing_id), boxed(&out, reading_id));
+            assert_eq!(d.art_bounds_without_template_layers(), expected, "{case}: the bounds");
+        }
+    }
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]

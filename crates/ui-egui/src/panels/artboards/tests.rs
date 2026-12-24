@@ -347,6 +347,22 @@ fn the_panel_menus_rename_opens_on_a_selected_artboard() {
     assert_eq!(board_names(&app), ["Artboard 1", "Artboard 2", "Pasted"]);
 }
 
+/// Rename opens the name field in the list where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_opens_the_name_field() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.session.execute("file.new", &json!({"width": 200, "height": 150, "artboards": 2})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    run(&mut panel.app(), "ui.artboards.rename", &json!({})).unwrap().unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.value_role("Artboard 1", Role::TEXT_INPUT).as_deref(), Some("Artboard 1"), "the name field is open on the row");
+    assert_eq!(panel.app().ui.artboards_ui.rename, None, "the request is taken");
+}
+
 /// With the Artboard tool, Paste and Paste in Place make the pasted artboard the active one
 /// (the navigator's and the panel's), and Cut makes the artboard before the cut one active, the
 /// one the tool then has active.

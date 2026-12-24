@@ -3620,6 +3620,26 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
 }
 
 #[test]
+fn select_by_path_properties_edits_the_saved_dialog_option() {
+    use vectorcraft_tools::select_by_path::{ID, IGNORE_FILL_AREAS};
+
+    let mut app = new_app();
+    app.select_tool(ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ignore Fill Areas") && panel.shows("Tool Options…"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(false));
+    panel.click("Ignore Fill Areas");
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows("Ignore Fill Areas"));
+    panel.app().select_tool(ID);
+    panel.frame();
+    assert!(panel.shows("Ignore Fill Areas"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+}
+
+#[test]
 fn scallop_tool_options_show_in_properties_with_nothing_selected() {
     let mut app = new_app();
     app.select_tool("scallop");
@@ -4214,6 +4234,35 @@ fn liquify_intensity_set_by_a_screen_reader_is_a_whole_percentage() {
 }
 
 #[test]
+fn eyedropper_tool_options_expose_the_sample_size_and_independent_attribute_trees() {
+    let mut app = new_app();
+    app.select_tool("eyedropper");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Raster Sample Size") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    panel.click("Raster Sample Size");
+    panel.click("3 x 3 Average");
+    assert_eq!(panel.app().session.prefs.eyedropper.sample_size, 3);
+    let before = panel.app().session.prefs.eyedropper;
+    panel.click("Appearance Options, Eyedropper Picks Up");
+    panel.frame();
+    assert!(panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Applies"));
+    assert_eq!(panel.app().session.prefs.eyedropper, before);
+    panel.click("Color, Focal Fill, Eyedropper Picks Up");
+    let current = panel.app().session.prefs.eyedropper;
+    assert_ne!(current.pick_up.appearance.fill.color, before.pick_up.appearance.fill.color);
+    assert_eq!(current.apply, before.apply);
+
+    panel.app().run("eyedropper.setOptions", json!({"sampleSize": 5})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value("Raster Sample Size").as_deref(), Some("5 x 5 Average"));
+    panel.app().select_tool("pen");
+    panel.frame();
+    assert!(!panel.shows("Raster Sample Size") && !panel.shows("Tool Options…"));
+}
+
+#[test]
 fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
     let mut app = new_app();
     app.select_tool("twirl");
@@ -4250,6 +4299,33 @@ fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
     assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
     commit_tool_draft(&mut panel.app());
     assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
+}
+
+#[test]
+fn circle_and_trim_tool_options_show_and_edit_existing_settings() {
+    let mut app = new_app();
+    app.select_tool(vectorcraft_tools::circle::ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("From Center") && panel.shows("Round Sizes") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Size:"));
+    panel.click("From Center");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options()["fromCenter"], json!(true));
+    assert!(panel.shows("Size:"));
+    panel.click("Size:");
+    panel.frame();
+    panel.click("Diameter");
+    assert_eq!(panel.app().session.tool_options()["centerSize"], json!("diameter"));
+    panel.click("Round Sizes");
+    assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+
+    panel.app().select_tool(vectorcraft_tools::addons::trim::ID);
+    panel.frame();
+    assert!(panel.shows("Join") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("From Center") && !panel.shows("Round Sizes"));
+    let join = panel.app().session.tool_options()["join"].as_bool().unwrap();
+    panel.click("Join");
+    assert_eq!(panel.app().session.tool_options()["join"], json!(!join));
 }
 
 #[test]

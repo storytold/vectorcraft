@@ -31,6 +31,7 @@
 // PLAN: crates/ui-egui/Cargo.toml needs `craft-i18n = { workspace = true }`; the manifest is not in
 // this set's Files table.
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -380,9 +381,28 @@ pub fn set_current(lang: Lang) {
     current_index().store(i, Ordering::Relaxed);
 }
 
-/// The language the UI is drawn in.
+/// The language the UI is drawn in, or [`in_language`]'s inside it.
 pub fn current() -> Lang {
-    offered().get(current_index().load(Ordering::Relaxed)).copied().unwrap_or(Lang::EN)
+    IN_LANGUAGE.get().unwrap_or_else(|| offered().get(current_index().load(Ordering::Relaxed)).copied().unwrap_or(Lang::EN))
+}
+
+thread_local! {
+    /// The language of the [`in_language`] call running on this thread.
+    static IN_LANGUAGE: Cell<Option<Lang>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `lang` as the current language on this thread, for text whose code translates into the current
+/// language, such as the rows of a dialog. Other threads keep the UI's language.
+pub(crate) fn in_language<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
+    /// Puts the outer language back when `f` ends, by a panic too.
+    struct Restore(Option<Lang>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_LANGUAGE.set(self.0);
+        }
+    }
+    let _restore = Restore(IN_LANGUAGE.replace(Some(lang)));
+    f()
 }
 
 /// Does `lang` have a catalog entry for this plain string? (English never does: it is the source.)
@@ -830,7 +850,7 @@ pub fn msg_n(n: u64, one: &str, other: &str, args: &[(&str, &str)]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// `name` lowercased with the Latin accents that occur in language names folded away, so a
 /// byte-wise sort reads alphabetically. Other scripts are left as they are.

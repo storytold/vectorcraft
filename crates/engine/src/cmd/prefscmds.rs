@@ -4,11 +4,13 @@
 //! [`PREF_SPECS`] is the single source of truth for every preference: its category, section,
 //! label and value kind. The Preferences dialog renders from it and `prefs.set` validates with it.
 
+use std::path::PathBuf;
+
 use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
-use crate::Prefs;
 use crate::units::Measure;
+use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
 
 /// What kind of value a preference holds.
@@ -156,10 +158,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
+    p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
+    p!("repeaterResizeChangesCount", "General", "Repeat", "Resize Repeater Grids by Changing the Copy Count", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
+    p!("searchFindsSettings", "General", "Options", "Search Commands Also Finds Settings Inside Panels and Dialogs", bool),
     p!("showExternalScriptWarning", "General", "Options", "Show External Script Warning", bool),
     p!("runStartupScripts", "General", "Options", "Run Startup Scripts", bool),
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
@@ -182,6 +187,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleSymbolArtStrokes", "General", "Options", "Scale Strokes in Symbol Instances", bool),
     p!("trimInnerStrokeLobes", "General", "Options", "Trim Inner Stroke Lobes on Tight Curves", bool),
     p!("transformAgainFollowsHistory", "General", "Options", "Transform Again Follows Undo History", bool),
+    p!("wireframesTraceStrokesAsLines", "General", "Options", "Expand as Wireframes Traces Strokes as Single Lines", bool),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
     p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
@@ -204,6 +210,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("touching", "Touching"), ("enclosed", "Fully Enclosed"), ("directional", "Drag Direction")])
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
+    p!("selectBlendsAndEnvelopesByArt", "Selection & Anchor Display", "Selection", "Select Blends and Envelopes by Artwork", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
     p!("scissorsCutWidthProfile", "Selection & Anchor Display", "Selection", "Cut Width Profiles with Scissors (Shift+Alt)", bool),
@@ -222,6 +229,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
     p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
+    p!("cmdDragScalesHandles", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Drag Scales Both Handles in Proportion", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Anchor Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -279,6 +287,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("highlightAlternateGlyphs", "Type", "Options", "Highlight Alternate Glyphs", bool),
     p!("showCharacterAlternates", "Type", "Options", "Show Character Alternates", bool),
     p!("highlightSubstitutedFonts", "Type", "Options", "Highlight Substituted Fonts", bool),
+    p!("invertTextSelection", "Type", "Options", "Invert Colors Under Selected Text", bool),
     p!("placeholderText", "Type", "Options", "Fill New Type Objects With Placeholder Text", bool),
     p!("typedLists", "Type", "Options", "Start Lists From Typed Markers", bool),
     p!("fontsFolder", "Type", "Options", "Additional Fonts Folder", text),
@@ -297,6 +306,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("cmdRulerDragArtboardGuides", "Guides & Grid", "Guides", "Artboard Guides with Cmd/Ctrl + Ruler Drag", bool),
     p!("gridColor", "Guides & Grid", "Grid", "Grid Color", color),
     p!("gridStyle", "Guides & Grid", "Grid", "Grid Style", choice(LINE_STYLE)),
+    p!("snapKeyboardNudgesToGrid", "Guides & Grid", "Grid", "Snap Keyboard Nudges to Grid", bool),
     p!("gridlineEvery", "Guides & Grid", "Grid", "Gridline Every", len(1.0, 16383.0, General)),
     p!("gridSubdivisions", "Guides & Grid", "Grid", "Subdivisions", int(1, 1000)),
     p!("gridsInBack", "Guides & Grid", "Grid", "Grids in Back", bool),
@@ -332,12 +342,18 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
     p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
+    p!("snapMovedNearest", "Smart Guides", "Display Options", "Snap Moved Objects by Nearest Point", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
+    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
+    p!("snapToSlices", "Smart Guides", "", "Snap to Slices", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
+    p!("snapMovedTangent", "Smart Guides", "Geometric Guides", "Snap Moved Objects Tangent to Paths", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
+    p!("snapActiveArtboardOnly", "Smart Guides", "Snapping Scope", "Snap Only to the Active Artboard", bool),
+    p!("snapIsolatedGroupOnly", "Smart Guides", "Snapping Scope", "Snap Only Inside the Isolated Group", bool),
     // Slices
     p!("showSliceNumbers", "Slices", "", "Show Slice Numbers", bool),
     p!("sliceLineColor", "Slices", "", "Slice Line Color", color),
@@ -393,6 +409,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
+    p!("pluginZipArchives", "Plug-ins & Scratch Disks", "Plug-ins", "Look Inside ZIP Archives", bool),
     p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
@@ -437,11 +454,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("showArtboardShadows", "User Interface", "", "Show Artboard Shadows", bool),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
+    p!("hideStatusBarSnapping", "User Interface", "", "Hide Snapping Controls in the Status Bar", bool),
+    p!("hidePropertiesSnapOptions", "User Interface", "", "Hide Snap Options in the Properties Panel", bool),
     p!("swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
+    p!("toolIconSize", "User Interface", "", "Tool Icon Size", choice(&[("regular", "Regular"), ("large", "Large"), ("extraLarge", "Extra Large")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
     p!("regularWidthTabTitles", "User Interface", "", "Regular-Width Tab Titles", bool),
@@ -474,6 +494,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // File Handling
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
+    p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
     p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
@@ -573,6 +594,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Artboard Options › Global: the canvas darkens the area outside the artboards while the Artboard tool is active.
     p!("fadeRegionOutsideArtboard", "General", "Artboard Options", "Fade Region Outside Artboard", bool),
     p!("artboardUpdateWhileDragging", "General", "Artboard Options", "Update While Dragging", bool),
+    p!(
+        "convertToArtboardsOffset",
+        "General",
+        "Artboard Options",
+        "Convert to Artboards Offset",
+        len(CONVERT_TO_ARTBOARDS_OFFSET_RANGE.0, CONVERT_TO_ARTBOARDS_OFFSET_RANGE.1, General)
+    ),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {
@@ -752,24 +780,58 @@ impl Prefs {
 
     /// Put back the folders `next` sets in place of these preferences' that the automation roots
     /// in force refuse: automation may only point them inside its roots ([`crate::file_access`]).
-    /// → why each was refused. Nothing is refused without roots, nor a folder cleared or kept.
-    fn keep_folders(&self, next: &mut Prefs) -> Vec<String> {
+    /// → why each was refused, and where the roots found each new folder they allow, its links
+    /// followed ([`Prefs::folders_mut`]'s order). Nothing is refused without roots, nor a folder
+    /// cleared or kept.
+    pub(crate) fn keep_folders(&self, next: &mut Prefs) -> (Vec<String>, [Option<PathBuf>; 4]) {
+        let mut refused = vec![];
+        let mut allowed = [const { None }; 4];
         let Some(roots) = crate::file_access::current() else {
-            return vec![];
+            return (refused, allowed);
         };
         let mut before = self.clone();
-        let mut refused = vec![];
-        for ((old, _), (new, access)) in before.folders_mut().into_iter().zip(next.folders_mut()) {
+        for (((old, _), (new, access)), allowed) in before.folders_mut().into_iter().zip(next.folders_mut()).zip(&mut allowed) {
             let folder = new.trim();
             if folder.is_empty() || folder == old.trim() {
                 continue;
             }
-            if let Err(e) = access.iter().try_for_each(|a| roots.check(folder, *a)) {
-                refused.push(e);
-                *new = old.clone();
+            match access.iter().map(|a| roots.check_resolved(folder, *a)).collect::<std::result::Result<Vec<_>, _>>() {
+                Ok(found) => *allowed = found.into_iter().next(),
+                Err(e) => {
+                    refused.push(e);
+                    *new = old.clone();
+                }
             }
         }
-        refused
+        (refused, allowed)
+    }
+
+    /// Record in `next`, which replaces these preferences, whether a confined caller chose its fonts
+    /// and plug-ins folders. A new folder set under automation roots is recorded with the place in
+    /// `allowed` where they found it ([`Prefs::keep_folders`]). One set without roots lifts an
+    /// earlier record, unless `next` holds the record saved with it (the preferences read at
+    /// startup). A saved record about another folder leaves the folder confined with no known place.
+    /// A folder kept as it was keeps its record, whoever sets the preferences.
+    pub(crate) fn note_confined_folders(&self, next: &mut Prefs, allowed: &[Option<PathBuf>; 4]) {
+        let confined = crate::file_access::current().is_some();
+        let note = |old: &str, old_record: &Option<ConfinedFolder>, new: &str, record: &mut Option<ConfinedFolder>, real: &Option<PathBuf>| {
+            let folder = new.trim();
+            // A request passes on the record these preferences hold: any other was read with `next`.
+            let saved = record.take().filter(|r| Some(r) != old_record.as_ref());
+            let saved = saved.map(|r| if r.is_for(folder) { r } else { ConfinedFolder::chosen(folder, None) });
+            *record = if folder == old.trim() {
+                old_record.clone().or(saved)
+            } else if saved.is_some() {
+                saved
+            } else if confined && !folder.is_empty() {
+                Some(ConfinedFolder::chosen(folder, real.as_deref()))
+            } else {
+                old_record.as_ref().map(|_| ConfinedFolder::lifted(folder))
+            };
+        };
+        let [fonts, plugins, ..] = allowed;
+        note(&self.fonts_folder, &self.fonts_folder_confined, &next.fonts_folder, &mut next.fonts_folder_confined, fonts);
+        note(&self.plugins_folder, &self.plugins_folder_confined, &next.plugins_folder, &mut next.plugins_folder_confined, plugins);
     }
 
     /// The [`folder_check`] of each folder preference in `values`. An empty value (the default
@@ -838,9 +900,11 @@ impl Session {
     fn apply_prefs_with_trimming(&mut self, mut p: Prefs, publish: bool) {
         // However they are set (a dialog driven by automation too), the folders stay inside the
         // automation roots in force: a refused one keeps its value.
-        for e in self.prefs.keep_folders(&mut p) {
+        let (refused, allowed) = self.prefs.keep_folders(&mut p);
+        for e in refused {
             log::warn!("{e}");
         }
+        self.prefs.note_confined_folders(&mut p, &allowed);
         // Tool settings saved by an earlier version are updated once.
         p.migrate_tool_settings();
         // Saved gradient presets get names no built-in preset or other saved one has.
@@ -906,9 +970,16 @@ impl Session {
         }
         if fonts_folder_changed {
             let folder = self.prefs.fonts_folder.trim();
-            // A folder an automation caller chose is read without following its links out of it.
-            let confined = crate::file_access::current().is_some();
-            vectorcraft_text::set_user_font_dirs_confined(if folder.is_empty() { vec![] } else { vec![folder.into()] }, confined);
+            // A folder an automation caller chose is read without following its links out of it, in
+            // later sessions too. It isn't read at all when it is now a link to another folder, or
+            // when where it was is not known.
+            let confined = self.prefs.fonts_folder_confined.as_ref().and_then(ConfinedFolder::roots);
+            let moved = confined.as_ref().and_then(|c| c.check(folder, crate::file_access::Access::Read).err());
+            if let Some(e) = &moved {
+                log::warn!("the Additional Fonts Folder is not read: {e}");
+            }
+            let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
+            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some());
             // Once the fonts were scanned, scan again now: the folder's fonts appear (or go) in the
             // font menus, and type in them lays out again. The first scan reads it anyway.
             if vectorcraft_text::FontDb::global().installed_fonts_changed() {
@@ -956,12 +1027,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text",
             always,
             set
         ),
         cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
-        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]", always, list),
+        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]; on the web build the pluginZipArchives row has warnings because the web build does not read .zip archives; the invertTextSelection row has warnings while it is on without a window that can invert colors", always, list),
         cmd!(
             query "prefs.export",
             "Export Preferences",
@@ -976,7 +1047,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
             always,
             import
         ),
@@ -995,6 +1066,10 @@ const MAX_PREFS_FILE_BYTES: usize = 1 << 20;
 /// Folder preferences, which name folders on one computer: a preferences file leaves them out, and
 /// under automation read roots one outside them is not shown.
 pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPrimary", "scratchSecondary", "recoveryFolder", "templatesFolder"];
+
+/// The records, saved with the preferences, of the folders a confined caller chose
+/// ([`ConfinedFolder`]). They name folders, and no request is shown them.
+pub const CONFINED_FOLDERS: [&str; 2] = ["fontsFolderConfined", "pluginsFolderConfined"];
 
 /// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
 const REMOVED_PREFS: [&str; 1] = ["addToolMenuBeside"];
@@ -1074,10 +1149,11 @@ fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, Stri
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    import_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+    import_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
-pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedded: bool) -> Result<Value> {
+/// Imports preferences and reports warnings for the given build.
+pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     const C: &str = "prefs.import";
     let too_large = || bad(C, "the file is larger than 1 MB");
     let bytes = match (text_param(p, "path", C)?, text_param(p, "data", C)?) {
@@ -1093,13 +1169,14 @@ pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedd
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad(C, e))?;
     s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
-    let key = "regularWidthTabTitles";
     let mut out = json!({ "imported": values.len() });
-    if values.contains_key(key)
-        && s.prefs.regular_width_tab_titles
-        && let Some(warning) = tab_title_warning(key, face_embedded)
-    {
-        out["warnings"] = json!([warning]);
+    let warnings: Vec<&str> = values
+        .keys()
+        .filter(|k| k.as_str() != "regularWidthTabTitles" || s.prefs.regular_width_tab_titles)
+        .filter_map(|k| preference_warning(s, k, face_embedded, web_build))
+        .collect();
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -1108,9 +1185,13 @@ pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedd
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
 /// them is `null`, as `ui.inspect` leaves it out, and an export preset's `folder` outside them is
 /// left out. An empty value (the default folder) and a scratch
-/// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are.
+/// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
+/// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
 fn shown_prefs(prefs: &Prefs) -> Value {
     let mut all = prefs.to_json();
+    if let Some(all) = all.as_object_mut() {
+        all.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+    }
     if crate::file_access::current().is_none() {
         return all;
     }
@@ -1144,20 +1225,27 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
-/// The warning `prefs.set`, `prefs.list`, and `prefs.import` give for `key` when it cannot take effect: Regular-Width Tab Titles on a
-/// build that does not embed the condensed tab-title face (`face_embedded` false), whose tab titles already draw in the
-/// label's semibold face.
-fn tab_title_warning(key: &str, face_embedded: bool) -> Option<&'static str> {
-    (key == "regularWidthTabTitles" && !face_embedded)
-        .then_some("regularWidthTabTitles is stored but does not change tab titles: this build does not embed the condensed tab-title font.")
+/// Explains why a stored preference has no effect in this build or, for Invert Colors Under Selected Text while it is on,
+/// in this session's window.
+fn preference_warning(s: &Session, key: &str, face_embedded: bool, web_build: bool) -> Option<&'static str> {
+    match key {
+        "invertTextSelection" if s.prefs.invert_text_selection && !s.can_invert_text_selection => {
+            Some("invertTextSelection is stored but selected text keeps the tint: this session has no window that can invert the colors under it.")
+        }
+        "regularWidthTabTitles" if !face_embedded => {
+            Some("regularWidthTabTitles is stored but does not change tab titles: this build does not embed the condensed tab-title font.")
+        }
+        "pluginZipArchives" if web_build => Some("pluginZipArchives is stored but has no effect: the web build does not read .zip archives."),
+        _ => None,
+    }
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
-    set_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+    set_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
-/// `prefs.set` with `face_embedded` saying whether the build embeds the condensed tab-title face.
-pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded: bool) -> Result<Value> {
+/// Sets preferences and reports warnings for the given build.
+pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     let mut values = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
     if let Some(k) = str_param(p, "key") {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
@@ -1168,7 +1256,7 @@ pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded:
     let document_units = switch_or(p, "documentUnits", true, "prefs.set")?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad("prefs.set", e))?;
-    if let Some(e) = s.prefs.keep_folders(&mut next).into_iter().next() {
+    if let Some(e) = s.prefs.keep_folders(&mut next).0.into_iter().next() {
         return Err(EngineError::Other(e));
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
@@ -1179,8 +1267,8 @@ pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded:
     }
     let all = shown_prefs(&s.prefs);
     let mut out: serde_json::Map<String, Value> = values.keys().map(|k| (k.clone(), all[k.as_str()].clone())).collect();
-    // A preference that this build cannot show is still stored; the reply says so beside the values.
-    let warnings: Vec<&str> = values.keys().filter_map(|k| tab_title_warning(k, face_embedded)).collect();
+    // A preference that cannot take effect in this build or window is still stored; the reply says so beside the values.
+    let warnings: Vec<&str> = values.keys().filter_map(|k| preference_warning(s, k, face_embedded, web_build)).collect();
     if !warnings.is_empty() {
         out.insert("warnings".into(), json!(warnings));
     }
@@ -1203,10 +1291,11 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    list_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+    list_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
-pub(crate) fn list_with_tab_title_face(s: &mut Session, _: &Value, face_embedded: bool) -> Result<Value> {
+/// Lists preferences with warnings for the given build.
+pub(crate) fn list_for_build(s: &mut Session, _: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
     Ok(Value::Array(
@@ -1241,7 +1330,7 @@ pub(crate) fn list_with_tab_title_face(s: &mut Session, _: &Value, face_embedded
                     PrefKind::Color => o["kind"] = json!("color"),
                     PrefKind::Text => o["kind"] = json!("text"),
                 }
-                if let Some(warning) = tab_title_warning(sp.key, face_embedded) {
+                if let Some(warning) = preference_warning(s, sp.key, face_embedded, web_build) {
                     o["warnings"] = json!([warning]);
                 }
                 o

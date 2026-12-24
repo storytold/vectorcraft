@@ -1268,7 +1268,7 @@ fn the_empty_panel_accepts_artwork_below_the_notice() {
 }
 
 /// With no assets, a panel too short for the empty state and the settings under it draws the whole hint, above the
-/// settings, and scrolls; at the floating panel's first-open size and in a narrow panel alike.
+/// settings, and scrolls; in a small floating panel and in a narrow one alike.
 #[test]
 fn the_empty_state_hint_is_whole_in_a_short_panel() {
     const HINT: &str = "Drag art here, or select it and click +. Hold Alt for one asset of several objects.";

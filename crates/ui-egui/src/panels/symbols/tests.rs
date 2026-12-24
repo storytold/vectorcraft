@@ -1,6 +1,6 @@
 use craft::ui::dialog::{DialogId, PromptChoice};
 use craft::ui::menu::PanelMenu;
-use egui::{Modifiers, vec2};
+use egui::{Key, Modifiers, vec2};
 use vectorcraft_engine::Session;
 
 use super::*;
@@ -1794,6 +1794,130 @@ fn alt_drop_doc(view: &str) -> (VectorcraftApp, NodeId, NodeId) {
     let placed = instance_of(&app, "Leaf").expect("a Leaf instance");
     name_object(&mut app, placed, "Placed");
     (app, shape, placed)
+}
+
+/// The panel in `view` on a document with the symbols A, B and C, of which B is clicked.
+fn clicked_b(view: &str) -> Panel {
+    let mut app = abc_doc();
+    app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+    let mut p = panel(app);
+    p.click("B");
+    p
+}
+
+/// In a list F2 renames a symbol in its row as one undo step; its instance follows, and it stays the current symbol.
+#[test]
+fn f2_in_a_list_renames_the_symbol_in_its_row() {
+    for view in ["smallList", "largeList"] {
+        let mut p = clicked_b(view);
+        let undo = undo_len(&p.app());
+        p.key(Key::F2, Modifiers::NONE);
+        p.type_text("Leaf");
+        assert!(p.shows_value("Leaf"), "{view}: the rename field is open in the row");
+        p.key(Key::Enter, Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), ["A", "Leaf", "C"], "{view}");
+        assert_eq!(undo_len(&app), undo + 1, "{view}: one undo step");
+        assert_eq!(current(&app).as_deref(), Some("Leaf"), "{view}");
+        assert!(instance_of(&app, "Leaf").is_some(), "{view}: the instance follows the name");
+        assert_eq!(dialog_kind(&app), None, "{view}: no dialog opens");
+    }
+}
+
+/// A click on the footer's Symbol Options while a name is being typed in a row renames the symbol and opens the dialog on
+/// its new name.
+#[test]
+fn a_footer_click_that_ends_a_rename_acts_on_the_new_name() {
+    let mut p = clicked_b("smallList");
+    p.key(Key::F2, Modifiers::NONE);
+    p.type_text("Leaf");
+    p.click("Symbol Options");
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["A", "Leaf", "C"]);
+    assert_eq!(dialog_kind(&app).as_deref(), Some(symbol_options::KIND));
+    assert_eq!(field(&app, "name"), json!("Leaf"));
+}
+
+/// Renaming one of several picked symbols, in its row or in Symbol Options, keeps them all picked, the renamed one by its
+/// new name. The picks of another document stay as they are.
+#[test]
+fn a_renamed_symbol_stays_picked() {
+    for view in VIEWS {
+        let mut app = picked_doc();
+        app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+        let mut p = panel(app);
+        p.click_with("B", Modifiers::COMMAND);
+        assert_eq!(marked(&p.app()), ["A", "C", "B"], "{view}");
+        p.key(Key::F2, Modifiers::NONE);
+        if view == "thumbnail" {
+            set_field(&p.app(), "name", json!("Leaf"));
+            ok(&mut p.app());
+        } else {
+            p.type_text("Leaf");
+            p.key(Key::Enter, Modifiers::NONE);
+        }
+        assert_eq!(marked(&p.app()), ["A", "C", "Leaf"], "{view}");
+    }
+
+    let mut app = picked_doc();
+    let picks = app.ui.symbol_picks.clone();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    renamed(&mut app, "A", "Leaf");
+    assert_eq!(app.ui.symbol_picks, picks, "the picks belong to the first document");
+}
+
+/// An empty name, the symbol's own name and Escape keep the name and record no undo step. A name another symbol has is
+/// refused with a message.
+#[test]
+fn a_rename_in_the_row_that_gives_no_new_name_changes_nothing() {
+    for (typed, key, refused) in [(" ", Key::Enter, false), ("B", Key::Enter, false), ("Leaf", Key::Escape, false), ("C", Key::Enter, true)] {
+        let mut p = clicked_b("smallList");
+        let undo = undo_len(&p.app());
+        p.app().ui.status.clear();
+        p.key(Key::F2, Modifiers::NONE);
+        p.type_text(typed);
+        assert!(p.shows_value(typed), "{typed:?}: the rename field is open");
+        p.key(key, Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), ["A", "B", "C"], "{typed:?}");
+        assert_eq!(undo_len(&app), undo, "{typed:?}");
+        assert_eq!(app.ui.status.contains("already exists"), refused, "{typed:?}: {}", app.ui.status);
+    }
+}
+
+/// In Thumbnail View F2 opens the Symbol Options of the symbol with the keyboard cursor, and no field in the tile. Its
+/// OK renames the symbol.
+#[test]
+fn f2_in_thumbnail_view_opens_the_symbol_options_of_the_symbol_at_the_cursor() {
+    for (arrow, at_cursor, renamed) in [(false, "B", ["A", "Leaf", "C"]), (true, "C", ["A", "B", "Leaf"])] {
+        let mut p = clicked_b("thumbnail");
+        if arrow {
+            p.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        let undo = undo_len(&p.app());
+        p.key(Key::F2, Modifiers::NONE);
+        assert!(!p.shows_value(at_cursor), "no field opens in the tile of {at_cursor}");
+        let mut app = p.app();
+        assert_eq!(dialog_kind(&app).as_deref(), Some(symbol_options::KIND));
+        assert_eq!(field(&app, "name"), json!(at_cursor));
+        assert_eq!(undo_len(&app), undo, "opening the dialog records no undo step");
+        set_field(&app, "name", json!("Leaf"));
+        ok(&mut app);
+        assert_eq!(symbols(&mut app), renamed);
+        assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    }
+}
+
+/// A rename open in a row does not move into the symbol's tile when the view changes to Thumbnail View.
+#[test]
+fn a_rename_open_in_a_row_does_not_move_into_a_tile() {
+    let mut p = clicked_b("smallList");
+    p.key(Key::F2, Modifiers::NONE);
+    p.type_text("Draft");
+    assert!(p.shows_value("Draft"), "the rename field is open in the row");
+    p.app().run("ui.panelView", json!({"panel": "symbols", "view": "thumbnail"})).unwrap();
+    p.frame();
+    assert!(p.shows("B") && !p.shows_value("Draft"), "the tile holds no field");
 }
 
 /// Art dragged from a Layers row and released with Alt (Option on macOS) held on a symbol's tile
