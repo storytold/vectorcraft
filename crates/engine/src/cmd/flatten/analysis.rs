@@ -1,6 +1,6 @@
 use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
-use super::apply::expand_transparent_tile_images;
+use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::options::FlattenOptions;
 use super::{
     Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
@@ -318,14 +318,7 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity and knockout of the groups and
     /// layers around it that isolation leaves out.
     pub(super) fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
-        let (mut ancestor_opacity, mut parent_knockout) = (1.0, false);
-        let ancestry = source.ancestry(root).unwrap_or_default();
-        for a in ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| source.node(*id)) {
-            if !parent_knockout {
-                ancestor_opacity *= a.opacity;
-            }
-            parent_knockout = a.knocks_out(parent_knockout);
-        }
+        let (ancestor_opacity, parent_knockout) = enclosing_transparency(source, root);
         let previous = (self.ancestor_opacity, self.parent_knockout);
         (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         let plain = self.plain_in(n, output);
@@ -727,6 +720,8 @@ impl Scratch {
         let preserve_strokes = previous || (self.preparing && !self.inspecting && vectorcraft_doc::live::is_drawn_live(&m));
         // A Repeater does not paint its boundary, its last source node.
         let boundary = matches!(&m.kind, NodeKind::Repeat(r) if r.boundary().is_some());
+        // Its opacity, mask and effects draw nothing either, unless it clips or distorts the copies.
+        let undrawn_boundary = matches!(&m.kind, NodeKind::Repeat(r) if !r.expands_to_one_group());
         let clips = m.clips();
         let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
@@ -744,7 +739,11 @@ impl Scratch {
                     }
                     if self.inspecting && boundary && i + 1 == ch.len() {
                         let mut unpainted = (**c).clone();
-                        unpainted.appearance.items.clear();
+                        if undrawn_boundary {
+                            clear_transparency(&mut unpainted);
+                        } else {
+                            unpainted.appearance.items.clear();
+                        }
                         return Arc::new(unpainted);
                     }
                     if !parent_knockout {
@@ -1397,6 +1396,14 @@ fn visible_fx(fx: &[Effect]) -> bool {
     fx.iter().any(|e| e.visible)
 }
 
+/// The opacity of the groups and layers around object `id` of `d`, multiplied, leaving out those that
+/// are members of a knockout group, and whether the innermost one is a knockout group.
+pub(super) fn enclosing_transparency(d: &Document, id: NodeId) -> (f32, bool) {
+    let ancestry = d.ancestry(id).unwrap_or_default();
+    let around = ancestry.iter().take(ancestry.len().saturating_sub(1)).filter_map(|id| d.node(*id));
+    around.fold((1.0, false), |(opacity, knockout), a| (if knockout { opacity } else { opacity * a.opacity }, a.knocks_out(knockout)))
+}
+
 /// Effects on the object or on one of its fills or strokes that draws them, not a hidden one
 /// (raster effects, once baked).
 pub(super) fn has_effects(n: &Node) -> bool {
@@ -1882,6 +1889,30 @@ mod tests {
 
     fn holds_instance(n: &Node) -> bool {
         matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().any(|c| holds_instance(c))
+    }
+
+    /// The opacities around an object multiply, but for those of the members of a knockout group. The
+    /// innermost group or layer decides whether the object is in a knockout group.
+    #[test]
+    fn enclosing_transparency_leaves_out_knockout_members() {
+        for (outer_knockout, inner_knockout, expected) in [
+            (Knockout::Off, Knockout::Off, (0.25, false)),
+            (Knockout::Off, Knockout::On, (0.25, true)),
+            (Knockout::On, Knockout::Off, (0.5, false)),
+            (Knockout::On, Knockout::Neutral, (0.5, true)),
+        ] {
+            let mut d = Document::new(40.0, 40.0);
+            let mut art = black_square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+            // The object's own opacity is not around it.
+            art.opacity = 0.1;
+            let id = art.id;
+            let mut inner = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            (inner.opacity, inner.knockout) = (0.5, inner_knockout);
+            let l = Arc::make_mut(&mut d.layers[0]);
+            (l.opacity, l.knockout) = (0.5, outer_knockout);
+            *l.children_mut().unwrap() = vec![Arc::new(inner)];
+            assert_eq!(enclosing_transparency(&d, id), expected, "{outer_knockout:?}, {inner_knockout:?}");
+        }
     }
 
     #[test]

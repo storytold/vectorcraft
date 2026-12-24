@@ -11310,9 +11310,7 @@ Gradient regions stay in the image when visible art in the region contributes in
 Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
 diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp blends beneath them from
 rasterization. Painted clipping groups and layers also stay in the image, unless the clipping path is type or paints a
-brush stroke: what such a path paints is flattened as art of the group. When a target is a clipping layer, only the art
-that the layer clips is flattened: its clipping path stays in the layer with its own fill and strokes, see-through ones
-included. EPS, PDF 1.3 and PostScript output flattens see-through paint of that path with the art. Hard endpoint jumps with
+brush stroke: what such a path paints is flattened as art of the group. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
@@ -11345,6 +11343,20 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
+A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
+as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
+layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
+a clipping layer. Its visible sublayers become part of the flat art, with their opacity, blend modes and opacity
+masks. Art below it stays out of the layer, and is flattened on its own, when it is in a layer that prints,
+shows or is a template where this one differs, or when one of the two layers or a layer around one of them has
+opacity, a blend mode, isolation, an opacity mask or effects. When art of another layer on top is flattened with them,
+the art below stays out only when its layer prints, shows or is a template where that one differs. The art of the
+clipping layer stays out of a layer above in all of these cases. Its hidden objects and paths made into guides stay,
+those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's
+effects, above the flat art, so a hidden object that is shown again covers that art. Hidden parts of a live object, such as the
+source image of an Image Trace object, are not kept. Ruler guides stay in the layer. A locked object in the layer, or a
+visible sublayer that is a template or prints differently from the layer, leaves the clipping path as it is. A hidden
+sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
@@ -12423,7 +12435,10 @@ one object, as an export flattens it. A layer in `ids` stands for the art in it 
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
-`id`. Generated Repeat copies include bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
+`id`. Generated Repeat copies include bounds alone. For `transparentObjects` and `allAffected`, a clipping layer that
+flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
+`outlinedText` and `expandedPatterns` list the stroked, type and patterned objects in it with their own ids.
+`rasterizedRegions` and `allRasterized` list areas, with their bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes.
 

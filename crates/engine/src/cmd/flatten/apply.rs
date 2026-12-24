@@ -6,8 +6,8 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    OutlineOutput, Scratch, effects_source, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
-    outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, effects_source, enclosing_transparency, finite, flatten_groups, has_effects, live_clip_region, masked,
+    outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -310,13 +310,15 @@ fn plan_keeping(
         };
         // A group that stays inside the clip groups and clipping layers of its topmost object
         // replaces only the objects inside them, over the others, which are flattened on their own.
-        let (g, under) = match inside_and_under(src, roots, &g) {
-            Some((inside, under)) => {
-                queue.push((under.clone(), keep_layer_alpha));
-                (inside, under)
-            }
-            None => (g, vec![]),
-        };
+        // What is left of the group can still hold art that keeps apart, so it is split until it does not.
+        let (mut g, mut under) = (g, vec![]);
+        while let Some((inside, below)) = inside_and_under(src, roots, &g).or_else(|| in_layer_and_under(src, roots, &g, &o.clip_layer_groups)) {
+            under.extend(below);
+            g = inside;
+        }
+        if !under.is_empty() {
+            queue.push((under.clone(), keep_layer_alpha));
+        }
         // Composited over white, the group covers what it is drawn over, so it is composited over
         // the fills of the clipping paths around it and the objects under it in the same kind of
         // layer. Composited over nothing, it keeps its alpha and they show through.
@@ -339,9 +341,20 @@ fn plan_keeping(
             let mut seen = vec![];
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
+                let own = if k < below { own_layers(src, roots[i], top) } else { vec![] };
+                let groups: Vec<&Node> = own.into_iter().filter(|a| !draws_as_is(a)).collect();
+                // The fills of the clipping paths around such a layer or group are not in it: they go
+                // behind it, in those around it.
+                for (depth, around) in groups.iter().enumerate() {
+                    let before = seen.len();
+                    let nothing = Node::group(around.id, vec![]);
+                    let fills = clipped_by_ancestors(src, around.id, &nothing, Some((&mut seen, extent)));
+                    if seen.len() > before {
+                        under.push((groups[..depth].to_vec(), fills));
+                    }
+                }
                 let n = clipped_by_ancestors(src, roots[i], &nodes[i], backdrop.then_some((&mut seen, extent)));
                 if k < below {
-                    let groups = own_layers(src, roots[i], top).into_iter().filter(|a| !draws_as_is(a)).collect();
                     under.push((groups, n));
                 } else {
                     out.push(n);
@@ -971,6 +984,26 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
     }
     let (inside, under): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| inside(roots[i]));
     (!under.is_empty()).then_some((inside, under))
+}
+
+/// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`, the clip
+/// groups that hold the art of clipping layers: the objects from the topmost one down that can be
+/// drawn in its layer, and those under them. The latter start at the first object in a layer that
+/// prints, shows or is a template where that layer differs, or that a layer or group with opacity, a
+/// blend mode, isolation, an opacity mask or effects holds without the topmost object, or the other
+/// way round. Only a clip group of `groups` and the objects under one keep apart. With ordinary art
+/// on top, those objects do so only where their layers print, show or are templates differently.
+/// `None` when there is no such object.
+fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let top = roots[*g.last()?];
+    let highest = g.iter().rposition(|&i| groups.contains(&roots[i]))?;
+    let state = layer_state(src, top);
+    let changes = |a: &&Node| !draws_as_is(a) || masked(a) || has_effects(a);
+    let changed = |id: NodeId, other: NodeId| own_layers(src, id, Some(other)).iter().any(changes);
+    let apart =
+        |id: NodeId| layer_state(src, id) != state || ((groups.contains(&top) || groups.contains(&id)) && (changed(top, id) || changed(id, top)));
+    let (under, inside) = g.split_at(g[..=highest].iter().rposition(|&i| apart(roots[i]))? + 1);
+    Some((inside.to_vec(), under.to_vec()))
 }
 
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
@@ -2580,11 +2613,7 @@ fn inspected_art_shows_transparency(doc: Document, o: &FlattenOptions) -> bool {
 fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
     let (lookup, mut seen, mut found) = (BrushLookup::default(), HashSet::new(), false);
     doc.visit_stored(|n, _| {
-        let type_path = match &n.kind {
-            NodeKind::Text(t) => t.type_path_paint.as_deref(),
-            _ => None,
-        };
-        for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
+        for item in stored_items(n) {
             if !found
                 && let AppearanceItem::Stroke(s) = item
                 && let Some(name) = &s.brush
@@ -2595,6 +2624,15 @@ fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
         }
     });
     found
+}
+
+/// The fills and strokes of `n`, and those of the frame or path of type.
+fn stored_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => None,
+    };
+    n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items))
 }
 
 /// Whether `brush` of `doc` can paint art with transparency that `o` flattens. Symbols, patterns and
@@ -2609,7 +2647,7 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
             let mut named = false;
             art.walk(&mut |n| {
                 named |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-                    || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+                    || stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
                     || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
                     || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
             });
@@ -3051,7 +3089,7 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     changed
 }
 
-fn clear_transparency(n: &mut Node) {
+pub(super) fn clear_transparency(n: &mut Node) {
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
     n.isolate = false;
@@ -3061,9 +3099,9 @@ fn clear_transparency(n: &mut Node) {
     n.appearance = Appearance::default().into();
 }
 
-/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern, a stroke with a
-/// brush that can paint see-through art ([`can_paint_see_through`]), or transparency of its own
-/// ([`baked_art_shows_transparency`]).
+/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern in its appearance
+/// items or characters' fills or strokes, a stroke with a brush that can paint see-through art
+/// ([`can_paint_see_through`]), or transparency of its own ([`baked_art_shows_transparency`]).
 fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let may = |item: &AppearanceItem| {
         item.visible()
@@ -3077,7 +3115,15 @@ fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes
     [paint.background, paint.fill, paint.stroke].into_iter().flatten().any(|mut part| {
         remove_empty_strokes(&mut part);
         let mut found = false;
-        part.walk(&mut |n| found = found || (n.visible && n.appearance.items.iter().any(may)));
+        part.walk(&mut |n| {
+            found = found
+                || (n.visible
+                    && (n.appearance.items.iter().any(may)
+                        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+                            matches!(r.style.fill, Paint::Pattern { .. })
+                                || (r.style.stroke_width > 0.0 && matches!(r.style.stroke, Paint::Pattern { .. }))
+                        }))));
+        });
         found || baked_art_shows_transparency(d, &part, o)
     })
 }
@@ -3162,6 +3208,220 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     }
 
     changed
+}
+
+/// Those of `layers`, clipping layers of `d`, whose clipping path paints something with transparency
+/// that `o` flattens, in the tiles of its patterns and the art of its brushes too, less those inside
+/// another one. `layers` are in paint order. Fails as [`plan`] does.
+pub(super) fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &FlattenOptions) -> Result<Vec<NodeId>> {
+    let brushes = BrushLookup::default();
+    let mut out = vec![];
+    for &id in layers {
+        let Some(clip) = d.node(id).and_then(|l| l.children()?.first()) else { continue };
+        // A layer in one of `out` is flattened with it.
+        if d.ancestry(id).is_some_and(|a| a.iter().any(|a| out.contains(a))) || !clip_paint_may_flatten(d, clip, o, &brushes) {
+            continue;
+        }
+        // A pattern or brush counted there can still be opaque: the plan of the path alone tells.
+        let mut alone = Node::group(id, vec![clip.clone()]);
+        alone.set_clips(true);
+        let mut alone = isolated_doc(d, vec![alone]);
+        // A failed outline is ignored where the layers around the path hide it, as in the full plan.
+        let (opacity, knockout) = enclosing_transparency(d, clip.id);
+        for l in &mut alone.layers {
+            let l = Arc::make_mut(l);
+            l.opacity = opacity;
+            l.knockout = if knockout { Knockout::On } else { Knockout::Off };
+        }
+        if !effects::stroke::without_lobe_fallback(|| plan(&alone, &[id], o, false, None))?.transparent.is_empty() {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Move the visible art of each of `layers`, clipping layers of `d`, into a clip group with the
+/// clipping path of the layer, so that what the path paints is flattened with that art. The fills,
+/// strokes and effects of the layer move to that group, which they paint as they did the layer.
+/// Hidden objects and paths made into guides, which are not flattened, go into a clip group of their
+/// own above it ([`take_unflattened`]), with the layer's effects. A clipping sublayer stands in for
+/// a clip group that would hold layers. Ruler guides stay in the layer. → `roots` with each clip
+/// group in place of the objects of its layer, in paint order, and each clip group with its layer.
+/// The ids of the new objects depend on `d` and `layers` alone.
+pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[NodeId]) -> (Vec<NodeId>, Vec<(NodeId, NodeId)>) {
+    let mut groups = vec![];
+    for &id in layers {
+        let Some(mut layer) = d.node(id).cloned() else { continue };
+        let unflattened = take_unflattened(d, &mut layer, false);
+        let (guides, art): (Vec<_>, Vec<_>) =
+            layer.children_mut().map(std::mem::take).unwrap_or_default().into_iter().partition(|c| c.is_ruler_guide());
+        let clip_group = |id: NodeId, members: Vec<Arc<Node>>| {
+            let mut n = if members.iter().any(|c| c.is_layer()) { Node::new(id, layer.kind.clone()) } else { Node::group(id, vec![]) };
+            if n.is_layer() {
+                n.name = layer.name.clone();
+            }
+            if let Some(children) = n.children_mut() {
+                *children = members;
+            }
+            n.set_clips(true);
+            Arc::new(n)
+        };
+        let mut group = clip_group(d.alloc_id(), art);
+        let shown = Arc::make_mut(&mut group);
+        shown.knockout = layer.knockout;
+        shown.appearance = layer.appearance.clone();
+        groups.push((group.id, id));
+        let mut children = vec![group];
+        if !unflattened.is_empty() {
+            let mut group = clip_group(d.alloc_id(), unflattened);
+            let rest = Arc::make_mut(&mut group);
+            rest.appearance = layer.appearance.clone();
+            rest.appearance.items.clear();
+            rest.appearance.contents_index = None;
+            children.push(group);
+        }
+        children.extend(guides);
+        if let Some(l) = d.node_mut(id) {
+            l.set_clips(false);
+            l.appearance = Default::default();
+            if let Some(c) = l.children_mut() {
+                *c = children;
+            }
+        }
+    }
+    // The art of each layer is in its clip group, and the guide paths of the layer are not flattened.
+    let outside = |id: &NodeId| d.ancestry(*id).is_some_and(|a| !a.iter().any(|a| layers.contains(a)));
+    let mut roots: Vec<NodeId> = roots.into_iter().filter(outside).chain(groups.iter().map(|(group, _)| *group)).collect();
+    roots.sort_by_cached_key(|id| d.index_path(*id));
+    (roots, groups)
+}
+
+/// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
+/// as the source image of an Image Trace object.
+fn is_live_group(n: &Node) -> bool {
+    let x = n.extras();
+    n.is_compound_shape()
+        || x.trace.is_some()
+        || crate::cmd::buildcmds::is_trace_group(n)
+        || x.shaper.is_some()
+        || x.graph.is_some()
+        || x.dimension.is_some()
+        || x.flare.is_some()
+        || x.objects_on_path.is_some()
+        || x.generated.is_some()
+        || x.live_paint_gaps.is_some()
+        || x.clip_pieces
+        || vectorcraft_tools::builder::is_live_paint(n)
+}
+
+/// Whether `n`, a member of what [`take_unflattened`] takes, clips or shows a sublayer or group that
+/// does. A hidden object draws nothing, so what it holds does not count.
+fn shows_clip(n: &Node) -> bool {
+    n.visible && (n.clips() || (n.is_container() && n.children().into_iter().flatten().any(|c| shows_clip(c))))
+}
+
+/// Take the hidden objects and the paths made into guides, which would leave no flat art, out of
+/// `layer`, a layer or group of `d`, and out of its visible sublayers and groups → them, those of a
+/// sublayer or group in a copy of it. Live objects ([`is_live_group`]) keep all their parts. What
+/// clips the objects taken comes first: the unpainted outline of the clipping path of a clipping
+/// layer or clip group. Clipping paths and ruler guides stay.
+///
+/// Where fills or strokes of a sublayer or group paint its members, or those of one around it do
+/// (`painted` for the members of `layer`), the members whose clipping paths show ([`shows_clip`]) go
+/// apart from the others, without these fills and strokes, which would paint the outlines of the
+/// clipping paths with nothing else shown. Each run of members in paint order has a copy of the
+/// sublayer or group, with its opacity, blend mode, mask and effects. A sublayer or group with an
+/// opacity, blend mode or mask has one copy for all runs instead, and its fills and strokes are on a
+/// group around each run that they paint. It keeps a copy for each run when a sublayer or group
+/// around it paints them too, when it has effects, or when the runs would nest too deep.
+fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Arc<Node>> {
+    let painted = painted && !layer.clips();
+    let clip = layer.children().filter(|_| layer.clips()).and_then(|c| c.first().cloned());
+    let (mut kept, mut unflattened) = (vec![], vec![]);
+    for mut c in layer.children_mut().map(std::mem::take).unwrap_or_default() {
+        if (!c.visible || c.is_guide()) && !c.is_ruler_guide() && clip.as_ref().is_none_or(|clip| clip.id != c.id) {
+            unflattened.push(c);
+            continue;
+        }
+        if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c))) {
+            let inner = Arc::make_mut(&mut c);
+            // Its gradients keep the place they have on all of its art.
+            let look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
+            let paints = painted || look.items.iter().any(effects::paints);
+            let members = take_unflattened(d, inner, paints);
+            if !members.is_empty() {
+                let shown = inner.children_mut().map(std::mem::take).unwrap_or_default();
+                let mut runs: Vec<Vec<Arc<Node>>> = if paints && !inner.clips() {
+                    members.chunk_by(|a, b| shows_clip(a) == shows_clip(b)).map(<[_]>::to_vec).collect()
+                } else {
+                    vec![members]
+                };
+                // One copy composites all runs together. Its fills and strokes move into it, to a group
+                // around each run they paint. Effects can draw differently without the paint next to
+                // them: Pathfinder leaves it out, and copies of Transform stack with it.
+                if runs.len() > 1 && !painted && !inner.has_default_transparency() && !inner.appearance.effects.iter().any(|e| e.visible) {
+                    use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
+
+                    let mut members = vec![];
+                    for run in &runs {
+                        if run.iter().any(|c| shows_clip(c)) {
+                            members.extend(run.iter().cloned());
+                            continue;
+                        }
+                        let id = d.alloc_id();
+                        let mut part = if run.iter().any(|c| c.is_layer()) { Node::new(id, inner.kind.clone()) } else { Node::group(id, vec![]) };
+                        if part.is_layer() {
+                            part.name = inner.name.clone();
+                        }
+                        part.appearance.items = look.items.clone();
+                        part.appearance.contents_index = look.contents_index;
+                        if let Some(children) = part.children_mut() {
+                            *children = run.clone();
+                        }
+                        members.push(Arc::new(part));
+                    }
+                    // `members` are two levels deeper than `inner`: in the clip group that
+                    // [`group_clip_layers`] adds and in the copy.
+                    let depth = d.ancestry(inner.id).map_or(0, |a| a.len()) + 2;
+                    let (nested, drawn) = (DrawnHeights::default(), DrawnHeights::of(d));
+                    if members.iter().all(|m| nested.deepest(m, depth) <= MAX_DEPTH && drawn.deepest(m, depth) <= MAX_DRAWN_DEPTH) {
+                        runs = vec![members];
+                    }
+                }
+                for members in runs {
+                    let mut copy = d.reid(inner);
+                    if let Some(children) = copy.children_mut() {
+                        *children = members;
+                    }
+                    copy.appearance = look.clone();
+                    if shows_clip(&copy) {
+                        copy.appearance.items.clear();
+                        copy.appearance.contents_index = None;
+                    }
+                    unflattened.push(Arc::new(copy));
+                }
+                if let Some(children) = inner.children_mut() {
+                    *children = shown;
+                }
+            }
+        }
+        kept.push(c);
+    }
+    if let Some(children) = layer.children_mut() {
+        *children = kept;
+    }
+    if let Some(clip) = clip.filter(|_| !unflattened.is_empty()) {
+        // Nothing to clip by hides the clipped art, as in the compositor.
+        let (outline, rule) =
+            effects::clip_outline(&clip).map_or((PathData::default(), FillRule::NonZero), |(path, rule)| (PathData::from_bezpath(&path), rule));
+        let mut path = Node::path(d.alloc_id(), outline, Appearance::default());
+        if let NodeKind::Path { rule: r, .. } = &mut path.kind {
+            *r = rule;
+        }
+        path.set_clipping_path(true);
+        unflattened.insert(0, Arc::new(path));
+    }
+    unflattened
 }
 
 fn sanitize_container_transparency(n: &mut Node) {
@@ -3608,6 +3868,26 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    /// A brush counts as able to paint see-through art when type in its art has a brush on its frame or
+    /// type path, as when the brush is on the type itself.
+    #[test]
+    fn brush_art_with_a_brush_on_its_type_frame_can_paint_see_through() {
+        let d = Document::new(10.0, 10.0);
+        for (brushed, on_frame) in [(false, true), (true, true), (true, false)] {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = brushed.then(|| "Pale".into());
+            let mut text = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "H", Default::default());
+            text.type_path_paint = on_frame.then(|| Box::new(look.clone()));
+            let mut art = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            if !on_frame {
+                art.appearance = look.into();
+            }
+            let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+            let brush = Brush { name: "Outer".into(), kind };
+            assert_eq!(can_paint_see_through(&d, &FlattenOptions::default(), &brush), brushed, "brushed {brushed}, on the frame {on_frame}");
+        }
+    }
 
     #[test]
     fn symbol_transparency_scan_limits_modified_instances() {
