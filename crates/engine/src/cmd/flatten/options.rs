@@ -7,6 +7,7 @@ use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
 use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
+use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
 use super::{
@@ -319,7 +320,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
     }
     let revision = s.doc()?.revision;
-    let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))?;
+    let mut unread = 0;
+    let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o, &mut unread))?;
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -327,11 +329,19 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         fields.remove("warning");
         fields.remove("warningDetails");
     }
+    // A placed document whose file can't be read stays linked, also when nothing else changes.
+    if let Some(warning) = unread_warning(unread) {
+        let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
+        details.push(json!(warning));
+        out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        out["warningDetails"] = json!(details);
+    }
     Ok(out)
 }
 
-/// Plan and apply the flattening using the current trimming setting.
-fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Result<Value> {
+/// Plan and apply the flattening using the current trimming setting. `unread` takes how many
+/// placed documents an outline option could not look into.
+fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions, unread: &mut usize) -> Result<Value> {
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -347,6 +357,8 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             .collect::<Vec<_>>()
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
+    // For a plan that changes nothing; applying one counts what the opened files leave.
+    *unread = planned.iter().flat_map(|p| &p.work).fold(0, |sum: usize, k| sum.saturating_add(k.unread));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
@@ -354,7 +366,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
         let out = if let Some(planned) = planned {
-            apply(d, sel, planned, &o, placed)?
+            apply(d, sel, planned, &o, placed, unread)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
@@ -362,7 +374,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let planned = plan_placed_sources(d, &roots, &o, true)?;
             warnings = planning_warnings();
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();

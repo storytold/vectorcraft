@@ -50,12 +50,15 @@ mod analysis;
 mod apply;
 mod commands;
 mod compose;
+mod files;
 mod options;
 mod presets;
 mod report;
 mod underlap;
 
-pub(crate) use analysis::{Clips, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type};
+pub(crate) use analysis::{
+    Clips, carry, clips_by, in_clipping_path, instance_group_as_drawn, outline_text_in_place, see_through_images, separate_clipping_type,
+};
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text};
 pub(crate) use apply::{

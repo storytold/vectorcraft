@@ -84,6 +84,7 @@ mod fill_area;
 mod flatpresets;
 mod flatpreview;
 mod flatten;
+mod flatten_placed_type;
 mod focal;
 mod fontfiles;
 mod fontlist;

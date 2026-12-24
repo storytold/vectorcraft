@@ -956,7 +956,7 @@ pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
 /// ([`drawn_in_perspective`]).
-pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
+pub(crate) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     if n.projection().is_none() {
         return instance_group(d, n);

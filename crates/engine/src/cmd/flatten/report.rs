@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
+use super::files::Files;
 use super::options::FlattenOptions;
 use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
@@ -176,9 +177,9 @@ pub struct FlattenReport {
     pub affected: Vec<NodeId>,
     /// Objects with pattern paint in the flattened art.
     pub patterns: Vec<NodeId>,
-    /// Paths whose strokes become filled outlines.
+    /// Paths whose strokes become filled outlines, and placed documents whose files hold some.
     pub strokes: Vec<NodeId>,
-    /// Type that becomes outlines.
+    /// Type that becomes outlines, and placed documents whose files hold some.
     pub text: Vec<NodeId>,
     /// Areas the raster/vector balance rasterizes whole.
     pub complex: Vec<PathData>,
@@ -305,13 +306,21 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
         }
     }
     let pattern = |n: &Node| n.appearance.items.iter().any(|i| i.visible() && matches!(i.paint(), Paint::Pattern { .. }));
+    let mut files = Files::new();
     for f in &plan.flat {
         r.affected.extend(&f.roots);
         r.vector += f.regions.len();
         for root in f.roots.iter().filter_map(|id| doc.node(*id)) {
             visit(root, &mut |n| {
                 // Flattened art is outlined throughout and its patterns become part of the image.
-                if matches!(n.kind, NodeKind::Text(_)) {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    // As a clipping path it only clips, by its box.
+                    if !super::in_clipping_path(doc, n.id) {
+                        let holds = files.placed(doc, p);
+                        r.text.extend(holds.any_text.then_some(n.id));
+                        r.strokes.extend(holds.any_strokes.then_some(n.id));
+                    }
+                } else if matches!(n.kind, NodeKind::Text(_)) {
                     r.text.push(n.id);
                 } else if stroked(n) {
                     r.strokes.push(n.id);

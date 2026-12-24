@@ -1182,8 +1182,9 @@ fn map_renamed_raster_keys(
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
-/// `nodes` at the names they got.
-pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
+/// `nodes` at the names they got. → the keys of images and placed documents that changed, each with
+/// its new one.
+pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<BTreeMap<String, String>> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
     // The source's type was measured without its composite fonts that fail their checks (the font
@@ -1335,7 +1336,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst.swatches.push(w);
         }
     }
-    Ok(())
+    Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
 }
 
 #[cfg(test)]
