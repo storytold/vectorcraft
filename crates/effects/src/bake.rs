@@ -1364,6 +1364,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         return None;
     }
     let mut m = crate::reshape::evaluated(Some(d), n);
+    crate::group::drop_shaper_sources(&mut m);
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {

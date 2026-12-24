@@ -3040,6 +3040,8 @@ fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
+    // The first piece of the art is drawn, unlike a Shaper group's first member.
+    art.extras_mut().shaper = None;
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
     Some(art)
