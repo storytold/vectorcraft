@@ -33,14 +33,16 @@ pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth
 
 /// Placement `at` of a tiling pattern with period (`w`, `h`), moved by whole periods to near 0 when
 /// it is farther than [`MAX_NEAR_ART`]: the tiles stay where they are, and the numbers written for
-/// it stay small.
+/// it stay small. A strongly slanted placement can round to periods that end farther away, and then
+/// stays as it is.
 fn near_placement(at: Affine, (w, h): (f64, f64)) -> Affine {
-    let moved = at.translation();
-    if moved.x.abs().max(moved.y.abs()) <= MAX_NEAR_ART {
+    let distance = |at: Affine| at.translation().x.abs().max(at.translation().y.abs());
+    if distance(at) <= MAX_NEAR_ART {
         return at;
     }
     let zero = at.inverse() * craft_geom::Point::ZERO;
-    at * Affine::translate(((zero.x / w).round() * w, (zero.y / h).round() * h))
+    let near = at * Affine::translate(((zero.x / w).round() * w, (zero.y / h).round() * h));
+    if distance(near) < distance(at) { near } else { at }
 }
 
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
@@ -121,9 +123,10 @@ pub(super) fn drawn_about(mut n: vectorcraft_doc::Node, origin: Vec2) -> vectorc
 }
 
 /// The art of `def`'s tile from the back to the front, each object about its [`tile_origin`].
+/// Hidden objects are left out, as on the canvas.
 pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef, symbols: &SymbolBoxes) -> Vec<TileRun> {
     let mut runs: Vec<TileRun> = vec![];
-    for n in def.tile_art() {
+    for n in def.tile_art().into_iter().filter(|n| n.visible) {
         let origin = tile_origin(def.tile, &n, symbols);
         let n = drawn_about(n, origin);
         let b = written_box(&n, symbols);
@@ -1155,6 +1158,9 @@ mod tests {
         for (x, period, near) in [(1025.0, 1e9, 1025.0), (1025.0, 20.0, 5.0), (-1e8, 7.0, -2.0), (1000.0, 20.0, 1000.0)] {
             assert_eq!(near_placement(Affine::translate((x, 0.0)), (period, 20.0)), Affine::translate((near, 0.0)), "{x} by {period}");
         }
+        // The nearest whole periods of this slanted placement end 41,025 pt away.
+        let slanted = Affine::new([1000.0, 0.0, 1000.0, 1.0, 1025.5, 1025.5]);
+        assert_eq!(near_placement(slanted, (80.0, 100.0)), slanted);
     }
 
     /// An object that reaches from the origin to a far tile is drawn about the tile's corner, so the
