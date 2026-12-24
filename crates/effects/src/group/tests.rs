@@ -2872,14 +2872,32 @@ fn a_nested_compound_shapes_outline_takes_part_as_its_outlines() {
 }
 
 /// An effect that leaves nothing of a compound shape's area, or nothing its fills paint, makes it
-/// take part without area: Crop, which has nothing below the area to crop, and Divide with Remove
-/// Unpainted Artwork on a compound shape without a fill.
+/// take part without area: Crop, which has nothing below the area to crop, and Divide or Outline with
+/// Remove Unpainted Artwork on a compound shape without a visible fill that has a paint.
 #[test]
 fn a_nested_compound_shape_its_effect_leaves_nothing_of_takes_part_without_area() {
     let mut unfilled = framed_shape("pathfinder.divide", serde_json::json!({"removeUnpainted": true}));
     unfilled.appearance.items = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).items;
     let moved = with_effect(framed_shape("pathfinder.crop", serde_json::json!({})), effect("distort.transform", serde_json::json!({"moveH": 2})));
-    let gone = [framed_shape("pathfinder.crop", serde_json::json!({})), unfilled, moved];
+    // Only a visible fill that has a paint keeps the pieces and outlines.
+    let hidden_fill = |id: &str| {
+        let mut shape = framed_shape(id, serde_json::json!({"removeUnpainted": true}));
+        assert!(!takes_part_without_area(&shape), "{id}: its fill paints");
+        let mut fill = FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
+        fill.visible = false;
+        shape.appearance.items = vec![AppearanceItem::Fill(fill)];
+        shape
+    };
+    let mut no_paint = framed_shape("pathfinder.outline", serde_json::json!({"removeUnpainted": true}));
+    no_paint.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::None))];
+    let gone = [
+        framed_shape("pathfinder.crop", serde_json::json!({})),
+        unfilled,
+        moved,
+        hidden_fill("pathfinder.divide"),
+        hidden_fill("pathfinder.outline"),
+        no_paint,
+    ];
     for (k, gone) in gone.into_iter().enumerate() {
         assert!(takes_part_without_area(&gone), "member {k}");
         let gone = Arc::new(gone);
