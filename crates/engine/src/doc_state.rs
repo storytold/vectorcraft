@@ -617,6 +617,13 @@ impl DocState {
         cmd::documentfonts::snapshot_fonts(self)
     }
 
+    /// How many times Export for Screens settings were prepared for this document. The document keeps
+    /// the settings of the export prepared last, also when an earlier one is written after it
+    /// ([`cmd::fileio::ScreenExportSettings::remember`]).
+    pub fn screen_exports_started(&self) -> u64 {
+        self.exports_started
+    }
+
     /// The document on the current history row, before any interaction preview.
     pub fn history_document(&self) -> &Arc<Document> {
         self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
