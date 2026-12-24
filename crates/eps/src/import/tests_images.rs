@@ -77,6 +77,16 @@ fn separate_sources_keep_their_planes() {
     assert_eq!(pixels(&r, 3, 2), [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [16, 64, 112, 255], [32, 80, 128, 255], [48, 96, 144, 255]]);
 }
 
+/// An image of indexes into a table of ink tints takes the colors of the tint transform.
+#[test]
+fn an_indexed_image_over_inks_goes_through_the_tint_transform() {
+    let r = read(
+        "[/Indexed [/DeviceN [/One /Two] /DeviceRGB { 0 }] 1 <ff0000ff>] setcolorspace 30 20 scale \
+         << /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 255] /ImageMatrix [2 0 0 -1 0 1] /DataSource <0001> >> image",
+    );
+    assert_eq!(pixels(&r, 2, 1), [[255, 0, 0, 255], [0, 255, 0, 255]]);
+}
+
 /// A program run from a file (`filter cvx exec`, as Ghostscript's `eps2write` runs each page's
 /// content) reads data through `currentfile` from that file, right after the operator that reads
 /// it (PLRM 3rd ed., `currentfile`, <https://www.adobe.com/jp/print/postscript/pdfs/PLRM.pdf>): an image's
