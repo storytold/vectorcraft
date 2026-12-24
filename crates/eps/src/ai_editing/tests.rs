@@ -12066,10 +12066,11 @@ fn a_group_of_instances_keeps_a_geometry_effect() {
     }
 }
 
-/// A group with a drop shadow over a member written as its art, or that an art style's group can't
-/// hold, is written without the shadow, with the warning, and with its other members: an isolated
-/// instance, a blend with easing, a blend with an opacity mask, an envelope of type and an instance in a
-/// symbol's art.
+/// A group with a drop shadow over a member that an art style's group can't hold is written without the
+/// shadow, with the warning, and with its members: an isolated instance, a blend with easing and a blend
+/// with an opacity mask, which are written as their art, an instance in a symbol's art, and an envelope
+/// of type, which is written live. Read without a page, that envelope is its type, hidden, and its drawn
+/// art.
 #[test]
 fn a_group_holding_art_not_written_live_loses_its_effect() {
     type Make = fn(&mut Document) -> Node;
@@ -12112,7 +12113,16 @@ fn a_group_holding_art_not_written_live_loses_its_effect() {
             assert_eq!(own_styles(&program), 0, "{what}");
             if !nested {
                 let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
-                assert_eq!((got.name.as_deref(), got.children().map(Vec::len)), (Some("Held"), Some(2)), "{what}: {got:#?}");
+                let kids = got.children().unwrap();
+                let typed = what == "envelope of type";
+                assert_eq!((got.name.as_deref(), kids.len()), (Some("Held"), if typed { 3 } else { 2 }), "{what}: {got:#?}");
+                assert_eq!(program.contains("AIDeformOptionsKey"), typed, "{what}");
+                let hidden = if typed { vec![("Type".to_string(), false)] } else { vec![] };
+                assert_eq!(type_in(kids), hidden, "{what}");
+                if typed {
+                    assert!(matches!(kids[2].kind, NodeKind::Group { .. }), "{what}: {:#?}", kids[2]);
+                    assert_eq!(kids[2].name.as_deref(), Some("Bent"), "{what}");
+                }
             }
         }
     }
