@@ -457,6 +457,11 @@ fn rects(d: &Document) -> usize {
     art(d).iter().filter(|n| n.path_data().is_some()).count()
 }
 
+/// Do the warnings `w` say that SVG images were left out for how deep they nest?
+fn left_out_too_deep(w: &[String]) -> bool {
+    w.iter().any(|w| w.starts_with("SVG images were left out: with the SVGs around them, their elements nest more than"))
+}
+
 /// usvg reads an SVG image while it reads the SVG showing it, on the same stack, so images in
 /// images share one depth cap, whatever type their data URL has (usvg reads SVG from
 /// `image/svg+xml`, `text/plain` and untyped data): what is past it is left out, with a warning,
@@ -475,7 +480,7 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
         for (levels, n, kept) in [(3, 1000, 0), (12, most - 4, 1)] {
             let (d, w) = import_with_report(&nested_images(levels, n, mime)).unwrap();
             assert_eq!(rects(&d), kept, "{mime}: {levels} × {n}");
-            assert!(left_out(&w), "{mime}: {levels} × {n}: {w:?}");
+            assert!(left_out_too_deep(&w), "{mime}: {levels} × {n}: {w:?}");
         }
     }
     // Shallow XML, a deep tree: a chain of `<use>`, measured as in the file itself.
@@ -483,7 +488,7 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
     let chain = format!(r##"<svg {SVG_NS} width="9" height="9"><defs>{links}<rect id="u3000" width="1" height="1"/></defs><use href="#u0"/></svg>"##);
     let (d, w) = import_with_report(&svg(&image_of("image/svg+xml", &chain))).unwrap();
     assert_eq!(rects(&d), 0);
-    assert!(left_out(&w), "{w:?}");
+    assert!(left_out_too_deep(&w), "{w:?}");
 }
 
 /// usvg reads the first text of a `<style>` alone. In an SVG image with a group that blends through, the
@@ -491,19 +496,21 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
 #[test]
 fn masks_set_after_a_comment_in_a_style_count_in_an_svg_image() {
     let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
-    let left_out = |n: usize, mask: &str| {
+    let warnings = |n: usize, mask: &str| {
         let sheet = format!("<style>.b {{ fill: red !important }}<!-- -->.a {{ mask: {mask} }}</style>");
         let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
         let blends = "<g data-vc-blend-through='true'><path d='M0 0h1v1z'/></g>";
         let art = format!("{}<rect class='a' width='9' height='9'/>{}", "<g>".repeat(n), "</g>".repeat(n));
         let image = format!(r#"<svg {SVG_NS} width="20" height="10">{sheet}{masks}{blends}{art}</svg>"#);
-        let (_, w) = import_with_report(&svg(&image_of("image/svg+xml", &image))).unwrap();
-        w.iter().any(|w| w.contains("SVG images were left out"))
+        import_with_report(&svg(&image_of("image/svg+xml", &image))).unwrap().1
     };
-    assert!(!left_out(3, "url(#m0)"));
     // Neither the masks nor the groups are too deep alone.
-    assert!(!left_out(most / 2, "none"));
-    assert!(left_out(most / 2, "url(#m0)"));
+    for (n, mask) in [(3, "url(#m0)"), (most / 2, "none")] {
+        let w = warnings(n, mask);
+        assert!(!w.iter().any(|w| w.contains("SVG images were left out")), "{w:?}");
+    }
+    let w = warnings(most / 2, "url(#m0)");
+    assert!(left_out_too_deep(&w), "{w:?}");
 }
 
 #[test]
