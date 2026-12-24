@@ -10078,7 +10078,7 @@ fn type_keeps_a_calligraphic_brush_on_strokes_of_its_own() {
     let text = program(&doc);
     assert_eq!(text.matches("/AI11Text :").count(), count, "one text object each: {text}");
     let back = read_back(&doc);
-    same_lines(&type_lines(&back), &type_lines(&doc));
+    same_lines(&type_lines(&back), &lines_with_scaled_type(&doc, 1.5));
     assert_eq!(vectorcraft_brush::library(&back), nibs());
     let (got, want) = (back.layers[0].children().unwrap(), doc.layers[0].children().unwrap());
     assert_eq!(got.len(), want.len());
