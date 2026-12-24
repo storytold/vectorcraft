@@ -314,8 +314,8 @@ impl Interp<'_> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let item = |k: &str, i: usize| get(k).and_then(|o| o.items().and_then(|v| v.get(i)));
         let extends = |i: usize| matches!(item("Extend", i), Some(Obj::Bool(true)));
-        let comps: Vec<f64> =
-            get("Background").and_then(|o| o.items().map(|v| v.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default();
+        let numbers = |o: Obj| o.items().and_then(|v| v.borrow().iter().map(Obj::as_num).collect::<Option<Vec<f64>>>());
+        let comps = get("Background").and_then(numbers).unwrap_or_default();
         let (before, after) = (!extends(0), !extends(1));
         let Some(geom) = g.geom.as_mut().filter(|geom| geom.start.distance(geom.end) > 1e-9) else { return Ok(false) };
         if comps.is_empty() || !(before || after) {
@@ -331,9 +331,15 @@ impl Interp<'_> {
         if comps.len() != space.n() {
             return Ok(false);
         }
+        let depth = self.stack.len();
         let (color, swatch, tint) = match self.paint_of(&space, &comps) {
             Ok(Paint::Solid { color, swatch, tint }) => (color, swatch, tint),
-            Ok(_) | Err(PsError::Ps(..)) => return Ok(false),
+            Ok(_) => return Ok(false),
+            Err(PsError::Ps(..)) => {
+                // What a tint transform left when it failed.
+                self.stack.truncate(depth);
+                return Ok(false);
+            }
             Err(e) => return Err(e),
         };
         let stop = |offset: f32| GradientStop { swatch: swatch.clone(), tint, ..GradientStop::new(offset, color) };

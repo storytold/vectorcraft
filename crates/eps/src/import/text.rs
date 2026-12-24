@@ -677,6 +677,10 @@ impl Interp<'_> {
             return;
         }
         let around = ends.clone().filter(|_| drawn.iter().any(|(c, _)| cut(c)));
+        // Art of another color that the clip would cut keeps the glyphs apart.
+        if around.is_some() && !drawn.iter().all(|(c, n)| cut(c) || self.out.inside_ends(n)) {
+            return;
+        }
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
         let mut group = Node::group(NodeId(0), children);
         group.name = Some(text.chars().take(64).collect());

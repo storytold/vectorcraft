@@ -242,13 +242,15 @@ impl Interp<'_> {
                 Ends { sh, m, within, paints, clip: None }
             }
         };
+        // Each of its points is looked at for each object.
+        self.spend(ends.paints.as_ref().map_or(0, |pts| pts.len() as u64))?;
         let part = ends.paints.as_ref().map_or(Part::Whole, |pts| part_of(area, pts));
         if let (Part::Some, Some(pts)) = (part, &ends.paints) {
             // A clip made or a group begun since the shared clip was made goes around the art before it.
             let around = [clips.last(), self.out.groups.last()].map(|c| c.map_or(0, |c| c.id));
             if ends.clip.as_ref().is_none_or(|(_, made)| *made != around) {
                 self.spend(POINT_OPS * pts.len() as u64)?;
-                ends.clip = self.out.clip(polygon(pts), FillRule::NonZero).map(|c| (c, around));
+                ends.clip = Some((self.out.new_clip(polygon(pts), FillRule::NonZero), around));
             }
             if clips.len() >= MAX_NEST {
                 self.out.warn(&deep_clips());

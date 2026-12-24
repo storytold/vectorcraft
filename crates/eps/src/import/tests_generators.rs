@@ -1566,6 +1566,10 @@ fn the_ends_of_a_shading_pattern_cut_nothing_else() {
         let (clips, art) = clips_and_art(&read(&format!("{pattern} {art}")));
         assert_eq!((clips.len(), art.len()), (0, 1), "it lies between the ends");
     }
+    // Ends around the whole page still cut art that reaches past it.
+    let (clips, _) = clips_and_art(&read(&format!("{} 90 10 30 80 rectfill", shading_pattern(2, "/Coords [0 0 110 0]", "matrix"))));
+    let [clip] = clips.as_slice() else { panic!("{clips:?}") };
+    assert!((clip.x1 - 110.0).abs() < 1e-6, "{clip:?}");
     let r = read(&format!("{pattern} 10 10 moveto 90 10 lineto 90 90 lineto closepath gsave fill grestore 0 setgray 6 setlinewidth stroke"));
     let o = objects(&r.document);
     let [filled, stroked] = o.as_slice() else { panic!("{o:#?}") };
@@ -1591,6 +1595,13 @@ fn art_in_one_shading_pattern_shares_the_clip_at_its_ends() {
     let [clipped] = o.as_slice() else { panic!("{o:#?}") };
     let [_, glyphs] = clipped.children().expect("a clipping group").as_slice() else { panic!("{clipped:#?}") };
     assert_eq!((glyphs.name.as_deref(), glyphs.children().map(Vec::len)), (Some("abc"), Some(3)));
+    // Each glyph draws a black bar too, which the ends of the gradient don't cut.
+    let barred =
+        font.replace("setcachedevice 0 0 900 900 rectfill", "pop pop pop pop setcharwidth 0 0 900 900 rectfill 0 setgray 0 0 900 100 rectfill");
+    let (_, art) = clips_and_art(&read(&format!("{barred} {pattern} 15 30 moveto (abc) show")));
+    assert_eq!(art.len(), 6);
+    let o = objects(&read(&format!("{barred} {pattern} 15 30 moveto (abc) show")).document);
+    assert_eq!(o.iter().filter(|n| fill(n).is_some_and(|p| matches!(p, Paint::Solid { .. }))).count(), 3, "the bars are in no clip: {o:#?}");
 }
 
 /// The background of a shading pattern shows past the ends it doesn't extend at (PLRM 3rd ed.
@@ -1631,9 +1642,11 @@ fn the_background_of_a_shading_pattern_shows_past_its_ends() {
 /// A background that isn't a color of the shading's space is left out, and the file still opens.
 #[test]
 fn a_shading_pattern_with_a_wrong_background_opens_without_it() {
-    let r = read(&format!("{} 10 10 80 80 rectfill", shading_pattern(2, "/Coords [30 0 60 0] /Background [1]", "matrix")));
-    let (clips, art) = clips_and_art(&r);
-    assert_eq!((clips.len(), art.len()), (1, 1));
+    for background in ["[1]", "[1 /x 0 0]"] {
+        let r = read(&format!("{} 10 10 80 80 rectfill", shading_pattern(2, &format!("/Coords [30 0 60 0] /Background {background}"), "matrix")));
+        let (clips, art) = clips_and_art(&r);
+        assert_eq!((clips.len(), art.len()), (1, 1), "{background}");
+    }
 }
 
 /// A sampled function of one input in an axial shading: interpolated linearly, its gradient has a
