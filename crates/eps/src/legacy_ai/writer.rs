@@ -11,6 +11,7 @@ use super::{
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
+use vectorcraft_doc::open_fills::fills_only_closed;
 
 #[cfg(test)]
 thread_local! {
@@ -577,6 +578,9 @@ impl<'a> Writer<'a> {
                 self.warn(TRANSPARENCY);
             }
         }
+        if items.iter().any(|i| fills_only_closed(i)) {
+            return self.shape_in_parts(path, rule, &items);
+        }
         match items.as_slice() {
             [] => self.path_object(path, rule, None, None),
             [AppearanceItem::Fill(f)] if direct_fill(&f.paint) => self.path_object(path, rule, Some(f), None),
@@ -593,6 +597,30 @@ impl<'a> Writer<'a> {
                 self.line("U");
             }
         }
+    }
+
+    /// The fills and strokes `items` of a path with open and closed subpaths, each as an object of its
+    /// own: a fill that paints only the closed ones ([`fills_only_closed`]) on those alone. The open
+    /// ones are a path that nothing paints where no other fill or stroke has them.
+    fn shape_in_parts(&mut self, path: &PathData, rule: FillRule, items: &[&AppearanceItem]) {
+        let (closed, open): (Vec<SubPath>, Vec<SubPath>) = path.subpaths.iter().cloned().partition(|sp| sp.closed);
+        let closed = PathData::new(closed);
+        self.line("u");
+        if !open.is_empty() && items.iter().all(|i| fills_only_closed(i)) {
+            self.path_object(&PathData::new(open), rule, None, None);
+        }
+        for i in items {
+            // A fill can hold the subpaths it paints, as the effects of the object made them.
+            let held = match i {
+                AppearanceItem::Fill(f) => f.part.as_ref().map(|p| &p.path),
+                AppearanceItem::Stroke(_) => None,
+            };
+            let painted = if fills_only_closed(i) { held.unwrap_or(&closed) } else { path };
+            if !painted.is_empty() {
+                self.item(painted, rule, i);
+            }
+        }
+        self.line("U");
     }
 
     /// One fill or stroke of a path as an object of its own.

@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::appearance::{MAX_ALIGNED, SharedStack, align};
-use vectorcraft_doc::{Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
 
@@ -1613,17 +1614,31 @@ fn unseen_in(d: &Document, n: &Node, clip: bool) -> open_fills::Unseen {
     fn draws(d: &Document, n: &Node) -> bool {
         // Art at 0% opacity counts: it is there with the setting off too.
         let mut left = effects::MAX_LOOKED_AT;
-        effects::art_draws(d, n, true, &mut left, &mut |_, _, _| None) || adds_art(d, n, &mut HashSet::new())
+        effects::art_draws(d, n, true, &mut left, &mut |_, _, _| None) || adds_art(d, n, &mut Default::default())
     }
-    /// Has an object that draws in `n` Crop Marks, or it or `n` a plug-in effect that paints its own
-    /// pieces? Both draw without a fill.
-    fn adds_art<'a>(d: &'a Document, n: &'a Node, seen: &mut HashSet<&'a str>) -> bool {
+    /// Has an object that draws in `n`, or in a pattern that paints `n`, Crop Marks, or it or `n` a
+    /// plug-in effect that paints its own pieces? Both draw without a fill. `seen`: the symbols and
+    /// the patterns looked at.
+    fn adds_art<'a>(d: &'a Document, n: &'a Node, seen: &mut [HashSet<&'a str>; 2]) -> bool {
         let paints = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some_and(vectorcraft_plugins::effect::paints_output);
+        let draws = |i: &AppearanceItem| i.visible() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0) && !open_fills::fills_nothing(n, i);
         let mut marked = |c: &'a Node| effects::has_crop_marks(c) || adds_art(d, c, seen);
-        n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(paints)
+        if n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(paints)
             || n.children().into_iter().flatten().any(|c| c.visible && marked(c))
-            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. }
-                if seen.insert(symbol) && d.symbol(symbol).is_some_and(|s| effects::has_crop_marks(&s.art) || adds_art(d, &s.art, seen)))
+        {
+            return true;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && seen[0].insert(symbol)
+            && d.symbol(symbol).is_some_and(|s| effects::has_crop_marks(&s.art) || adds_art(d, &s.art, seen))
+        {
+            return true;
+        }
+        n.appearance.items.iter().filter(|i| draws(i)).any(|i| {
+            matches!(i.paint(), Paint::Pattern { pattern, .. }
+                if seen[1].insert(pattern)
+                    && d.pattern(pattern).is_some_and(|p| p.art.iter().any(|c| effects::has_crop_marks(c) || adds_art(d, c, seen))))
+        })
     }
     /// `drawn`: `n` as `shown` draws it. `direct`: an object in it that is the same one draws the same.
     fn look((d, shown, direct): (&Document, &Document, bool), n: &Node, drawn: &Node, clip: bool, out: &mut open_fills::Unseen) {

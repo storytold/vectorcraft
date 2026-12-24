@@ -517,7 +517,8 @@ pub fn has_closed_part(n: &Node) -> bool {
                 let reshapes = |e: &Effect| e.visible && crate::overprint::reshapes_only(&e.id) && !keeps_ends(&e.id);
                 return children.first().is_some_and(|c| {
                     let rows = c.appearance.items.iter().flat_map(|i| i.effects());
-                    c.children().is_some() || has_closed_part(c) || c.appearance.effects.iter().chain(rows).any(reshapes)
+                    let group = c.children().is_some() && !matches!(c.kind, NodeKind::Compound { .. });
+                    group || has_closed_part(c) || c.appearance.effects.iter().chain(rows).any(reshapes)
                 });
             }
             joins_members(n) || children.iter().any(|c| c.visible && has_closed_part(c))
@@ -984,7 +985,8 @@ fn paired(drawn: &[Arc<Node>], kept: &[Arc<Node>]) -> Vec<usize> {
 }
 
 /// Take from `art`, made of an object as it is drawn, what only the document as it is drawn has: the
-/// [`OpenFill`] marks, the effects of this module and the rows that hold open subpaths unpainted.
+/// [`OpenFill`] marks, the subpaths a fill holds ([`FillPart`]), the effects of this module and the
+/// rows that hold open subpaths unpainted.
 pub fn clear_open_fills(art: &mut Node) {
     clear_marks(&mut art.appearance);
     // A compound path paints with its own appearance.
@@ -997,8 +999,9 @@ pub fn clear_open_fills(art: &mut Node) {
 
 /// Has `ap` a fill or stroke that only the document as it is drawn has?
 fn is_marked(ap: &Appearance) -> bool {
-    let marked =
-        |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.open != OpenFill::Kept) || i.effects().iter().any(|e| is_part_effect(&e.id));
+    let marked = |i: &AppearanceItem| {
+        matches!(i, AppearanceItem::Fill(f) if f.open != OpenFill::Kept || f.part.is_some()) || i.effects().iter().any(|e| is_part_effect(&e.id))
+    };
     ap.items.iter().any(marked)
 }
 
@@ -1020,7 +1023,7 @@ fn clear_marks(ap: &mut crate::Shared<Appearance>) {
     for i in &mut ap.items {
         i.effects_mut().retain(|e| !is_part_effect(&e.id));
         if let AppearanceItem::Fill(f) = i {
-            f.open = OpenFill::Kept;
+            (f.open, f.part) = (OpenFill::Kept, None);
         }
     }
 }
@@ -1254,6 +1257,21 @@ mod tests {
         assert_eq!(rows, [vec![OPEN_PARTS], vec![CLOSED_PARTS, "distort.twist"], vec!["distort.twist"]], "the fills, then the stroke");
     }
 
+    /// Art that goes into the document holds no subpaths for its fills, which an edit would leave behind.
+    #[test]
+    fn a_fill_that_goes_into_the_document_holds_no_subpaths() {
+        let mut art = path(10, &[true], filled());
+        for i in &mut art.appearance.items {
+            if let AppearanceItem::Fill(f) = i {
+                f.part = Some(Arc::new(FillPart { path: PathData::single(triangle(0.0, true)), at: None }));
+            }
+        }
+        assert!(has_part_paths(&art.appearance));
+        let mut group = Node::group(NodeId(11), vec![Arc::new(art)]);
+        clear_open_fills(&mut group);
+        group.walk(&mut |n| assert!(!has_part_paths(&n.appearance)));
+    }
+
     /// Its fills shape what a clipping path clips to, so each keeps its effects.
     #[test]
     fn the_fills_of_an_open_clipping_path_keep_their_effects() {
@@ -1277,8 +1295,20 @@ mod tests {
     #[test]
     fn the_fill_of_a_clip_group_goes_by_its_clipping_path() {
         let offset = Effect { id: "path.offsetPath".into(), params: serde_json::Value::Null, visible: true };
-        for (closed, effect, nothing) in [(false, None, true), (true, None, false), (false, Some(offset), false)] {
-            let mut clip = path(11, &[closed], Appearance::default());
+        // A compound path of `subpaths` goes by them, as a path does.
+        let compound = |subpaths: &[bool]| {
+            let children = subpaths.iter().enumerate().map(|(i, c)| Arc::new(path(20 + i as u64, &[*c], Appearance::default()))).collect();
+            Node::new(NodeId(11), NodeKind::Compound { children, rule: FillRule::EvenOdd })
+        };
+        let one = |closed: bool| path(11, &[closed], Appearance::default());
+        let cases = [
+            (one(false), None, true),
+            (one(true), None, false),
+            (one(false), Some(offset), false),
+            (compound(&[false, false]), None, true),
+            (compound(&[false, true]), None, false),
+        ];
+        for (mut clip, effect, nothing) in cases {
             clip.appearance.effects.extend(effect);
             let mut g = Node::group(NodeId(10), vec![Arc::new(clip), Arc::new(path(12, &[true], filled()))]);
             if let NodeKind::Group { clip, .. } = &mut g.kind {

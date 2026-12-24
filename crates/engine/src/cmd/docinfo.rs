@@ -628,8 +628,8 @@ type PaintNames<'a> = dyn Fn(&Paint) -> Vec<String> + 'a;
 
 /// The spot colors, patterns or gradients (`label`: [`spot_labels`], [`pattern_label`] or
 /// [`gradient_label`], each paint's names) that `n`'s own fills and strokes paint, each once. A
-/// hidden fill or stroke, a fill or stroke at an opacity of 0 and a stroke with no width paint
-/// nothing, and neither does any fill or
+/// hidden fill or stroke, a fill or stroke at an opacity of 0, a stroke with no width and a fill of
+/// closed subpaths where there are none paint nothing, and neither does any fill or
 /// stroke of a guide (drawn in the guide color), of a compound path's member (`members`: the
 /// compound path's own fills and strokes paint it) or of type whose layout draws nothing
 /// (`painted_runs`). An image's fills and strokes paint only where an effect gives them a shape.
@@ -653,7 +653,11 @@ fn own_paints(
         .then(|| vectorcraft_render::effects::image_paint(Some(d), n).into_iter().flat_map(|(_, _, item)| label(item.paint())).collect());
     let mut out: Vec<String> = vec![];
     for item in &n.appearance.items {
-        if !item.visible() || item.opacity() <= 0.0 || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width <= 0.0) {
+        if !item.visible()
+            || item.opacity() <= 0.0
+            || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if s.width <= 0.0)
+            || vectorcraft_doc::open_fills::fills_nothing(n, item)
+        {
             continue;
         }
         for name in label(item.paint()) {

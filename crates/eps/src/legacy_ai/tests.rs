@@ -2144,6 +2144,35 @@ fn prints_as_the_document() {
     assert_eq!((read.layers.len(), gradients), (2, 1));
 }
 
+/// With Don't Fill Open Paths on, a path of an open and a closed subpath prints with the fill of the
+/// closed one alone ([`write_with`] checks it), and its stroke goes along both.
+#[test]
+fn a_path_of_open_and_closed_subpaths_fills_only_the_closed_ones() {
+    use craft_geom::{Point, SubPath};
+    let corner = SubPath::polyline(&[Point::new(110.0, 10.0), Point::new(190.0, 10.0), Point::new(190.0, 90.0)], false);
+    let square = [(10.0, 10.0), (60.0, 10.0), (60.0, 60.0), (10.0, 60.0)].map(|(x, y)| Point::new(x, y));
+    let mixed = PathData::new(vec![SubPath::polyline(&square, true), corner]);
+    for stroke in [Paint::None, Paint::solid(Color::BLACK)] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.setup.dont_fill_open_paths = true;
+        let n = shape(&mut doc, mixed.clone(), red(), stroke.clone());
+        let l = doc.layers[0].id;
+        doc.insert(Some(l), 0, n).unwrap();
+        let out = write(&doc);
+        let (mut filled, mut open) = (vec![], 0);
+        crate::import(&out.bytes).unwrap().document.walk(|n| {
+            let Some(path) = n.path_data() else { return };
+            open += path.subpaths.iter().filter(|sp| !sp.closed).count();
+            if n.appearance.items.iter().any(|i| i.is_fill() && !i.paint().is_none()) {
+                let b = path.bounds().unwrap();
+                filled.push((b.width().round(), b.height().round()));
+            }
+        });
+        // The open one is there without a stroke too.
+        assert_eq!((filled, open), (vec![(50.0, 50.0)], 1), "{stroke:?}");
+    }
+}
+
 #[test]
 fn needs_an_artboard() {
     let mut doc = Document::new(100.0, 100.0);

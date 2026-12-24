@@ -1435,6 +1435,33 @@ fn expand_appearance_makes_the_crop_marks_of_a_blurred_path_and_keeps_its_fill()
     assert!(found.iter().any(|(p, fill, _)| *fill && !p.subpaths[0].closed), "the fill: {found:?}");
 }
 
+/// A stroke of a pattern whose tile shows only Crop Marks draws, so Expand Appearance expands its path.
+#[test]
+fn expand_appearance_expands_a_path_painted_with_the_crop_marks_of_a_pattern() {
+    let mut s = session();
+    let tile = filled(&mut s, BENT);
+    own_effect(&mut s, tile, effect("cropMarks", json!({})));
+    let bent = filled(&mut s, BENT);
+    stroked(&mut s, bent);
+    own_effect(&mut s, bent, offset(5.0));
+    s.edit("t", |d, _| {
+        let art = d.node(tile).unwrap().clone();
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(art)]));
+        for i in &mut d.node_mut(bent).unwrap().appearance.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.paint = Paint::Pattern { pattern: "Marks".into(), xf: Affine::IDENTITY };
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    set(&mut s, true);
+    on(&mut s, "effect.expandAppearance", &[bent], json!({}));
+    let mut offsets = 0;
+    doc(&s).walk(|n| offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count());
+    assert_eq!(offsets, 0);
+}
+
 /// Object › Expand bakes the effects of a blend's keys with the setting on, as it does without it.
 #[test]
 fn expand_bakes_the_effects_of_closed_blend_keys() {
@@ -1500,6 +1527,30 @@ fn document_info_leaves_out_a_gradient_that_is_not_drawn() {
         set(&mut s, setting);
         run(&mut s, "select.set", json!({"ids": [id.0]}));
         assert_eq!([json!({}), json!({"selectionOnly": true})].map(|p| count(&mut s, p)), [want; 2], "setting {setting}");
+    }
+}
+
+/// Nor does it count the gradient of a group's own fill where the group holds open paths alone.
+#[test]
+fn document_info_leaves_out_the_gradient_of_a_group_of_open_paths() {
+    for (d, want) in [(BENT, 0), ("M10 60 L30 60 L30 80 L10 80 Z", 1)] {
+        let mut s = session();
+        let id = filled(&mut s, d);
+        run(&mut s, "paint.setFill", json!({"none": true, "ids": [id.0]}));
+        stroked(&mut s, id);
+        let group = NodeId(on(&mut s, "object.group", &[id], json!({}))["id"].as_u64().unwrap());
+        s.edit("t", |d, _| {
+            let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+            let fill = FillLayer::new(Paint::Gradient(Box::new(gradient)));
+            d.node_mut(group).unwrap().appearance.items.push(AppearanceItem::Fill(fill));
+            Ok(())
+        })
+        .unwrap();
+        for (setting, want) in [(false, 1), (true, want)] {
+            set(&mut s, setting);
+            let count = run(&mut s, "document.info", json!({}))["gradientObjects"].as_array().unwrap().len();
+            assert_eq!(count, want, "{d}: setting {setting}");
+        }
     }
 }
 
