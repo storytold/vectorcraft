@@ -1981,6 +1981,23 @@ fn clips_with_the_page_as_bounding_box_still_clip() {
     assert!(!clipped("50 -60 m 160 50 l 50 160 l -60 50 l h"), "a turned square around the page");
 }
 
+/// The clip of a glyph's art, to the open path the page around it clips to, is the glyph's own and
+/// not the page's clip repeated.
+#[test]
+fn a_type3_glyph_keeps_a_clip_like_the_one_around_it() {
+    let clip = "10 10 m 90 10 l 90 90 l W n";
+    let n = first_extra(1);
+    let font = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [100] /Resources << >> >>",
+        n + 1
+    );
+    let glyph = stream("", &format!("100 0 d0 {clip} 1 0 0 rg 0 0 100 100 re f"));
+    let content = format!("q {clip} BT /T3 1 Tf (a) Tj ET Q");
+    let d = open(&one_page(&content, &format!("/Font << /T3 {n} 0 R >>"), &[&font, &glyph]));
+    let clips = all(&d).iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
+    assert_eq!(clips, 2);
+}
+
 /// Issue #2674: `0 w` is the thinnest line the device can draw (ISO 32000-1, 8.4.3.2), not no
 /// line: it imports as a visible hairline and survives a PDF round trip.
 #[test]
